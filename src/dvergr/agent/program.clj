@@ -59,7 +59,7 @@
    to a Participant is a separate, explicit speech act."
   :_runs)
 
-(def interpreter-version 10)
+(def interpreter-version 11)
 
 (def ^:private default-max-model-steps 32)
 
@@ -82,6 +82,10 @@
            :funded-program-kinds #{:llm}
            :provider-effects? false
            :parent-run run-id
+           ;; Native, non-forking control owner, retained by this supervisor.
+           ;; World ancestry may lead to a clean fixture rather than this Room.
+           ;; This is never part of portable inputs or world/IO bindings.
+           :control-room (:control-room supervisor)
    ;; Process-local structured ownership. The sandbox may construct immutable
    ;; rosters freely, but every admitted child execution is leased to this
    ;; supervisor before `hire!` returns to agent code.
@@ -1014,6 +1018,7 @@
    candidate can call while its name, in the AgentDef, stays the same."
   [instructions tool-map model-spec compaction sandbox]
   (cond-> {:inputs/kind :llm
+           :interpreter-version interpreter-version
            :prompt-id (prompt-id instructions)
            :tools (tool-inputs tool-map)
            :model (model-inputs model-spec)}
@@ -1037,7 +1042,7 @@
    as portable data: the inputs resolved at Run start that are not in the
    AgentDef or the EnvironmentDef, so not in an ExperimentDef's identity.
 
-   - An LLM program: the assembled system prompt (by its `prompt-id`), the
+   - An LLM program: the interpreter version, assembled system prompt (by its `prompt-id`), the
      tools offered (`tool-inputs`), the resolved model (`model-inputs`) and,
      when its AgentDef names sandbox extensions, what they resolve to in the
      process's extension registry (`extensions/refs`), which the Run installs.
@@ -2275,6 +2280,31 @@
                    "The world of a Run that was not admitted could not be settled")
          nil)))
 
+(defn- failed-world-construction
+  "Drive the original failed constructor's disposal on its HOST caller.
+   Only structured native refusals carry the internal admission ACK protocol;
+   interruption and fatal errors retain their original Throwable identity."
+  [error cleanup!]
+  (let [acknowledged?
+        (when cleanup!
+          (try
+            (when (simple/on-drain-thread?)
+              (throw (ex-info "Constructor disposal requires a HOST worker"
+                              {:type ::construction-cleanup-on-engine})))
+            (cleanup!)
+            (run/child-preparation-cleaned!)
+            true
+            (catch Throwable cleanup-error
+              (when-not (identical? error cleanup-error)
+                (.addSuppressed ^Throwable error cleanup-error))
+              false)))]
+    (if (instance? clojure.lang.ExceptionInfo error)
+      (ex-info (ex-message error)
+               (cond-> (dissoc (ex-data error) ::admission-cleanup)
+                 acknowledged? (assoc ::admission-cleanup :acknowledged))
+               error)
+      error)))
+
 (defn- hire-prepared-unowned-in!
   "Host-only Run admission with a trusted fork-local world preparer.
 
@@ -2318,15 +2348,18 @@
         _ (when-not (contains? world/settlement-policies settlement)
             (throw (ex-info "Unknown Run settlement policy" {:type ::invalid-settlement-policy :policy settlement})))
         construction-cleanup (atom nil)
-        _ (run/child-preparation-entered!)
-        run-world (world/open! world-parent id settlement control-room
-                               (not-empty (into {} (remove (comp nil? val))
-                                                (cond-> (select-keys host-options [:snapshots :checkpoints])
-                                                  parent-run
-                                                  (assoc :retain-construction!
-                                                         (fn [cleanup!]
-                                                           (reset! construction-cleanup cleanup!)
-                                                           (run/retain-child-preparation! cleanup!)))))))
+        run-world (try
+                    (world/open! world-parent id settlement control-room
+                                 (not-empty (into {} (remove (comp nil? val))
+                                                  (cond-> (select-keys host-options [:snapshots :checkpoints])
+                                                    parent-run
+                                                    (assoc :retain-construction!
+                                                           (fn [cleanup!]
+                                                             (reset! construction-cleanup cleanup!)
+                                                             (run/child-preparation-entered!)
+                                                             (run/retain-child-preparation! cleanup!)))))))
+                    (catch Throwable error
+                      (throw (failed-world-construction error @construction-cleanup))))
         work-room (:work run-world)
         supervisor (cond-> (assoc (make-supervisor (:ctx world-parent) (:ctx work-room)) :run-id id :control-room control-room)
                      deadline-nanos (assoc :deadline-nanos deadline-nanos)
