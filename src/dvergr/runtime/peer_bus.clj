@@ -1,6 +1,7 @@
 (ns dvergr.runtime.peer-bus
-  "Daemon-wide pub/sub bus — one per JVM, in a host slot (`create!`): a bus
-   (a v2 stream) in a host-level world of its own. Every per-room bus (and every fork bus) is created with
+  "Daemon-wide pub/sub bus: the bus (a v2 stream) of the running daemon's
+   control plane (`dvergr.runtime.control`), in the daemon's control world.
+   Every per-room bus (and every fork bus) is created with
    `:relay-to <peer-bus>` so messages mirror up automatically, tagged
    with `:dvergr/origin <room-id>` + `:dvergr/scope :room | :fork`.
 
@@ -22,44 +23,16 @@
    subscribers filter.
 
    A room relays into it with a task in the room's world that hands each
-   message over with `send-world!` (never blocking the room)."
+   message over with `send-world!` (never blocking the room). The peer bus
+   lives as long as its daemon: `dvergr.runtime.control/create!` makes it,
+   `stop!` releases it."
   (:require [dvergr.runtime.bus :as bus]
-            [dvergr.runtime.ctx :as rctx]
-            [org.replikativ.spindel.v2.core :as v2]))
-
-;; ============================================================================
-;; Construction + lookup
-;; ============================================================================
-
-;; The daemon's peer-bus: a host object, so it lives in this host slot, never
-;; in a world's state (which forks by value).
-(defonce ^:private peer (atom nil))
-
-(defn create!
-  "Create the peer-bus, a bus in a new host-level world, and register it in
-   the host slot. Returns the bus. Called by daemon init (`_base-ctx` is the
-   daemon's context, unused: the peer bus has its own world); idempotent —
-   re-creating would orphan existing subscribers, so we no-op if one's
-   already there."
-  [_base-ctx]
-  (or @peer
-      (let [b (bus/create-bus {:ctx (rctx/world)})
-            winner (swap! peer #(or % b))]
-        (when-not (identical? winner b) (v2/release-world! (:world b)))
-        winner)))
-
-(defn release!
-  "Forget the peer-bus (daemon stop) and release its world: later rooms relay
-   nowhere."
-  []
-  (let [[old _] (reset-vals! peer nil)]
-    (when old (v2/release-world! (:world old))))
-  nil)
+            [dvergr.runtime.control :as control]))
 
 (defn current
-  "Return the daemon's peer-bus, or nil if none registered."
+  "Return the running daemon's peer-bus, or nil when no daemon runs."
   []
-  @peer)
+  (some-> (control/current) :peer-bus))
 
 ;; ============================================================================
 ;; Post / subscribe
