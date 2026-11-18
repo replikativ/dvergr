@@ -11,7 +11,9 @@
             [dvergr.room.store.memory :as memory]
             [dvergr.agent.run :as run]
             [dvergr.runtime.bus-test :refer [new-bus]]
-            [dvergr.runtime.ctx :as rctx])
+            [dvergr.runtime.ctx :as rctx]
+            [dvergr.runtime.host :as host]
+            [org.replikativ.spindel.v2.core :as v2])
   (:import [java.util.concurrent CountDownLatch]))
 
 (defn- post-at-once!
@@ -266,3 +268,49 @@
     (bus/post! b m)
     (is (= [(:id m)] @durable) "a single post is written through the batch hook")
     (is (= [(:id m)] (mapv :id (bus/log b))))))
+
+(deftest a-batch-that-threw-publishes-what-it-wrote
+  ;; the store committed, then the write threw (a lost acknowledgement): the
+  ;; per-message retry reads the messages back as duplicates, which this
+  ;; process never put on the log, so they are published (review item 3)
+  (let [written (atom #{}) entered (promise) release (promise) first? (atom true)
+        one (fn [m] (if (contains? @written (:id m)) :duplicate (do (swap! written conj (:id m)) :inserted)))
+        b (new-bus {:durable-append! (fn [m] (when (compare-and-set! first? true false) (deliver entered true) @release) (one m))
+                    :durable-append-batch! (fn [msgs] (run! one msgs) (throw (ex-info "acknowledgement lost" {})))})
+        msgs (mapv #(hash-map :id (random-uuid) :to :x :content %) (range 4))
+        errors (post-behind-a-held-commit! b entered release msgs)
+        log-ids (mapv :id (bus/log b))]
+    (is (every? nil? errors) "every post succeeds")
+    (is (= (set log-ids) @written) "every durable message is on the log")
+    (is (= (count log-ids) (count (set log-ids))) "once")))
+
+(deftest a-cancelled-poster-cannot-interrupt-the-commit
+  ;; A body's post waits for the committer; cancelling the body interrupts
+  ;; only its wait. Before, the poster's thread ran the commit, and the
+  ;; interrupt hit the store write after it had committed (review item 3).
+  (let [written (atom []) entered (promise) release (promise) first? (atom true)
+        write (fn [msgs]
+                (let [statuses (mapv (fn [m] (if (some #{(:id m)} @written)
+                                               :duplicate
+                                               (do (swap! written conj (:id m)) :inserted)))
+                                     msgs)]
+                  ;; written; the write returns only on `release`, and an
+                  ;; interrupt makes it throw (like an NIO channel)
+                  (when (compare-and-set! first? true false) (deliver entered true) @release)
+                  statuses))
+        b (new-bus {:durable-append! (fn [m] (first (write [m]))) :durable-append-batch! write})
+        body-id (random-uuid)
+        poster (binding [v2/*world* (:world b)]
+                 (v2/task (host/blocking (bus/post! b {:id body-id :to :x :content "body"}))))]
+    (is (true? (deref entered 2000 ::timeout)) "the body's post is being committed")
+    (let [others (mapv (fn [i] (future (try (bus/post! b {:id (random-uuid) :to :x :content i}) nil
+                                            (catch Throwable t t))))
+                       (range 4))]
+      (v2/cancel-task! poster)
+      (is (true? (v2/await-joined poster 2000 false)) "the cancelled poster stopped waiting")
+      (deliver release true)
+      (is (every? nil? (mapv #(deref % 5000 ::hung) others)) "the other posters succeed")
+      (let [log-ids (mapv :id (bus/log b))]
+        (is (= @written log-ids) "every durable message is on the log, in durable order")
+        (is (some #{body-id} log-ids) "the cancelled poster's message too")
+        (is (= (count log-ids) (count (set log-ids))) "once")))))

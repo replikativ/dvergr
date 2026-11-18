@@ -209,3 +209,38 @@
       (bus/post! b {:to :c :type :user/message :n 3})
       (is (wait-until #(= 3 (count (bus/log b))) 500))
       (is (= [1 nil 3] (mapv :n (bus/log b)))))))
+
+;; M6, Q3: an id is admitted once, with or without a store
+
+(deftest test-a-storeless-bus-appends-an-id-once
+  (let [b (new-bus)
+        m {:id (random-uuid) :to :x :content "once"}]
+    (bus/post! b m)
+    (bus/post! b (assoc m :content "again"))
+    (is (= ["once"] (mapv :content (bus/log b))) "the duplicate is acknowledged, not appended")))
+
+(deftest test-a-durable-bus-admits-an-id-once-message-shaped-or-not
+  (let [writes (atom [])
+        b (new-bus {:durable-append! (fn [m] (swap! writes conj (:id m)) :inserted)})
+        event {:id (random-uuid) :type :escalation/budget}]
+    (bus/post! b event)
+    (bus/post! b event)
+    (is (= [(:id event)] (mapv :id (bus/log b))))
+    (is (= [(:id event)] @writes) "the duplicate never reaches the store")))
+
+(deftest test-history-ids-are-on-the-log
+  (let [m {:id (random-uuid) :to :x :content "imported"}
+        b (bus/create-bus {:ctx (rctx/world) :history [m]})]
+    (bus/post! b m)
+    (bus/append-log! b [{:id (random-uuid) :content "absorbed"}])
+    (bus/post! b (assoc (second (bus/log b)) :content "re-posted"))
+    (is (= ["imported" "absorbed"] (mapv :content (bus/log b))))))
+
+(deftest test-a-failed-post-leaves-its-id-free
+  (let [fail? (atom true)
+        b (new-bus {:durable-append! (fn [_] (if @fail? :failed :inserted))})
+        m {:id (random-uuid) :to :x :content "retried"}]
+    (is (thrown? Exception (bus/post! b m)))
+    (reset! fail? false)
+    (bus/post! b m)
+    (is (= ["retried"] (mapv :content (bus/log b))) "the retry under the same id is admitted")))

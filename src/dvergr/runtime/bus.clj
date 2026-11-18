@@ -110,6 +110,13 @@
             ;; the batch being committed (taken from `pending`, not yet published):
             ;; with `pending`, every post admitted but not yet on the log
             committing
+            ;; whether a commit task for this bus is scheduled on the committer
+            ;; (`schedule-commit!`)
+            ^java.util.concurrent.atomic.AtomicBoolean commit-scheduled
+            ;; the ids admitted to this bus: on the log (history included),
+            ;; pending or being committed. A post whose id is here is a
+            ;; duplicate (M6), with or without a store
+            ids
             ;; memo of the walk from `root`: {:pos p :entries [...]}, starting
             ;; with `history`
             log-cache])
@@ -175,6 +182,8 @@
         history (vec history)
         b (->Bus ctx s root history durable-append! durable-append-batch!
                  (atom []) (java.util.concurrent.locks.ReentrantLock.) (atom [])
+                 (java.util.concurrent.atomic.AtomicBoolean. false)
+                 (atom (into #{} (keep :id) history))
                  (atom {:pos root :entries history}))]
     (when relay-to
       (start-relay! b relay-to (or relay-tag {})
@@ -190,13 +199,37 @@
   (cond-> msg
     (and (map? msg) (nil? (:id msg))) (assoc :id (random-uuid))))
 
+(defn- admit-id!
+  "Admit `msg`'s id (M6): true when it is new to the bus, false when the id
+   is already on the log, pending or being committed (a duplicate: it is
+   acknowledged and not appended again). A message without an id (not a
+   map) is always admitted."
+  [bus msg]
+  (if-let [id (when (map? msg) (:id msg))]
+    (let [[before _] (swap-vals! (:ids bus) conj id)]
+      (not (contains? before id)))
+    true))
+
+(defn- forget-id!
+  "A post that failed leaves no id behind: a retry under the same id is
+   admitted."
+  [bus msg]
+  (when-let [id (when (map? msg) (:id msg))]
+    (swap! (:ids bus) disj id))
+  nil)
+
 (defn- durable-statuses
   "Persist `msgs` in order: one write through `durable-append-batch!` when the
    bus has it; one status per message (nil without a durability hook). A
    failed batch is retried message by message, so one bad message fails
    only itself. A message the batch failed is retried only when no later one
    of the batch was written: retried after a later message, it would be
-   durable after it, out of post order; it fails instead."
+   durable after it, out of post order; it fails instead.
+
+   A batch that threw may have written some of its messages before it threw:
+   their retry reads them back as `:duplicate`. Admission keeps an id from
+   being admitted twice in this process, so such a duplicate was written by
+   this batch: its status is `::written` (published like an insert)."
   [bus msgs]
   (let [one (fn [m] (try (if-let [append! (:durable-append! bus)]
                            (append! m)
@@ -214,8 +247,9 @@
           (let [last-written (reduce-kv (fn [acc i s] (if (failed? s) acc i)) -1 statuses)]
             (into [] (map-indexed (fn [i [m s]] (if (and (failed? s) (> i last-written)) (one m) s)))
                   (map vector msgs statuses)))
-          ;; the batch threw: nothing of it is known written
-          (mapv one msgs)))
+          ;; the batch threw: nothing of it is known written, and what it did
+          ;; write comes back as a duplicate
+          (mapv #(let [s (one %)] (if (= :duplicate s) ::written s)) msgs)))
       (mapv one msgs))))
 
 (defn- publish!
@@ -236,7 +270,10 @@
 (defn- commit-pending!
   "Commit and publish every admitted post, in order, as one durable write;
    one committer at a time (a later batch waits for the earlier one, so
-   batches publish in post order)."
+   batches publish in post order). Runs only on the committer
+   (`schedule-commit!`), never on a poster's thread: a poster that is
+   cancelled (its thread interrupted) cannot interrupt a commit that also
+   carries other posters' messages."
   [bus]
   (let [^java.util.concurrent.locks.ReentrantLock lock (:commit-lock bus)]
     (.lock lock)
@@ -251,16 +288,18 @@
           (swap! (:pending bus) #(subvec % (count batch)))
           (try
             (let [msgs (mapv first batch)
-                  statuses (durable-statuses bus msgs)]
+                  statuses (durable-statuses bus msgs)
+                  fail! (fn [msg done error] (forget-id! bus msg) (deliver done error))]
               (doseq [[[msg done] status] (map vector batch statuses)]
                 (cond
-                  (instance? Throwable status) (deliver done status)
+                  (instance? Throwable status) (fail! msg done status)
                   (or (= :failed status) (false? status))
-                  (deliver done (ex-info "Durable bus append failed"
-                                         {:type :bus/durable-append-failed
-                                          :message-id (:id msg)}))
-                  ;; A duplicate immutable envelope was already made visible by
-                  ;; the post that won persistence: no repeated live effect.
+                  (fail! msg done (ex-info "Durable bus append failed"
+                                           {:type :bus/durable-append-failed
+                                            :message-id (:id msg)}))
+                  ;; Durable before this process admitted it (the id is in
+                  ;; the store from an earlier run): acknowledged, not
+                  ;; appended again (M6).
                   (= :duplicate status) (deliver done :duplicate)
                   :else (deliver done (try (publish! bus msg) :published
                                            (catch Throwable t t))))))
@@ -268,25 +307,63 @@
               (reset! (:committing bus) [])
               ;; every poster of the batch is answered, whatever failed above
               (doseq [[msg done] batch]
-                (deliver done (ex-info "Bus commit failed"
-                                       {:type :bus/commit-failed :message-id (:id msg)})))))))
+                (when (deliver done (ex-info "Bus commit failed"
+                                             {:type :bus/commit-failed :message-id (:id msg)}))
+                  (forget-id! bus msg)))))))
       (finally (.unlock lock)))))
+
+;; The committer: commits run on threads of their own, never on a poster's.
+;; Nothing cancels or interrupts them; each commit task ends when its bus has
+;; nothing pending.
+(defonce ^:private ^java.util.concurrent.ExecutorService committer
+  (java.util.concurrent.Executors/newThreadPerTaskExecutor
+   (-> (Thread/ofVirtual) (.name "dvergr-bus-commit-" 0) (.factory))))
+
+(defn- schedule-commit!
+  "Make sure a commit task runs for `bus` until nothing is pending: at most
+   one per bus (the commit lock orders batches anyway)."
+  [bus]
+  (let [^java.util.concurrent.atomic.AtomicBoolean scheduled (:commit-scheduled bus)]
+    (when (.compareAndSet scheduled false true)
+      (.execute committer
+                ^Runnable
+                (fn []
+                  (loop []
+                    (try (commit-pending! bus)
+                         (catch Throwable t
+                           (tel/log! {:level :error :id ::commit-failed
+                                      :data {:error (ex-message t)}})))
+                    (.set scheduled false)
+                    ;; a post admitted after the commit found nothing pending,
+                    ;; but before the flag was cleared, saw it set: take it
+                    (when (and (seq @(:pending bus)) (.compareAndSet scheduled false true))
+                      (recur)))))))
+  nil)
 
 (defn enqueue!
   "Admit `msg` (stamped with an :id) for the next group commit and return the
-   promise its outcome is delivered to. Admission order is post order. The
-   caller completes it with `await-post!`."
+   promise its outcome is delivered to. Admission order is post order. A
+   duplicate id (M6) is acknowledged at once (`:duplicate`). The caller
+   completes it with `await-post!`."
   [bus msg]
-  (let [done (promise)]
-    (swap! (:pending bus) conj [(stamp msg) done])
+  (let [done (promise)
+        msg (stamp msg)]
+    (if (admit-id! bus msg)
+      (swap! (:pending bus) conj [msg done])
+      (deliver done :duplicate))
     done))
 
 (defn enqueue-all!
   "Admit `msgs` for the next group commit as one step (no committer can take
-   part of them before the rest are admitted); their promises, in order."
+   part of them before the rest are admitted); their promises, in order. A
+   duplicate id is acknowledged at once, as for `enqueue!`."
   [bus msgs]
-  (let [entries (mapv (fn [m] [(stamp m) (promise)]) msgs)]
-    (swap! (:pending bus) into entries)
+  (let [entries (mapv (fn [m] [(stamp m) (promise)]) msgs)
+        admitted (filterv (fn [[m done]]
+                            (or (admit-id! bus m)
+                                (do (deliver done :duplicate) false)))
+                          entries)]
+    (swap! (:pending bus) into admitted)
     (mapv second entries)))
 
 (defn admitted
@@ -304,14 +381,12 @@
           (concat committing pending))))
 
 (defn await-post!
-  "Wait until the post behind `done` is durable and on the log (committing
-   the pending posts when no other poster is): throws when its durable
-   append failed."
+  "Wait until the post behind `done` is durable and on the log: throws when
+   its durable append failed. The commit runs on the committer; an
+   interrupted wait (a cancelled poster) stops waiting, while the commit
+   goes on for every poster of the batch."
   [bus done]
-  (loop []
-    (when-not (realized? done)
-      (commit-pending! bus)
-      (recur)))
+  (when-not (realized? done) (schedule-commit! bus))
   (let [outcome @done]
     (when (instance? Throwable outcome) (throw outcome))
     nil))
@@ -321,8 +396,13 @@
    failed): what a caller holding the Room's admission lock needs to see a
    Room with no post in flight."
   [bus]
-  (when (or (seq @(:pending bus)) (.isLocked ^java.util.concurrent.locks.ReentrantLock (:commit-lock bus)))
-    (commit-pending! bus))
+  ;; `pending` before `committing`, as in `admitted`
+  (let [pending @(:pending bus)
+        committing @(:committing bus)
+        dones (map second (concat committing pending))]
+    (when (seq dones)
+      (schedule-commit! bus)
+      (doseq [done dones] (deref done))))
   nil)
 
 (defn post!
@@ -331,7 +411,9 @@
    on the log.
 
    Every message is stamped with an `:id` (random-uuid) if it lacks one: every
-   reader sees the same envelope with the same id.
+   reader sees the same envelope with the same id. A post whose id the bus
+   has already admitted is a duplicate (M6): it returns at once and is not
+   appended again, with or without a store.
 
    Durability FIRST: for a room with a store the message is persisted before
    it is visible anywhere — a store failure fails the post loudly and nothing
@@ -342,7 +424,11 @@
   (if (or (:durable-append! bus) (:durable-append-batch! bus))
     (await-post! bus (enqueue! bus msg))
     ;; Nothing to make durable: on the log at once, without the commit lock.
-    (publish! bus (stamp msg))))
+    (let [msg (stamp msg)]
+      (when (admit-id! bus msg)
+        (try (publish! bus msg)
+             (catch Throwable t (forget-id! bus msg) (throw t))))
+      nil)))
 
 (defn post-many!
   "Post a sequence of messages in order."
@@ -354,10 +440,12 @@
   "Append entries to the bus's log as HISTORY (merge-as-history: the parent
    absorbs a fork's exchange into its record without re-firing live
    readers). Entries are marked via metadata (invisible to log readers); no
-   view, relay or fold delivers them. The carry for a branchless
-   (`:isolation :none`) fork on merge; fork settlement proper is port step 5."
+   view, relay or fold delivers them. Their ids count as on the log (M6). The
+   carry for a branchless (`:isolation :none`) fork on merge; fork
+   settlement proper is port step 5."
   [bus entries]
   (doseq [e entries]
+    (when-let [id (when (map? e) (:id e))] (swap! (:ids bus) conj id))
     (publish! bus (if (instance? clojure.lang.IObj e)
                     (vary-meta e assoc ::history true)
                     e)))
