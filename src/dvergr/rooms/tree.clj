@@ -98,12 +98,12 @@
   "Read the room registry + agent registry, return a fresh tree value.
    Pure — no signal write.
 
-   The internal discourse ROOT room (stashed at [:dvergr/discourse-root]) is
+   The internal discourse ROOT room (`rreg/discourse-root`) is
    system plumbing — it holds the :_system reply-drain and is the base every
    agent joins for dispatch, not a place you'd chat. Filter it out so the tree
    shows real rooms (Boardroom, DMs, project rooms, forks), never the root."
   []
-  (let [root-id (some-> (ec/get-state [:dvergr/discourse-root]) :id)
+  (let [root-id (some-> (rreg/discourse-root) :id)
         nodes  (into []
                      (comp (remove #(= root-id (:id %)))
                            (map normalize-room))

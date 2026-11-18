@@ -1,6 +1,5 @@
 (ns dvergr.runtime.peer-bus
-  "Daemon-wide pub/sub bus — one per JVM, lives on the base execution
-   context. Every per-room bus (and every fork bus) is created with
+  "Daemon-wide pub/sub bus — one per JVM, in a host slot (`create!`). Every per-room bus (and every fork bus) is created with
    `:relay-to <peer-bus>` so messages mirror up automatically, tagged
    with `:dvergr/origin <room-id>` + `:dvergr/scope :room | :fork`.
 
@@ -20,41 +19,35 @@
    Matches the replikativ/kabel peer-bus idiom: a `:type`-keyed
    `bus-in`/`bus-out` pair carrying every event on the machine,
    subscribers filter."
-  (:require [dvergr.runtime.bus :as bus]
-            [org.replikativ.spindel.engine.core :as ec]))
-
-;; ============================================================================
-;; State location
-;; ============================================================================
-
-(def ^:private peer-bus-path
-  "Slot on the base execution context where the peer-bus lives. A child
-   ctx (forked) inherits this slot via CoW so the same peer-bus is
-   reachable from anywhere in the daemon."
-  [:dvergr/peer-bus])
+  (:require [dvergr.runtime.bus :as bus]))
 
 ;; ============================================================================
 ;; Construction + lookup
 ;; ============================================================================
 
+;; The daemon's peer-bus: a host object, so it lives in this host slot, never
+;; in a world's state (which forks by value).
+(defonce ^:private peer (atom nil))
+
 (defn create!
-  "Create a peer-bus on `base-ctx` and stash it at `[:dvergr/peer-bus]`.
-   Returns the bus. Called by daemon init; idempotent — re-creating
-   would orphan existing subscribers, so we no-op if one's already
-   there."
+  "Create the peer-bus on `base-ctx` and register it in the host slot.
+   Returns the bus. Called by daemon init; idempotent — re-creating would
+   orphan existing subscribers, so we no-op if one's already there."
   [base-ctx]
-  (binding [ec/*execution-context* base-ctx]
-    (or (ec/get-state peer-bus-path)
-        (let [b (bus/create-bus {:ctx base-ctx})]
-          (ec/swap-state! peer-bus-path (fn [x] (or x b)))
-          (ec/get-state peer-bus-path)))))
+  (or @peer
+      (let [b (bus/create-bus {:ctx base-ctx})]
+        (swap! peer #(or % b)))))
+
+(defn release!
+  "Forget the peer-bus (daemon stop): later rooms relay nowhere."
+  []
+  (reset! peer nil)
+  nil)
 
 (defn current
-  "Return the peer-bus visible from the current execution context, or
-   nil if none registered. Resolves through ctx fork inheritance: a
-   forked ctx sees its parent's peer-bus."
+  "Return the daemon's peer-bus, or nil if none registered."
   []
-  (ec/get-state peer-bus-path))
+  @peer)
 
 ;; ============================================================================
 ;; Post / subscribe
@@ -83,12 +76,12 @@
   ([topic]
    (if-let [b (current)]
      (bus/subscribe! b topic)
-     (throw (ex-info "dvergr.runtime.peer-bus: no peer-bus registered in current ctx"
+     (throw (ex-info "dvergr.runtime.peer-bus: no peer-bus registered"
                      {:topic topic}))))
   ([topic buffer]
    (if-let [b (current)]
      (bus/subscribe! b topic buffer)
-     (throw (ex-info "dvergr.runtime.peer-bus: no peer-bus registered in current ctx"
+     (throw (ex-info "dvergr.runtime.peer-bus: no peer-bus registered"
                      {:topic topic})))))
 
 (defn log

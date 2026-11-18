@@ -32,6 +32,20 @@
 
 (defn- transition-key [room-id] room-id)
 
+;; The daemon's root discourse Room (a host object, like every Room).
+(defonce ^:private discourse-root* (atom nil))
+
+(defn set-discourse-root!
+  "Name the daemon's root discourse Room (nil on stop)."
+  [room]
+  (reset! discourse-root* room)
+  nil)
+
+(defn discourse-root
+  "The daemon's root discourse Room, or nil."
+  []
+  @discourse-root*)
+
 (defn- reserve-transition! [room-id operation]
   (let [key (transition-key room-id)
         token (random-uuid)]

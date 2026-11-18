@@ -335,7 +335,7 @@
         root-fn     (fn []
                       (binding [rtc/*execution-context* (selected-ctx)]
                         (view (or (rreg-lookup* :daemon)
-                                  (rtc/get-state [:dvergr/discourse-root])))))]
+                                  ((requiring-resolve 'dvergr.room.registry/discourse-root))))))]
     (doc/with-docs
       (through-boundary
        effects

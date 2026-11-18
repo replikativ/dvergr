@@ -299,7 +299,7 @@
    bus if not — keeps tests / library use happy without daemon
    bootstrap."
   [ctx room-id scope & [{:keys [durable-append! durable-append-batch!]}]]
-  (let [peer (binding [ec/*execution-context* ctx] (peer-bus/current))]
+  (let [peer (peer-bus/current)]
     (bus/create-bus
      (cond-> {:ctx ctx}
        durable-append! (assoc :durable-append! durable-append!)

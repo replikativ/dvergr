@@ -61,6 +61,7 @@
             [dvergr.security.allowlist :as allowlist]
             [dvergr.rooms :as rooms]
             [dvergr.room.registry :as rreg]
+            [dvergr.runtime.peer-bus :as peer-bus]
             [dvergr.discourse.definitions :as defs]
             ;; Intakes now live as sandbox SOURCE (resources/sandbox stdlib (cloned from ../dvergr-sandbox)/intake/*),
             ;; loaded via the workspace :load-fn — no native intake requires here.
@@ -71,7 +72,6 @@
             [org.replikativ.spindel.engine.core :as rtc]
             [org.replikativ.spindel.engine.context :as ctx]
             [org.replikativ.spindel.yggdrasil :as ygg]
-            [org.replikativ.spindel.distributed.core :as sdist]
             [org.replikativ.spindel.core :as sp :refer [spin await]]
             [org.replikativ.spindel.spin.combinators :as comb]
             [clojure.string :as str]
@@ -182,8 +182,7 @@
       ;; future Room constructor). Cross-cutting subscribers — TUI
       ;; pending-review badge, audit, oversight agents — tap one
       ;; place instead of N rooms.
-      (require 'dvergr.runtime.peer-bus)
-      ((resolve 'dvergr.runtime.peer-bus/create!) base-ctx)
+      (peer-bus/create! base-ctx)
       (tel/log! {:id :daemon/peer-bus-registered}
                 "Registered daemon peer-bus")
       base-ctx)))
@@ -858,15 +857,9 @@
         status-a       (atom :starting)
         daemon         (->Daemon config exec-ctx discourse-room
                                  nil nil status-a)]
-    (binding [rtc/*execution-context* exec-ctx]
-      ;; Stash the root discourse-room on ctx state so the SCI sandbox
-      ;; (and any other consumer) can reach it without a Daemon handle.
-      ;; Same pattern as peer-bus.
-      (rtc/swap-state! [:dvergr/discourse-root]
-                       (constantly discourse-room)))
-
-    ;; Register execution context for distributed addressing
-    (sdist/register-context! :default exec-ctx)
+    ;; Name the root discourse-room in the host registry so the SCI sandbox
+    ;; (and any other consumer) can reach it without a Daemon handle.
+    (rreg/set-discourse-root! discourse-room)
 
     ;; Install the allowlist policy from config on EVERY start — users and strict
     ;; flag, empty list included — so a restart never keeps a previous start's
@@ -1158,7 +1151,7 @@
    1. Stop the system watcher
    2. Leave all participants from the discourse room
    3. Disconnect channels, close sessions
-   4. Unregister execution context"
+   4. Clear the host slots (root discourse room, peer-bus)"
   [daemon]
   (tel/log! {:id :daemon/stopping} "Stopping daemon")
   (reset! (:status daemon) :stopping)
@@ -1203,7 +1196,8 @@
   ;; alive until ALL canonical Rooms have drained; failures retain stores/ctxs.
   (let [shutdown (d/close-registered-rooms! (:execution-ctx daemon))]
     (room-context/clear-all!)
-    (sdist/unregister-context! :default)
+    (rreg/set-discourse-root! nil)
+    (peer-bus/release!)
     (binding [rtc/*execution-context* (:execution-ctx daemon)]
       (srooms/release-room-stores!))
     (d/close-shutdown-contexts! shutdown))
@@ -1215,14 +1209,15 @@
 
 (defn abort-start!
   "Undo what a `start!` that threw had begun, with no daemon to `stop!`: the
-   GC loop, the default context's registration, the root discourse room (its
-   context's drain), the room contexts and their stores. Best-effort; for a
+   GC loop, the host slots (root discourse room, peer-bus), the root discourse
+   room (its context's drain), the room contexts and their stores. Best-effort; for a
    host that retries in the same process (`runner/open-home!`)."
   []
   (stop-gc-loop!)
   (srooms/enable-storage-gc! false)
   (try (mail/stop-sync!) (catch Throwable _ nil))
-  (try (sdist/unregister-context! :default) (catch Throwable _ nil))
+  (rreg/set-discourse-root! nil)
+  (peer-bus/release!)
   (if-let [room @starting-room]
     (let [shutdown (d/close-registered-rooms! (:ctx room))]
       (room-context/clear-all!)
