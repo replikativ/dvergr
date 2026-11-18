@@ -1,45 +1,37 @@
 (ns dvergr.rooms.scheduler
   "Per-room reactive scheduler — RF5.
 
-   Each room runs ONE scheduler spin that `track`s the daemon clock
-   (`dvergr.runtime.clock`) and, on every minute boundary, fires the room's due
-   schedules by posting their task into the room's own bus (addressed to an
-   agent). A scheduled task is therefore an ordinary inbound room message
-   (`:source :scheduler`) — it flows through the same persistence listener,
-   message-signal fold, and turn handler as any human/agent message, and the
-   agent runs it in its per-[room,agent] ctx/sandbox.
+   Each room runs ONE scheduler task in its own world, reading the room's
+   clock (`dvergr.runtime.clock`: minute ticks appended by a sleep task in the
+   room's scope). On every tick it fires the room's due schedules by posting
+   their task into the room's own bus (addressed to an agent). A scheduled
+   task is therefore an ordinary inbound room message (`:source :scheduler`)
+   — it flows through the same persistence, message-signal fold, and turn
+   handler as any human/agent message, and the agent runs it in its
+   per-[room,agent] ctx/sandbox.
 
-   This mirrors `dvergr.rooms.messages`: a daemon-global room→handle map, the
-   spin created on a register hook + dropped on an unregister hook, spawned on
-   the ROOT ctx so it sees the (root-anchored) clock. Schedules live in the
-   room's OWN msgs store (`:schedule/*`, transparent attrs), so they fork/merge
-   with the room and drop when it's deleted. Inherited definitions in forks
-   are inert: neither registration nor direct firing attaches them to real
-   time. Explicit simulation scheduling is a separate capability, not implied
-   by copying a room. The due-check is one indexed query
-   on the materialized `:schedule/next-fire`.
-
-   Teardown: spindel `track` has no disposal handle, so a torn-down room's spin
-   keeps tracking but no-ops via its `:running?` flag (cleared on unregister).
-   A negligible lingering no-op per deleted/discarded room until restart."
+   The scheduler and its clock are created on the register hook, in the
+   room's scope: they end when the room closes (no flag, no lingering spin).
+   Schedules live in the room's OWN msgs store (`:schedule/*`, transparent
+   attrs), so they fork/merge with the room and drop when it's deleted.
+   Inherited definitions in forks are inert: neither registration nor direct
+   firing attaches them to real time. Explicit simulation scheduling is a
+   separate capability, not implied by copying a room. The due-check is one
+   indexed query on the materialized `:schedule/next-fire`."
   (:require [dvergr.runtime.threads :as threads]
             [datahike.api :as dh]
             [dvergr.agent.room-context :as room-context]
             [dvergr.chat.context :as chat-context]
             [dvergr.discourse :as disc]
             [dvergr.runtime.clock :as clock]
-            [dvergr.runtime.ctx :as rctx]
             [dvergr.room.registry :as rreg]
             [dvergr.sandbox :as sandbox]
             [dvergr.scheduler.cron :as cron]
-            [org.replikativ.spindel.core :as sp]
-            [org.replikativ.spindel.spin.cps :refer [spin]]
-            [org.replikativ.spindel.effects.track :refer [track]]
-            [org.replikativ.spindel.incremental.interval :as iv]
-            [org.replikativ.spindel.engine.core :as ec]
+            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.v2.combinators :as vc]
             [taoensso.telemere :as tel]))
 
-;; room-id → handle atom {:running? bool}
+;; room-id → {:clock Clock :task scheduler-task}
 (defonce ^:private room-schedulers (atom {}))
 
 (defn- room-conn
@@ -149,36 +141,50 @@
   (reset! suspended (boolean on?)))
 
 (defn start-room-scheduler!
-  "Spawn the room's scheduler spin (idempotent). Tracks the clock; fires due
-   schedules each minute. Created on the ROOT ctx (clock visibility). None
-   while `suspend!`ed or for a fork/Run world. The canonical :forked-from
-   marker exists before register hooks, unlike the later :run-world? tag."
+  "Start the room's scheduler (idempotent): a clock and a task in the room's
+   scope that fires the due schedules on every tick. None while `suspend!`ed
+   or for a fork/Run world. The canonical :forked-from marker exists before
+   register hooks, unlike the later :run-world? tag."
   [room]
   (when-not (or (not (wall-clock-room? room)) @suspended (get @room-schedulers (:id room)))
-    (let [handle (atom {:running? true})]
-      (swap! room-schedulers assoc (:id room) handle)
-      (binding [ec/*execution-context* (rctx/root-ctx (:ctx room))]
-        (sp/spawn!
-         (spin
-            ;; Re-runs on every clock change. The whole body is error-isolated
-            ;; (a throw must NOT kill the reactive subscription — same hazard the
-            ;; message fold guards against).
-          (let [now (iv/get-new (track (clock/clock-signal)))]
-            (when (:running? @handle)
-              (try (fire-due! room now)
-                   (catch Throwable t
-                     (tel/log! {:level :warn :id :scheduler/tick-error
-                                :data {:room (:slug room) :error (.getMessage t)}}
-                               "Scheduler tick failed"))))
-            :tick)))))
-    :started))
+    (let [c (clock/start! (:ctx room) #(disc/spawn-in! room %))
+          start (:start c)
+          task (disc/spawn-in!
+                room
+                #(v2/task
+                  (loop [p start]
+                    (when-let [[now nx] (v2/await p)]
+                      ;; fire-due! blocks (store reads, posts): off the world.
+                      ;; Error-isolated: a failed tick never stops the scheduler.
+                      (v2/await
+                       (vc/blocking
+                        (fn []
+                          (try (fire-due! room now)
+                               (catch Throwable t
+                                 (tel/log! {:level :warn :id :scheduler/tick-error
+                                            :data {:room (:slug room) :error (.getMessage t)}}
+                                           "Scheduler tick failed"))))))
+                      (recur nx)))))]
+      (swap! room-schedulers assoc (:id room) {:clock c :task task})
+      :started)))
+
+(defn tick!
+  "Tick `room-id`'s scheduler clock at `now` (a `java.util.Date`, default the
+   current minute): its due schedules fire as on a minute boundary. For tests
+   and manual nudges. nil when the room has no scheduler."
+  ([room-id] (tick! room-id (clock/minute-now)))
+  ([room-id now]
+   (when-let [{c :clock} (get @room-schedulers room-id)]
+     (clock/set-now! c now))))
 
 (defn stop-room-scheduler!
-  "Stop a room's scheduler (the spin no-ops on its next tick)."
+  "Stop a room's scheduler and its clock (their tasks are cancelled; a closed
+   room's world has already joined them)."
   [room-id]
-  (when-let [handle (get @room-schedulers room-id)]
-    (swap! handle assoc :running? false)
-    (swap! room-schedulers dissoc room-id))
+  (when-let [{:keys [clock task]} (get @room-schedulers room-id)]
+    (swap! room-schedulers dissoc room-id)
+    (doseq [h [task (:ticker clock)]]
+      (try (v2/cancel-task! h) (catch Throwable _ nil))))
   nil)
 
 ;; Establish the scheduler at room registration (alongside the message fold) and

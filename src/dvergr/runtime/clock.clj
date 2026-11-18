@@ -1,88 +1,56 @@
 (ns dvergr.runtime.clock
-  "The daemon's single reactive clock — the ONE timer that drives all
-   time-based reactivity (per-room schedulers, future time-driven views).
+  "A room's clock: the wall-clock minute, as ticks on a stream in the room's
+   world, appended by a sleep task in the room's scope.
 
-   Time is the external-world boundary, so it lives in exactly one signal
-   advanced by exactly one heartbeat; everything else `track`s it and reacts.
-   This replaces N independent `comb/sleep` loops (one per schedule) with a
-   single source of time-impurity.
-
-   The signal holds the current wall-clock minute as a `java.util.Date`
-   truncated to :00 seconds, so its value changes once per minute — trackers
-   (e.g. `dvergr.rooms.scheduler`) re-run on the minute boundary, not on every
-   internal tick. Minute resolution is the right granularity for agent cron
-   (\"every day at 09:00\", \"every 15 min\"); these fire LLM turns, not μs jobs.
-
-   The signal is Tier-1 shared state (see `dvergr.runtime.ctx`): created on the
-   ROOT ctx so every per-room scheduler spin (also rooted) sees it. Reads fall
-   through child→parent, so a forked room's scheduler still tracks the one clock."
-  (:refer-clojure :exclude [await])
-  (:require [dvergr.runtime.ctx :as rctx]
-            [org.replikativ.spindel.signal :as sig]
-            [org.replikativ.spindel.core :as sp :refer [spin await]]
-            [org.replikativ.spindel.spin.combinators :as comb]
-            [org.replikativ.spindel.engine.core :as ec]))
+   Time is the external-world boundary. Each room that needs it (the room
+   scheduler, `dvergr.rooms.scheduler`) gets its own clock: no global clock
+   pushes into rooms, and a room's clock ends with the room (its ticker is a
+   task the room's close joins). A tick is the current instant truncated to
+   the minute, appended on each minute boundary; a reader at a position sees
+   every tick after it. Minute resolution is the right granularity for agent
+   cron (\"every day at 09:00\", \"every 15 min\"): these fire LLM turns, not
+   μs jobs."
+  (:require [org.replikativ.spindel.v2.core :as v2]))
 
 (def ^:private tick-ms 60000)
 
 (defn minute-now
   "The current instant truncated to the minute (seconds/millis zeroed)."
   ^java.util.Date []
-  (java.util.Date. (* 60000 (quot (System/currentTimeMillis) 60000))))
+  (java.util.Date. (* tick-ms (quot (System/currentTimeMillis) tick-ms))))
 
-;; {:signal SignalRef :running? bool}. The SignalRef survives stop!/start!, but
-;; its value lives in the root ctx it is read on: a new daemon root reads the
-;; value it was created with until its heartbeat's first tick.
-(defonce ^:private clock-state (atom {:signal nil :running? false}))
+(defn- ms-to-next-minute []
+  (- tick-ms (mod (System/currentTimeMillis) tick-ms)))
 
-(defn clock-signal
-  "The daemon clock signal — a `java.util.Date` at minute resolution. Created
-   lazily on the root ctx on first use; one per process. `track` it inside a
-   spin to react each minute. Requires a bound execution context (to anchor at
-   root on first creation)."
-  []
-  (or (:signal @clock-state)
-      (binding [ec/*execution-context* (rctx/current-root)]
-        (let [s (sig/signal (minute-now))]
-          (swap! clock-state assoc :signal s)
-          s))))
+;; ticks: the tick stream; start: a position before the first tick; ticker:
+;; the sleep task appending them
+(defrecord Clock [ticks start ticker])
+
+(defmethod print-method Clock [_ ^java.io.Writer w]
+  (.write w "#Clock{}"))
 
 (defn start!
-  "Start the single heartbeat that advances the clock once per minute.
-   Idempotent. Must be called with a (root) execution context bound."
-  []
-  (when-not (:running? @clock-state)
-    (let [s (clock-signal)]
-      (swap! clock-state assoc :running? true)
-      (binding [ec/*execution-context* (rctx/current-root)]
-        (sp/spawn!
-         (spin
-            ;; Error-isolated, long-lived: sleep → advance → repeat while running.
-            ;; Exits cleanly on the next wake after `stop!`.
-          (loop []
-            (await (comb/sleep tick-ms))
-            (when (:running? @clock-state)
-              (try (reset! s (minute-now)) (catch Throwable _ nil))
-              (recur)))))))
-    :started))
-
-(defn stop!
-  "Stop the heartbeat (the loop exits on its next wake). Keeps the signal."
-  []
-  (swap! clock-state assoc :running? false)
-  :stopped)
-
-(defn tick!
-  "Advance the clock to the current minute immediately. For tests / manual
-   nudges; the heartbeat does this once a minute on its own."
-  []
-  (binding [ec/*execution-context* (rctx/current-root)]
-    (reset! (clock-signal) (minute-now)))
-  nil)
+  "A clock in world `w`: a tick stream and a ticker task that sleeps to each
+   minute boundary and appends the minute. `spawn` runs a task-creating
+   function in the room's scope (`dvergr.discourse/spawn-in!`). Host only."
+  [w spawn]
+  (let [ticks (v2/stream w)
+        start (v2/position ticks)
+        ticker (spawn #(v2/task
+                        (loop []
+                          (v2/sleep (ms-to-next-minute))
+                          (v2/append! ticks (minute-now))
+                          (recur))))]
+    (->Clock ticks start ticker)))
 
 (defn set-now!
-  "Force the clock to a specific `java.util.Date` (tests: drive the due-check to
-   an arbitrary minute without waiting). Returns the value set."
-  [^java.util.Date d]
-  (binding [ec/*execution-context* (rctx/current-root)]
-    (reset! (clock-signal) d)))
+  "Append a tick for `d` (a `java.util.Date`) now, ahead of the ticker: tests
+   and manual nudges drive the due-check to an arbitrary minute. Host only."
+  [clock ^java.util.Date d]
+  (v2/append! (:ticks clock) d)
+  d)
+
+(defn tick!
+  "Append a tick for the current minute now. Host only."
+  [clock]
+  (set-now! clock (minute-now)))

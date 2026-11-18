@@ -4,28 +4,26 @@
    ledger entry, a merge's collapse).
 
    The store is the room's boundary to the outside world, so this is a signal:
-   views of the room's facts are spins that `track` it and re-read the store —
-   progress, the Run tree, a dashboard — and so are consumers outside the FRP
-   world (MCP resource notifications, the simmis relay) through `watch!`. The
-   feed says only that something changed; what changed is always read from the
-   facts, so a view is a function of the store and never of the events.
+   views of the room's facts are computations that `track` it and re-read the
+   store — progress, the Run tree, a dashboard — and consumers outside the
+   room's world (MCP resource notifications, the simmis relay) hear of it
+   through `watch!`, a host `observe!`. The feed says only that something
+   changed; what changed is always read from the facts, so a view is a
+   function of the store and never of the events.
 
-   Like the room message signal (`dvergr.rooms.messages`) it lives in the root
-   context, is created when the room registers and dropped when it goes."
+   Like the room message signal (`dvergr.rooms.messages`) it lives in the
+   room's world: created when the room registers, gone when the room closes.
+   The store's listener (host code, on the committing thread) bumps it with
+   `send-world!`."
   (:require [dvergr.runtime.threads :as threads]
             [dvergr.room.registry :as rreg]
             [dvergr.room.store :as store]
-            [dvergr.runtime.ctx :as rctx]
-            [org.replikativ.spindel.core :as sp]
-            [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.incremental.interval :as iv]
-            [org.replikativ.spindel.signal :as sig]
-            [org.replikativ.spindel.spin.cps :refer [spin]]
-            [org.replikativ.spindel.effects.track :refer [track]]
+            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.v2.combinators :as vc]
             [taoensso.telemere :as tel]))
 
-;; room-id -> {:signal SignalRef :store store :key listener-key :ctx root-ctx
-;;             :watchers {key {:running? atom}}}
+;; room-id -> {:signal handle :store store :key listener-key
+;;             :watchers {key {:running? atom :unobserve fn}}}
 (defonce ^:private feeds (atom {}))
 
 (defn- feed-key [room-id] [::facts room-id])
@@ -38,21 +36,20 @@
   (or (:signal (get @feeds (:id room)))
       (let [st (:store room)]
         (when (satisfies? store/PFactFeed st)
-          (let [ctx (rctx/root-ctx (:ctx room))
-                signal (binding [ec/*execution-context* ctx] (sig/signal {:version 0}))
+          (let [w (:ctx room)
+                signal (v2/signal w {:version 0})
                 k (feed-key (:id room))
                 [old _] (swap-vals! feeds (fn [m]
                                             (if (get m (:id room))
                                               m
                                               (assoc m (:id room) {:signal signal :store st
-                                                                   :key k :ctx ctx :watchers {}}))))]
+                                                                   :key k :watchers {}}))))]
             (if-let [existing (get old (:id room))]
               (:signal existing)
               (do (store/-listen! st k
                                   (fn []
                                     (try
-                                      (binding [ec/*execution-context* ctx]
-                                        (swap! signal update :version inc))
+                                      (v2/send-world! w #(swap! signal update :version inc))
                                       (catch Throwable t
                                         (tel/log! {:level :warn :id ::bump-failed
                                                    :data {:room (:id room) :error (ex-message t)}}
@@ -60,28 +57,32 @@
                   signal)))))))
 
 (defn view
-  "A Spin of `(f room)`, re-run after every durable change of `room`: a view of
-   its facts (for example `(view room experiment/progress)`). Track it from
-   another spin, or deref it at a boundary for the current value."
+  "A computation of `(f room)` in the room's world, re-run after every
+   durable change of `room`: a view of its facts (for example
+   `(view room experiment/progress)`). `f` reads the store, off the world.
+   Track or await it from a body of the room's world, or read it from the
+   host with `v2/value` / `v2/observe!`."
   [room f]
   (when-let [signal (facts-signal room)]
-    (binding [ec/*execution-context* (rctx/root-ctx (:ctx room))]
-      (spin
-       (iv/get-new (track signal))
-       (f room)))))
+    (binding [v2/*world* (:ctx room)]
+      (v2/spin
+       (v2/track signal)
+       (v2/await (vc/blocking (fn [] (f room))))))))
 
 (defn watch!
   "Call `(f)` after durable changes of `room`, at most every `min-interval-ms`
    (a change inside the interval is reported at its end, so the last one is
-   never lost). For consumers outside spins: MCP notifications, relays.
-   `unwatch!` with `key` stops it. Watching again under a `key` that is still
-   watched starts a second watcher and leaves the first running (only the new
-   one can be unwatched): unwatch first."
+   never lost). For consumers outside the room's world: MCP notifications,
+   relays (a host `observe!` of the feed). `unwatch!` with `key` stops it.
+   Watching again under a `key` that is still watched starts a second watcher
+   and leaves the first running (only the new one can be unwatched): unwatch
+   first."
   [room key f & {:keys [min-interval-ms] :or {min-interval-ms 250}}]
   (when-let [signal (facts-signal room)]
     (let [running? (atom true)
           pending? (atom false)
           last-at (atom 0)
+          subscribed-at (atom nil)
           fire! (fn fire! []
                   (when @running?
                     (let [wait (- (+ @last-at min-interval-ms) (System/currentTimeMillis))]
@@ -91,29 +92,33 @@
                                           (reset! pending? false)
                                           (fire!)))
                         (do (reset! last-at (System/currentTimeMillis))
-                            ;; Off the drain: a slow consumer must not hold it.
+                            ;; Off the world's callback: a slow consumer must not hold it.
                             (threads/future
                               (try (f)
                                    (catch Throwable t
                                      (tel/log! {:level :warn :id ::watcher-failed
                                                 :data {:room (:id room) :error (ex-message t)}}
-                                               "Room facts watcher failed")))))))))]
-      (swap! feeds assoc-in [(:id room) :watchers key] {:running? running?})
-      (binding [ec/*execution-context* (rctx/root-ctx (:ctx room))]
-        (let [subscribed-at (:version @signal)]
-          (sp/spawn!
-           (spin
-            (let [{:keys [version]} (iv/get-new (track signal))]
-              ;; The first run is the subscription itself, not a change.
-              (when (and @running? (> version subscribed-at)) (fire!))
-              :watched)))))
+                                               "Room facts watcher failed")))))))))
+          unobserve (v2/observe! signal
+                                 (fn [v err?]
+                                   (when-not err?
+                                     (let [version (:version v)]
+                                       ;; The first delivery is the subscription itself, not a change.
+                                       (if (nil? @subscribed-at)
+                                         (reset! subscribed-at version)
+                                         (when (> version @subscribed-at) (fire!)))))))]
+      (swap! feeds assoc-in [(:id room) :watchers key] {:running? running? :unobserve unobserve})
       key)))
+
+(defn- stop-watcher! [{:keys [running? unobserve]}]
+  (reset! running? false)
+  (try (unobserve) (catch Throwable _ nil)))
 
 (defn unwatch!
   "Stop the watcher `key` of `room-id`."
   [room-id key]
-  (when-let [{:keys [running?]} (get-in @feeds [room-id :watchers key])]
-    (reset! running? false)
+  (when-let [w (get-in @feeds [room-id :watchers key])]
+    (stop-watcher! w)
     (swap! feeds update-in [room-id :watchers] dissoc key))
   nil)
 
@@ -121,7 +126,7 @@
   "Stop `room-id`'s feed: its store listener and every watcher."
   [room-id]
   (when-let [{:keys [store key watchers]} (get @feeds room-id)]
-    (doseq [[_ {:keys [running?]}] watchers] (reset! running? false))
+    (doseq [[_ w] watchers] (stop-watcher! w))
     (try (store/-unlisten! store key) (catch Throwable _ nil))
     (swap! feeds dissoc room-id))
   nil)

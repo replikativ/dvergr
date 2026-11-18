@@ -1,20 +1,17 @@
 (ns dvergr.rooms.scheduler-test
   "Per-room reactive scheduler: the cron entity↔spec adapters, a deterministic
-   fire-due! check, and the full reactive path (clock tick → scheduler spin →
-   task posted into the room)."
+   fire-due! check, and the full reactive path (clock tick → scheduler task →
+   task posted into the room), all in the room's own world."
   (:require [clojure.test :refer [deftest is testing]]
             [datahike.api :as dh]
             [dvergr.chat.schema :as cschema]
             [dvergr.scheduler.schema :as sched-schema]
             [dvergr.scheduler.cron :as cron]
             [dvergr.rooms.scheduler :as rsched]
-            [dvergr.rooms.messages :as rmsg]
-            [dvergr.runtime.clock :as clock]
             [dvergr.discourse :as d]
             [dvergr.room.store.datahike :as store-dh]
-            [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.engine.context :as ctx]
-            [org.replikativ.spindel.engine.impl.simple :as engine]))
+            [dvergr.runtime.ctx :as rctx]
+            [org.replikativ.spindel.v2.core :as v2]))
 
 ;; =============================================================================
 ;; cron entity ↔ spec adapters (pure)
@@ -49,9 +46,10 @@
 ;; =============================================================================
 
 (defn- datahike-room
-  "A room backed by a fresh in-memory datahike store carrying the chat +
-   schedule schema and a seeded room row. Returns [room conn cfg]."
-  [ctx slug]
+  "A room in a world of its own, backed by a fresh in-memory datahike store
+   carrying the chat + schedule schema and a seeded room row. Returns [room
+   conn cfg]."
+  [slug]
   (let [cfg  {:store {:backend :memory :id (random-uuid)} :schema-flexibility :write}
         _    (dh/create-database cfg)
         conn (dh/connect cfg)]
@@ -60,8 +58,13 @@
     (dh/transact conn [(merge (cschema/create-chat-entity
                                {:id (random-uuid) :title slug})
                               {:room/slug slug :room/type :internal})])
-    [(d/make-room {:id (keyword slug) :slug slug :ctx ctx :store (store-dh/make conn)})
+    [(d/make-room {:id (keyword slug) :slug slug :ctx (rctx/world) :store (store-dh/make conn)})
      conn cfg]))
+
+(defn- close! [room conn cfg]
+  (is (nil? (d/close-room! room)))
+  (dh/release conn)
+  (dh/delete-database cfg))
 
 (defn- add-schedule! [conn m]
   (dh/transact conn [(merge {:schedule/id (random-uuid)
@@ -70,6 +73,14 @@
 
 (defn- the-schedule [conn]
   (dh/q '[:find (pull ?s [*]) . :where [?s :schedule/id _]] @conn))
+
+(defn- contents [room] (set (map :content (d/messages room {:limit 50}))))
+
+(defn- eventually [pred ms]
+  (let [deadline (+ (System/currentTimeMillis) ms)]
+    (loop [] (cond (pred) true
+                   (< (System/currentTimeMillis) deadline) (do (Thread/sleep 10) (recur))
+                   :else false))))
 
 (deftest forked-schedule-definitions-are-inert-before-any-io
   (doseq [marker [{:forked-from :parent} {:forked-from nil} {:run-world? true}]]
@@ -80,104 +91,83 @@
              (is (not (contains? @@#'rsched/room-schedulers (:id room)))))))))
 
 (deftest marked-room-retains-due-prompt-and-code-rows-unchanged
-  (let [c (ctx/create-execution-context)]
-    (binding [ec/*execution-context* c]
-      (let [[room conn cfg] (datahike-room c "sched-inert")]
-        (try
-          (rsched/stop-room-scheduler! (:id room))
-          (swap! (:meta room) assoc :forked-from :parent)
-          (doseq [task [{:schedule/task "MUST NOT POST"} {:schedule/code "(throw (Exception.))"}]]
-            (add-schedule! conn (merge {:schedule/agent-id :var :schedule/kind :interval
-                                        :schedule/interval-ms 60000 :schedule/next-fire (java.util.Date. 0)} task)))
-          (let [before @conn]
-            (rsched/fire-due! room (java.util.Date.))
-            (is (= before @conn))
-            (is (empty? (d/messages room {:limit 50}))))
-          (finally
-            (rsched/stop-room-scheduler! (:id room))
-            (rmsg/drop-room! (:id room))
-            (dh/release conn) (dh/delete-database cfg)))))))
+  (let [[room conn cfg] (datahike-room "sched-inert")]
+    (try
+      (rsched/stop-room-scheduler! (:id room))
+      (swap! (:meta room) assoc :forked-from :parent)
+      (doseq [task [{:schedule/task "MUST NOT POST"} {:schedule/code "(throw (Exception.))"}]]
+        (add-schedule! conn (merge {:schedule/agent-id :var :schedule/kind :interval
+                                    :schedule/interval-ms 60000 :schedule/next-fire (java.util.Date. 0)} task)))
+      (let [before @conn]
+        (rsched/fire-due! room (java.util.Date.))
+        (is (= before @conn))
+        (is (empty? (d/messages room {:limit 50}))))
+      (finally (close! room conn cfg)))))
 
 (deftest nested-room-is-not-necessarily-a-fork
   (is (#'rsched/wall-clock-room? {:parent-id :parent :meta (atom {})})))
 
 (deftest actual-forks-register-without-wall-clock-handles
-  (let [c (ctx/create-execution-context)]
-    (binding [ec/*execution-context* c]
-      (let [[room conn cfg] (datahike-room c "sched-fork-registration")]
+  ;; `:none` forks (`:ctx` forks are port step 5's)
+  (let [[room conn cfg] (datahike-room "sched-fork-registration")]
+    (try
+      (let [fork (d/fork-room room {:isolation :none :clone-participants? false})]
         (try
-          (doseq [isolation [:none :ctx]]
-            (let [fork (d/fork-room room {:isolation isolation :clone-participants? false})]
-              (try
-                (is (contains? @(:meta fork) :forked-from))
-                (is (not (:run-world? @(:meta fork))) "registration happens before the Run-world tag")
-                (is (not (contains? @@#'rsched/room-schedulers (:id fork))))
-                (is (nil? (rsched/start-room-scheduler! fork)))
-                (finally (d/discard fork)))))
-          (finally
-            (rsched/stop-room-scheduler! (:id room))
-            (rmsg/drop-room! (:id room))
-            (dh/release conn) (dh/delete-database cfg)))))))
+          (is (contains? @(:meta fork) :forked-from))
+          (is (not (:run-world? @(:meta fork))) "registration happens before the Run-world tag")
+          (is (not (contains? @@#'rsched/room-schedulers (:id fork))))
+          (is (nil? (rsched/start-room-scheduler! fork)))
+          (finally (d/discard fork))))
+      (finally (close! room conn cfg)))))
 
 (deftest fire-due!-posts-task-and-advances-row
-  (let [c (ctx/create-execution-context)]
-    (binding [ec/*execution-context* c]
-      (let [[room conn cfg] (datahike-room c "sched-fire")]
-        (try
-          (add-schedule! conn {:schedule/agent-id :var :schedule/task "PING"
-                               :schedule/kind :interval :schedule/interval-ms 600000
-                               :schedule/next-fire (java.util.Date. 0)})  ; already due
-          (engine/await-drain-complete! c :timeout-ms 100)
-          (rsched/fire-due! room (java.util.Date.))
-          (engine/await-drain-complete! c :timeout-ms 300)
-          (let [msgs (mapv :content (d/messages room {:limit 50}))
-                row  (the-schedule conn)]
-            (is (some #{"PING"} msgs) "scheduled task posted into the room")
-            (is (some? (:schedule/last-run row)) "last-run stamped")
-            (is (> (.getTime ^java.util.Date (:schedule/next-fire row)) 0)
-                "next-fire advanced off the epoch"))
-          (finally
-            (rsched/stop-room-scheduler! (:id room))
-            (rmsg/drop-room! (:id room))
-            (dh/release conn) (dh/delete-database cfg)))))))
+  (let [[room conn cfg] (datahike-room "sched-fire")]
+    (try
+      (add-schedule! conn {:schedule/agent-id :var :schedule/task "PING"
+                           :schedule/kind :interval :schedule/interval-ms 600000
+                           :schedule/next-fire (java.util.Date. 0)})  ; already due
+      (rsched/fire-due! room (java.util.Date.))
+      (is (eventually #(contains? (contents room) "PING") 1000) "scheduled task posted into the room")
+      (let [row (the-schedule conn)]
+        (is (some? (:schedule/last-run row)) "last-run stamped")
+        (is (> (.getTime ^java.util.Date (:schedule/next-fire row)) 0)
+            "next-fire advanced off the epoch"))
+      (finally (close! room conn cfg)))))
 
 (deftest not-yet-due-does-not-fire
-  (let [c (ctx/create-execution-context)]
-    (binding [ec/*execution-context* c]
-      (let [[room conn cfg] (datahike-room c "sched-future")]
-        (try
-          (add-schedule! conn {:schedule/agent-id :var :schedule/task "LATER"
-                               :schedule/kind :interval :schedule/interval-ms 600000
-                               :schedule/next-fire (java.util.Date. (+ (System/currentTimeMillis) 3600000))})
-          (engine/await-drain-complete! c :timeout-ms 100)
-          (rsched/fire-due! room (java.util.Date.))
-          (engine/await-drain-complete! c :timeout-ms 200)
-          (is (not (some #{"LATER"} (mapv :content (d/messages room {:limit 50}))))
-              "a not-yet-due schedule does not fire")
-          (finally
-            (rsched/stop-room-scheduler! (:id room))
-            (rmsg/drop-room! (:id room))
-            (dh/release conn) (dh/delete-database cfg)))))))
+  (let [[room conn cfg] (datahike-room "sched-future")]
+    (try
+      (add-schedule! conn {:schedule/agent-id :var :schedule/task "LATER"
+                           :schedule/kind :interval :schedule/interval-ms 600000
+                           :schedule/next-fire (java.util.Date. (+ (System/currentTimeMillis) 3600000))})
+      (rsched/fire-due! room (java.util.Date.))
+      (Thread/sleep 200)
+      (is (not (contains? (contents room) "LATER")) "a not-yet-due schedule does not fire")
+      (finally (close! room conn cfg)))))
 
 (deftest clock-tick-fires-due-schedule
-  (testing "the reactive path: make-room auto-starts the scheduler spin; a clock
-            advance re-runs it and fires the due schedule"
-    (let [c (ctx/create-execution-context)]
-      ;; fresh clock per test (defonce singleton would otherwise pin a prior ctx)
-      (reset! @#'clock/clock-state {:signal nil :running? false})
-      (binding [ec/*execution-context* c]
-        (let [[room conn cfg] (datahike-room c "sched-tick")]
-          (try
-            (add-schedule! conn {:schedule/agent-id :var :schedule/task "TICKED"
-                                 :schedule/kind :interval :schedule/interval-ms 600000
-                                 :schedule/next-fire (java.util.Date. 0)})
-            (engine/await-drain-complete! c :timeout-ms 150)
-            ;; advance the clock an hour ⇒ signal changes ⇒ scheduler spin re-runs
-            (clock/set-now! (java.util.Date. (+ (System/currentTimeMillis) 3600000)))
-            (engine/await-drain-complete! c :timeout-ms 500)
-            (is (some #{"TICKED"} (mapv :content (d/messages room {:limit 50})))
-                "clock tick fired the due schedule into the room")
-            (finally
-              (rsched/stop-room-scheduler! (:id room))
-              (rmsg/drop-room! (:id room))
-              (dh/release conn) (dh/delete-database cfg))))))))
+  (testing "the reactive path: make-room starts the room's scheduler and clock in
+            its world; a tick of the room's clock fires the due schedule"
+    (let [[room conn cfg] (datahike-room "sched-tick")]
+      (try
+        (is (contains? @@#'rsched/room-schedulers (:id room)) "registration started the scheduler")
+        (add-schedule! conn {:schedule/agent-id :var :schedule/task "TICKED"
+                             :schedule/kind :interval :schedule/interval-ms 600000
+                             :schedule/next-fire (java.util.Date. 0)})
+        ;; advance the room's clock an hour ⇒ the scheduler task fires
+        (rsched/tick! (:id room) (java.util.Date. (+ (System/currentTimeMillis) 3600000)))
+        (is (eventually #(contains? (contents room) "TICKED") 2000)
+            "clock tick fired the due schedule into the room")
+        (is (eventually #(some? (:schedule/last-run (the-schedule conn))) 2000)
+            "and advanced its row")
+        (finally (close! room conn cfg))))))
+
+(deftest the-scheduler-and-its-clock-end-with-the-room
+  (let [[room conn cfg] (datahike-room "sched-close")
+        {:keys [task clock]} (get @@#'rsched/room-schedulers (:id room))]
+    (is (some? task))
+    (close! room conn cfg)
+    (is (v2/complete? (:ctx room)) "the room's world joined its scheduler and ticker")
+    (is (true? (v2/await-joined task 0 false)))
+    (is (true? (v2/await-joined (:ticker clock) 0 false)))
+    (is (not (contains? @@#'rsched/room-schedulers (:id room))))))
