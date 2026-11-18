@@ -38,6 +38,7 @@
             [org.replikativ.spindel.yggdrasil :as ygg]
             [org.replikativ.spindel.yggdrasil.construction :as construction]
             [dvergr.runtime.bus :as bus]
+            [dvergr.runtime.host :as host]
             [dvergr.substrate.geschichte :as geschichte]
             [dvergr.runtime.peer-bus :as peer-bus]
             [dvergr.runtime.preparation :as preparation]
@@ -268,7 +269,7 @@
    `v2/blocking`. Must be lexical inside the body. Returns the posted
    message."
   [room msg]
-  `(v2/await (vc/blocking (fn [] (post! ~room ~msg)))))
+  `(host/blocking (post! ~room ~msg)))
 
 (defn room-target
   "The canonical addressing target for user input into `room`, derived from
@@ -700,7 +701,7 @@
                  reply-spec (:reply outcome)
                  error (:error outcome)]
              (when reply-spec
-               (try (v2/await (vc/blocking #(emit-reply! room p reply-spec parent-message)))
+               (try (host/blocking (emit-reply! room p reply-spec parent-message))
                     (catch Throwable t
                       (tel/log! {:level :error :id ::emit-reply-error
                                  :data {:participant (:id p) :error (.getMessage t)}}
@@ -713,7 +714,7 @@
                             (spin-cancellation? error) :abandoned
                             :else :handler-failed)]
                (when (seq (:pending @(:obligations p)))
-                 (v2/await (vc/blocking #(settle-obligations! p reason error)))))
+                 (host/blocking (settle-obligations! p reason error))))
              (recur nx))))))))
 
 (defn conversation-id
@@ -767,7 +768,7 @@
                   #(v2/task
                     (loop [pos (:position sub)]
                       (when-let [[msg nx] (v2/await pos)]
-                        (v2/await (vc/blocking (fn [] (run-listener-callback! room lifecycle f msg))))
+                        (host/blocking (run-listener-callback! room lifecycle f msg))
                         (recur nx)))))
         _ (vc/spawn! listener
                      {:on-error
@@ -1088,42 +1089,55 @@
   (swap! (:topics p) disj topic)
   nil)
 
+(defn- cancel-participant!
+  "Remove participant `participant-id` from the room's routing table, cancel
+   its task and close its inbox, without waiting. Returns the participant
+   (nil when it is not joined, or is another incarnation)."
+  [room participant-id expected-incarnation]
+  (when-let [p (locking (:meta room)
+                 (let [current (get @(:participants room) participant-id)]
+                   (when (or (nil? expected-incarnation)
+                             (= expected-incarnation (:participant/incarnation current)))
+                     current)))]
+    ;; Close the handler slot first. A concurrent participant slice can install
+    ;; a handler only via CAS from nil, so no new handler escapes this boundary.
+    (locking (:meta room)
+      (when-let [active (:active p)]
+        (reset! active ::participant-closed)))
+    (preparation/cancel-participant! room p)
+    (cancel-task! (:process p))
+    ;; The cancelled handler cannot settle what it owes; the participant does.
+    (settle-obligations! p :abandoned nil true)
+    (some-> (:topics p) (reset! #{}))
+    (some-> (:arbitration p) (reset! {}))
+    (swap! (:participants room)
+           #(if (and (= (:participant/incarnation p)
+                        (:participant/incarnation (get % participant-id)))
+                     (identical? (:active p) (:active (get % participant-id))))
+              (dissoc % participant-id) %))
+    p))
+
 (defn leave
   "Remove participant from room's routing table, cancel its task and close
-   its inbox. The task's cancellation cancels the handler it awaits (a task it
-   owns, or a computation only it demands); a completion racing in after
-   leave runs nothing after its await point. Calling leave repeatedly is
-   safe."
+   its inbox, then join the task: leave returns once the participant, its
+   handler and the host work they ran (`blocking`) have exited (K3). The
+   task's cancellation cancels the handler it awaits (a task it owns, or a
+   computation only it demands); a completion racing in after leave runs
+   nothing after its await point. Calling leave repeatedly is safe. Host
+   only."
   ([room participant-id] (leave room participant-id nil))
   ([room participant-id expected-incarnation]
-   (when-let [p (locking (:meta room)
-                  (let [current (get @(:participants room) participant-id)]
-                    (when (or (nil? expected-incarnation)
-                              (= expected-incarnation (:participant/incarnation current)))
-                      current)))]
-     ;; Close the handler slot first. A concurrent participant slice can install
-     ;; a handler only via CAS from nil, so no new handler escapes this boundary.
-     (locking (:meta room)
-       (when-let [active (:active p)]
-         (reset! active ::participant-closed)))
-     (preparation/cancel-participant! room p)
-     (cancel-task! (:process p))
-     ;; The cancelled handler cannot settle what it owes; the participant does.
-     (settle-obligations! p :abandoned nil true)
-     (some-> (:topics p) (reset! #{}))
-     (some-> (:arbitration p) (reset! {}))
-     (swap! (:participants room)
-            #(if (and (= (:participant/incarnation p)
-                         (:participant/incarnation (get % participant-id)))
-                      (identical? (:active p) (:active (get % participant-id))))
-               (dissoc % participant-id) %)))
+   (host/refuse-in-body! "leave" {:room-id (:id room) :participant participant-id})
+   (when-let [proc (:process (cancel-participant! room participant-id expected-incarnation))]
+     (v2/await-joined proc))
    nil))
 
 (defn- leave-all!
-  "Cancel and remove every participant currently registered in `room`."
+  "Cancel and remove every participant currently registered in `room`,
+   without waiting: the room's close joins them with its world (or owner)."
   [room]
   (doseq [participant-id (keys @(:participants room))]
-    (leave room participant-id))
+    (cancel-participant! room participant-id nil))
   nil)
 
 (defn- fork-room?
@@ -1421,7 +1435,7 @@
   [room target-id msg-spec]
   (v2/spin
    (let [asker-id (keyword (str "ask-" (random-uuid)))
-         asker-sub (v2/await (vc/blocking #(register-asker! room asker-id)))]
+         asker-sub (host/blocking (register-asker! room asker-id))]
      ;; try/finally so the stub is reclaimed on BOTH a normal reply AND
      ;; cancellation (a race loser, a timeout): cancellation unwinds the run
      ;; suspended at the await through the finally.
@@ -2924,16 +2938,14 @@
   ;; (participant cloning) and `f`'s host waits block, so they run off the
   ;; world (`v2/blocking`). Each evaluation owns its native extent.
   (v2/spin
-   (v2/await
-    (vc/blocking
+   (host/blocking
+    ;; Resolve only on the native bridge: program depends on discourse.
+    ((requiring-resolve 'dvergr.agent.program/on-worker!)
+     room nil
      (fn []
-       ;; Resolve only on the native bridge: program depends on discourse.
-       ((requiring-resolve 'dvergr.agent.program/on-worker!)
-        room nil
-        (fn []
-          (let [fork (fork-room room)]
-            (try (binding [v2/*world* (:ctx fork)] (f fork))
-                 (finally (discard fork)))))))))))
+       (let [fork (fork-room room)]
+         (try (binding [v2/*world* (:ctx fork)] (f fork))
+              (finally (discard fork)))))))))
 
 (defn simulate-reply
   "Fork the room, ask `other-id` a hypothetical message, capture their reply,

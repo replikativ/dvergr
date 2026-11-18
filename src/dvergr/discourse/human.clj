@@ -42,7 +42,7 @@
   (:require [dvergr.discourse :as d]
             [dvergr.participant.context :as pctx]
             [org.replikativ.spindel.v2.core :as v2]
-            [org.replikativ.spindel.v2.combinators :as vc]))
+            [dvergr.runtime.host :as host]))
 
 (defn human-participant
   "Construct a discourse `Participant` representing a human.
@@ -79,16 +79,14 @@
     :on-message
     (fn [_p msg]
       (v2/task
-       (v2/await
-        (vc/blocking
-         (fn []
-           (try (on-receive msg)
-                (catch Throwable _ nil))
-           ;; Mirror the inbox into the participant-context's memory so
-           ;; the human's history is uniformly forkable with LLM agents'.
-           (when participant-context
-             (try (pctx/append-memory! participant-context msg)
-                  (catch Throwable _ nil))))))
+       (host/blocking
+        (try (on-receive msg)
+             (catch Throwable _ nil))
+        ;; Mirror the inbox into the participant-context's memory so
+        ;; the human's history is uniformly forkable with LLM agents'.
+        (when participant-context
+          (try (pctx/append-memory! participant-context msg)
+               (catch Throwable _ nil))))
        nil))
     :factory
     (fn [new-ctx]

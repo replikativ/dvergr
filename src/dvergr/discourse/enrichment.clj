@@ -16,7 +16,7 @@
   (:require [clojure.string :as str]
             [dvergr.discourse :as d]
             [org.replikativ.spindel.v2.core :as v2]
-            [org.replikativ.spindel.v2.combinators :as vc]))
+            [dvergr.runtime.host :as host]))
 
 ;; ============================================================================
 ;; Helpers
@@ -93,7 +93,7 @@
         (let [reply (v2/await (orig pp env))]
           (if (and reply (silent-reply? (:content reply)))
             ;; settling the obligation is host work (a durable Run write)
-            (v2/await (vc/blocking #(d/withhold-reply! pp reply :silent)))
+            (host/blocking (d/withhold-reply! pp reply :silent))
             reply))))
      with-silence)))
 

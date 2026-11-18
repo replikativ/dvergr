@@ -39,7 +39,7 @@
             [clojure.string :as str]
             [taoensso.telemere :as tel]
             [org.replikativ.spindel.v2.core :as v2]
-            [org.replikativ.spindel.v2.combinators :as vc]))
+            [dvergr.runtime.host :as host]))
 
 (defn make-adapter
   "Build an adapter from injected transport fns.
@@ -130,7 +130,7 @@
          (when relay?
            (if ex
              (.submit ex ^Runnable send!)
-             (v2/await (vc/blocking send!))))
+             (host/blocking (send!))))
          nil)))
     :factory (fn [_ctx] (egress-participant adapter chat-id actor-id))}))
 

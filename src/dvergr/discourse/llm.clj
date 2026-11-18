@@ -44,7 +44,7 @@
             [clojure.string :as str]
             [org.replikativ.spindel.engine.core :as ec]
             [org.replikativ.spindel.v2.core :as v2]
-            [org.replikativ.spindel.v2.combinators :as vc]
+            [dvergr.runtime.host :as host]
             [dvergr.discourse :as d]
             [dvergr.discourse.attention :as attention]
             [dvergr.discourse.enrichment :as enr]
@@ -90,14 +90,6 @@
       (assoc spec :provider provider)
       spec)))
 
-(defmacro ^:private host
-  "Host work from a handler body (store writes, chat-ctx reads, Room posts,
-   Run bookkeeping): it may block or take dvergr locks, so it runs off the
-   world through `v2/blocking`. Lexical inside the body; its value is the
-   body's."
-  [& body]
-  `(v2/await (vc/blocking (fn [] ~@body))))
-
 (defn- prepare-participant
   "One owned native preparation, admitted before dispatch and awaited reactively.
    The preparation scope is `dvergr.agent.program`'s (port step 4): its
@@ -108,7 +100,7 @@
          consumed? (atom false)
          room (:room participant)
          lease (when room
-                 (host
+                 (host/blocking
                   (preparation/admit!
                    room participant
                    {:cancel! #(program/cancel-preparation! scope)
@@ -117,10 +109,10 @@
                     :finished? #(program/preparation-finished? scope)})))]
      (let [result
            (try
-             (let [worker (host (program/start-preparation!
+             (let [worker (host/blocking (program/start-preparation!
                                  scope #(construct lease (partial program/register-preparation-cleanup! scope))))
                    prepared (v2/await (program/preparation-result worker))
-                   result (host
+                   result (host/blocking
                            (if lease
                              (preparation/with-current!
                                lease #(program/with-preparation-decision! scope (fn [] (publish prepared))))
@@ -585,7 +577,7 @@
                ;; --- directive: extend the dollar budget ---
                ;; Bumps :total on the chat-ctx budget signal.
                    :directive/raise-budget
-                   (do (host (apply-raise-budget! chat-ctx msg)) nil)
+                   (do (host/blocking (apply-raise-budget! chat-ctx msg)) nil)
 
                ;; --- directive: hard cancel current + future generations ---
                    :directive/cancel
@@ -597,21 +589,21 @@
 
                ;; --- directive: inject a system message into chat-ctx ---
                    :directive/system-message
-                   (do (host (apply-system-message! chat-ctx msg)) nil)
+                   (do (host/blocking (apply-system-message! chat-ctx msg)) nil)
 
                ;; --- probe: read-only inspection of memory ---
                    :probe/memory
-                   (host (probe-memory-reply chat-ctx msg))
+                   (host/blocking (probe-memory-reply chat-ctx msg))
 
                ;; --- default: user/agent content → run generation ---
-                   (let [posted   (atom (host (turn/tool-activity-count chat-ctx)))
+                   (let [posted   (atom (host/blocking (turn/tool-activity-count chat-ctx)))
                          pending-safe-inclusions (atom [])
                          pending-quiescent-inclusions (atom [])
                      ;; Normalize once: name→tool-def map (also the execute-side
                      ;; authoritative allowlist below).
                          tool-map (:tool-map runtime)
                          tool-ctx (:tool-ctx runtime)
-                         run-ref           (when room (host (run/start! room id msg chat-ctx)))
+                         run-ref           (when room (host/blocking (run/start! room id msg chat-ctx)))
                          run-id            (:run/id run-ref)
                          ;; This handler's run was cancelled (the participant
                          ;; left): the in-flight call stops at its next poll.
@@ -663,7 +655,7 @@
                                                           :control-room room
                                                           :actor id)
                                              run-id (assoc :run-id run-id))
-                         turn-opts (host
+                         turn-opts (host/blocking
                                     {:tools            tools
                                      :tool-ctx         tool-ctx
                                 ;; SSE-abort predicate (Esc-cancel flips status).
@@ -697,7 +689,7 @@
                      ;; runs (the store-seeded prior reply, or nil) — the exit
                      ;; path uses it to tell a genuinely NEW reply from stale
                      ;; seeded history.
-                         pre-turn-last-asst (host (last-assistant-message chat-ctx))
+                         pre-turn-last-asst (host/blocking (last-assistant-message chat-ctx))
                      ;; Inbound admission: ROOM path append-inbound! (deduped
                      ;; against the durable seed by msg id, decorated with author
                      ;; + time); room-less adds directly to the fallback ctx.
@@ -730,7 +722,7 @@
                  ;; The just-arrived user message (and any message that STEERS a
                  ;; running turn, below) folds in via fold-inbound! from the let.
                      (try
-                       (host
+                       (host/blocking
                         ;; A queued enqueue is only durably applied once its
                         ;; successor Run exists. Until this handler starts, the
                         ;; message waits at its inbox position and the ready
@@ -787,11 +779,11 @@
                  ;; compaction is already in flight. The next turn picks up
                  ;; the compacted chat-ctx state once it lands.
                        (loop [turn 0]
-                         (if (or @cancelled? (host (run/cancel-requested? run-id)))
+                         (if (or @cancelled? (host/blocking (run/cancel-requested? run-id)))
                            nil
                            (do
                              (when race-compaction?
-                               (host
+                               (host/blocking
                                 (when (or (nil? @compaction-h)
                                           (some-> ^java.util.concurrent.Future @compaction-h
                                                   .isDone))
@@ -809,7 +801,7 @@
                                    ;; the restart admits the new snapshot. `/model`
                                    ;; remains the room-local model override.
                                    admitted-spec
-                                   (host
+                                   (host/blocking
                                     (let [room-model-override
                                           (when room
                                             (commands/model-override (:id room) id))]
@@ -860,18 +852,18 @@
                                                  (case (:type m)
                                                    :directive/raise-budget
                                                    (do (d/consume! p m)
-                                                       (host (apply-raise-budget! chat-ctx m))
+                                                       (host/blocking (apply-raise-budget! chat-ctx m))
                                                        (recur nx))
 
                                                    :directive/system-message
                                                    (do (d/consume! p m)
-                                                       (host (apply-system-message! chat-ctx m))
+                                                       (host/blocking (apply-system-message! chat-ctx m))
                                                        (recur nx))
 
                                                    :probe/memory
                                                    (do (d/consume! p m)
                                                        (when room
-                                                         (let [probe (host (probe-memory-reply chat-ctx m))]
+                                                         (let [probe (host/blocking (probe-memory-reply chat-ctx m))]
                                                            (d/post room (assoc probe :from id))))
                                                        (recur nx))
 
@@ -890,7 +882,7 @@
                                                  ;; content at the thread-aware attention
                                                  ;; boundary.
                                                    (let [arbitration
-                                                         (host (classify-attention!
+                                                         (host/blocking (classify-attention!
                                                                 {:attention-policy attention-policy
                                                                  :active msg :incoming m
                                                                  :participant p :room room :agent id
@@ -913,7 +905,7 @@
                          ;; Mirror this turn's tool calls into the room as 🔧
                          ;; play-by-play rows (same as daemon agents).
                                (when room
-                                 (host (turn/post-turn-activity! room id chat-ctx posted run-id msg)))
+                                 (host/blocking (turn/post-turn-activity! room id chat-ctx posted run-id msg)))
                                (if (not= :llm-done (:tag decision))
                                ;; Preempted: cancel the in-flight call through
                                ;; the SAME path as Esc (status :cancelled → the
@@ -925,9 +917,9 @@
                                ;; future-cancel — so history is coherent before
                                ;; the next step.
                                  (do
-                                   (host (cc/set-status! chat-ctx :cancelled))
+                                   (host/blocking (cc/set-status! chat-ctx :cancelled))
                                    (v2/await (:done h))
-                                   (host
+                                   (host/blocking
                                     (cc/set-status! chat-ctx :active)
                                    ;; `:next-safe-boundary` is reached when the
                                    ;; provider call settles. Admit all earlier
@@ -940,7 +932,7 @@
                                      (let [{:keys [control plan decision-id]
                                             attention-decision :decision} decision
                                            incoming (:msg decision)]
-                                       (host
+                                       (host/blocking
                                         (when (and (= :include (:memory attention-decision))
                                                    (not= :now (:at attention-decision)))
                                           (fold-inbound! incoming))
@@ -952,7 +944,7 @@
                                          :cancel (do (reset! policy-cancelled? true) nil)))))
                                  (let [result (:result decision)]
                                    (cond
-                                     (or @cancelled? (host (run/cancel-requested? run-id))) nil
+                                     (or @cancelled? (host/blocking (run/cancel-requested? run-id))) nil
 
                                      (gen/error-result? result)
                                      (do (reset! errored (:dvergr.discourse.generation/error result)) nil)
@@ -970,9 +962,9 @@
                                ;; raises the room budget and speaks; the next turn
                                ;; re-enters with the chat-ctx seeded from the store.
                                ;; The durable room log IS the continuation.
-                                     (host (cc/budget-exceeded? chat-ctx))
+                                     (host/blocking (cc/budget-exceeded? chat-ctx))
                                      (do
-                                       (host
+                                       (host/blocking
                                         (when room
                                           (let [b (cc/get-budget chat-ctx)
                                                 used  (/ (:used b) (double acct/MICRODOLLARS-PER-DOLLAR))
@@ -987,14 +979,14 @@
                                              ;; Provider/tool `:continue` is the
                                              ;; next safe integration boundary,
                                              ;; not the end of the whole Run.
-                                             (host (drain-inclusions! pending-safe-inclusions))
+                                             (host/blocking (drain-inclusions! pending-safe-inclusions))
                                              (recur (inc turn))))))))))
 
                      ;; Resolve the final safe boundary, then quiescence. Keeping
                      ;; these queues distinct makes `:quiescent` strictly later
                      ;; than provider/tool continuation boundaries. Then the
-                     ;; reply (host work: chat-ctx reads, error rows).
-                       (host
+                     ;; reply (host/blocking work: chat-ctx reads, error rows).
+                       (host/blocking
                         (drain-inclusions! pending-safe-inclusions)
                         (drain-inclusions! pending-quiescent-inclusions)
                         (final-reply!

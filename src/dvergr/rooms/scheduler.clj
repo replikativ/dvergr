@@ -28,7 +28,7 @@
             [dvergr.sandbox :as sandbox]
             [dvergr.scheduler.cron :as cron]
             [org.replikativ.spindel.v2.core :as v2]
-            [org.replikativ.spindel.v2.combinators :as vc]
+            [dvergr.runtime.host :as host]
             [taoensso.telemere :as tel]))
 
 ;; room-id → {:clock Clock :task scheduler-task}
@@ -156,14 +156,12 @@
                     (when-let [[now nx] (v2/await p)]
                       ;; fire-due! blocks (store reads, posts): off the world.
                       ;; Error-isolated: a failed tick never stops the scheduler.
-                      (v2/await
-                       (vc/blocking
-                        (fn []
-                          (try (fire-due! room now)
-                               (catch Throwable t
-                                 (tel/log! {:level :warn :id :scheduler/tick-error
-                                            :data {:room (:slug room) :error (.getMessage t)}}
-                                           "Scheduler tick failed"))))))
+                      (host/blocking
+                       (try (fire-due! room now)
+                            (catch Throwable t
+                              (tel/log! {:level :warn :id :scheduler/tick-error
+                                         :data {:room (:slug room) :error (.getMessage t)}}
+                                        "Scheduler tick failed"))))
                       (recur nx)))))]
       (swap! room-schedulers assoc (:id room) {:clock c :task task})
       :started)))

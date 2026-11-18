@@ -9,6 +9,7 @@
             [dvergr.room.registry :as registry]
             [dvergr.room.store.memory :as memory]
             [dvergr.runtime.ctx :as rctx]
+            [dvergr.runtime.host :as host]
             [dvergr.runtime.room-scope :as room-scope]
             [org.replikativ.spindel.v2.core :as v2]
             [org.replikativ.spindel.v2.combinators :as vc])
@@ -164,6 +165,67 @@
          (while (and (zero? (replies parent)) (< (System/currentTimeMillis) deadline))
            (Thread/sleep 10)))
        (is (= 1 (replies parent)) "the parent's participant still answers")))))
+
+;; K3: host work a body runs (`blocking`, the `offload` effect) is a resource
+;; of its task, so closing a `:none` fork (cancel + join of its owner) waits
+;; for it; with the engine's `blocking` computation the owner reported joined
+;; while the work still ran (review item 1).
+(deftest closing-a-none-fork-joins-its-reply-blocked-in-host-work
+  (fixture
+   (fn [make!]
+     (let [parent (make! (keyword (str "parent-" (random-uuid))))
+           fork (discourse/fork-room parent {:isolation :none})
+           gate (CountDownLatch. 1) entered (promise) interrupted (promise) exited (promise)
+           prober (discourse/participant
+                   {:id :prober
+                    :on-message
+                    (fn [p _]
+                      ;; the reply's emission callback is host work that
+                      ;; ignores interruption
+                      (let [token (discourse/reply-obligation!
+                                   p {:on-emitted (fn [_]
+                                                    (deliver entered true)
+                                                    (try (await-uninterruptibly! gate interrupted)
+                                                         (finally (deliver exited true))))})]
+                        (v2/task (discourse/carry-obligation {:content "r"} token))))})]
+       (discourse/join fork prober)
+       (discourse/post! fork (discourse/message :human :prober "x" nil))
+       (is (true? (deref entered 3000 ::timeout)))
+       (testing "while the work runs the close is stuck"
+         (let [result (discourse/close-room! fork {:deadline-ms 200})]
+           (is (= :stuck (:status result)))
+           (is (= :fork-owner-running (get-in result [:open :world])))
+           (is (true? (deref interrupted 1000 ::timeout)) "it was asked to stop")
+           (is (not (realized? exited)))
+           (is (not (room-scope/joined? (:scope fork))))))
+       (testing "a close returns only after the work exited"
+         (future (Thread/sleep 300) (.countDown gate))
+         (is (nil? (discourse/close-room! fork {:deadline-ms 5000})))
+         (is (realized? exited) "the host work exited before the close returned")
+         (is (room-scope/joined? (:scope fork))))
+       (is (not (v2/complete? (:ctx parent))) "the parent runs on")))))
+
+(deftest leave-joins-the-host-work-it-cancels
+  (fixture
+   (fn [make!]
+     (let [room (make! (keyword (str "leave-" (random-uuid))))
+           gate (CountDownLatch. 1) entered (promise) interrupted (promise) exited (promise)
+           joined (discourse/join
+                   room (discourse/participant
+                         {:id :worker
+                          :on-message (fn [_ _]
+                                        (v2/task
+                                         (host/blocking
+                                          (deliver entered true)
+                                          (try (await-uninterruptibly! gate interrupted)
+                                               (finally (deliver exited true))))))}))]
+       (discourse/post! room (discourse/message :human :worker "work" nil))
+       (is (true? (deref entered 3000 ::timeout)))
+       (future (Thread/sleep 300) (.countDown gate))
+       (is (nil? (discourse/leave room :worker)))
+       (is (true? (deref interrupted 0 ::not-interrupted)) "the work was interrupted")
+       (is (realized? exited) "leave returned after the work exited")
+       (is (true? (v2/await-joined (:process joined) 0 false)) "the participant is joined")))))
 
 ;; ---------------------------------------------------------------------------
 ;; The registry slot: exactly the registered incarnation

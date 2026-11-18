@@ -292,6 +292,7 @@
           (is (empty? @(:topics joined)) "the inbox reads no topic")
           (is (not (identical? active @(:active joined))))
           (is (cancelled-task? (:process joined)) "the process is cancelled")
+          (is (true? (v2/await-joined (:process joined) 0 false)) "leave returned after it joined")
           (is (cancelled-task? active) "so is the handler it owned")
           (is (nil? (d/leave room :worker)) "leave is idempotent"))
         (finally

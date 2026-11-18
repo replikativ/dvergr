@@ -19,7 +19,7 @@
             [dvergr.room.registry :as rreg]
             [dvergr.room.store :as store]
             [org.replikativ.spindel.v2.core :as v2]
-            [org.replikativ.spindel.v2.combinators :as vc]
+            [dvergr.runtime.host :as host]
             [taoensso.telemere :as tel]))
 
 ;; room-id -> {:signal handle :store store :key listener-key
@@ -67,7 +67,7 @@
     (binding [v2/*world* (:ctx room)]
       (v2/spin
        (v2/track signal)
-       (v2/await (vc/blocking (fn [] (f room))))))))
+       (host/blocking (f room))))))
 
 (defn watch!
   "Call `(f)` after durable changes of `room`, at most every `min-interval-ms`
