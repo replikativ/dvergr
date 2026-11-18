@@ -74,7 +74,7 @@
                                           [(run-of room :by-leave) [:cancelled :participant-left]]
                                           [(run-of room :by-close) [:cancelled :cancel-requested]]
                                           [(:id job) [:cancelled nil]]]))
-                         by-room)]
+                               by-room)]
             (testing "cancel through the Run, a directive, leave, jobs/cancel!"
               (doseq [{:keys [room job]} by-room]
                 (run/cancel-run! (run-of room :by-run))
