@@ -370,8 +370,7 @@
                                       parent-id (assoc :parent-id parent-id)
                                       (seq meta) (assoc :meta meta))))
     ;; Auto-register so every Room is discoverable via the registry.
-    (binding [ec/*execution-context* ctx]
-      (rreg/register! room))
+    (rreg/register! room)
     room))
 
 (defn room
@@ -1292,8 +1291,7 @@
      (preparation/assert-not-host-owner! room)
      (let [removed? (true? (get-in @(:meta room) [fork-transfer-state-key :registry-removed?]))
            caller-context ec/*execution-context*]
-       (binding [ec/*execution-context* (room-home-ctx room)]
-         (rreg/with-close-reservation!
+       (rreg/with-close-reservation!
            room (if removed? :removed :registered)
            (fn [{unregister! :unregister! removal-committed? :removed?}]
             ;; Preserve the caller's execution bindings for existing teardown
@@ -1323,7 +1321,7 @@
                      (finish-room-context-close! room context-required?)
                      (catch Throwable error
                        (mark-room-recovery-if-owned! room @fence-token* :close error)
-                       (throw error)))))))))))
+                       (throw error))))))))))
    nil))
 
 (defn close-registered-rooms!
@@ -1831,8 +1829,7 @@
 (defn- assert-settlement-released! [fork operation]
   (with-room-lock fork
     (let [meta @(:meta fork)
-          live (binding [ec/*execution-context* (fork-home-ctx fork)]
-                 (rreg/lookup (:id fork)))]
+          live (rreg/lookup (:id fork))]
       (when (and (= :deferred (:settlement-policy meta))
                  (= fork live)
                  (not (:settlement-released? meta))
@@ -1844,8 +1841,7 @@
                          :run/id (:run-id meta)}))))))
 
 (defn- fork-transfer-children [home fork-id]
-  (binding [ec/*execution-context* home]
-    (rreg/structural-children fork-id)))
+  (rreg/structural-children fork-id))
 
 (defn- assert-fork-quiescent! [fork home]
   (when-let [run-id (some-> fork :meta deref :run-id)]
@@ -1908,8 +1904,7 @@
                       {:type ::invalid-fork-owner
                        :fork/id (:id fork)})))
     (let [home (fork-home-ctx fork)]
-      (when-not (binding [ec/*execution-context* home]
-                  (rreg/lookup (:id fork)))
+      (when-not (rreg/lookup (:id fork))
         (throw (ex-info "Fork is not live in its parent registry"
                         {:type ::fork-not-live
                          :fork/id (:id fork)})))
@@ -1945,8 +1940,7 @@
                 ;; transfer can observe/move the branch.
                 (seal-room-quiescence! fork :transfer)
                 (assert-fork-quiescent! fork home)
-                (let [parent (binding [ec/*execution-context* home]
-                               (rreg/lookup (:parent-id fork)))
+                (let [parent (rreg/lookup (:parent-id fork))
                       parent-fork-id (some-> parent fork-handle ygg/fork-descriptor :fork/id)
                       portable-ancestry {:dvergr/room-id (:id fork)
                                          :dvergr/parent-room-id (:parent-id fork)
@@ -2387,8 +2381,7 @@
                     {:type ::partition-cannot-release
                      :fork/id room-id})))
   (assert-transferred-node-settled! transfer #{} false)
-  (binding [ec/*execution-context* (:parent-ctx handle)]
-    (rreg/untrack-fork! room-id (:fork-id handle)))
+  (rreg/untrack-fork! room-id (:fork-id handle))
   ;; Every leaf of the whole tree has settled (partition leaves share this
   ;; context): its timers are released here, once, as `release-fork-timers!`
   ;; does for a fork settled in place.
@@ -2539,7 +2532,7 @@
   (assert-settlement-released! fork :discard)
   ;; Idempotence: once unregistered, the fork is a zombie — re-discarding would
   ;; double-delete the yggdrasil branch (which errors). Guard on registry.
-  (if-not (binding [ec/*execution-context* (fork-home-ctx fork)] (rreg/lookup (:id fork)))
+  (if-not (rreg/lookup (:id fork))
     ;; a settlement unregisters the fork before it records its completion:
     ;; its claim says which one, even in between
     (let [done (settlement fork)
@@ -2596,8 +2589,7 @@
   ([fork claim! abort!]
    (with-room-lock fork
      (let [meta @(:meta fork)
-           live (binding [ec/*execution-context* (fork-home-ctx fork)]
-                  (rreg/lookup (:id fork)))]
+           live (rreg/lookup (:id fork))]
        (when-not (and (= fork live)
                       (= :deferred (:settlement-policy meta))
                       (not (:settlement-released? meta))

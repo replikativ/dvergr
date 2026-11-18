@@ -3,14 +3,13 @@
    These are runtime resources, never copied into a child Room's metadata."
   (:require [dvergr.room.registry :as registry]
             [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.engine.impl.simple :as simple]))
+            [org.replikativ.spindel.v2.core :as v2]))
 
 (def leases-key ::leases)
 (def ^:private max-room-preparations 64)
 
 (defn- admitted? [room]
-  (binding [ec/*execution-context* (:ctx room)]
-    (registry/admitted-incarnation? room)))
+  (registry/admitted-incarnation? room))
 
 (defn- prune! [room]
   (swap! (:meta room) update leases-key
@@ -49,8 +48,7 @@
                    (identical? thread (Thread/currentThread))
                    (identical? lease (get-in @(:meta room) [leases-key id]))
                    (= :pending @state)
-                   (binding [ec/*execution-context* (:ctx room)]
-                     (identical? room (registry/lookup (:id room))))
+                   (identical? room (registry/lookup (:id room)))
                    (admitted? room)
                    (nil? (:dvergr/fork-transfer-state @(:meta room))))
       (throw (ex-info "HOST operation is no longer current"
@@ -92,8 +90,7 @@
                  (contains? options :exclusive-key) (assoc :exclusive-key exclusive-key))]
      (locking (:meta room)
        (prune! room)
-       (when-not (and (binding [ec/*execution-context* (:ctx room)]
-                        (identical? room (registry/lookup (:id room))))
+       (when-not (and (identical? room (registry/lookup (:id room)))
                       (admitted? room)
                       (nil? (:dvergr/fork-transfer-state @(:meta room))))
          (throw (ex-info "HOST operation admission is closed"
@@ -329,13 +326,12 @@
   ([room entries release!]
    (retain-room-cleanup! room entries release! nil))
   ([room entries release! agent-id]
-   (when (simple/on-drain-thread?)
+   (when (v2/active-run)
      (throw (ex-info "Room cleanup requires a host thread"
                      {:type ::blocking-cleanup :room-id (:id room)})))
    (locking (:meta room)
      (prune! room)
-     (when-not (binding [ec/*execution-context* (:ctx room)]
-                 (identical? room (registry/lookup (:id room))))
+     (when-not (identical? room (registry/lookup (:id room)))
        (throw (ex-info "Room cleanup no longer owns the registered incarnation"
                        {:type ::admission-closed :room-id (:id room)})))
      (when (and (seq entries)
@@ -383,8 +379,7 @@
     (when-not (and (= :host-operation (:kind previous))
                    (identical? thread (Thread/currentThread))
                    (identical? previous (get-in @(:meta room) [leases-key id]))
-                   (binding [ec/*execution-context* (:ctx room)]
-                     (identical? room (registry/lookup (:id room)))))
+                   (identical? room (registry/lookup (:id room))))
       (throw (ex-info "HOST cleanup no longer owns its exact operation"
                       {:type ::stale-host-operation :room-id (:id room)})))
     (let [lease (room-cleanup-lease room entries release! previous)]

@@ -640,8 +640,7 @@
    throughout this operation; this helper never disposes that substrate."
   [parent-room child-room]
   (let [unpublished! (fn []
-                       (when (binding [ec/*execution-context* (:ctx parent-room)]
-                               (rreg/lookup (:id child-room)))
+                       (when (rreg/lookup (:id child-room))
                          (throw (ex-info "Constructor cleanup refuses a published Room"
                                          {:type ::published-construction :room-id (:id child-room)}))))
         entries (d/with-room-lock child-room
@@ -680,7 +679,7 @@
          execution-ctx (or (:ctx explicit-room) (:execution-ctx cached) ec/*execution-context*)
          room (or explicit-room
                   (when execution-ctx
-                    (binding [ec/*execution-context* execution-ctx] (rreg/lookup room-id))))
+                    (rreg/lookup room-id)))
          detach! (fn []
                    (when-not (and if-absent? room (contains? @(:participants room) agent-id))
                      (when room (preparation/assert-agent-quiescent! room agent-id))
@@ -691,8 +690,7 @@
                          (throw (ex-info "Cached context has no Room cleanup owner"
                                          {:type ::missing-cleanup-owner :room-id room-id
                                           :agent-id agent-id})))
-                       (when-not (and (binding [ec/*execution-context* (:ctx room)]
-                                        (rreg/admitted-incarnation? room))
+                       (when-not (and (rreg/admitted-incarnation? room)
                                       (nil? (:dvergr/fork-transfer-state @(:meta room))))
                          (throw (ex-info "Context retirement admission is closed"
                                          {:type ::preparation/admission-closed :room-id room-id})))

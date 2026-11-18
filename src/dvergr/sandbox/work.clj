@@ -8,8 +8,7 @@
    projections remain in Spindel."
   (:require [org.replikativ.spindel.engine.core :as ec]
             [org.replikativ.spindel.work :as work]
-            [dvergr.room.registry :as room-registry]
-            [dvergr.runtime.ctx :as runtime-ctx]))
+            [dvergr.room.registry :as room-registry]))
 
 (def default-ceiling
   {:controllers 16
@@ -59,11 +58,10 @@
     (throw (ex-info "Structured work admission requires a room-scoped SCI session"
                     {:type ::room-required}))))
 
-(defn- root-key [ctx]
-  (:fork-id (runtime-ctx/root-ctx ctx)))
-
-(defn- lifecycle-key [ctx room-id]
-  [(root-key ctx) room-id])
+(defn- lifecycle-key
+  "Room admission is keyed by room id, as the host room registry is."
+  [_ctx room-id]
+  room-id)
 
 (defn- bounded-opts [strategy ceiling opts]
   (let [allowed #{:concurrency :capacity :ingress-capacity}
@@ -283,12 +281,7 @@
 (defn- register-room! [room]
   (let [room-id (:id room)
         owner-context (:ctx room)
-        registry-root (runtime-ctx/current-root)
-        owner-root (runtime-ctx/root-ctx owner-context)
-        _ (when-not (= (root-key registry-root) (root-key owner-root))
-            (throw (ex-info "Room must register in its execution tree's root registry"
-                            {:type ::registry-root-mismatch :room-id room-id})))
-        key (lifecycle-key registry-root room-id)
+        key (lifecycle-key owner-context room-id)
         incarnation (:incarnation room)]
     (locking lifecycle-lock
       (if-let [lifecycle (get @rooms* key)]
@@ -321,7 +314,7 @@
   ;; makes stale SCI sessions fail closed instead of attaching to a later Room
   ;; that happens to reuse the durable id.
   (locking lifecycle-lock
-    (swap! rooms* dissoc (lifecycle-key (runtime-ctx/current-root) room-id)))
+    (swap! rooms* dissoc (lifecycle-key nil room-id)))
   nil)
 
 ;; The safety hook runs before add-or-replace registration and may reject a
