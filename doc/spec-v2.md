@@ -174,7 +174,7 @@ when the host work has acknowledged its exit.
 
 **K4 Native work.** Host work (I/O, provider calls, SCI evaluation, processes) runs only as a
 resource of a task: the `offload` effect or `await-op` in the task's own body (dvergr's `blocking`
-macro expands to `(await (offload f))`). The engine's `blocking` combinator is a computation: a task
+macro expands to `(offload (bound-fn* f))`; the effect returns the work's value). The engine's `blocking` combinator is a computation: a task
 join does not wait for it (only world completion does), so task bodies do not use it.
 `Future.cancel` is never an exit acknowledgement.
 
