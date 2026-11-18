@@ -68,7 +68,7 @@
 
 (def ^:private stop-join-ms
   "How long `stop-sync!` (a step of the daemon's stop, K6) waits for the
-   cancelled loop to join; a sync in flight is interrupted."
+   cancelled loop to join; a sync in flight finishes first."
   30000)
 
 (defn- cancel! [h]
@@ -77,8 +77,10 @@
 (defn start-sync!
   "Start the background pull: a task in the daemon's control world (spec-v2
    O1a, F1) that runs `sync!` for `account-id` every `interval-ms` (fixed
-   delay; the first run after one interval) as host work of the task. Errors
-   are logged, never fatal. Replaces any prior loop (cancelled; the control
+   delay; the first run after one interval) as host work of the task that a
+   cancel does not interrupt (`host/uninterrupted`, as the store GC loop): an
+   interrupt can close the store's file channels mid-write, and the IMAP
+   socket reads ignore it anyway. Errors are logged, never fatal. Replaces any prior loop (cancelled; the control
    world joins it). Stopped by `stop-sync!` or by the control world's stop.
    Without a running daemon nothing starts. Returns the task, or nil."
   [account-id interval-ms]
@@ -88,7 +90,7 @@
               (v2/task
                (loop []
                  (v2/sleep interval-ms)
-                 (try (host/blocking (sync! account-id))
+                 (try (host/uninterrupted (sync! account-id))
                       (catch Throwable e
                         (when (v2/cancelled? e) (throw e))
                         (tel/log! {:level :warn :id :mail/sync-failed
@@ -102,8 +104,8 @@
         nil)))
 
 (defn stop-sync!
-  "Stop the background pull: cancel its task and join it (a sync in flight is
-   interrupted), waiting at most `timeout-ms` (default 30 s; a step of the
+  "Stop the background pull: cancel its task and join it (a sync in flight
+   finishes first), waiting at most `timeout-ms` (default 30 s; a step of the
    daemon's stop). Returns true when it joined (or nothing ran)."
   ([] (stop-sync! stop-join-ms))
   ([timeout-ms]
