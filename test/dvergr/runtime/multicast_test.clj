@@ -3,30 +3,29 @@
             [dvergr.discourse :as d]
             [dvergr.room.store.memory :as memory]
             [dvergr.runtime.bus :as bus]
-            [is.simm.partial-cps.sequence :as aseq]
-            [org.replikativ.spindel.core :as sp]
-            [org.replikativ.spindel.engine.core :as ec]))
+            [dvergr.runtime.ctx :as rctx]
+            [org.replikativ.spindel.v2.core :as v2]))
 
 (deftest one-durable-envelope-reaches-every-selected-inbox-once
-  (let [room (d/make-room {:id (keyword (str "multicast-" (random-uuid)))
+  (let [room (d/make-room {:ctx (rctx/world) :id (keyword (str "multicast-" (random-uuid)))
                            :store (memory/make)})
         message (d/with-recipients (d/message :human nil "work") [:a :b :a])
         seen (atom {})
         labels [:a :b :outsider nil :typed]
         barriers (zipmap labels (repeatedly promise))
         subs (mapv #(bus/subscribe! (:bus room)
-                                    (if (= :typed %) [:type :user/message] [:to %])) labels)]
+                                    (if (= :typed %) [:type :user/message] [:to %])) labels)
+        readers (binding [v2/*world* (:ctx room)]
+                  (mapv (fn [[label sub]]
+                          (v2/task
+                           (loop [p (:position sub)]
+                             (when-let [[msg more] (v2/await p)]
+                               (cond
+                                 (= (:id message) (:id msg)) (swap! seen update label (fnil conj []) msg)
+                                 (= "barrier" (:content msg)) (deliver (get barriers label) true))
+                               (recur more)))))
+                        (map vector labels subs)))]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
-        (doseq [[label sub] (map vector labels subs)]
-          (sp/spawn!
-           (sp/spin
-            (loop [source (:aseq sub)]
-              (when-let [[msg more] (sp/await (aseq/anext source))]
-                (cond
-                  (= (:id message) (:id msg)) (swap! seen update label (fnil conj []) msg)
-                  (= "barrier" (:content msg)) (deliver (get barriers label) true))
-                (recur more)))))))
       (let [posted (d/post! room message)]
         (d/post! room message)
         (d/post! room (d/with-recipients message [:outsider]))
@@ -45,11 +44,11 @@
         (is (= 1 (count (filter #(= (:id message) (:id %)) (d/messages room)))))
         (is (= 1 (count (filter #(= (:id message) (:id %)) (bus/log (:bus room)))))))
       (finally
-        (doseq [sub subs] (bus/unsubscribe! sub))
+        (doseq [r readers] (v2/cancel-task! r))
         (d/close-room! room)))))
 
 (deftest malformed-multicast-is-refused-before-durability
-  (let [room (d/make-room {:id (keyword (str "bad-multicast-" (random-uuid)))
+  (let [room (d/make-room {:ctx (rctx/world) :id (keyword (str "bad-multicast-" (random-uuid)))
                            :store (memory/make)})]
     (try
       (doseq [targets [#{} #{:a nil} [:a :b] "a" #{:a "b"}]]
@@ -63,19 +62,18 @@
       (is (empty? (bus/log (:bus room))))
       (finally (d/close-room! room)))))
 
-(deftest routing-view-does-not-share-a-mutable-transducer-cursor
-  (let [message {:to nil :metadata {:dvergr/recipients #{:a :b}}}
-        routes (bus/->RecipientRoutes [message] nil)
-        pull (fn [source]
-               (let [result (promise)]
-                 ((aseq/anext source) #(deliver result %) #(deliver result %))
-                 (deref result 1000 ::timeout)))
-        [first-a rest-a] (pull routes)
-        [first-b rest-b] (pull routes)]
-    (is (= :a (::bus/target first-a) (::bus/target first-b)))
-    (is (= :b (::bus/target (first (pull rest-a)))
-           (::bus/target (first (pull rest-b)))))
-    (is (identical? message (::bus/message first-a)))
-    (let [[unwrapped more] (pull (bus/->Envelopes [{::bus/message message}]))]
-      (is (identical? message unwrapped))
-      (is (nil? (pull more))))))
+(deftest a-routing-view-is-a-value
+  ;; Views keep no mutable cursor: two readers of one position read the same
+  ;; elements (realized once, shared), and reading consumes nothing.
+  (let [b (bus/create-bus {:ctx (rctx/world)})
+        message {:to nil :metadata {:dvergr/recipients #{:a :b}}}
+        a-view (:position (bus/subscribe! b [:to :a]))
+        b-view (:position (bus/subscribe! b [:to :b]))]
+    (bus/post! b message)
+    (bus/post! b {:to :a :content "only a"})
+    (let [[first-a rest-a] (v2/value a-view 1000 ::timeout)
+          [again _] (v2/value a-view 1000 ::timeout)
+          [first-b _] (v2/value b-view 1000 ::timeout)]
+      (is (= first-a again first-b) "the same envelope, read twice and by both")
+      (is (= (:id first-a) (:id (first (bus/log b)))))
+      (is (= "only a" (:content (first (v2/value rest-a 1000 ::timeout))))))))

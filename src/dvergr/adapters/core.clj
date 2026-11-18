@@ -38,8 +38,8 @@
   (:require [dvergr.discourse :as d]
             [clojure.string :as str]
             [taoensso.telemere :as tel]
-            [org.replikativ.spindel.core :refer [spin]]
-            [org.replikativ.spindel.engine.core :as rtc]))
+            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.v2.combinators :as vc]))
 
 (defn make-adapter
   "Build an adapter from injected transport fns.
@@ -113,27 +113,28 @@
             from  (or (:from msg) (:source-agent-id msg) (:source-user msg))
             namer (or (:speaker-name adapter) (fn [id] (some-> id name)))
             label (when from (namer from))
-            out   (if (and label (string? text)) (str "[" label "] " text) text)]
-        (when (and (string? text) (not (str/blank? text)))
-           ;; The egress relays every message it receives. Log the relay so a gap
-           ;; (a message in the room that never reached the channel) is visible.
+            out   (if (and label (string? text)) (str "[" label "] " text) text)
+            send! (fn [] (try ((:send-fn adapter) chat-id out)
+                              (catch Throwable e
+                                (tel/log! {:level :error :id :egress/send-failed
+                                           :data {:chat-id chat-id :from from :error (.getMessage e)}}))))
+            ^java.util.concurrent.ExecutorService ex (:sender adapter)
+            relay? (and (string? text) (not (str/blank? text)))]
+        (when relay?
+          ;; The egress relays every message it receives. Log the relay so a gap
+          ;; (a message in the room that never reached the channel) is visible.
           (tel/log! {:level :debug :id :egress/relay
-                     :data {:chat-id chat-id :from from :chars (count out)}})
-           ;; Hand the BLOCKING send to the adapter's ordered sender thread —
-           ;; never on the engine/spin thread, isolated so a send failure (e.g.
-           ;; a Telegram 429) can't kill this participant's pump.
-          (if-let [^java.util.concurrent.ExecutorService ex (:sender adapter)]
-            (.submit ex ^Runnable
-                     (fn [] (try ((:send-fn adapter) chat-id out)
-                                 (catch Throwable e
-                                   (tel/log! {:level :error :id :egress/send-failed
-                                              :data {:chat-id chat-id :from from :error (.getMessage e)}})))))
-            (try ((:send-fn adapter) chat-id out)
-                 (catch Throwable e
-                   (tel/log! {:level :error :id :egress/send-failed
-                              :data {:chat-id chat-id :from from :error (.getMessage e)}})))))
-         ;; No reply of our own.
-        (binding [rtc/*execution-context* (:ctx adapter)] (spin nil))))
+                     :data {:chat-id chat-id :from from :chars (count out)}}))
+        ;; The BLOCKING send goes to the adapter's ordered sender thread, or
+        ;; off the world (`v2/blocking`) — never on the room's world, isolated
+        ;; so a send failure (e.g. a Telegram 429) can't stop this participant.
+        ;; No reply of our own.
+        (v2/task
+         (when relay?
+           (if ex
+             (.submit ex ^Runnable send!)
+             (v2/await (vc/blocking send!))))
+         nil)))
     :factory (fn [_ctx] (egress-participant adapter chat-id actor-id))}))
 
 (defn ensure-user-joined!
@@ -142,8 +143,7 @@
   [adapter room chat-id actor-id]
   (let [k [(:id room) actor-id]]
     (when-not (contains? @(:joined adapter) k)
-      (binding [rtc/*execution-context* (:ctx room)]
-        (d/join room (egress-participant adapter chat-id actor-id)))
+      (d/join room (egress-participant adapter chat-id actor-id))
       (swap! (:joined adapter) conj k))
     room))
 
@@ -202,7 +202,7 @@
       ;; participant still reaches this venue.
       (when (:send-fn adapter)
         (mirror-room! adapter chat-id room))
-      (binding [rtc/*execution-context* (:ctx room)]
+      (do
         ;; Address the room's agent via the canonical rule (a forced
         ;; :default-agent — e.g. a thin Telegram adapter routing to a specific
         ;; agent — still wins). Tag :role :user in metadata: a persistent room's

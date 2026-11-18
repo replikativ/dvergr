@@ -29,7 +29,6 @@
             [datahike.api :as dh]
             [dvergr.room.registry :as rreg]
             [dvergr.system.db :as sdb]
-            [org.replikativ.spindel.engine.core :as ec]
             [taoensso.telemere :as tel]))
 
 ;; ============================================================================
@@ -130,19 +129,16 @@
    wiring lands with the adapter work."
   [id]
   (boolean
-   (when (ec/execution-context-bound?)
-     (some (fn [room] (contains? @(:participants room) id))
-           (rreg/list-rooms)))))
+   (some (fn [room] (contains? @(:participants room) id))
+         (rreg/list-rooms))))
 
 (defn online-ids
   "Set of actor ids currently present (joined to some registered room).
-   Pure presence — no Datahike read, no conn needed. Empty with no ctx."
+   Pure presence — no Datahike read, no conn needed."
   []
-  (if-not (ec/execution-context-bound?)
-    #{}
-    (into #{}
-          (mapcat (fn [room] (keys @(:participants room))))
-          (rreg/list-rooms))))
+  (into #{}
+        (mapcat (fn [room] (keys @(:participants room))))
+        (rreg/list-rooms)))
 
 (defn online-actors
   "Live agents (present in some room) projected through their durable
@@ -151,20 +147,21 @@
    actor row (transient ask-* askers, the :_system drain) are dropped.
 
    This is the actors ⋈ room-membership view that replaces the old
-   the old in-context agent registry. Presence needs a bound ctx (room
-   membership); the durable actor rows resolve from the global system-db."
+   in-context agent registry. Presence is the host room registry; the
+   durable actor rows resolve from the global system-db."
   []
-  (let [conn (when (ec/execution-context-bound?) (sdb/get-conn))]
-    (if-not conn
+  (let [ids (online-ids)]
+    (if (empty? ids)
       []
-      (->> (online-ids)
-           (keep (fn [id]
-                   (when-let [a (lookup conn id)]
-                     {:id          id
-                      :status      (or (:status a) :online)
-                      :tags        (:skills a)
-                      :description (:description (:config a))})))
-           vec))))
+      (let [conn (sdb/get-conn)]
+        (->> ids
+             (keep (fn [id]
+                     (when-let [a (lookup conn id)]
+                       {:id          id
+                        :status      (or (:status a) :online)
+                        :tags        (:skills a)
+                        :description (:description (:config a))})))
+             vec)))))
 
 ;; ============================================================================
 ;; Write API

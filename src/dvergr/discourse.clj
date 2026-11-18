@@ -30,17 +30,14 @@
    inference primitive is needed."
   (:require [clojure.set :as set]
             [clojure.string :as str]
-            [org.replikativ.spindel.core :as sp]
-            [org.replikativ.spindel.blocking :as blocking]
             [org.replikativ.spindel.engine.core :as ec]
             [org.replikativ.spindel.engine.context :as ctx]
             [org.replikativ.spindel.engine.impl.delayed :as delayed]
             [org.replikativ.spindel.spin.core :as spin-core]
-            [org.replikativ.spindel.spin.sync :as sync]
-            [org.replikativ.spindel.spin.combinators :as comb]
+            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.v2.combinators :as vc]
             [org.replikativ.spindel.yggdrasil :as ygg]
             [org.replikativ.spindel.yggdrasil.construction :as construction]
-            [is.simm.partial-cps.sequence :refer [anext]]
             [dvergr.runtime.bus :as bus]
             [dvergr.substrate.geschichte :as geschichte]
             [dvergr.runtime.peer-bus :as peer-bus]
@@ -66,27 +63,33 @@
            [id from to content ts in-reply-to thread-root-id metadata])
 
 (defrecord Participant
-  ;; on-message :: (fn [participant envelope] -> Spin[ReplySpec | nil])
-  ;;   envelope is a Message (from the :to inbox subscription). Periodic /
-  ;;   scheduled work is delivered the same way — as a Message posted by
-  ;;   `dvergr.scheduler` (the engine has no special wake/driver concept).
-  ;; inbox-sub  :: dvergr.runtime.bus.Subscription on [:to id] (the default channel)
-  ;; inbox-mbx  :: the merge mailbox the participant-spin awaits (all subs
-  ;;               pump into it)
-  ;; deferred-inbox :: atom of PersistentQueue — messages consumed by an active
-  ;;                   handler but deferred to later executions. It has priority
-  ;;                   over inbox-mbx so hand-back cannot reorder older work
-  ;;                   behind a concurrently arriving message.
-  ;; subs       :: atom of {topic → Subscription} for dynamic extra channels
-  ;; pumps      :: atom of {lifecycle-key → Spin}; live subscription drains
-  ;;               owned by this participant and cancelled with its process
-  ;; active     :: atom of nil | Spin | ::participant-closed; the handler Spin
-  ;;               currently awaited by the participant process
+  ;; on-message :: (fn [participant envelope] -> v2 handle of ReplySpec | nil)
+  ;;   a computation (`v2/spin`) or task (`v2/task`), awaited by the
+  ;;   participant's task. envelope is a Message from the participant's inbox.
+  ;;   Periodic / scheduled work is delivered the same way — as a Message
+  ;;   posted by `dvergr.scheduler` (the engine has no special wake/driver
+  ;;   concept).
+  ;; inbox      :: the head position of the participant's inbox: one view of the
+  ;;               room log filtered by the union of `topics`, so a message that
+  ;;               matches several topics is in it once (set at join)
+  ;; topics     :: atom of #{topic}: [:to id], [:to nil] and the topics added
+  ;;               with `subscribe!` ([:type tag] ...)
+  ;; cursor     :: atom of the inbox position after the message the running
+  ;;               handler was started for: where an active handler reads ahead
+  ;;               from (`inbox-cursor`)
+  ;; arbitration :: atom of {message-id → ::consumed | {k v}}: what an active
+  ;;               handler decided about messages it read ahead of the
+  ;;               participant (`consume!`, `defer!`). An unconsumed message
+  ;;               stays at its position; the participant applies the mark
+  ;;               when it reaches the message.
+  ;; active     :: atom of nil | handle | ::participant-closed; the handler
+  ;;               currently awaited by the participant task
   ;; obligations :: atom of {:pending {token → callbacks} :closed? bool}; reply
   ;;               obligations of the running handler, settled exactly once
   ;;               (see `reply-obligation!`); closed while the participant has
   ;;               left
-           [id inbox-sub inbox-mbx deferred-inbox subs pumps active obligations on-message
+  ;; process    :: the participant's task in the room's world
+           [id inbox topics cursor arbitration active obligations on-message
             factory process])
 
 (defrecord Room
@@ -123,13 +126,11 @@
                  (when (:store r) ", :store true")
                  "}")))
 
-;; Spin implements IDeref, so the default record printer would dereference the
-;; participant process and pumps outside their execution context. Besides being
-;; noisy, that makes merely inspecting `(join room agent)` fail at the REPL.
+;; A v2 handle implements IDeref, so the default record printer would wait on
+;; the participant process. Print a compact summary instead.
 (defmethod print-method Participant [^Participant p ^java.io.Writer w]
   (.write w (str "#Participant{:id " (pr-str (:id p))
-                 ", :subscriptions " (+ (if (:inbox-sub p) 1 0)
-                                        (count (some-> p :subs deref)))
+                 ", :subscriptions " (count (some-> p :topics deref))
                  (when (:process p) ", :process true")
                  "}")))
 
@@ -189,8 +190,8 @@
 (declare conversation-id)
 
 (defn- route-and-log!
-  "Post msg to the room's bus. The bus's mult fans the message out to
-   every matching :to / :type subscription; its log captures history.
+  "Admit msg to the room's bus (group commit). Once committed it is on the
+   room's log, where every matching :to / :type view reads it.
 
    `Message` records carry no :type — they default to :user/message so
    capability subscriptions on `[:type :user/message]` route them. Plain
@@ -249,11 +250,22 @@
    the Room's lock first waits for the admitted posts (`with-room-lock`), so
    it still sees no post in flight."
   [room msg]
+  (when (v2/active-run)
+    (throw (ex-info "post! blocks: inside a body use dvergr.discourse/post"
+                    {:type ::post-in-body :room (:id room)})))
   (let [[msg' done] (locking (:meta room)
                       (ensure-room-work-admitted! room :post msg)
                       (route-and-log! room msg))]
     (bus/await-post! (:bus room) done)
     msg'))
+
+(defmacro post
+  "`post!` from a v2 body (a task or computation): the post blocks (the Room's
+   lock, the store write, group commit), so it runs off the world through
+   `v2/blocking`. Must be lexical inside the body. Returns the posted
+   message."
+  [room msg]
+  `(v2/await (vc/blocking (fn [] (post! ~room ~msg)))))
 
 (defn room-target
   "The canonical addressing target for user input into `room`, derived from
@@ -285,7 +297,8 @@
     msgs))
 
 (defn log
-  "Return the room's full message log (vector). Mirrors `bus/log`."
+  "Return the room's full message log (vector). Mirrors `bus/log`. Host
+   only."
   [room]
   (bus/log (:bus room)))
 
@@ -295,15 +308,16 @@
 
 (defn- bus-with-peer-relay
   "Build a bus that mirrors every message to the daemon-wide peer-bus
-   (when one is registered in the current ctx). Falls back to a plain
-   bus if not — keeps tests / library use happy without daemon
-   bootstrap."
-  [ctx room-id scope & [{:keys [durable-append! durable-append-batch!]}]]
+   (when one is registered). Falls back to a plain bus if not — keeps
+   tests / library use happy without daemon bootstrap. `:history` is the
+   log a `:none` fork starts with (its parent's, at the fork point)."
+  [ctx room-id scope & [{:keys [durable-append! durable-append-batch! history]}]]
   (let [peer (peer-bus/current)]
     (bus/create-bus
      (cond-> {:ctx ctx}
        durable-append! (assoc :durable-append! durable-append!)
        durable-append-batch! (assoc :durable-append-batch! durable-append-batch!)
+       (seq history) (assoc :history history)
        peer (assoc :relay-to  peer
                    :relay-tag {:dvergr/origin room-id
                                :dvergr/scope  scope})))))
@@ -385,18 +399,20 @@
   "Construct a Participant.
 
    :id          — keyword identifier (unique per room)
-   :on-message  — (fn [p envelope] -> Spin[ReplySpec | nil]) where envelope is
-                  a Message; ReplySpec is {:to id :content str} or nil for no
-                  reply. Scheduled work arrives as a Message too (posted by
-                  `dvergr.scheduler`) — there is no special driver envelope.
+   :on-message  — (fn [p envelope] -> v2 handle of ReplySpec | nil): a
+                  `v2/spin` or `v2/task` whose value is the reply.
+                  envelope is a Message; ReplySpec is {:to id :content str} or
+                  nil for no reply. Scheduled work arrives as a Message too
+                  (posted by `dvergr.scheduler`) — there is no special driver
+                  envelope. The handler runs in the room's world, inside the
+                  participant's task; a blocking call in it goes through
+                  `v2/blocking` (a post through `post`).
    :factory     — (fn [new-ctx] -> Participant); enables fork-room cloning
-   :ctx         — execution context (default: *execution-context*).
-                  The Participant's `:inbox-sub` is created at `join` time
-                  when the room's bus is in scope; until then it is nil."
-  [{:keys [id on-message factory ctx]}]
-  (let [_ctx (or ctx ec/*execution-context*)]
-    (->Participant id nil nil (atom clojure.lang.PersistentQueue/EMPTY)
-                   (atom {}) (atom {}) (atom nil) (atom {:pending {}}) on-message factory nil)))
+   :ctx         — ignored (the participant runs in the world of the room it
+                  joins). The inbox is created at `join`."
+  [{:keys [id on-message factory]}]
+  (->Participant id nil (atom #{}) (atom nil) (atom {}) (atom nil) (atom {:pending {}})
+                 on-message factory nil))
 
 ;; ============================================================================
 ;; Built-in participant helpers
@@ -406,13 +422,13 @@
   "Reply-to-sender scripted participant. `contents` is a vector of strings;
    each incoming message gets the next content as reply, addressed back to
    whoever sent it. When exhausted, emits nothing."
-  ([id contents] (scripted id contents ec/*execution-context*))
+  ([id contents] (scripted id contents nil))
   ([id contents ctx]
    (let [remaining (atom (vec contents))]
      (participant
       {:id id :ctx ctx
        :on-message (fn [_p msg]
-                     (sp/spin
+                     (v2/task
                       (when-let [next-content (first @remaining)]
                         (swap! remaining subvec 1)
                         {:to (:from msg) :content next-content})))
@@ -420,12 +436,12 @@
 
 (defn echo
   "Participant that replies to sender with 'echo: <content>'."
-  ([id] (echo id ec/*execution-context*))
+  ([id] (echo id nil))
   ([id ctx]
    (participant
     {:id id :ctx ctx
      :on-message (fn [_p msg]
-                   (sp/spin
+                   (v2/task
                     {:to (:from msg) :content (str "echo: " (:content msg))}))
      :factory (fn [new-ctx] (echo id new-ctx))})))
 
@@ -523,12 +539,13 @@
    nil))
 
 (defn spin-cancellation?
-  "True when `t` is (or is caused by) Spindel cancelling a Spin: a handler
+  "True when `t` is (or is caused by) Spindel cancelling a run: a handler
    cancelled from outside, e.g. because its participant left."
   [t]
   (loop [error t]
     (when error
-      (or (= spin-core/spin-cancelled (:type (ex-data error)))
+      (or (v2/cancelled? error)
+          (= spin-core/spin-cancelled (:type (ex-data error)))
           (contains? #{"Spin cancelled" "Spin cancelled by user"} (ex-message error))
           (recur (ex-cause error))))))
 
@@ -566,145 +583,124 @@
         (run-callback! p ::reply-emitted-callback-error on-emitted emitted))
       emitted)))
 
-(defn- drain-into!
-  "Spawn a spin that drains `(:aseq sub)` and posts each item into `mbx`.
-   Returns the Spin so its participant owner can cancel it deterministically."
-  [sub mbx]
-  (let [pump (sp/spin
-              (loop [s (:aseq sub)]
-                (when-let [r (sp/await (anext s))]
-                  (let [[m rest-s] r]
-                    (sync/post! mbx m)
-                    (recur rest-s)))))]
-    (sp/spawn! pump
-               {:on-error
-                (fn [error]
-                  (when-not (= spin-core/spin-cancelled (:type (ex-data error)))
-                    (tel/log! {:level :error :id ::subscription-pump-error
-                               :data {:topic (:topic sub)
-                                      :error (.getMessage ^Throwable error)}}
-                              "participant subscription pump failed")))})
-    pump))
+;; ----------------------------------------------------------------------------
+;; Reading ahead of the participant (an active handler, e.g. the LLM arbiter)
+;;
+;; A handler that must see what arrives while it runs reads the participant's
+;; inbox from `inbox-cursor` with its own position. What it handles itself it
+;; marks `consume!`d; what belongs to a later execution it leaves where it is
+;; (optionally `defer!`ring it with data for that execution). The participant
+;; resumes after the handler at the cursor, so the unconsumed messages keep
+;; their order relative to everything else, and skips the consumed ones.
 
-(defn- cleanup-owned-spin!
-  "Cancel `spin` when live and detach its continuations and dependencies.
+(defn inbox-cursor
+  "The inbox position after the message the running handler of `p` was
+   started for."
+  [p]
+  @(:cursor p))
 
-   Spindel cancellation marks a Spin terminal, while graph cleanup releases the
-   engine-side await registrations immediately instead of waiting for GC."
-  [room spin]
-  (when spin
-    (binding [ec/*execution-context* (:ctx room)]
-      (let [spin-id (spin-core/spin-id spin)]
-        (when-not (ec/spin-current-result spin-id)
-          (spin-core/cancel-spin! spin))
-        (ec/graph-clear-deps! spin-id))))
+(defn inbox-mark
+  "What an earlier reader decided about inbox message `msg`: `::consumed`, a
+   map (data for its execution, see `defer!`) or nil."
+  [p msg]
+  (get @(:arbitration p) (:id msg)))
+
+(defn consume!
+  "Mark inbox message `msg`, read ahead by `p`'s active handler, as handled:
+   the participant skips it."
+  [p msg]
+  (when-let [id (:id msg)]
+    (swap! (:arbitration p) assoc id ::consumed))
   nil)
 
-(defn defer-inbox!
-  "Append `msg` to a participant's deferred FIFO.
-
-   Active handlers use this when they must consume the live mailbox to arbitrate
-   control messages but discover ordinary work that belongs to a later
-   execution. The participant loop always drains this FIFO before awaiting the
-   live mailbox, preserving global arrival order across the hand-back boundary."
-  [participant msg]
-  (swap! (:deferred-inbox participant) conj msg)
+(defn defer!
+  "Leave inbox message `msg` to a later execution of `p`, which receives it
+   with `data` merged in."
+  [p msg data]
+  (when-let [id (:id msg)]
+    (swap! (:arbitration p) assoc id data))
   nil)
 
-(defn take-deferred-inbox!
-  "Atomically remove and return the oldest deferred message, or nil."
-  [participant]
-  (let [queue-atom (:deferred-inbox participant)]
-    (loop []
-      (let [queue @queue-atom]
-        (when (seq queue)
-          (let [msg (peek queue)]
-            (if (compare-and-set! queue-atom queue (pop queue))
-              msg
-              (recur))))))))
+(defn release-mark!
+  "Clear the mark of `msg` (a reader that handles a deferred message itself
+   consumes or re-defers it instead)."
+  [p msg]
+  (when-let [id (:id msg)]
+    (swap! (:arbitration p) dissoc id))
+  nil)
 
-(defn- participant-spin
-  "Continuous-time loop: drain inbox events → run on-message → emit reply.
+(defn- take-mark!
+  "Remove and return the mark of `msg`."
+  [p msg]
+  (when-let [id (:id msg)]
+    (let [[before _] (swap-vals! (:arbitration p) dissoc id)]
+      (get before id))))
 
-   The inbox is a mailbox merging the participant's `[:to id]` +
-   `[:to nil]` subscriptions plus any extra subs in `(:subs p)`. Each
-   subscription has its own pump that forwards events into this single
-   mailbox; the spin awaits the mailbox uniformly.
+(defn- cancel-task!
+  "Cancel task `h` (a no-op when it has ended)."
+  [h]
+  (when h
+    (try (v2/cancel-task! h)
+         (catch Throwable t
+           (tel/log! {:level :warn :id ::cancel-failed :data {:error (ex-message t)}}))))
+  nil)
 
-   DELIVER-ONCE: a participant's subscriptions form a UNION filter. A message
-   that matches SEVERAL of them — e.g. a broadcast (`[:to nil]`) that also
-   carries a `:type` the participant subscribed to, so it matches both
-   `[:to nil]` and `[:type …]` — is pumped into the mailbox once per matching
-   subscription. This loop dedups by message `:id` (stamped by `bus/post!`) over
-   a bounded recent window, so `on-message` runs EXACTLY ONCE per message. The
-   duplicates arrive in the same publish wave, so a modest window suffices; on
-   eviction the worst case is a rare double, never a dropped distinct message
-   (ids are random-uuids and don't collide).
+(defn- participant-task
+  "The participant's task in the room's world: read the inbox, run on-message,
+   emit the reply.
+
+   The inbox is one view of the room log filtered by the union of the
+   participant's topics, so every message is delivered to it at most once,
+   in log order. A handler that read ahead (`consume!`, `defer!`) leaves
+   marks that apply here.
 
    Exceptions inside on-message are caught and logged so a single bad
-   turn doesn't kill the participant — without this, an LLM error or
-   tool-call exception in one message handler permanently stopped the
-   agent from receiving further messages in the room."
-  [p room mbx]
-  (sp/spin
-   (loop [seen  #{}
-          order clojure.lang.PersistentQueue/EMPTY]
-     (let [env (if-let [deferred (take-deferred-inbox! p)]
-                 deferred
-                 (sp/await mbx))
-           id  (:id env)]
-       (if (and id (contains? seen id))
-         ;; already handled via another matching subscription — skip the duplicate
-         (recur seen order)
-         (let [parent-message (when (instance? Message env) env)
-               ;; Await the on-message spin DIRECTLY, with the error isolation
-               ;; inline in THIS body. The previous shape awaited an anonymous
-               ;; wrapper spin that awaited the handler — the documented
-               ;; nested-spin-await anti-pattern ("hangs with non-trivial
-               ;; closures"), and one more GC-reapable suspended awaiter in the
-               ;; chain (see spindel fix/gc-reap-suspended-awaiter). partial-cps
-               ;; supports try/catch around await in-body, so the wrapper bought
-               ;; nothing but risk.
-               handler ((:on-message p) p env)
-               ;; `leave` swaps this atom to ::participant-closed before
-               ;; teardown. CAS prevents a concurrently entering handler from
-               ;; escaping the participant's lifecycle boundary.
-               handler-owned? (compare-and-set! (:active p) nil handler)
-               handler-error (atom nil)
-               reply-spec
-               (when handler-owned?
-                 (try
-                   (sp/await handler)
-                   (catch Throwable t
-                     (reset! handler-error t)
-                     (tel/log! {:level :error :id ::on-message-error
-                                :data {:participant (:id p) :error (.getMessage t)}}
-                               "participant on-message error — turn dropped, participant continues")
-                     nil)
-                   (finally
-                     (compare-and-set! (:active p) handler nil))))]
-           (try (emit-reply! room p reply-spec parent-message)
-                (catch Throwable t
-                  (tel/log! {:level :error :id ::emit-reply-error
-                             :data {:participant (:id p) :error (.getMessage t)}}
-                            "participant emit-reply error")))
-           ;; Every way this handler ended settles what it still owes: a reply
-           ;; that a wrapper dropped, or a handler that threw before handing
-           ;; its reply over.
-           (let [error @handler-error]
-             (settle-obligations! p
-                                  (cond
-                                    (nil? error) :withheld
-                                    (spin-cancellation? error) :abandoned
-                                    :else :handler-failed)
-                                  error))
-           (if id
-             (let [order' (conj order id)
-                   seen'  (conj seen id)]
-               (if (> (count order') 512)
-                 (recur (disj seen' (peek order')) (pop order'))
-                 (recur seen' order')))
-             (recur seen order))))))))
+   turn doesn't kill the participant."
+  [p room]
+  (v2/task
+   (loop [pos (:inbox p)]
+     (when-let [[env nx] (v2/await pos)]
+       (let [mark (take-mark! p env)]
+         (if (= ::consumed mark)
+           (recur nx)
+           (let [env (if (map? mark) (merge env mark) env)
+                 parent-message (when (instance? Message env) env)
+                 _ (reset! (:cursor p) nx)
+                 handler ((:on-message p) p env)
+                 ;; `leave` swaps this atom to ::participant-closed before
+                 ;; teardown. CAS prevents a concurrently entering handler from
+                 ;; escaping the participant's lifecycle boundary.
+                 handler-owned? (and handler (compare-and-set! (:active p) nil handler))
+                 outcome
+                 (if handler-owned?
+                   (try
+                     {:reply (v2/await handler)}
+                     (catch Throwable t
+                       (tel/log! {:level :error :id ::on-message-error
+                                  :data {:participant (:id p) :error (.getMessage t)}}
+                                 "participant on-message error — turn dropped, participant continues")
+                       {:error t})
+                     (finally
+                       (compare-and-set! (:active p) handler nil)))
+                   {})
+                 reply-spec (:reply outcome)
+                 error (:error outcome)]
+             (when reply-spec
+               (try (v2/await (vc/blocking #(emit-reply! room p reply-spec parent-message)))
+                    (catch Throwable t
+                      (tel/log! {:level :error :id ::emit-reply-error
+                                 :data {:participant (:id p) :error (.getMessage t)}}
+                                "participant emit-reply error"))))
+             ;; Every way this handler ended settles what it still owes: a reply
+             ;; that a wrapper dropped, or a handler that threw before handing
+             ;; its reply over. The callbacks are host work (durable Run writes).
+             (let [reason (cond
+                            (nil? error) :withheld
+                            (spin-cancellation? error) :abandoned
+                            :else :handler-failed)]
+               (when (seq (:pending @(:obligations p)))
+                 (v2/await (vc/blocking #(settle-obligations! p reason error)))))
+             (recur nx))))))))
 
 (defn conversation-id
   "The id of the CONVERSATION this room persists into. For a normal room that's
@@ -718,52 +714,59 @@
 
 (def ^:private fork-transfer-state-key :dvergr/fork-transfer-state)
 
+(defn- run-listener-callback!
+  "Run listener callback `f` on `msg` unless the listener is closing; host
+   side (a blocking worker). Returns once the callback has physically exited."
+  [room lifecycle f msg]
+  (let [done (promise)
+        claimed?
+        (loop []
+          (let [state @lifecycle]
+            (if (= :open (:status state))
+              (if (compare-and-set! lifecycle state {:status :active :done done})
+                true
+                (recur))
+              false)))]
+    (when claimed?
+      (try
+        (when (map? msg) (f msg))
+        (catch Throwable t
+          (tel/log! {:level :error :id :room/listener-failed
+                     :data {:room (:id room) :error (.getMessage t)}}))
+        (finally
+          (swap! lifecycle
+                 (fn [state]
+                   {:status (if (= :closing (:status state))
+                              :closed
+                              :open)}))
+          (deliver done true))))
+    nil))
+
 (defn- install-room-listener!
   [room f]
-  (binding [ec/*execution-context* (:ctx room)]
-    (let [sub (bus/subscribe! (:bus room) [:type :user/message])
-          lifecycle (atom {:status :open})
-          listener (sp/spin
-                    (loop [s (:aseq sub)]
-                      (when-let [r (sp/await (anext s))]
-                        (let [[msg rest-s] r
-                              done (promise)
-                              claimed?
-                              (loop []
-                                (let [state @lifecycle]
-                                  (if (= :open (:status state))
-                                    (if (compare-and-set! lifecycle state
-                                                          {:status :active :done done})
-                                      true
-                                      (recur))
-                                    false)))]
-                          (when claimed?
-                            (try
-                              (when (map? msg) (f msg))
-                              (catch Throwable t
-                                (tel/log! {:level :error :id :room/listener-failed
-                                           :data {:room (:id room) :error (.getMessage t)}}))
-                              (finally
-                                (swap! lifecycle
-                                       (fn [state]
-                                         {:status (if (= :closing (:status state))
-                                                    :closed
-                                                    :open)}))
-                                (deliver done true))))
-                          (recur rest-s)))))
-          _ (sp/spawn! listener
-                       {:on-error
-                        (fn [error]
-                          (when-not (= spin-core/spin-cancelled (:type (ex-data error)))
-                            (tel/log! {:level :error :id ::room-listener-error
-                                       :data {:room (:id room)
-                                              :error (ex-message error)}}
-                                      "Room listener process failed")))})
-          owned (or (:dvergr/owned-listeners @(:meta room)) (atom #{}))
-          entry {:subscription sub :spin listener :lifecycle lifecycle :callback f}]
-      (swap! owned conj entry)
-      (swap! (:meta room) assoc :dvergr/owned-listeners owned)
-      listener)))
+  (let [sub (bus/subscribe! (:bus room) [:type :user/message])
+        lifecycle (atom {:status :open})
+        ;; a task in the room's world reads the room log; each callback runs
+        ;; off the world (it may block: a channel egress, a store write)
+        listener (binding [v2/*world* (:ctx room)]
+                   (v2/task
+                    (loop [pos (:position sub)]
+                      (when-let [[msg nx] (v2/await pos)]
+                        (v2/await (vc/blocking #(run-listener-callback! room lifecycle f msg)))
+                        (recur nx)))))
+        _ (vc/spawn! listener
+                     {:on-error
+                      (fn [error]
+                        (when-not (spin-cancellation? error)
+                          (tel/log! {:level :error :id ::room-listener-error
+                                     :data {:room (:id room)
+                                            :error (ex-message error)}}
+                                    "Room listener process failed")))})
+        owned (or (:dvergr/owned-listeners @(:meta room)) (atom #{}))
+        entry {:subscription sub :task listener :lifecycle lifecycle :callback f}]
+    (swap! owned conj entry)
+    (swap! (:meta room) assoc :dvergr/owned-listeners owned)
+    listener))
 
 (defn on-each-message
   "Spawn a listener that calls `(f msg)` for EVERY conversational message posted
@@ -834,15 +837,14 @@
      (on-fenced! (get-in @(:meta room) [fork-transfer-state-key :token])))
    (if-let [owned (:dvergr/owned-listeners @(:meta room))]
      (let [entries (vec @owned)]
-       (doseq [{:keys [subscription spin lifecycle]} entries]
-         (bus/unsubscribe! subscription)
+       (doseq [{:keys [task lifecycle]} entries]
          (let [state (swap! lifecycle
                             (fn [state]
                               (case (:status state)
                                 :open {:status :closed}
                                 :active (assoc state :status :closing)
                                 state)))]
-           (cleanup-owned-spin! room spin)
+           (cancel-task! task)
            (when-let [done (:done state)]
              (when (= ::timeout (deref done 5000 ::timeout))
                (swap! (:meta room) update fork-transfer-state-key
@@ -996,116 +998,88 @@
                          :fork/transfer-state state}))))))
 
 (defn join
-  "Register participant in room, subscribe its inbox + drivers on the bus,
-   and start its spin. Returns the participant with :inbox-sub, :inbox-mbx
-   and :process set.
+  "Register participant in room, open its inbox on the room log and start its
+   task. Returns the participant with :inbox and :process set.
 
-   Each participant subscribes to TWO topics:
-     [:to (:id p)] — directly-addressed messages
+   The inbox holds two topics from the start:
+     [:to (:id p)] — directly-addressed messages (and multicasts naming it)
      [:to nil]     — broadcast messages (no specific recipient)
    An explicit `with-recipients` selection routes only to those direct
-   inboxes, not the broadcast inbox. No message reaches a participant twice.
-   The chat-room semantic — \"every
-   participant sees every broadcast post; targeted posts only the
-   addressed one\" — falls out naturally."
+   inboxes, not the broadcast inbox. No message reaches a participant twice:
+   the inbox is one view filtered by the union of its topics. The chat-room
+   semantic — \"every participant sees every broadcast post; targeted posts
+   only the addressed one\" — falls out naturally."
   [room p]
   (with-room-lock room
     (ensure-room-work-admitted! room :join)
-    (binding [ec/*execution-context* (:ctx room)]
-      (let [;; Every join owns fresh lifecycle handles, even when callers reuse
-            ;; the exact Participant value. A delayed leave must never close a
-            ;; replacement incarnation's handler, pumps, or obligations.
-            p (assoc p :active (atom nil)
-                     :obligations (atom {:pending {}})
-                     :pumps (atom {}) :subs (atom {})
-                     :deferred-inbox (atom clojure.lang.PersistentQueue/EMPTY))
-            inbox-sub     (bus/subscribe! (:bus room) [:to (:id p)])
-            broadcast-sub (bus/subscribe! (:bus room) [:to nil])
-          ;; Merge all subscriptions into one mailbox so the spin awaits
-          ;; a single source. Each sub gets a small pump.
-            merge-mbx (sync/create-mailbox (:ctx room))
-            inbox-pump (drain-into! inbox-sub merge-mbx)
-            broadcast-pump (drain-into! broadcast-sub merge-mbx)
-            p' (-> p
-                   (assoc :inbox-sub inbox-sub
-                          :inbox-mbx merge-mbx
-                          :participant/incarnation (random-uuid)
-                        ;; The participant carries the room it is JOINED to, so a
-                        ;; handler operates on its actual room — not one baked
-                        ;; into a closure. Critical for fork clones: the same
-                        ;; on-message, joined to a fork, must rehydrate/account
-                        ;; against the FORK, not the parent it was built for.
-                          :room room)
-                   (update :subs (fn [s] (swap! s assoc [:to nil] broadcast-sub) s)))
-            proc (participant-spin p' room merge-mbx)]
-        (swap! (:pumps p') assoc ::direct inbox-pump [:to nil] broadcast-pump)
-        (sp/spawn! proc
-                   {:on-error
-                    (fn [error]
-                      (when-not (= spin-core/spin-cancelled (:type (ex-data error)))
-                        (tel/log! {:level :error :id ::participant-process-error
-                                   :data {:participant (:id p')
-                                          :error (.getMessage ^Throwable error)}}
-                                  "participant process failed")))})
-        (let [p'' (assoc p' :process proc)]
-          (swap! (:participants room) assoc (:id p) p'')
-          p'')))))
+    (let [;; Every join owns fresh lifecycle handles, even when callers reuse
+          ;; the exact Participant value. A delayed leave must never close a
+          ;; replacement incarnation's handler, inbox, or obligations.
+          topics (atom #{[:to (:id p)] [:to nil]})
+          b (:bus room)
+          inbox (bus/filtered b (bus/tail-position b)
+                              (fn [m] (some #(bus/topic-matches? % m) @topics)))
+          p' (assoc p
+                    :active (atom nil)
+                    :obligations (atom {:pending {}})
+                    :topics topics
+                    :cursor (atom nil)
+                    :arbitration (atom {})
+                    :inbox inbox
+                    :participant/incarnation (random-uuid)
+                    ;; The participant carries the room it is JOINED to, so a
+                    ;; handler operates on its actual room — not one baked
+                    ;; into a closure. Critical for fork clones: the same
+                    ;; on-message, joined to a fork, must rehydrate/account
+                    ;; against the FORK, not the parent it was built for.
+                    :room room)
+          proc (binding [v2/*world* (:ctx room)]
+                 (participant-task p' room))]
+      (vc/spawn! proc
+                 {:on-error
+                  (fn [error]
+                    (when-not (spin-cancellation? error)
+                      (tel/log! {:level :error :id ::participant-process-error
+                                 :data {:participant (:id p')
+                                        :error (ex-message error)}}
+                                "participant process failed")))})
+      (let [p'' (assoc p' :process proc)]
+        (swap! (:participants room) assoc (:id p) p'')
+        p''))))
 
 ;; ============================================================================
 ;; Dynamic subscriptions — let participants listen to extra tagged channels
 ;; ============================================================================
 
 (defn subscribe!
-  "Add an extra bus subscription on `topic` that pumps into `p`'s inbox
-   mailbox. Use inside on-message bodies (or after join) when a participant
-   needs to receive messages NOT addressed by `:to`, e.g. an auditor
-   watching `[:type :escalation/budget]` regardless of recipient.
+  "Add `topic` to joined participant `p`'s inbox, e.g. an auditor watching
+   `[:type :escalation/budget]` regardless of recipient. The inbox applies it
+   to the messages it has not read yet. Returns the topic. Idempotent.
 
-   Returns the Subscription. Idempotent on (already-subscribed topic).
-
-   Buffer defaults to dvergr.runtime.bus's policy table; pass an explicit buffer
-   via the 4-arg form."
+   A message matching several of the participant's topics is still delivered
+   once. Reader policies (latest-only topics) do not apply to an inbox: a
+   participant handles every message it receives."
   ([room p topic]
    (subscribe! room p topic nil))
-  ([room p topic buffer]
+  ([room p topic _opts]
    (with-room-lock room
      (ensure-room-work-admitted! room :subscribe)
-     (or (get @(:subs p) topic)
-         (let [sub (binding [ec/*execution-context* (:ctx room)]
-                     (if buffer
-                       (bus/subscribe! (:bus room) topic buffer)
-                       (bus/subscribe! (:bus room) topic)))
-               pump (binding [ec/*execution-context* (:ctx room)]
-                      (drain-into! sub (:inbox-mbx p)))]
-           (swap! (:subs p) assoc topic sub)
-           (swap! (:pumps p) assoc topic pump)
-           sub)))))
+     (bus/topic-matches? topic {})        ; validates the topic
+     (swap! (:topics p) conj topic)
+     topic)))
 
 (defn unsubscribe!
-  "Remove a previously added subscription on `topic` for `p`. The drain
-   pump exits the next time the bus closes the subscription's aseq."
-  [room p topic]
-  (when-let [sub (get @(:subs p) topic)]
-    (bus/unsubscribe! sub)
-    (when-let [pump (get @(:pumps p) topic)]
-      (cleanup-owned-spin! room pump)
-      (swap! (:pumps p) dissoc topic))
-    (swap! (:subs p) dissoc topic))
+  "Remove `topic` from participant `p`'s inbox."
+  [_room p topic]
+  (swap! (:topics p) disj topic)
   nil)
 
 (defn leave
-  "Remove participant from room's routing table and unsubscribe ALL of
-   its bus feeds: the direct inbox, the broadcast sub, and every dynamic
-   `:subs` entry (e.g. the llm-agent's [:type :user/message]). Leaving
-   only the inbox — the previous behavior — left the broadcast/type
-   subscriptions alive feeding the still-running participant spin: a
-   leave/re-join cycle then had TWO live agents answering every message
-   (observed live: duplicate replies 5s apart; one zombie accumulated
-   PER cycle).
-
-   Teardown is deterministic: the participant process, active handler, and
-   every subscription pump are cancelled and detached from the engine; their
-   bus subscriptions are closed. Calling leave repeatedly is safe."
+  "Remove participant from room's routing table, cancel its task and close
+   its inbox. The task's cancellation cancels the handler it awaits (a task it
+   owns, or a computation only it demands); a completion racing in after
+   leave runs nothing after its await point. Calling leave repeatedly is
+   safe."
   ([room participant-id] (leave room participant-id nil))
   ([room participant-id expected-incarnation]
    (when-let [p (locking (:meta room)
@@ -1113,32 +1087,17 @@
                     (when (or (nil? expected-incarnation)
                               (= expected-incarnation (:participant/incarnation current)))
                       current)))]
-    ;; Close the handler slot first. A concurrent participant slice can install
-    ;; a handler only via CAS from nil, so no new handler escapes this boundary.
-     (let [active-spin (locking (:meta room)
-                         (when-let [active (:active p)]
-                           (let [[before _after]
-                                 (swap-vals! active (constantly ::participant-closed))]
-                             (when-not (= ::participant-closed before) before))))]
-       (preparation/cancel-participant! room p)
-       (cleanup-owned-spin! room (:process p))
-       (cleanup-owned-spin! room active-spin)
-      ;; The cancelled handler cannot settle what it owes; the participant does.
-       (settle-obligations! p :abandoned nil true))
-    ;; Closing subscriptions releases their sequence waits; engine cleanup below
-    ;; removes any pump continuation that has not observed closure yet.
-     (when-let [sub (:inbox-sub p)]
-       (bus/unsubscribe! sub))
-     (when-let [subs (:subs p)]
-       (doseq [[topic sub] @subs]
-         (bus/unsubscribe! sub)
-         (swap! subs dissoc topic)))
-     (when-let [pumps (:pumps p)]
-       (doseq [pump (vals @pumps)]
-         (cleanup-owned-spin! room pump))
-       (reset! pumps {}))
-     (when-let [deferred-inbox (:deferred-inbox p)]
-       (reset! deferred-inbox clojure.lang.PersistentQueue/EMPTY))
+     ;; Close the handler slot first. A concurrent participant slice can install
+     ;; a handler only via CAS from nil, so no new handler escapes this boundary.
+     (locking (:meta room)
+       (when-let [active (:active p)]
+         (reset! active ::participant-closed)))
+     (preparation/cancel-participant! room p)
+     (cancel-task! (:process p))
+     ;; The cancelled handler cannot settle what it owes; the participant does.
+     (settle-obligations! p :abandoned nil true)
+     (some-> (:topics p) (reset! #{}))
+     (some-> (:arbitration p) (reset! {}))
      (swap! (:participants room)
             #(if (and (= (:participant/incarnation p)
                          (:participant/incarnation (get % participant-id)))
@@ -1210,19 +1169,12 @@
         (agent-run/unwatch-runs! watch-key)))))
 
 (defn- assert-context-unshared! [room]
+  ;; A room's world is a v2 world: only a `:none` fork shares it (a v2 fork is
+  ;; a world of its own).
   (let [execution-context (:ctx room)
-        root (runtime-ctx/root-ctx execution-context)
-        root? (identical? execution-context root)
-        others (binding [ec/*execution-context* execution-context]
-                 (filterv #(and (not (identical? room %))
-                                (or (identical? execution-context (:ctx %))
-                                    ;; Spindel closes the running flag/executor
-                                    ;; only for a root; its :ctx forks still
-                                    ;; depend on those shared resources.
-                                    (and root?
-                                         (= (:fork-id root)
-                                            (:fork-id (runtime-ctx/root-ctx (:ctx %)))))))
-                          (rreg/list-rooms)))]
+        others (filterv #(and (not (identical? room %))
+                              (identical? execution-context (:ctx %)))
+                        (rreg/list-rooms))]
     (when (seq others)
       (throw (ex-info "Execution context is still owned by other registered Rooms"
                       {:type ::context-still-owned :room-id (:id room)
@@ -1237,7 +1189,7 @@
 (defn- finish-room-context-close! [room required?]
   (when required?
     (assert-context-unshared! room)
-    (when-let [room-ctx (:ctx room)] (ctx/close-context! room-ctx)))
+    (when-let [room-ctx (:ctx room)] (v2/release-world! room-ctx)))
   (swap! (:meta room) assoc fork-transfer-state-key {:state :closed :operation :close})
   nil)
 
@@ -1386,83 +1338,86 @@
 ;; ============================================================================
 ;; Combinators — the asymmetric algebra
 ;;
-;; ask uses a stub asker {:id :inbox} (not a full Participant) — no spin is
-;; spawned, so there is no per-ask leak. The asker is registered just long
+;; ask uses a stub asker {:id :inbox-sub} (not a full Participant) — no task
+;; is started, so there is no per-ask leak. The asker is registered just long
 ;; enough for the reply to be routed, then dissoc'd.
 ;; ============================================================================
 
+(defn- register-asker!
+  "Host side of `ask`: a position on [:to asker-id] at the log's tail, and the
+   stub registered under the Room's lock (transfer either sees it or fences
+   the ask first)."
+  [room asker-id]
+  (with-room-lock room
+    (ensure-room-work-admitted! room :ask)
+    (let [sub (bus/subscribe! (:bus room) [:to asker-id])]
+      (swap! (:participants room) assoc asker-id
+             {:id asker-id :inbox-sub sub})
+      sub)))
+
 (defn ask
-  "Send a message to target-id and await their reply. Returns Spin[Message].
-   The asker is a transient bus subscription on [:to asker-id] — no spin
-   spawned beyond the await.
+  "Send a message to target-id and await their reply. Returns a computation
+   (`v2/spin`) of the reply Message. The asker reads a position on
+   [:to asker-id] taken before the message is posted, so the reply cannot be
+   missed.
 
    `msg-spec` is `{:content str & opts}` where `:metadata` (optional) is
    attached to the dispatched Message — used by agent handlers that pull
    per-session state (chat-ctx, source provenance) from the envelope."
   [room target-id msg-spec]
-  (sp/spin
+  (v2/spin
    (let [asker-id (keyword (str "ask-" (random-uuid)))
-         asker-sub (with-room-lock room
-                     (ensure-room-work-admitted! room :ask)
-                     (let [sub (binding [ec/*execution-context* (:ctx room)]
-                                 (bus/subscribe! (:bus room) [:to asker-id]))]
-                        ;; Register the stub under the same lifecycle lock, so
-                        ;; transfer either sees it or fences the ask first.
-                       (swap! (:participants room) assoc asker-id
-                              {:id asker-id :inbox-sub sub})
-                       sub))]
-      ;; try/finally so the transient subscription + stub are reclaimed on BOTH
-      ;; a normal reply AND cancellation. spindel's cancel-spin! unwinds a spin
-      ;; suspended at this `await` through the finally — and reaches here even
-      ;; when the ask is wrapped in comb/timeout/race — so a cancelled ask never
-      ;; leaks its bus subscription.
+         asker-sub (v2/await (vc/blocking #(register-asker! room asker-id)))]
+     ;; try/finally so the stub is reclaimed on BOTH a normal reply AND
+     ;; cancellation (a race loser, a timeout): cancellation unwinds the run
+     ;; suspended at the await through the finally.
      (try
-       (post! room (message asker-id target-id (:content msg-spec) nil
-                            (:metadata msg-spec)))
-        ;; Take exactly one message off the asker's subscription.
-       (let [[reply _rest] (sp/await (anext (:aseq asker-sub)))]
+       (post room (message asker-id target-id (:content msg-spec) nil
+                           (:metadata msg-spec)))
+       ;; The first message on the asker's position.
+       (let [[reply _] (v2/await (:position asker-sub))]
          reply)
        (finally
-         (bus/unsubscribe! asker-sub)
          (swap! (:participants room) dissoc asker-id))))))
 
 (defn fan-out
-  "Parallel ask to all targets; await all replies. Returns Spin[Vector[Message]]."
+  "Parallel ask to all targets; await all replies. Returns a computation of
+   the vector of replies."
   [room targets msg-spec]
-  (sp/spin
-   (sp/await (apply comb/parallel (mapv #(ask room % msg-spec) targets)))))
+  (v2/spin
+   (v2/await-all (mapv #(ask room % msg-spec) targets))))
 
 (defn race
-  "Send to all targets; return the first reply. Losers cancelled."
+  "Send to all targets; return the first reply. The losers lose the race's
+   demand, so their asks are cancelled."
   [room targets msg-spec]
-  (sp/spin
-   (sp/await (apply comb/race (mapv #(ask room % msg-spec) targets)))))
+  (v2/spin
+   (v2/await-any (mapv #(ask room % msg-spec) targets))))
 
 (defn quorum
-  "Send to all targets; return the first n replies."
+  "Send to all targets; return the first n replies (in arrival order). The
+   asks still pending then are cancelled."
   [room targets msg-spec n]
-  (sp/spin
-   (let [d         (sync/create-deferred (:ctx room))
-         collected (atom [])]
-     (doseq [target targets]
-       (sp/spawn!
-        (sp/spin
-         (let [reply   (sp/await (ask room target msg-spec))
-               current (swap! collected conj reply)]
-           (when (= n (count current))
-             (sync/deliver! d current))))))
-     (sp/await d))))
+  (v2/spin
+   (loop [pending (into {} (map (fn [target]
+                                  [target (v2/spin [target (v2/await (ask room target msg-spec))])]))
+                        targets)
+          replies []]
+     (if (or (>= (count replies) n) (empty? pending))
+       replies
+       (let [[target reply] (v2/await-any (vec (vals pending)))]
+         (recur (dissoc pending target) (conj replies reply)))))))
 
 (defn pipeline
   "Chain ask through targets: each reply becomes the next's content."
   [room targets msg-spec]
-  (sp/spin
+  (v2/spin
    (loop [remaining       targets
           current-content (:content msg-spec)
           last-reply      nil]
      (if (empty? remaining)
        last-reply
-       (let [reply (sp/await (ask room (first remaining)
+       (let [reply (v2/await (ask room (first remaining)
                                   {:content current-content}))]
          (recur (rest remaining) (:content reply) reply))))))
 
@@ -1607,17 +1562,18 @@
          ;; Durability-first for the fork too: fork-local messages persist
          ;; onto the BRANCH (under the root conversation id) inside post!,
          ;; before visibility — replacing the fork's persistence listener.
+         ;; The fork's log starts with the parent's (on record, never
+         ;; delivered): log-based consumers see a continuous record. Forks
+         ;; have their OWN log, so live messages do not leak between parent
+         ;; and fork. (A `:ctx` fork's world is step 5's: it inherits the
+         ;; parent's stream by value there.)
                child-bus  (bus-with-peer-relay child-ctx new-id :fork
-                                               (when fork-store
-                                                 {:durable-append!
-                                                  (fn [msg]
-                                                    (when (rstore/message-shape? msg)
-                                                      (rstore/-store-message! fork-store conv-id msg)))}))
-         ;; Seed the fork's bus log with parent history so log-based
-         ;; consumers see a continuous record (the cursor starts past it —
-         ;; history is never re-delivered). Forks have their OWN bus so
-         ;; live messages do not leak between parent and fork.
-               _          (bus/seed-log! child-bus parent-log)
+                                               (cond-> {:history parent-log}
+                                                 fork-store
+                                                 (assoc :durable-append!
+                                                        (fn [msg]
+                                                          (when (rstore/message-shape? msg)
+                                                            (rstore/-store-message! fork-store conv-id msg))))))
                new-room   (->Room new-id new-slug
                                   (str (:title room) " · fork " short-uuid)
                                   (:id room)
@@ -1747,7 +1703,7 @@
 
 (defn fork-room
   "Fork a Room. Participant cloning requires a HOST thread; reactive callers
-   use `org.replikativ.spindel.blocking/blocking` or an owned native worker.
+   use `org.replikativ.spindel.v2.combinators/blocking` or an owned native worker.
    Failed cloning retains the exact rollback chain in the parent Room until
    child cleanup and native disposal acknowledge success. Run worlds with
    `:clone-participants? false` retain their existing synchronous path."
@@ -2779,7 +2735,7 @@
                    :body            (str "Ready for review."
                                          (when (seq note) (str " " note)))
                    :dvergr/proposal proposal}]
-    (bus/post! (:bus fork) msg)
+    (post! fork msg)
     (binding [ec/*execution-context* (:ctx fork)]
       (peer-bus/post! {:type            :dvergr/merge-proposed
                        :dvergr/origin   (:id fork)
@@ -2811,13 +2767,13 @@
      {:result ::max-iter    :iterations n :last m}"
   [room producer-id critic-id initial-msg
    {:keys [accept? max-iter] :or {max-iter 5}}]
-  (sp/spin
+  (v2/spin
    (loop [i 0
           current initial-msg]
      (if (>= i max-iter)
        {:result ::max-iter :iterations i :last current}
-       (let [draft  (sp/await (ask room producer-id current))
-             review (sp/await (ask room critic-id
+       (let [draft  (v2/await (ask room producer-id current))
+             review (v2/await (ask room critic-id
                                    {:content (:content draft)}))]
          (if (accept? review)
            {:result :accepted :iterations i :draft draft :review review}
@@ -2831,13 +2787,13 @@
    vector of round-vectors of replies."
   [room targets
    {:keys [rounds initial-content] :or {rounds 2 initial-content ""}}]
-  (sp/spin
+  (v2/spin
    (loop [round   0
           content initial-content
           history []]
      (if (>= round rounds)
        history
-       (let [replies (sp/await (fan-out room targets {:content content}))
+       (let [replies (v2/await (fan-out room targets {:content content}))
              next-content (str/join " | " (map :content replies))]
          (recur (inc round) next-content (conj history replies)))))))
 
@@ -2847,13 +2803,13 @@
    in history. Returns Spin yielding history."
   [room initial-msg
    {:keys [pick-fn max-rounds] :or {max-rounds 10}}]
-  (sp/spin
+  (v2/spin
    (loop [round 0
           history [initial-msg]]
      (if (>= round max-rounds)
        history
        (if-let [next-id (pick-fn history)]
-         (let [reply (sp/await (ask room next-id
+         (let [reply (v2/await (ask room next-id
                                     {:content (:content (peek history))}))]
            (recur (inc round) (conj history reply)))
          history)))))
@@ -2869,12 +2825,12 @@
      {:result ::max-rounds :draft str :rounds n}"
   [room mediator-id participants topic
    {:keys [accept? max-rounds] :or {max-rounds 5}}]
-  (sp/spin
+  (v2/spin
    (loop [round 0
           draft topic]
      (if (>= round max-rounds)
        {:result ::max-rounds :draft draft :rounds round}
-       (let [critiques   (sp/await (fan-out room participants
+       (let [critiques   (v2/await (fan-out room participants
                                             {:content draft}))
              all-accept? (every? accept? critiques)]
          (if all-accept?
@@ -2884,7 +2840,7 @@
                                     (map #(str "- " (name (:from %))
                                                ": " (:content %))
                                          critiques))
-                 refined  (sp/await
+                 refined  (v2/await
                            (ask room mediator-id
                                 {:content (str "Draft: " draft
                                                "\nCritiques:\n" feedback)}))]
@@ -2895,22 +2851,20 @@
 ;; ============================================================================
 
 (defn- speculative-extent [room f]
-  (binding [ec/*execution-context* (:ctx room)]
-    ;; Preserve the ordinary public Spin shape: concurrent awaits join the
-    ;; current clean evaluation. Each actual evaluation owns its native extent,
-    ;; including any successor evaluation after reactive invalidation.
-    (sp/spin
-     (sp/await
-      (blocking/blocking
-       (fn []
-       ;; Resolve only on the native bridge: program depends on discourse, and
-       ;; a cold facade load must never compile on the reactive engine.
-         ((requiring-resolve 'dvergr.agent.program/on-worker!)
-          room nil
-          (fn []
-            (let [fork (fork-room room)]
-              (try (f fork)
-                   (finally (discard fork))))))))))))
+  ;; A computation of `(f fork)` on a host worker: the fork's construction
+  ;; (participant cloning) and `f`'s host waits block, so they run off the
+  ;; world (`v2/blocking`). Each evaluation owns its native extent.
+  (v2/spin
+   (v2/await
+    (vc/blocking
+     (fn []
+       ;; Resolve only on the native bridge: program depends on discourse.
+       ((requiring-resolve 'dvergr.agent.program/on-worker!)
+        room nil
+        (fn []
+          (let [fork (fork-room room)]
+            (try (binding [v2/*world* (:ctx fork)] (f fork))
+                 (finally (discard fork)))))))))))
 
 (defn simulate-reply
   "Fork the room, ask `other-id` a hypothetical message, capture their reply,
@@ -2924,20 +2878,16 @@
   (speculative-extent
    room
    (fn [fork]
-     (let [task (ask fork other-id hypothetical-msg)]
-       ;; Deref is a native host boundary here, never inside a Spin. Explicit
-       ;; cancellation also unwinds ask's transient subscription on interruption.
-       (try @task
-            (finally (cleanup-owned-spin! fork task)))))))
+     ;; A host wait on a host worker, never inside a body. Interrupting the
+     ;; worker withdraws the wait, which cancels the ask.
+     (v2/value (ask fork other-id hypothetical-msg)))))
 
 (defn imagine-conversation
-  "Fork, run a workflow function (Room → Spin) in the fork, capture the
-   imagined log, discard. Returns Spin yielding
+  "Fork, run a workflow function (Room → v2 handle) in the fork, capture the
+   imagined log, discard. Returns a computation of
      {:outcome any :imagined-log [Message]}."
   [room workflow-fn]
   (speculative-extent
    room
    (fn [fork]
-     (let [task (workflow-fn fork)]
-       (try {:outcome @task :imagined-log (log fork)}
-            (finally (cleanup-owned-spin! fork task)))))))
+     {:outcome (v2/value (workflow-fn fork)) :imagined-log (log fork)})))
