@@ -534,9 +534,9 @@
       (finally
         ;; Exhaustion retains a waiting Run world. Quiesce every owned runtime
         ;; before releasing its writer governance and finally the root executor.
-        (let [shutdown (d/close-registered-rooms! (:ctx room))]
+        (let [shutdown (d/close-registered-rooms!)]
           (try (kontor-governance/ungovern! conn)
-               (finally (d/close-shutdown-contexts! shutdown))))))))
+               (finally shutdown)))))))
 
 (deftest a-charge-scope-debits-each-charge-once
   (let [[room conn] (ledger-room)

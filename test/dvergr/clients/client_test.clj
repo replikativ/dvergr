@@ -68,7 +68,7 @@
              :status        (atom :running)})
     (try (f)
          (finally
-           (try (d/close-shutdown-contexts! (d/close-registered-rooms! ctx))
+           (try (d/close-registered-rooms!)
                 (finally (reset! daemon/current-daemon saved)))))))
 
 (use-fixtures :each mem-db-fixture sys-db-fixture with-daemon-mock)

@@ -57,7 +57,7 @@
         ;; Review worlds intentionally remain live after these assertions. This
         ;; fixture owns the whole root, so drain all owners before releasing it;
         ;; shutdown does not claim that those proposals merged or were discarded.
-        (d/close-shutdown-contexts! (d/close-registered-rooms! (:ctx room)))))))
+        (d/close-registered-rooms!)))))
 
 (deftest a-search-merges-one-world-and-records-every-member
   (with-room :search-test

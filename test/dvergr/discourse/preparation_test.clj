@@ -339,7 +339,7 @@
                             (throw (ex-info "injected physical close failure" {}))))]
             (is (thrown? clojure.lang.ExceptionInfo (d/close-shutdown-contexts! shutdown)))
             (is (= 3 (count @receipt)) "a failed physical close acknowledges nothing")
-            (d/close-shutdown-contexts! (d/close-registered-rooms! root))
+            (d/close-registered-rooms!)
             (is (= (:fork-id root) (last @closed))))
           (is (empty? @receipt))))
       (finally

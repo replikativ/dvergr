@@ -45,12 +45,12 @@
         (gs/select-workspace! other-id)
         (f room (into {} @opened)))
       (finally
-        (let [shutdown (d/close-registered-rooms! (:ctx room))]
+        (let [shutdown (d/close-registered-rooms!)]
           (try
             (doseq [[_ {:keys [conn cfg]}] @opened]
               (dh/release conn)
               (dh/delete-database cfg))
-            (finally (d/close-shutdown-contexts! shutdown))))))))
+            (finally shutdown)))))))
 
 (defn- snapshot [conn]
   {:head (some-> (repo/head-commit conn) :geschichte.commit/id)

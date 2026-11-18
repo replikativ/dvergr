@@ -28,7 +28,7 @@
        (finally
          ;; :propose keeps review worlds alive. The fixture owns the whole
          ;; computation, not authority to invent a semantic settlement for them.
-         (d/close-shutdown-contexts! (d/close-registered-rooms! (:ctx ~room)))))))
+         (d/close-registered-rooms!)))))
 
 (defn- opts [room]
   {:task "prepare" :attempts 1 :principal (assoc principal/local-principal
@@ -227,7 +227,7 @@
             (is (empty? (run/active-runs (:id room)))))))
       (finally
         (deliver release true)
-        (d/close-shutdown-contexts! (d/close-registered-rooms! (:ctx room)))))))
+        (d/close-registered-rooms!)))))
 
 (deftest scope-intersection-attenuates-paths-and-kb-kinds
   (let [declared {:repo ["/" "" "docs/"]

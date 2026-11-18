@@ -46,7 +46,7 @@
           (with-redefs [server/current-daemon (constantly (daemon c))] (f)))
         (finally
           (reset! authorize policy)
-          (d/close-shutdown-contexts! (d/close-registered-rooms! c)))))))
+          (d/close-registered-rooms!))))))
 
 (defn- session [principal & [meta]]
   (let [sent (atom [])

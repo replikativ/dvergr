@@ -108,7 +108,7 @@
           ;; These Rooms share one root executor: drain every owner first,
           ;; then release the context once, rather than closing the first
           ;; Room's root underneath its still-registered sibling.
-          (d/close-shutdown-contexts! (d/close-registered-rooms! c)))))))
+          (d/close-registered-rooms!))))))
 
 (defn- only-open
   "Anyone may list; only Alice reads and writes a room, the open one."

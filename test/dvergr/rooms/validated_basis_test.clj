@@ -29,9 +29,9 @@
             (ygg/register! system)
             (f room system conn)))
         (finally
-          (let [shutdown (discourse/close-registered-rooms! (:ctx room))]
+          (let [shutdown (discourse/close-registered-rooms!)]
             (try (d/release conn) (d/delete-database cfg)
-                 (finally (discourse/close-shutdown-contexts! shutdown)))))))))
+                 (finally shutdown))))))))
 
 (defn- snapshot [conn]
   {:head (some-> (repo/head-commit conn) :geschichte.commit/id)

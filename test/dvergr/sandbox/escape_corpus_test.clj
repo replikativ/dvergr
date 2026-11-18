@@ -50,7 +50,7 @@
       (sandbox/setup-agent-namespaces! sci-ctx ec)
       (f sci-ctx ec)
       (finally
-        (d/close-shutdown-contexts! (d/close-registered-rooms! ec))))))
+        (d/close-registered-rooms!)))))
 
 (defn- eval-in
   "Evaluate `code` the way production does: execution context bound (as
