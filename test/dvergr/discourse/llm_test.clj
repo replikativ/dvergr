@@ -2,8 +2,8 @@
   "Tests for dvergr.discourse.llm — the LLM-backed participant constructor.
    Uses a mock run-turn-fn to simulate LLM responses; no real API calls."
   (:require [clojure.test :refer [deftest is testing]]
-            [org.replikativ.spindel.core :as sp]
             [org.replikativ.spindel.engine.core :as ec]
+            [org.replikativ.spindel.v2.core :as v2]
             [dvergr.discourse :as d]
             [dvergr.discourse.attention :as attention]
             [dvergr.discourse.llm :as llm]
@@ -62,13 +62,27 @@
    after the event that would have caused it has settled."
   1000)
 
+(defn- test-room
+  "A Room in a world of its own, registered under a fresh id (rooms are
+   registered JVM-wide by id); its slug is `id`'s name."
+  ([id] (test-room id {}))
+  ([id opts]
+   (d/make-room (merge {:slug (name id) :ctx (runtime-ctx/world)}
+                       opts
+                       {:id (keyword (str (name id) "-" (random-uuid)))}))))
+
+(defn- test-room-opts
+  "`d/make-room` opts for a test Room: a world of its own, a fresh id."
+  [opts]
+  (test-room (:id opts) (dissoc opts :id)))
+
 (defn- ask-promise
-  "Start `(spin-fn room)` and return a promise of its value."
+  "Start `(spin-fn room)` (a v2 handle made in the room's world) and return a
+   promise of its value."
   [room spin-fn]
   (let [p (promise)]
-    (binding [ec/*execution-context* (:ctx room)]
-      (sp/spawn!
-       (sp/spin (deliver p (sp/await (spin-fn room))))))
+    (binding [v2/*world* (:ctx room)]
+      (v2/value-async (spin-fn room) (fn [v _err?] (deliver p v))))
     p))
 
 (defn- await-spin
@@ -133,23 +147,23 @@
 
 (deftest isolated-room-fork-reuses-the-forked-working-interpreter
   (testing "participant cloning selects the inherited SCI world without registering another"
-    (let [parent (d/room :llm-world-parent)
+    (let [parent (test-room :llm-world-parent)
           parent-db (random-uuid)
           fork* (atom nil)]
       (try
-        (binding [ec/*execution-context* (:ctx parent)]
+        (binding [v2/*world* (:ctx parent)]
           (d/join parent
                   (llm/llm-agent
                    {:id :researcher
                     :spec {:provider :mock :model "mock"}
                     :run-turn-fn (make-mock-turn-fn (atom []))})))
-        (is (empty? (binding [ec/*execution-context* (:ctx parent)]
+        (is (empty? (binding [v2/*world* (:ctx parent)]
                       (component/registered)))
             "a joined room participant does not eagerly allocate a room-less fallback")
         (let [working (room-context/ensure-ctx!
                        parent :researcher {:budget-dollars 1.0})
               parent-sci (cc/sci-context-in working (:ctx parent))]
-          (is (= 1 (count (binding [ec/*execution-context* (:ctx parent)]
+          (is (= 1 (count (binding [v2/*world* (:ctx parent)]
                             (component/registered)))))
           (is (= [:parent]
                  (:value (sandbox/eval-code
@@ -182,7 +196,7 @@
               (is (identical? (:ctx fork) (:spindel-ctx child-working)))
               (is (not (identical? (:db-conn working) (:db-conn child-working)))
                   "child persistence never retains the raw parent connection")
-              (is (= 1 (count (binding [ec/*execution-context* (:ctx fork)]
+              (is (= 1 (count (binding [v2/*world* (:ctx fork)]
                                 (component/registered))))
                   "the participant factory did not allocate a second interpreter")
               (is (= (:id parent)
@@ -290,9 +304,9 @@
 
 (deftest single-turn-replies
   (testing "Agent replies after a single :complete turn"
-    (let [r (d/room :t)
+    (let [r (test-room :t)
           script (atom [[:complete "Hello, I'm ready to help."]])]
-      (binding [ec/*execution-context* (:ctx r)]
+      (binding [v2/*world* (:ctx r)]
         (d/join r (llm/llm-agent
                    {:id :researcher
                     :spec {:provider :mock :model "mock"
@@ -307,7 +321,7 @@
 (deftest agent-turn-persists-and-correlates-one-run
   (testing "one inbound trigger owns all model rounds, activity, and final output"
     (let [st (memory/make)
-          r (d/make-room {:id :run-correlated :store st})
+          r (test-room-opts {:id :run-correlated :store st})
           calls (atom 0)
           turn-fn (fn [chat-ctx _opts]
                     (if (= 1 (swap! calls inc))
@@ -322,7 +336,7 @@
                       (do
                         (cc/add-message! chat-ctx {:role :assistant :content "done"})
                         :complete)))]
-      (binding [ec/*execution-context* (:ctx r)]
+      (binding [v2/*world* (:ctx r)]
         (d/join r (llm/llm-agent {:id :researcher
                                   :spec {:provider :mock :model "mock"}
                                   :run-turn-fn turn-fn})))
@@ -353,7 +367,7 @@
 (deftest targeted-cancel-does-not-cancel-the-next-run
   (testing "a Run-local cancellation token expires with that Run"
     (let [st (memory/make)
-          r (d/make-room {:id :run-cancel-reuse :store st})
+          r (test-room-opts {:id :run-cancel-reuse :store st})
           first-started (promise)
           calls (atom 0)
           turn-fn
@@ -369,7 +383,7 @@
               (do
                 (cc/add-message! chat-ctx {:role :assistant :content "second completed"})
                 :complete)))]
-      (binding [ec/*execution-context* (:ctx r)]
+      (binding [v2/*world* (:ctx r)]
         (d/join r (llm/llm-agent {:id :worker
                                   :spec {:provider :mock :model "mock"}
                                   :run-turn-fn turn-fn})))
@@ -398,7 +412,7 @@
 (deftest run-finish-is-observed-after-durable-output
   (testing "a finished event is a safe frontier for querying correlated output"
     (let [st (memory/make)
-          r (d/make-room {:id :run-output-frontier :store st})
+          r (test-room-opts {:id :run-output-frontier :store st})
           observed (promise)
           watch-key (random-uuid)
           turn-fn (fn [chat-ctx _opts]
@@ -415,7 +429,7 @@
                        (some #(and (= (:run/id run) (get-in % [:metadata :run-id]))
                                    (= :worker (:from %)))
                              (d/messages r {:limit 20})))))))
-        (binding [ec/*execution-context* (:ctx r)]
+        (binding [v2/*world* (:ctx r)]
           (d/join r (llm/llm-agent {:id :worker
                                     :spec {:provider :mock :model "mock"}
                                     :run-turn-fn turn-fn})))
@@ -430,11 +444,11 @@
   (testing "completion is not recorded when the correlated output cannot persist"
     (let [base (memory/make)
           st (fail-output-store base :worker)
-          r (d/make-room {:id :run-output-failure :store st})
+          r (test-room-opts {:id :run-output-failure :store st})
           turn-fn (fn [chat-ctx _opts]
                     (cc/add-message! chat-ctx {:role :assistant :content "lost output"})
                     :complete)]
-      (binding [ec/*execution-context* (:ctx r)]
+      (binding [v2/*world* (:ctx r)]
         (d/join r (llm/llm-agent {:id :worker
                                   :spec {:provider :mock :model "mock"}
                                   :run-turn-fn turn-fn})))
@@ -454,11 +468,11 @@
 (deftest a-silent-reply-completes-its-run
   (testing "[SKIP] posts nothing, completes the Run and lets the Room close"
     (let [st (memory/make)
-          r (d/make-room {:id :run-silent-reply :store st})
+          r (test-room-opts {:id :run-silent-reply :store st})
           turn-fn (fn [chat-ctx _opts]
                     (cc/add-message! chat-ctx {:role :assistant :content "[SKIP]"})
                     :complete)]
-      (binding [ec/*execution-context* (:ctx r)]
+      (binding [v2/*world* (:ctx r)]
         (d/join r (llm/llm-agent {:id :worker
                                   :spec {:provider :mock :model "mock"}
                                   :run-turn-fn turn-fn})))
@@ -477,7 +491,7 @@
 (deftest a-reply-withheld-by-a-wrapper-completes-its-run
   (testing "any wrapper that drops the reply settles the Run, not only silence"
     (let [st (memory/make)
-          r (d/make-room {:id :run-withheld-reply :store st})
+          r (test-room-opts {:id :run-withheld-reply :store st})
           turn-fn (fn [chat-ctx _opts]
                     (cc/add-message! chat-ctx {:role :assistant :content "a real answer"})
                     :complete)
@@ -486,8 +500,8 @@
                                 :run-turn-fn turn-fn})
           inner (:on-message agent)
           dropping (assoc agent :on-message
-                          (fn [p msg] (sp/spin (do (sp/await (inner p msg)) nil))))]
-      (binding [ec/*execution-context* (:ctx r)]
+                          (fn [p msg] (v2/task (do (v2/await (inner p msg)) nil))))]
+      (binding [v2/*world* (:ctx r)]
         (d/join r dropping))
       (try
         (d/post! r (d/message :alice :worker "go"))
@@ -500,10 +514,10 @@
 (deftest leaving-mid-turn-finishes-the-run
   (testing "a participant that leaves while its turn runs cancels and finishes its Run"
     (let [st (memory/make)
-          r (d/make-room {:id :run-leave-mid-turn :store st})
+          r (test-room-opts {:id :run-leave-mid-turn :store st})
           entered (promise)
           turn-fn (block-until-cancelled-step entered wait-ms)]
-      (binding [ec/*execution-context* (:ctx r)]
+      (binding [v2/*world* (:ctx r)]
         (d/join r (llm/llm-agent {:id :worker
                                   :spec {:provider :mock :model "mock"}
                                   :run-turn-fn turn-fn})))
@@ -522,7 +536,7 @@
 (deftest an-abandoned-turn-keeps-its-run-until-its-call-returns
   (testing "leaving cancels the Run, which stays live until the in-flight call returns"
     (let [st (memory/make)
-          r (d/make-room {:id :run-leave-in-flight :store st})
+          r (test-room-opts {:id :run-leave-in-flight :store st})
           entered (promise)
           gate (promise)
           turn-fn (fn [_chat-ctx _opts]
@@ -530,7 +544,7 @@
                     ;; a call that does not poll :cancel?
                     (deref gate 10000 nil)
                     :complete)]
-      (binding [ec/*execution-context* (:ctx r)]
+      (binding [v2/*world* (:ctx r)]
         (d/join r (llm/llm-agent {:id :worker
                                   :spec {:provider :mock :model "mock"}
                                   :run-turn-fn turn-fn})))
@@ -573,11 +587,11 @@
 (deftest a-refused-terminal-write-of-a-silent-turn-is-retried
   (testing "the Run stays live while its finish is refused, then completes"
     (let [st (refuse-terminal-writes (memory/make) 2)
-          r (d/make-room {:id :run-silent-retry :store st})
+          r (test-room-opts {:id :run-silent-retry :store st})
           turn-fn (fn [chat-ctx _opts]
                     (cc/add-message! chat-ctx {:role :assistant :content "[SKIP]"})
                     :complete)]
-      (binding [ec/*execution-context* (:ctx r)]
+      (binding [v2/*world* (:ctx r)]
         (d/join r (llm/llm-agent {:id :worker
                                   :spec {:provider :mock :model "mock"}
                                   :run-turn-fn turn-fn})))
@@ -591,11 +605,11 @@
 
 (deftest multi-turn-loop-continues-until-complete
   (testing "Agent loops :continue → :continue → :complete; reply is the last"
-    (let [r (d/room :t)
+    (let [r (test-room :t)
           script (atom [[:continue "Step 1: thinking..."]
                         [:continue "Step 2: refining..."]
                         [:complete "Final answer."]])]
-      (binding [ec/*execution-context* (:ctx r)]
+      (binding [v2/*world* (:ctx r)]
         (d/join r (llm/llm-agent
                    {:id :worker
                     :spec {:provider :mock :model "mock"}
@@ -613,7 +627,7 @@
 ;; chat-ctx whose budget signal can be flipped to exhausted on demand.
 
 (deftest controlled-stop-fails-the-run-without-posting-a-placeholder-and-can-answer-again
-  (let [r (d/make-room {:id :controlled-stop-participant :store (memory/make)})
+  (let [r (test-room-opts {:id :controlled-stop-participant :store (memory/make)})
         calls (atom 0)
         stopped (promise)
         key (random-uuid)
@@ -626,7 +640,7 @@
       (run/watch-runs! key (fn [{:keys [type run]}]
                              (when (and (= :run/finished type) (= (:id r) (:run/room run)))
                                (deliver stopped run))))
-      (binding [ec/*execution-context* (:ctx r)]
+      (binding [v2/*world* (:ctx r)]
         (d/join r (llm/llm-agent {:id :worker :spec {:provider :mock :model "mock"} :run-turn-fn turn-fn})))
       (d/post! r (d/message :human :worker "first request"))
       (let [record (deref stopped wait-ms ::timeout)]
@@ -640,7 +654,7 @@
       (finally (run/unwatch-runs! key) (d/close-room! r)))))
 
 (deftest cancellation-before-controlled-stop-finalization-keeps-cancel-reason
-  (let [r (d/make-room {:id :cancel-controlled-stop :store (memory/make)})
+  (let [r (test-room-opts {:id :cancel-controlled-stop :store (memory/make)})
         stopped (promise) key (random-uuid) stopping (atom nil)
         release d/release-obligation!
         turn-fn (fn [_ {:keys [run-id]}]
@@ -659,7 +673,7 @@
                         (reset! stopping nil)
                         (run/cancel-run! id))
                       (apply release args))]
-        (binding [ec/*execution-context* (:ctx r)]
+        (binding [v2/*world* (:ctx r)]
           (d/join r (llm/llm-agent {:id :worker :spec {:provider :mock :model "mock"} :run-turn-fn turn-fn})))
         (d/post! r (d/message :human :worker "cancel at finalization"))
         (let [record (deref stopped wait-ms ::timeout)]
@@ -671,10 +685,10 @@
 
 (deftest error-turn-terminates-cleanly
   (testing "Agent returns last assistant message even if a turn errors"
-    (let [r (d/room :t)
+    (let [r (test-room :t)
           script (atom [[:continue "partial work"]
                         [:error nil]])]
-      (binding [ec/*execution-context* (:ctx r)]
+      (binding [v2/*world* (:ctx r)]
         (d/join r (llm/llm-agent
                    {:id :flaky
                     :spec {:provider :mock :model "mock"}
@@ -686,12 +700,12 @@
   (testing "a turn that ends with NO error tag and NO new assistant message
             (e.g. provider resolution failed before any generation) must NOT
             re-post the seeded prior reply — #38, the 'repeating' bug"
-    (let [r (d/room :t)
+    (let [r (test-room :t)
           ;; ask 1 answers normally; ask 2's turn completes SILENTLY (no
           ;; message added, no error tag) — the shape a missing provider makes.
           script (atom [[:complete "First answer."]
                         [:complete nil]])]
-      (binding [ec/*execution-context* (:ctx r)]
+      (binding [v2/*world* (:ctx r)]
         (d/join r (llm/llm-agent
                    {:id :quiet
                     :spec {:provider :mock :model "mock"}
@@ -706,12 +720,12 @@
 
 (deftest agent-composes-with-iterative-refinement
   (testing "Two llm-agents (coder + reviewer) drive iterative-refinement"
-    (let [r (d/room :t)
+    (let [r (test-room :t)
           coder-script    (atom [[:complete "draft v1"]
                                  [:complete "draft v2 with fix"]])
           reviewer-script (atom [[:complete "needs work"]
                                  [:complete "lgtm"]])]
-      (binding [ec/*execution-context* (:ctx r)]
+      (binding [v2/*world* (:ctx r)]
         (d/join r (llm/llm-agent
                    {:id :coder
                     :spec {:provider :mock :model "mock"}
@@ -732,9 +746,9 @@
 
 (deftest agent-composes-with-simulate-reply
   (testing "Theory-of-mind probe on an llm-agent leaves parent state intact"
-    (let [r (d/room :t)
+    (let [r (test-room :t)
           script (atom [[:complete "Hi from the agent"]])]
-      (binding [ec/*execution-context* (:ctx r)]
+      (binding [v2/*world* (:ctx r)]
         (d/join r (llm/llm-agent
                    {:id :a
                     :spec {:provider :mock :model "mock"}
@@ -805,12 +819,12 @@
 (deftest same-thread-message-steers-mid-turn
   (testing "same-thread content arriving DURING a turn cancels the in-flight call,
             folds in, and the next call answers — nothing lost, nothing stale"
-    (let [r        (d/room :steer-room)
+    (let [r        (test-room :steer-room)
           entered  (promise)
           steps    (atom [(block-until-cancelled-step entered wait-ms)
                           (reply-step "steered answer")])
           calls    (atom [])]
-      (binding [ec/*execution-context* (:ctx r)]
+      (binding [v2/*world* (:ctx r)]
         (d/join r (llm/llm-agent {:id :steer-worker
                                   :spec {:provider :mock :model "mock"}
                                   :budget {:dollars 10.0}
@@ -829,7 +843,7 @@
 
 (deftest different-thread-messages-queue-globally-fifo
   (testing "multiple topics do not cancel the active execution or reorder at hand-back"
-    (let [r       (d/room :thread-queue-room)
+    (let [r       (test-room :thread-queue-room)
           entered (promise)
           gate    (promise)
           steps   (atom [(fn [chat-ctx opts]
@@ -839,7 +853,7 @@
                          (reply-step "third answer")
                          (reply-step "fourth answer")])
           calls   (atom [])]
-      (binding [ec/*execution-context* (:ctx r)]
+      (binding [v2/*world* (:ctx r)]
         (d/join r (llm/llm-agent {:id :thread-worker
                                   :spec {:provider :mock :model "mock"}
                                   :budget {:dollars 10.0}
@@ -868,7 +882,7 @@
 (deftest attention-policy-can-queue-same-thread-peer-chatter
   (testing "thread membership does not permanently imply interruption"
     (let [st      (memory/make)
-          r       (d/make-room {:id :peer-attention-room :store st})
+          r       (test-room-opts {:id :peer-attention-room :store st})
           entered (promise)
           gate    (promise)
           steps   (atom [(fn [chat-ctx opts]
@@ -881,7 +895,7 @@
                              (= :peer (:from incoming-message)))
                       (attention/enqueue :test/peer-chatter)
                       (llm/default-attention-policy context)))]
-      (binding [ec/*execution-context* (:ctx r)]
+      (binding [v2/*world* (:ctx r)]
         (d/join r (llm/llm-agent {:id :policy-worker
                                   :spec {:provider :mock :model "mock"}
                                   :budget {:dollars 10.0}
@@ -911,7 +925,7 @@
               "applied enqueue names the exact successor Run"))))))
 
 (deftest attention-policy-cancel-is-run-local-and-future-work-recovers
-  (let [r (d/make-room {:id :policy-cancel-room :store (memory/make)})
+  (let [r (test-room-opts {:id :policy-cancel-room :store (memory/make)})
         entered (promise)
         steps (atom [(block-until-cancelled-step entered wait-ms)
                      (reply-step "recovered answer")])
@@ -922,7 +936,7 @@
                                       :at :now
                                       :reason :test/authorized-cancel}))]
     (try
-      (binding [ec/*execution-context* (:ctx r)]
+      (binding [v2/*world* (:ctx r)]
         (d/join r (llm/llm-agent {:id :policy-cancel-worker
                                   :spec {:provider :mock :model "mock"}
                                   :budget {:dollars 10.0}
@@ -944,7 +958,7 @@
         (d/close-room! r)))))
 
 (deftest attention-policy-suspend-includes-memory-at-safe-boundary
-  (let [r (d/make-room {:id :policy-suspend-room :store (memory/make)})
+  (let [r (test-room-opts {:id :policy-suspend-room :store (memory/make)})
         entered (promise)
         observed (atom nil)
         inspect-memory
@@ -965,7 +979,7 @@
                                       :at :next-safe-boundary
                                       :reason :test/wait}))]
     (try
-      (binding [ec/*execution-context* (:ctx r)]
+      (binding [v2/*world* (:ctx r)]
         (d/join r (llm/llm-agent {:id :policy-suspend-worker
                                   :spec {:provider :mock :model "mock"}
                                   :budget {:dollars 10.0}
@@ -988,7 +1002,7 @@
         (d/close-room! r)))))
 
 (deftest non-preempting-include-is-admitted-between-provider-rounds
-  (let [r (d/make-room {:id :policy-include-boundary :store (memory/make)})
+  (let [r (test-room-opts {:id :policy-include-boundary :store (memory/make)})
         entered (promise)
         gate (promise)
         observed (atom nil)
@@ -1007,7 +1021,7 @@
                                       :at :next-safe-boundary
                                       :reason :test/include-next-round}))]
     (try
-      (binding [ec/*execution-context* (:ctx r)]
+      (binding [v2/*world* (:ctx r)]
         (d/join r (llm/llm-agent {:id :include-worker
                                   :spec {:provider :mock :model "mock"}
                                   :budget {:dollars 10.0}
@@ -1035,7 +1049,7 @@
 
 (deftest unsupported-attention-remains-deferred-without-becoming-a-new-run
   (let [st (memory/make)
-        r (d/make-room {:id :policy-deferred :store st})
+        r (test-room-opts {:id :policy-deferred :store st})
         entered (promise)
         gate (promise)
         calls (atom [])
@@ -1050,7 +1064,7 @@
                                       :at :after-tool
                                       :reason :test/provider-boundary}))]
     (try
-      (binding [ec/*execution-context* (:ctx r)]
+      (binding [v2/*world* (:ctx r)]
         (d/join r (llm/llm-agent {:id :deferred-worker
                                   :spec {:provider :mock :model "mock"}
                                   :attention-policy policy
@@ -1085,7 +1099,7 @@
 
 (deftest include-now-updates-working-memory-before-provider-settles
   (let [st (memory/make)
-        r (d/make-room {:id :policy-include-now :store st})
+        r (test-room-opts {:id :policy-include-now :store st})
         entered (promise)
         gate (promise)
         steps (atom [(fn [chat-ctx _]
@@ -1100,7 +1114,7 @@
                                       :at :now
                                       :reason :test/include-now}))]
     (try
-      (binding [ec/*execution-context* (:ctx r)]
+      (binding [v2/*world* (:ctx r)]
         (d/join r (llm/llm-agent {:id :now-worker
                                   :spec {:provider :mock :model "mock"}
                                   :attention-policy policy
@@ -1127,7 +1141,7 @@
 
 (deftest preempting-include-now-precedes-cancel-settlement
   (let [st (memory/make)
-        r (d/make-room {:id :policy-restart-now :store st})
+        r (test-room-opts {:id :policy-restart-now :store st})
         entered (promise)
         cancel-seen (promise)
         settle (promise)
@@ -1151,7 +1165,7 @@
                                       :at :now
                                       :reason :test/restart-now}))]
     (try
-      (binding [ec/*execution-context* (:ctx r)]
+      (binding [v2/*world* (:ctx r)]
         (d/join r (llm/llm-agent {:id :restart-now-worker
                                   :spec {:provider :mock :model "mock"}
                                   :attention-policy policy
@@ -1175,7 +1189,7 @@
 
 (deftest quiescent-include-waits-until-run-exit
   (let [st (memory/make)
-        r (d/make-room {:id :policy-include-quiescent :store st})
+        r (test-room-opts {:id :policy-include-quiescent :store st})
         entered (promise)
         gate (promise)
         before-quiescence (atom nil)
@@ -1203,7 +1217,7 @@
                                       :at :quiescent
                                       :reason :test/include-quiescent}))]
     (try
-      (binding [ec/*execution-context* (:ctx r)]
+      (binding [v2/*world* (:ctx r)]
         (d/join r (llm/llm-agent {:id :quiescent-worker
                                   :spec {:provider :mock :model "mock"}
                                   :attention-policy policy
@@ -1233,11 +1247,11 @@
 
 (deftest cancel-directive-mid-turn
   (testing ":directive/cancel PREEMPTS a running turn (it used to queue behind it)"
-    (let [r       (d/room :cancel-room)
+    (let [r       (test-room :cancel-room)
           entered (promise)
           steps   (atom [(block-until-cancelled-step entered wait-ms)])
           calls   (atom [])]
-      (binding [ec/*execution-context* (:ctx r)]
+      (binding [v2/*world* (:ctx r)]
         (d/join r (llm/llm-agent {:id :cancel-worker
                                   :spec {:provider :mock :model "mock"}
                                   :budget {:dollars 10.0}
@@ -1254,11 +1268,11 @@
 (deftest raise-budget-does-not-preempt
   (testing "a raise-budget directive mid-turn applies inline and the SAME call
             completes (never cancelled)"
-    (let [r       (d/room :budget-room)
+    (let [r       (test-room :budget-room)
           gate    (promise)
           steps   (atom [(gated-reply-step gate "done under new budget")])
           calls   (atom [])]
-      (binding [ec/*execution-context* (:ctx r)]
+      (binding [v2/*world* (:ctx r)]
         (d/join r (llm/llm-agent {:id :budget-worker
                                   :spec {:provider :mock :model "mock"}
                                   :budget {:dollars 1.0}
@@ -1276,12 +1290,12 @@
 (deftest switch-model-mid-turn-restarts-call
   (testing ":directive/switch-model cancels the in-flight call and restarts it
             under the swapped spec"
-    (let [r       (d/room :switch-room)
+    (let [r       (test-room :switch-room)
           entered (promise)
           steps   (atom [(block-until-cancelled-step entered wait-ms)
                          (reply-step "answer from new model")])
           calls   (atom [])]
-      (binding [ec/*execution-context* (:ctx r)]
+      (binding [v2/*world* (:ctx r)]
         (d/join r (llm/llm-agent {:id :switch-worker
                                   :spec {:provider :mock :model "mock-1"}
                                   :budget {:dollars 10.0}
@@ -1305,7 +1319,7 @@
 
 (deftest idle-switch-drives-the-default-turn-options
   (testing "the shipped run-turn bridge receives the switched provider and model"
-    (let [r (d/room :default-switch-room)
+    (let [r (test-room :default-switch-room)
           calls (atom [])]
       (try
         (with-redefs [chat-agent/run-agent-turn!
@@ -1314,7 +1328,7 @@
                         (cc/add-message! chat-ctx
                                          {:role :assistant :content "switched"})
                         :complete)]
-          (binding [ec/*execution-context* (:ctx r)]
+          (binding [v2/*world* (:ctx r)]
             (d/join r (llm/llm-agent
                        {:id :switch-worker
                         :spec {:provider :old-provider :model "old-model"}})))
@@ -1333,7 +1347,7 @@
           (d/close-room! r))))))
 
 (deftest omitted-provider-is-completed-from-the-model-registry
-  (let [r (d/room :provider-inference-room)
+  (let [r (test-room :provider-inference-room)
         calls (atom [])]
     (try
       (with-redefs [chat-agent/run-agent-turn!
@@ -1342,7 +1356,7 @@
                       (cc/add-message! chat-ctx
                                        {:role :assistant :content "inferred"})
                       :complete)]
-        (binding [ec/*execution-context* (:ctx r)]
+        (binding [v2/*world* (:ctx r)]
           (d/join r (llm/llm-agent
                      {:id :inferred-worker
                       :spec {:model "gpt-5.6-sol"}})))
@@ -1369,7 +1383,7 @@
 (deftest inferred-provider-reaches-the-default-formatter
   (with-isolated-model-registry
     (fn []
-      (let [r (d/room :provider-formatter-room)
+      (let [r (test-room :provider-formatter-room)
             model-id "formatter-inference-test-model"
             formatted (atom [])
             calls (atom [])
@@ -1388,7 +1402,7 @@
                            :tool-calls []
                            :usage {:input-tokens 1 :output-tokens 1}
                            :stop-reason :end-turn})]
-            (binding [ec/*execution-context* (:ctx r)]
+            (binding [v2/*world* (:ctx r)]
               (d/join r (llm/llm-agent
                          {:id :formatter-worker
                           :spec {:model model-id}
@@ -1425,7 +1439,7 @@
            "Lazy model loading still works after the isolated scope"))))
 
 (deftest fork-snapshots-the-latest-switched-spec
-  (let [parent (d/room :switched-fork-parent)
+  (let [parent (test-room :switched-fork-parent)
         fork* (atom nil)
         calls (atom [])
         turn-fn (fn [chat-ctx opts]
@@ -1437,7 +1451,7 @@
                   (cc/add-message! chat-ctx {:role :assistant :content "ok"})
                   :complete)]
     (try
-      (binding [ec/*execution-context* (:ctx parent)]
+      (binding [v2/*world* (:ctx parent)]
         (d/join parent
                 (llm/llm-agent {:id :fork-worker
                                 :spec {:provider :mock :model "mock-1"}
@@ -1484,12 +1498,12 @@
 
 (deftest a-fork-clone-keeps-the-reply-hook-and-room-safety
   (testing "the fork factory rebuilds the agent with its :on-reply and :room-safe?"
-    (let [r (d/room :llm-factory-options)
+    (let [r (test-room :llm-factory-options)
           hook (fn [content] {:content content :notes []})
           captured (atom [])
           orig llm/llm-agent]
       (try
-        (binding [ec/*execution-context* (:ctx r)]
+        (binding [v2/*world* (:ctx r)]
           (let [bare (llm/llm-agent {:id :bare :spec {:provider :mock :model "mock"}
                                      :room-safe? false :on-reply hook
                                      :run-turn-fn (make-mock-turn-fn (atom []))})
@@ -1510,9 +1524,9 @@
 (deftest a-fork-clone-behaves-like-its-original
   (testing "a room-safe agent's clone strips a leaked annotation; a bare agent's clone does not"
     (doseq [[safe? expected] [[true "hi"] [false "[bob · 10:00] hi"]]]
-      (let [r (d/room (keyword (str "llm-clone-" safe?)))]
+      (let [r (test-room (keyword (str "llm-clone-" safe?)))]
         (try
-          (binding [ec/*execution-context* (:ctx r)]
+          (binding [v2/*world* (:ctx r)]
             (let [p (llm/llm-agent {:id :cl :spec {:provider :mock :model "mock"}
                                     :room-safe? safe?
                                     :run-turn-fn (make-mock-turn-fn (atom [[:complete "[bob · 10:00] hi"]]))})]
