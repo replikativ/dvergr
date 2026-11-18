@@ -172,8 +172,11 @@ explicitly handed to another owner; a cancelled task's children are cancelled wi
 world completion for rooms). A cancelled `offload`/`blocking` is interrupted, and its task joins only
 when the host work has acknowledged its exit.
 
-**K4 Native work.** Host work (I/O, provider calls, SCI evaluation, processes) runs only inside
-`offload`/`blocking`/`await-op` owned by a task. `Future.cancel` is never an exit acknowledgement.
+**K4 Native work.** Host work (I/O, provider calls, SCI evaluation, processes) runs only as a
+resource of a task: the `offload` effect or `await-op` in the task's own body (dvergr's `blocking`
+macro expands to `(await (offload f))`). The engine's `blocking` combinator is a computation: a task
+join does not wait for it (only world completion does), so task bodies do not use it.
+`Future.cancel` is never an exit acknowledgement.
 
 **K5 Deadlines.** A deadline is a race between the work and a sleep **inside one task**: the work is
 created inside the racing task, so on timeout it is a loser and is cancelled; the caller continues at
@@ -241,7 +244,7 @@ wrappers; foerster's inference when given an authority. A world nobody funded sp
 
 **H1** World state: plain data only (O2).
 **H2** Host-only operations (`post!`, close, owner start, durable writes) refuse inside a body.
-**H3** Blocking work in a body goes through `blocking`/`offload` (K4).
+**H3** Blocking work in a body goes through dvergr's `blocking` macro, i.e. the `offload` effect (K4).
 **H4** Worlds cross only through `send-world!`, host `observe!`/`value`, and handles resolved by
 lineage; a body never awaits another world's source.
 **H5** `selected-world` refuses worlds outside the owner's lineage (O3).
