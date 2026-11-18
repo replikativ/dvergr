@@ -143,7 +143,7 @@ its task has joined (K3).
 **R8 One deadline.** A Run has one monotonic deadline covering admission and execution (K5).
 
 **R9 Settlement of a cancelled Run.** The Run's owner finishes the Run **after** the task joined, from
-the host (`on-joined`), not from a finalizer in the body [Q9: proposed].
+the host (`on-joined`), not from a finalizer in the body [Q9].
 
 **R10 Lost receipts.** A lost receipt is recovered by retrying the frozen command under the same
 identity, never by re-running a callback.
