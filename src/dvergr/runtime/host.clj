@@ -12,7 +12,8 @@
    body (H2).
 
    The host executor (`executor`, `settle!`, `submit!`, O1a) runs host work no
-   task can own: bookkeeping after a join and the I/O pumps of processes."
+   task can own: bookkeeping after a join and the I/O pumps of processes.
+   `stall-bounded` keeps a stream's stall bound as an owned timer task (K5)."
   (:require [org.replikativ.spindel.v2.core :as v2]))
 
 (defmacro blocking
@@ -99,6 +100,109 @@
    withdraws it."
   [h f]
   (v2/on-joined h #(settle! f)))
+
+;; ---------------------------------------------------------------------------
+;; Stall bounds (spec-v2 K5): a stream that sends nothing for its bound stalls
+;; the work reading it. The bound is kept by an owned timer task racing the
+;; work inside the provider call's task; on a stall the work is the loser, is
+;; cancelled, and its `on-cancel!` closes the stream.
+
+(deftype Watch [^java.util.concurrent.atomic.AtomicLong last
+                ^java.util.concurrent.atomic.AtomicReference arm])
+
+(def ^:dynamic *watch*
+  "The stall watch of the enclosing `stall-bounded` work, or nil."
+  nil)
+
+(defn watch
+  "A stall watch with no stream armed."
+  []
+  (->Watch (java.util.concurrent.atomic.AtomicLong. 0)
+           (java.util.concurrent.atomic.AtomicReference. nil)))
+
+(defn watch-stream!
+  "Inside `stall-bounded` work: arm the stall bound of a stream this work
+   reads. From now on `:stall-ms` without `progress!` stalls the work (it is
+   cancelled; its `on-cancel!` closes the stream). Options:
+     :stall-ms  the bound (required)
+     :data      merged into the stall error's data
+     :stop?     a soft stop (steering): while armed, the stall timer polls
+                `(stop?)` and once it holds runs `(stop!)`, once
+     :stop!
+   One stream at a time: arming replaces what was armed. Elsewhere a no-op.
+   Returns nil."
+  [{:keys [stall-ms] :as arm}]
+  (when-let [^Watch w *watch*]
+    (.set ^java.util.concurrent.atomic.AtomicLong (.-last w) (System/currentTimeMillis))
+    (.set ^java.util.concurrent.atomic.AtomicReference (.-arm w) (assoc arm :stall-ms (long stall-ms))))
+  nil)
+
+(defn progress!
+  "The armed stream made progress (it sent data)."
+  []
+  (when-let [^Watch w *watch*]
+    (.set ^java.util.concurrent.atomic.AtomicLong (.-last w) (System/currentTimeMillis)))
+  nil)
+
+(defn unwatch-stream!
+  "The armed stream closed: nothing is watched until the next arm."
+  []
+  (when-let [^Watch w *watch*]
+    (.set ^java.util.concurrent.atomic.AtomicReference (.-arm w) nil))
+  nil)
+
+(def ^:private unarmed-poll-ms 1000)
+(def ^:private stop-poll-ms 50)
+
+(defn watch-step
+  "The stall timer's next step for watch `w` (`stopped`: the arm whose stop
+   already ran): `[:sleep ms]`, `[:poll-stop arm]` or `[:stalled arm]`."
+  [^Watch w stopped]
+  (let [arm (.get ^java.util.concurrent.atomic.AtomicReference (.-arm w))]
+    (if (nil? arm)
+      [:sleep unarmed-poll-ms]
+      (let [left (- (+ (.get ^java.util.concurrent.atomic.AtomicLong (.-last w)) (long (:stall-ms arm)))
+                    (System/currentTimeMillis))
+            stop? (and (:stop? arm) (not (identical? arm stopped)))]
+        (cond
+          (<= left 0) [:stalled arm]
+          stop? [:poll-stop arm (min left stop-poll-ms)]
+          :else [:sleep left])))))
+
+(defn stalled-ex
+  "The error of work that stalled under `arm`."
+  [arm]
+  (ex-info (str "timed out: no data for " (:stall-ms arm) " ms")
+           (merge {:type ::stalled :stall-ms (:stall-ms arm)} (:data arm))))
+
+(defn stall-timer
+  "The owned timer task of `stall-bounded` (call it in a body): it fails with
+   `::stalled` when the armed stream of `w` stalled, and runs the arm's soft
+   stop when its `:stop?` holds. It never ends otherwise."
+  [w]
+  (v2/task
+   (loop [stopped nil]
+     (let [[step x ms] (watch-step w stopped)]
+       (cond
+         (= :stalled step) (throw (stalled-ex x))
+         (= :sleep step) (do (v2/sleep x) (recur stopped))
+         :else (if (blocking ((:stop? x)))
+                 (do (blocking ((:stop! x))) (recur x))
+                 (do (v2/sleep ms) (recur stopped))))))))
+
+(defmacro stall-bounded
+  "Run `body` as `cancellable` host work of a child task, raced against the
+   stall timer of the streams it reads (`watch-stream!`, `progress!`) inside
+   the enclosing task (K5). Returns the work's value or rethrows its error.
+   When an armed stream sent nothing for its bound, the work is cancelled
+   (its `on-cancel!` closes the stream; it joins with the enclosing task) and
+   this throws `::stalled` at once. Lexical inside the body."
+  [& body]
+  ;; the stall reaches the caller as the timer's failure, through the race
+  ;; (an effect), not as a throw after it
+  `(let [w# (watch)]
+     (v2/await-any [(v2/task (cancellable (binding [*watch* w#] ~@body)))
+                    (stall-timer w#)])))
 
 (defn refuse-in-body!
   "Throw `::requires-host` when called inside a body: `operation` is host

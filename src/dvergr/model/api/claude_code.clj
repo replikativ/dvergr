@@ -20,7 +20,6 @@
    system prompt (the CLI injects host context -- the account email and the
    current date -- that cannot be switched off)."
   (:require [dvergr.runtime.host :as host]
-            [dvergr.runtime.threads :as threads]
             [dvergr.model.provider :as p]
             [dvergr.model.quirks :as quirks]
             [dvergr.model.subscription :as subscription]
@@ -653,8 +652,6 @@
 ;; Streaming Event Processing
 ;; ============================================================================
 
-(def ^:private cancel-poll-ms 10)
-
 (def ^:private default-stall-timeout-ms
   "How long the CLI may send nothing before its call is abandoned as stalled
    (the API providers' stream timeout): a dropped connection left `claude -p`
@@ -796,52 +793,26 @@
         stderr-future (host/submit! #(cli-process/read-bounded stderr-reader 2097152 (fn [] (terminate-process! process))))
         stdout-remaining (volatile! 16777216)
         cancelled? (atom false)
-        monitor-done? (atom false)
         cancel? (:cancel? opts)
-        stall-ms (or (:stall-timeout-ms opts) (:stall-timeout-ms (call-settings)) default-stall-timeout-ms)
-        last-activity (atom (System/currentTimeMillis))
-        stalled? (atom false)
-        stall-monitor
-        (threads/future
-          (try
-            (loop []
-              (when (not @monitor-done?)
-                (if (> (- (System/currentTimeMillis) @last-activity) stall-ms)
-                  (do (reset! stalled? true)
-                      (stage! :watchdog-fired {:idle-ms (- (System/currentTimeMillis) @last-activity)})
-                      (terminate-process! process))
-                  (do (Thread/sleep 500)
-                      (recur)))))
-            (catch InterruptedException _)
-            (catch Exception e
-              (tel/log! {:level :warn :id :claude-code/stall-monitor-error
-                         :data {:error (.getMessage e)}}
-                        "Claude Code stall monitor failed"))))
-        cancel-monitor
-        (when cancel?
-          (threads/future
-            (try
-              (loop []
-                (when (not @monitor-done?)
-                  (if (cancel?)
-                    (do
-                      (reset! cancelled? true)
-                      (terminate-process! process))
-                    (do
-                      (Thread/sleep cancel-poll-ms)
-                      (recur)))))
-              (catch InterruptedException _)
-              (catch Exception e
-                (tel/log! {:level :warn :id :claude-code/cancel-monitor-error
-                           :data {:error (.getMessage e)}}
-                          "Claude Code cancellation monitor failed")))))]
-    ;; a cancelled call (its task cancelled, K1) kills the subprocess; the
-    ;; call returns, and its task joins, once the CLI has exited (K4)
-    (host/on-cancel! #(do (reset! cancelled? true) (terminate-process! process)))
+        owned-session? *owned-session?*
+        ;; also run by the stall timer and the cancel hooks, on other threads
+        stop! #(binding [*owned-session?* owned-session?]
+                 (reset! cancelled? true)
+                 (terminate-process! process))
+        stall-ms (or (:stall-timeout-ms opts) (:stall-timeout-ms (call-settings)) default-stall-timeout-ms)]
+    ;; a cancelled call (its task cancelled, K1, or its output stalled, K5)
+    ;; kills the subprocess; the call returns, and its task joins, once the
+    ;; CLI has exited (K4)
+    (host/on-cancel! stop!)
+    ;; the stall bound of the CLI's output, kept by the call's task (K5); its
+    ;; timer also polls the steering stop (`:cancel?`) while the CLI is silent
+    (host/watch-stream! (cond-> {:stall-ms stall-ms
+                                 :data {:type ::stalled :status 504 :stall-timeout-ms stall-ms}}
+                          cancel? (assoc :stop? cancel? :stop! stop!)))
     (try
-      (stage! :watchdog-armed {:stall-timeout-ms stall-ms})
+      (stage! :stall-bound-armed {:stall-timeout-ms stall-ms})
       ;; Check once synchronously so an already-cancelled request cannot feed
-      ;; the subprocess before the monitor's first poll.
+      ;; the subprocess before the stall timer's first poll.
       (when (and cancel? (cancel?))
         (reset! cancelled? true)
         (terminate-process! process)
@@ -862,7 +833,8 @@
                            (if (nil? line)
                              result
                              (let [_ (when first-line? (stage! :first-stdout-line {}))
-                                   _ (reset! last-activity (System/currentTimeMillis))
+                                   _ (host/progress!)
+                                   _ (when (and cancel? (cancel?)) (stop!))
                                    event (parse-json-line line)]
                                (when (= "rate_limit_event" (:type event))
                                  (record-rate-limit! (:rate_limit_info event)))
@@ -879,11 +851,6 @@
             stderr @stderr-future]
         (when @cancelled?
           (throw (CancellationException. "LLM call cancelled")))
-        ;; "timed out" marks it as the path to the model failing (a transient
-        ;; error the chat retries, and a fault in an experiment)
-        (when @stalled?
-          (throw (ex-info (str "claude CLI timed out: no data for " stall-ms " ms")
-                          {:type ::stalled :status 504 :stall-timeout-ms stall-ms :exit-code exit-code})))
         ;; An error result carries an error message, never a model reply.
         (when (:is_error result-event)
           (let [text (str (:result result-event))
@@ -916,7 +883,7 @@
                            :stderr stderr
                            :result result-event}))))
       (catch Throwable t
-        ;; The monitor can destroy the process between any two stream
+        ;; The stop can destroy the process between any two stream
         ;; operations. Cancellation remains the public outcome regardless of
         ;; which blocked I/O operation observes process death first.
         (if (and @cancelled? (not (instance? CancellationException t)))
@@ -924,7 +891,7 @@
                    (.initCause t)))
           (throw t)))
       (finally
-        (reset! monitor-done? true)
+        (host/unwatch-stream!)
         ;; Process termination plus closing all streams releases reader
         ;; futures on success, cancellation, callback failure, and malformed
         ;; output. Terminate first: closing a reader waits for the reader's
@@ -937,8 +904,6 @@
         (close-quietly! stdout-reader)
         (close-quietly! stderr-reader)
         (stage! :cleanup-complete {:pid (.pid process)})
-        (when cancel-monitor
-          (future-cancel cancel-monitor))
         (when-not (.isDone stderr-future)
           (future-cancel stderr-future))))))
 

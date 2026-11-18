@@ -169,26 +169,22 @@
 ;; ============================================================================
 
 (def ^:dynamic *stream-idle-ms*
-  "How long a response stream may send nothing before it counts as stalled:
-   the stream is closed and the call retried. A provider that holds a stream
-   open without data otherwise blocks its caller until something above gives
-   up (an evaluation's timeout)."
+  "How long a response stream may send nothing before it counts as stalled
+   (its stall bound, spec-v2 K5). Inside `host/stall-bounded` work (a provider
+   call's task) a stalled stream cancels the call, which closes the stream.
+   A provider that holds a stream open without data otherwise blocks its
+   caller until something above gives up."
   180000)
 
-(defonce ^:private watchdog
-  (delay (java.util.concurrent.Executors/newSingleThreadScheduledExecutor
-          (reify java.util.concurrent.ThreadFactory
-            (newThread [_ r] (doto (Thread. ^Runnable r "dvergr-stream-watchdog") (.setDaemon true)))))))
-
 (defn- watched-stream
-  "`in` whose reads record activity in `last-read` (epoch ms)."
-  ^java.io.InputStream [^java.io.InputStream in ^java.util.concurrent.atomic.AtomicLong last-read]
+  "`in` whose reads are progress of the stall bound (`host/progress!`)."
+  ^java.io.InputStream [^java.io.InputStream in]
   (proxy [java.io.FilterInputStream] [in]
     (read
-      ([] (let [b (.read in)] (.set last-read (System/currentTimeMillis)) b))
-      ([bs] (let [n (.read in ^bytes bs)] (.set last-read (System/currentTimeMillis)) n))
+      ([] (let [b (.read in)] (host/progress!) b))
+      ([bs] (let [n (.read in ^bytes bs)] (host/progress!) n))
       ([bs off len] (let [n (.read in ^bytes bs (int off) (int len))]
-                      (.set last-read (System/currentTimeMillis)) n)))))
+                      (host/progress!) n)))))
 
 (defn- stream-chat-impl
   "Internal implementation of streaming chat with a provider."
@@ -206,31 +202,17 @@
                               (alength (.getBytes ^String (json/write-value-as-string body) "UTF-8"))
                               (some body [:max_tokens :max_completion_tokens :max_output_tokens])))]
                    (make-request (p/provider-id provider) url headers body credentials opts))
-        last-read (java.util.concurrent.atomic.AtomicLong. (System/currentTimeMillis))
-        stalled (atom false)
         ^java.io.InputStream raw (:body response)
-        reader (BufferedReader. (io/reader (watched-stream raw last-read)))
-        ;; a cancelled call (its task cancelled, K1) closes the response body:
-        ;; a read blocked on it fails at once (K4). Not the reader: a blocked
-        ;; readLine holds its lock.
+        ;; a cancelled call (its task cancelled, K1, or stalled, K5) closes the
+        ;; response body: a read blocked on it fails at once (K4). Not the
+        ;; reader: a blocked readLine holds its lock.
         _ (host/on-cancel! #(try (.close raw) (catch Exception _ nil)))
-        idle-ms (long *stream-idle-ms*)
-        check (.scheduleWithFixedDelay
-               ^java.util.concurrent.ScheduledExecutorService @watchdog
-               ^Runnable (fn []
-                           (when (> (- (System/currentTimeMillis) (.get last-read)) idle-ms)
-                             (reset! stalled true)
-                             ;; the stream, not the reader: a blocked readLine
-                             ;; holds the reader's lock, so closing the reader
-                             ;; would wait for it; closing the response body
-                             ;; aborts the blocked read
-                             (try (.close raw) (catch Exception _ nil))))
-               (min idle-ms 5000) (min idle-ms 5000) java.util.concurrent.TimeUnit/MILLISECONDS)]
+        _ (host/watch-stream! {:stall-ms *stream-idle-ms*})
+        reader (BufferedReader. (io/reader (watched-stream raw)))]
     {:events (sse-seq reader)
      :reader reader
-     :stalled? (fn [] @stalled)
      :close! (fn []
-               (.cancel ^java.util.concurrent.ScheduledFuture check false)
+               (host/unwatch-stream!)
                (.close reader))}))
 
 (defn- determine-event-type
@@ -377,8 +359,9 @@
         (assoc (p/direct-chat provider messages opts) :model model-id))
 
       ;; Standard HTTP+SSE streaming path. A model call has no side effect,
-      ;; so a stream that stalls or breaks while it is read is asked again,
-      ;; as a request that fails to open is (`stream-chat`).
+      ;; so a stream that breaks while it is read is asked again, as a request
+      ;; that fails to open is (`stream-chat`). A stream that stalls cancels
+      ;; the call instead (its stall bound, `*stream-idle-ms*`, K5).
       ;; Every dispatch of a funded call reserved a bound of its cost; they
       ;; are settled here, once each: the answer's against its usage, the
       ;; rest kept unless the provider refused them (`resource/settle-dispatches!`).
@@ -393,7 +376,7 @@
                       (do (log/log! {:level :warn :id :model/stream-retry
                                      :data {:attempt (inc attempt) :provider provider-key :model model-id
                                             :error (.getMessage ^Exception e)}}
-                                    "The response stream stalled or broke; asking again")
+                                    "The response stream broke; asking again")
                           (Thread/sleep (long (calculate-backoff attempt nil)))
                           (recur (inc attempt)))
                       (assoc (:response r) :model model-id))))
@@ -419,7 +402,7 @@
 (defn- consume-stream
   "Stream one response and accumulate it (see `chat`)."
   [provider model-def messages opts]
-  (let [{:keys [events close! stalled?]} (stream-chat provider model-def messages opts)
+  (let [{:keys [events close!]} (stream-chat provider model-def messages opts)
         on-text (:on-text opts)
         on-event (:on-event opts)
             ;; :cancel? - optional 0-arity predicate. Polled before each
@@ -470,10 +453,6 @@
 
             ;; Extract final response
         (p/extract-response provider final-state))
-      (catch IOException e
-        (throw (if (stalled?)
-                 (IOException. (str "no data for " *stream-idle-ms* " ms") e)
-                 e)))
       (finally
         (close!)))))
 

@@ -171,12 +171,13 @@
 
 (defn- refresh-async!
   "Run `(f)` as host work of a task in the daemon's control world (O1, Q5):
-   its stop joins it. Without a running daemon nothing is refreshed in the
-   background (the cached stats are served)."
+   its stop joins it; a model stream it reads has its stall bound (K5).
+   Without a running daemon nothing is refreshed in the background (the
+   cached stats are served)."
   [f]
   (when-let [c (control/current)]
     (try (binding [v2/*world* (:world c)]
-           (v2/task (host/blocking (f))))
+           (v2/task (host/stall-bounded (f))))
          ;; a stopping daemon's world refuses new work
          (catch Throwable _ nil)))
   nil)

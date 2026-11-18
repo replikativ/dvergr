@@ -69,12 +69,14 @@
     (->GenerationHandle nil nil done (constantly nil))))
 
 (defn future-handle
-  "Run `f` as host work (`dvergr.runtime.host/cancellable`, an `await-op`)
+  "Run `f` as host work (`dvergr.runtime.host/stall-bounded`, an `await-op`)
    of a task: from a body the task is the caller's child, from the host it is
    created in world `w`'s root scope. Either way it is owned (O1): cancelling
    its owner cancels it. Result is bridged into :done. :cancel! cancels the
    task (K1): its host work is interrupted, the task joins once that work has
-   exited (K3), and :done receives an error result.
+   exited (K3), and :done receives an error result. A provider stream `f`
+   reads that stalls (`host/watch-stream!`) cancels the work the same way
+   (K5) and :done receives the stall error.
 
    This is the current llm-agent shape: the blocking LLM call kept off the
    world so the participant stays reactive."
@@ -83,9 +85,10 @@
         t (binding [v2/*world* w]
             (v2/task
              (try
-               ;; cancellable: a provider stream or subprocess registers
-               ;; its close with host/on-cancel! (K4)
-               (v2/deliver! done (host/cancellable (f)))
+               ;; a provider stream or subprocess registers its close with
+               ;; host/on-cancel! (K4) and its stall bound with
+               ;; host/watch-stream! (K5)
+               (v2/deliver! done (host/stall-bounded (f)))
                (catch Throwable t
                  (when-not (v2/cancelled? t)
                    (tel/log! {:level :warn :id ::future-handle-error

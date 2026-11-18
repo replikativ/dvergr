@@ -7,7 +7,10 @@
             [dvergr.model.cli-process :as cli-process]
             [dvergr.model.provider]
             [dvergr.substrate.paths]
-            [dvergr.model.subscription :as subscription])
+            [dvergr.model.subscription :as subscription]
+            [dvergr.runtime.ctx :as rctx]
+            [dvergr.runtime.host :as host]
+            [org.replikativ.spindel.v2.core :as v2])
   (:import [java.util.concurrent CancellationException]))
 
 (def ^:private result-json
@@ -22,6 +25,22 @@
     #(@#'claude-code/run-claude-streaming
       [{:role :user :content "test prompt"}]
       opts)))
+
+(defn- in-call-task
+  "Run `(f)` as a provider call does: host work of a task under its stall
+   bound (`host/stall-bounded`, spec-v2 K5). A future of its value, or of the
+   Throwable it failed with, delivered once the task has joined."
+  [f]
+  (future
+    (let [w (rctx/world)]
+      (try
+        (let [t (binding [v2/*world* w] (v2/task (host/stall-bounded (f))))
+              r (try (v2/value t 30000 ::timeout) (catch Throwable e e))]
+          (v2/await-joined t 30000 false)
+          r)
+        (finally
+          (v2/release-world! w)
+          (v2/await-complete w 5000 false))))))
 
 (deftest explicit-text-never-acquires-agent-authority
   (with-redefs-fn {#'claude-code/relay-command (fn [] (throw (AssertionError. "No relay lookup in explicit text mode")))}
@@ -140,8 +159,9 @@
 (deftest explicit-text-stops-descendants-after-parent-exit
   (let [cancel? (atom false)
         command ["sh" "-c" "cat >/dev/null; sleep 30 & exit 0"]
-        task (future (try (run-with-command command {:execution-mode :text :cancel? #(deref cancel?)})
-                          (catch Throwable e e)))]
+        ;; the CLI sends nothing: the steering stop is polled by the call's
+        ;; stall timer
+        task (in-call-task #(run-with-command command {:execution-mode :text :cancel? (fn [] @cancel?)}))]
     (Thread/sleep 300)
     (reset! cancel? true)
     (is (not= ::timeout (deref task 5000 ::timeout)))))
@@ -167,17 +187,15 @@
                                              (deliver started process)
                                              process))}
             (fn []
-              (let [call (future
-                           (try
-                             {:value (@#'claude-code/run-claude-streaming
-                                      [{:role :user :content "test prompt"}]
-                                      {:cancel? #(deref cancelled?)})}
-                             (catch Throwable t
-                               {:throwable t})))
-                    process (deref started 1000 ::not-started)]
+              (let [call (in-call-task
+                          #(@#'claude-code/run-claude-streaming
+                            [{:role :user :content "test prompt"}]
+                            {:cancel? (fn [] @cancelled?)}))
+                    process (deref started 5000 ::not-started)]
                 (reset! cancelled? true)
                 {:process process
-                 :outcome (deref call 5000 ::timeout)})))]
+                 :outcome (let [r (deref call 5000 ::timeout)]
+                            (if (instance? Throwable r) {:throwable r} {:value r}))})))]
       (is (not= ::not-started process))
       (let [{:keys [throwable]} outcome]
         (is (not= ::timeout outcome))
@@ -407,9 +425,9 @@
     (try
       (claude-code/configure! {:cli (.getAbsolutePath script) :stall-timeout-ms 1000})
       (let [t0 (System/currentTimeMillis)
-            e (try (@#'claude-code/run-claude-streaming [{:role :user :content "hi"}] {:model "claude-code-haiku"})
-                   nil
-                   (catch clojure.lang.ExceptionInfo e e))]
+            e (deref (in-call-task #(@#'claude-code/run-claude-streaming [{:role :user :content "hi"}]
+                                                                        {:model "claude-code-haiku"}))
+                     20000 ::timeout)]
         (is (= ::claude-code/stalled (:type (ex-data e))) (pr-str e))
         (is (= 504 (:status (ex-data e))) "retried like an upstream timeout")
         (is (< (- (System/currentTimeMillis) t0) 10000) "abandoned after the timeout, not after the sleep"))
