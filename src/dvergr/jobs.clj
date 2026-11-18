@@ -246,15 +246,15 @@
                                       (spin-core/cancel-spin! spin)))
         (threads/native-future
          (let [[status value error reason]
-                 (try
-                   (let [value (binding [ec/*execution-context* ctx] @spin)]
-                     (when finish (finish value))
-                     [:completed value nil (when reason-of (reason-of value))])
-                   (catch Throwable error
-                     (if (run/cancel-requested? id)
-                       [:cancelled nil nil nil]
-                       [:failed nil error nil])))]
-             (finish-owned! owner status value error reason))))
+               (try
+                 (let [value (binding [ec/*execution-context* ctx] @spin)]
+                   (when finish (finish value))
+                   [:completed value nil (when reason-of (reason-of value))])
+                 (catch Throwable error
+                   (if (run/cancel-requested? id)
+                     [:cancelled nil nil nil]
+                     [:failed nil error nil])))]
+           (finish-owned! owner status value error reason))))
       (catch Throwable error
         ;; No monitor owns synchronous construction failure. The SAME staged
         ;; owner joins cleanup and adapter retirement exactly once here.

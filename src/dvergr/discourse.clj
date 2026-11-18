@@ -1290,36 +1290,36 @@
      (let [removed? (true? (get-in @(:meta room) [fork-transfer-state-key :registry-removed?]))
            caller-context ec/*execution-context*]
        (rreg/with-close-reservation!
-           room (if removed? :removed :registered)
-           (fn [{unregister! :unregister! removal-committed? :removed?}]
+         room (if removed? :removed :registered)
+         (fn [{unregister! :unregister! removal-committed? :removed?}]
             ;; Preserve the caller's execution bindings for existing teardown
             ;; bodies; registry capability calls use their original root.
-             (binding [ec/*execution-context* caller-context]
-               (if removed?
-                 (resume-removed-room-close! room)
-                 (let [fence-token* (volatile! nil)
-                       context-required? (and close-context? (not (fork-room? room)))]
-                   (try
-                     (drain-room-listeners! room :close #(vreset! fence-token* %))
-                     (preparation/drain-room! room)
-                     (sandbox-work/close-room-work! room)
-                     (drain-room-runs! room)
-                     (seal-room-quiescence! room :close)
-                     (when context-required? (assert-context-unshared! room))
-                     (leave-all! room)
-                     (release-fork-timers! room)
-                     (binding [ec/*execution-context* (room-home-ctx room)]
-                       (try (unregister!)
-                            (finally
-                              (when (removal-committed?)
-                                (swap! (:meta room) update fork-transfer-state-key assoc
-                                       :registry-removed? true :context-close-required? context-required?)))))
+           (binding [ec/*execution-context* caller-context]
+             (if removed?
+               (resume-removed-room-close! room)
+               (let [fence-token* (volatile! nil)
+                     context-required? (and close-context? (not (fork-room? room)))]
+                 (try
+                   (drain-room-listeners! room :close #(vreset! fence-token* %))
+                   (preparation/drain-room! room)
+                   (sandbox-work/close-room-work! room)
+                   (drain-room-runs! room)
+                   (seal-room-quiescence! room :close)
+                   (when context-required? (assert-context-unshared! room))
+                   (leave-all! room)
+                   (release-fork-timers! room)
+                   (binding [ec/*execution-context* (room-home-ctx room)]
+                     (try (unregister!)
+                          (finally
+                            (when (removal-committed?)
+                              (swap! (:meta room) update fork-transfer-state-key assoc
+                                     :registry-removed? true :context-close-required? context-required?)))))
                     ;; A branchless fork shares its parent's context. The
                     ;; recorded original obligation controls any later retry.
-                     (finish-room-context-close! room context-required?)
-                     (catch Throwable error
-                       (mark-room-recovery-if-owned! room @fence-token* :close error)
-                       (throw error))))))))))
+                   (finish-room-context-close! room context-required?)
+                   (catch Throwable error
+                     (mark-room-recovery-if-owned! room @fence-token* :close error)
+                     (throw error))))))))))
    nil))
 
 (defn close-registered-rooms!

@@ -290,22 +290,22 @@
   ([{:keys [ctx durable-append! durable-append-batch! relay-to relay-tag] :as _opts}]
    (assert ctx ":ctx (the owning world) is required")
    (binding [ec/*execution-context* ctx]
-       (let [source     (sync/create-mailbox ctx)
-             hint-mbx   (sync/create-mailbox ctx)
-             m          (mult/mult source)
-             to-tap     (mult/tap m (buf/fixed-buffer 256))
-             type-tap   (mult/tap m (buf/fixed-buffer 256))
-             to-pub-v   (pub/pub (->RecipientRoutes to-tap nil) ::target)
-             type-pub-v (pub/pub type-tap :type)
-             log-state  (atom {:entries [] :cursor 0})]
-         (when relay-to
-           (spawn-relay-drain! ctx m relay-to (or relay-tag {})))
-         (let [pump (spawn-fanout-pump! ctx log-state hint-mbx source)]
-           (->Bus ctx source m to-pub-v type-pub-v
-                  log-state hint-mbx durable-append! pump
-                  durable-append-batch! (atom [])
-                  (java.util.concurrent.locks.ReentrantLock.)
-                  (atom [])))))))
+     (let [source     (sync/create-mailbox ctx)
+           hint-mbx   (sync/create-mailbox ctx)
+           m          (mult/mult source)
+           to-tap     (mult/tap m (buf/fixed-buffer 256))
+           type-tap   (mult/tap m (buf/fixed-buffer 256))
+           to-pub-v   (pub/pub (->RecipientRoutes to-tap nil) ::target)
+           type-pub-v (pub/pub type-tap :type)
+           log-state  (atom {:entries [] :cursor 0})]
+       (when relay-to
+         (spawn-relay-drain! ctx m relay-to (or relay-tag {})))
+       (let [pump (spawn-fanout-pump! ctx log-state hint-mbx source)]
+         (->Bus ctx source m to-pub-v type-pub-v
+                log-state hint-mbx durable-append! pump
+                durable-append-batch! (atom [])
+                (java.util.concurrent.locks.ReentrantLock.)
+                (atom [])))))))
 
 ;; ============================================================================
 ;; Posting

@@ -537,64 +537,64 @@
            (when (v2/active-run)
              (throw (ex-info "SCI evaluation requires a native worker" {:type ::engine-thread})))
            (let [thread (Thread/currentThread) forwarding (volatile! :open)
-                   awaited (atom {}) eval-context (atom nil)
-                   current! (fn []
-                              (when-not (and (identical? thread (Thread/currentThread))
-                                             (not= :closed @forwarding))
-                                (throw (ex-info "Evaluation callback is no longer owned"
-                                                {:type ::stale-evaluation-callback}))))
-                   cancel-awaited (fn [] (current!) (cancel-awaited! awaited @eval-context))
-                   control {:check! #(do (current!) (invocation/check! native))
-                            :aborted? #(invocation/aborted? native)
-                            :reason #(invocation/reason native)
-                            :entered? #(invocation/body-entered? native)
-                            :cancel! #(invocation/cancel! native %)
-                            :cancel-awaited! cancel-awaited}
-                   evaluate
-                   (fn [sci-ctx]
-                     (current!)
-                     (when-not (= :open @forwarding)
-                       (throw (ex-info "Evaluation callback already entered" {:type ::duplicate-evaluation})))
-                     (invocation/check! native)
-                     (vreset! forwarding :entered)
-                     (let [body (fn []
-                                  (reset! eval-context rtc/*execution-context*)
-                                  (binding [*awaited* awaited
-                                            *evaluation-aborted?* #(invocation/aborted? native)]
-                                    (try
-                                      (let [result (invocation/with-deadline!
-                                                     native
-                                                     #(captured-output
-                                                       stdout stderr
-                                                       (metered (fn []
-                                                                  (try (eval-value! sci-ctx code (:writer stdout) (:writer stderr)
-                                                                                    realize? output-limit)
-                                                                       (catch Throwable error (evaluation-error error)))))))]
+                 awaited (atom {}) eval-context (atom nil)
+                 current! (fn []
+                            (when-not (and (identical? thread (Thread/currentThread))
+                                           (not= :closed @forwarding))
+                              (throw (ex-info "Evaluation callback is no longer owned"
+                                              {:type ::stale-evaluation-callback}))))
+                 cancel-awaited (fn [] (current!) (cancel-awaited! awaited @eval-context))
+                 control {:check! #(do (current!) (invocation/check! native))
+                          :aborted? #(invocation/aborted? native)
+                          :reason #(invocation/reason native)
+                          :entered? #(invocation/body-entered? native)
+                          :cancel! #(invocation/cancel! native %)
+                          :cancel-awaited! cancel-awaited}
+                 evaluate
+                 (fn [sci-ctx]
+                   (current!)
+                   (when-not (= :open @forwarding)
+                     (throw (ex-info "Evaluation callback already entered" {:type ::duplicate-evaluation})))
+                   (invocation/check! native)
+                   (vreset! forwarding :entered)
+                   (let [body (fn []
+                                (reset! eval-context rtc/*execution-context*)
+                                (binding [*awaited* awaited
+                                          *evaluation-aborted?* #(invocation/aborted? native)]
+                                  (try
+                                    (let [result (invocation/with-deadline!
+                                                   native
+                                                   #(captured-output
+                                                     stdout stderr
+                                                     (metered (fn []
+                                                                (try (eval-value! sci-ctx code (:writer stdout) (:writer stderr)
+                                                                                  realize? output-limit)
+                                                                     (catch Throwable error (evaluation-error error)))))))]
                                         ;; The owning wrapper sees the same
                                         ;; classified stop receipt as the caller.
-                                        (if (invocation/aborted? native)
-                                          (:result (invocation/result-now native)) result))
-                                      (catch Throwable error
-                                        (if (invocation/aborted? native)
-                                          (:result (invocation/result-now native))
-                                          (captured-output stdout stderr (evaluation-error error))))
-                                      (finally
-                                        (when (invocation/aborted? native) (cancel-awaited))))))]
-                       (try
-                         (if execution-context
-                           (binding [rtc/*execution-context* execution-context] (body))
-                           (body))
-                         (finally (vreset! forwarding :completed)))))]
-               (try
-                 (let [result (with-interpreter evaluate control)]
-                   (when (and (= :open @forwarding) (not (invocation/aborted? native)))
-                     (throw (ex-info "Owned evaluation never selected an interpreter"
-                                     {:type ::evaluation-not-entered})))
-                   (when-not (and (map? result) (boolean? (:success result)))
-                     (throw (ex-info "Owned evaluation wrapper returned no result map"
-                                     {:type ::invalid-evaluation-result})))
-                   result)
-                 (finally (vreset! forwarding :closed)))))
+                                      (if (invocation/aborted? native)
+                                        (:result (invocation/result-now native)) result))
+                                    (catch Throwable error
+                                      (if (invocation/aborted? native)
+                                        (:result (invocation/result-now native))
+                                        (captured-output stdout stderr (evaluation-error error))))
+                                    (finally
+                                      (when (invocation/aborted? native) (cancel-awaited))))))]
+                     (try
+                       (if execution-context
+                         (binding [rtc/*execution-context* execution-context] (body))
+                         (body))
+                       (finally (vreset! forwarding :completed)))))]
+             (try
+               (let [result (with-interpreter evaluate control)]
+                 (when (and (= :open @forwarding) (not (invocation/aborted? native)))
+                   (throw (ex-info "Owned evaluation never selected an interpreter"
+                                   {:type ::evaluation-not-entered})))
+                 (when-not (and (map? result) (boolean? (:success result)))
+                   (throw (ex-info "Owned evaluation wrapper returned no result map"
+                                   {:type ::invalid-evaluation-result})))
+                 result)
+               (finally (vreset! forwarding :closed)))))
          {:timeout-ms timeout-ms :cancel? cancel? :cancel-result cancelled-result :executor executor})]
     {:id (:id native) ::invocation native}))
 

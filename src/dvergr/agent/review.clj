@@ -232,14 +232,14 @@
                  ^Runnable
                  (bound-fn []
                    (deliver finished
-                              (try
-                                (let [result @handle]
-                                  (when-let [work (rreg/lookup (:run/world result))]
-                                    (let [{:keys [ok? error]} (forks/discard! work :reviewer-finished)]
-                                      (when-not ok?
-                                        (throw (ex-info "Reviewer world could not be discarded" {:error error})))))
-                                  result)
-                                (catch Throwable t t)))))]
+                            (try
+                              (let [result @handle]
+                                (when-let [work (rreg/lookup (:run/world result))]
+                                  (let [{:keys [ok? error]} (forks/discard! work :reviewer-finished)]
+                                    (when-not ok?
+                                      (throw (ex-info "Reviewer world could not be discarded" {:error error})))))
+                                result)
+                              (catch Throwable t t)))))]
     (try
       (doto watcher
         (.setName (str "dvergr-review-settlement-" (:run/id handle)))
