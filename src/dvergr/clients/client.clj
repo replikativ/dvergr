@@ -27,6 +27,7 @@
    `(c/spawn …)` covers the embed-one-agent-as-a-value case (no pre-existing
    daemon needed — `start!` boots a lite one)."
   (:require [dvergr.runtime.threads :as threads]
+            [dvergr.runtime.ctx :as rctx]
             [clojure.java.shell]
             [dvergr.audio.record :as rec]
             [dvergr.actors :as actors]
@@ -161,7 +162,7 @@
   (with-ctx
     (fn [_ ctx _]
       (let [id    (or id (keyword (str "agent-" (subs (str (random-uuid)) 0 8))))
-            room  (d/room id ctx)
+            room  (d/room id (rctx/world))
             agent (binding [rtc/*execution-context* ctx]
                     (persona (-> (dissoc opts :persona :register?)
                                  (assoc :id id :ctx ctx))))]

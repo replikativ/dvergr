@@ -6,7 +6,7 @@
 
      (require '[dvergr.core :as d])
 
-     (def room (d/room :my-room))
+     (def room (d/room :my-room (dvergr.runtime.ctx/world)))
      (d/join room (d/llm-agent {:id :coder :spec spec}))
      (d/post! room (d/message :you :coder \"hello\"))
 

@@ -47,12 +47,10 @@
             [yggdrasil.gc :as ygg-gc]
             [yggdrasil.protocols :as ygg-protocols]))
 
-;; room-id → the room's OWN execution context (RF5 S2). A `fork-context` of the
-;; daemon root whose composite holds ONLY this room's systems (msgs/kb/repo), so
-;; forking the room (`fork-context (:ctx room)`) branches just those — not the
-;; whole daemon. A Tier-3 daemon-global atom (it must NOT itself fork). The room
-;; RUNS on this ctx (bus/turn/composite = ISOLATION); its identity in the
-;; registry is Tier-1 shared (root). See `dvergr.runtime.ctx`.
+;; room-id → the room's OWN world (RF5 S2): an independent v2 world holding
+;; ONLY this room's systems (msgs/kb/repo), so forking the room branches just
+;; those — not the whole daemon. A daemon-global host atom (it must NOT itself
+;; fork). The room RUNS in this world; its identity is in the host registry.
 (defonce ^:private room-ctxs (atom {}))
 (defonce ^:private room-hydration-errors (atom {}))
 ;; Native HOST bootstrap coordination, not forkable semantic state. Engine/
@@ -469,15 +467,11 @@
       nil)))
 
 (defn- fork-room-ctx
-  "A new room's own execution context: a fork of the daemon root that sees NONE
-   of the root's systems. A raw `fork-context` would fork every system registered
-   on the root, and an embedder may register there (simmis registers each room's
-   store as a `kb:` system for its own branching), so every room, and every Run
-   world forked from it, would branch other rooms' stores. The room registers its
-   own systems into this context afterwards."
+  "A new room's own world: an independent v2 world (`dvergr.runtime.ctx/world`).
+   It inherits nothing from the daemon; the room registers its own systems
+   into it afterwards (yggdrasil registration on a v2 world: port step 5)."
   []
-  (binding [ec/*execution-context* (rctx/current-root)]
-    (:child-ctx (ygg/fork! {:systems :none :purpose :room}))))
+  (rctx/world))
 
 (defn- needs-hydration? [room-id]
   (when-let [error (get @room-hydration-errors room-id)]
@@ -735,8 +729,8 @@
             room-id   (sdb/create-room! (merge {:slug slug :name name :owner-id owner-id
                                                 :db-scope (str (random-uuid))
                                                 :default-repository-id repo-id} reg))
-          ;; The room's OWN ctx — a fork of the daemon root. Register its systems
-          ;; INTO it so its composite holds only them (scoped forks).
+          ;; The room's OWN world. Register its systems INTO it so its
+          ;; composite holds only them (scoped forks).
             room-ctx  (fork-room-ctx)]
         (binding [ec/*execution-context* room-ctx]
           (register-room-systems! msgs-path kb-path repo-path))

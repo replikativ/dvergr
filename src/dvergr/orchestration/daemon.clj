@@ -62,6 +62,7 @@
             [dvergr.rooms :as rooms]
             [dvergr.room.registry :as rreg]
             [dvergr.runtime.peer-bus :as peer-bus]
+            [dvergr.runtime.ctx :as rctx]
             [dvergr.discourse.definitions :as defs]
             ;; Intakes now live as sandbox SOURCE (resources/sandbox stdlib (cloned from ../dvergr-sandbox)/intake/*),
             ;; loaded via the workspace :load-fn — no native intake requires here.
@@ -851,7 +852,7 @@
   (let [exec-ctx       (create-shared-context :with-git? false
                                               :with-datahike? true
                                               :db-path (:db-path config))
-        discourse-room (doto (d/room :daemon exec-ctx)
+        discourse-room (doto (d/room :daemon (rctx/world))
                          ;; until the start completes, `abort-start!` closes it
                          (->> (reset! starting-room)))
         status-a       (atom :starting)
