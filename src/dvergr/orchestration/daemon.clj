@@ -1064,27 +1064,30 @@
           (tel/log! {:id :daemon/started :data {:agent-count (count (:agents config))}} "Daemon started")
           daemon-final)))))
 
-(defn stop!
-  "Orderly shutdown of the daemon.
+(defn- close-rooms-or-stuck!
+  "Close every registered Room (spec L7). When all closed: drop the room
+   contexts, release the room stores and return nil. When some are stuck:
+   keep everything a later stop needs to resume their joins (the room
+   contexts, the stores, the discourse root and the control world) and
+   return the stuck map."
+  [opts]
+  (let [{:keys [stuck]} (d/close-registered-rooms! (select-keys opts [:deadline-ms]))]
+    (if (seq stuck)
+      (do (tel/log! {:level :warn :id :daemon/rooms-stuck :data {:rooms stuck}}
+                    "Rooms did not stop in time: they stay registered and reachable; stop again to resume")
+          stuck)
+      (do (room-context/clear-all!)
+          (srooms/release-room-stores!)
+          nil))))
 
-   1. Stop the system watcher
-   2. Leave all participants from the discourse room
-   3. Disconnect channels, close sessions
-   4. Clear the host slots (root discourse room, peer-bus)"
+(defn- stop-ingress!
   [daemon]
-  (tel/log! {:id :daemon/stopping} "Stopping daemon")
   (reset! (:status daemon) :stopping)
   (stop-gc-loop!)
   (srooms/enable-storage-gc! false)
 
-  ;; Leave all registered participants from the discourse room and
-  ;; unregister them (`d/leave` cancels their spins and pumps). Reserved `_`-prefixed ids (e.g. the
-  ;; `:_activity` lane) are not agents — skip them.
-  (doseq [agent-id (->> (some-> (:discourse-room daemon) :participants deref keys)
-                        (remove #(.startsWith (name %) "_")))]
-    (tel/log! {:id :daemon/stop-agent :data {:agent-id agent-id}} "Stopping agent")
-    (try (stop-agent! daemon agent-id)
-         (catch Exception _)))
+  ;; Participants are not ingress: the rooms' close cancels and joins them
+  ;; against the shutdown deadline (a `leave` here would join without one).
 
   ;; Stop HTTP server (only if dvergr.web.server is on the classpath)
   (when (:http-server daemon)
@@ -1104,46 +1107,56 @@
   (when-let [tg-ch (:telegram-ch daemon)]
     (tel/log! {:id :daemon/telegram-disconnecting} "Disconnecting Telegram")
     (channels/disconnect! (:id tg-ch)))
+  nil)
 
-  ;; Close every Room: each one's world (or a fork's owner) is released and
-  ;; joined against one deadline — its schedulers, clocks, projections and
-  ;; participants with it. A room whose close missed the deadline stays
-  ;; registered and reachable, and its stores stay open.
-  (let [{:keys [stuck]} (d/close-registered-rooms!)]
-    (room-context/clear-all!)
-    (rreg/set-discourse-root! nil)
-    (if (seq stuck)
-      (tel/log! {:level :warn :id :daemon/rooms-stuck :data {:rooms stuck}}
-                "Rooms did not stop in time: they stay registered, their stores open")
-      (srooms/release-room-stores!))
-    (control/stop! (:control daemon))
-    (reset! (:status daemon) :stopped)
-    (reset! current-daemon nil)
-    (tel/log! {:id :daemon/stopped} "Daemon stopped")
-    (if (seq stuck)
-      {:status :stuck :rooms stuck}
-      :stopped)))
+(defn stop!
+  "Orderly shutdown of the daemon (spec L7).
+
+   1. Stop ingress: the GC loop, agents, HTTP, MCP, mail, channels
+   2. Ask every Room to close and join each with the time left
+   3. Clear the host slots (root discourse room) and stop the control plane
+
+   Returns `:stopped`. When some Rooms miss the deadline it returns
+   `{:status :stuck :rooms …}`: those Rooms stay registered and reachable,
+   and the daemon keeps their contexts and stores, the root discourse room
+   and the control world. A later `stop!` resumes their joins (ingress is
+   already stopped). Opts: `:deadline-ms` for the rooms' joins (default
+   `d/default-close-deadline-ms`)."
+  ([daemon] (stop! daemon {}))
+  ([daemon opts]
+   (tel/log! {:id :daemon/stopping} "Stopping daemon")
+   (when-not (= :stuck @(:status daemon))
+     (stop-ingress! daemon))
+   (if-let [stuck (close-rooms-or-stuck! opts)]
+     (do (reset! (:status daemon) :stuck)
+         {:status :stuck :rooms stuck})
+     (do (rreg/set-discourse-root! nil)
+         (control/stop! (:control daemon))
+         (reset! (:status daemon) :stopped)
+         (reset! current-daemon nil)
+         (tel/log! {:id :daemon/stopped} "Daemon stopped")
+         :stopped))))
 
 (defn abort-start!
   "Undo what a `start!` that threw had begun, with no daemon to `stop!`: the
-   GC loop, the root discourse room slot, every registered room (closed), the
-   room worlds' stores and the control plane. Best-effort; for a host that
-   retries in the same process (`runner/open-home!`)."
-  []
-  (stop-gc-loop!)
-  (srooms/enable-storage-gc! false)
-  (try (mail/stop-sync!) (catch Throwable _ nil))
-  (rreg/set-discourse-root! nil)
-  (let [{:keys [stuck]} (d/close-registered-rooms!)]
-    (room-context/clear-all!)
-    (if (seq stuck)
-      (tel/log! {:level :warn :id :daemon/rooms-stuck :data {:rooms stuck}}
-                "Rooms did not stop in time: they stay registered, their stores open")
-      (srooms/release-room-stores!)))
-  (reset! starting-room nil)
-  (control/stop! (control/current))
-  (reset! current-daemon nil)
-  :aborted)
+   GC loop, every registered room (closed), the room worlds' stores, the root
+   discourse room slot and the control plane. For a host that retries in the
+   same process (`runner/open-home!`). Returns `:aborted`, or
+   `{:status :stuck :rooms …}` when some Rooms missed the deadline: as with
+   `stop!`, they stay reachable with the control world, and a later
+   `abort-start!` resumes their joins. Opts: `:deadline-ms` as for `stop!`."
+  ([] (abort-start! {}))
+  ([opts]
+   (stop-gc-loop!)
+   (srooms/enable-storage-gc! false)
+   (try (mail/stop-sync!) (catch Throwable _ nil))
+   (if-let [stuck (close-rooms-or-stuck! opts)]
+     {:status :stuck :rooms stuck}
+     (do (rreg/set-discourse-root! nil)
+         (reset! starting-room nil)
+         (control/stop! (control/current))
+         (reset! current-daemon nil)
+         :aborted))))
 
 ;; ============================================================================
 ;; Inspection
