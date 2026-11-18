@@ -26,6 +26,7 @@
             [clojure.repl.deps]
             [clojure.test :refer [deftest is testing]]
             [dvergr.discourse :as d]
+            [dvergr.test-support :as ts]
             [dvergr.room.registry :as rreg]
             [dvergr.room.store :as rstore]
             [dvergr.room.store.memory :as mem]
@@ -50,7 +51,7 @@
       (sandbox/setup-agent-namespaces! sci-ctx ec)
       (f sci-ctx ec)
       (finally
-        (d/close-registered-rooms!)))))
+        (ts/close-registered-rooms!)))))
 
 (defn- eval-in
   "Evaluate `code` the way production does: execution context bound (as

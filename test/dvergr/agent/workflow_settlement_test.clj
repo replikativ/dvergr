@@ -5,6 +5,7 @@
             [dvergr.agent.roster :as roster]
             [dvergr.agent.run :as run]
             [dvergr.discourse :as d]
+            [dvergr.test-support :as ts]
             [dvergr.jobs :as jobs]
             [dvergr.ops :as ops]
             [dvergr.principal :as principal]
@@ -28,7 +29,7 @@
        (finally
          ;; :propose keeps review worlds alive. The fixture owns the whole
          ;; computation, not authority to invent a semantic settlement for them.
-         (d/close-registered-rooms!)))))
+         (ts/close-registered-rooms!)))))
 
 (defn- opts [room]
   {:task "prepare" :attempts 1 :principal (assoc principal/local-principal
@@ -227,7 +228,7 @@
             (is (empty? (run/active-runs (:id room)))))))
       (finally
         (deliver release true)
-        (d/close-registered-rooms!)))))
+        (ts/close-registered-rooms!)))))
 
 (deftest scope-intersection-attenuates-paths-and-kb-kinds
   (let [declared {:repo ["/" "" "docs/"]

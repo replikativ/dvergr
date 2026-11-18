@@ -7,6 +7,7 @@
             [dvergr.agent.workflow :as workflow]
             [dvergr.chat.agent :as chat-agent]
             [dvergr.discourse :as d]
+            [dvergr.test-support :as ts]
             [dvergr.rooms.forks :as forks]
             [dvergr.model.chat :as model-chat]
             [dvergr.model.providers :as providers]
@@ -57,7 +58,7 @@
         ;; Review worlds intentionally remain live after these assertions. This
         ;; fixture owns the whole root, so drain all owners before releasing it;
         ;; shutdown does not claim that those proposals merged or were discarded.
-        (d/close-registered-rooms!)))))
+        (ts/close-registered-rooms!)))))
 
 (deftest a-search-merges-one-world-and-records-every-member
   (with-room :search-test

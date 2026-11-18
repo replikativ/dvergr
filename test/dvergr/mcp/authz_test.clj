@@ -6,6 +6,7 @@
             [clojure.test :refer [deftest is testing use-fixtures]]
             [dvergr.agent.run :as run]
             [dvergr.discourse :as d]
+            [dvergr.test-support :as ts]
             [dvergr.mcp.http :as mcp-http]
             [dvergr.mcp.json-rpc :as json-rpc]
             [dvergr.mcp.server :as server]
@@ -46,7 +47,7 @@
           (with-redefs [server/current-daemon (constantly (daemon c))] (f)))
         (finally
           (reset! authorize policy)
-          (d/close-registered-rooms!))))))
+          (ts/close-registered-rooms!))))))
 
 (defn- session [principal & [meta]]
   (let [sent (atom [])

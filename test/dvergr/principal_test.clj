@@ -6,6 +6,7 @@
   (:require [clojure.set]
             [clojure.test :refer [deftest is testing use-fixtures]]
             [dvergr.discourse :as d]
+            [dvergr.test-support :as ts]
             [dvergr.jobs :as jobs]
             [dvergr.ops :as ops]
             [dvergr.principal :as principal]
@@ -108,7 +109,7 @@
           ;; These Rooms share one root executor: drain every owner first,
           ;; then release the context once, rather than closing the first
           ;; Room's root underneath its still-registered sibling.
-          (d/close-registered-rooms!))))))
+          (ts/close-registered-rooms!))))))
 
 (defn- only-open
   "Anyone may list; only Alice reads and writes a room, the open one."
