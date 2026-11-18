@@ -1122,23 +1122,22 @@
   sci-ctx)
 
 (defn agent-effect-boundary
-  "The shared effect boundary for agent namespaces and working-context remounts."
+  "The shared effect boundary for agent namespaces and working-context
+   remounts. `execution-ctx` is the world owning the capability binding."
   [execution-ctx capability-id room-id receipts]
   (let [binding-resolver (when capability-id
                            (runtime-ctx/sandbox-binding-resolver execution-ctx capability-id))
-        relations #(binding [rtc/*execution-context* (runtime-ctx/selected-context execution-ctx)]
-                     (authority/relations ((requiring-resolve 'dvergr.room.registry/list-rooms))))]
+        relations #(authority/relations ((requiring-resolve 'dvergr.room.registry/list-rooms)))]
     (effects/boundary-resolver
      binding-resolver receipts
      {:relations relations
       :write-refusal (fn [effect]
                        ;; Database handles check their exact target themselves.
                        (when-not (= :db/transact (:effect effect))
-                         (binding [rtc/*execution-context* (runtime-ctx/selected-context execution-ctx)]
-                           ((requiring-resolve 'dvergr.system.rooms/effect-write-refusal)
-                            (or (some-> binding-resolver (apply []) :room-id) room-id) effect))))
-      :world #(effects/world-handlers (runtime-ctx/selected-context execution-ctx))
-      :world-sink #(effects/world-sink (runtime-ctx/selected-context execution-ctx))})))
+                         ((requiring-resolve 'dvergr.system.rooms/effect-write-refusal)
+                          (or (some-> binding-resolver (apply []) :room-id) room-id) effect)))
+      :world #(effects/world-handlers (runtime-ctx/selected-world execution-ctx))
+      :world-sink #(effects/world-sink (runtime-ctx/selected-world execution-ctx))})))
 
 (defn setup-agent-namespaces!
   "Wire execution-context-aware namespaces into a SCI context.

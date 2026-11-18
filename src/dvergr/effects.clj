@@ -31,7 +31,7 @@
             [clojure.string :as str]
             [dvergr.authority :as authority]
             [malli.core :as m]
-            [org.replikativ.spindel.engine.core :as ec])
+            [org.replikativ.spindel.v2.core :as v2])
   (:import [java.security MessageDigest]))
 
 ;; ---------------------------------------------------------------------------
@@ -620,43 +620,38 @@
 ;; ---------------------------------------------------------------------------
 
 (def ^:private world-path
-  "Where a world (a Room's execution context) keeps its handler configuration.
-   It is context state, so a fork inherits its parent's and may narrow it or
-   add answering handlers of its own."
+  "Where a world (a Room's) keeps its handler configuration. It is world
+   state, so a fork inherits its parent's and may narrow it or add answering
+   handlers of its own."
   [:dvergr/effects :handlers])
 
 (defn install-world!
-  "Compose `specs` onto the handlers of the world `ctx`: every sandbox that
-   runs there, an agent's or an MCP connection's, performs under them."
-  [ctx specs]
-  (binding [ec/*execution-context* ctx]
-    (ec/swap-state! world-path #(compose % specs))))
+  "Compose `specs` onto the handlers of world `w`: every sandbox that runs
+   there, an agent's or an MCP connection's, performs under them."
+  [w specs]
+  (v2/update-in-world! w world-path #(compose % specs)))
 
 (defn world-handlers
-  "The handler configuration of the world `ctx`."
-  [ctx]
-  (binding [ec/*execution-context* ctx]
-    (ec/get-state world-path)))
+  "The handler configuration of world `w`."
+  [w]
+  (v2/get-in-world w world-path))
 
 (defn set-world-recording!
-  "Name `id` as the recording of the world `ctx`, for host code that reads
-   what the world did (an evaluator's capture)."
-  [ctx id]
-  (binding [ec/*execution-context* ctx]
-    (ec/swap-state! [:dvergr/effects :recording] (constantly id))))
+  "Name `id` as the recording of world `w`, for host code that reads what the
+   world did (an evaluator's capture)."
+  [w id]
+  (v2/assoc-in-world! w [:dvergr/effects :recording] id))
 
 (defn set-world-sink!
-  "Give the world `ctx` a receipt sink every sandbox in it also writes to:
-   what host code reads of what happened there, denials included."
-  [ctx sink]
-  (binding [ec/*execution-context* ctx]
-    (ec/swap-state! [:dvergr/effects :sink] (constantly sink))))
+  "Give world `w` a receipt sink every sandbox in it also writes to: what host
+   code reads of what happened there, denials included."
+  [w sink]
+  (v2/assoc-in-world! w [:dvergr/effects :sink] sink))
 
 (defn world-sink
-  "The world `ctx`'s receipt sink, or nil."
-  [ctx]
-  (binding [ec/*execution-context* ctx]
-    (ec/get-state [:dvergr/effects :sink])))
+  "World `w`'s receipt sink, or nil."
+  [w]
+  (v2/get-in-world w [:dvergr/effects :sink]))
 
 (defn denials
   "How many effects in `receipts` were denied, by who denied them:
@@ -665,9 +660,9 @@
   (frequencies (keep #(when (= :denied (:decision %)) (:by %)) receipts)))
 
 (defn world-recording
-  "The entries recorded in the world `ctx` (`recorded`), or nil."
-  [ctx]
-  (when-let [id (binding [ec/*execution-context* ctx] (ec/get-state [:dvergr/effects :recording]))]
+  "The entries recorded in world `w` (`recorded`), or nil."
+  [w]
+  (when-let [id (v2/get-in-world w [:dvergr/effects :recording])]
     (try (recorded id) (catch clojure.lang.ExceptionInfo _ nil))))
 
 (defn fetched-pages
