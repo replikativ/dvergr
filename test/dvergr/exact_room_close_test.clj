@@ -205,6 +205,18 @@
          (is (room-scope/joined? (:scope fork))))
        (is (not (v2/complete? (:ctx parent))) "the parent runs on")))))
 
+(deftest a-spawn-request-to-a-joined-owner-fails-at-once
+  ;; K5, review item 4: no hard deref timeout and no lost wakeup
+  (let [w (rctx/world) owner (room-scope/start! w)]
+    (try
+      (is (some? (room-scope/spawn! w owner #(v2/task nil))) "a running owner runs the request")
+      (is (true? (room-scope/close! owner 2000)))
+      (let [t0 (System/nanoTime)
+            error (failure #(room-scope/spawn! w owner (fn [] (v2/task nil))))]
+        (is (= ::room-scope/closed (:type (ex-data error))))
+        (is (< (/ (- (System/nanoTime) t0) 1e6) 1000.0) "it fails at once, not after a timeout"))
+      (finally (v2/release-world! w)))))
+
 (deftest leave-joins-the-host-work-it-cancels
   (fixture
    (fn [make!]

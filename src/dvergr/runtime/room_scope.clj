@@ -23,7 +23,7 @@
   (:require [org.replikativ.spindel.v2.core :as v2]
             [taoensso.telemere :as tel]))
 
-(defrecord Owner [world task control pending])
+(defrecord Owner [world task control])
 
 (defmethod print-method Owner [_ ^java.io.Writer w]
   (.write w "#Owner{}"))
@@ -36,7 +36,6 @@
     (throw (ex-info "A room task is started from the host" {:type ::in-body})))
   (let [control (v2/stream w)
         pos (v2/position control)
-        pending (atom #{})
         task (binding [v2/*world* w]
                (v2/task
                 (loop [p pos]
@@ -44,25 +43,25 @@
                     ;; `f` creates its task here: a child of this run's scope
                     (deliver reply (try [(f) nil] (catch Throwable t [nil t])))
                     (recur nx)))))]
-    ;; a request the owner will never run (it was closed) fails its caller
-    (v2/on-joined task (fn []
-                         (doseq [reply @pending]
-                           (deliver reply [nil (ex-info "The room's owner is closed"
-                                                        {:type ::closed})]))))
-    (->Owner w task control pending)))
+    (->Owner w task control)))
 
-(defn- owner-spawn! [{:keys [control pending task]} f]
+(defn- owner-spawn!
+  "Hand `f` to `owner`'s body and wait for the handle it creates. A request
+   the owner will never run fails: `on-joined` per request fires once the
+   owner has joined (at once when it already has), so neither a request
+   racing the owner's end nor a later one waits."
+  [{:keys [control task]} f]
   (when (v2/active-run)
     (throw (ex-info "A fork's work is spawned from the host" {:type ::in-body})))
-  (let [reply (promise)]
-    (swap! pending conj reply)
+  (let [reply (promise)
+        withdraw (v2/on-joined task #(deliver reply [nil (ex-info "The room's owner is closed"
+                                                                  {:type ::closed})]))]
     (try
       (v2/append! control {:f f :reply reply})
-      (let [[h t] (deref reply 30000 [nil (ex-info "The room's owner did not run the spawn request"
-                                                   {:type ::spawn-timeout})])]
+      (let [[h t] @reply]
         (when t (throw t))
         h)
-      (finally (swap! pending disj reply)))))
+      (finally (withdraw)))))
 
 (defn spawn!
   "Run `f` (creates a task, returns its handle) in the room's scope: the
