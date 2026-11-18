@@ -266,8 +266,10 @@ durable merge.
 **F9 Inert inheritance.** The room's runtime (participant loops, listeners, relay, fold, facts,
 scheduler, clock, Run tasks) runs under one runtime owner task started **fork-local** (★ engine:
 work in a fork-local subtree is retired in every fork, whoever makes it: never resumed, no finalizers,
-no timers). Everything else (world state, signals, sources, computations, other tasks) is inherited
-live, which foerster's forks rely on. Schedules and other autonomous work start in a fork only when
+no timers; engine Z#77). Sources the runtime subtree owns are closed in the fork; everything else
+(world state, signals, root-owned sources, computations, other tasks) is inherited live, which
+foerster's forks rely on. Coordination sources the runtime shares with outside work live inside the
+runtime. Schedules and other autonomous work start in a fork only when
 started explicitly in it.
 
 **F10 Forks dvergr does not make.** foerster's `:world-policy :fork` source for room state is a layer
