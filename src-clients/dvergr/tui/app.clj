@@ -55,7 +55,8 @@
             [dvergr.agent.process :as proc]
             [dvergr.orchestration.stats :as stats]
             [dvergr.rooms.tree :as rooms-tree]
-            [dvergr.runtime.peer-bus :as peer-bus]
+            [org.replikativ.spindel.engine.context :as ctx]
+            [org.replikativ.spindel.v2.core :as v2]
             [org.replikativ.spindel.engine.core :as ec]
             [org.replikativ.spindel.yggdrasil :as ygg]
             [clojure.string :as str]))
@@ -110,21 +111,24 @@
 ;; clojure_eval — see doc decision 2026-06.)
 (defonce ^:private room-sandboxes (atom {}))
 
+;; The TUI's own execution context: the old-engine context spindel-tui renders
+;; in (its signals, its render spin). Rooms are v2 worlds; the TUI reads them
+;; with host `observe!` and copies values into these signals.
+(defonce ^:private tui-ctx-ref (atom nil))
+
 (defn- room-sandbox-eval
   [daemon room agent-id code]
-  (let [exec-ctx (:execution-ctx daemon)
+  (let [world    (:ctx room)
         rid      (:id room)
         sci-ctx  (or (get @room-sandboxes rid)
-                     (binding [ec/*execution-context* exec-ctx]
-                       (let [chat-ctx (room-context/ensure-ctx!
-                                       room (or agent-id :var) {:budget-dollars 0.25})
-                             c        (sandbox/fork-for-session exec-ctx)]
-                         (sandbox/setup-agent-namespaces! c exec-ctx)
-                         (ns-io/add-bash-ns! c chat-ctx)
-                         (swap! room-sandboxes assoc rid c)
-                         c)))]
-    (binding [ec/*execution-context* exec-ctx]
-      (allocation/call-with-scope (fn [] (sci/eval-string* sci-ctx code))))))
+                     (let [chat-ctx (room-context/ensure-ctx!
+                                     room (or agent-id :var) {:budget-dollars 0.25})
+                           c        (sandbox/fork-for-session world)]
+                       (sandbox/setup-agent-namespaces! c world)
+                       (ns-io/add-bash-ns! c chat-ctx)
+                       (swap! room-sandboxes assoc rid c)
+                       c))]
+    (allocation/call-with-scope (fn [] (sci/eval-string* sci-ctx code)))))
 
 (defn- room-post!
   "Post user `text` into `room`, addressed by the canonical room rule
@@ -144,7 +148,7 @@
    but not consumed); `post-user!` routes a user turn the same way Enter does;
    `switch-room!` re-focuses the (forked) room; `sci-eval` is the local REPL."
   [daemon signals]
-  (let [ec*      (:execution-ctx daemon)
+  (let [ec*      @tui-ctx-ref
         room-id  @(:current-room signals)
         room     (when room-id (rreg/lookup room-id))
         ;; The room's agent (room-target) — addressing derives from the room,
@@ -153,7 +157,6 @@
     {:room            room
      :agent-id        agent-id
      :daemon          daemon
-     :exec-ctx        ec*
      ;; Operator console (already backed by an nREPL) — grant the executing
      ;; agent-scoped tool commands (/clojure_eval <agent> …).
      :tool-exec?      true
@@ -205,7 +208,6 @@
 ;; labels — the SAME source the web renders, so the two surfaces agree. The
 ;; ledger query is TTL-cached (per room-id) so per-keystroke / per-frame
 ;; re-renders don't hammer Datahike.
-(defonce ^:private tui-ctx-ref (atom nil))
 (defonce ^:private room-stats-cache (atom {}))
 
 (defn- room-stats-cached
@@ -1018,7 +1020,7 @@
    from the room log and replies into the room, and the watcher re-renders.
    No session chat-ctx, no dispatch!, no response-sink."
   [daemon signals agent-id]
-  (binding [ec/*execution-context* (:execution-ctx daemon)]
+  (binding [ec/*execution-context* @tui-ctx-ref]
     (when-let [room (daemon/ensure-agent-room! daemon agent-id)]
       ;; The room mirror follows :current-room — just point it at the room.
       ;; Addressing is room-derived (room-target), so no agent selection needed.
@@ -1045,7 +1047,7 @@
    No-op if the controller exposes no :with-suspended (headless)."
   [daemon controller id]
   (when-let [suspend (:with-suspended controller)]
-    (let [a   (binding [ec/*execution-context* (:execution-ctx daemon)] (ops/get-agent id))
+    (let [a   (binding [ec/*execution-context* @tui-ctx-ref] (ops/get-agent id))
           tmp (java.io.File/createTempFile (str "dvergr-prompt-" (name id) "-") ".md")]
       (spit tmp (or (:prompt a) ""))
       (suspend
@@ -1054,7 +1056,7 @@
            (let [editor (or (System/getenv "EDITOR") (System/getenv "VISUAL") "vi")]
              (-> (ProcessBuilder. ^java.util.List [editor (.getPath tmp)])
                  (.inheritIO) (.start) (.waitFor)))
-           (binding [ec/*execution-context* (:execution-ctx daemon)]
+           (binding [ec/*execution-context* @tui-ctx-ref]
              (ops/update-agent! id {:prompt (slurp tmp)}))
            (finally (.delete tmp))))))))
 
@@ -1063,7 +1065,7 @@
    the tree node only carries data, so resolve the real Room from the registry."
   [daemon sel]
   (when-let [id (:id (or (:room sel) (:fork sel)))]
-    (binding [ec/*execution-context* (:execution-ctx daemon)]
+    (binding [ec/*execution-context* @tui-ctx-ref]
       (rreg/lookup id))))
 
 (defn- run-fork-action!
@@ -1071,7 +1073,7 @@
    message in :fork-confirm for the footer. Invalidates the stats cache so the
    tree refreshes."
   [daemon signals action room]
-  (let [res (binding [ec/*execution-context* (:execution-ctx daemon)]
+  (let [res (binding [ec/*execution-context* @tui-ctx-ref]
               (case action
                 :merge   (forks/merge! room)
                 :discard (forks/discard! room)))
@@ -1165,7 +1167,7 @@
         ;; so it can be merged or discarded later.
         (= key "f")
         (when-let [room (selected-room daemon (tree-c/selected-node @(:tree signals)))]
-          (binding [ec/*execution-context* (:execution-ctx daemon)]
+          (binding [ec/*execution-context* @tui-ctx-ref]
             (forks/fork! room))
           (reset! room-stats-cache {}))
 
@@ -1183,7 +1185,7 @@
               (do
                 (reset! (:fork-confirm signals) {:msg (str "⟳ merging " (:slug room) "…")})
                 (future
-                  (binding [ec/*execution-context* (:execution-ctx daemon)]
+                  (binding [ec/*execution-context* @tui-ctx-ref]
                     (let [res (try (forks/reconcile-merge! room)
                                    (catch Throwable t {:ok? false :error (.getMessage t)}))
                           msg (cond
@@ -1211,7 +1213,7 @@
         (let [sel (tree-c/selected-node @(:tree signals))]
           (when (and sel (or (= :room (:kind sel)) (= :fork (:kind sel))))
             (let [room (or (:room sel) (:fork sel))]
-              (binding [ec/*execution-context* (:execution-ctx daemon)]
+              (binding [ec/*execution-context* @tui-ctx-ref]
                 ((requiring-resolve 'dvergr.rooms/archive-room!) room))
               (reset! room-stats-cache {}))))
 
@@ -1250,11 +1252,11 @@
         (= key "enter")
         (let [slug (str/trim (ti/value @(:input signals)))]
           (when (seq slug)
-            (binding [ec/*execution-context* (:execution-ctx daemon)]
+            (binding [ec/*execution-context* @tui-ctx-ref]
               (when-let [dh-sys (ygg/system "dvergr-chat-db")]
                 ((requiring-resolve 'dvergr.rooms/create-room!)
                  (:conn dh-sys)
-                 {:title slug :slug slug :type :internal :ctx (:execution-ctx daemon)}))))
+                 {:title slug :slug slug :type :internal}))))
           (reset! (:input signals) (ti/text-input-state :prompt "" :placeholder ""))
           (reset! (:view-mode signals) :tree))
 
@@ -1307,7 +1309,7 @@
           ;; editing a field — pickers (model/provider) vs free-text
           editing?
           (let [{:keys [k]} (nth agent-cfg-fields idx)
-                a    (binding [ec/*execution-context* (:execution-ctx daemon)] (ops/get-agent id))
+                a    (binding [ec/*execution-context* @tui-ctx-ref] (ops/get-agent id))
                 opts (field-options a k)]
             (if opts
               ;; picker keys
@@ -1318,7 +1320,7 @@
                   (or (= key "k") (= key :up))   (reset! (:config-pick-idx signals) (max 0 (dec p)))
                   (= key "enter")
                   (let [v (:value (nth opts (max 0 (min (dec n) p))))]
-                    (binding [ec/*execution-context* (:execution-ctx daemon)]
+                    (binding [ec/*execution-context* @tui-ctx-ref]
                       (ops/update-agent! id {k v}))
                     (reset! (:config-editing? signals) false))
                   :else nil))
@@ -1326,7 +1328,7 @@
               (cond
                 (= key "escape") (reset! (:config-editing? signals) false)
                 (= key "enter")
-                (do (binding [ec/*execution-context* (:execution-ctx daemon)]
+                (do (binding [ec/*execution-context* @tui-ctx-ref]
                       (ops/update-agent! id {k (parse-cfg-field k (ti/value @(:input signals)))}))
                     (reset! (:config-editing? signals) false))
                 :else (swap! (:input signals) #(ti/handle-key % event)))))
@@ -1340,7 +1342,7 @@
             (or (= key "j") (= key :down)) (reset! (:config-field-idx signals) (mod (inc idx) nf))
             (or (= key "k") (= key :up))   (reset! (:config-field-idx signals) (mod (dec idx) nf))
             (or (= key "e") (= key "enter"))
-            (let [a   (binding [ec/*execution-context* (:execution-ctx daemon)] (ops/get-agent id))
+            (let [a   (binding [ec/*execution-context* @tui-ctx-ref] (ops/get-agent id))
                   {:keys [k]} (nth agent-cfg-fields idx)
                   opts (field-options a k)]
               (if opts
@@ -1372,7 +1374,7 @@
             ;; A turn is in flight → Esc cancels it (stay in the room). The
             ;; turn loop bails at the next boundary + the in-flight SSE aborts;
             ;; the agent posts "[cancelled by user]" which the watcher renders.
-            (binding [ec/*execution-context* (:execution-ctx daemon)]
+            (binding [ec/*execution-context* @tui-ctx-ref]
               (daemon/cancel-room-turn! daemon room-id))
             ;; Idle → Esc leaves the room (the mirror clears :room-messages
             ;; when :current-room becomes nil).
@@ -1424,7 +1426,7 @@
                         text  (when bytes (stt/transcribe {:bytes bytes :mime "audio/wav"}))]
                     (cond
                       (and text room)
-                      (do (binding [ec/*execution-context* (:execution-ctx daemon)]
+                      (do (binding [ec/*execution-context* @tui-ctx-ref]
                             (room-post! signals room (str "🎤 " text)))
                           (reset! rsig nil))
                       ;; Empty capture (bad mic / device) vs captured-but-silent
@@ -1440,7 +1442,7 @@
         (= key "enter")
         (let [text (str/trim (ti/value @(:input signals)))]
           (when (seq text)
-            (binding [ec/*execution-context* (:execution-ctx daemon)]
+            (binding [ec/*execution-context* @tui-ctx-ref]
               (cond
                 ;; Slash command — dispatch through the unified registry. If it
                 ;; handles the input, we don't post it as a normal message.
@@ -1479,16 +1481,16 @@
           (swap! (:proc-idx signals) #(max 0 (dec %)))
 
           (and focused (= key "a"))
-          (binding [ec/*execution-context* (:execution-ctx daemon)]
+          (binding [ec/*execution-context* @tui-ctx-ref]
             (proc/directive! cctx (:id focused)
                              {:type :abort :reason "user aborted via TUI"}))
 
           (and focused (= key "c"))
-          (binding [ec/*execution-context* (:execution-ctx daemon)]
+          (binding [ec/*execution-context* @tui-ctx-ref]
             (proc/directive! cctx (:id focused) {:type :continue}))
 
           (and focused (= key "e"))
-          (binding [ec/*execution-context* (:execution-ctx daemon)]
+          (binding [ec/*execution-context* @tui-ctx-ref]
             (proc/directive! cctx (:id focused)
                              {:type :extend-budget :dollars 0.10}))))
 
@@ -1523,39 +1525,36 @@
     (.start)))
 
 (defn- start-tree-adapter!
-  "Track the dvergr.rooms.tree signal and push updates into the TUI
-   tree-component state. Lives as a spin so re-runs are driven by the
-   engine drain whenever the rooms tree changes.
+  "Mirror the daemon's rooms-tree signal (a v2 signal in its control world,
+   `dvergr.rooms.tree`) into the TUI tree-component state: a host `observe!`
+   whose callback writes the TUI's own signal. Returns the unobserve fn.
 
    Auto-expands the top-level :agents group on first build so the user
    sees the agent list immediately on startup."
-  [{:keys [ctx signals]} rooms-tree-signal]
-  (when rooms-tree-signal
-    (binding [ec/*execution-context* ctx]
-      (let [first-build? (atom true)
-            s (spin
-               (let [iv-val (track rooms-tree-signal)
-                     tree-value (iv/get-new iv-val)
-                     nodes (adapt-tree-value tree-value)]
-                 (swap! (:tree signals)
-                        (fn [state]
-                          (let [next-state (tree-c/set-roots state nodes)]
-                            (if @first-build?
-                              (do (reset! first-build? false)
-                                  (tree-c/set-expanded next-state #{[:group :agents]}))
-                              next-state))))
-                 ::tree-synced))]
-        (s (fn [_] nil)
-           (fn [err]
-             (binding [*out* *err*]
-               (println "tree-adapter error:" err))))))))
+  [{:keys [ctx signals]}]
+  (when-let [tree (rooms-tree/tree-signal)]
+    (let [first-build? (atom true)]
+      (v2/observe!
+       tree
+       (fn [tree-value err?]
+         (if err?
+           (binding [*out* *err*] (println "tree-adapter error:" tree-value))
+           (let [nodes (adapt-tree-value tree-value)]
+             (binding [ec/*execution-context* ctx]
+               (swap! (:tree signals)
+                      (fn [state]
+                        (let [next-state (tree-c/set-roots state nodes)]
+                          (if @first-build?
+                            (do (reset! first-build? false)
+                                (tree-c/set-expanded next-state #{[:group :agents]}))
+                            next-state))))))))))))
 
 (defn- start-room-mirror!
-  "One spin that mirrors the current room's shared message signal
-   (dvergr.rooms.messages) into the :room-messages signal the render-spin
-   tracks. Tracking :current-room re-runs it on room switch (auto-re-target);
-   tracking that room's signal re-runs it on each new message. No per-client
-   bus subscription, no store re-read, no teardown — entering a room is just
+  "Mirror the current room's shared message signal (dvergr.rooms.messages, a
+   v2 signal in the room's world) into the :room-messages signal the
+   render-spin tracks. A TUI spin tracks :current-room and re-targets one host
+   `observe!` on room switch; the observer copies each new transcript. No
+   per-client bus subscription, no store re-read — entering a room is just
    `(reset! :current-room id)`. Also clears the optimistic spinner when an
    agent reply (not the local echo, not tool activity) becomes the latest msg."
   [{:keys [ctx signals]}]
@@ -1569,46 +1568,46 @@
                                        (:status signals))
                               (binding [ec/*execution-context* ctx]
                                 (reset! (:status signals) :idle)))))
-  (binding [ec/*execution-context* ctx]
-    (let [s (spin
-             (let [rid  (iv/get-new (track (:current-room signals)))
-                   room (when rid (rreg/lookup rid))
-                   msgs (if room
-                          (vec (iv/get-new (track (rmsg/messages-signal room))))
-                          [])]
-               (reset! (:room-messages signals) msgs)
-               (when (:status signals)
-                 (when-let [m (last msgs)]
-                   (when (and (not= :local (:from m)) (not= :tool (:role m)))
-                     (reset! (:status signals) :idle))))
-               ::room-synced))]
-      (s (fn [_] nil)
-         (fn [err]
-           (binding [*out* *err*]
-             (println "room-mirror error:" err)))))))
+  (let [unobserve (atom nil)
+        show! (fn [msgs]
+                (binding [ec/*execution-context* ctx]
+                  (reset! (:room-messages signals) msgs)
+                  (when (:status signals)
+                    (when-let [m (last msgs)]
+                      (when (and (not= :local (:from m)) (not= :tool (:role m)))
+                        (reset! (:status signals) :idle))))))
+        retarget! (fn [rid]
+                    (when-let [u @unobserve] (u) (reset! unobserve nil))
+                    (if-let [room (when rid (rreg/lookup rid))]
+                      (reset! unobserve
+                              (v2/observe! (rmsg/messages-signal room)
+                                           (fn [msgs err?] (when-not err? (show! (vec msgs))))))
+                      (show! [])))]
+    (binding [ec/*execution-context* ctx]
+      (let [s (spin
+               (let [rid (iv/get-new (track (:current-room signals)))]
+                 (retarget! rid)
+                 ::room-synced))]
+        (s (fn [_] nil)
+           (fn [err]
+             (binding [*out* *err*]
+               (println "room-mirror error:" err))))))
+    unobserve))
 
 (defn run
   "Start the TUI dashboard. Returns the controller and blocks until the
    user quits.
 
-   The daemon must already be started. We share the daemon's execution
-   context so registry/sessions/stats lookups read the same ctx the
-   daemon writes to.
-
-   Re-render trigger for the :room view: one room mirror (start-room-mirror!)
-   tracks :current-room and that room's shared message signal
-   (dvergr.rooms.messages), copying it into the :room-messages signal the
-   render-spin tracks. No per-client bus subscription, no store re-read."
+   The daemon must already be started. The TUI renders in an execution
+   context of its own (spindel-tui's); rooms are v2 worlds it reads with host
+   `observe!`: the room mirror (start-room-mirror!) follows :current-room and
+   that room's shared message signal (dvergr.rooms.messages), the tree adapter
+   follows the daemon's rooms tree (dvergr.rooms.tree)."
   [daemon]
-  (let [ctx             (:execution-ctx daemon)
+  (let [ctx             (ctx/create-execution-context)
         ;; Stash ctx for the stats helpers (room/tree/system strips), which
         ;; run during render where no ctx may be bound.
         _               (reset! tui-ctx-ref ctx)
-        ;; Ensure peer-bus exists; idempotent if already created.
-        _               (peer-bus/create! ctx)
-        ;; Boot the rooms-tree subsystem. Now reads from the unified
-        ;; room registry — no datahike conn parameter needed.
-        rooms-tree-ctrl (rooms-tree/start! {:ctx ctx :poll-ms 1000})
         ;; Holds the controller so the mouse-toggle key (handled in
         ;; dashboard-on-key, which only gets `signals`) can reach :set-mouse!.
         controller-atom (atom nil)
@@ -1649,20 +1648,16 @@
     (start-spinner-driver! controller)
 
     ;; Room mirror: follow :current-room + its shared message signal into
-    ;; :room-messages (the render-spin tracks that). One spin, auto-re-targets.
-    (start-room-mirror! controller)
-
-    ;; Tree adapter: keep the spindel-tui tree-component state in sync
-    ;; with dvergr.rooms.tree's signal. Single source of truth shared
-    ;; with the web dashboard.
-    (start-tree-adapter! controller (:tree-signal rooms-tree-ctrl))
-
-    ;; Stash the rooms-tree controller on the TUI controller so the
-    ;; caller can stop it cleanly.
-    (alter-meta! (:running controller)
-                 assoc :rooms-tree-controller rooms-tree-ctrl)
-
-    ;; Block until the user quits.
-    ((:await-quit controller))
-    ((:stop! rooms-tree-ctrl))
+    ;; :room-messages (the render-spin tracks that).
+    (let [room-unobserve (start-room-mirror! controller)
+          ;; Tree adapter: keep the spindel-tui tree-component state in sync
+          ;; with dvergr.rooms.tree's signal. Single source of truth shared
+          ;; with the web dashboard.
+          tree-unobserve (start-tree-adapter! controller)]
+      ;; Block until the user quits.
+      ((:await-quit controller))
+      (when tree-unobserve (tree-unobserve))
+      (some-> @room-unobserve (apply [])))
+    (ctx/close-context! ctx)
+    (reset! tui-ctx-ref nil)
     controller))

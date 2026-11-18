@@ -23,7 +23,6 @@
   (:require [org.httpkit.server :as http]
             [jsonista.core :as json]
             [clojure.string :as str]
-            [org.replikativ.spindel.engine.core :as ec]
             [org.replikativ.spindel.yggdrasil :as ygg]
             [dvergr.actors :as actors]
             [dvergr.agent.ops :as ops]
@@ -119,13 +118,8 @@
   ;; this is a fan-out aggregation across every room's store.
   (try
     (require 'dvergr.scheduler.core)
-    (require 'org.replikativ.spindel.engine.core)
     (let [list-all (ns-resolve (find-ns 'dvergr.scheduler.core) 'list-all-schedules)
-          ec-var   (ns-resolve (find-ns 'org.replikativ.spindel.engine.core)
-                               '*execution-context*)
-          schedules (with-bindings (if-let [ctx (:execution-ctx daemon)]
-                                     {ec-var ctx} {})
-                      (list-all))]
+          schedules (list-all)]
       (if (wants-html? req)
         (html-response 200
                        (str (h/html
@@ -454,34 +448,28 @@
               (assoc-in [:headers "X-Frame-Options"] "DENY")))))))
 
 (defn- route [daemon principal req]
-  ;; CRITICAL: http-kit's worker threads have no `*execution-context*`
-  ;; bound, so anything that reads from the engine state (registry,
-  ;; signals, peer-bus) returns empty/nil. Bind the daemon's ctx for
-  ;; the duration of the request so every downstream handler sees a
-  ;; live context.
-  (binding [ec/*execution-context* (:execution-ctx daemon)]
-    (let [uri     (:uri req)
+  (let [uri     (:uri req)
         ;; Spec-derived JSON HTTP API: dvergr.web.api projects EVERY op in
         ;; dvergr.ops to a reitit route (+ Swagger UI at /api/v1/docs), malli-
         ;; coercing args. A ring handler that returns nil off /api/v1/* + docs.
         ;; Thread THIS server's system value in (not a global) so the API acts
         ;; on the same world as the HTML routes — one handle, no singleton.
-          api     (web-api/handler (assoc req :dvergr/daemon daemon :dvergr/principal principal))
+        api     (web-api/handler (assoc req :dvergr/daemon daemon :dvergr/principal principal))
         ;; HTML action routes: dvergr.web.ops projects dvergr.ops onto HTMX-shaped
         ;; HTTP (room/agent lifecycle). Returns a ring response or nil.
-          derived (when-not api (web-ops/dispatch req daemon principal))]
-      (cond
-        api     api
-        derived derived
+        derived (when-not api (web-ops/dispatch req daemon principal))]
+    (cond
+      api     api
+      derived derived
 
       ;; Room apps — static serving of <room worktree>/app (see dvergr.web.apps),
       ;; for whoever may read the room
         ;; an app with the header (a program); a browser opens it by capability
-        (str/starts-with? uri "/apps/") (serve-app daemon principal req)
+      (str/starts-with? uri "/apps/") (serve-app daemon principal req)
 
-        (= uri "/api/health")               (api-health req daemon)
+      (= uri "/api/health")               (api-health req daemon)
 
-        :else (local-only principal #(dashboard-route daemon req))))))
+      :else (local-only principal #(dashboard-route daemon req)))))
 
 (defn- dashboard-route [daemon req]
   (let [uri (:uri req)]
@@ -494,11 +482,11 @@
 
       ;; Whole-system stats panel (HTMX poll)
       (= uri "/api/system")
-      (html-response 200 (web-dashboard/system-stats-fragment (:execution-ctx daemon)))
+      (html-response 200 (web-dashboard/system-stats-fragment))
 
       ;; Rooms
       (and (= uri "/api/rooms") (= :get (:request-method req)))
-      (html-response 200 (web-dashboard/rooms-tree-fragment (:execution-ctx daemon)))
+      (html-response 200 (web-dashboard/rooms-tree-fragment))
 
       ;; room create / delete / fork / merge / discard are now DERIVED from
       ;; dvergr.ops via dvergr.web.ops (the `derived` branch above).
@@ -509,27 +497,24 @@
       (re-matches #"/api/rooms/.+/agents-context" uri)
       (let [slug (subs uri (count "/api/rooms/")
                        (- (count uri) (count "/agents-context")))]
-        (html-response 200 (web-dashboard/room-agents-context-fragment
-                            (:execution-ctx daemon) slug)))
+        (html-response 200 (web-dashboard/room-agents-context-fragment slug)))
 
       ;; Per-room stats strip (HTMX poll)
       (re-matches #"/api/rooms/.+/stats" uri)
       (let [slug (subs uri (count "/api/rooms/")
                        (- (count uri) (count "/stats")))]
-        (html-response 200 (web-dashboard/room-stats-fragment
-                            (:execution-ctx daemon) slug)))
+        (html-response 200 (web-dashboard/room-stats-fragment slug)))
 
       ;; Per-room messages fragment (HTMX poll)
       (re-matches #"/api/rooms/.+/messages" uri)
       (let [slug (subs uri (count "/api/rooms/")
                        (- (count uri) (count "/messages")))]
-        (html-response 200 (web-dashboard/room-messages-fragment
-                            (:execution-ctx daemon) slug)))
+        (html-response 200 (web-dashboard/room-messages-fragment slug)))
 
       ;; Room page
       (re-matches #"/rooms/(?!.+/(?:post|voice)$).+" uri)
       (let [slug (subs uri (count "/rooms/"))]
-        (html-response 200 (web-dashboard/room-page (:execution-ctx daemon) slug)))
+        (html-response 200 (web-dashboard/room-page slug)))
 
       ;; Voice message to a room: raw audio body (browser MediaRecorder
       ;; webm/opus or any container whisper sniffs) → dvergr.audio.stt →

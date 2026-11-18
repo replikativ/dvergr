@@ -9,7 +9,6 @@
   (:require [hiccup2.core :as h]
             [hiccup.util :as hu]
             [clojure.string :as str]
-            [org.replikativ.spindel.engine.core :as ec]
             [nextjournal.markdown :as md]
             [nextjournal.markdown.transform :as mdt]
             [dvergr.activity :as activity]
@@ -352,32 +351,20 @@
     :fork (fork-node-hiccup node agents-by-id)
     (room-node-hiccup node agents-by-id)))
 
-(defn- ensure-tree-booted!
-  "Lazy-boot dvergr.rooms.tree if it hasn't been started yet. The TUI's
-   `run` boots it eagerly; the web endpoint may be hit without a TUI
-   running, so do it on demand. The tree now reads from the unified
-   room registry, no datahike conn argument needed."
-  [base-ctx]
-  (binding [ec/*execution-context* base-ctx]
-    (when-not (rooms-tree/tree-signal)
-      (rooms-tree/start! {:ctx base-ctx :poll-ms 5000}))))
-
 (defn rooms-tree-fragment
   "HTMX-friendly hiccup fragment of the current tree value. Self-contained
    block intended to be swapped into the #rooms div."
-  [base-ctx]
-  (ensure-tree-booted! base-ctx)
-  (binding [ec/*execution-context* base-ctx]
-    (let [tree-value   (rooms-tree/current-tree)
-          roots        (:roots tree-value)
-          agents       (:agents tree-value)
-          agents-by-id (into {} (map (juxt :id identity)) agents)]
-      (str
-       (h/html
-        [:div
-         (if (empty? roots)
-           [:p.tree-empty "No rooms yet."]
-           (map (fn [r] (node-hiccup r agents-by-id)) roots))])))))
+  []
+  (let [tree-value   (rooms-tree/current-tree)
+        roots        (:roots tree-value)
+        agents       (:agents tree-value)
+        agents-by-id (into {} (map (juxt :id identity)) agents)]
+    (str
+     (h/html
+      [:div
+       (if (empty? roots)
+         [:p.tree-empty "No rooms yet."]
+         (map (fn [r] (node-hiccup r agents-by-id)) roots))]))))
 
 ;; =============================================================================
 ;; Stats — one shared source (dvergr.rooms.stats) the TUI renders too
@@ -397,14 +384,13 @@
   "HTMX fragment: the stats strip for one room (polled live). The context
    window is shown per-agent in the expandable Context panel below, not as a
    single room-wide bar here."
-  [base-ctx slug]
-  (binding [ec/*execution-context* base-ctx]
-    (if-let [room ((requiring-resolve 'dvergr.room.registry/lookup)
-                   ((requiring-resolve 'dvergr.room.store/slug->room-id) slug))]
-      (let [st (rstats/room-stats room)]
-        (str (h/html
-              [:div (stats-strip-hiccup st)])))
-      "")))
+  [slug]
+  (if-let [room ((requiring-resolve 'dvergr.room.registry/lookup)
+                 ((requiring-resolve 'dvergr.room.store/slug->room-id) slug))]
+    (let [st (rstats/room-stats room)]
+      (str (h/html
+            [:div (stats-strip-hiccup st)])))
+    ""))
 
 (defn- agent-context-row
   "One per-AGENT context bar: name (model) · its cost on the right, then the
@@ -438,37 +424,35 @@
 (defn room-agents-context-fragment
   "HTMX fragment: one context bar PER active agent in the room (polled live),
    each with a compact sandbox summary. Body of the expandable Context panel."
-  [base-ctx slug]
-  (binding [ec/*execution-context* base-ctx]
-    (if-let [room ((requiring-resolve 'dvergr.room.registry/lookup)
-                   ((requiring-resolve 'dvergr.room.store/slug->room-id) slug))]
-      (let [rid    (:id room)
-            cs     (rstats/room-agent-contexts room)
-            lookup (requiring-resolve 'dvergr.agent.room-context/lookup)
-            sbstat (requiring-resolve 'dvergr.sandbox/sandbox-status)
-            sci-in (requiring-resolve 'dvergr.chat.context/sci-context-in)
-            sb-of  (fn [aid]
-                     (try (sbstat (sci-in (lookup rid aid) (:ctx room)))
-                          (catch Throwable _ nil)))]
-        (str (h/html
-              (if (seq cs)
-                (into [:div.ctx-agents] (map #(agent-context-row % (sb-of (:agent %))) cs))
-                [:div.ctx-empty "No active agent context yet — agents appear here after their first turn."]))))
-      "")))
+  [slug]
+  (if-let [room ((requiring-resolve 'dvergr.room.registry/lookup)
+                 ((requiring-resolve 'dvergr.room.store/slug->room-id) slug))]
+    (let [rid    (:id room)
+          cs     (rstats/room-agent-contexts room)
+          lookup (requiring-resolve 'dvergr.agent.room-context/lookup)
+          sbstat (requiring-resolve 'dvergr.sandbox/sandbox-status)
+          sci-in (requiring-resolve 'dvergr.chat.context/sci-context-in)
+          sb-of  (fn [aid]
+                   (try (sbstat (sci-in (lookup rid aid) (:ctx room)))
+                        (catch Throwable _ nil)))]
+      (str (h/html
+            (if (seq cs)
+              (into [:div.ctx-agents] (map #(agent-context-row % (sb-of (:agent %))) cs))
+              [:div.ctx-empty "No active agent context yet — agents appear here after their first turn."]))))
+    ""))
 
 (defn system-stats-fragment
   "HTMX fragment: the whole-system rollup panel (polled live on the dashboard)."
-  [base-ctx]
-  (binding [ec/*execution-context* base-ctx]
-    (let [{:keys [room-count message-count agents-online cost-dollars]} (rstats/system-stats)]
-      (str
-       (h/html
-        [:div.sys-panel
-         [:div.sys-stat [:span.sys-num room-count] [:span.sys-label "rooms"]]
-         [:div.sys-stat [:span.sys-num message-count] [:span.sys-label "messages"]]
-         [:div.sys-stat [:span.sys-num agents-online] [:span.sys-label "agents online"]]
-         [:div.sys-stat [:span.sys-num.cost (rstats/fmt-cost cost-dollars)]
-          [:span.sys-label "spend"]]])))))
+  []
+  (let [{:keys [room-count message-count agents-online cost-dollars]} (rstats/system-stats)]
+    (str
+     (h/html
+      [:div.sys-panel
+       [:div.sys-stat [:span.sys-num room-count] [:span.sys-label "rooms"]]
+       [:div.sys-stat [:span.sys-num message-count] [:span.sys-label "messages"]]
+       [:div.sys-stat [:span.sys-num agents-online] [:span.sys-label "agents online"]]
+       [:div.sys-stat [:span.sys-num.cost (rstats/fmt-cost cost-dollars)]
+        [:span.sys-label "spend"]]]))))
 
 ;; =============================================================================
 ;; Room page — chat-in-a-room
@@ -582,15 +566,13 @@
 
 (defn room-page
   "Full HTML page for a single Room: header, message list, send form."
-  [base-ctx slug]
-  (ensure-tree-booted! base-ctx)
-  (binding [ec/*execution-context* base-ctx]
-    (let [room ((requiring-resolve 'dvergr.room.registry/lookup)
-                ((requiring-resolve 'dvergr.room.store/slug->room-id) slug))]
-      (shell
-       {:title slug
-        :extra-css
-        ".msg-list { max-height: 60vh; overflow-y: auto;
+  [slug]
+  (let [room ((requiring-resolve 'dvergr.room.registry/lookup)
+              ((requiring-resolve 'dvergr.room.store/slug->room-id) slug))]
+    (shell
+     {:title slug
+      :extra-css
+      ".msg-list { max-height: 60vh; overflow-y: auto;
                       border:1px solid #333; padding:8px;
                       border-radius:8px; background:#0d0d0d; }
           .msg-body { color:#ddd; word-break:break-word; line-height:1.5; }
@@ -643,118 +625,117 @@
           .ctx-agent-sandbox { font-size:0.76em; color:#7a8a7d; margin-top:3px;
                                word-break:break-word; }
           .ctx-empty { color:#666; font-size:0.82em; padding:4px 0; }"}
-       [:h1 [:a {:href "/dashboard"
-                 :style "color:#52b788;text-decoration:none;font-size:0.6em;
+     [:h1 [:a {:href "/dashboard"
+               :style "color:#52b788;text-decoration:none;font-size:0.6em;
                           margin-right:12px;"} "←"]
-        (if room (or (:title room) slug) slug)
-        (when room
-          [:span {:style "font-size:0.45em;color:#888;margin-left:12px;"}
-           "participants: " (str/join ", " (map name (keys @(:participants room))))])
+      (if room (or (:title room) slug) slug)
+      (when room
+        [:span {:style "font-size:0.45em;color:#888;margin-left:12px;"}
+         "participants: " (str/join ", " (map name (keys @(:participants room))))])
         ;; The room's served app (worktree app/index.html) — see dvergr.web.apps.
-        (when (some-> ((requiring-resolve 'dvergr.system.db/room-by-slug) slug)
-                      :room/id
-                      ((requiring-resolve 'dvergr.web.apps/app-exists?)))
+      (when (some-> ((requiring-resolve 'dvergr.system.db/room-by-slug) slug)
+                    :room/id
+                    ((requiring-resolve 'dvergr.web.apps/app-exists?)))
           ;; a capability link, minted per click (the app is sandboxed and
           ;; cannot carry the session header): `dvergr.web.server`
-          [:a {:href "#" :data-app slug
-               :style "font-size:0.45em;color:#52b788;margin-left:12px;
+        [:a {:href "#" :data-app slug
+             :style "font-size:0.45em;color:#52b788;margin-left:12px;
                         border:1px solid #2a4a3a;border-radius:5px;padding:2px 8px;
                         text-decoration:none;"}
-           "▶ app"])]
-       (when-let [fd (when room
-                       ((requiring-resolve 'dvergr.rooms.forks/detail) room))]
-         [:div.fork-banner
-          [:div.fb-head "⎘ fork of " (or (:parent-slug fd) "?")
-           " · " (name (:isolation fd))
-           (when (pos? (:commits fd))
-             (str " · " (:commits fd) " commit" (when (not= 1 (:commits fd)) "s")))
-           " · " (:msgs-since fd) " new messages"]
-          (when (and (:diff-stat fd) (seq (str/trim (:diff-stat fd))))
-            [:pre (:diff-stat fd)])
+         "▶ app"])]
+     (when-let [fd (when room
+                     ((requiring-resolve 'dvergr.rooms.forks/detail) room))]
+       [:div.fork-banner
+        [:div.fb-head "⎘ fork of " (or (:parent-slug fd) "?")
+         " · " (name (:isolation fd))
+         (when (pos? (:commits fd))
+           (str " · " (:commits fd) " commit" (when (not= 1 (:commits fd)) "s")))
+         " · " (:msgs-since fd) " new messages"]
+        (when (and (:diff-stat fd) (seq (str/trim (:diff-stat fd))))
+          [:pre (:diff-stat fd)])
                 ;; Database (datahike) diff — what the KB / messages-&-schedules
                 ;; stores gained in the fork, alongside the git diff above. Both
                 ;; are what `merge!` collapses into the parent. (`:db-changes` is
                 ;; computed once by `forks/detail`, shared with the TUI.)
-          (when (seq (:db-changes fd))
-            [:div {:style "margin-top:6px;font-size:0.55em;color:#9bb;"}
-             [:div {:style "color:#888;"} "database changes:"]
-             (for [{:keys [store added removed entities]} (:db-changes fd)]
-               [:div "• " (case store :knowledge "knowledge base"
-                                :messages  "messages & schedules"
-                                (str store))
-                ": +" added " / −" removed " datoms · " entities
-                " entit" (if (= 1 entities) "y" "ies")])])
-          (when (:mergeable? fd)
-            (post-button (str "/api/rooms/" slug "/merge") "Merge into parent"
-                         :class "btn-merge" :confirm "Merge this fork into its parent?"))
-          (post-button (str "/api/rooms/" slug "/discard") "Discard"
-                       :class "btn-discard" :confirm "Discard this fork? This deletes its branch.")])
-       (when room
-         [:div#room-stats
-          {:hx-get (str "/api/rooms/" slug "/stats")
-           :hx-trigger "load, every 5s"
-           :hx-headers "{\"Accept\": \"text/html\"}"
-           :hx-swap "innerHTML"}])
+        (when (seq (:db-changes fd))
+          [:div {:style "margin-top:6px;font-size:0.55em;color:#9bb;"}
+           [:div {:style "color:#888;"} "database changes:"]
+           (for [{:keys [store added removed entities]} (:db-changes fd)]
+             [:div "• " (case store :knowledge "knowledge base"
+                              :messages  "messages & schedules"
+                              (str store))
+              ": +" added " / −" removed " datoms · " entities
+              " entit" (if (= 1 entities) "y" "ies")])])
+        (when (:mergeable? fd)
+          (post-button (str "/api/rooms/" slug "/merge") "Merge into parent"
+                       :class "btn-merge" :confirm "Merge this fork into its parent?"))
+        (post-button (str "/api/rooms/" slug "/discard") "Discard"
+                     :class "btn-discard" :confirm "Discard this fork? This deletes its branch.")])
+     (when room
+       [:div#room-stats
+        {:hx-get (str "/api/rooms/" slug "/stats")
+         :hx-trigger "load, every 5s"
+         :hx-headers "{\"Accept\": \"text/html\"}"
+         :hx-swap "innerHTML"}])
              ;; Per-AGENT context panel — one context bar per active agent (the
              ;; only context view; no separate room-wide bar). Open by default;
              ;; collapsible to reclaim space. The <details> wrapper is STATIC
              ;; page HTML (not swapped), so its open state survives the inner
              ;; body's 5s poll; the persist script below restores it across
              ;; reloads via localStorage.
-       (when room
-         [:details.ctx-footer {:data-slug slug :open true}
-          [:summary "Context"]
-          [:div.ctx-footer-body
-           {:hx-get (str "/api/rooms/" slug "/agents-context")
-            :hx-trigger "load, every 5s"
-            :hx-headers "{\"Accept\": \"text/html\"}"
-            :hx-swap "innerHTML"}]])
-       (if-not room
-         [:p {:style "color:#888;"} "Room not found."]
-         (list
-          [:div.msg-list
-           {:hx-get (str "/api/rooms/" slug "/messages")
-            :hx-trigger "load, every 3s"
-            :hx-headers "{\"Accept\": \"text/html\"}"
-            :hx-swap "innerHTML"}
-           [:p {:style "color:#666;"} "Loading messages…"]]
-          [:form {:method "post" :action (str "/rooms/" slug "/post")
-                  :style "margin-top:12px;display:flex;gap:8px;"}
-           (csrf-field)
-           [:input {:type "text" :name "content" :placeholder "Type a message…"
-                    :required true
-                    :style "flex:1;background:#18181b;border:1px solid #333;
+     (when room
+       [:details.ctx-footer {:data-slug slug :open true}
+        [:summary "Context"]
+        [:div.ctx-footer-body
+         {:hx-get (str "/api/rooms/" slug "/agents-context")
+          :hx-trigger "load, every 5s"
+          :hx-headers "{\"Accept\": \"text/html\"}"
+          :hx-swap "innerHTML"}]])
+     (if-not room
+       [:p {:style "color:#888;"} "Room not found."]
+       (list
+        [:div.msg-list
+         {:hx-get (str "/api/rooms/" slug "/messages")
+          :hx-trigger "load, every 3s"
+          :hx-headers "{\"Accept\": \"text/html\"}"
+          :hx-swap "innerHTML"}
+         [:p {:style "color:#666;"} "Loading messages…"]]
+        [:form {:method "post" :action (str "/rooms/" slug "/post")
+                :style "margin-top:12px;display:flex;gap:8px;"}
+         (csrf-field)
+         [:input {:type "text" :name "content" :placeholder "Type a message…"
+                  :required true
+                  :style "flex:1;background:#18181b;border:1px solid #333;
                                    color:#e0e0e0;padding:8px 12px;border-radius:6px;"}]
-           [:button {:type "submit"
-                     :style "background:#52b788;color:#fff;border:none;
+         [:button {:type "submit"
+                   :style "background:#52b788;color:#fff;border:none;
                                     padding:8px 18px;border-radius:6px;cursor:pointer;"}
-            "Send"]
+          "Send"]
            ;; Voice input: toggle-record via MediaRecorder → POST raw audio
            ;; to /rooms/<slug>/voice (dvergr.audio.stt) → the 3s htmx poll
            ;; picks up the posted 🎤 message.
-           [:button#mic-btn {:type "button" :data-slug slug :title "Voice message"
-                             :style "background:#18181b;border:1px solid #333;
+         [:button#mic-btn {:type "button" :data-slug slug :title "Voice message"
+                           :style "background:#18181b;border:1px solid #333;
                                      color:#e0e0e0;padding:8px 14px;border-radius:6px;
                                      cursor:pointer;"}
-            "🎤"]]))
-       [:div.footer "dvergr · room"]
+          "🎤"]]))
+     [:div.footer "dvergr · room"]
        ;; the page's behaviour (chat scroll, voice, the Context panel) is
        ;; /static/dvergr.js: the pages allow no inline script
-       ))))
+     )))
 
 (defn room-messages-fragment
   "HTMX-friendly hiccup for a Room's message log."
-  [base-ctx slug]
-  (binding [ec/*execution-context* base-ctx]
-    (when-let [room ((requiring-resolve 'dvergr.room.registry/lookup)
-                     ((requiring-resolve 'dvergr.room.store/slug->room-id) slug))]
-      (let [msgs ((requiring-resolve 'dvergr.discourse/messages) room {:limit 200})]
-        (str
-         (h/html
-          [:div
-           (if (empty? msgs)
-             [:p {:style "color:#666;"} "(no messages yet)"]
-             (map message-hiccup msgs))]))))))
+  [slug]
+  (when-let [room ((requiring-resolve 'dvergr.room.registry/lookup)
+                   ((requiring-resolve 'dvergr.room.store/slug->room-id) slug))]
+    (let [msgs ((requiring-resolve 'dvergr.discourse/messages) room {:limit 200})]
+      (str
+       (h/html
+        [:div
+         (if (empty? msgs)
+           [:p {:style "color:#666;"} "(no messages yet)"]
+           (map message-hiccup msgs))])))))
 
 ;; =============================================================================
 ;; Dashboard page
