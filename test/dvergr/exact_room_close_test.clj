@@ -8,6 +8,7 @@
             [dvergr.discourse :as discourse]
             [dvergr.room.registry :as registry]
             [dvergr.room.store.memory :as memory]
+            [dvergr.runtime.bus :as bus]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.runtime.host :as host]
             [dvergr.runtime.room-scope :as room-scope]
@@ -204,6 +205,68 @@
          (is (realized? exited) "the host work exited before the close returned")
          (is (room-scope/joined? (:scope fork))))
        (is (not (v2/complete? (:ctx parent))) "the parent runs on")))))
+
+(deftest replies-are-admitted-while-tearing-down-and-refused-once-stuck
+  ;; M10, Q11: a reply to a message admitted before the fence is admitted
+  ;; until the close joins; once the close is stuck, replies are refused
+  (fixture
+   (fn [make!]
+     (let [parent (make! (keyword (str "replies-" (random-uuid))))
+           gate (v2/deferred (:ctx parent))
+           entered (promise)
+           bot (discourse/join parent (discourse/participant
+                                       {:id :bot
+                                        :on-message (fn [_ _]
+                                                      (v2/task (deliver entered true)
+                                                               (v2/await gate)
+                                                               {:content "late reply"}))}))
+           ;; a fork in the parent's world whose close is held by host work
+           ;; that ignores interruption: the parent's close stays fenced
+           ;; (tearing down) while it closes the fork
+           fork (discourse/fork-room parent {:isolation :none :clone-participants? false})
+           fork-gate (CountDownLatch. 1) fork-entered (promise) fork-interrupted (promise)
+           tearing-down (promise)]
+       (discourse/on-each-message fork (fn [_] (deliver fork-entered true) (await-uninterruptibly! fork-gate fork-interrupted)))
+       (discourse/post! fork (discourse/message :human nil "hold" nil))
+       (is (true? (deref fork-entered 3000 ::timeout)))
+       (discourse/post! parent (discourse/message :human :bot "go" nil))
+       (is (true? (deref entered 3000 ::timeout)))
+       (add-watch (:meta parent) ::tearing-down
+                  (fn [_ _ _ m] (when (= :tearing-down (get-in m [:dvergr/fork-transfer-state :state]))
+                                  (deliver tearing-down true))))
+       (let [pos (bus/tail-position (:bus parent))
+             closing (future (discourse/close-room! parent {:deadline-ms 1500}))]
+         (is (true? (deref tearing-down 3000 ::timeout)))
+         (v2/deliver! gate true)
+         (let [[reply] (v2/value pos 3000 nil)]
+           (is (= "late reply" (:content reply)) "the reply is admitted while the room tears down"))
+         (is (= :stuck (:status (deref closing 5000 ::timeout)))))
+       (remove-watch (:meta parent) ::tearing-down)
+       (testing "after :stuck replies are refused, also when the close resumes"
+         (let [refused #(:type (ex-data (failure (fn [] (#'discourse/emit-reply! parent bot {:content "after"} nil)))))]
+           (is (= ::discourse/reply-refused (refused)))
+           (.countDown fork-gate)
+           (is (nil? (discourse/close-room! parent {:deadline-ms 5000})))
+           (is (= ::discourse/reply-refused (refused)) "a closed room admits no reply")))))))
+
+(deftest post-batch-goes-through-the-room-admission
+  ;; M8, M10: thread root and :type are stamped at the room boundary, a
+  ;; fenced room refuses the batch, and a body cannot call it
+  (fixture
+   (fn [make!]
+     (let [room (make! (keyword (str "batch-" (random-uuid))))
+           root (discourse/message :human :x "root" nil)
+           child (discourse/message :human :x "child" (:id root))
+           [r c] (discourse/post-batch! room [root child])]
+       (is (= :user/message (:type r) (:type c)))
+       (is (= (:id root) (:thread-root-id c)) "the child takes its parent's root from the same batch")
+       (is (= [(:id root) (:id root)] (mapv :thread-root-id (filter #(#{(:id root) (:id child)} (:id %)) (discourse/log room)))))
+       (is (= ::discourse/post-in-body
+              (:type (ex-data (failure #(v2/value (binding [v2/*world* (:ctx room)]
+                                                    (v2/task (discourse/post-batch! room [(discourse/message :human :x "b" nil)])))
+                                                  3000 nil))))))
+       (is (nil? (discourse/close-room! room)))
+       (is (some? (failure #(discourse/post-batch! room [(discourse/message :human :x "late" nil)]))))))))
 
 (deftest a-spawn-request-to-a-joined-owner-fails-at-once
   ;; K5, review item 4: no hard deref timeout and no lost wakeup

@@ -229,7 +229,7 @@
     ;; `bus/await-post!` outside the Room's lock (group commit)
     [msg' (bus/enqueue! (:bus room) msg')]))
 
-(declare ensure-room-work-admitted!)
+(declare ensure-room-work-admitted! ensure-reply-admitted!)
 
 (defmacro with-room-lock
   "Hold `room`'s lock with no post in flight: the posts admitted before are
@@ -289,16 +289,25 @@
     (when (= 1 (count agents)) (first agents))))
 
 (defn post-batch!
-  "Route msgs into the room in order."
+  "Route msgs into the room in order, through the room's admission as
+   `post!` (M10): the fence, the thread root, the `:type` stamp, durability
+   and the append. Admitted together under the Room's lock, so they share a
+   group commit. Returns the posted messages."
   [room msgs]
-  (let [dones (locking (:meta room)
-                (ensure-room-work-admitted! room :post-batch)
-                (bus/enqueue-all! (:bus room) msgs))
+  (when (v2/active-run)
+    (throw (ex-info "post-batch! blocks: inside a body use dvergr.discourse/post"
+                    {:type ::post-in-body :room (:id room)})))
+  (let [routed (locking (:meta room)
+                 (ensure-room-work-admitted! room :post-batch)
+                 ;; one by one: a message replying to an earlier one of the
+                 ;; batch finds it admitted and takes its thread root
+                 (mapv #(route-and-log! room %) msgs))
         ;; every message is seen through before the first error is thrown,
         ;; so none is left admitted with no one to commit it
-        errors (vec (keep #(try (bus/await-post! (:bus room) %) nil (catch Throwable t t)) dones))]
+        errors (vec (keep (fn [[_ done]] (try (bus/await-post! (:bus room) done) nil (catch Throwable t t)))
+                          routed))]
     (when-let [e (first errors)] (throw e))
-    msgs))
+    (mapv first routed)))
 
 (defn log
   "Return the room's full message log (vector). Mirrors `bus/log`. Host
@@ -575,9 +584,9 @@
           (try
             (let [[emitted done]
                   ;; admitted under the Room's lock, so a holder that waited
-                  ;; for the posts in flight sees none appear (replies are not
-                  ;; fence-checked, as before)
+                  ;; for the posts in flight sees none appear
                   (locking (:meta room)
+                    (ensure-reply-admitted! room)
                     (route-and-log!
                      room
                      (if parent-message
@@ -1013,6 +1022,19 @@
                          :operation operation
                          :fork/transfer-state state}))))))
 
+(defn- ensure-reply-admitted!
+  "A participant's reply to a message it was handed (spec Q11): admitted
+   while the room is open or tearing down for a close or a transfer (the
+   handler was admitted before the fence), refused once the room's close is
+   stuck or done, or the room is settling or awaiting recovery."
+  [room]
+  (when-let [state (get @(:meta room) fork-transfer-state-key)]
+    (when-not (and (= :tearing-down (:state state)) (not (:replies-refused? state)))
+      (throw (ex-info "Room no longer admits replies"
+                      {:type ::reply-refused
+                       :room-id (:id room)
+                       :state (:state state)})))))
+
 (defn join
   "Register participant in room, open its inbox on the room log and start its
    task. Returns the participant with :inbox and :process set.
@@ -1349,7 +1371,9 @@
                        open (join-room! room admitted-run-ids deadline)]
                    (if open
                      (do (swap! (:meta room) update fork-transfer-state-key assoc
-                                :state :stuck :open open)
+                                :state :stuck :open open
+                                ;; sticky: a resumed close admits no reply (Q11)
+                                :replies-refused? true)
                          (tel/log! {:level :warn :id ::close-stuck
                                     :data {:room (:id room) :open open}}
                                    "Room close missed its deadline; the room stays reachable")

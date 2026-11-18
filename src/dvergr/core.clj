@@ -109,7 +109,6 @@
 ;; ============================================================================
 
 (def create-bus              @#'dvergr.runtime.bus/create-bus)
-(def bus-post!               @#'dvergr.runtime.bus/post!)
 (def bus-subscribe!          @#'dvergr.runtime.bus/subscribe!)
 (def bus-log                 @#'dvergr.runtime.bus/log)
 
