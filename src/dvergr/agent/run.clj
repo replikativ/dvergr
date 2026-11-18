@@ -1428,9 +1428,11 @@
         (with-family-admission! room run-id admit-child!))))
 
 (defn register-cancel-hook!
-  "Register process-local `f` for targeted cancellation of a live Run. If a
-   cancellation request already won the race, invoke `f` immediately. Returns
-   true when the Run is still live, false after settlement."
+  "Register process-local `f` for targeted cancellation of a live Run whose
+   work is not a task (`own!` is the way for a task: cancelling the Run cancels
+   it). If a cancellation request already won the race, invoke `f`
+   immediately. Returns true when the Run is still live, false after
+   settlement."
   [run-id key f]
   (let [cancelled?
         (locking lifecycle-lock
