@@ -339,10 +339,16 @@
         entered (promise)
         release (promise)]
     (try
+      ;; the callback holds the owner's close until `release`, ignoring the
+      ;; close's interrupt (an interruptible wait would end the close at once
+      ;; and race the contender)
       (d/on-each-message room
                          (fn [_]
                            (deliver entered true)
-                           @release))
+                           (loop []
+                             (when-not (try (deref release) true
+                                            (catch InterruptedException _ false))
+                               (recur)))))
       (d/post! room (d/message :human nil "hold close drain"))
       (is (= true (deref entered 2000 ::timeout)))
       (let [owner (future (d/close-room! room))
