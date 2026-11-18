@@ -163,11 +163,10 @@
   [:dvergr/run-admissions room-id])
 
 (defn open-room-admission!
-  "Open Run admission for a newly constructed Room in its Spindel context."
+  "Open Run admission for a newly constructed Room in its world."
   [room-id execution-ctx]
   (with-room-exclusive room-id
-    (binding [ec/*execution-context* execution-ctx]
-      (ec/swap-state! (admission-path room-id) (constantly :open))))
+    (v2/assoc-in-world! execution-ctx (admission-path room-id) :open))
   nil)
 
 (defn initialize-unpublished-room-admission!
@@ -181,8 +180,7 @@
     (throw (ex-info "Cannot initialize admission for a Room with active Runs"
                     {:type ::room-already-active
                      :room-id room-id})))
-  (binding [ec/*execution-context* execution-ctx]
-    (ec/swap-state! (admission-path room-id) (constantly :open)))
+  (v2/assoc-in-world! execution-ctx (admission-path room-id) :open)
   nil)
 
 (defn close-room-admission!
@@ -191,8 +189,7 @@
   [room]
   (let [room-id (:id room)]
     (with-room-exclusive room-id
-      (binding [ec/*execution-context* (:ctx room)]
-        (ec/swap-state! (admission-path room-id) (constantly :closed)))
+      (v2/assoc-in-world! (:ctx room) (admission-path room-id) :closed)
       (->> (vals @active)
            (keep (fn [entry]
                    (when (= room-id (get-in entry [:run :run/room]))
@@ -209,8 +206,7 @@
   [room install-fence!]
   (let [room-id (:id room)]
     (with-room-exclusive room-id
-      (binding [ec/*execution-context* (:ctx room)]
-        (ec/swap-state! (admission-path room-id) (constantly :closed)))
+      (v2/assoc-in-world! (:ctx room) (admission-path room-id) :closed)
       (let [entries (->> (vals @active)
                          (filter #(= room-id (get-in % [:run :run/room]))))
             admitted (into #{} (map #(get-in % [:run :run/id])) entries)
@@ -228,8 +224,7 @@
   [room recover-fence!]
   (with-room-exclusive (:id room)
     (when (recover-fence!)
-      (binding [ec/*execution-context* (:ctx room)]
-        (ec/swap-state! (admission-path (:id room)) (constantly :open)))
+      (v2/assoc-in-world! (:ctx room) (admission-path (:id room)) :open)
       true)))
 
 ;; Child admissions belong to this existing Run registry. Their semantic
@@ -523,8 +518,7 @@
      (call-with-run-lock (:run/room run) (:run/id run) (fn []
                                                          (when (and (:ctx room)
                                                                     (= :closed
-                                                                       (binding [ec/*execution-context* (:ctx room)]
-                                                                         (ec/get-state (admission-path (:id room))))))
+                                                                       (v2/get-in-world (:ctx room) (admission-path (:id room)))))
                                                            (throw (ex-info "Run admission is closed for Room teardown"
                                                                            {:type ::room-admission-closed
                                                                             :run/id (:run/id run)
