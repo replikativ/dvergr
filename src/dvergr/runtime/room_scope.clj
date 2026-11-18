@@ -21,6 +21,7 @@
    function that creates a task (`v2/task`) and returns its handle, in the
    room's scope."
   (:require [org.replikativ.spindel.v2.core :as v2]
+            [dvergr.runtime.host :as host]
             [taoensso.telemere :as tel]))
 
 (defrecord Owner [world task control])
@@ -51,8 +52,6 @@
    owner has joined (at once when it already has), so neither a request
    racing the owner's end nor a later one waits."
   [{:keys [control task]} f]
-  (when (v2/active-run)
-    (throw (ex-info "A fork's work is spawned from the host" {:type ::in-body})))
   (let [reply (promise)
         withdraw (v2/on-joined task #(deliver reply [nil (ex-info "The room's owner is closed"
                                                                   {:type ::closed})]))]
@@ -66,8 +65,10 @@
 (defn spawn!
   "Run `f` (creates a task, returns its handle) in the room's scope: the
    root scope of world `w` when `owner` is nil, else `owner`'s run scope.
-   Returns the handle."
+   Returns the handle. Host only."
   [w owner f]
+  ;; from a body the task would be a child of the caller's run (H2)
+  (host/refuse-in-body! "room-scope/spawn!" {})
   (if owner
     (owner-spawn! owner f)
     (binding [v2/*world* w] (f))))

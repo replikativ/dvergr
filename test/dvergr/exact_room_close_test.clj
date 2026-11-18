@@ -295,6 +295,22 @@
        (is (discourse/room-closed? fork))
        (is (nil? (registry/lookup (:id parent))))))))
 
+(deftest host-operations-refuse-inside-a-body
+  ;; H2, O1 (review item 11): from a body the work would become a child of
+  ;; the caller's run, possibly in another world
+  (fixture
+   (fn [make!]
+     (let [room (make! (keyword (str "host-only-" (random-uuid))))
+           in-body (fn [f] (:type (ex-data (failure #(v2/value (binding [v2/*world* (:ctx room)]
+                                                                 (v2/task (f)))
+                                                               3000 nil)))))]
+       (is (= ::host/requires-host (in-body #(room-scope/spawn! (:ctx room) nil (fn [] (v2/task nil))))))
+       (is (= ::host/requires-host (in-body #(discourse/join room (discourse/echo :bot)))))
+       (is (= ::host/requires-host (in-body #(discourse/on-each-message room identity))))
+       (is (= ::host/requires-host (in-body #(bus/post! (:bus room) {:to nil :content "x"}))))
+       (is (= ::host/requires-host (in-body #(discourse/leave room :nobody))))
+       (is (empty? @(:participants room)) "nothing was joined")))))
+
 (deftest a-spawn-request-to-a-joined-owner-fails-at-once
   ;; K5, review item 4: no hard deref timeout and no lost wakeup
   (let [w (rctx/world) owner (room-scope/start! w)]

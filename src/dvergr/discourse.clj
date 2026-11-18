@@ -800,6 +800,7 @@
    reflect the entire room (a channel egress that shows what a rich UI shows).
    Errors in `f` are logged, never swallowed, and don't stop the listener."
   [room f]
+  (host/refuse-in-body! "on-each-message" {:room-id (:id room)})
   (with-room-lock room
     (ensure-room-work-admitted! room :on-each-message)
     (install-room-listener! room f)))
@@ -1048,6 +1049,8 @@
    semantic — \"every participant sees every broadcast post; targeted posts
    only the addressed one\" — falls out naturally."
   [room p]
+  ;; host only: from a body the participant would be the caller's child (H2)
+  (host/refuse-in-body! "join" {:room-id (:id room) :participant (:id p)})
   (with-room-lock room
     (ensure-room-work-admitted! room :join)
     (let [;; Every join owns fresh lifecycle handles, even when callers reuse

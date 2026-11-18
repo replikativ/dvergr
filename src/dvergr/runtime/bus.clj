@@ -31,6 +31,7 @@
    A body must never call `post!` (it blocks on the store and the commit
    lock): use `dvergr.discourse/post`, which runs it through `v2/blocking`."
   (:require [org.replikativ.spindel.v2.core :as v2]
+            [dvergr.runtime.host :as host]
             [org.replikativ.spindel.v2.seq :as vseq]
             [taoensso.telemere :as tel]))
 
@@ -421,6 +422,7 @@
    commit): each is admitted in post order, one committer persists everything
    admitted in one write and appends it in that order."
   [bus msg]
+  (host/refuse-in-body! "bus/post!" {})
   (if (or (:durable-append! bus) (:durable-append-batch! bus))
     (await-post! bus (enqueue! bus msg))
     ;; Nothing to make durable: on the log at once, without the commit lock.
