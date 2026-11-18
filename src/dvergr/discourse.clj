@@ -1278,13 +1278,15 @@
    cancelled, and its scope is closed — its world released (a top-level room)
    or its owner cancelled (a `:none` fork). Idempotent."
   [room admitted-runs]
-  (leave-all! room)
-  (preparation/cancel-room! room)
+  ;; the admitted Runs first: a turn the close stops reads :cancel-requested,
+  ;; not :participant-left from its agent's leave below
   (doseq [run-id admitted-runs]
     (try (agent-run/cancel-room-run! (:id room) run-id)
          (catch Throwable t
            (tel/log! {:level :warn :id ::run-cancel-failed
                       :data {:room (:id room) :run run-id :error (ex-message t)}}))))
+  (leave-all! room)
+  (preparation/cancel-room! room)
   (cond
     (:scope room) (cancel-task! (:task (:scope room)))
     (world-owner? room) (v2/release-world! (:ctx room)))
