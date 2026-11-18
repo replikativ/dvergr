@@ -268,6 +268,33 @@
        (is (nil? (discourse/close-room! room)))
        (is (some? (failure #(discourse/post-batch! room [(discourse/message :human :x "late" nil)]))))))))
 
+(deftest a-parent-close-reports-its-stuck-forks-and-keeps-them
+  ;; L3, L8 (review item 9): a fork whose close is stuck (here a host
+  ;; operation that ignores interruption, outside the world) is closed again
+  ;; after the parent's join; still stuck, it is reported in the parent's
+  ;; :open and both stay registered. A later close resumes both.
+  (fixture
+   (fn [make!]
+     (let [parent (make! (keyword (str "parent-" (random-uuid))))
+           fork (discourse/fork-room parent {:isolation :none})
+           gate (CountDownLatch. 1) entered (promise) interrupted (promise)
+           op (future ((requiring-resolve 'dvergr.runtime.preparation/with-host-operation!)
+                       fork (fn [_] (deliver entered true) (await-uninterruptibly! gate interrupted))))]
+       (is (true? (deref entered 3000 ::timeout)))
+       (let [{:keys [status open]} (discourse/close-room! parent {:deadline-ms 300})]
+         (is (= :stuck status))
+         (is (= [:host-operation] (mapv :kind (get-in open [:forks (:id fork) :host-operations])))
+             "the stuck fork is reported in the parent's :open")
+         (is (v2/complete? (:ctx parent)) "the parent's own world joined"))
+       (is (identical? parent (registry/lookup (:id parent))))
+       (is (identical? fork (registry/lookup (:id fork))) "the fork stays registered, not orphaned")
+       (.countDown gate)
+       (deref op 3000 nil)
+       (is (nil? (discourse/close-room! parent {:deadline-ms 5000})))
+       (is (nil? (registry/lookup (:id fork))))
+       (is (discourse/room-closed? fork))
+       (is (nil? (registry/lookup (:id parent))))))))
+
 (deftest a-spawn-request-to-a-joined-owner-fails-at-once
   ;; K5, review item 4: no hard deref timeout and no lost wakeup
   (let [w (rctx/world) owner (room-scope/start! w)]

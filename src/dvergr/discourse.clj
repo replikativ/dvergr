@@ -1335,7 +1335,9 @@
    a `:none` fork cancels its owner (`dvergr.runtime.room-scope`) — and joins
    all of it against one deadline (`:deadline-ms`, default
    `default-close-deadline-ms`). The `:none` forks running in the room's
-   world close with it. Nothing the room ran outlives the close.
+   world close with it; a fork whose close is stuck is closed again after
+   the room's join, and when still stuck it is reported under `:open
+   :forks` and keeps the room open. Nothing the room ran outlives the close.
 
    Returns nil when the room closed. When the deadline passes first (host
    work that ignores interruption), returns `{:status :stuck :room-id …
@@ -1365,10 +1367,19 @@
                (try
                  (let [{:keys [token admitted-run-ids]} (begin-room-close! room)
                        _ (vreset! token* token)
-                       _ (doseq [fork (forks-in-world room)]
-                           (close-room! fork {:deadline-ms (max 0 (quot (- deadline (System/nanoTime)) 1000000))}))
+                       remaining #(max 0 (quot (- deadline (System/nanoTime)) 1000000))
+                       ;; the forks in the room's world close first; a stuck
+                       ;; one is closed again once the room's world joined
+                       stuck-forks (into [] (filter #(= :stuck (:status (close-room! % {:deadline-ms (remaining)}))))
+                                         (forks-in-world room))
                        _ (cancel-room! room admitted-run-ids)
-                       open (join-room! room admitted-run-ids deadline)]
+                       open (join-room! room admitted-run-ids deadline)
+                       ;; still stuck: reported, and they stay registered
+                       open-forks (into {} (keep (fn [fork]
+                                                   (let [r (close-room! fork {:deadline-ms (remaining)})]
+                                                     (when (= :stuck (:status r)) [(:id fork) (:open r)]))))
+                                        stuck-forks)
+                       open (cond-> open (seq open-forks) (assoc :forks open-forks))]
                    (if open
                      (do (swap! (:meta room) update fork-transfer-state-key assoc
                                 :state :stuck :open open
