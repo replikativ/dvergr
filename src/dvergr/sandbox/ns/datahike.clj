@@ -782,7 +782,7 @@
                                       (fn [m]
                                         (apply f (or m {}) args))))
                             (apply swap! ephemeral f args)))
-        selected-ctx #(runtime-ctx/selected-context ctx)
+        selected-ctx #(runtime-ctx/selected-world ctx)
         current-room-id #(or (when binding-resolver
                                (:room-id (binding-resolver)))
                              room-id)

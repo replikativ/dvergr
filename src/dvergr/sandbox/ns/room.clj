@@ -185,7 +185,7 @@
    delegation itself lives only in the `dvergr.agent` namespace."
   [sci-ctx room-conn kb-conn room-id ctx
    & [agent-program-ceiling {:keys [binding-resolver source-room effects]}]]
-  (let [selected-ctx   #(runtime-ctx/selected-context ctx)
+  (let [selected-ctx   #(runtime-ctx/selected-world ctx)
         current-room-id #(or (when binding-resolver
                                (:room-id (binding-resolver)))
                              room-id)

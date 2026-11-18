@@ -145,7 +145,7 @@
   (load/require! 'dvergr.room.registry)
   (load/require! 'dvergr.room.store)
   (load/require! 'dvergr.rooms.forks)
-  (let [selected-ctx    #(runtime-ctx/selected-context spindel-ctx)
+  (let [selected-ctx    #(runtime-ctx/selected-world spindel-ctx)
         fork-diff*      @(ns-resolve 'dvergr.rooms.forks 'fork-diff)
         fork-review*    @(ns-resolve 'dvergr.rooms.forks 'review)
         fork-classify*  @(ns-resolve 'dvergr.rooms.forks 'classify)

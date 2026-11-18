@@ -639,7 +639,7 @@
   (when-let [cctx (:chat-ctx ctx)]
     (let [ec (or (:execution-ctx ctx) (:spindel-ctx cctx))
           cap (:capability-id cctx)
-          world #(runtime-ctx/selected-context ec)
+          world #(runtime-ctx/selected-world ec)
           binding (when (and ec cap)
                     (let [resolve (runtime-ctx/sandbox-binding-resolver ec cap)]
                       #(try (resolve) (catch clojure.lang.ExceptionInfo _ nil))))]
@@ -659,7 +659,7 @@
         (update b :handlers (fnil conj [])
                 (fn [effect next]
                   (let [reason (when world
-                                 (binding [rtc/*execution-context* (runtime-ctx/selected-context world)]
+                                 (binding [rtc/*execution-context* (runtime-ctx/selected-world world)]
                                    (if room
                                      (srooms/room-effect-write-refusal room effect)
                                      (srooms/effect-write-refusal

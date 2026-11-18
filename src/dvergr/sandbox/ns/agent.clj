@@ -523,7 +523,7 @@
         start-experiment* (requiring-resolve 'dvergr.agent.subexperiment/start!)
         invoke-experiment* (requiring-resolve 'dvergr.agent.invocations/invoke!)
         offered*       (requiring-resolve 'dvergr.agent.evaluators/offered)
-        selected-ctx   #(runtime-ctx/selected-context spindel-ctx)
+        selected-ctx   #(runtime-ctx/selected-world spindel-ctx)
         current-room-id #(or (when binding-resolver
                                (:room-runtime-id (binding-resolver)))
                              room-id)

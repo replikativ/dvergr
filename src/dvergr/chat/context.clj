@@ -63,7 +63,7 @@
    context's owner. This keeps the ChatContext value stable while its signals
    and SCI interpreter select fork-local realizations."
   [chat-ctx]
-  (runtime-ctx/selected-context (:spindel-ctx chat-ctx)))
+  (runtime-ctx/selected-world (:spindel-ctx chat-ctx)))
 
 (defn sci-context
   "Resolve `chat-ctx`'s SCI interpreter in the bound world, falling back to

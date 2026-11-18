@@ -1,117 +1,123 @@
 (ns dvergr.runtime.ctx
-  "The execution-context memory model for dvergr's room/fork world.
+  "dvergr's worlds on spindel engine v2: a room is a v2 world, a fork of a
+   room is a v2 fork of it.
 
-   Spindel execution contexts are copy-on-write: state READS fall through
-   child→parent, but WRITES never propagate parent←child. dvergr state therefore
-   splits into three tiers by that property:
+   Host code takes the world as an explicit argument; a body acts in
+   `v2/current-world`; `v2/*world*` is bound only at entry points (daemon
+   start, request handlers, test fixtures). World state (`v2/get-in-world`,
+   `v2/swap-world!`) holds plain data and world-neutral refs only, and forks
+   by value; host objects live in host registries keyed by room id.
 
-   - **Tier 1 — SHARED / reactive.** The room registry, the rooms-tree + per-room
-     message signals, the peer-bus: read by every frontend sitting in the ROOT
-     execution context. A Tier-1 WRITE must target the root — a write made from a
-     room's (or a fork's) ctx forks a CoW-local copy the UI never sees. Use the
-     `shared-*` ops below; they climb to the root regardless of the bound ctx.
-
-   - **Tier 2 — ISOLATION.** A room's yggdrasil composite (msgs/kb/repo systems),
-     proposal handles, the chat-ctx signals, bash sessions: these SHOULD CoW-fork
-     with the room/fork. Use the plain spindel ops (`ec/swap-state!`, signals
-     created under the bound ctx) — they write the currently-bound (room/fork) ctx,
-     so a fork gets its own copy and a room gets its own once it runs on its own ctx.
-
-   - **Tier 3 — daemon-global JVM atoms.** Caches/handles that intentionally never
-     fork (e.g. the room-turns registry, the message-signal cache). They bypass the
-     ctx entirely; nothing here applies to them.
-
-   The whole point: pick the tier deliberately at each call site. `shared-*` says
-   \"this is global UI state, root it\"; plain `ec/*` says \"this isolates with the room\"."
+   Lineage. v2 has no public ancestry test, and a fork copies its parent's
+   state. Every world dvergr makes (`world`, `fork-world!`) therefore gets a
+   fresh token, appended to `[:dvergr/lineage]` in its state: a world is a
+   descendant of `w` when its lineage holds `w`'s token. A fork dvergr did
+   not make (an inference particle's canonical fork) inherits its parent's
+   lineage, so it is a descendant too, but has no token of its own: it owns
+   nothing it inherited (`world-token` is nil)."
   (:require [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.engine.protocols :as rtp]))
+            [org.replikativ.spindel.v2.core :as v2])
+  (:import [java.util Collections Map WeakHashMap]))
 
-(defn root-ctx
-  "Walk a ctx's parent chain to the root (the ctx whose `:parent-ctx` is nil).
-   Tier-1 shared state must live here so every frontend — in any fork — sees it."
-  [ctx]
-  (if-let [p (:parent-ctx ctx)] (recur p) ctx))
+(def ^:private lineage-path [:dvergr/lineage])
 
-(defn descendant-context?
-  "True when `candidate` is `ancestor` or belongs to its fork lineage.
+;; world -> [token ...] of the worlds dvergr made, oldest first; weakly held.
+;; Worlds are compared by identity (they are arrays).
+(defonce ^:private ^Map lineages (Collections/synchronizedMap (WeakHashMap.)))
 
-   A dynamically bound context must not override an object's owning world when
-   it is the owner's parent or an unrelated sibling. That would make an async
-   coordinator accidentally read the parent projection of child-owned state."
+(defn- stamp!
+  "Give `w` a fresh token: its lineage is its parent's plus the token."
+  [w]
+  (let [token (random-uuid)
+        state (v2/swap-world! w update-in lineage-path (fnil conj []) token)]
+    (.put lineages w (get-in state lineage-path))
+    w))
+
+(defn world
+  "A new dvergr world: a v2 world (`opts` as for `v2/world`) with a token of
+   its own."
+  ([] (world {}))
+  ([opts] (stamp! (v2/world opts))))
+
+(defn fork-world!
+  "A v2 fork of `w` (`opts` as for `v2/fork!`) with a token of its own."
+  ([w] (fork-world! w nil))
+  ([w opts] (stamp! (v2/fork! w opts))))
+
+(defn world-token
+  "The token of `w` when dvergr made it, else nil. What a world owns (a
+   wallet, a grant) names this token; a fork has another one, so it never owns
+   what it inherited."
+  [w]
+  (when w (peek (.get lineages w))))
+
+(defn- lineage
+  "`w`'s lineage: dvergr's record for the worlds it made, else `w`'s state
+   (read in `w`: from host code, or from a body of `w`)."
+  [w]
+  (or (.get lineages w) (v2/get-in-world w lineage-path)))
+
+(defn descendant-world?
+  "True when `candidate` is `ancestor` or one of its forks."
   [candidate ancestor]
   (boolean
    (when (and candidate ancestor)
-     (loop [ctx candidate]
-       (cond
-         (or (identical? ctx ancestor)
-             (= (:fork-id ctx) (:fork-id ancestor))) true
-         (:parent-ctx ctx) (recur (:parent-ctx ctx))
-         :else false)))))
+     (or (identical? candidate ancestor)
+         (when-let [token (world-token ancestor)]
+           (some #{token} (lineage candidate)))))))
 
-(defn selected-context
-  "Select a bound descendant of `owner`, otherwise retain `owner`.
+(defn selected-world
+  "The world a stable handle owned by `owner` acts in: the current world when
+   it descends from `owner` (a fork refines its owner), else `owner` (an
+   ancestor never pulls a child-owned value out of its world).
 
-   This is the ambient-world rule for stable handles: child execution may
-   refine an owner into its fork, while parent/sibling execution cannot pull a
-   child-owned value out of its world.
-
-   One bound world neither: a savepoint world outside the owner's lineage — a
-   model running in a fresh inference world (foerster `:world-policy
-   :fresh`, every Markov chain). Retaining the owner there would let a
-   speculative particle act on the real room, so it throws instead; a model
+   A body running in a world outside `owner`'s lineage (a model in a fresh
+   inference world: foerster's `:world-policy :fresh`, every Markov chain) is
+   refused: a speculative particle must not act on the real room. A model
    that needs room state runs with `:world-policy :fork`, whose particles are
-   descendants."
+   forks of the room."
   [owner]
-  (let [bound (when (ec/execution-context-bound?)
-                (ec/current-execution-context))]
+  (let [current (v2/current-world)]
     (cond
-      (descendant-context? bound owner) bound
-      ;; A coordinator can itself own a Session. Its presence does not turn
-      ;; an ancestor accessing a child-owned handle into a fresh particle.
-      ;; Retain the owner, never the ancestor's projection of its state.
-      (descendant-context? owner bound) owner
-      (and bound (some? (rtp/get-state bound [:savepoint/session])))
+      (nil? current) owner
+      (descendant-world? current owner) current
+      (descendant-world? owner current) owner
+      (v2/active-run)
       (throw (ex-info (str "A model in a fresh inference world cannot reach room state; "
                            "run it with {:world-policy :fork}")
                       {:type ::isolated-inference-world}))
       :else owner)))
 
 (def ^:private sandbox-bindings-path
-  "Fork-local bindings used by stable SCI host capabilities.  The binding key
-   is stable for the lifetime of one interpreter component; Yggdrasil copies
-   the map into a child and the child projection replaces only its data."
+  "Fork-local bindings used by stable SCI host capabilities. The binding key
+   is stable for the lifetime of one interpreter; a fork copies the map and
+   replaces only its data."
   [:dvergr/sandbox-bindings])
 
 (defn install-sandbox-binding!
-  "Install serializable world data for `binding-id` in `ctx`.
+  "Install serializable world data for `binding-id` in world `w`.
 
    World/IO host functions injected into SCI capture only `owner` + `binding-id`,
    never a Room, connection, filesystem or workspace. That makes functions
-   defined before a SCI fork select the child binding when invoked there.
+   defined before a fork select the child's binding when invoked there.
    Native Run-family control is deliberately separate: its supervisor retains
    the original control Room for records, wallets and child ownership. That
    ephemeral capability must never enter this serializable binding or select
    the work world's filesystem/database."
-  [ctx binding-id data]
-  (binding [ec/*execution-context* ctx]
-    (ec/swap-state! (conj sandbox-bindings-path binding-id)
-                    #(merge (or % {}) data)))
+  [w binding-id data]
+  (v2/update-in-world! w (conj sandbox-bindings-path binding-id) #(merge (or % {}) data))
   data)
 
 (defn update-sandbox-binding!
-  "Update a capability binding in the ambient descendant world of `owner`."
+  "Update a capability binding in the selected world of `owner`."
   [owner binding-id f & args]
-  (let [ctx (selected-context owner)]
-    (binding [ec/*execution-context* ctx]
-      (ec/swap-state! (conj sandbox-bindings-path binding-id)
-                      #(apply f (or % {}) args)))))
+  (v2/update-in-world! (selected-world owner) (conj sandbox-bindings-path binding-id)
+                       #(apply f (or % {}) args)))
 
 (defn sandbox-binding
-  "Read `binding-id` in the ambient descendant world of `owner`."
+  "Read `binding-id` in the selected world of `owner`."
   [owner binding-id]
-  (let [ctx (selected-context owner)]
-    (binding [ec/*execution-context* ctx]
-      (ec/get-state (conj sandbox-bindings-path binding-id)))))
+  (v2/get-in-world (selected-world owner) (conj sandbox-bindings-path binding-id)))
 
 (defn sandbox-binding-resolver
   "Return a stable zero-argument resolver suitable for an SCI host closure."
@@ -119,29 +125,20 @@
   #(or (sandbox-binding owner binding-id)
        (throw (ex-info "SCI capability has no world binding"
                        {:binding-id binding-id
-                        :owner-fork-id (:fork-id owner)}))))
+                        :owner-token (world-token owner)}))))
+
+;; ---------------------------------------------------------------------------
+;; Old engine, left for port step 3: the daemon root of the room projections
+;; (messages, facts, scheduler, clock) and the root guards in system/rooms.
+;; Step 3 makes rooms independent worlds and the control plane host level
+;; (research F1), which removes both.
+
+(defn root-ctx
+  "Walk a ctx's parent chain to the root (the ctx whose `:parent-ctx` is nil)."
+  [ctx]
+  (if-let [p (:parent-ctx ctx)] (recur p) ctx))
 
 (defn current-root
   "The root of the currently-bound execution context."
   []
   (root-ctx (ec/current-execution-context)))
-
-(defn shared-swap-state!
-  "Tier-1 `swap-state!`: ALWAYS targets the ROOT ctx, so the write is visible to
-   every frontend regardless of which room/fork ctx is bound. Use for the room
-   registry, tree/message signals, peer-bus — anything the UI reactively reads."
-  [path f]
-  (rtp/swap-state! (current-root) path f))
-
-(defn shared-swap-root!
-  "Atomically update the complete Tier-1 root state.
-
-   Use this sparingly for invariants spanning multiple Tier-1 paths, such as
-   publishing a Room together with its structural fork edge."
-  [f]
-  (rtp/swap-state! (current-root) [] f))
-
-(defn shared-get-state
-  "Tier-1 read from the ROOT ctx (the authoritative copy)."
-  [path]
-  (rtp/get-state (current-root) path))

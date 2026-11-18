@@ -213,7 +213,7 @@
                    (when-not (and (identical? entry (get @room-ctxs id))
                                   (identical? root (rctx/root-ctx ctx))
                                   (nil? (room-registry/lookup (room-store/slug->room-id (:slug entry))))
-                                  (not-any? #(rctx/descendant-context? (:ctx %) ctx)
+                                  (not-any? #(rctx/descendant-world? (:ctx %) ctx)
                                             (room-registry/list-rooms))
                                   (or (nil? room)
                                       ((requiring-resolve 'dvergr.discourse/room-closed?) room)))
@@ -797,7 +797,7 @@
                                       (not (identical? (:ctx room)
                                                        (:ctx ((requiring-resolve 'dvergr.room.registry/lookup)
                                                               (:parent-id room)))))
-                                      (rctx/descendant-context?
+                                      (rctx/descendant-world?
                                        (ec/current-execution-context) (:ctx room))))
                                ((requiring-resolve 'dvergr.room.registry/list-rooms))))))
       "this room's workflow writes through forks")))

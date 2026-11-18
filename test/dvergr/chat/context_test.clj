@@ -15,13 +15,13 @@
         sibling (execution-context/fork-context parent :mode :frozen)
         descendant (execution-context/fork-context owner :mode :frozen)]
     (try
-      (is (identical? owner (runtime-ctx/selected-context owner)))
+      (is (identical? owner (runtime-ctx/selected-world owner)))
       (binding [ec/*execution-context* parent]
-        (is (identical? owner (runtime-ctx/selected-context owner))))
+        (is (identical? owner (runtime-ctx/selected-world owner))))
       (binding [ec/*execution-context* sibling]
-        (is (identical? owner (runtime-ctx/selected-context owner))))
+        (is (identical? owner (runtime-ctx/selected-world owner))))
       (binding [ec/*execution-context* descendant]
-        (is (identical? descendant (runtime-ctx/selected-context owner))))
+        (is (identical? descendant (runtime-ctx/selected-world owner))))
       (finally
         (execution-context/close-context! descendant)
         (execution-context/close-context! sibling)

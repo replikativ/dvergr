@@ -97,7 +97,7 @@
                          (sandbox-work/create!
                           (or (:room-runtime-id binding) room-id)
                           (or (:room-incarnation binding) room-incarnation)
-                          (runtime-ctx/selected-context spindel-ctx)
+                          (runtime-ctx/selected-world spindel-ctx)
                           ceiling strategy opts work-fn)))]
      (binding [rtc/*execution-context* spindel-ctx]
        ;; Sync primitives (same as before but unified here)
@@ -277,7 +277,7 @@
 
    Inference runs in fresh worlds (`:world-policy :fresh`) unless asked
    otherwise. A fresh world has no room state: a model there that calls a
-   sandbox capability fails (`dvergr.runtime.ctx/selected-context`), and a
+   sandbox capability fails (`dvergr.runtime.ctx/selected-world`), and a
    registered Yggdrasil system is absent. A model that needs room state asks
    for `:world-policy :fork`: each particle then executes in a frozen
    canonical Yggdrasil world and only its immutable result projection
@@ -429,7 +429,7 @@
 
   ;; Inference runners — these take/return Spins and compose with await in Spin
   ;; bodies. Fresh worlds by default: they cannot reach the ambient room (a
-  ;; capability call fails there, see dvergr.runtime.ctx/selected-context),
+  ;; capability call fails there, see dvergr.runtime.ctx/selected-world),
   ;; and a fork per particle costs about three times as much. A model that
   ;; needs room state asks for :world-policy :fork.
   (let [smc*        @(resolve 'org.replikativ.foerster.core/smc-infer)
