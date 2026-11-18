@@ -20,6 +20,7 @@
             [muschel.fs.geschichte :as mgeschichte]
             [org.replikativ.spindel.engine.core :as ec]
             [org.replikativ.spindel.yggdrasil :as ygg]
+            [org.replikativ.spindel.v2.core :as v2]
             [taoensso.telemere :as tel]
             [yggdrasil.adapters.geschichte :as gy]
             [yggdrasil.protocols :as p]))
@@ -280,21 +281,21 @@
 (def ^:private selection-path [:dvergr :workspace :selected-system])
 
 (defn- selection-state []
-  (let [state (ec/get-state (pop selection-path))]
+  (let [state (some-> (v2/current-world) (v2/get-in-world (pop selection-path)))]
     (when-not (or (nil? state) (map? state))
       (throw (ex-info "Workspace selection state is malformed"
                       {:type ::invalid-workspace-selection})))
     state))
 
 (defn workspace-selected?
-  "Whether this context has an explicit selection marker. Presence matters:
+  "Whether the current world has an explicit selection marker. Presence matters:
    a corrupt nil/invalid selected id must never enable legacy fallback."
   []
   (contains? (selection-state) (peek selection-path)))
 
 (defn selected-system-id
-  "The explicit logical workspace selection in the bound execution context,
-   or nil when no host selection was made. Portable data only: forks inherit
+  "The explicit logical workspace selection in the current world (world
+   state), or nil when no host selection was made. Portable data only: forks inherit
    the identity, not a parent connection or filesystem handle."
   []
   (get (selection-state) (peek selection-path)))
@@ -320,7 +321,9 @@
    Validation is a snapshot, not a lease against concurrent unregistration."
   [id]
   (selected-system! id)
-  (ec/swap-state! selection-path (constantly id)))
+  (v2/assoc-in-world! (or (v2/current-world)
+                          (throw (ex-info "Workspace selection needs a world" {:type ::no-world})))
+                      selection-path id))
 
 (defn current-system
   "The selected Geschichte system in the bound Spindel context. An explicit
@@ -435,7 +438,7 @@
    including a corrupt nil/invalid selection: never switch those callers to a
    native or other-repository fallback."
   []
-  (when (ec/execution-context-bound?)
+  (when (v2/current-world)
     (let [selected? (workspace-selected?)]
       (try
         (current-workspace)

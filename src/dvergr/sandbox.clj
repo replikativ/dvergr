@@ -1132,9 +1132,9 @@
                                  spindel-ctx capability-id f args)))
         workspace-resolver
         (fn []
-          (binding [rtc/*execution-context* (runtime-ctx/selected-world spindel-ctx)]
+          (binding [v2/*world* (runtime-ctx/selected-world spindel-ctx)]
             ((requiring-resolve 'dvergr.substrate.geschichte/optional-workspace))))
-        workspace  (binding [rtc/*execution-context* spindel-ctx]
+        workspace  (binding [v2/*world* spindel-ctx]
                      ((requiring-resolve 'dvergr.substrate.geschichte/optional-workspace)))
         filesystem (when workspace
                      ((requiring-resolve 'dvergr.substrate.geschichte/filesystem)
