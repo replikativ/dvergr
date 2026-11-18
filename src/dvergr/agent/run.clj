@@ -248,6 +248,12 @@
 
 (declare cancel-room-run! with-owned-child! start!)
 
+(defn- cancel-requested-entry?
+  "Whether cancellation of the live Run `entry` was requested: the request is
+   recorded on the Run (R7), when it was first made."
+  [entry]
+  (some? (:cancel-requested-nanos entry)))
+
 (defn- family-entry! [room parent]
   (let [entry (get @active parent)]
     (when-not (and entry (= (:id room) (get-in entry [:run :run/room]))
@@ -408,7 +414,7 @@
   (let [token (random-uuid)
         owner (locking lifecycle-lock
                 (let [entry (family-entry! room parent)]
-                  (when (or @(:cancelled? entry) (finish-statuses (get-in entry [:run :run/status])))
+                  (when (or (cancel-requested-entry? entry) (finish-statuses (get-in entry [:run :run/status])))
                     (throw (ex-info "Parent Run is no longer admitting children" {:type ::family-sealed :run/id parent})))
                   (:native-owner entry)))
         marker {:parent parent :owner owner :token token :context (:ctx room)}]
@@ -516,14 +522,11 @@
                      :family (family/empty-family)
                      :family-signal (promise)
                      :chat-ctx live-chat-ctx
-                     ;; Explicitly process-local control state. Durable meaning
-                     ;; is the Room-store Run projection; this live owner map
-                     ;; and its token are never copied or restored as workflow
-                     ;; state.
-                     :cancelled? (atom false)
-                     ;; Process-local callbacks let an interpreter abort native
-                     ;; workers as soon as cancellation is requested. They are
-                     ;; control capabilities, never durable Run state.
+                     ;; Process-local: what stops the Run's work. A Run whose
+                     ;; work is a v2 task (`own!`) is stopped by cancelling the
+                     ;; task (K1); the hooks remain only for interpreters whose
+                     ;; workers are not tasks yet (the program supervisor).
+                     ;; Never durable Run state.
                      :cancel-hooks (or (:cancel-hooks native-controls) {})
                      :own-child! (:own-child! native-controls)
                      :settlement-observer (:settlement-observer native-controls)
@@ -1120,7 +1123,7 @@
   private token disappears with the live entry; durable cancellation is the
   executor's later `:cancelled` acknowledgement."
   [run-id]
-  (boolean (some-> (get @active run-id) :cancelled? deref)))
+  (boolean (some-> (get @active run-id) cancel-requested-entry?)))
 
 (defn cancel-requested-nanos
   "When cancellation of this live Run was first requested (`System/nanoTime`),
@@ -1158,13 +1161,16 @@
       t)))
 
 (defn- request-cancel!
+  "R7: record the request on the live Run (`:cancelling`, first time) and stop
+   its work: cancel its task (`own!`), or call the hooks of an interpreter
+   whose work is not a task. The Run ends once the work has joined (R9)."
   [run-id expected-room]
   (let [entry
         (locking lifecycle-lock
           (when-let [entry (get @active run-id)]
             (when (or (nil? expected-room)
                       (= expected-room (get-in entry [:run :run/room])))
-              (if (or @(:cancelled? entry)
+              (if (or (cancel-requested-entry? entry)
                       ;; A two-phase finisher retains its execution lease only
                       ;; to publish fork-local state. Teardown must wait for that
                       ;; lease, not turn the already-durable outcome back into
@@ -1172,9 +1178,8 @@
                       (contains? finish-statuses
                                  (get-in entry [:run :run/status])))
                 entry
-                (let [_ (reset! (:cancelled? entry) true)
-                      ;; when it was first asked, with the token, under the
-                      ;; lock: what tells a cancellation from a deadline
+                (let [;; when it was first asked, under the lock: what tells a
+                      ;; cancellation from a deadline
                       now (System/nanoTime)
                       _ (when (contains? @watched-cancel-times run-id)
                           (swap! watched-cancel-times assoc run-id now))
@@ -1186,21 +1191,121 @@
                   entry')))))]
     (when entry
       (cancel-family! {:id (get-in entry [:run :run/room]) :ctx (:execution-context entry)} run-id))
-    ;; Never invoke interpreter code under lifecycle-lock: a hook may settle the
-    ;; Run, which takes the same lock. Repeated requests re-invoke idempotent
-    ;; hooks so a worker registered concurrently with the first request is not
-    ;; missed.
-    (doseq [hook (if (contains? finish-statuses
-                                (get-in entry [:run :run/status]))
-                   []
-                   (vals (:cancel-hooks entry)))]
-      (try
-        (hook)
-        (catch Throwable t
-          (tel/log! {:level :warn :id ::cancel-hook-failed
-                     :data {:run-id run-id :error (.getMessage t)}}
-                    "Run cancellation hook failed"))))
+    ;; Never call into the engine or interpreter code under lifecycle-lock: a
+    ;; hook may settle the Run, which takes the same lock. A repeated request
+    ;; cancels again (idempotent) so work registered concurrently with the
+    ;; first request is not missed.
+    (when-not (contains? finish-statuses (get-in entry [:run :run/status]))
+      (when-let [h (:task entry)]
+        (try (v2/cancel-task! h)
+             (catch Throwable t
+               (tel/log! {:level :debug :id ::cancel-task-refused
+                          :data {:run-id run-id :error (ex-message t)}}))))
+      (doseq [hook (vals (:cancel-hooks entry))]
+        (try
+          (hook)
+          (catch Throwable t
+            (tel/log! {:level :warn :id ::cancel-hook-failed
+                       :data {:run-id run-id :error (.getMessage t)}}
+                      "Run cancellation hook failed")))))
     (boolean entry)))
+
+;; ---------------------------------------------------------------------------
+;; Runs owned by a task (R6, R7, R9)
+;;
+;; A Run's work is a v2 task (`own!`). Cancelling the Run cancels the task
+;; (K1); the Run ends when two things are known: the task has joined (K3: it
+;; and everything it ran have stopped) and the Run's outcome (`settle!`: the
+;; work's own end, or the reply obligation's). Whichever comes second writes
+;; the end, from the host (R9), never from a finalizer in the body. A task
+;; that joined without an outcome was stopped: the Run is `:cancelled`.
+
+(defonce ^:private ^java.util.concurrent.ExecutorService settler
+  ;; Host bookkeeping after a join: durable Run ends. An `on-joined` callback
+  ;; runs on the world's processing thread and must not block it.
+  (java.util.concurrent.Executors/newCachedThreadPool
+   (reify java.util.concurrent.ThreadFactory
+     (newThread [_ r]
+       (doto (Thread. ^Runnable r "dvergr-run-settler") (.setDaemon true))))))
+
+(defn- joined-end
+  "The end of a Run whose task joined without an outcome."
+  [entry]
+  (if (cancel-requested-entry? entry)
+    [:cancelled {:reason :cancel-requested}]
+    [:cancelled {:reason :abandoned}]))
+
+(defn- claim-end!
+  "Under the lifecycle lock: when Run `run-id`'s task has joined and its end is
+   known, claim writing it (once) and return `[status opts]`."
+  [run-id]
+  (locking lifecycle-lock
+    (let [entry (get @active run-id)]
+      (when (and entry (:joined? entry) (not (:ending? entry)))
+        (swap! active assoc-in [run-id :ending?] true)
+        (or (:outcome entry) (joined-end entry))))))
+
+(defn- end-if-ready! [run-id]
+  (when-let [[status opts] (claim-end! run-id)]
+    (finish-durably! run-id status opts)))
+
+(defn own!
+  "The work of live Run `run-id` is task `h` (a v2 task handle), started for
+   it. Cancelling the Run cancels `h` (R7); a request made before is applied
+   at once (sticky). The Run ends once `h` has joined and its outcome is
+   known (`settle!`, R9). With `:on-joined`, the caller's owner ends the Run
+   itself instead: `(on-joined)` runs on the host once `h` has joined (a Job's
+   cleanup stages). Call it before the work can end. Returns true when the Run
+   is live."
+  ([run-id h] (own! run-id h nil))
+  ([run-id h {:keys [on-joined]}]
+   (let [entry (locking lifecycle-lock
+                 (when-let [entry (get @active run-id)]
+                   (when (:task entry)
+                     (throw (ex-info "A Run is owned by one task" {:type ::already-owned :run/id run-id})))
+                   (swap! active assoc-in [run-id :task] h)
+                   entry))]
+     (when entry
+       (when (cancel-requested-entry? entry)
+         (try (v2/cancel-task! h) (catch Throwable _ nil)))
+       (v2/on-joined h (fn []
+                         (if on-joined
+                           (.execute settler ^Runnable on-joined)
+                           (when (locking lifecycle-lock
+                                   (when (get @active run-id)
+                                     (swap! active assoc-in [run-id :joined?] true)
+                                     true))
+                             (.execute settler ^Runnable #(end-if-ready! run-id)))))))
+     (some? entry))))
+
+(defn settle!
+  "Record how live Run `run-id` ended: `status` (`:completed`, `:failed`,
+   `:cancelled`, `:waiting`) with `opts` as for `finish!`. The first outcome
+   holds. A Run owned by a task (`own!`) ends once the task has joined; one
+   without a task ends now (`finish-durably!`). Safe from a body: it never
+   blocks on a joined Run's end."
+  ([run-id status] (settle! run-id status {}))
+  ([run-id status opts]
+   (when-not (contains? finish-statuses status)
+     (throw (ex-info "Invalid run finish status"
+                     {:type ::invalid-finish-status :status status :run-id run-id})))
+   (let [opts (update opts :now #(or % (java.util.Date.)))
+         task? (locking lifecycle-lock
+                 (when-let [entry (get @active run-id)]
+                   (when-not (:outcome entry)
+                     (swap! active assoc-in [run-id :outcome] [status opts]))
+                   (boolean (:task entry))))]
+     (cond
+       (nil? task?) nil
+       task? (when (:joined? (get @active run-id))
+               (.execute settler ^Runnable #(end-if-ready! run-id)))
+       :else (finish-durably! run-id status opts)))
+   nil))
+
+(defn task
+  "The task owning live Run `run-id` (`own!`), or nil."
+  [run-id]
+  (:task (get @active run-id)))
 
 (defn register-child-owner!
   "Attach the executor's process-local child admission lease to a live Run."
@@ -1325,7 +1430,7 @@
         (locking lifecycle-lock
           (when-let [entry (get @active run-id)]
             (swap! active assoc-in [run-id :cancel-hooks key] f)
-            @(:cancelled? entry)))]
+            (cancel-requested-entry? entry)))]
     (when cancelled? (f))
     (some? cancelled?)))
 

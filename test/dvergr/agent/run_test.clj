@@ -4,14 +4,18 @@
             [dvergr.chat.context :as chat-ctx]
             [dvergr.discourse :as d]
             [dvergr.room.store :as store]
-            [dvergr.room.store.memory :as memory]))
+            [dvergr.room.store.memory :as memory]
+            [dvergr.runtime.ctx :as rctx]
+            [dvergr.runtime.host :as host]
+            [org.replikativ.spindel.v2.core :as v2]))
 
 (defn- run-room [id]
   (let [st (memory/make)]
-    [(d/make-room {:id id :store st}) st]))
+    [(d/make-room {:id id :ctx (rctx/world) :store st}) st]))
 
 (defn- live-ctx []
-  (chat-ctx/create-chat-context {:budget-dollars 0.01 :with-sci? false}))
+  (chat-ctx/create-chat-context {:budget-dollars 0.01 :with-sci? false
+                                 :execution-context (rctx/world)}))
 
 (defn- controlled-run-store [delegate receipts?]
   (reify store/PRoomStore
@@ -161,7 +165,7 @@
         (d/close-room! room)))))
 
 (deftest storeless-runs-cannot-claim-durable-causality
-  (let [room (d/make-room {:id :storeless-causality})
+  (let [room (d/make-room {:id :storeless-causality :ctx (rctx/world)})
         parent (run/start! room :orchestrator (random-uuid) (live-ctx))]
     (try
       (is (thrown-with-msg?
@@ -240,7 +244,7 @@
   (let [base (memory/make)
         receipts? (atom false)
         st (controlled-run-store base receipts?)
-        room (d/make-room {:id :durable-admission :store st})
+        room (d/make-room {:id :durable-admission :ctx (rctx/world) :store st})
         ctx (live-ctx)
         trigger (d/message :alice :agent "work")
         events (atom [])
@@ -343,7 +347,7 @@
 
 (deftest a-finish-stored-but-reported-refused-is-retried-to-the-same-end
   (let [delegate (memory/make)
-        room (d/make-room {:id :run-lost-receipt :store (lost-receipt-store delegate)})
+        room (d/make-room {:id :run-lost-receipt :ctx (rctx/world) :store (lost-receipt-store delegate)})
         r (run/start! room :worker (random-uuid) (live-ctx))]
     (is (nil? (run/finish-durably! (:run/id r) :completed {:reason :silent}))
         "the first write was reported refused")
@@ -431,4 +435,85 @@
           @cancelling @taking
           (is (not (contains? @@#'run/watched-cancel-times id)) "taken, and not recreated by the request")
           (run/finish! id :cancelled)))
+      (finally (d/close-room! room)))))
+
+;; ---------------------------------------------------------------------------
+;; Runs owned by a task (spec-v2 R7, R9, R2)
+
+(defn- await-run-end
+  "Wait (a lifecycle watch, not a poll) until Run `run-id` is no longer live."
+  [run-id ms]
+  (let [ended (promise) key (Object.)]
+    (run/watch-runs! key (fn [{:keys [type run runs]}]
+                           (when (or (and (= :runs/snapshot type) (not-any? #(= run-id (:run/id %)) runs))
+                                     (and (= :run/finished type) (= run-id (:run/id run))))
+                             (deliver ended true))))
+    (try (deref ended ms false) (finally (run/unwatch-runs! key)))))
+
+(deftest cancelling-an-owned-run-cancels-its-task-and-ends-it-after-the-join
+  (let [[room st] (run-room :owned-cancel)
+        run-id (:run/id (run/start! room :agent (d/message :alice :agent "work") nil))
+        started (promise) exited (atom false)
+        h (binding [v2/*world* (:ctx room)]
+            (v2/task (host/blocking (deliver started true)
+                                    (try (Thread/sleep 60000)
+                                         (finally (Thread/sleep 100) (reset! exited true))))))]
+    (try
+      (is (true? (run/own! run-id h)))
+      (is (identical? h (run/task run-id)))
+      (is (true? (deref started 5000 false)))
+      (is (true? (run/cancel-run! run-id)) "R7: a request")
+      (is (= :cancelling (:run/status (first (run/active-runs :owned-cancel)))))
+      (is (true? (await-run-end run-id 5000)))
+      (is (true? @exited) "R2: cancelled only after its host work exited")
+      (is (= [:cancelled :cancel-requested]
+             ((juxt :run/status :run/reason) (store/-load-run st :owned-cancel run-id))))
+      (finally (d/close-room! room)))))
+
+(deftest an-owned-run-ends-with-its-outcome-once-joined
+  (let [[room st] (run-room :owned-outcome)
+        run-id (:run/id (run/start! room :agent (d/message :alice :agent "work") nil))
+        owned (v2/deferred (:ctx room))
+        go (promise)
+        ;; own! comes before the work can end: the task waits for it
+        h (binding [v2/*world* (:ctx room)]
+            (v2/task (v2/await owned)
+                     (run/settle! run-id :failed {:reason :error :error (ex-info "boom" {})})
+                     ;; still running after it settled: the Run stays live
+                     (host/blocking (deref go 5000 nil))
+                     :done))]
+    (try
+      (run/own! run-id h)
+      (v2/deliver! owned true)
+      (is (false? (await-run-end run-id 200)) "the outcome alone does not end it")
+      (deliver go true)
+      (is (true? (await-run-end run-id 5000)))
+      (is (= [:failed :error "boom"]
+             ((juxt :run/status :run/reason :run/error) (store/-load-run st :owned-outcome run-id))))
+      (finally (d/close-room! room)))))
+
+(deftest an-owned-run-stopped-without-an-outcome-reads-cancelled
+  (let [[room st] (run-room :owned-abandoned)
+        run-id (:run/id (run/start! room :agent (d/message :alice :agent "work") nil))
+        h (binding [v2/*world* (:ctx room)]
+            (v2/task (v2/await (v2/deferred (:ctx room)))))]
+    (try
+      (run/own! run-id h)
+      ;; stopped by its owner, not through the Run
+      (v2/cancel-task! h)
+      (is (true? (await-run-end run-id 5000)))
+      (is (= [:cancelled :abandoned]
+             ((juxt :run/status :run/reason) (store/-load-run st :owned-abandoned run-id))))
+      (finally (d/close-room! room)))))
+
+(deftest a-cancel-requested-before-the-task-applies-at-once
+  (let [[room st] (run-room :owned-sticky)
+        run-id (:run/id (run/start! room :agent (d/message :alice :agent "work") nil))
+        _ (run/cancel-run! run-id)
+        h (binding [v2/*world* (:ctx room)]
+            (v2/task (v2/await (v2/deferred (:ctx room)))))]
+    (try
+      (run/own! run-id h)
+      (is (true? (await-run-end run-id 5000)))
+      (is (= :cancelled (:run/status (store/-load-run st :owned-sticky run-id))))
       (finally (d/close-room! room)))))
