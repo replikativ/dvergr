@@ -171,3 +171,39 @@
     (is (true? (v2/await-joined task 0 false)))
     (is (true? (v2/await-joined (:ticker clock) 0 false)))
     (is (not (contains? @@#'rsched/room-schedulers (:id room))))))
+
+(deftest a-code-schedule-is-a-task-of-the-scheduler-with-one-deadline
+  ;; S3/K5: the evaluation is host work of a child task of the scheduler,
+  ;; raced against the schedule's deadline inside it; on timeout it is
+  ;; cancelled (interrupted) and the outcome says so
+  (let [[room conn cfg] (datahike-room "sched-code-deadline")
+        exited (promise)]
+    (try
+      (with-redefs [rsched/code-task-ms 200
+                    rsched/code-outcome (fn [_ _ _]
+                                          (try (Thread/sleep 60000) "late"
+                                               (finally (deliver exited true))))]
+        (add-schedule! conn {:schedule/agent-id :var :schedule/code "(+ 1 2)"
+                             :schedule/description "slow"
+                             :schedule/kind :interval :schedule/interval-ms 600000
+                             :schedule/next-fire (java.util.Date. 0)})
+        (rsched/tick! (:id room) (java.util.Date. (+ (System/currentTimeMillis) 3600000)))
+        (is (eventually #(contains? (contents room) "⏱ slow FAILED: timed out") 5000))
+        (is (true? (deref exited 5000 false)) "the timed-out evaluation was interrupted"))
+      (finally (close! room conn cfg)))))
+
+(deftest a-running-code-schedule-ends-with-the-room
+  (let [[room conn cfg] (datahike-room "sched-code-close")
+        started (promise) exited (promise)]
+    (with-redefs [rsched/code-outcome (fn [_ _ _]
+                                        (deliver started true)
+                                        (try (Thread/sleep 60000) "late"
+                                             (finally (deliver exited true))))]
+      (add-schedule! conn {:schedule/agent-id :var :schedule/code "(+ 1 2)"
+                           :schedule/kind :interval :schedule/interval-ms 600000
+                           :schedule/next-fire (java.util.Date. 0)})
+      (rsched/tick! (:id room) (java.util.Date. (+ (System/currentTimeMillis) 3600000)))
+      (is (true? (deref started 5000 false)))
+      (close! room conn cfg)
+      (is (true? (deref exited 0 false)) "the room's close joined the evaluation (L8)")
+      (is (v2/complete? (:ctx room))))))

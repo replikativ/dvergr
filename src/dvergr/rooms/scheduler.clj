@@ -18,8 +18,7 @@
    firing attaches them to real time. Explicit simulation scheduling is a
    separate capability, not implied by copying a room. The due-check is one
    indexed query on the materialized `:schedule/next-fire`."
-  (:require [dvergr.runtime.threads :as threads]
-            [datahike.api :as dh]
+  (:require [datahike.api :as dh]
             [dvergr.agent.room-context :as room-context]
             [dvergr.chat.context :as chat-context]
             [dvergr.discourse :as disc]
@@ -28,6 +27,7 @@
             [dvergr.sandbox :as sandbox]
             [dvergr.scheduler.cron :as cron]
             [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.v2.combinators :as vc]
             [dvergr.runtime.room-scope :as room-scope]
             [dvergr.runtime.host :as host]
             [taoensso.telemere :as tel]))
@@ -56,43 +56,55 @@
           @conn now)
     (catch Throwable _ [])))
 
-(defn- run-code-task!
-  "Evaluate a :schedule/code form in the agent's working-ctx sandbox and
-   post the outcome to the room as :_activity (transcript, no agent
-   turn). Fire-and-forget: the eval runs OFF the scheduler spin (the
-   future conveys spindel's *execution-context*, so kb/*room* datahike
-   systems resolve) — a slow or hung task must never block the engine
-   drain thread. eval-code provides the watchdog-interrupt + outer
-   timeout fence and binds SCI's ctx-store (`:realize? true` forces the
-   result while it's bound). Errors are caught and reported the same
-   way; a fire never throws out of the scheduler."
+(def ^:private code-task-ms
+  "A code schedule's deadline (S3)."
+  (* 5 60 1000))
+
+(defn- code-outcome
+  "Host work of a code schedule: evaluate its :schedule/code in the agent's
+   working-ctx sandbox (`:realize? true` forces the result while SCI's ctx
+   is bound) and return the line to post. Errors are the outcome."
   [room aid s]
-  (threads/future
-    (let [outcome
-          (try
-            (let [cctx (room-context/ensure-ctx!
-                        room aid
-                        ;; the extensions its Participant declares now (a
-                        ;; context built before the agent joined gets them on
-                        ;; its first turn)
-                        {:sandbox :participant})
-                  {:keys [success value error]}
-                  (sandbox/eval-code
-                   (chat-context/sci-context-in cctx (:ctx room)) (:schedule/code s)
-                   :timeout-ms (* 5 60 1000) :realize? true
-                   :execution-context (:ctx room))]
-              (if success
-                (str "⏱ " (or (:schedule/description s) "code task") " → "
-                     (subs value 0 (min 500 (count value))))
-                (str "⏱ " (or (:schedule/description s) "code task")
-                     " FAILED: " (:message error))))
-            (catch Throwable t
-              (str "⏱ " (or (:schedule/description s) "code task")
-                   " FAILED: " (ex-message t))))]
-      (disc/post! room (disc/message :scheduler :_activity outcome nil
-                                     {:role :assistant
-                                      :source :scheduler
-                                      :schedule-id (:schedule/id s)})))))
+  (try
+    (let [cctx (room-context/ensure-ctx!
+                room aid
+                ;; the extensions its Participant declares now (a context
+                ;; built before the agent joined gets them on its first turn)
+                {:sandbox :participant})
+          {:keys [success value error]}
+          (sandbox/eval-code
+           (chat-context/sci-context-in cctx (:ctx room)) (:schedule/code s)
+           :timeout-ms code-task-ms :realize? true
+           :execution-context (:ctx room))]
+      (if success
+        (str "⏱ " (or (:schedule/description s) "code task") " → "
+             (subs value 0 (min 500 (count value))))
+        (str "⏱ " (or (:schedule/description s) "code task")
+             " FAILED: " (:message error))))
+    (catch Throwable t
+      (str "⏱ " (or (:schedule/description s) "code task")
+           " FAILED: " (ex-message t)))))
+
+(defn- code-task!
+  "Run a due code schedule as a task, a child of the scheduler's (S3, O1):
+   the evaluation is host work of the task, raced against the schedule's
+   deadline inside it (K5); on timeout the evaluation is cancelled (its host
+   work interrupted) and the outcome says so. The outcome is posted to the
+   room as :_activity (transcript, no agent turn). Called in the scheduler
+   task's body."
+  [room aid s]
+  (v2/task
+   (let [outcome (v2/await-any [(v2/task (host/blocking (code-outcome room aid s)))
+                                (vc/sleep code-task-ms ::timeout)])]
+     (disc/post room (disc/message :scheduler :_activity
+                                   (if (= ::timeout outcome)
+                                     (str "⏱ " (or (:schedule/description s) "code task")
+                                          " FAILED: timed out")
+                                     outcome)
+                                   nil
+                                   {:role :assistant
+                                    :source :scheduler
+                                    :schedule-id (:schedule/id s)})))))
 
 (defn- fire-one!
   "Fire one schedule: a :schedule/code task evals in the agent's sandbox
@@ -101,8 +113,7 @@
    recompute next-fire (or deactivate a fired :once)."
   [room conn ^java.util.Date now s]
   (let [aid (:schedule/agent-id s)]
-    (if (:schedule/code s)
-      (run-code-task! room aid s)
+    (when-not (:schedule/code s)
       (disc/post! room (disc/message :scheduler aid (:schedule/task s) nil
                                      {:source :scheduler
                                       :schedule-id (:schedule/id s)})))
@@ -121,18 +132,25 @@
     (not (or (contains? metadata :forked-from) (:run-world? metadata)))))
 
 (defn fire-due!
-  "Fire every schedule in `room` due at `now`. Each fire is isolated — one
-   failure does not skip the rest. Forks/Run worlds are inert, even when this
-   entrypoint is called directly or an older handle still exists."
+  "Fire every schedule in `room` due at `now`: post the prompt schedules'
+   tasks, advance every fired row, and return the fired code schedules, which
+   the scheduler task runs as its children (`code-task!`). Each fire is
+   isolated — one failure does not skip the rest. Forks/Run worlds are inert,
+   even when this entrypoint is called directly or an older handle still
+   exists."
   [room ^java.util.Date now]
   (when-let [conn (when (wall-clock-room? room) (room-conn room))]
-    (doseq [s (due-schedules conn now)]
-      (try (fire-one! room conn now s)
-           (catch Throwable t
-             (tel/log! {:level :warn :id :scheduler/fire-one-error
-                        :data {:room (:slug room) :schedule (:schedule/id s)
-                               :error (.getMessage t)}}
-                       "Scheduled fire failed"))))))
+    (into []
+          (keep (fn [s]
+                  (try (fire-one! room conn now s)
+                       (when (:schedule/code s) s)
+                       (catch Throwable t
+                         (tel/log! {:level :warn :id :scheduler/fire-one-error
+                                    :data {:room (:slug room) :schedule (:schedule/id s)
+                                           :error (.getMessage t)}}
+                                   "Scheduled fire failed")
+                         nil))))
+          (due-schedules conn now))))
 
 (defonce ^:private suspended (atom false))
 
@@ -189,12 +207,15 @@
                   (when-let [[now nx] (v2/await p)]
                       ;; fire-due! blocks (store reads, posts): off the world.
                       ;; Error-isolated: a failed tick never stops the scheduler.
-                    (host/blocking
-                     (try (fire-due! room now)
-                          (catch Throwable t
-                            (tel/log! {:level :warn :id :scheduler/tick-error
-                                       :data {:room (:slug room) :error (.getMessage t)}}
-                                      "Scheduler tick failed"))))
+                    (let [code (host/blocking
+                                (try (fire-due! room now)
+                                     (catch Throwable t
+                                       (tel/log! {:level :warn :id :scheduler/tick-error
+                                                  :data {:room (:slug room) :error (.getMessage t)}}
+                                                 "Scheduler tick failed")
+                                       nil)))]
+                      ;; code schedules: children of this task (S3)
+                      (run! (fn [s] (code-task! room (:schedule/agent-id s) s)) code))
                     (recur nx)))))]
     (swap! room-schedulers #(if (= (:incarnation room) (get-in % [(:id room) :incarnation]))
                               (update % (:id room) assoc :clock c :task task)
