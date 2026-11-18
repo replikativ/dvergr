@@ -115,7 +115,7 @@
         ;; the engine-v2 branch, pinned by git sha; foerster's port branch pins
         ;; the same sha, so both move together.
         org.replikativ/spindel     {:git/url "https://github.com/replikativ/spindel"
-                                    :git/sha "97514a6ad49d297cc3aaa614cb982d3fc2952b27"}
+                                    :git/sha "ec47dab30b77d09eea4326289117e6c6e7d17978"}
         ;; probabilistic inference in forkable worlds, split out of spindel:
         ;; the sandbox's infer/ and dist/ namespaces (foerster.core, .dist).
         ;; 0.1.45: savepoint inference throughout, resample-move, tempering,
