@@ -19,11 +19,16 @@
             [dvergr.discourse :as d]
             [dvergr.runtime.bus :as bus]
             [dvergr.room.registry :as rreg]
+            [dvergr.runtime.room-scope :as room-scope]
             [dvergr.room.store :as store]
             [org.replikativ.spindel.v2.core :as v2]
             [taoensso.telemere :as tel]))
 
-;; room-id → {:signal handle :fold task}
+;; room-id → {:incarnation uuid :ready promise}: one record per Room
+;; incarnation (a replacement gets its own). `:ready` is delivered
+;; `{:signal handle :fold (atom task)}` (or the error that prevented it) by
+;; the caller that created the record. Dropped when the incarnation's scope
+;; ends (`room-scope/on-end!`) or the room unregisters.
 (defonce ^:private room-signals (atom {}))
 
 ;; --- diagnostics: a ring buffer of fold lifecycle events, inspectable from
@@ -118,20 +123,57 @@
                   (dbg! (:id room) :append-error (.getMessage t))))
            (recur nx)))))))
 
+(defn- current-record
+  "`room`'s record, when it is this incarnation's."
+  [room]
+  (let [r (get @room-signals (:id room))]
+    (when (= (:incarnation room) (:incarnation r)) r)))
+
+(defn- ready-value [{:keys [ready]}]
+  (when (realized? ready)
+    (let [v @ready] (when (map? v) v))))
+
+(defn- cancel-fold! [record]
+  (when-let [{:keys [fold]} (ready-value record)]
+    (try (v2/cancel-task! @fold)
+         (catch Throwable t
+           (tel/log! {:level :debug :id ::fold-cancel-failed :data {:error (ex-message t)}})))))
+
+(defn- drop-record!
+  "Remove the record `ready` names, if it is still the room's."
+  [room-id ready]
+  (swap! room-signals #(if (identical? ready (:ready (get % room-id))) (dissoc % room-id) %))
+  nil)
+
 (defn messages-signal
   "Get-or-create the room's message signal — a reactive vector of the room's
    transcript (render shape), in the room's world. Created on first use (at
-   room registration, see below), one per room."
+   room registration, see below), one per room incarnation. No lock is held
+   while the fold is started (a `:none` fork's owner runs it)."
   [room]
-  (or (:signal (get @room-signals (:id room)))
-      (locking room-signals
-        (or (:signal (get @room-signals (:id room)))
-            (let [[position views] (seed room)
-                  signal (v2/signal (:ctx room) views)
-                  fold (start-fold! room signal position)]
-              (dbg! (:id room) :spawn nil)
-              (swap! room-signals assoc (:id room) {:signal signal :fold fold})
-              signal)))))
+  (let [id (:id room)
+        p (promise)
+        [old new] (swap-vals! room-signals
+                              (fn [m]
+                                (if (= (:incarnation room) (:incarnation (get m id)))
+                                  m
+                                  (assoc m id {:incarnation (:incarnation room) :ready p}))))
+        record (get new id)]
+    (when (identical? p (:ready record))
+      ;; a predecessor's fold (a replaced incarnation) stops here
+      (some-> (get old id) cancel-fold!)
+      (room-scope/on-end! (:ctx room) (:scope room) #(drop-record! id p))
+      (try
+        (let [[position views] (seed room)
+              signal (v2/signal (:ctx room) views)
+              fold (start-fold! room signal position)]
+          (dbg! id :spawn nil)
+          (deliver p {:signal signal :fold (atom fold)}))
+        (catch Throwable t
+          (deliver p t)
+          (drop-record! id p))))
+    (let [v @(:ready record)]
+      (if (instance? Throwable v) (throw v) (:signal v)))))
 
 (defn refresh!
   "Re-seed a room's message signal — e.g. after a merge collapses a fork's
@@ -139,22 +181,22 @@
    fold restarts from the new seed position; the SAME signal is reset, so
    existing readers (TUI/web mirrors) re-render in place."
   [room]
-  (locking room-signals
-    (when-let [{:keys [signal fold]} (get @room-signals (:id room))]
-      (v2/cancel-task! fold)
-      (let [[position views] (seed room)]
-        (reset! signal views)
-        (swap! room-signals assoc-in [(:id room) :fold] (start-fold! room signal position)))))
+  (when-let [record (current-record room)]
+    (when-let [{:keys [signal fold]} (ready-value record)]
+      ;; one refresh of this incarnation at a time
+      (locking fold
+        (v2/cancel-task! @fold)
+        (let [[position views] (seed room)]
+          (reset! signal views)
+          (reset! fold (start-fold! room signal position))))))
   nil)
 
 (defn drop-room!
   "Tear down a room's message signal (room delete / fork discard)."
   [room-id]
-  (when-let [{:keys [fold]} (get @room-signals room-id)]
-    (try (v2/cancel-task! fold)
-         (catch Throwable t
-           (tel/log! {:level :debug :id ::fold-cancel-failed :data {:error (ex-message t)}})))
-    (swap! room-signals dissoc room-id))
+  (when-let [record (get @room-signals room-id)]
+    (cancel-fold! record)
+    (drop-record! room-id (:ready record)))
   nil)
 
 (defn clear-all!

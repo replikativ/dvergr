@@ -28,10 +28,13 @@
             [dvergr.sandbox :as sandbox]
             [dvergr.scheduler.cron :as cron]
             [org.replikativ.spindel.v2.core :as v2]
+            [dvergr.runtime.room-scope :as room-scope]
             [dvergr.runtime.host :as host]
             [taoensso.telemere :as tel]))
 
-;; room-id → {:clock Clock :task scheduler-task}
+;; room-id → {:incarnation uuid :clock Clock :task scheduler-task}: one
+;; record per Room incarnation (a replacement gets its own), dropped when the
+;; incarnation's scope ends (`room-scope/on-end!`) or the room unregisters.
 (defonce ^:private room-schedulers (atom {}))
 
 (defn- room-conn
@@ -140,31 +143,63 @@
   [on?]
   (reset! suspended (boolean on?)))
 
+(defn- stop-record!
+  "Cancel a scheduler record's task and clock (a closed room's world has
+   already joined them)."
+  [{:keys [clock task]}]
+  (doseq [h [task (:ticker clock)] :when h]
+    (try (v2/cancel-task! h) (catch Throwable _ nil)))
+  nil)
+
+(defn- drop-record!
+  "Remove `room-id`'s record when it is still `incarnation`'s."
+  [room-id incarnation]
+  (swap! room-schedulers #(if (= incarnation (get-in % [room-id :incarnation])) (dissoc % room-id) %))
+  nil)
+
+(declare start-record!)
+
 (defn start-room-scheduler!
   "Start the room's scheduler (idempotent): a clock and a task in the room's
    scope that fires the due schedules on every tick. None while `suspend!`ed
    or for a fork/Run world. The canonical :forked-from marker exists before
    register hooks, unlike the later :run-world? tag."
   [room]
-  (when-not (or (not (wall-clock-room? room)) @suspended (get @room-schedulers (:id room)))
-    (let [c (clock/start! (:ctx room) #(disc/spawn-in! room %))
-          start (:start c)
-          task (disc/spawn-in!
-                room
-                #(v2/task
-                  (loop [p start]
-                    (when-let [[now nx] (v2/await p)]
+  (when-not (or (not (wall-clock-room? room)) @suspended)
+    (let [id (:id room) incarnation (:incarnation room)
+          [old _] (swap-vals! room-schedulers
+                              (fn [m] (if (= incarnation (:incarnation (get m id)))
+                                        m
+                                        (assoc m id {:incarnation incarnation}))))]
+      (when-not (= incarnation (:incarnation (get old id)))
+        ;; a replaced incarnation's scheduler stops; the record is this one's
+        (some-> (get old id) stop-record!)
+        (room-scope/on-end! (:ctx room) (:scope room) #(drop-record! id incarnation))
+        (try (start-record! room)
+             (catch Throwable t (drop-record! id incarnation) (throw t)))))))
+
+(defn- start-record!
+  [room]
+  (let [c (clock/start! (:ctx room) #(disc/spawn-in! room %))
+        start (:start c)
+        task (disc/spawn-in!
+              room
+              #(v2/task
+                (loop [p start]
+                  (when-let [[now nx] (v2/await p)]
                       ;; fire-due! blocks (store reads, posts): off the world.
                       ;; Error-isolated: a failed tick never stops the scheduler.
-                      (host/blocking
-                       (try (fire-due! room now)
-                            (catch Throwable t
-                              (tel/log! {:level :warn :id :scheduler/tick-error
-                                         :data {:room (:slug room) :error (.getMessage t)}}
-                                        "Scheduler tick failed"))))
-                      (recur nx)))))]
-      (swap! room-schedulers assoc (:id room) {:clock c :task task})
-      :started)))
+                    (host/blocking
+                     (try (fire-due! room now)
+                          (catch Throwable t
+                            (tel/log! {:level :warn :id :scheduler/tick-error
+                                       :data {:room (:slug room) :error (.getMessage t)}}
+                                      "Scheduler tick failed"))))
+                    (recur nx)))))]
+    (swap! room-schedulers #(if (= (:incarnation room) (get-in % [(:id room) :incarnation]))
+                              (update % (:id room) assoc :clock c :task task)
+                              %))
+    :started))
 
 (defn tick!
   "Tick `room-id`'s scheduler clock at `now` (a `java.util.Date`, default the
@@ -172,17 +207,16 @@
    and manual nudges. nil when the room has no scheduler."
   ([room-id] (tick! room-id (clock/minute-now)))
   ([room-id now]
-   (when-let [{c :clock} (get @room-schedulers room-id)]
+   (when-let [c (:clock (get @room-schedulers room-id))]
      (clock/set-now! c now))))
 
 (defn stop-room-scheduler!
   "Stop a room's scheduler and its clock (their tasks are cancelled; a closed
    room's world has already joined them)."
   [room-id]
-  (when-let [{:keys [clock task]} (get @room-schedulers room-id)]
-    (swap! room-schedulers dissoc room-id)
-    (doseq [h [task (:ticker clock)]]
-      (try (v2/cancel-task! h) (catch Throwable _ nil))))
+  (when-let [record (get @room-schedulers room-id)]
+    (drop-record! room-id (:incarnation record))
+    (stop-record! record))
   nil)
 
 ;; Establish the scheduler at room registration (alongside the message fold) and

@@ -87,3 +87,15 @@
   "Whether `owner` and everything it ran are joined (a snapshot)."
   [{:keys [task]}]
   (true? (v2/await-joined task 0 false)))
+
+(defn on-end!
+  "Call `(f)` once when the room's scope has ended: world `w` is complete (no
+   `owner`: a top-level room or a `:ctx` fork) or `owner` (a `:none` fork)
+   has joined; at once when it has. What a room keeps in host registries is
+   dropped here, so it never outlives the room (spec §12), also when the
+   room's close was stuck and its unregister hooks have not run. Returns a fn
+   that withdraws it."
+  [w owner f]
+  (if owner
+    (v2/on-joined (:task owner) f)
+    (v2/on-complete w f)))

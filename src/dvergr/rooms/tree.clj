@@ -132,14 +132,26 @@
 ;; Room observers
 ;; =============================================================================
 
+;; room-id -> the atoms of the registered Room that the tree watches
+(defonce ^:private watched (atom {}))
+
+(defn- unwatch! [atoms]
+  (doseq [a atoms] (remove-watch a ::tree)))
+
 (defn- observe-room!
   "Watch `room`'s participants and metadata: a change refreshes the tree."
   [room]
-  (doseq [a [(:participants room) (:meta room)]]
-    (when a (add-watch a ::tree (fn [_ _ old new] (when-not (= old new) (refresh!))))))
+  (let [atoms (filterv some? [(:participants room) (:meta room)])
+        [old _] (swap-vals! watched assoc (:id room) atoms)]
+    ;; a replaced incarnation's atoms (unless the replacement shares them)
+    (unwatch! (remove (set atoms) (get old (:id room))))
+    (doseq [a atoms]
+      (add-watch a ::tree (fn [_ _ old new] (when-not (= old new) (refresh!))))))
   (refresh!))
 
 (defn- unobserve-room! [room-id]
+  (let [[old _] (swap-vals! watched dissoc room-id)]
+    (unwatch! (get old room-id)))
   (refresh!)
   room-id)
 

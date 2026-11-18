@@ -18,43 +18,71 @@
   (:require [dvergr.runtime.threads :as threads]
             [dvergr.room.registry :as rreg]
             [dvergr.room.store :as store]
+            [dvergr.runtime.room-scope :as room-scope]
             [org.replikativ.spindel.v2.core :as v2]
             [dvergr.runtime.host :as host]
             [taoensso.telemere :as tel]))
 
-;; room-id -> {:signal handle :store store :key listener-key
+;; room-id -> {:incarnation uuid :signal handle :store store :key listener-key
 ;;             :watchers {key {:running? atom :unobserve fn}}}
+;; One record per Room incarnation (a replacement gets its own), dropped when
+;; the incarnation's scope ends (`room-scope/on-end!`) or the room unregisters.
 (defonce ^:private feeds (atom {}))
 
-(defn- feed-key [room-id] [::facts room-id])
+(defn- feed-key [room] [::facts (:id room) (:incarnation room)])
+
+(defn- stop-watcher! [{:keys [running? unobserve]}]
+  (reset! running? false)
+  (try (unobserve) (catch Throwable _ nil)))
+
+(defn- stop-feed!
+  "Stop a feed record: its watchers and its store listener."
+  [{:keys [store key watchers]}]
+  (doseq [[_ w] watchers] (stop-watcher! w))
+  (try (store/-unlisten! store key) (catch Throwable _ nil))
+  nil)
+
+(defn- drop-feed!
+  "Stop and remove `room-id`'s record when it is still `incarnation`."
+  [room-id incarnation]
+  (let [[old _] (swap-vals! feeds #(if (= incarnation (:incarnation (get % room-id))) (dissoc % room-id) %))
+        record (get old room-id)]
+    (when (= incarnation (:incarnation record)) (stop-feed! record)))
+  nil)
 
 (defn facts-signal
   "Get-or-create `room`'s change signal, `{:version n}`: `n` grows with every
    durable change of its store. nil for a room without a store that reports
    changes."
   [room]
-  (or (:signal (get @feeds (:id room)))
+  (let [id (:id room) incarnation (:incarnation room)
+        current (get @feeds id)]
+    (if (= incarnation (:incarnation current))
+      (:signal current)
       (let [st (:store room)]
         (when (satisfies? store/PFactFeed st)
           (let [w (:ctx room)
                 signal (v2/signal w {:version 0})
-                k (feed-key (:id room))
+                k (feed-key room)
                 [old _] (swap-vals! feeds (fn [m]
-                                            (if (get m (:id room))
+                                            (if (= incarnation (:incarnation (get m id)))
                                               m
-                                              (assoc m (:id room) {:signal signal :store st
-                                                                   :key k :watchers {}}))))]
-            (if-let [existing (get old (:id room))]
+                                              (assoc m id {:incarnation incarnation :signal signal :store st
+                                                           :key k :watchers {}}))))
+                existing (get old id)]
+            (if (= incarnation (:incarnation existing))
               (:signal existing)
-              (do (store/-listen! st k
+              (do (when existing (stop-feed! existing))   ; a replaced incarnation's
+                  (room-scope/on-end! w (:scope room) #(drop-feed! id incarnation))
+                  (store/-listen! st k
                                   (fn []
                                     (try
                                       (v2/send-world! w #(swap! signal update :version inc))
                                       (catch Throwable t
                                         (tel/log! {:level :warn :id ::bump-failed
-                                                   :data {:room (:id room) :error (ex-message t)}}
+                                                   :data {:room id :error (ex-message t)}}
                                                   "Room facts signal could not be bumped")))))
-                  signal)))))))
+                  signal))))))))
 
 (defn view
   "A computation of `(f room)` in the room's world, re-run after every
@@ -107,12 +135,10 @@
                                        (if (nil? @subscribed-at)
                                          (reset! subscribed-at version)
                                          (when (> version @subscribed-at) (fire!)))))))]
-      (swap! feeds assoc-in [(:id room) :watchers key] {:running? running? :unobserve unobserve})
+      (swap! feeds #(if (= (:incarnation room) (get-in % [(:id room) :incarnation]))
+                      (assoc-in % [(:id room) :watchers key] {:running? running? :unobserve unobserve})
+                      %))
       key)))
-
-(defn- stop-watcher! [{:keys [running? unobserve]}]
-  (reset! running? false)
-  (try (unobserve) (catch Throwable _ nil)))
 
 (defn unwatch!
   "Stop the watcher `key` of `room-id`."
@@ -125,10 +151,8 @@
 (defn drop-room!
   "Stop `room-id`'s feed: its store listener and every watcher."
   [room-id]
-  (when-let [{:keys [store key watchers]} (get @feeds room-id)]
-    (doseq [[_ w] watchers] (stop-watcher! w))
-    (try (store/-unlisten! store key) (catch Throwable _ nil))
-    (swap! feeds dissoc room-id))
+  (when-let [record (get @feeds room-id)]
+    (drop-feed! room-id (:incarnation record)))
   nil)
 
 (rreg/add-register-hook! ::facts

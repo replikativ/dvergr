@@ -8,6 +8,10 @@
             [dvergr.discourse :as discourse]
             [dvergr.room.registry :as registry]
             [dvergr.room.store.memory :as memory]
+            [dvergr.rooms.facts :as facts]
+            [dvergr.rooms.messages :as msgs]
+            [dvergr.rooms.scheduler :as rsched]
+            [dvergr.rooms.tree :as tree]
             [dvergr.runtime.bus :as bus]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.runtime.host :as host]
@@ -310,6 +314,50 @@
        (is (= ::host/requires-host (in-body #(bus/post! (:bus room) {:to nil :content "x"}))))
        (is (= ::host/requires-host (in-body #(discourse/leave room :nobody))))
        (is (empty? @(:participants room)) "nothing was joined")))))
+
+(defn- host-records
+  "What the per-room host registries hold for `room-id`."
+  [room-id]
+  {:messages (get @@#'msgs/room-signals room-id)
+   :facts (get @@#'facts/feeds room-id)
+   :scheduler (get @@#'rsched/room-schedulers room-id)
+   :tree (get @@#'tree/watched room-id)})
+
+(deftest per-room-host-registries-end-with-the-incarnation
+  ;; §12, L4, L8 (review item 8)
+  (fixture
+   (fn [make!]
+     (testing "a replacement incarnation's records outlive its predecessor's end"
+       (let [id (keyword (str "replaced-" (random-uuid)))
+             room (make! id)
+             signal (msgs/messages-signal room)
+             _ (registry/unregister! id)
+             replacement (make! id)
+             current #(into {} (map (fn [[k v]] [k (:incarnation v)])) (dissoc (host-records id) :tree))
+             mine {:messages (:incarnation replacement) :facts (:incarnation replacement)
+                   :scheduler (:incarnation replacement)}]
+         (is (not (identical? signal (msgs/messages-signal replacement))))
+         (is (= mine (current)))
+         (v2/release-world! (:ctx room))
+         (is (true? (v2/await-complete (:ctx room) 3000 false)))
+         (is (= mine (current)) "the predecessor's end drops nothing of the replacement's")))
+     (testing "a stuck room's records go when its world completes, before any unregister"
+       (let [room (make! (keyword (str "stuck-records-" (random-uuid))))
+             gate (CountDownLatch. 1) entered (promise) interrupted (promise)]
+         (is (every? some? (vals (host-records (:id room)))) "registration made them")
+         (discourse/on-each-message room (fn [_] (deliver entered true) (await-uninterruptibly! gate interrupted)))
+         (discourse/post! room (discourse/message :human nil "block" nil))
+         (is (true? (deref entered 3000 ::timeout)))
+         (is (= :stuck (:status (discourse/close-room! room {:deadline-ms 200}))))
+         (.countDown gate)
+         (is (true? (v2/await-complete (:ctx room) 3000 false)))
+         (is (identical? room (registry/lookup (:id room))) "still registered: no unregister hook ran")
+         (is (= {:messages nil :facts nil :scheduler nil} (dissoc (host-records (:id room)) :tree)))
+         (is (some? (get (.getWatches ^clojure.lang.IRef (:meta room)) ::tree/tree)))
+         (is (nil? (discourse/close-room! room)))
+         (is (nil? (:tree (host-records (:id room)))))
+         (is (nil? (get (.getWatches ^clojure.lang.IRef (:meta room)) ::tree/tree))
+             "the tree's watches go with the unregister")))))))
 
 (deftest a-spawn-request-to-a-joined-owner-fails-at-once
   ;; K5, review item 4: no hard deref timeout and no lost wakeup
