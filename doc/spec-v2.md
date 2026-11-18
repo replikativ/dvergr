@@ -1,0 +1,338 @@
+# dvergr on spindel v2: programming-model spec (2026-11-18)
+
+Status: **accepted 2026-11-18** (the proposed answers of §14 are decided). Normative; it supersedes the
+documents listed in §13.
+Engine terms (world, family, scope, task, computation, source, stream, position, run, handle,
+release, completion, join, seal, merge) are those of the spindel v2 spec
+(`spindel/docs/engine-v2-spec.md`); this spec does not redefine them. "MUST" is normative; items
+marked **[Q n]** refer to the decisions of §14.
+
+Contracts are numbered (O, M, L, R, J, K, F, B, H, E, S); tests cite them. Each contract states what
+holds, not how it is implemented; the mechanism column of §12 records the one mechanism allowed.
+
+---
+
+## 1. Entities and where they live
+
+| Entity | Lives in | Owned by | Ends |
+|---|---|---|---|
+| Daemon | host (one per process, [Q12]) | the process | `stop!` |
+| Control world | its own v2 world | the daemon | daemon stop (release + join) |
+| Peer bus | a stream in the control world | control world | with it |
+| Rooms tree | a signal in the control world | control world | with it |
+| Room (top level, `:ctx` fork) | its own v2 world | the room registry (host) holds the Room; the world's root scope owns everything the room runs | close (L2), then store retirement (L6) |
+| Room (`:none` fork) | its parent's world | an **owner task** in the parent world | close of the fork or of its parent |
+| Participant, listener, relay, message fold, scheduler, clock, facts | tasks/computations in the room's world (or, for a `:none` fork, under its owner task) | the room's owning scope | room close |
+| Message | the room's log stream + the room's store | the log | never (history) |
+| Run | durable row in the control room's store + live entry (host) | its structural parent (Run family, R6) | finish (R1) |
+| Turn | an `:agent-turn` Run + the handler task | the participant's task | Run end |
+| Job | a durable Run + a process-local owner (host) | the job owner | J1 |
+| Wallet | ledger accounts in the room msgs store | the ledger (outside the engine, B1) | return/drop |
+| Projection (messages, facts) | a signal/computation in the room's world, read by the host with `observe!`/`value` | the room's scope | room close |
+| Stats | host functions over the stores (pure reads, no state) | — | — |
+
+**O1.** Every unit of work dvergr starts is a task or computation **owned** by exactly one scope:
+the room world's root scope, a `:none` fork's owner task, a Run's task, or a job owner's world.
+No work runs unowned (no bare futures, executors or threads outside `offload`/`blocking`, K4).
+
+**O2.** World state holds plain data and world-neutral references only. Host objects (Room records,
+buses' commit locks, stores, sessions, atoms, functions) live in host registries keyed by room id
+or incarnation (H1).
+
+**O3.** A world dvergr makes carries a lineage token; `selected-world` refuses a body running in a
+world that does not descend from the selected owner (H5). Engine lineage (`descendant?`) is used
+where both worlds are engine-related.
+
+---
+
+## 2. Messages
+
+**M1 Durability before visibility.** For a room with a store, a message is durable before any
+reader can reach it; a store failure fails the post at the caller and nothing is delivered.
+
+**M2 Order.** The room log is one stream. Log order = admission order = post order (group commit:
+one committer at a time, batches append in admission order).
+
+**M3 Reading.** A reader holds a position; reading consumes nothing; every reader reaching a message
+sees it once and in log order. Nothing is redelivered.
+
+**M4 Addressing.** `:to id` reaches `id`; `:metadata {:dvergr/recipients #{…}}` with `:to nil` reaches
+exactly the named recipients (multicast, not broadcast); `:to nil` without recipients is broadcast;
+`[:type tag]` subscriptions route by capability. One addressing rule for every frontend.
+
+**M5 Once per participant.** A participant reads one inbox (the union of its topics) and receives
+each matching message once. A topic added later applies from the inbox's current position
+[Q10].
+
+**M6 Identity and dedup.** Every message has an `:id` stamped before admission. A post whose `:id` is
+already in the log or the store is a duplicate: it is acknowledged and not appended again. This
+holds for rooms without a store too [Q3].
+
+**M7 Reader policies.** A reader may read "latest n" (ticks: 1, sources: 8, telemetry: 32); the
+producer never blocks and never drops for a slow reader.
+
+**M8 Threads.** The thread root is decided at the room boundary; threads are projections of the log
+by `:thread-root-id`.
+
+**M9 Relay.** A room's log is relayed into the daemon's peer bus, tagged underneath; the relay never
+blocks the room. Control events go only to the peer bus.
+
+**M10 One entry path.** Every post goes through the room's admission (lock, fence, thread root,
+durability, append): host code calls `post!`, bodies call `post` (via `blocking`, H3). There is no
+second path to the log (no direct bus append, no unfenced reply) except history import (`append-log!`,
+on record, never delivered).
+
+**M11 Asks.** An ask takes its reply position before posting; race/quorum losers lose demand and
+asks they created are cancelled.
+
+---
+
+## 3. Room lifecycle
+
+**L1 Open.** A room is created with its world as a required argument (no fallback constructors). Its
+admission is open from creation until close.
+
+**L2 Close.** Close of an incarnation: fence admission (no new post, Run, host operation or child);
+close the `:none` forks below it; cancel everything the room owns; then join it all — the world
+(`release-world!` + `await-complete`), its host operations and its admitted Runs — against **one**
+deadline. A close holds no other room's or the daemon's lock while it joins.
+
+**L3 Stuck.** A close that misses its deadline returns `{:status :stuck :open …}` naming what is
+still open (runs, obligations, host leases). The room stays registered, fenced and reachable; a
+later close resumes the join. Nothing is torn down under live work.
+
+**L4 Incarnations.** Close and every host operation name the exact incarnation; a stale handle cannot
+fence or close a replacement.
+
+**L5 A host operation cannot close its own room** (refused at entry).
+
+**L6 Close ≠ retire ≠ delete.** Closing ends the runtime; retiring closes the stores; deleting removes
+data. Each is its own operation.
+
+**L7 Shutdown.** Daemon stop: stop ingress, ask every room to close, join each with the time left.
+Rooms that end `:stuck` are reported; the control world stays alive while any room is registered,
+and a later `stop!` resumes [Q4].
+
+**L8 Nothing outlives a closed room.** After a successful close no task, computation, offload,
+timer or subscription the room owned is live, and its world is complete. (Census-tested, §11.)
+
+---
+
+## 4. Runs and jobs
+
+**R1 Admission and durability.** No execution or publication before the initial Run row is durable;
+`:run/finished` only after the terminal projection; a reply is persisted before `:completed`.
+
+**R2 Status.** The status/reason table of `doc/runs.md` holds; `:cancelled` only after the work has
+joined (K3).
+
+**R3 Reply obligation.** Every handler's reply obligation is settled exactly once (`:replied`,
+`:withheld`, `:handler-failed`, `:abandoned`).
+
+**R4 Orphans.** A Run found non-terminal at hydrate without a live owner finishes `:orphaned`.
+
+**R5 Admission fence.** Close, fork and transfer fix the set of admitted Runs, which is then joined
+with the room (L2).
+
+**R6 Run family.** reserve → prepare → start → admitted → physical return; cancel is sticky; the
+family return is acknowledged once (`:run/family-return-ack`).
+
+**R7 Cancellation is a request.** Cancelling a Run requests interruption; the Run is cancelled when
+its task has joined (K3).
+
+**R8 One deadline.** A Run has one monotonic deadline covering admission and execution (K5).
+
+**R9 Settlement of a cancelled Run.** The Run's owner finishes the Run **after** the task joined, from
+the host (`on-joined`), not from a finalizer in the body [Q9: proposed].
+
+**R10 Lost receipts.** A lost receipt is recovered by retrying the frozen command under the same
+identity, never by re-running a callback.
+
+**R11 Resume.** Resume reserves, then claims once; the remainder is granted from the old wallet.
+
+**J1 Jobs.** A job is a durable Run plus a process-local owner; finishing order and the two
+append-only acknowledgement witnesses of `doc/jobs-lifecycle.md` hold; recovery is a host
+`recover!` (`:retry`/`:acknowledge`), never automatic replay.
+
+**J2 Where job work runs.** Job work is a task in the world of the room that admitted it (the control
+room's world for daemon jobs), owned by the job owner's scope there [Q8b].
+
+---
+
+## 5. Cancellation, deadlines and native work
+
+**K1 One way to stop work.** Work stops by cancelling its owner (task cancel, room close, fork
+close). No cancellation flags, status atoms or interrupt fields; a status is derived from the
+task's completion (value, error, `::cancelled`).
+
+**K2 Structured children.** Work a task starts is its child (owned by its run scope) unless it is
+explicitly handed to another owner; a cancelled task's children are cancelled with it.
+
+**K3 Join.** "Stopped" means joined: the task and everything it owns have completed (C1c joins;
+world completion for rooms). A cancelled `offload`/`blocking` is interrupted, and its task joins only
+when the host work has acknowledged its exit.
+
+**K4 Native work.** Host work (I/O, provider calls, SCI evaluation, processes) runs only inside
+`offload`/`blocking`/`await-op` owned by a task. `Future.cancel` is never an exit acknowledgement.
+
+**K5 Deadlines.** A deadline is a race between the work and a sleep **inside one task**: the work is
+created inside the racing task, so on timeout it is a loser and is cancelled; the caller continues at
+once, and the loser is joined by its owner (ultimately the room's close) [Q8]. Exactly one deadline per operation; no polled deadlines, watchdog threads or hard
+`deref` timeouts.
+
+**K6 Shutdown joins.** Room close (L2) and daemon stop (L7) are the only places that wait with a wall
+clock; everything else waits on joins.
+
+---
+
+## 6. Forks and settlement
+
+**F1 Two kinds.** A `:none` fork is a message-only probe living in its parent's world under its own
+owner task; the parent may await its asks. A `:ctx` fork is a v2 fork of the room's world plus
+branched stores (yggdrasil-on-v2): side effects are isolated until settlement.
+
+**F2 `:none` forks run no Runs or tools** [Q7]: they share the parent's world state and
+cannot narrow effects; anything with side effects needs a `:ctx` fork.
+
+**F3 Affine settlement.** A `:ctx` fork is settled exactly once: merge, discard, transfer (then only
+the adopter settles) or partition into disjoint leaves (each settles once).
+
+**F4 Immediate parent.** A fork merges only into its immediate parent; a world never merges itself.
+
+**F5 Quiescence.** Settlement requires the fork quiescent and sealed (engine `seal!` + §9
+quiescence): no running work, no outstanding resource, no admitted Run.
+
+**F6 Recoverable, not atomic.** Settlement is prechecked, journaled and recoverable; it is not ACID
+across stores.
+
+**F7 What merges.** Stores merge through yggdrasil (per store, with its policy). Engine world state
+does not merge (law 7 kept); data that must survive a merge lives in a store. Engine `merge!` (with a
+resolver) is used only for signals the fork contract lists explicitly [Q2: none in v1].
+
+**F8 Grants.** Grants a fork makes are pending until merge, committed on merge, dropped on discard;
+a transient fork never resurrects a grant. Merge grants are rechecked at the substrate frontier.
+
+**F9 Inert inheritance.** Schedules and other autonomous work inherited by a fork or a Run world are
+inert until explicitly started in it.
+
+---
+
+## 7. Budgets
+
+**B1 Outside the engine.** Wallets are ledger accounts; the engine knows nothing of them. A world's
+wallet is keyed by `(room id, v2 world-id)` [Q1], so state copied into a fork that
+dvergr did not fund cannot spend (its world-id differs).
+
+**B2 Conservation.** Budget is moved, never copied: a grant debits the source and credits the
+child in one ledger transfer with an idempotent id; the remainder returns after the child's
+quiescence.
+
+**B3 Attenuation and accountability.** A child never spends more than it was granted; every spend
+names the world and Run that spent it.
+
+**B4 Who grants.** Whoever creates a funded world grants: dvergr's fork, discard and resume
+wrappers; foerster's inference when given an authority. A world nobody funded spends nothing.
+
+**B5 Escrow.** A savepoint leaving the process escrows its world's remainder; arrival claims it once.
+
+---
+
+## 8. Host and body
+
+**H1** World state: plain data only (O2).
+**H2** Host-only operations (`post!`, close, owner start, durable writes) refuse inside a body.
+**H3** Blocking work in a body goes through `blocking`/`offload` (K4).
+**H4** Worlds cross only through `send-world!`, host `observe!`/`value`, and handles resolved by
+lineage; a body never awaits another world's source.
+**H5** `selected-world` refuses worlds outside the owner's lineage (O3).
+**H6** Every constructor takes its world explicitly.
+**H7** A live handle is confined to its world and its forks; it is never made durable.
+
+---
+
+## 9. Effects and capabilities
+
+**E1** One effect boundary; the handler chain is admission → authority → resources → containment →
+mode → receipt. **E2** The subject comes from the runtime, never from the caller. **E3** Handler
+configuration is world state; forks inherit it and may only narrow it. **E4** SCI effects stay
+tail-resumptive dvergr effects, not engine effects.
+
+---
+
+## 10. Scheduler, clock and projections
+
+**S1** A room's schedules live in its store and fork/merge with it; a fire is an ordinary inbound
+message. **S2** Each room has its own clock: a sleep task in the room's world, ticking on the
+minute boundary; it ends with the room. **S3** Code schedules run as owned tasks (`blocking` with
+the schedule's deadline), never as unowned futures (O1). **S4** Projections (messages, facts, the
+rooms tree) are signals/computations in their world; the host reads them with `observe!`/`value`;
+no projection holds a host registry entry that outlives its world. Stats
+are host reads over the stores, not projections.
+
+---
+
+## 11. Invariants checked by tests
+
+Each contract above is cited by at least one acceptance test. In addition, these census checks run
+in CI on every port step:
+
+- **Close census (L8):** after closing N rooms with activity, no live run, offload, timer or
+  subscription remains, every room world is complete, and per-room host registries are empty.
+- **Retention (O1, L8):** heap per finished attempt is flat over 1,000 attempts (the old 1.8 MB
+  leak is a regression test).
+- **Message contract (M1–M6):** durability before visibility under injected store failures; order
+  under concurrent posters; once per reader; duplicate ids never appended twice.
+- **Budget conservation (B2):** the ledger's total is invariant over fork/merge/discard/resume
+  sequences (property test).
+
+---
+
+## 12. One mechanism per concern (the dedup table)
+
+| Concern | The one mechanism | Replaces |
+|---|---|---|
+| Stop work | owner cancel + join (K1, K3) | ~8 flags/atoms (Run `:cancelled?`, supervisor cancel, LLM `cancelled?`, process `:aborted`, background status, invocation `aborted?`, listener lifecycle, `spin-cancellation?` string matching) |
+| Deadlines | one race per operation (K5) | ~7: polled `:deadline-nanos`, double deadlines in programs, watchdog threads, hard `deref` timeouts, `comb/timeout` assuming cancel |
+| Native work | `offload`/`blocking` owned by a task (K4) | 5 owners: program supervisor FutureTasks, evaluation `start-task!`, invocation, `future-handle`, jobs `native-future` (+ tool futures, process latch) |
+| Message entry | `post!`/`post` (M10) | `bus/post!` bypass, `emit-reply!` without fence, `propose-merge!` direct post |
+| Dedup | message id at admission (M6) | the store-only dedup + arbitration skip marks for read-ahead |
+| Room teardown | close (L2) | merge/discard/rollback drains |
+| "Closing" state | one host record per incarnation | meta transfer state, world-state admissions, registry transitions |
+| Per-room host registries | owned by the room scope, dropped at completion | 9 maps with their own unregister hooks |
+
+---
+
+## 13. Superseded documents
+
+On acceptance this spec replaces the runtime parts of: `doc/programming-model.md` (Rooms/Bus,
+buffers, subscriptions, forks), `doc/worlds-and-forks.md`, `doc/architecture.md` (runtime layer),
+`doc/runs.md` (durable shape stays; lifecycle moves here), `doc/jobs-lifecycle.md`,
+`doc/dispatch-settlement.md` (ownership), `doc/scheduling.md` (clock, placement),
+`doc/room-runtime-retirement.md`, `doc/participant-preparation.md`, `doc/checkpoint-admission.md`
+(lifecycle), `doc/effects.md` (§Spindel), `doc/agent-programs.md` (process/settlement semantics), and
+`doc/design/{native-run-family,runs-as-worlds,speculation,unified-worlds,fork-and-world-migration,orchestration}.md`
+(history). Those documents are rewritten against this spec at the end of the port, not before.
+
+---
+
+## 14. Decisions (user, 2026-11-18: all as proposed)
+
+1. **Wallet key** — `(room id, world-id)`: world-ids are unique only within a family.
+2. **What a `:ctx` fork merges** — stores only; engine world state never (law 7 stays); no signal
+   is merged by `merge!` in v1.
+3. **Dedup without a store** — storeless buses keep the id set of their log (M6 holds everywhere).
+4. **Daemon stop with stuck rooms** — legal; the control world lives on while rooms are registered;
+   a later `stop!` resumes the joins.
+5. **Unowned work** — scheduler code tasks, facts watchers and stats refreshes become owned tasks
+   (O1, S3).
+6. **"Closing" state** — one host record per incarnation; world state holds no admission flag.
+7. **`:none` forks** — message-only: no Runs, no tools (F2).
+8. **Deadlines** — (a) race, the caller continues at once (no engine change; the room join still
+   catches the loser), or (b) the caller waits until the loser joined (engine stage C). Proposed:
+   (a) now; (b) only where a test shows a caller must not continue before the stop. **Decided: (a).**
+   8b. Job work runs in the admitting room's world under the job owner (J2).
+9. **Cancelled Run settlement** — the owner finishes it after the join (R9).
+10. **Late topics** — apply from the inbox's current position (M5).
+11. **Replies after a fence** — a reply to an admitted message is allowed until the close joins;
+    after `:stuck`, replies are refused.
+12. **Daemon** — one per process by spec; registries and slots are process-wide.
