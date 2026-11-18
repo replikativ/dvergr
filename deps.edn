@@ -39,7 +39,8 @@
         ;; is.simm.partial-cps.*). Every released dependency now depends on it;
         ;; only the :local checkouts below still exclude the old is.simm jar,
         ;; for checkouts that predate the move.
-        org.replikativ/partial-cps {:mvn/version "0.1.69"}
+        ;; 0.1.72: what the pinned engine-v2 spindel needs (binding restorers).
+        org.replikativ/partial-cps {:mvn/version "0.1.72"}
 
         ;; Spindel — Reactive runtime with CoW forking.
         ;; 0.1.35 (#27 lost-wakeup redesign + follow-ups): continuation
@@ -110,7 +111,11 @@
         ;; admission, construction recovery and reactive lifetime corrections.
         ;; 0.1.149 retains failed SCI construction cleanup for retry;
         ;; 0.1.150 fixes await/mult lost wakeups and untap cancellation races.
-        org.replikativ/spindel     {:mvn/version "0.1.150"}
+        ;; migration/spindel-v2: engine v2 (`org.replikativ.spindel.v2.*`) from
+        ;; the engine-v2 branch, pinned by git sha; foerster's port branch pins
+        ;; the same sha, so both move together.
+        org.replikativ/spindel     {:git/url "https://github.com/replikativ/spindel"
+                                    :git/sha "97514a6ad49d297cc3aaa614cb982d3fc2952b27"}
         ;; probabilistic inference in forkable worlds, split out of spindel:
         ;; the sandbox's infer/ and dist/ namespaces (foerster.core, .dist).
         ;; 0.1.45: savepoint inference throughout, resample-move, tempering,
@@ -119,7 +124,10 @@
         ;; :seed for Markov-chain kernels.
         ;; 0.1.114: particle MCMC, exact enumeration and PMMH in foerster.sandbox, foerster.core's
         ;; re-exported effects, the current distributions; MIT licence.
-        org.replikativ/foerster    {:mvn/version "0.1.114"}
+        ;; migration/spindel-v2: foerster's engine-v2 port branch
+        ;; (feat/spindel-v2-port), pinned to the same spindel sha as above.
+        org.replikativ/foerster    {:git/url "https://github.com/replikativ/foerster"
+                                    :git/sha "ac41f499ab44a73254e670fb4518cfa43e959869"}
 
         ;; muschel — bash → AST → safely runnable shell.
         ;; muschel.session.spindel is fork-aware via spindel/fork-context
@@ -288,6 +296,9 @@
                      io.github.nextjournal/markdown {:mvn/version "0.7.222"}}}
 
   ;; Drop back to sibling repos when opening upstream PRs.
+  ;; spindel is not here: on migration/spindel-v2 it is pinned to an
+  ;; engine-v2 git sha that foerster shares; a local checkout must be on that
+  ;; branch, so override it explicitly with -Sdeps when needed.
   ;; Also includes muschel — `:deps` pins the published version, but
   ;; if you need to develop muschel-side fixes in parallel, activate
   ;; this alias to override.
@@ -302,7 +313,6 @@
                        org.replikativ/datahike    {:local/root "../datahike" :exclusions [is.simm/partial-cps]}
                        org.replikativ/scriptum    {:local/root "../scriptum"}
                        org.replikativ/yggdrasil   {:local/root "../yggdrasil" :exclusions [is.simm/partial-cps]}
-                       org.replikativ/spindel     {:local/root "../spindel" :exclusions [is.simm/partial-cps]}
                        org.replikativ/spindel-tui {:local/root "../spindel-tui"}
                        org.replikativ/muschel     {:local/root "../muschel"}}}
 
