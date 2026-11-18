@@ -353,11 +353,11 @@
          (is (true? (v2/await-complete (:ctx room) 3000 false)))
          (is (identical? room (registry/lookup (:id room))) "still registered: no unregister hook ran")
          (is (= {:messages nil :facts nil :scheduler nil} (dissoc (host-records (:id room)) :tree)))
-         (is (some? (get (.getWatches ^clojure.lang.IRef (:meta room)) ::tree/tree)))
+         (is (some? (get (.getWatches ^clojure.lang.IRef (:meta room)) :dvergr.rooms.tree/tree)))
          (is (nil? (discourse/close-room! room)))
          (is (nil? (:tree (host-records (:id room)))))
-         (is (nil? (get (.getWatches ^clojure.lang.IRef (:meta room)) ::tree/tree))
-             "the tree's watches go with the unregister")))))))
+         (is (nil? (get (.getWatches ^clojure.lang.IRef (:meta room)) :dvergr.rooms.tree/tree))
+             "the tree's watches go with the unregister"))))))
 
 (deftest a-spawn-request-to-a-joined-owner-fails-at-once
   ;; K5, review item 4: no hard deref timeout and no lost wakeup
