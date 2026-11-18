@@ -2978,18 +2978,15 @@
 ;; ============================================================================
 
 (defn- speculative-extent [room f]
-  ;; A computation of `(f fork)` on a host worker: the fork's construction
-  ;; (participant cloning) and `f`'s host waits block, so they run off the
-  ;; world (`v2/blocking`). Each evaluation owns its native extent.
+  ;; A computation of `(f fork)`: the fork's construction (participant
+  ;; cloning) and `f`'s host waits block, so they are host work of the
+  ;; computation's run (the offload effect, K4). Cancelling it (a lost race,
+  ;; withdrawn demand) interrupts the work, whose `finally` discards the fork.
   (v2/spin
    (host/blocking
-    ;; Resolve only on the native bridge: program depends on discourse.
-    ((requiring-resolve 'dvergr.agent.program/on-worker!)
-     room nil
-     (fn []
-       (let [fork (fork-room room)]
-         (try (binding [v2/*world* (:ctx fork)] (f fork))
-              (finally (discard fork)))))))))
+    (let [fork (fork-room room)]
+      (try (binding [v2/*world* (:ctx fork)] (f fork))
+           (finally (discard fork)))))))
 
 (defn simulate-reply
   "Fork the room, ask `other-id` a hypothetical message, capture their reply,
