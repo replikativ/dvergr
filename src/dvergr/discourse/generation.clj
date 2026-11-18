@@ -69,7 +69,7 @@
     (->GenerationHandle nil nil done (constantly nil))))
 
 (defn future-handle
-  "Run `f` as host work (`dvergr.runtime.host/blocking`, the offload effect)
+  "Run `f` as host work (`dvergr.runtime.host/cancellable`, an `await-op`)
    of a task: from a body the task is the caller's child, from the host it is
    created in world `w`'s root scope. Either way it is owned (O1): cancelling
    its owner cancels it. Result is bridged into :done. :cancel! cancels the
@@ -83,7 +83,9 @@
         t (binding [v2/*world* w]
             (v2/task
              (try
-               (v2/deliver! done (host/blocking (f)))
+               ;; cancellable: a provider stream or subprocess registers
+               ;; its close with host/on-cancel! (K4)
+               (v2/deliver! done (host/cancellable (f)))
                (catch Throwable t
                  (when-not (v2/cancelled? t)
                    (tel/log! {:level :warn :id ::future-handle-error

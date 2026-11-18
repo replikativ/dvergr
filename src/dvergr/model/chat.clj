@@ -3,7 +3,8 @@
 
    This is the main entry point for sending chat requests to any provider.
    Uses the provider abstraction to handle provider-specific details."
-  (:require [dvergr.model.provider :as p]
+  (:require [dvergr.runtime.host :as host]
+            [dvergr.model.provider :as p]
             [dvergr.model.gateway :as gateway]
             [dvergr.model.providers :as providers]
             [dvergr.model.registry :as registry]
@@ -209,6 +210,10 @@
         stalled (atom false)
         ^java.io.InputStream raw (:body response)
         reader (BufferedReader. (io/reader (watched-stream raw last-read)))
+        ;; a cancelled call (its task cancelled, K1) closes the response body:
+        ;; a read blocked on it fails at once (K4). Not the reader: a blocked
+        ;; readLine holds its lock.
+        _ (host/on-cancel! #(try (.close raw) (catch Exception _ nil)))
         idle-ms (long *stream-idle-ms*)
         check (.scheduleWithFixedDelay
                ^java.util.concurrent.ScheduledExecutorService @watchdog

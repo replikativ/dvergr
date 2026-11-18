@@ -19,7 +19,8 @@
    `configure!` pins the CLI binary and appends an optional note to every
    system prompt (the CLI injects host context -- the account email and the
    current date -- that cannot be switched off)."
-  (:require [dvergr.runtime.threads :as threads]
+  (:require [dvergr.runtime.host :as host]
+            [dvergr.runtime.threads :as threads]
             [dvergr.model.provider :as p]
             [dvergr.model.quirks :as quirks]
             [dvergr.model.subscription :as subscription]
@@ -833,6 +834,9 @@
                 (tel/log! {:level :warn :id :claude-code/cancel-monitor-error
                            :data {:error (.getMessage e)}}
                           "Claude Code cancellation monitor failed")))))]
+    ;; a cancelled call (its task cancelled, K1) kills the subprocess; the
+    ;; call returns, and its task joins, once the CLI has exited (K4)
+    (host/on-cancel! #(do (reset! cancelled? true) (terminate-process! process)))
     (try
       (stage! :watchdog-armed {:stall-timeout-ms stall-ms})
       ;; Check once synchronously so an already-cancelled request cannot feed

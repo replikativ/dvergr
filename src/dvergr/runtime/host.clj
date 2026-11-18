@@ -20,6 +20,41 @@
   [& body]
   `(v2/offload (bound-fn* (fn [] ~@body))))
 
+(defn cancellable*
+  "The op of `cancellable`: runs `f` on the world's executor as an `await-op`
+   start and settles with its value. On cancel the op's thread is interrupted
+   (only while `f` runs) and the hooks registered with `on-cancel!` run; the
+   op settles, and the task joins, once `f` has returned (K3)."
+  [f]
+  (fn [resolve reject]
+    (let [t (Thread/currentThread)
+          gate (Object.)
+          live (volatile! true)]
+      (v2/on-cancel! #(locking gate (when @live (.interrupt t))))
+      (try (resolve (f))
+           (catch Throwable e (reject e))
+           (finally
+             (locking gate (vreset! live false))
+             ;; an interrupt that raced the end must not reach the next job
+             ;; of this executor thread
+             (Thread/interrupted))))))
+
+(defmacro cancellable
+  "Run `body` as host work of the enclosing task through `v2/await-op` and
+   return its value: like `blocking`, but code inside it can register what
+   stops it on cancel (`on-cancel!`: close a stream, kill a subprocess), for
+   host work an interrupt does not reach (K4). Lexical inside the body."
+  [& body]
+  `(v2/await-op (cancellable* (fn [] ~@body))))
+
+(defn on-cancel!
+  "Inside `cancellable` host work: run `(f)` once if that work is cancelled
+   (at once if it already is), before its join. Elsewhere a no-op. Returns
+   nil."
+  [f]
+  (when v2/*op-ctl* (v2/on-cancel! f))
+  nil)
+
 (defonce ^:private ^java.util.concurrent.ExecutorService settler
   ;; Host bookkeeping that follows a join (a Run's durable end, a job's
   ;; cleanup stages, a preparation's cleanups). An `on-joined` callback runs on
