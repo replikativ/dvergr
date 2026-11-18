@@ -35,7 +35,7 @@
              (discourse/close-room! room))))))
 
 (defn- admission [room]
-  (v2/get-in-world (:ctx room) (#'run/admission-path (:id room))))
+  (run/admission room))
 
 (defn- await-uninterruptibly! [^CountDownLatch gate interrupted]
   (loop []

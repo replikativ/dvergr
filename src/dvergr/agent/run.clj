@@ -159,14 +159,29 @@
     (swap! subscribers dissoc key))
   nil)
 
-(defn- admission-path [room-id]
-  [:dvergr/run-admissions room-id])
+;; Run admission of each room, by the room's world: world -> {room-id
+;; :open|:closed}. A host record, not world state (spec Q6): a fork does not
+;; copy it, and closing admission never writes into a (possibly released)
+;; world. Worlds compare by identity; weakly held, an entry goes with its
+;; world.
+(defonce ^:private ^java.util.Map admissions
+  (java.util.Collections/synchronizedMap (java.util.WeakHashMap.)))
+
+(defn- set-admission! [w room-id state]
+  (locking admissions
+    (.put admissions w (assoc (.get admissions w) room-id state)))
+  nil)
+
+(defn admission
+  "Run admission of `room` (`:open`, `:closed`, or nil before it was set)."
+  [room]
+  (get (.get admissions (:ctx room)) (:id room)))
 
 (defn open-room-admission!
   "Open Run admission for a newly constructed Room in its world."
   [room-id execution-ctx]
   (with-room-exclusive room-id
-    (v2/assoc-in-world! execution-ctx (admission-path room-id) :open))
+    (set-admission! execution-ctx room-id :open))
   nil)
 
 (defn initialize-unpublished-room-admission!
@@ -180,7 +195,7 @@
     (throw (ex-info "Cannot initialize admission for a Room with active Runs"
                     {:type ::room-already-active
                      :room-id room-id})))
-  (v2/assoc-in-world! execution-ctx (admission-path room-id) :open)
+  (set-admission! execution-ctx room-id :open)
   nil)
 
 (defn close-room-admission!
@@ -189,7 +204,7 @@
   [room]
   (let [room-id (:id room)]
     (with-room-exclusive room-id
-      (v2/assoc-in-world! (:ctx room) (admission-path room-id) :closed)
+      (set-admission! (:ctx room) room-id :closed)
       (->> (vals @active)
            (keep (fn [entry]
                    (when (= room-id (get-in entry [:run :run/room]))
@@ -206,7 +221,7 @@
   [room install-fence!]
   (let [room-id (:id room)]
     (with-room-exclusive room-id
-      (v2/assoc-in-world! (:ctx room) (admission-path room-id) :closed)
+      (set-admission! (:ctx room) room-id :closed)
       (let [entries (->> (vals @active)
                          (filter #(= room-id (get-in % [:run :run/room]))))
             admitted (into #{} (map #(get-in % [:run :run/id])) entries)
@@ -224,7 +239,7 @@
   [room recover-fence!]
   (with-room-exclusive (:id room)
     (when (recover-fence!)
-      (v2/assoc-in-world! (:ctx room) (admission-path (:id room)) :open)
+      (set-admission! (:ctx room) (:id room) :open)
       true)))
 
 ;; Child admissions belong to this existing Run registry. Their semantic
@@ -516,9 +531,7 @@
                      :store (:store room)
                      :store-room-id (store/conversation-id room)}]
      (call-with-run-lock (:run/room run) (:run/id run) (fn []
-                                                         (when (and (:ctx room)
-                                                                    (= :closed
-                                                                       (v2/get-in-world (:ctx room) (admission-path (:id room)))))
+                                                         (when (and (:ctx room) (= :closed (admission room)))
                                                            (throw (ex-info "Run admission is closed for Room teardown"
                                                                            {:type ::room-admission-closed
                                                                             :run/id (:run/id run)
