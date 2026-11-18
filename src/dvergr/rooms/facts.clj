@@ -15,25 +15,26 @@
    room's world: created when the room registers, gone when the room closes.
    The store's listener (host code, on the committing thread) bumps it with
    `send-world!`."
-  (:require [dvergr.runtime.threads :as threads]
-            [dvergr.room.registry :as rreg]
+  (:require [dvergr.room.registry :as rreg]
             [dvergr.room.store :as store]
             [dvergr.runtime.room-scope :as room-scope]
             [org.replikativ.spindel.v2.core :as v2]
             [dvergr.runtime.host :as host]
+            [org.replikativ.spindel.incremental.interval :as iv]
             [taoensso.telemere :as tel]))
 
 ;; room-id -> {:incarnation uuid :signal handle :store store :key listener-key
-;;             :watchers {key {:running? atom :unobserve fn}}}
+;;             :watchers {key watcher-task}}
 ;; One record per Room incarnation (a replacement gets its own), dropped when
 ;; the incarnation's scope ends (`room-scope/on-end!`) or the room unregisters.
 (defonce ^:private feeds (atom {}))
 
 (defn- feed-key [room] [::facts (:id room) (:incarnation room)])
 
-(defn- stop-watcher! [{:keys [running? unobserve]}]
-  (reset! running? false)
-  (try (unobserve) (catch Throwable _ nil)))
+(defn- stop-watcher!
+  "Cancel a watcher's task (K1); a closed room's world has joined it."
+  [task]
+  (try (v2/cancel-task! task) (catch Throwable _ nil)))
 
 (defn- stop-feed!
   "Stop a feed record: its watchers and its store listener."
@@ -97,46 +98,44 @@
        (v2/track signal)
        (host/blocking (f room))))))
 
+(defn- next-version
+  "A computation of `signal`'s version once it is past `seen` (it re-runs on
+   every bump until then)."
+  [signal seen never]
+  (v2/spin
+   (let [version (:version (iv/get-new (v2/track signal)))]
+     (if (> version seen) version (v2/await never)))))
+
 (defn watch!
   "Call `(f)` after durable changes of `room`, at most every `min-interval-ms`
    (a change inside the interval is reported at its end, so the last one is
    never lost). For consumers outside the room's world: MCP notifications,
-   relays (a host `observe!` of the feed). `unwatch!` with `key` stops it.
+   relays. The watcher is a task in the room's scope (O1): `(f)` is its host
+   work, `unwatch!` with `key` cancels it, and the room's close joins it.
    Watching again under a `key` that is still watched starts a second watcher
    and leaves the first running (only the new one can be unwatched): unwatch
-   first."
+   first. Host only."
   [room key f & {:keys [min-interval-ms] :or {min-interval-ms 250}}]
   (when-let [signal (facts-signal room)]
-    (let [running? (atom true)
-          pending? (atom false)
-          last-at (atom 0)
-          subscribed-at (atom nil)
-          fire! (fn fire! []
-                  (when @running?
-                    (let [wait (- (+ @last-at min-interval-ms) (System/currentTimeMillis))]
-                      (if (pos? wait)
-                        (when (compare-and-set! pending? false true)
-                          (threads/future (Thread/sleep wait)
-                                          (reset! pending? false)
-                                          (fire!)))
-                        (do (reset! last-at (System/currentTimeMillis))
-                            ;; Off the world's callback: a slow consumer must not hold it.
-                            (threads/future
-                              (try (f)
-                                   (catch Throwable t
-                                     (tel/log! {:level :warn :id ::watcher-failed
-                                                :data {:room (:id room) :error (ex-message t)}}
-                                               "Room facts watcher failed")))))))))
-          unobserve (v2/observe! signal
-                                 (fn [v err?]
-                                   (when-not err?
-                                     (let [version (:version v)]
-                                       ;; The first delivery is the subscription itself, not a change.
-                                       (if (nil? @subscribed-at)
-                                         (reset! subscribed-at version)
-                                         (when (> version @subscribed-at) (fire!)))))))]
+    (let [w (:ctx room)
+          ;; changes after the watch starts are reported, not the current state
+          subscribed (:version (v2/value signal))
+          never (v2/deferred w)
+          task (room-scope/spawn!
+                w (:scope room)
+                #(v2/task
+                  (loop [seen subscribed]
+                    (let [version (v2/await (next-version signal seen never))]
+                      (try (host/blocking (f))
+                           (catch Throwable t
+                             (when (v2/cancelled? t) (throw t))
+                             (tel/log! {:level :warn :id ::watcher-failed
+                                        :data {:room (:id room) :error (ex-message t)}}
+                                       "Room facts watcher failed")))
+                      (v2/sleep min-interval-ms)
+                      (recur version)))))]
       (swap! feeds #(if (= (:incarnation room) (get-in % [(:id room) :incarnation]))
-                      (assoc-in % [(:id room) :watchers key] {:running? running? :unobserve unobserve})
+                      (assoc-in % [(:id room) :watchers key] task)
                       %))
       key)))
 

@@ -16,8 +16,10 @@
                                     ;      :last-active-str \"5m ago\"
                                     ;      :summary \"Sweep stored 1 signal...\"}
      (stats/refresh-all!)           ; force-refresh all agents"
-  (:require [dvergr.runtime.threads :as threads]
-            [datahike.api :as dh]
+  (:require [datahike.api :as dh]
+            [dvergr.runtime.control :as control]
+            [dvergr.runtime.host :as host]
+            [org.replikativ.spindel.v2.core :as v2]
             [dvergr.tools.llm-call :as llm]
             [dvergr.model.registry :as model-registry]
             [dvergr.actors :as actors]
@@ -167,10 +169,22 @@
                  :data {:agent-id agent-id :error (.getMessage e)}}
                 "Stats cost refresh failed"))))
 
-(defn- refresh-summary-async!
-  "Fire a background thread to update the LLM status summary for agent-id."
+(defn- refresh-async!
+  "Run `(f)` as host work of a task in the daemon's control world (O1, Q5):
+   its stop joins it. Without a running daemon nothing is refreshed in the
+   background (the cached stats are served)."
+  [f]
+  (when-let [c (control/current)]
+    (try (binding [v2/*world* (:world c)]
+           (v2/task (host/blocking (f))))
+         ;; a stopping daemon's world refuses new work
+         (catch Throwable _ nil)))
+  nil)
+
+(defn- refresh-summary!
+  "Update the LLM status summary for agent-id."
   [agent-id]
-  (threads/future
+  (do
     (try
       (do
         (when-let [content (query-recent-content agent-id)]
@@ -216,9 +230,9 @@
                            (> (- now (or (:summary-refreshed-at cached) 0))
                               summary-ttl-ms))]
     (when cost-stale?
-      (threads/future (refresh-cost! agent-id)))
+      (refresh-async! #(refresh-cost! agent-id)))
     (when summary-stale?
-      (refresh-summary-async! agent-id))
+      (refresh-async! #(refresh-summary! agent-id)))
     (or cached {:cost-dollars nil :last-active nil :last-active-str nil :summary nil})))
 
 (defn refresh-all!
@@ -227,4 +241,4 @@
   []
   (doseq [agent-id (actors/online-ids)]
     (refresh-cost! agent-id)
-    (refresh-summary-async! agent-id)))
+    (refresh-async! #(refresh-summary! agent-id))))
