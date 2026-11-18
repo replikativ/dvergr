@@ -32,7 +32,6 @@
             [clojure.string :as str]
             [org.replikativ.spindel.engine.core :as ec]
             [org.replikativ.spindel.engine.impl.delayed :as delayed]
-            [org.replikativ.spindel.spin.core :as spin-core]
             [org.replikativ.spindel.v2.core :as v2]
             [org.replikativ.spindel.v2.combinators :as vc]
             [org.replikativ.spindel.yggdrasil :as ygg]
@@ -561,16 +560,14 @@
    nil))
 
 (defn spin-cancellation?
-  "True when `t` is (or is caused by) Spindel cancelling a run: a handler
-   cancelled from outside, e.g. because its participant left, or work refused
-   because its room's world was released (the room closed)."
+  "True when `t` is (or is caused by) the engine stopping a run: a task
+   cancelled by its owner (K1: a participant that left, a cancelled Run, a
+   closing room) or work refused because its world was released."
   [t]
   (loop [error t]
     (when error
       (or (v2/cancelled? error)
           (:spindel/released (ex-data error))
-          (= spin-core/spin-cancelled (:type (ex-data error)))
-          (contains? #{"Spin cancelled" "Spin cancelled by user"} (ex-message error))
           (recur (ex-cause error))))))
 
 (defn- emit-reply!
@@ -1322,11 +1319,18 @@
       (:scope room) (room-scope/close! (:scope room) (remaining))
       (world-owner? room) (v2/await-complete (:ctx room) (remaining) false))
     (preparation/join-room! room (remaining))
-    (loop []
-      (let [open (open-obligations room admitted-runs)]
-        (cond (empty? open) nil
-              (zero? (remaining)) open
-              :else (do (Thread/sleep 10) (recur)))))))
+    ;; the admitted Runs end once their work joined (R9): wait on the Run
+    ;; lifecycle for the last of them, not a poll
+    (let [admitted (set admitted-runs)
+          ended (promise)
+          key (Object.)]
+      (when (seq admitted)
+        (agent-run/watch-runs!
+         key (fn [_] (when (empty? (set/intersection admitted (into #{} (map :run/id) (agent-run/active-runs (:id room)))))
+                       (deliver ended true))))
+        (try (deref ended (remaining) nil)
+             (finally (agent-run/unwatch-runs! key)))))
+    (not-empty (open-obligations room admitted-runs))))
 
 (defn close-room!
   "Close `room`: everything it ran stops and is joined, then it leaves the

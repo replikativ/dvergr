@@ -4,9 +4,12 @@
    `(llm-agent {…})` returns a Participant whose `on-message` handler (a v2
    task in the room's world) runs one or more LLM turns via
    `dvergr.chat.agent/run-agent-turn!`. The blocking LLM call is bridged in
-   via a Clojure future that delivers to a v2 deferred; other host work
-   (store writes, chat-ctx reads, Room posts) runs off the world through
-   `v2/blocking` — the participant's task remains non-blocking. Tools, accounting, and compaction flow through
+   as host work of a child task (`dvergr.discourse.generation/future-handle`);
+   other host work (store writes, chat-ctx reads, Room posts) runs off the
+   world through `dvergr.runtime.host/blocking` (the offload effect) — the
+   participant's task remains non-blocking. A turn is a task owning its Run
+   (`turn-task`): cancelling the Run, a cancel directive, the agent leaving or
+   the room closing cancels it, and the Run ends once it has joined. Tools, accounting, and compaction flow through
    `dvergr.chat.context` and `dvergr.tools` unchanged.
 
    Usage:
@@ -40,8 +43,7 @@
    Conversation state is per-participant (one chat-ctx per agent instance).
    On fork-room, the agent is re-created fresh (no history carryover; this
    matches ToM probe semantics). Future: snapshot-based history carryover."
-  (:require [dvergr.runtime.threads :as threads]
-            [clojure.string :as str]
+  (:require [clojure.string :as str]
             [org.replikativ.spindel.engine.core :as ec]
             [org.replikativ.spindel.v2.core :as v2]
             [dvergr.runtime.host :as host]
@@ -53,7 +55,6 @@
             [dvergr.chat.agent :as ca]
             [dvergr.chat.outcome :as turn-outcome]
             [dvergr.agent.run :as run]
-            [dvergr.agent.program :as program]
             [dvergr.agent.turn :as turn]
             [dvergr.agent.room-context :as room-context]
             [dvergr.sandbox.extensions :as extensions]
@@ -91,41 +92,57 @@
       spec)))
 
 (defn- prepare-participant
-  "One owned native preparation, admitted before dispatch and awaited reactively.
-   The preparation scope is `dvergr.agent.program`'s (port step 4): its
-   result and completion are awaited here as v2 handles."
-  [participant execution-ctx construct publish]
-  (v2/task
-   (let [scope (program/preparation-scope execution-ctx)
-         consumed? (atom false)
-         room (:room participant)
-         lease (when room
-                 (host/blocking
-                  (preparation/admit!
-                   room participant
-                   {:cancel! #(program/cancel-preparation! scope)
-                    :join! #(program/await-preparation! scope %)
-                    :admission-ready? #(and @consumed? (program/preparation-admission-ready? scope))
-                    :finished? #(program/preparation-finished? scope)})))]
-     (let [result
-           (try
-             (let [worker (host/blocking (program/start-preparation!
-                                 scope #(construct lease (partial program/register-preparation-cleanup! scope))))
-                   prepared (v2/await (program/preparation-result worker))
-                   result (host/blocking
-                           (if lease
-                             (preparation/with-current!
-                               lease #(program/with-preparation-decision! scope (fn [] (publish prepared))))
-                             (program/with-preparation-decision! scope #(publish prepared))))]
-               (reset! consumed? true)
-               result)
-             (catch Throwable error
-               (program/cancel-preparation! scope)
-               (throw error))
-             (finally
-               (program/complete-preparation! scope)))]
-       (v2/await (program/preparation-completion scope))
-       result))))
+  "One owned preparation of `participant`'s working context: a task (a child
+   of the handler that creates it) whose host work constructs the context
+   (`construct`, given the Room lease and a cleanup registrar) and publishes
+   it (`publish`). The Room lease is the room's handle on it: cancelling the
+   lease cancels the task (K1), joining it waits for the task's join and then
+   for the registered cleanups, which run on the host after the join (K3) in
+   reverse order. A room-less participant has no lease."
+  [participant construct publish]
+  (let [room (:room participant)
+        lease-d (v2/deferred (v2/current-world))
+        cleanups (atom ())
+        published (promise)
+        finished (promise)
+        prepared (v2/task
+                  (let [lease (v2/await lease-d)]
+                    (host/blocking
+                     (let [value (construct lease (fn [f] (swap! cleanups conj f) nil))]
+                       (try (if lease
+                              (preparation/with-current! lease #(publish value))
+                              (publish value))
+                            (finally (deliver published true)))))))
+        run-cleanups! (fn []
+                        (try
+                          (doseq [f @cleanups]
+                            (try (f)
+                                 (catch Throwable t
+                                   (tel/log! {:level :warn :id ::preparation-cleanup-failed
+                                              :data {:participant (:id participant) :error (ex-message t)}}
+                                             "Participant preparation cleanup failed"))))
+                          (finally (deliver finished true))))]
+    (host/after-join! prepared run-cleanups!)
+    (v2/task
+     (let [lease (when room
+                   (try
+                     (host/blocking
+                      (preparation/admit!
+                       room participant
+                       {:cancel! #(v2/cancel-task! prepared)
+                        :join! (fn [timeout-ms]
+                                 (when-not (true? (deref finished timeout-ms nil))
+                                   (throw (ex-info "Participant preparation has not physically exited"
+                                                   {:type ::preparation-not-joined}))))
+                        ;; the next preparation of the participant may start
+                        ;; once this one published (its cleanups may follow)
+                        :admission-ready? #(or (realized? published) (realized? finished))
+                        :finished? #(realized? finished)}))
+                     (catch Throwable t
+                       (v2/cancel-task! prepared)
+                       (throw t))))]
+       (v2/deliver! lease-d lease)
+       (v2/await prepared)))))
 
 (defn- turn-runtime
   [room chat-ctx configured-tool-ctx configured-tools spec actor db-conn interpreter]
@@ -394,9 +411,11 @@
 
 (defn- final-reply!
   "Host side of a turn's end: surface a failed or silent turn as a
-   non-triggering row, else the reply spec (carrying the Run's obligation)."
-  [{:keys [room agent msg run-id chat-ctx errored cancelled? policy-cancelled?
-           wait-reason pre-turn-last-asst finish-after-reply? obligation]}]
+   non-triggering row, else the reply spec (carrying the Run's obligation).
+   Returns `{:reply spec}` or `{:outcome [status opts]}`: how the turn's Run
+   ends when no reply carries its obligation."
+  [{:keys [room agent msg run-id chat-ctx errored stopped?
+           wait-reason pre-turn-last-asst obligation]}]
   ;; A FAILED turn produced no new reply — surface it as a NON-triggering
   ;; :_activity row and DON'T fall through to re-post the STALE last reply
   ;; (which the room's other agents answer, looping — the "repeating" bug).
@@ -406,16 +425,15 @@
   ;; generation). The last assistant message is then the store-SEEDED prior
   ;; reply; posting it is the repeating bug. Surface it instead. A deliberate
   ;; cancel stays quiet.
-  (when (and (not @errored) (not @cancelled?)
-             (not @policy-cancelled?)
+  (when (and (not @errored) (not stopped?)
              (not @wait-reason)
-             (not (run/cancel-requested? run-id))
              (not= :cancelled (cc/get-status chat-ctx))
              (= pre-turn-last-asst (last-assistant-message chat-ctx)))
     (let [error "turn ended without producing a reply — likely a provider/model resolution failure"]
       (reset! errored error)
       (turn/post-turn-error! room agent error run-id msg)))
-  (when-let [last-asst (when-not @errored
+  (or
+   (when-let [last-asst (when-not @errored
                          (let [la (last-assistant-message chat-ctx)]
                            (when (not= la pre-turn-last-asst) la)))]
     (when-let [reply (assistant-text last-asst)]
@@ -441,209 +459,35 @@
               (cond-> {:to (:from msg) :content reply
                        :metadata {:run-id run-id}}
                 (seq reasoning) (assoc-in [:metadata :reasoning] reasoning))]
-          (if-not run-id
-            reply-spec
-            (do
-              ;; The outer participant owns Room emission. Completion is
-              ;; acknowledged only after its durability-first post succeeds,
-              ;; or when the reply is dropped on its way there.
-              (reset! finish-after-reply? true)
-              (d/carry-obligation reply-spec obligation))))))))
+          ;; The outer participant owns Room emission. Completion is
+          ;; acknowledged only after its durability-first post succeeds,
+          ;; or when the reply is dropped on its way there.
+          {:reply (cond-> reply-spec run-id (d/carry-obligation obligation))}))))
+   {:outcome (cond
+               (or stopped? (= :cancelled (cc/get-status chat-ctx)))
+               [:cancelled {:reason :cancel-requested}]
+               @errored [:failed {:reason (or (turn-outcome/error-stop-reason @errored) :error)
+                                  :error @errored}]
+               @wait-reason [:waiting {:reason @wait-reason}]
+               :else [:completed {}])}))
 
-(defn llm-agent
-  "Construct a discourse Participant backed by an LLM.
-
-   :id          — keyword participant id (required)
-   :spec        — {:provider :model :system-prompt} (required)
-   :tools       — a `dvergr.tools` profile keyword (:dev-toolbelt,
-                  :knowledge-worker), a set/vector of tool names, OR a map of
-                  name → tool-def (pre-wrapped). Default: :dev-toolbelt
-                  (`minimal-coding-tools`). Pass `#{}` for a no-tools agent.
-   :sandbox     — the sandbox extensions its clojure_eval gets, a set of
-                  `dvergr.sandbox.extensions` ids (e.g. #{:foerster/inference});
-                  an unknown id fails here. Applies to the contexts llm-agent
-                  builds, not to a caller's :chat-ctx/:participant-context.
-   :db-conn     — datahike connection for chat persistence (optional)
-   :budget      — {:dollars n} (default {:dollars 1.0}). When it runs out the
-                  turn ends and the process is marked :awaiting-decision; a
-                  human raises the budget and the next message resumes it.
-   :compaction  — {:auto? bool :model str} (default {:auto? true})
-   :chat-ctx    — pre-built ChatContext (optional). When provided, llm-agent
-                  uses it as-is (no fresh creation, no system-prompt seeding).
-                  Use this when the caller needs richer setup — replayed
-                  history, custom SCI bindings, owner-specific persistence.
-   :tool-ctx    — pre-built tool execution context (optional). Default is
-                  `(tools/make-context {:db-conn :chat-ctx})`. Override
-                  when SCI sandbox, KB write namespaces, or pre-wrapped
-                  tools are needed.
-   :run-turn-fn — (fn [chat-ctx opts] → :complete | :continue | :error,
-                  or the closed `dvergr.chat.outcome` stopped outcome)
-                  Override for testing or to inject per-turn behaviour
-                  (e.g. usage logging). Default calls
-                  `dvergr.chat.agent/run-agent-turn!`.
-   :on-reply    — (fn [reply-content] → {:content str :notes [str…]}) optional
-                  embedder hook threaded to `run-agent-turn!` — rewrites the
-                  agent's outbound reply (e.g. resolve references) and returns
-                  system notes injected into the chat-ctx for the next turn.
-   :attention-policy — (fn [{:active-message :incoming-message :participant
-                             :room}] → AttentionDecision).
-                  Defaults to same-thread steer and different-thread queue.
-                  Legacy :steer/:queue/:observe returns remain accepted.
-                  Override to distinguish human correction from peer chatter
-                  using the deployment's authoritative actor identity. See
-                  dvergr.discourse.attention.
-   :ctx         — discourse room's execution context
-                  (default: `*execution-context*`)"
-  [{:keys [id spec tools sandbox db-conn budget compaction
-           chat-ctx participant-context tool-ctx run-turn-fn ctx room-safe? on-reply
-           attention-policy]
-    :or   {budget      {:dollars 1.0}
-           compaction  {:auto? true :strategy :sync-before-turn}
-           run-turn-fn default-run-turn
-           attention-policy default-attention-policy
-           room-safe?  true
-           ;; Sane default toolbelt instead of the bare `#{:clojure_eval}` poverty
-           ;; trap — file ops + jailed shell + clojure_eval (web/data/knowledge via
-           ;; the SCI sandbox). Override with a `dvergr.tools` profile keyword
-           ;; (:dev-toolbelt / :knowledge-worker) or an explicit tool set.
-           tools       tools/minimal-coding-tools}}]
-  {:pre [(keyword? id) (map? spec)]}
-  (let [ctx       (or ctx ec/*execution-context*)
-        sandbox   (some-> sandbox extensions/checked-ids)
-        ;; Room-less FALLBACK working ctx (sidecar / tests). When the
-        ;; agent is joined to a ROOM, the per-[room,agent] room-context ctx is
-        ;; used instead — seeded from the room store and admitted by attention,
-        ;; stable id (budget + persistence across restart/fork) — resolved per
-        ;; turn in on-message. Priority: :participant-context > :chat-ctx > fresh.
-        ;; :with-sci? true so a room-less agent's clojure_eval has a sandbox.
-        fallback-chat-ctx
-        (delay
-          (or (when participant-context
-                (pctx/->chat-context participant-context))
-              chat-ctx
-              (let [c (turn/new-working-ctx
-                       {:execution-ctx  ctx
-                        :agent-id       id
-                        :title          (str "agent " (name id))
-                        :budget-dollars (:dollars budget 1.0)
-                        :db-conn        db-conn
-                        :sandbox-extensions sandbox})]
-                (when-let [sp (:system-prompt spec)]
-                  (cc/add-message! c {:role :system :content sp}))
-                c)))
-        compaction-strategy (:strategy compaction :sync-before-turn)
-        ;; In race mode, disable run-turn-fn's internal sync compaction — we
-        ;; drive it from the agent's spin-race below.
-        race-compaction?    (= :race-with-turn compaction-strategy)]
-    (let [;; Mutable state controlled by directives (message-channel).
-          cancelled?   (atom false)             ; flip on :directive/cancel
-          spec-atom    (atom spec)              ; swap on :directive/switch-model
-          ;; Race-arm state: at most one in-flight compaction handle.
-          compaction-h (atom nil)
-          participant
-          (d/participant
-           {:id  id
-            :ctx ctx
-            :on-message
-            (fn [p msg]
-              (v2/task
-               (let [room     (:room p)        ; the Room this participant is joined to
-                     turn-ctx (if room (:ctx room) ctx)  ; run the turn in the ROOM's world
-                   ;; Per-[room,agent] working chat-ctx (design D): seeded from the
-                   ;; room store, updated by explicit attention admission, stable id (budget +
-                   ;; persistence across restart/fork). Room-less → the fallback ctx.
-                   ;; Directives AND the turn loop share this resolved chat-ctx.
-                     runtime
-                     (v2/await
-                      (prepare-participant
-                       p turn-ctx
-                       (fn [lease own-cleanup!]
-                         (let [stage (when room
-                                       (room-context/stage-ctx!
-                                        room id {:system-prompt (:system-prompt spec)
-                                                 :budget-dollars (:dollars budget 1.0)
-                                                 :sandbox (or sandbox #{})}
-                                        lease own-cleanup!))
-                               chat-ctx (if stage (get-in stage [:entry :chat-ctx]) @fallback-chat-ctx)]
-                           (model-registry/ensure-models-loaded!)
-                           (assoc (turn-runtime room chat-ctx tool-ctx tools spec id db-conn (:interpreter stage))
-                                  :stage stage)))
-                       (fn [{:keys [stage] :as runtime}]
-                         (when stage (room-context/publish-staged! stage))
-                         runtime)))
-                     chat-ctx (:chat-ctx runtime)]
-                 (case (:type msg)
-
-               ;; --- directive: extend the dollar budget ---
-               ;; Bumps :total on the chat-ctx budget signal.
-                   :directive/raise-budget
-                   (do (host/blocking (apply-raise-budget! chat-ctx msg)) nil)
-
-               ;; --- directive: hard cancel current + future generations ---
-                   :directive/cancel
-                   (do (reset! cancelled? true) nil)
-
-               ;; --- directive: swap the model (or provider) live ---
-                   :directive/switch-model
-                   (do (swap! spec-atom merge (:payload msg)) nil)
-
-               ;; --- directive: inject a system message into chat-ctx ---
-                   :directive/system-message
-                   (do (host/blocking (apply-system-message! chat-ctx msg)) nil)
-
-               ;; --- probe: read-only inspection of memory ---
-                   :probe/memory
-                   (host/blocking (probe-memory-reply chat-ctx msg))
-
-               ;; --- default: user/agent content → run generation ---
+(defn- turn-task
+  "One execution of `id`'s turn for `msg`: a task (the handler's child) that
+   runs the provider/tool loop, with every provider call a child task of its
+   own (K4), and returns the reply spec (carrying the Run's obligation) or nil.
+   The Run's work is this task (`run/own!`): cancelling the Run cancels it,
+   and its end is written once it joined (R7, R9). Without a reply the task
+   settles its Run itself (`run/settle!`)."
+  [{:keys [p room id msg run-id obligation chat-ctx runtime turn-ctx spec-atom
+           compaction-opts race-compaction? run-turn-fn tools on-reply attention-policy]}]
+  (v2/task
+   (let [compaction (atom nil)]
                    (let [posted   (atom (host/blocking (turn/tool-activity-count chat-ctx)))
                          pending-safe-inclusions (atom [])
                          pending-quiescent-inclusions (atom [])
                      ;; Normalize once: name→tool-def map (also the execute-side
                      ;; authoritative allowlist below).
-                         tool-map (:tool-map runtime)
                          tool-ctx (:tool-ctx runtime)
-                         run-ref           (when room (host/blocking (run/start! room id msg chat-ctx)))
-                         run-id            (:run/id run-ref)
-                         ;; This handler's run was cancelled (the participant
-                         ;; left): the in-flight call stops at its next poll.
-                         abandoned?        (atom false)
-                         ;; The turn's native calls. An abandoned turn finishes
-                         ;; its Run once its in-flight call has returned, so
-                         ;; Room teardown never closes a context a call still
-                         ;; uses.
-                         calls             (gen/call-fence)
-                         abandon!
-                         (fn []
-                           (reset! abandoned? true)
-                           (run/cancel-run! run-id)
-                           (gen/abandon-fence!
-                            calls
-                            #(run/finish-durably! run-id :cancelled
-                                                  {:reason :participant-left})))
-                         ;; The Run ends with the turn, however the turn ends.
-                         ;; The turn finishes it itself, or hands that to the
-                         ;; participant along with its reply: posted, failed to
-                         ;; post, dropped by a wrapper ([SKIP]), or abandoned
-                         ;; because the participant left mid-turn.
-                         obligation
-                         (when run-id
-                           (d/reply-obligation!
-                            p
-                            {:on-emitted (fn [_emitted] (run/finish-durably! run-id :completed))
-                             :on-failed (fn [error]
-                                          (run/finish-durably! run-id :failed
-                                                               {:reason :reply-emission-failed
-                                                                :error error}))
-                             :on-dropped
-                             (fn [reason error]
-                               (case reason
-                                 :abandoned (abandon!)
-                                 :handler-failed
-                                 (run/finish-durably! run-id :failed
-                                                      {:reason (or (turn-outcome/error-stop-reason error) :error)
-                                                       :error error})
-                                 (run/finish-durably! run-id :completed {:reason reason})))}))
                          ;; Convenience delegation tools still target the same
                          ;; Run interpreter. Give them the current structural
                          ;; parent and world instead of making them rediscover
@@ -658,11 +502,11 @@
                          turn-opts (host/blocking
                                     {:tools            tools
                                      :tool-ctx         tool-ctx
-                                ;; SSE-abort predicate (Esc-cancel flips status).
-                                     :cancel?          (turn/cancel?-fn
-                                                        chat-ctx turn-ctx
-                                                        #(or @abandoned?
-                                                             (run/cancel-requested? run-id)))
+                                ;; SSE-abort predicate: the arbiter's preemption flips
+                                ;; the chat status (a steer settles the call softly).
+                                ;; Cancelling the turn cancels its task instead (K1):
+                                ;; the call's host work is interrupted.
+                                     :cancel?          (turn/cancel?-fn chat-ctx turn-ctx)
                                 ;; TRANSIENT per-turn system note(s) — applied to
                                 ;; THIS call only, never persisted (run-agent-turn!
                                 ;; appends to the first system message): always the
@@ -674,17 +518,17 @@
                                                         (cond-> [(prompt/now-note)]
                                                           (and room (= :plan (commands/room-mode (:id room))))
                                                           (conj prompt/planning-mode-guideline)))
-                                     :auto-compact?    (and (:auto? compaction true)
+                                     :auto-compact?    (and (:auto? compaction-opts true)
                                                             (not race-compaction?))
-                                     :compaction-model (:model compaction)
+                                     :compaction-model (:model compaction-opts)
                                 ;; Product reference hook (see run-agent-turn!):
                                 ;; rewrites outbound refs in the reply + returns
                                 ;; system notes for unresolvable ones.
                                      :on-reply         on-reply})
+                         ;; how the turn ended: accumulated in this body, read at its end
                          errored           (atom nil)
                          wait-reason       (atom nil)
-                         policy-cancelled? (atom false)
-                         finish-after-reply? (atom false)
+                         stopped?          (atom false)   ; a cancel directive or the attention policy
                      ;; #38: the last assistant message BEFORE this invocation
                      ;; runs (the store-seeded prior reply, or nil) — the exit
                      ;; path uses it to tell a genuinely NEW reply from stale
@@ -779,22 +623,17 @@
                  ;; compaction is already in flight. The next turn picks up
                  ;; the compacted chat-ctx state once it lands.
                        (loop [turn 0]
-                         (if (or @cancelled? (host/blocking (run/cancel-requested? run-id)))
-                           nil
-                           (do
-                             (when race-compaction?
-                               (host/blocking
-                                (when (or (nil? @compaction-h)
-                                          (some-> ^java.util.concurrent.Future @compaction-h
-                                                  .isDone))
-                                  (when (compaction/should-compact? chat-ctx)
-                                    (reset! compaction-h
-                                            (threads/future
-                                              (try
-                                                (compaction/maybe-compact!
-                                                 chat-ctx
-                                                 :model (:model compaction))
-                                                (catch Throwable _ nil))))))))
+                         (do
+                             ;; the turn's own compaction: a child task, joined
+                             ;; with the turn
+                             (when (and race-compaction? (nil? @compaction)
+                                        (host/blocking (compaction/should-compact? chat-ctx)))
+                               (reset! compaction
+                                       (v2/task
+                                        (host/blocking
+                                         (try (compaction/maybe-compact!
+                                               chat-ctx :model (:model compaction-opts))
+                                              (catch Throwable _ nil))))))
                              (let [;; Admit one immutable spec snapshot for the
                                    ;; whole provider/tool step. A switch directive
                                    ;; changes `spec-atom`, settles this call, and
@@ -813,21 +652,18 @@
                                    (assoc tool-ctx :model-policy
                                           (select-keys admitted-spec
                                                        [:provider :model]))
+                                   ;; the provider call: host work of a child task (K4)
                                    h (gen/future-handle
                                       turn-ctx
-                                      #(gen/fenced-call
-                                        calls
-                                        (fn []
-                                          (run-turn-fn chat-ctx
-                                                       (assoc turn-opts
-                                                              :provider (:provider admitted-spec)
-                                                              :model (:model admitted-spec)
-                                                              :tool-ctx admitted-tool-ctx
-                                                              :turn-number turn
-                                                              :spec admitted-spec
-                                                              :tools tools
-                                                              :run-id run-id)))
-                                        :cancelled))
+                                      #(run-turn-fn chat-ctx
+                                                    (assoc turn-opts
+                                                           :provider (:provider admitted-spec)
+                                                           :model (:model admitted-spec)
+                                                           :tool-ctx admitted-tool-ctx
+                                                           :turn-number turn
+                                                           :spec admitted-spec
+                                                           :tools tools
+                                                           :run-id run-id)))
                                    decision
                                    (if-let [start @ahead]
                                    ;; Arbiter: reads the inbox ahead of the
@@ -917,7 +753,13 @@
                                ;; future-cancel — so history is coherent before
                                ;; the next step.
                                  (do
-                                   (host/blocking (cc/set-status! chat-ctx :cancelled))
+                                   (if (= :cancel (:tag decision))
+                                     ;; the turn ends: stop its call (K1); :done
+                                     ;; is delivered once the call joined
+                                     ((:cancel! h))
+                                     ;; a steer: the call settles softly (the
+                                     ;; :cancel? poll), keeping history coherent
+                                     (host/blocking (cc/set-status! chat-ctx :cancelled)))
                                    (v2/await (:done h))
                                    (host/blocking
                                     (cc/set-status! chat-ctx :active)
@@ -926,7 +768,7 @@
                                    ;; non-preempting includes before restarting.
                                     (drain-inclusions! pending-safe-inclusions))
                                    (case (:tag decision)
-                                     :cancel (do (reset! cancelled? true) nil)
+                                     :cancel (do (reset! stopped? true) nil)
                                      :switch (recur turn)
                                      :attention
                                      (let [{:keys [control plan decision-id]
@@ -941,11 +783,9 @@
                                        (case control
                                          :restart (recur (inc turn))
                                          :suspend (do (reset! wait-reason :attention-suspended) nil)
-                                         :cancel (do (reset! policy-cancelled? true) nil)))))
+                                         :cancel (do (reset! stopped? true) nil)))))
                                  (let [result (:result decision)]
                                    (cond
-                                     (or @cancelled? (host/blocking (run/cancel-requested? run-id))) nil
-
                                      (gen/error-result? result)
                                      (do (reset! errored (:dvergr.discourse.generation/error result)) nil)
 
@@ -980,52 +820,222 @@
                                              ;; next safe integration boundary,
                                              ;; not the end of the whole Run.
                                              (host/blocking (drain-inclusions! pending-safe-inclusions))
-                                             (recur (inc turn))))))))))
+                                             (recur (inc turn)))))))))
+                       ;; a compaction still in flight ends with the turn
+                       (when-let [c @compaction] (v2/await c))
 
                      ;; Resolve the final safe boundary, then quiescence. Keeping
                      ;; these queues distinct makes `:quiescent` strictly later
                      ;; than provider/tool continuation boundaries. Then the
                      ;; reply (host/blocking work: chat-ctx reads, error rows).
-                       (host/blocking
-                        (drain-inclusions! pending-safe-inclusions)
-                        (drain-inclusions! pending-quiescent-inclusions)
-                        (final-reply!
-                         {:room room :agent id :msg msg :run-id run-id :chat-ctx chat-ctx
-                          :errored errored :cancelled? cancelled? :policy-cancelled? policy-cancelled?
-                          :wait-reason wait-reason :pre-turn-last-asst pre-turn-last-asst
-                          :finish-after-reply? finish-after-reply? :obligation obligation}))
+                       (let [{:keys [reply outcome]}
+                             (host/blocking
+                              (drain-inclusions! pending-safe-inclusions)
+                              (drain-inclusions! pending-quiescent-inclusions)
+                              (final-reply!
+                               {:room room :agent id :msg msg :run-id run-id :chat-ctx chat-ctx
+                                :errored errored :stopped? @stopped?
+                                :wait-reason wait-reason :pre-turn-last-asst pre-turn-last-asst
+                                :obligation obligation}))]
+                         ;; No reply carries the obligation: the turn settles its
+                         ;; Run itself; the end is written once this task joined (R9).
+                         (when (and outcome run-id (d/release-obligation! p obligation))
+                           (apply run/settle! run-id outcome))
+                         (when (and reply run-id) (run/awaiting-reply! run-id))
+                         reply)
                        (catch Throwable t
-                         (if (d/spin-cancellation? t)
-                           (reset! abandoned? true)
-                           (reset! errored t))
-                         (throw t))
-                       (finally
-                         ;; Synchronous host work in the finally (an unwinding
-                         ;; run takes no effects): settle the Run.
-                         (when (and run-id (not @finish-after-reply?)
-                                    ;; false: the participant left mid-turn and
-                                    ;; abandoned the Run already
-                                    (d/release-obligation! p obligation))
-                           (let [cancelled-run? (or @cancelled?
-                                                    @abandoned?
-                                                    @policy-cancelled?
-                                                    (run/cancel-requested? run-id)
-                                                    (= :cancelled (cc/get-status chat-ctx)))
-                                 status (cond
-                                          cancelled-run? :cancelled
-                                          @errored :failed
-                                          @wait-reason :waiting
-                                          :else :completed)]
-                             (if @abandoned?
-                               (abandon!)
-                               (run/finish-durably! run-id status
-                                                    (cond-> {}
-                                                      (or cancelled-run? @errored @wait-reason)
-                                                      (assoc :reason (cond
-                                                                       cancelled-run? :cancel-requested
-                                                                       @errored (or (turn-outcome/error-stop-reason @errored) :error)
-                                                                       :else @wait-reason))
-                                                      @errored (assoc :error @errored)))))))))))))
+                         ;; A cancellation records nothing: the Run reads as
+                         ;; cancelled once this task joined. A failure is the
+                         ;; turn's outcome.
+                         (when-not (d/spin-cancellation? t)
+                           (when (and run-id (d/release-obligation! p obligation))
+                             (run/settle! run-id :failed
+                                          {:reason (or (turn-outcome/error-stop-reason t) :error)
+                                           :error t})))
+                         (throw t)))))))
+
+(defn llm-agent
+  "Construct a discourse Participant backed by an LLM.
+
+   :id          — keyword participant id (required)
+   :spec        — {:provider :model :system-prompt} (required)
+   :tools       — a `dvergr.tools` profile keyword (:dev-toolbelt,
+                  :knowledge-worker), a set/vector of tool names, OR a map of
+                  name → tool-def (pre-wrapped). Default: :dev-toolbelt
+                  (`minimal-coding-tools`). Pass `#{}` for a no-tools agent.
+   :sandbox     — the sandbox extensions its clojure_eval gets, a set of
+                  `dvergr.sandbox.extensions` ids (e.g. #{:foerster/inference});
+                  an unknown id fails here. Applies to the contexts llm-agent
+                  builds, not to a caller's :chat-ctx/:participant-context.
+   :db-conn     — datahike connection for chat persistence (optional)
+   :budget      — {:dollars n} (default {:dollars 1.0}). When it runs out the
+                  turn ends and the process is marked :awaiting-decision; a
+                  human raises the budget and the next message resumes it.
+   :compaction  — {:auto? bool :model str} (default {:auto? true})
+   :chat-ctx    — pre-built ChatContext (optional). When provided, llm-agent
+                  uses it as-is (no fresh creation, no system-prompt seeding).
+                  Use this when the caller needs richer setup — replayed
+                  history, custom SCI bindings, owner-specific persistence.
+   :tool-ctx    — pre-built tool execution context (optional). Default is
+                  `(tools/make-context {:db-conn :chat-ctx})`. Override
+                  when SCI sandbox, KB write namespaces, or pre-wrapped
+                  tools are needed.
+   :run-turn-fn — (fn [chat-ctx opts] → :complete | :continue | :error,
+                  or the closed `dvergr.chat.outcome` stopped outcome)
+                  Override for testing or to inject per-turn behaviour
+                  (e.g. usage logging). Default calls
+                  `dvergr.chat.agent/run-agent-turn!`.
+   :on-reply    — (fn [reply-content] → {:content str :notes [str…]}) optional
+                  embedder hook threaded to `run-agent-turn!` — rewrites the
+                  agent's outbound reply (e.g. resolve references) and returns
+                  system notes injected into the chat-ctx for the next turn.
+   :attention-policy — (fn [{:active-message :incoming-message :participant
+                             :room}] → AttentionDecision).
+                  Defaults to same-thread steer and different-thread queue.
+                  Legacy :steer/:queue/:observe returns remain accepted.
+                  Override to distinguish human correction from peer chatter
+                  using the deployment's authoritative actor identity. See
+                  dvergr.discourse.attention.
+   :ctx         — discourse room's execution context
+                  (default: `*execution-context*`)"
+  [{:keys [id spec tools sandbox db-conn budget compaction
+           chat-ctx participant-context tool-ctx run-turn-fn ctx room-safe? on-reply
+           attention-policy]
+    :or   {budget      {:dollars 1.0}
+           compaction  {:auto? true :strategy :sync-before-turn}
+           run-turn-fn default-run-turn
+           attention-policy default-attention-policy
+           room-safe?  true
+           ;; Sane default toolbelt instead of the bare `#{:clojure_eval}` poverty
+           ;; trap — file ops + jailed shell + clojure_eval (web/data/knowledge via
+           ;; the SCI sandbox). Override with a `dvergr.tools` profile keyword
+           ;; (:dev-toolbelt / :knowledge-worker) or an explicit tool set.
+           tools       tools/minimal-coding-tools}}]
+  {:pre [(keyword? id) (map? spec)]}
+  (let [ctx       (or ctx ec/*execution-context*)
+        sandbox   (some-> sandbox extensions/checked-ids)
+        ;; Room-less FALLBACK working ctx (sidecar / tests). When the
+        ;; agent is joined to a ROOM, the per-[room,agent] room-context ctx is
+        ;; used instead — seeded from the room store and admitted by attention,
+        ;; stable id (budget + persistence across restart/fork) — resolved per
+        ;; turn in on-message. Priority: :participant-context > :chat-ctx > fresh.
+        ;; :with-sci? true so a room-less agent's clojure_eval has a sandbox.
+        fallback-chat-ctx
+        (delay
+          (or (when participant-context
+                (pctx/->chat-context participant-context))
+              chat-ctx
+              (let [c (turn/new-working-ctx
+                       {:execution-ctx  ctx
+                        :agent-id       id
+                        :title          (str "agent " (name id))
+                        :budget-dollars (:dollars budget 1.0)
+                        :db-conn        db-conn
+                        :sandbox-extensions sandbox})]
+                (when-let [sp (:system-prompt spec)]
+                  (cc/add-message! c {:role :system :content sp}))
+                c)))
+        compaction-strategy (:strategy compaction :sync-before-turn)
+        ;; In race mode, disable run-turn-fn's internal sync compaction — we
+        ;; drive it from the agent's spin-race below.
+        race-compaction?    (= :race-with-turn compaction-strategy)]
+    (let [;; Mutable state controlled by directives (message-channel).
+          spec-atom    (atom spec)              ; swap on :directive/switch-model
+          participant
+          (d/participant
+           {:id  id
+            :ctx ctx
+            :on-message
+            (fn [p msg]
+              (v2/task
+               (let [room     (:room p)        ; the Room this participant is joined to
+                     turn-ctx (if room (:ctx room) ctx)  ; run the turn in the ROOM's world
+                   ;; Per-[room,agent] working chat-ctx (design D): seeded from the
+                   ;; room store, updated by explicit attention admission, stable id (budget +
+                   ;; persistence across restart/fork). Room-less → the fallback ctx.
+                   ;; Directives AND the turn loop share this resolved chat-ctx.
+                     runtime
+                     (v2/await
+                      (prepare-participant
+                       p
+                       (fn [lease own-cleanup!]
+                         (let [stage (when room
+                                       (room-context/stage-ctx!
+                                        room id {:system-prompt (:system-prompt spec)
+                                                 :budget-dollars (:dollars budget 1.0)
+                                                 :sandbox (or sandbox #{})}
+                                        lease own-cleanup!))
+                               chat-ctx (if stage (get-in stage [:entry :chat-ctx]) @fallback-chat-ctx)]
+                           (model-registry/ensure-models-loaded!)
+                           (assoc (turn-runtime room chat-ctx tool-ctx tools spec id db-conn (:interpreter stage))
+                                  :stage stage)))
+                       (fn [{:keys [stage] :as runtime}]
+                         (when stage (room-context/publish-staged! stage))
+                         runtime)))
+                     chat-ctx (:chat-ctx runtime)]
+                 (case (:type msg)
+
+               ;; --- directive: extend the dollar budget ---
+               ;; Bumps :total on the chat-ctx budget signal.
+                   :directive/raise-budget
+                   (do (host/blocking (apply-raise-budget! chat-ctx msg)) nil)
+
+               ;; --- directive: cancel the running turn. A turn in flight
+               ;; reads it ahead (the arbiter) and ends; arriving idle it
+               ;; has nothing to stop.
+                   :directive/cancel
+                   nil
+
+               ;; --- directive: swap the model (or provider) live ---
+                   :directive/switch-model
+                   (do (swap! spec-atom merge (:payload msg)) nil)
+
+               ;; --- directive: inject a system message into chat-ctx ---
+                   :directive/system-message
+                   (do (host/blocking (apply-system-message! chat-ctx msg)) nil)
+
+               ;; --- probe: read-only inspection of memory ---
+                   :probe/memory
+                   (host/blocking (probe-memory-reply chat-ctx msg))
+
+               ;; --- default: user/agent content → run generation ---
+                   (let [run-id (when room (:run/id (host/blocking (run/start! room id msg chat-ctx))))
+                         ;; The Run ends with the turn, however the turn ends:
+                         ;; its outcome is the reply obligation's (posted, failed
+                         ;; to post, dropped by a wrapper ([SKIP]), the agent left)
+                         ;; or the turn's own; it is written once the turn's task
+                         ;; has joined (R9).
+                         obligation
+                         (when run-id
+                           (d/reply-obligation!
+                            p
+                            {:on-emitted (fn [_emitted] (run/settle! run-id :completed))
+                             :on-failed (fn [error]
+                                          (run/settle! run-id :failed
+                                                       {:reason :reply-emission-failed
+                                                        :error error}))
+                             :on-dropped
+                             (fn [reason error]
+                               (case reason
+                                 :abandoned
+                                 (run/settle! run-id :cancelled
+                                              {:reason (if (run/cancel-requested? run-id)
+                                                         :cancel-requested
+                                                         :participant-left)})
+                                 :handler-failed
+                                 (run/settle! run-id :failed
+                                              {:reason (or (turn-outcome/error-stop-reason error) :error)
+                                               :error error})
+                                 (run/settle! run-id :completed {:reason reason})))}))
+                         work (turn-task {:p p :room room :id id :msg msg :run-id run-id
+                                          :obligation obligation :chat-ctx chat-ctx
+                                          :runtime runtime :turn-ctx turn-ctx :spec-atom spec-atom
+                                          :compaction-opts compaction :race-compaction? race-compaction?
+                                          :run-turn-fn run-turn-fn :tools tools :on-reply on-reply
+                                          :attention-policy attention-policy})]
+                     ;; before `work` runs: it starts after this slice
+                     (when run-id (run/own! run-id work))
+                     (v2/await work))))))
 
             :factory
             (fn [new-ctx]

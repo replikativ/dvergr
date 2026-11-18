@@ -9,6 +9,7 @@
             [dvergr.agent.run.family :as family]
             [org.replikativ.spindel.v2.core :as v2]
             [dvergr.room.store :as store]
+            [dvergr.runtime.host :as host]
             [org.replikativ.spindel.engine.core :as ec]
             [taoensso.telemere :as tel]))
 
@@ -1220,14 +1221,6 @@
 ;; the end, from the host (R9), never from a finalizer in the body. A task
 ;; that joined without an outcome was stopped: the Run is `:cancelled`.
 
-(defonce ^:private ^java.util.concurrent.ExecutorService settler
-  ;; Host bookkeeping after a join: durable Run ends. An `on-joined` callback
-  ;; runs on the world's processing thread and must not block it.
-  (java.util.concurrent.Executors/newCachedThreadPool
-   (reify java.util.concurrent.ThreadFactory
-     (newThread [_ r]
-       (doto (Thread. ^Runnable r "dvergr-run-settler") (.setDaemon true))))))
-
 (defn- joined-end
   "The end of a Run whose task joined without an outcome."
   [entry]
@@ -1241,7 +1234,10 @@
   [run-id]
   (locking lifecycle-lock
     (let [entry (get @active run-id)]
-      (when (and entry (:joined? entry) (not (:ending? entry)))
+      (when (and entry (:joined? entry) (not (:ending? entry))
+                 ;; a reply carrying the Run's obligation is on its way: the
+                 ;; obligation's settlement is the outcome (R3)
+                 (or (:outcome entry) (not (:awaiting-reply? entry))))
         (swap! active assoc-in [run-id :ending?] true)
         (or (:outcome entry) (joined-end entry))))))
 
@@ -1270,12 +1266,12 @@
          (try (v2/cancel-task! h) (catch Throwable _ nil)))
        (v2/on-joined h (fn []
                          (if on-joined
-                           (.execute settler ^Runnable on-joined)
+                           (host/settle! on-joined)
                            (when (locking lifecycle-lock
                                    (when (get @active run-id)
                                      (swap! active assoc-in [run-id :joined?] true)
                                      true))
-                             (.execute settler ^Runnable #(end-if-ready! run-id)))))))
+                             (host/settle! #(end-if-ready! run-id)))))))
      (some? entry))))
 
 (defn settle!
@@ -1298,9 +1294,19 @@
      (cond
        (nil? task?) nil
        task? (when (:joined? (get @active run-id))
-               (.execute settler ^Runnable #(end-if-ready! run-id)))
+               (host/settle! #(end-if-ready! run-id)))
        :else (finish-durably! run-id status opts)))
    nil))
+
+(defn awaiting-reply!
+  "The work of live Run `run-id` handed a reply carrying its obligation to the
+   participant: its outcome is that obligation's settlement (`settle!` from
+   its callbacks), also when the work's task has already joined."
+  [run-id]
+  (locking lifecycle-lock
+    (when (get @active run-id)
+      (swap! active assoc-in [run-id :awaiting-reply?] true)))
+  nil)
 
 (defn task
   "The task owning live Run `run-id` (`own!`), or nil."

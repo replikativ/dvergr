@@ -493,8 +493,6 @@
        (fn [p msg]
          (sp/spin
           (let [run-id (:run/id (run/start! room :agent msg nil))
-                ;; an abandoned turn finishes once its model call returned
-                calls (gen/call-fence)
                 ;; the participant settles the Run with the reply, or when the
                 ;; turn ends any other way (it threw, or the agent left)
                 obligation
@@ -504,22 +502,17 @@
                     :on-dropped
                     (fn [reason error]
                       (if (= :abandoned reason)
-                        (do (run/cancel-run! run-id)
-                            (gen/abandon-fence!
-                             calls #(run/finish-durably! run-id :cancelled {:reason reason})))
+                        (run/settle! run-id :cancelled {:reason reason})
                         (run/finish-durably! run-id :failed
                                              (cond-> {:reason reason}
                                                error (assoc :error error)))))})
                 h (gen/future-handle
                    (:ctx room)
-                   #(gen/fenced-call
-                     calls
-                     (fn []
-                       (swap! history conj {:role :user :content (:content msg)})
-                       (generate-loop episode :agent generate
-                                      (fn [h] {:system system :messages h :tools tools})
-                                      history :assistant))
-                     {::gen/error "the agent left"}))
+                   (fn []
+                     (swap! history conj {:role :user :content (:content msg)})
+                     (generate-loop episode :agent generate
+                                    (fn [h] {:system system :messages h :tools tools})
+                                    history :assistant)))
                 _ (run/register-cancel-hook! run-id ::model-call (:cancel! h))
                 reply (sp/await (:done h))]
             (cond
