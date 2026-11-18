@@ -5,9 +5,9 @@
    A `GenerationHandle` exposes the deciding process as a small reactive
    subsystem rather than a single return value:
 
-     :token-source  — PAsyncSeq of partial-output deltas (or nil)
+     :token-source  — v2 position of partial-output deltas (or nil)
      :tool-calls    — mailbox/aseq of tool-call requests + results (or nil)
-     :done          — Deferred resolving to the final result (or error map)
+     :done          — v2 deferred resolving to the final result (or error map)
      :cancel!       — 0-arg fn to abort the generation early
 
    The G-coalgebra side (participant's spin-race body) awaits :done while
@@ -22,13 +22,8 @@
    The bialgebra distributive law `λ : F G ⇒ G F` is named here: each
    adapter is a particular λ that fits its F-side. Swap adapters to
    change F's shape without touching the agent's G-side spin."
-  (:refer-clojure :exclude [await])
   (:require [dvergr.runtime.threads :as threads]
-            [is.simm.partial-cps.sequence :as aseq]
-            [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.spin.cps :refer [spin]]
-            [org.replikativ.spindel.spin.sync :as sync]
-            [org.replikativ.spindel.effects.await :refer [await]]
+            [org.replikativ.spindel.v2.core :as v2]
             [taoensso.telemere :as tel]))
 
 ;; ============================================================================
@@ -36,11 +31,12 @@
 ;; ============================================================================
 
 (defrecord GenerationHandle
-           [;; PAsyncSeq of partial output deltas; nil if non-streaming.
+           [;; v2 position of partial output deltas; nil if non-streaming.
             token-source
    ;; Mailbox / aseq of tool-call requests + results; nil if no tool use.
             tool-calls
-   ;; spindel Deferred — delivered with final result or error map.
+   ;; spindel v2 deferred (in the handle's world) — delivered with the final
+   ;; result or error map. Await it in a body, `v2/value` it on the host.
             done
    ;; (fn [] -> nil) — best-effort abort. May be no-op for sync adapters.
             cancel!])
@@ -55,57 +51,52 @@
 ;; ============================================================================
 
 (defn sync-handle
-  "Run `f` synchronously inside a spin spawned on `ctx`. Result is
-   delivered to :done. No streaming; :token-source and :tool-calls are
-   nil. :cancel! is a no-op (cannot interrupt a synchronous body).
+  "Run `f` synchronously inside a task in world `w`. Result is delivered to
+   :done. No streaming; :token-source and :tool-calls are nil. :cancel! is a
+   no-op (cannot interrupt a synchronous body).
 
    Use for scripted bots, mocks, fast non-blocking generation."
-  [ctx f]
-  (let [done (binding [ec/*execution-context* ctx]
-               (sync/create-deferred ctx))]
-    (binding [ec/*execution-context* ctx]
-      (sync/spawn!
-       (spin
-        (try
-          (sync/deliver! done (f))
-          (catch Throwable t
-            (tel/log! {:level :error :id ::sync-handle-error
-                       :data {:err (.getMessage t)}})
-            (sync/deliver! done {::error (.getMessage t)}))))))
+  [w f]
+  (let [done (v2/deferred w)]
+    (binding [v2/*world* w]
+      (v2/task
+       (v2/deliver! done
+                    (try (f)
+                         (catch Throwable t
+                           (tel/log! {:level :error :id ::sync-handle-error
+                                      :data {:err (.getMessage t)}})
+                           {::error (.getMessage t)})))))
     (->GenerationHandle nil nil done (constantly nil))))
 
 (defn future-handle
   "Run `f` on a Clojure future (a separate thread). Result is bridged
-   into spindel via :done. :cancel! cancels the underlying future
+   into world `w` via :done. :cancel! cancels the underlying future
    (best-effort — interrupts the thread if it's blocked in I/O); :done is
    delivered either way, by the body or, when the body never started, by
    :cancel!.
 
    This is the current llm-agent shape: blocking LLM call kept off the
-   spin executor so the participant-spin stays reactive."
-  [ctx f]
-  (let [done   (binding [ec/*execution-context* ctx]
-                 (sync/create-deferred ctx))
+   world so the participant stays reactive."
+  [w f]
+  (let [done   (v2/deferred w)
         fut-a  (atom nil)
         ;; :pending → :running (the body delivers :done) or :cancelled (cancel!
         ;; won before the body started, so cancel! delivers it)
         phase  (atom :pending)
         cancel (fn []
                  (when (compare-and-set! phase :pending :cancelled)
-                   (binding [ec/*execution-context* ctx]
-                     (sync/deliver! done {::error "cancelled before it started"})))
+                   (v2/deliver! done {::error "cancelled before it started"}))
                  (when-let [f @fut-a] (future-cancel f))
                  nil)]
     (reset! fut-a
             (threads/future
               (when (compare-and-set! phase :pending :running)
-                (binding [ec/*execution-context* ctx]
-                  (try
-                    (sync/deliver! done (f))
-                    (catch Throwable t
-                      (tel/log! {:level :warn :id ::future-handle-error
-                                 :data {:err (.getMessage t)}})
-                      (sync/deliver! done {::error (.getMessage t)})))))))
+                (v2/deliver! done
+                             (try (f)
+                                  (catch Throwable t
+                                    (tel/log! {:level :warn :id ::future-handle-error
+                                               :data {:err (.getMessage t)}})
+                                    {::error (.getMessage t)}))))))
     (->GenerationHandle nil nil done cancel)))
 
 (defn call-fence
@@ -153,40 +144,38 @@
    a slow async LLM that emits via callback, an oracle bot in another
    process.
 
-   Caller is responsible for `(sync/deliver! done-deferred result)`.
+   Caller is responsible for `(v2/deliver! done-deferred result)`.
    :cancel! is provided by the caller."
   [done-deferred {:keys [cancel! token-source tool-calls]
                   :or {cancel! (constantly nil)}}]
   (->GenerationHandle token-source tool-calls done-deferred cancel!))
 
 (defn streaming-handle
-  "F streams deltas via the supplied PAsyncSeq `token-source`. Result is
-   the accumulator the streaming pump builds; delivered to :done when
-   the source exhausts.
+  "F streams deltas from the v2 position `token-source` (in world `w`).
+   Result is the accumulator the streaming task builds; delivered to :done
+   when the source ends.
 
    `accumulate-fn` is (fn [acc delta] -> new-acc); `acc0` is the initial
-   accumulator. The pump spawns a spin that anexts each delta, applies
-   accumulate-fn, and finally delivers acc to :done."
-  [ctx token-source accumulate-fn acc0]
-  (let [done   (binding [ec/*execution-context* ctx]
-                 (sync/create-deferred ctx))
+   accumulator."
+  [w token-source accumulate-fn acc0]
+  (let [done   (v2/deferred w)
         cancelled? (atom false)
         cancel (fn [] (reset! cancelled? true) nil)]
-    (binding [ec/*execution-context* ctx]
-      (sync/spawn!
-       (spin
+    (binding [v2/*world* w]
+      (v2/task
+       (v2/deliver!
+        done
         (try
-          (loop [s token-source acc acc0]
+          (loop [p token-source acc acc0]
             (if @cancelled?
-              (sync/deliver! done {::cancelled true ::partial acc})
-              (if-let [r (await (aseq/anext s))]
-                (let [[delta rest-s] r]
-                  (recur rest-s (accumulate-fn acc delta)))
-                (sync/deliver! done acc))))
+              {::cancelled true ::partial acc}
+              (if-let [[delta nx] (v2/await p)]
+                (recur nx (accumulate-fn acc delta))
+                acc)))
           (catch Throwable t
             (tel/log! {:level :warn :id ::streaming-handle-error
                        :data {:err (.getMessage t)}})
-            (sync/deliver! done {::error (.getMessage t)}))))))
+            {::error (.getMessage t)})))))
     (->GenerationHandle token-source nil done cancel)))
 
 ;; ============================================================================
@@ -198,38 +187,30 @@
    The losing handles are cancelled.
 
    :cancel! cancels all underlying handles."
-  [ctx & handles]
-  (let [done (binding [ec/*execution-context* ctx]
-               (sync/create-deferred ctx))
-        winner? (atom false)]
-    (binding [ec/*execution-context* ctx]
-      (doseq [h handles]
-        (sync/spawn!
-         (spin
-          (let [v (await (:done h))]
-            (when (compare-and-set! winner? false true)
-              (sync/deliver! done v)
-                ;; Cancel the losers.
-              (doseq [loser handles
-                      :when (not (identical? loser h))]
-                ((:cancel! loser)))))))))
+  [w & handles]
+  (let [done (v2/deferred w)]
+    (binding [v2/*world* w]
+      (v2/task
+       (let [tagged (vec (map-indexed (fn [i h] (v2/spin [i (v2/await (:done h))])) handles))
+             [winner v] (v2/await-any tagged)]
+         (v2/deliver! done v)
+         (doseq [[i loser] (map-indexed vector handles)
+                 :when (not= i winner)]
+           ((:cancel! loser))))))
     (->GenerationHandle nil nil done
                         (fn [] (doseq [h handles] ((:cancel! h)))))))
 
 (defn fallback-handle
   "Try `primary`; if its :done resolves with an error, run `recover-fn`
    to construct a second handle and use its :done."
-  [ctx primary recover-fn]
-  (let [done (binding [ec/*execution-context* ctx]
-               (sync/create-deferred ctx))]
-    (binding [ec/*execution-context* ctx]
-      (sync/spawn!
-       (spin
-        (let [v (await (:done primary))]
-          (if (error-result? v)
-            (let [secondary (recover-fn v)
-                  v2 (await (:done secondary))]
-              (sync/deliver! done v2))
-            (sync/deliver! done v))))))
+  [w primary recover-fn]
+  (let [done (v2/deferred w)]
+    (binding [v2/*world* w]
+      (v2/task
+       (let [v (v2/await (:done primary))]
+         (if (error-result? v)
+           (let [secondary (recover-fn v)]
+             (v2/deliver! done (v2/await (:done secondary))))
+           (v2/deliver! done v)))))
     (->GenerationHandle nil nil done
                         (fn [] ((:cancel! primary))))))
