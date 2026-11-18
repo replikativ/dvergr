@@ -859,3 +859,15 @@
                       {:effect :schedule/create :resource {}}
                       {:effect :room/delete :resource {:room "r"}}]]
         (is (thrown-with-msg? Exception #"not granted" (run! effect)) (str (:effect effect)))))))
+
+(deftest a-world-sink-is-host-state-its-forks-do-not-inherit
+  ;; O2, H1 (review item 10): the sink is a host object; a fork's receipts
+  ;; never reach its parent's sink
+  (let [w (runtime-ctx/world) sink (effects/make-sink)]
+    (effects/set-world-sink! w sink)
+    (is (identical? sink (effects/world-sink w)))
+    (is (nil? (v2/get-in-world w [:dvergr/effects :sink])) "nothing of it is world state")
+    (let [f (runtime-ctx/fork-world! w)]
+      (is (nil? (effects/world-sink f)) "a fork has no sink unless given one")
+      (v2/release-world! f))
+    (v2/release-world! w)))

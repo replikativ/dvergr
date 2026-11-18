@@ -24,7 +24,6 @@
             [dvergr.room.registry :as rreg]
             [dvergr.agent.room-context :as room-context]
             [clojure.string :as str]
-            [org.replikativ.spindel.v2.core :as v2]
             [taoensso.telemere :as tel]))
 
 ;; ============================================================================
@@ -34,21 +33,22 @@
 ;; RF5 S4: stats no longer hold a single chat-db conn — cost lives per-room and
 ;; queries fan out over the registry.
 
-;; The per-agent stats cache lives in the current world's state under
-;; [:dvergr/stats agent-id]. That way a test/sidecar world gets its own cache
-;; and the daemon's stats don't leak across boundaries.
-(def ^:private cache-path [:dvergr/stats])
+;; The per-agent stats cache is a host registry (one daemon per process,
+;; Q12): stats are host reads over the room stores, so nothing of them lives
+;; in a world's state (O2/H1).
+(defonce ^:private cache (atom {}))
 
 (defn- cache-get [agent-id]
-  (when-let [w (v2/current-world)]
-    (get (v2/get-in-world w cache-path) agent-id)))
+  (get @cache agent-id))
 
 (defn- cache-update! [agent-id f & args]
-  (when-let [w (v2/current-world)]
-    (v2/update-in-world! w cache-path
-                         (fn [m]
-                           (let [existing (get m agent-id)]
-                             (assoc (or m {}) agent-id (apply f existing args)))))))
+  (swap! cache (fn [m] (assoc m agent-id (apply f (get m agent-id) args)))))
+
+(defn clear-cache!
+  "Drop every cached stat (tests, daemon restart)."
+  []
+  (reset! cache {})
+  nil)
 
 (def ^:private cost-ttl-ms    (* 30 1000))   ; 30 s
 (def ^:private summary-ttl-ms (* 300 1000))  ; 5 min
@@ -152,32 +152,27 @@
 ;; ============================================================================
 
 (defn- refresh-cost!
-  "Synchronously update cost and last-active for agent-id in the cache. `ctx`
-   (a world) is captured by the caller (background futures don't inherit the
-   daemon's binding); we bind it so the cache write sees it."
-  [ctx agent-id]
+  "Synchronously update cost and last-active for agent-id in the cache."
+  [agent-id]
   (try
-    (binding [v2/*world* ctx]
-      (let [cost    (query-cost agent-id)
-            last-at (query-last-active agent-id)]
-        (cache-update! agent-id (fnil merge {})
-                       {:cost-dollars        cost
-                        :last-active         last-at
-                        :last-active-str     (age-str last-at)
-                        :cost-refreshed-at   (System/currentTimeMillis)})))
+    (let [cost    (query-cost agent-id)
+          last-at (query-last-active agent-id)]
+      (cache-update! agent-id (fnil merge {})
+                     {:cost-dollars        cost
+                      :last-active         last-at
+                      :last-active-str     (age-str last-at)
+                      :cost-refreshed-at   (System/currentTimeMillis)}))
     (catch Exception e
       (tel/log! {:level :warn :id :stats/cost-error
                  :data {:agent-id agent-id :error (.getMessage e)}}
                 "Stats cost refresh failed"))))
 
 (defn- refresh-summary-async!
-  "Fire a background thread to update the LLM status summary for agent-id.
-   Captures the caller's world and re-binds it inside the future, since the
-   future's pool thread doesn't inherit dynamic vars."
-  [ctx agent-id]
+  "Fire a background thread to update the LLM status summary for agent-id."
+  [agent-id]
   (threads/future
     (try
-      (binding [v2/*world* ctx]
+      (do
         (when-let [content (query-recent-content agent-id)]
           (let [summary-model (or (model-registry/get-default :summary-model)
                                   "accounts/fireworks/models/llama-v3p2-3b-instruct")
@@ -210,12 +205,9 @@
      :last-active-str  — human-readable age string (nil if unknown)
      :summary          — 1-sentence LLM status (nil while pending/unavailable)
 
-   Reads/writes the cache in the *current* world — callers (web handlers,
-   dashboards) must bind the daemon's world (`v2/*world*`) for stats to
-   persist meaningfully across requests."
+   The cache is a host registry: no world needs to be bound."
   [agent-id]
-  (let [ctx       (v2/current-world)
-        cached    (cache-get agent-id)
+  (let [cached    (cache-get agent-id)
         now       (System/currentTimeMillis)
         cost-stale?    (or (nil? cached)
                            (> (- now (or (:cost-refreshed-at cached) 0))
@@ -223,17 +215,16 @@
         summary-stale? (or (nil? (:summary cached))
                            (> (- now (or (:summary-refreshed-at cached) 0))
                               summary-ttl-ms))]
-    (when (and ctx cost-stale?)
-      (threads/future (refresh-cost! ctx agent-id)))
-    (when (and ctx summary-stale?)
-      (refresh-summary-async! ctx agent-id))
+    (when cost-stale?
+      (threads/future (refresh-cost! agent-id)))
+    (when summary-stale?
+      (refresh-summary-async! agent-id))
     (or cached {:cost-dollars nil :last-active nil :last-active-str nil :summary nil})))
 
 (defn refresh-all!
   "Force-refresh stats for all registered agents. Blocks for cost queries,
    fires async for LLM summaries."
   []
-  (when-let [ctx (v2/current-world)]
-    (doseq [agent-id (actors/online-ids)]
-      (refresh-cost! ctx agent-id)
-      (refresh-summary-async! ctx agent-id))))
+  (doseq [agent-id (actors/online-ids)]
+    (refresh-cost! agent-id)
+    (refresh-summary-async! agent-id)))

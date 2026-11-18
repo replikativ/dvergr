@@ -642,16 +642,25 @@
   [w id]
   (v2/assoc-in-world! w [:dvergr/effects :recording] id))
 
+;; world -> receipt sink (an atom: a host object, so not world state, O2/H1).
+;; Keyed by the exact world (worlds compare by identity): a fork has no sink
+;; unless it is given one, so its receipts never reach its parent's. Weakly
+;; held: an entry goes with its world.
+(defonce ^:private ^java.util.Map world-sinks
+  (java.util.Collections/synchronizedMap (java.util.WeakHashMap.)))
+
 (defn set-world-sink!
   "Give world `w` a receipt sink every sandbox in it also writes to: what host
-   code reads of what happened there, denials included."
+   code reads of what happened there, denials included. Only `w`: its forks
+   do not inherit it."
   [w sink]
-  (v2/assoc-in-world! w [:dvergr/effects :sink] sink))
+  (.put world-sinks w sink)
+  nil)
 
 (defn world-sink
   "World `w`'s receipt sink, or nil."
   [w]
-  (v2/get-in-world w [:dvergr/effects :sink]))
+  (when w (.get world-sinks w)))
 
 (defn denials
   "How many effects in `receipts` were denied, by who denied them:
