@@ -6,7 +6,7 @@
    a crash between durability and the append cannot redeliver anything."
   (:require [clojure.test :refer [deftest is testing]]
             [dvergr.runtime.bus :as bus]
-            [dvergr.runtime.bus-test :refer [new-bus drain-into! wait-until]]))
+            [dvergr.runtime.bus-test :refer [new-bus drain-into! end-readers! wait-until]]))
 
 (deftest durability-before-visibility
   (testing "the durable-append! hook runs synchronously inside post!,
@@ -28,12 +28,12 @@
                          (fn [_] (throw (ex-info "store down" {})))})
             got2 (atom [])
             sub2 (bus/subscribe! b2 [:to :x])]
-        (drain-into! b2 sub2 got2 :content)
-        (is (thrown-with-msg? Exception #"store down"
-                              (bus/post! b2 {:to :x :content "lost?"})))
-        (is (empty? (bus/log b2)) "nothing on the log")
-        (Thread/sleep 150)
-        (is (empty? @got2) "nothing delivered"))
+        (let [reader (drain-into! b2 sub2 got2 :content)]
+          (is (thrown-with-msg? Exception #"store down"
+                                (bus/post! b2 {:to :x :content "lost?"})))
+          (is (empty? (bus/log b2)) "nothing on the log")
+          (end-readers! b2 [reader])
+          (is (empty? @got2) "nothing delivered")))
       (testing "legacy boolean failure also fails closed"
         (let [b3 (new-bus {:durable-append! (constantly false)})]
           (is (thrown-with-msg? Exception #"Durable bus append failed"
@@ -53,11 +53,10 @@
           sub (bus/subscribe! b [:to :x])
           id (random-uuid)
           message {:id id :to :x :content "canonical"}]
-      (drain-into! b sub got :content)
-      (bus/post! b message)
-      (bus/post! b message)
-      (is (wait-until #(= ["canonical"] @got) 3000))
-      (Thread/sleep 100)
+      (let [reader (drain-into! b sub got :content)]
+        (bus/post! b message)
+        (bus/post! b message)
+        (end-readers! b [reader]))
       (is (= ["canonical"] @got)
           "projectors and external relays see only the winning post")
       (is (= [message] (bus/log b))))))
@@ -70,15 +69,14 @@
           a1 (atom []) a2 (atom []) late (atom [])
           s1 (bus/subscribe! b [:to :x])
           s2 (bus/subscribe! b [:to :x])]
-      (drain-into! b s1 a1 :content)
-      (drain-into! b s2 a2 :content)
-      (bus/post! b {:to :x :content "a"})
-      (bus/post! b {:to :x :content "b"})
-      (let [s3 (bus/subscribe! b [:to :x])]
-        (drain-into! b s3 late :content)
-        (bus/post! b {:to :x :content "c"}))
-      (is (wait-until #(and (= 3 (count @a1)) (= 3 (count @a2)) (= 1 (count @late))) 3000))
-      (Thread/sleep 100)
+      (let [r1 (drain-into! b s1 a1 :content)
+            r2 (drain-into! b s2 a2 :content)
+            _ (bus/post! b {:to :x :content "a"})
+            _ (bus/post! b {:to :x :content "b"})
+            s3 (bus/subscribe! b [:to :x])
+            r3 (drain-into! b s3 late :content)]
+        (bus/post! b {:to :x :content "c"})
+        (end-readers! b [r1 r2 r3]))
       (is (= ["a" "b" "c"] @a1 @a2) "no loss, no redelivery")
       (is (= ["c"] @late))
       (is (= ["a" "b" "c"] (mapv :content (bus/log b)))))))
@@ -90,13 +88,11 @@
                                 {:to :x :content "seeded-2"}]})
           got (atom [])
           sub (bus/subscribe! b [:to :x])]
-      (drain-into! b sub got :content)
-      (bus/append-log! b [{:to :x :content "merged-1"}])
-      (bus/post! b {:to :x :content "live"})
-      (is (wait-until #(= ["live"] @got) 3000)
-          "only the live post reached the subscriber")
-      (Thread/sleep 150)
-      (is (= ["live"] @got) "…and nothing else trickled in")
+      (let [reader (drain-into! b sub got :content)]
+        (bus/append-log! b [{:to :x :content "merged-1"}])
+        (bus/post! b {:to :x :content "live"})
+        (end-readers! b [reader]))
+      (is (= ["live"] @got) "only the live post reached the subscriber, nothing else")
       (is (= ["seeded-1" "seeded-2" "merged-1" "live"]
              (mapv :content (bus/log b)))
           "the log shows the full record, history included"))))

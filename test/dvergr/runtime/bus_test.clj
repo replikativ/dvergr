@@ -26,6 +26,16 @@
          (swap! acc conj (pick m))
          (recur nx))))))
 
+(defn end-readers!
+  "End the bus's stream and join `readers` (tasks from `drain-into!`): once
+   this returns, every reader has read everything it ever will, so what it
+   collected is final (no sleeping to check for absence)."
+  [bus readers]
+  (v2/close! (:stream bus))
+  (doseq [t readers]
+    (assert (true? (v2/await-joined t 3000 false)) "reader did not reach the end"))
+  nil)
+
 (defn wait-until
   "Busy-wait until `pred` is true or timeout-ms elapses. Returns true if
    pred became true, false on timeout. Coarse-grained — for tests only."

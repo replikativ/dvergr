@@ -5,6 +5,7 @@
   (:require [clojure.test :refer [deftest is testing]]
             [org.replikativ.spindel.v2.core :as v2]
             [dvergr.discourse :as d]
+            [dvergr.runtime.bus :as bus]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.room.registry :as rreg]))
 
@@ -153,12 +154,14 @@
         (d/post! room (d/message :user :worker "older B"))
         (d/post! room (d/message :user :worker "newer live"))
         (v2/deliver! release true)
+        ;; the inbox is read in log order: once a later sentinel is handled,
+        ;; everything before it was (no sleeping to check for absence)
+        (d/post! room (d/message :user :worker "sentinel"))
         (let [deadline (+ (System/currentTimeMillis) 2000)]
           (while (and (< (System/currentTimeMillis) deadline)
-                      (< (count @seen) 2))
+                      (not (some #{["sentinel" nil]} @seen)))
             (Thread/sleep 5)))
-        (Thread/sleep 50)
-        (is (= [["older A" true] ["newer live" nil]] @seen)
+        (is (= [["older A" true] ["newer live" nil] ["sentinel" nil]] @seen)
             "B was consumed by the handler; A kept its place before the newer message")
         (finally
           (d/close-room! room))))))
@@ -167,14 +170,22 @@
   (let [r (room :t)]
     (binding [v2/*world* (:ctx r)]
       (d/join r (d/echo :bot)))
-    (d/post! r (d/message :driver :bot "hello"))
-    (Thread/sleep 200)
-    (let [log (d/log r)]
-      (is (= 2 (count log)) "echo bot bounces once")
+    (let [pos (bus/tail-position (:bus r))]
+      (d/post! r (d/message :driver :bot "hello"))
+      (d/post! r (d/message :driver :bot "sentinel"))
+      ;; the bot handles its inbox in order: its reply to the sentinel comes
+      ;; after everything it did for "hello"
+      (loop [p pos]
+        (let [[m nx] (v2/value p 2000 nil)]
+          (when (and m (not= "echo: sentinel" (:content m))) (recur nx)))))
+    (let [log (d/log r)
+          echo (some #(when (= "echo: hello" (:content %)) %) log)]
+      (is (= {"hello" 1 "sentinel" 1 "echo: hello" 1 "echo: sentinel" 1} (frequencies (map :content log)))
+          "echo bot bounces once per message")
       (is (= "hello"        (:content (first log))))
-      (is (= "echo: hello"  (:content (second log))))
       (is (= :driver (:from (first log))))
-      (is (= :bot (:from (second log)))))))
+      (is (= :bot (:from echo)))
+      (is (= (:id (first log)) (:in-reply-to echo))))))
 
 (defn- await-settled [settled n]
   (let [deadline (+ (System/currentTimeMillis) 3000)]
@@ -417,7 +428,7 @@
     (binding [v2/*world* (:ctx r)]
       (d/join r (d/echo :bot)))
     (await-spin r #(d/ask % :bot {:content "ping"}))
-    (Thread/sleep 100)
+    ;; the stub goes in the ask's finally, before its value is delivered
     (is (= #{:bot} (set (keys @(:participants r))))
         "asker stub removed after reply")))
 

@@ -140,8 +140,8 @@
       (add-schedule! conn {:schedule/agent-id :var :schedule/task "LATER"
                            :schedule/kind :interval :schedule/interval-ms 600000
                            :schedule/next-fire (java.util.Date. (+ (System/currentTimeMillis) 3600000))})
+      ;; fire-due! is synchronous: what it fires is posted when it returns
       (rsched/fire-due! room (java.util.Date.))
-      (Thread/sleep 200)
       (is (not (contains? (contents room) "LATER")) "a not-yet-due schedule does not fire")
       (finally (close! room conn cfg)))))
 
