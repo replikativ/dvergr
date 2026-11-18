@@ -42,7 +42,7 @@
             [yggdrasil.adapters.datahike :as dh-adapter]
             [org.replikativ.spindel.yggdrasil :as ygg]
             [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.engine.impl.simple :as simple]
+            [org.replikativ.spindel.v2.core :as v2]
             [taoensso.telemere :as tel]
             [yggdrasil.gc :as ygg-gc]
             [yggdrasil.protocols :as ygg-protocols]))
@@ -96,7 +96,7 @@
    the exact registered Room once; never attach a later replacement to it."
   [id room]
   (let [entry (assert-readable-entry! id (get @room-ctxs id))]
-    (when-not (and (uuid? id) entry (not (simple/on-drain-thread?))
+    (when-not (and (uuid? id) entry (not (v2/active-run))
                    (identical? (ec/current-execution-context) (rctx/current-root))
                    (identical? (rctx/current-root) (rctx/root-ctx (:ctx entry)))
                    (identical? (:ctx entry) (:ctx room))
@@ -120,7 +120,7 @@
    files, commits, control rows and permanent checkpoint pins are preserved.
    Missing ownership or uncertain release is a hold, never guessed success."
   [id room]
-  (when-not (and (uuid? id) room (not (simple/on-drain-thread?))
+  (when-not (and (uuid? id) room (not (v2/active-run))
                  (ec/execution-context-bound?)
                  (identical? (ec/current-execution-context) (rctx/current-root))
                  (:ctx room) (identical? (rctx/current-root) (rctx/root-ctx (:ctx room))))
@@ -240,7 +240,7 @@
   []
   (assert-no-retained-preparation!)
   (when (some :owner (vals @room-ctxs))
-    (when-not (and (not (simple/on-drain-thread?)) (ec/execution-context-bound?)
+    (when-not (and (not (v2/active-run)) (ec/execution-context-bound?)
                    (identical? (ec/current-execution-context) (rctx/current-root))
                    (every? #(identical? (rctx/current-root) (rctx/root-ctx (:ctx %)))
                            (vals @room-ctxs)))
@@ -628,7 +628,7 @@
    existing slug is NEVER success or automatic retry. Fulltext is deliberately
    not started here: async builds need separately owned lifecycle handling."
   [options trusted-profiles]
-  (when (or (simple/on-drain-thread?) (not (ec/execution-context-bound?))
+  (when (or (v2/active-run) (not (ec/execution-context-bound?))
             (not (identical? (ec/current-execution-context) (rctx/current-root))))
     (throw (ex-info "Profiled Room creation requires a bound host root thread"
                     {:type ::requires-host-root})))
@@ -1342,7 +1342,7 @@
    grants. An uncertain native acquisition/registration retains its exact owner
    in the existing preparation gate; no automatic compensation or retry."
   [room-id system-id]
-  (when (or (simple/on-drain-thread?) (not (ec/execution-context-bound?))
+  (when (or (v2/active-run) (not (ec/execution-context-bound?))
             (not (identical? (ec/current-execution-context) (rctx/current-root))))
     (throw (ex-info "Live KB attachment requires a bound host root"
                     {:type ::requires-host-root})))

@@ -26,7 +26,7 @@
             [org.replikativ.spindel.engine.core :as ec]
             [org.replikativ.spindel.effects.savepoint :as savepoint]
             [org.replikativ.spindel.world.scope :as world-scope]
-            [org.replikativ.spindel.engine.impl.simple :as simple]
+            [org.replikativ.spindel.v2.core :as v2]
             [org.replikativ.spindel.spin.combinators :as comb]
             [org.replikativ.spindel.spin.core :as spin-core]
             [org.replikativ.spindel.spin.sync :as sync]
@@ -177,11 +177,7 @@
             (deliver started true)
             (let [outcome
                   (try
-                    ;; Futures convey dynamic bindings, but this worker is no
-                    ;; longer executing on the originating engine drain.
-                    (let [result (binding [simple/*in-drain?* false
-                                           ec/*spin-id* nil]
-                                   (task-fn))]
+                    (let [result (task-fn)]
                       (if (and (map? result) (false? (:ok? result)))
                         {:error (ex-info "Evaluation task failed"
                                          {:type ::cleanup-failed
@@ -344,7 +340,7 @@
    SCI. Refuses while the original computation or native cleanup is active;
    adapter uncertainty still requires its existing explicit reconciliation."
   [room token]
-  (when (simple/on-drain-thread?)
+  (when (v2/active-run)
     (throw (ex-info "Native cleanup must run off the engine drain" {:type ::native-on-drain})))
   (let [scope-key (cleanup-scope room)
         {:keys [native-scope native-phase] :as entry} (get-in @pending-tasks [scope-key token])]
@@ -374,7 +370,7 @@
 
 (defn- with-owned-checkpoint-world!
   [purpose room world-parent group checkpoints f]
-  (when (simple/on-drain-thread?)
+  (when (v2/active-run)
     (throw (ex-info "Checkpoint computation must run off the engine drain" {:type ::native-on-drain})))
   (when (some? group) (require-cleanup-group! group))
   (when-not (fn? f) (throw (ex-info "Checkpoint computation requires a host function" {:type ::invalid-native-computation})))
@@ -1242,8 +1238,7 @@
                  ;; Keep pre-handoff interruption outside certification's
                  ;; compensation handler: only one side may discard.
                      (when ((:await-handoff admission))
-                       (binding [ec/*execution-context* (:ctx room)
-                                 ec/*spin-id* nil]
+                       (binding [ec/*execution-context* (:ctx room)]
                          (try
                            (let [_ (when (and timeout? (= :completed (:run/status result)))
                                ;; The candidate may have completed late, or

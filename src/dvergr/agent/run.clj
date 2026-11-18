@@ -7,7 +7,7 @@
   (:require [clojure.edn]
             [dvergr.chat.context :as chat-ctx]
             [dvergr.agent.run.family :as family]
-            [org.replikativ.spindel.engine.impl.simple :as simple]
+            [org.replikativ.spindel.v2.core :as v2]
             [dvergr.room.store :as store]
             [org.replikativ.spindel.engine.core :as ec]
             [taoensso.telemere :as tel]))
@@ -423,7 +423,7 @@
   "Refuse a blocking native observation while holding execution or lifecycle
    locks needed by the operation being observed. ERROR-TYPE belongs to the caller."
   [room error-type]
-  (when (or (simple/on-drain-thread?) (.get held-run) (Thread/holdsLock lifecycle-lock)
+  (when (or (v2/active-run) (.get held-run) (Thread/holdsLock lifecycle-lock)
             (pos? (.getReadHoldCount (room-lock (:id room))))
             (.isWriteLockedByCurrentThread (room-lock (:id room))))
     (throw (ex-info "Native wait requires an external unlocked HOST thread" {:type error-type}))))
@@ -1291,9 +1291,9 @@
    Expected launch/phase tokens are coordination facts, never permission. No
    new inference, grant, worker code or replacement Room may be supplied."
   [room run-id expected]
-  (when (or (simple/on-drain-thread?) (.get held-run) (Thread/holdsLock lifecycle-lock))
+  (when (or (v2/active-run) (.get held-run) (Thread/holdsLock lifecycle-lock))
     (throw (ex-info "Native settlement recovery requires an unlocked HOST worker" {:type ::engine-thread})))
-  (binding [ec/*execution-context* (:ctx room) ec/*spin-id* nil simple/*in-drain?* false]
+  (binding [ec/*execution-context* (:ctx room)]
     (if (= :child-admission (:kind expected))
       (reconcile-child-admission! room run-id expected)
       (let [reconcile (locking lifecycle-lock (:settlement-reconciler (family-entry! room run-id)))]

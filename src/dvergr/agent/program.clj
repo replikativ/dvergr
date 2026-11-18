@@ -40,7 +40,7 @@
             [org.replikativ.spindel.blocking :as blocking]
             [org.replikativ.spindel.core :as sp]
             [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.engine.impl.simple :as simple]
+            [org.replikativ.spindel.v2.core :as v2]
             [org.replikativ.spindel.atom :as ratom]
             [org.replikativ.spindel.spin.combinators :as comb]
             [org.replikativ.spindel.spin.core :as spin-core]
@@ -284,7 +284,6 @@
                                     ;; In particular trusted world setup must
                                     ;; not inherit the drain/graph identity
                                     ;; which admitted the Run.
-                                    ec/*spin-id* nil
                                     *worker-supervisor* supervisor]
                             (try
                               (mark-launch-entered! supervisor launch worker-id)
@@ -365,8 +364,7 @@
                      (assoc current :key key))))]
     (when launch
       (try
-        (binding [ec/*execution-context* (:execution-ctx supervisor)
-                  ec/*spin-id* nil simple/*in-drain?* false]
+        (binding [ec/*execution-context* (:execution-ctx supervisor)]
           (start-worker! supervisor (:callback launch) (:kind launch) launch))
         (catch Throwable error
           (locking supervisor
@@ -845,8 +843,7 @@
                                {:type ::supervisor-sealed})))
              (swap! (:state supervisor) assoc-in [:children token] {:admission-token token}))))
        :on-release (fn [token]
-                     (binding [ec/*execution-context* (:execution-ctx supervisor)
-                               ec/*spin-id* nil simple/*in-drain?* false]
+                     (binding [ec/*execution-context* (:execution-ctx supervisor)]
                        (child-finished! supervisor token)))})))
 
 (defn- cancelled! [run-id]
@@ -2048,14 +2045,7 @@
    native-executor
    ^Runnable
    (bound-fn []
-     ;; `bound-fn` conveys dynamic bindings. A cancellation hook normally
-     ;; launches this watcher from the losing observer Spin, so retaining its
-     ;; *spin-id* would make the supposedly external durability path a child of
-     ;; the very graph being reaped. Keep the Room memory context but detach
-     ;; graph identity.
-     (binding [simple/*in-drain?* false
-               ec/*execution-context* (:ctx room)
-               ec/*spin-id* nil]
+     (binding [ec/*execution-context* (:ctx room)]
        ;; Wait until the executor has published either its ordinary outcome or
        ;; its graph-level cancellation/failure through the process-local bridge.
        (let [outcome @outcome]
@@ -2289,7 +2279,7 @@
   (let [acknowledged?
         (when cleanup!
           (try
-            (when (simple/on-drain-thread?)
+            (when (v2/active-run)
               (throw (ex-info "Constructor disposal requires a HOST worker"
                               {:type ::construction-cleanup-on-engine})))
             (cleanup!)

@@ -13,7 +13,7 @@
             [clojure.string :as str]
             [datahike.api :as dh]
             [org.replikativ.spindel.engine.core :as rtc]
-            [org.replikativ.spindel.engine.impl.simple :as simple]
+            [org.replikativ.spindel.v2.core :as v2]
             [org.replikativ.spindel.spin.core :as spin-core]
             [org.replikativ.spindel.engine.component :as component]
             [org.replikativ.spindel.sci.world :as sci-world]
@@ -584,13 +584,9 @@
         native
         (invocation/start!
          (fn [native]
-           (when (simple/on-drain-thread?)
+           (when (v2/active-run)
              (throw (ex-info "SCI evaluation requires a native worker" {:type ::engine-thread})))
-           ;; Dynamic engine markers travel with bound-fn. They are not proof
-           ;; this executor thread is draining; the physical thread guard above
-           ;; is. Do not carry a caller's drain marker into blocking user code.
-           (binding [rtc/*spin-id* nil simple/*in-drain?* false]
-             (let [thread (Thread/currentThread) forwarding (volatile! :open)
+           (let [thread (Thread/currentThread) forwarding (volatile! :open)
                    awaited (atom {}) eval-context (atom nil)
                    current! (fn []
                               (when-not (and (identical? thread (Thread/currentThread))
@@ -648,7 +644,7 @@
                      (throw (ex-info "Owned evaluation wrapper returned no result map"
                                      {:type ::invalid-evaluation-result})))
                    result)
-                 (finally (vreset! forwarding :closed))))))
+                 (finally (vreset! forwarding :closed)))))
          {:timeout-ms timeout-ms :cancel? cancel? :cancel-result cancelled-result :executor executor})]
     {:id (:id native) ::invocation native}))
 

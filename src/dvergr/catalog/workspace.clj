@@ -14,7 +14,7 @@
             [muschel.fs :as mfs]
             [muschel.fs.geschichte :as primary-fs]
             [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.engine.impl.simple :as simple]
+            [org.replikativ.spindel.v2.core :as v2]
             [org.replikativ.spindel.yggdrasil :as ygg]
             [yggdrasil.adapters.geschichte :as gy])
   (:import [java.nio CharBuffer]
@@ -141,7 +141,7 @@
    Caller owns authorization/lifetime and discards the temporary world on error;
    this is fixture initialization, not Simmis document projection or a grant."
   [files limits]
-  (when (simple/on-drain-thread?) (refuse-seed! :engine-drain))
+  (when (v2/active-run) (refuse-seed! :engine-drain))
   (when-not (gs/workspace-selected?) (refuse-seed! :workspace-not-selected))
   (let [entries (prepare-fixture-files files limits)
         selected (gs/selected-system-id)

@@ -231,8 +231,7 @@
         watcher (Thread.
                  ^Runnable
                  (bound-fn []
-                   (binding [ec/*spin-id* nil]
-                     (deliver finished
+                   (deliver finished
                               (try
                                 (let [result @handle]
                                   (when-let [work (rreg/lookup (:run/world result))]
@@ -240,7 +239,7 @@
                                       (when-not ok?
                                         (throw (ex-info "Reviewer world could not be discarded" {:error error})))))
                                   result)
-                                (catch Throwable t t))))))]
+                                (catch Throwable t t)))))]
     (try
       (doto watcher
         (.setName (str "dvergr-review-settlement-" (:run/id handle)))

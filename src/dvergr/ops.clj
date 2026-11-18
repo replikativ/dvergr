@@ -64,7 +64,7 @@
             [dvergr.principal :as principal]
             [dvergr.runtime.host-lifetime :as host-lifetime]
             [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.engine.impl.simple :as simple]
+            [org.replikativ.spindel.v2.core :as v2]
             [org.replikativ.spindel.yggdrasil :as ygg]
             [taoensso.telemere :as tel]))
 
@@ -263,7 +263,7 @@
     (when (and (contains? config :room-files)
                (or (not (map? files-config)) (contains? files-config :resolve-read)))
       (let [resolver (:resolve-read files-config)]
-        (when (or (simple/on-drain-thread?) (not (fn? resolver)))
+        (when (or (v2/active-run) (not (fn? resolver)))
           (file-read-error! :unavailable nil))
         (when-not (and (map? authenticated-principal) (:principal/id authenticated-principal)
                        (host-read-request? operation args))

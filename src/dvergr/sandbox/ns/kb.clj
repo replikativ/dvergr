@@ -10,7 +10,7 @@
             [dvergr.effects :as effects]
             [dvergr.runtime.ctx :as runtime-ctx]
             [org.replikativ.spindel.engine.core :as rtc]
-            [org.replikativ.spindel.engine.impl.simple :as simple]
+            [org.replikativ.spindel.v2.core :as v2]
             [dvergr.sandbox.ns.doc :as doc]))
 
 (defn add-llm-ns!
@@ -113,7 +113,7 @@
   "A spin continuation runs on the drain, which `op`'s teardown needs: it is
    refused there, as `@spin` is."
   [op]
-  (when (simple/on-drain-thread?)
+  (when (v2/active-run)
     (throw (ex-info (str op " waits for the room's teardown, which cannot happen"
                          " inside a spin body; call it outside the spin, e.g. on"
                          " the value of @(spin …)")

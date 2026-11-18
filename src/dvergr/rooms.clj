@@ -25,7 +25,7 @@
             [dvergr.room.registry :as rreg]
             [dvergr.runtime.ctx :as rctx]
             [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.engine.impl.simple :as simple]
+            [org.replikativ.spindel.v2.core :as v2]
             [dvergr.agent.run :as agent-run]
             [dvergr.chat.schema :as chat-schema]
             [taoensso.telemere :as tel]))
@@ -75,7 +75,7 @@
    only literal true admits. Ordinary legacy and ready/v1 semantics are retained.
    Caller excludes root teardown/hydration. No authored-file parse is required."
   [control room-id {:keys [repository-profiles]}]
-  (when (or (simple/on-drain-thread?) (not (ec/execution-context-bound?))
+  (when (or (v2/active-run) (not (ec/execution-context-bound?))
             (not (identical? (ec/current-execution-context) (rctx/current-root))))
     (throw (ex-info "Room readiness requires a bound host root" {:type ::requires-host-root})))
   (let [row (when (uuid? room-id)
@@ -125,7 +125,7 @@
   ([room-id options]
    (when-not (and (map? options) (every? #{:repository-profiles} (keys options)))
      (throw (ex-info "Invalid host registration options" {:type ::invalid-registration-options})))
-   (when (or (simple/on-drain-thread?) (not (ec/execution-context-bound?))
+   (when (or (v2/active-run) (not (ec/execution-context-bound?))
              (not (identical? (ec/current-execution-context) (rctx/current-root))))
      (throw (ex-info "Prepared Room registration requires a bound host root" {:type ::requires-host-root})))
    (when-not (uuid? room-id) (throw (ex-info "Persistent Room UUID required" {:type ::invalid-room-id})))

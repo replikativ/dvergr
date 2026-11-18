@@ -7,7 +7,7 @@
             [datahike.connector :as connector]
             [dvergr.room.registry :as registry]
             [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.engine.impl.simple :as simple]
+            [org.replikativ.spindel.v2.core :as v2]
             [org.replikativ.spindel.yggdrasil :as ygg]
             [yggdrasil.protocols :as p]))
 
@@ -70,7 +70,7 @@
    Existing adapters are never replaced or torn down. A started registration
    may already be observable, so uncertainty retains ownership, not rollback."
   [ctx {:keys [id acquire! prepare!] :as spec} current!]
-  (when (simple/on-drain-thread?) (refuse! :requires-host-thread))
+  (when (v2/active-run) (refuse! :requires-host-thread))
   (when-not (and ctx (:parent-ctx ctx) (map? spec)
                  (= #{:id :acquire! :prepare!} (set (keys spec)))
                  (string? id) (not (str/blank? id)) (<= (count id) 256)
@@ -140,7 +140,7 @@
    adapters prepare before registration. publish! transfers ownership; once it
    starts, failure is uncertain and NEVER triggers compensating teardown."
   [ctx specs publish!]
-  (when (simple/on-drain-thread?) (refuse! :requires-host-thread))
+  (when (v2/active-run) (refuse! :requires-host-thread))
   (when-not (and ctx (:parent-ctx ctx) (vector? specs) (<= 1 (count specs) 32) (fn? publish!)
                  (every? (fn [spec]
                            (and (map? spec) (= #{:id :acquire! :prepare!} (set (keys spec)))
@@ -258,7 +258,7 @@
    not a caller's permission predicate. Uncertain releases remain held."
   [owner current!]
   (when-not (and (instance? PublishedOwner owner) (fn? current!)
-                 (not (simple/on-drain-thread?)))
+                 (not (v2/active-run)))
     (refuse! :invalid-retirement-owner))
   (let [ctx (.-ctx ^PublishedOwner owner)
         state (.-state ^PublishedOwner owner)]

@@ -37,7 +37,6 @@
             [org.replikativ.spindel.effects.track :refer [track]]
             [org.replikativ.spindel.incremental.interval :as iv]
             [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.engine.impl.simple :as simple]
             [taoensso.telemere :as tel]))
 
 ;; room-id → handle atom {:running? bool}
@@ -74,11 +73,7 @@
    way; a fire never throws out of the scheduler."
   [room aid s]
   (threads/future
-    ;; A future conveys its caller's bindings; the eval is not on the
-    ;; scheduler spin's drain.
-    (binding [simple/*in-drain?* false
-              ec/*spin-id* nil]
-      (let [outcome
+    (let [outcome
             (try
               (let [cctx (room-context/ensure-ctx!
                           room aid
@@ -102,7 +97,7 @@
         (disc/post! room (disc/message :scheduler :_activity outcome nil
                                        {:role :assistant
                                         :source :scheduler
-                                        :schedule-id (:schedule/id s)}))))))
+                                        :schedule-id (:schedule/id s)})))))
 
 (defn- fire-one!
   "Fire one schedule: a :schedule/code task evals in the agent's sandbox

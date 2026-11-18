@@ -20,7 +20,7 @@
             [dvergr.room.registry :as rreg]
             [dvergr.room.store :as store]
             [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.engine.impl.simple :as simple]
+            [org.replikativ.spindel.v2.core :as v2]
             [org.replikativ.spindel.spin.core :as spin-core]
             [taoensso.telemere :as tel]))
 
@@ -169,7 +169,7 @@
    that stage's physical outcome, without calling it again). Successful stages
    never repeat. No timers, new execution or recovery from replacement Rooms."
   [id expected action]
-  (when (simple/on-drain-thread?)
+  (when (v2/active-run)
     (throw (ex-info "Job recovery requires a HOST worker thread" {:type ::engine-thread})))
   (when-not (#{:retry :acknowledge} action)
     (throw (ex-info "Invalid Job recovery action" {:type ::invalid-recovery})))
@@ -245,8 +245,7 @@
                                    #(binding [ec/*execution-context* ctx]
                                       (spin-core/cancel-spin! spin)))
         (threads/native-future
-         (binding [simple/*in-drain?* false ec/*spin-id* nil]
-           (let [[status value error reason]
+         (let [[status value error reason]
                  (try
                    (let [value (binding [ec/*execution-context* ctx] @spin)]
                      (when finish (finish value))
@@ -255,7 +254,7 @@
                      (if (run/cancel-requested? id)
                        [:cancelled nil nil nil]
                        [:failed nil error nil])))]
-             (finish-owned! owner status value error reason)))))
+             (finish-owned! owner status value error reason))))
       (catch Throwable error
         ;; No monitor owns synchronous construction failure. The SAME staged
         ;; owner joins cleanup and adapter retirement exactly once here.

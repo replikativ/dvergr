@@ -33,7 +33,7 @@
             [jsonista.core :as json]
             [muschel.fs :as mfs]
             [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.engine.impl.simple :as simple])
+            [org.replikativ.spindel.v2.core :as v2])
   (:import [java.nio ByteBuffer]
            [java.nio.charset CharacterCodingException CodingErrorAction StandardCharsets]
            [java.util Base64]))
@@ -899,7 +899,7 @@
         error (volatile! nil)
         closed (volatile! nil)]
     (try
-      (when (simple/on-drain-thread?)
+      (when (v2/active-run)
         (throw (ex-info "Native file completion requires a host worker"
                         {:type ::blocking-completion})))
       (binding [ec/*execution-context* (:ctx room)]
