@@ -87,7 +87,9 @@
                 v (v2/value (:done h) 10000 ::timeout)]
             (is (gen/error-result? v) (pr-str v))
             (is (re-find #"timed out" (str (::gen/error v))))
-            (is (realized? closed)))))
+            ;; :done is delivered at once (Q8 (a)); the stalled call is
+            ;; closed by its cancellation right after
+            (is (true? (deref closed 5000 false))))))
       (finally
         (v2/release-world! w)
         (is (true? (v2/await-complete w 5000 false)))))))
