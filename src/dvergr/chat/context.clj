@@ -167,17 +167,17 @@
         new-state
         (swap! (selected chat-ctx :budget-signal)
                (fn [{:keys [total used by-type crossed-thresholds] :as budget}]
-                   (let [new-used (+ used cost)
-                         pct-used (if (pos? total) (/ (double new-used) total) 0.0)
-                         threshold (acct/check-thresholds pct-used (or crossed-thresholds #{}))
-                         new-crossed (if threshold
-                                       (conj (or crossed-thresholds #{}) (:pct threshold))
-                                       crossed-thresholds)]
-                     (assoc budget :total total
-                            :used new-used
-                            :by-type (update by-type resource-type (fnil + 0) amount)
-                            :crossed-thresholds new-crossed
-                            ::just-crossed threshold))))
+                 (let [new-used (+ used cost)
+                       pct-used (if (pos? total) (/ (double new-used) total) 0.0)
+                       threshold (acct/check-thresholds pct-used (or crossed-thresholds #{}))
+                       new-crossed (if threshold
+                                     (conj (or crossed-thresholds #{}) (:pct threshold))
+                                     crossed-thresholds)]
+                   (assoc budget :total total
+                          :used new-used
+                          :by-type (update by-type resource-type (fnil + 0) amount)
+                          :crossed-thresholds new-crossed
+                          ::just-crossed threshold))))
         threshold-info (::just-crossed new-state)
         ;; model spend on the one ledger: a Run with a microdollar wallet pays
         ;; from it, and has no more budget when it is empty

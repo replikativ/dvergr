@@ -187,9 +187,9 @@
   [pctx]
   (when-let [b (:budget-signal pctx)]
     (let [{:keys [total used]} @b]
-        (if (and (number? total) (pos? total))
-          (/ (double (or used 0)) total)
-          0.0))))
+      (if (and (number? total) (pos? total))
+        (/ (double (or used 0)) total)
+        0.0))))
 
 (defn crossed-thresholds
   "Return the set of budget threshold fractions already crossed."

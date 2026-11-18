@@ -321,10 +321,10 @@
   (swap! registry update :fork-topology
          (fn [topology]
            (update topology child-id
-             (fn [entry]
-               (assoc (or entry {:fork/id child-id})
-                      :fork/state :transferred
-                      :fork/owner owner)))))
+                   (fn [entry]
+                     (assoc (or entry {:fork/id child-id})
+                            :fork/state :transferred
+                            :fork/owner owner)))))
   nil)
 
 (defn untrack-fork!
@@ -335,12 +335,12 @@
     (swap! registry update :fork-topology
            (fn [topology]
              (let [entry (get topology child-id)]
-         (cond
-           (nil? entry) topology
-           (= expected-ygg-fork-id (:fork/ygg-id entry))
-           (do (vreset! result :released) (dissoc topology child-id))
-           :else
-           (do (vreset! result entry) topology)))))
+               (cond
+                 (nil? entry) topology
+                 (= expected-ygg-fork-id (:fork/ygg-id entry))
+                 (do (vreset! result :released) (dissoc topology child-id))
+                 :else
+                 (do (vreset! result entry) topology)))))
     (when (map? @result)
       (throw (ex-info "Structural fork identity mismatch"
                       {:type ::fork-identity-mismatch
