@@ -35,6 +35,18 @@ holds, not how it is implemented; the mechanism column of §12 records the one m
 the room world's root scope, a `:none` fork's owner task, a Run's task, or a job owner's world.
 No work runs unowned (no bare futures, executors or threads outside `offload`/`blocking`, K4).
 
+**O1a. Host executors.** Besides the engine's own executors, dvergr has exactly these:
+- the **host executor** (`dvergr.runtime.host`, virtual threads): host work no task can own, namely
+  bookkeeping after a join (`after-join!`: a Run's durable end, a job's cleanup stages, a turn's
+  preparation cleanups, which must run even after the room's world is released) and the I/O pumps
+  of a process whose owner is a task (stdout/stderr readers). An `on-joined` callback runs on the
+  world's processing thread and only hands work to this executor;
+- the **bus committer** (virtual threads, never interrupted, M1);
+- one **egress sender** per venue (ordered outbound sends).
+
+Periodic host work (mail sync, stream-stall detection) is an owned task with the engine's timer, not
+a scheduled thread.
+
 **O2.** World state holds plain data and world-neutral references only. Host objects (Room records,
 buses' commit locks, stores, sessions, atoms, functions) live in host registries keyed by room id
 or incarnation (H1).
@@ -63,6 +75,16 @@ exactly the named recipients (multicast, not broadcast); `:to nil` without recip
 **M5 Once per participant.** A participant reads one inbox (the union of its topics) and receives
 each matching message once. A topic added later applies from the inbox's current position
 [Q10].
+
+**M5a Read-ahead marks.** While its handler runs, a participant's active handler (the LLM arbiter)
+may read its inbox ahead of the participant. It marks each message it reads: `consume!` (handled
+in this turn; the participant skips it) or `defer!` with data (a later turn handles it, with the
+data merged in). The participant's loop resumes at its own position and takes each mark as it passes
+the message, so the order of the log is kept and the outcome does not depend on what the turn
+returns (silenced and cancelled turns return nil). Only the active handler sets marks; reads are
+sequential (the loop waits on the handler); the marks are dropped when the participant leaves. A
+topic added while a handler reads ahead applies from the participant's position, not the
+handler's.
 
 **M6 Identity and dedup.** Every message has an `:id` stamped before admission. A post whose `:id` is
 already in the log or the store is a duplicate: it is acknowledged and not appended again. This
@@ -181,7 +203,8 @@ join does not wait for it (only world completion does), so task bodies do not us
 **K5 Deadlines.** A deadline is a race between the work and a sleep **inside one task**: the work is
 created inside the racing task, so on timeout it is a loser and is cancelled; the caller continues at
 once, and the loser is joined by its owner (ultimately the room's close) [Q8]. Exactly one deadline per operation; no polled deadlines, watchdog threads or hard
-`deref` timeouts.
+`deref` timeouts. A stall bound (no progress for a while, e.g. a model stream) is an owned timer task
+that cancels the work, whose `on-cancel!` closes the stream.
 
 **K6 Shutdown joins.** Room close (L2) and daemon stop (L7) are the only places that wait with a wall
 clock; everything else waits on joins.
@@ -298,7 +321,9 @@ in CI on every port step:
 | Deadlines | one race per operation (K5) | ~7: polled `:deadline-nanos`, double deadlines in programs, watchdog threads, hard `deref` timeouts, `comb/timeout` assuming cancel |
 | Native work | `offload`/`blocking` owned by a task (K4) | 5 owners: program supervisor FutureTasks, evaluation `start-task!`, invocation, `future-handle`, jobs `native-future` (+ tool futures, process latch) |
 | Message entry | `post!`/`post` (M10) | `bus/post!` bypass, `emit-reply!` without fence, `propose-merge!` direct post |
-| Dedup | message id at admission (M6) | the store-only dedup + arbitration skip marks for read-ahead |
+| Dedup | message id at admission (M6) | the store-only dedup |
+| Read-ahead | per-participant marks set by the active handler (M5a) | a resume value threaded through every reply wrapper |
+| Host threads | the host executor, bus committer and egress senders (O1a) | settler pool, `native-executor`, `threads/future` sites, mail and watchdog scheduled threads |
 | Room teardown | close (L2) | merge/discard/rollback drains |
 | "Closing" state | one host record per incarnation | meta transfer state, world-state admissions, registry transitions |
 | Per-room host registries | owned by the room scope, dropped at completion | 9 maps with their own unregister hooks |
