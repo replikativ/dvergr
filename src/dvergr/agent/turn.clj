@@ -109,6 +109,7 @@
           capability-id (or capability-id (random-uuid))
           cctx (assoc (cond-> (chat-ctx/create-chat-context
                                (cond-> {:budget-dollars (or budget-dollars 1.0)
+                                        :execution-context execution-ctx
                                         :db-conn        db-conn
                                         :with-sci?      true
                                         :title          (or title "agent")}

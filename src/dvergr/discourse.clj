@@ -97,7 +97,7 @@
   ;; parent-id     : keyword/nil — parent Room's :id (nesting + forks).
   ;; participants  : atom of {id → Participant}
   ;; bus           : dvergr.runtime.bus.Bus — the routing substrate
-  ;; ctx           : spindel ExecutionContext (== bus's ctx)
+  ;; ctx           : the room's v2 world (dvergr.runtime.ctx/world)
   ;; forked-at-len : index into bus's log at fork time (nil/0 for root rooms)
   ;; store         : nil or PRoomStore for durability. When non-nil, the
   ;;                 bus persists every message-shaped event inside
@@ -316,7 +316,8 @@
      :slug      — string slug (default: (name id))
      :title     — display title (default: slug)
      :parent-id — parent room id keyword (default: nil)
-     :ctx       — spindel ExecutionContext (default: create fresh)
+     :ctx       — the room's world (required): a v2 world from
+                  `dvergr.runtime.ctx/world`, or a fork of one
      :store     — optional PRoomStore for durability. When provided,
                   every Message posted on the room's bus is appended
                   to the store inside `post!`; consumers reading via
@@ -327,8 +328,8 @@
                   the store on creation."
   [{:keys [id slug title parent-id ctx store meta]}]
   (assert id ":id is required")
-  (let [ctx   (or ctx (sp/create-execution-context))
-        slug  (or slug (name id))
+  (assert ctx ":ctx (the room's world) is required")
+  (let [slug  (or slug (name id))
         title (or title slug)
         ;; Durability-first (durable-cursor bus): the bus persists each
         ;; message-shaped event into the store INSIDE post!, before the
@@ -375,13 +376,10 @@
 
 (defn room
   "Backwards-compatible Room constructor. Prefer `make-room` for new
-   callers.
-
-   With one arg, allocates a fresh ExecutionContext; with two, uses
-   the provided ctx (useful for nested rooms / forks). The room has
-   no store, no parent-id, and an empty meta — purely ephemeral."
-  ([id] (room id (sp/create-execution-context)))
-  ([id ctx] (make-room {:id id :ctx ctx})))
+   callers. `w` is the room's world. The room has no store, no parent-id,
+   and an empty meta — purely ephemeral."
+  [id w]
+  (make-room {:id id :ctx w}))
 
 (defn participant
   "Construct a Participant.

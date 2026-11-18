@@ -53,7 +53,6 @@
   (:require [is.simm.partial-cps.sequence :as aseq]
             [is.simm.partial-cps.async :as async]
             [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.engine.context :as ectx]
             [org.replikativ.spindel.spin.cps :refer [spin]]
             [org.replikativ.spindel.spin.sync :as sync]
             [org.replikativ.spindel.effects.await :refer [await]]
@@ -275,7 +274,7 @@
    restarts it and it resumes from the cursor.
 
    Options:
-     :ctx             — existing execution context; default: a fresh one
+     :ctx             — the owning world (required)
      :durable-append! — optional (fn [msg]); called by post! BEFORE the
                         message becomes visible anywhere. Rooms pass a
                         store append here (idempotent by :id at the
@@ -288,10 +287,9 @@
                         typically `{:dvergr/origin <room-id>
                         :dvergr/scope :room}` or `:fork`. Required when
                         `:relay-to` is set."
-  ([] (create-bus {}))
   ([{:keys [ctx durable-append! durable-append-batch! relay-to relay-tag] :as _opts}]
-   (let [ctx (or ctx (ectx/create-execution-context))]
-     (binding [ec/*execution-context* ctx]
+   (assert ctx ":ctx (the owning world) is required")
+   (binding [ec/*execution-context* ctx]
        (let [source     (sync/create-mailbox ctx)
              hint-mbx   (sync/create-mailbox ctx)
              m          (mult/mult source)
@@ -307,7 +305,7 @@
                   log-state hint-mbx durable-append! pump
                   durable-append-batch! (atom [])
                   (java.util.concurrent.locks.ReentrantLock.)
-                  (atom []))))))))
+                  (atom [])))))))
 
 ;; ============================================================================
 ;; Posting
