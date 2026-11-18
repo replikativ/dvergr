@@ -6,6 +6,7 @@
             [datahike.api :as d]
             [datahike.connector :as connector]
             [dvergr.room.registry :as registry]
+            [dvergr.runtime.ctx :as rctx]
             [org.replikativ.spindel.engine.core :as ec]
             [org.replikativ.spindel.v2.core :as v2]
             [org.replikativ.spindel.yggdrasil :as ygg]
@@ -49,9 +50,7 @@
    or automatic recovery is safe without joined runtime reconciliation."
   [room-id ctx error]
   (let [state (atom {:phase :room-registration-uncertain :room/id room-id :ctx ctx})
-        recover! (fn []
-                   (binding [ec/*execution-context* (:ctx @state)]
-                     (refuse! :room-registration-needs-reconciliation)))]
+        recover! (fn [] (refuse! :room-registration-needs-reconciliation))]
     (retained-error state recover! error nil)))
 
 (defn recover!
@@ -71,7 +70,7 @@
    may already be observable, so uncertainty retains ownership, not rollback."
   [ctx {:keys [id acquire! prepare!] :as spec} current!]
   (when (v2/active-run) (refuse! :requires-host-thread))
-  (when-not (and ctx (:parent-ctx ctx) (map? spec)
+  (when-not (and ctx (rctx/world-token ctx) (map? spec)
                  (= #{:id :acquire! :prepare!} (set (keys spec)))
                  (string? id) (not (str/blank? id)) (<= (count id) 256)
                  (every? fn? [acquire! prepare! current!]))
@@ -141,7 +140,7 @@
    starts, failure is uncertain and NEVER triggers compensating teardown."
   [ctx specs publish!]
   (when (v2/active-run) (refuse! :requires-host-thread))
-  (when-not (and ctx (:parent-ctx ctx) (vector? specs) (<= 1 (count specs) 32) (fn? publish!)
+  (when-not (and ctx (rctx/world-token ctx) (vector? specs) (<= 1 (count specs) 32) (fn? publish!)
                  (every? (fn [spec]
                            (and (map? spec) (= #{:id :acquire! :prepare!} (set (keys spec)))
                                 (string? (:id spec)) (not (str/blank? (:id spec))) (<= (count (:id spec)) 256)

@@ -30,7 +30,6 @@
      :room         the current Room (may be nil)
      :agent-id     the focused agent keyword (may be nil)
      :daemon       the daemon map (for built-ins that need it)
-     :exec-ctx     the spindel execution context
      :available-tools  tool names available here (for skill eligibility)
      :room-dir     (optional) a room's sandbox-repo path — when given, that
                    room's own skills (`:room` scope) participate in the

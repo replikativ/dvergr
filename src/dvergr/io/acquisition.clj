@@ -4,7 +4,8 @@
   (:require [datahike.api :as dh]
             [hasch.core :as hasch]
             [dvergr.artifact :as artifact]
-            [org.replikativ.spindel.engine.core :as ec]))
+            [dvergr.runtime.ctx :as rctx]
+            [org.replikativ.spindel.v2.core :as v2]))
 
 (def ^:dynamic *scope*
   "Host-owned tool invocation scope, conveyed by supervised evaluation workers.
@@ -84,14 +85,14 @@
   (if-let [{:keys [conn room-id run-id tool-use-id execution-ctx] :as scope} *scope*]
     (let [id (random-uuid)
           request-origin (origin (:url opts))
-          world (if (ec/execution-context-bound?) (ec/current-execution-context) execution-ctx)
+          world (or (v2/current-world) execution-ctx)
           started (cond-> {:acquisition/id id :acquisition/room-id room-id
                            :acquisition/run-id run-id :acquisition/status :started
                            :acquisition/request-key (request-key opts)
                            :acquisition/method (keyword (or (:method opts) :get))
                            :acquisition/started-at (java.util.Date.)}
                     request-origin (assoc :acquisition/origin request-origin)
-                    (:fork-id world) (assoc :acquisition/world-id (str (:fork-id world)))
+                    (rctx/world-token world) (assoc :acquisition/world-id (str (rctx/world-token world)))
                     tool-use-id (assoc :acquisition/tool-use-id (str tool-use-id)))]
       (dh/transact conn [started])
       (let [outcome (try {:response (perform)} (catch Exception e {:error e}))

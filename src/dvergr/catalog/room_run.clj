@@ -33,8 +33,7 @@
             [dvergr.catalog.room :as room-wf]
             [dvergr.ops :as ops]
             [dvergr.rooms.files :as room-files]
-            [dvergr.substrate.log :as log]
-            [org.replikativ.spindel.engine.core :as ec]))
+            [dvergr.substrate.log :as log]))
 
 (def ^:private options
   [[nil "--models MODELS" "Comma-separated model ids or aliases" :parse-fn #(str/split % #",")]
@@ -218,8 +217,7 @@
               ;; detached evaluation cleanup, before the home closes
               _ (try (evaluation/await-cleanups! r) (catch Throwable _ nil))
               scorecard (when-let [id (:scorecard report)]
-                          (binding [ec/*execution-context* (:ctx r)]
-                            (experiment/scorecard r (parse-uuid id))))]
+                          (experiment/scorecard r (parse-uuid id)))]
           {:home (str home) :room name :job done :experiment exp-id
            :scorecard scorecard
            :failed-cells (if scorecard 0 (- (cell-count b opts) (verdicts daemon name exp-id)))

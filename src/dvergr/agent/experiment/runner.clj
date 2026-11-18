@@ -454,7 +454,7 @@
   "The live rooms of the daemon's home other than its global room."
   [daemon]
   (let [global (or (:global-room-slug (:config daemon)) "boardroom")]
-    (->> (binding [ec/*execution-context* (:execution-ctx daemon)] (sdb/all-rooms))
+    (->> (sdb/all-rooms)
          (map :room/slug)
          (remove #{global})
          sort

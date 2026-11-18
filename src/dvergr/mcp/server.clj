@@ -33,7 +33,6 @@
             [dvergr.chat.context :as chat-context]
             [dvergr.substrate.paths :as paths]
             [malli.json-schema :as mjs]
-            [org.replikativ.spindel.engine.core :as ec]
             [jsonista.core :as json])
   (:import (java.net ServerSocket Socket)
            (java.io BufferedReader InputStreamReader BufferedWriter OutputStreamWriter)))
@@ -68,14 +67,14 @@
 
 (defn set-host!
   "Use `host` for MCP operations in an embedding application without a daemon.
-   The same map `dvergr.ops/invoke` accepts: `:execution-ctx` and optional
+   The same map `dvergr.ops/invoke` accepts: optional
    `:config {:auth {:authorize …}}`. Does not start a daemon or open stores.
    The host owns this process-level transport configuration, not a room or
    fork. Set before starting listeners; stop them before clearing with nil.
    Authentication remains the transport's responsibility."
   [host]
-  (when (and host (not (and (map? host) (:execution-ctx host))))
-    (throw (ex-info "An MCP host needs :execution-ctx" {:type ::invalid-host})))
+  (when (and host (not (map? host)))
+    (throw (ex-info "An MCP host is a map" {:type ::invalid-host})))
   (reset! embedded-host host)
   nil)
 
@@ -168,21 +167,20 @@
         ensure-ctx!  (requiring-resolve 'dvergr.agent.room-context/ensure-ctx!)
         repl?        (and selection (= "clojure_eval" tname))]
     (ops/check! dmn principal (authz-request tname nil input room))
-    (binding [ec/*execution-context* (:ctx room)]
-      (let [cctx (ensure-ctx! room (cond repl? (repl/session-actor selection principal)
-                                         (principal/local? principal) :mcp
-                                         :else (principal/actor principal)) {})
-            sci-ctx (cond-> (chat-context/sci-context-in cctx (:ctx room))
-                      repl? (repl/install! dmn selection room))]
+    (let [cctx (ensure-ctx! room (cond repl? (repl/session-actor selection principal)
+                                       (principal/local? principal) :mcp
+                                       :else (principal/actor principal)) {})
+          sci-ctx (cond-> (chat-context/sci-context-in cctx (:ctx room))
+                    repl? (repl/install! dmn selection room))]
         ;; the REPL's dvergr.ops functions run for this caller, whoever defined them
-        (binding [repl/*caller* {:principal principal :selection selection}]
-          (execute tname input (make-context {:sci-ctx  sci-ctx
-                                              :db-conn  (:db-conn cctx)
-                                              :chat-ctx cctx
-                                              :execution-ctx (:ctx room)
+      (binding [repl/*caller* {:principal principal :selection selection}]
+        (execute tname input (make-context {:sci-ctx  sci-ctx
+                                            :db-conn  (:db-conn cctx)
+                                            :chat-ctx cctx
+                                            :execution-ctx (:ctx room)
                                               ;; `execute` authorizes for it again
-                                              :principal principal
-                                              :authz-room room})))))))
+                                            :principal principal
+                                            :authz-room room}))))))
 
 (defn- coding-tool [tname tdef]
   (let [annotations (surface/tool-annotations tname)]
@@ -250,11 +248,10 @@
         eval-string* (requiring-resolve 'sci.core/eval-string*)
         authz-request (requiring-resolve 'dvergr.tools/authz-request)]
     (ops/check! dmn principal (authz-request "repl_describe" nil {} room))
-    (binding [ec/*execution-context* (:ctx room)]
-      (let [cctx (ensure-ctx! room (repl/session-actor selection principal) {})
-            sci-ctx (repl/install! (chat-context/sci-context-in cctx (:ctx room)) dmn selection room)]
+    (let [cctx (ensure-ctx! room (repl/session-actor selection principal) {})
+          sci-ctx (repl/install! (chat-context/sci-context-in cctx (:ctx room)) dmn selection room)]
         ;; the call is evaluated in SCI too: all-ns needs its context
-        (eval-string* sci-ctx (str "(" describe-form " " (pr-str query) ")"))))))
+      (eval-string* sci-ctx (str "(" describe-form " " (pr-str query) ")")))))
 
 (def ^:private describe-tool
   (let [tname "repl_describe"

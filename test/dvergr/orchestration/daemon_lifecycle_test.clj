@@ -4,7 +4,7 @@
             [dvergr.orchestration.daemon :as daemon]
             [dvergr.system.db :as sdb]
             [dvergr.system.rooms :as rooms]
-            [org.replikativ.spindel.engine.core :as ec]
+            [dvergr.room.registry :as registry]
             [dvergr.substrate.paths :as paths]
             [dvergr.substrate.config :as config]
             [dvergr.security.allowlist :as allowlist]
@@ -72,8 +72,8 @@
         (let [release rooms/release-room-stores!]
           (with-redefs [rooms/release-room-stores!
                         (fn []
-                          (is (identical? (:execution-ctx d) ec/*execution-context*)
-                              "shutdown releases under the actual owning root")
+                          (is (empty? (registry/list-rooms))
+                              "shutdown releases stores after every room closed")
                           (release))]
             (is (= :stopped (daemon/stop! d)))))
         (is (= :stopped @(:status d)))

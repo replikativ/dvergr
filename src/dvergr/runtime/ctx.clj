@@ -15,8 +15,7 @@
    not make (an inference particle's canonical fork) inherits its parent's
    lineage, so it is a descendant too, but has no token of its own: it owns
    nothing it inherited (`world-token` is nil)."
-  (:require [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.v2.core :as v2])
+  (:require [org.replikativ.spindel.v2.core :as v2])
   (:import [java.util Collections Map WeakHashMap]))
 
 (def ^:private lineage-path [:dvergr/lineage])
@@ -126,19 +125,3 @@
        (throw (ex-info "SCI capability has no world binding"
                        {:binding-id binding-id
                         :owner-token (world-token owner)}))))
-
-;; ---------------------------------------------------------------------------
-;; Old engine, left for port step 3: the daemon root of the room projections
-;; (messages, facts, scheduler, clock) and the root guards in system/rooms.
-;; Step 3 makes rooms independent worlds and the control plane host level
-;; (research F1), which removes both.
-
-(defn root-ctx
-  "Walk a ctx's parent chain to the root (the ctx whose `:parent-ctx` is nil)."
-  [ctx]
-  (if-let [p (:parent-ctx ctx)] (recur p) ctx))
-
-(defn current-root
-  "The root of the currently-bound execution context."
-  []
-  (root-ctx (ec/current-execution-context)))

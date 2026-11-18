@@ -45,7 +45,6 @@
   "Build an adapter from injected transport fns.
 
    Required:
-     :ctx           — execution context the rooms live on
      :ensure-room   — (fn [chat-id]) → live discourse Room for the venue
                       (find-or-create + register + join the routed agent)
      :ensure-actor  — (fn [user]) → actor-id keyword for a normalized remote
@@ -65,9 +64,8 @@
                       identical, so the mirror prefixes `[<name>] ` (multiple
                       agents in a group, or distinguishing the agent from the
                       human). Defaults to the actor-id's name."
-  [{:keys [ctx send-fn ensure-room ensure-actor default-agent speaker-name]}]
-  {:ctx           ctx
-   :send-fn       send-fn
+  [{:keys [send-fn ensure-room ensure-actor default-agent speaker-name]}]
+  {:send-fn       send-fn
    :ensure-room   ensure-room
    :ensure-actor  ensure-actor
    :default-agent default-agent
@@ -103,7 +101,6 @@
   [adapter chat-id actor-id]
   (d/participant
    {:id  actor-id
-    :ctx (:ctx adapter)
     :on-message
     (fn [_p msg]
       (let [text  (:content msg)

@@ -57,6 +57,18 @@
 ;; child callers are refused before acquiring this process-local monitor.
 (defonce ^:private profiled-creation-lock (Object.))
 
+(defn- canonical-world?
+  "Whether `ctx` is a room world dvergr made (`dvergr.runtime.ctx/world`): a
+   room's own world, never a foreign or bare one."
+  [ctx]
+  (some? (rctx/world-token ctx)))
+
+(defn- assert-host!
+  "Refuse inside a v2 body: room lifecycle runs on host threads."
+  [msg]
+  (when (v2/active-run)
+    (throw (ex-info msg {:type ::requires-host}))))
+
 (defn- cache-context! [id ctx owner]
   (let [row (d/entity @(sdb/get-conn) [:room/id id])]
     (swap! room-ctxs assoc id {:ctx ctx :owner owner
@@ -95,8 +107,7 @@
   [id room]
   (let [entry (assert-readable-entry! id (get @room-ctxs id))]
     (when-not (and (uuid? id) entry (not (v2/active-run))
-                   (identical? (ec/current-execution-context) (rctx/current-root))
-                   (identical? (rctx/current-root) (rctx/root-ctx (:ctx entry)))
+                   (canonical-world? (:ctx entry))
                    (identical? (:ctx entry) (:ctx room))
                    (= (:slug entry) (:slug room))
                    (identical? room (room-registry/lookup (:id room)))
@@ -118,11 +129,9 @@
    files, commits, control rows and permanent checkpoint pins are preserved.
    Missing ownership or uncertain release is a hold, never guessed success."
   [id room]
-  (when-not (and (uuid? id) room (not (v2/active-run))
-                 (ec/execution-context-bound?)
-                 (identical? (ec/current-execution-context) (rctx/current-root))
-                 (:ctx room) (identical? (rctx/current-root) (rctx/root-ctx (:ctx room))))
-    (throw (ex-info "Room retirement requires its actual host root" {:type ::requires-host-root})))
+  (when-not (and (uuid? id) room (not (v2/active-run)) (canonical-world? (:ctx room)))
+    (throw (ex-info "Room retirement requires a host thread and the room's own world"
+                    {:type ::requires-host})))
   (room-registry/with-close-reservation!
     room :removed
     (fn [_]
@@ -205,11 +214,10 @@
     true))
 
 (defn- release-published-entry! [id entry]
-  (let [ctx (:ctx entry) root (rctx/current-root)
+  (let [ctx (:ctx entry)
         room (:room entry)
         current! (fn []
                    (when-not (and (identical? entry (get @room-ctxs id))
-                                  (identical? root (rctx/root-ctx ctx))
                                   (nil? (room-registry/lookup (room-store/slug->room-id (:slug entry))))
                                   (not-any? #(rctx/descendant-world? (:ctx %) ctx)
                                             (room-registry/list-rooms))
@@ -238,12 +246,7 @@
   []
   (assert-no-retained-preparation!)
   (when (some :owner (vals @room-ctxs))
-    (when-not (and (not (v2/active-run)) (ec/execution-context-bound?)
-                   (identical? (ec/current-execution-context) (rctx/current-root))
-                   (every? #(identical? (rctx/current-root) (rctx/root-ctx (:ctx %)))
-                           (vals @room-ctxs)))
-      (throw (ex-info "Tracked Room shutdown requires the owning host root"
-                      {:type ::requires-host-root}))))
+    (assert-host! "Tracked Room shutdown runs on a host thread"))
   (doseq [[id {:keys [ctx owner] :as entry}] @room-ctxs]
     (if owner
       (release-published-entry! id entry)
@@ -482,12 +485,9 @@
     (do
       (assert-readable-entry! room-id entry)
       ;; A transport-only restart keeps the room runtime alive. Replacing its
-      ;; context would strand the existing registry Room/bus on the old fork.
-      ;; A different daemon root, however, must explicitly stop/release its
-      ;; predecessor; silently reusing or replacing those handles is unsafe.
-      (when-not (identical? (rctx/current-root) (rctx/root-ctx (:ctx entry)))
-        (throw (ex-info "Release the previous daemon's room stores before hydration"
-                        {:type ::stale-room-context :room/id room-id})))
+      ;; world would strand the existing registry Room/bus. A daemon stop
+      ;; releases every entry (`release-room-stores!`), so a new daemon finds
+      ;; none of its predecessor's.
       (boolean (get @room-hydration-errors room-id)))
     true))
 
@@ -564,7 +564,7 @@
    register that room's systems INTO it — so per-room msgs/KB/repo survive a
    restart with the same per-room-composite isolation `provision-room!` set up.
    The `room-ctxs` map + composites are in-memory, so this runs at boot after the
-   system DB is up. Requires a bound ctx (its `current-root` is the fork parent).
+   system DB is up. Host only; each room gets a world of its own.
    Repeating hydration on the SAME daemon root preserves existing room
    contexts/handles (e.g. an embedder's web-only restart). Failed/missing rooms
    may retry. A new daemon root requires release-room-stores! first; hydration
@@ -612,7 +612,7 @@
 (defn provision-profiled-room!
   "HOST ONLY explicit creation, not a transport/authorization API. Options are
    the closed room-intent/create! input; trusted policies are a separate host
-   argument. Requires a bound root context and a non-engine host thread.
+   argument. Requires a host thread (not a v2 body).
    :type defaults to :project; :personal-ai requires :owner-id. The requested
    type is recorded before native initialization and retained at publication.
 
@@ -622,10 +622,7 @@
    existing slug is NEVER success or automatic retry. Fulltext is deliberately
    not started here: async builds need separately owned lifecycle handling."
   [options trusted-profiles]
-  (when (or (v2/active-run) (not (ec/execution-context-bound?))
-            (not (identical? (ec/current-execution-context) (rctx/current-root))))
-    (throw (ex-info "Profiled Room creation requires a bound host root thread"
-                    {:type ::requires-host-root})))
+  (assert-host! "Profiled Room creation requires a host thread")
   (when-not (keyword? (:repository-profile options))
     (throw (ex-info "Explicit repository profile is required" {:type ::invalid-repository-profile})))
   ;; Validate the host policy BEFORE creating even control-store intent.
@@ -683,7 +680,7 @@
    messages store + KB + repo as yggdrasil systems, recorded in the system DB and
    attached `:owner`. The room runs on this ctx (its bus/turn/composite), so a
    later `fork-context (:ctx room)` branches ONLY these systems. Idempotent on
-   `slug`. Requires a bound ctx (whose `current-root` is the fork parent).
+   `slug`. Host only; the room gets a world of its own.
    Returns `{:room-id … :room-ctx …}` (`:existing? true` if already provisioned).
 
    `:repo-source` (a local checkout or Git URL, with `:repo-branch`) makes the
@@ -1336,16 +1333,12 @@
    grants. An uncertain native acquisition/registration retains its exact owner
    in the existing preparation gate; no automatic compensation or retry."
   [room-id system-id]
-  (when (or (v2/active-run) (not (ec/execution-context-bound?))
-            (not (identical? (ec/current-execution-context) (rctx/current-root))))
-    (throw (ex-info "Live KB attachment requires a bound host root"
-                    {:type ::requires-host-root})))
+  (assert-host! "Live KB attachment requires a host thread")
   (when-not (and (uuid? room-id) (uuid? system-id))
     (throw (ex-info "Room and KB registry UUIDs required" {:type ::invalid-kb-attachment})))
   (locking profiled-creation-lock
     (let [ctx (room-ctx-for room-id)
-          _ (when-not (and ctx (not (identical? ctx (rctx/current-root)))
-                           (identical? (rctx/current-root) (rctx/root-ctx ctx)))
+          _ (when-not (and ctx (canonical-world? ctx))
               (throw (ex-info "Canonical live Room context required" {:type ::not-prepared :room/id room-id})))
           control (sdb/get-conn)
           initial @control

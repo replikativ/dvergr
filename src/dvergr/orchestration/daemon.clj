@@ -1,12 +1,13 @@
 (ns dvergr.orchestration.daemon
   "Persistent agent runtime daemon.
 
-   The daemon is the long-running process that holds the spindel execution
-   context, agent registry, kabel peer, and channel connections. It's the
-   'main' of dvergr when running as a service.
+   The daemon is the long-running process that holds the control plane (its
+   control world with the peer bus and the rooms tree), the rooms (each an
+   independent v2 world), and channel connections. It's the 'main' of dvergr
+   when running as a service.
 
    Responsibilities:
-   1. Bootstrap: Create execution context, register as :default
+   1. Bootstrap: the control plane, then every room in a world of its own
    2. Agent lifecycle: Create, start, stop agents; maintain registry
    3. Channel management: Connect Telegram bot, wire on-message to dispatch
    4. Message dispatch: Route incoming messages to appropriate agents
@@ -20,7 +21,6 @@
 
      (list-agents d)
      (stop! d)"
-  (:refer-clojure :exclude [await])
   (:require [dvergr.substrate.config :as config]
             [dvergr.substrate.paths :as paths]
             [dvergr.principal :as principal]
@@ -51,7 +51,6 @@
             [dvergr.drive.blobs :as blobs]
             [dvergr.drive.integration :as drive-integration]
             [dvergr.rooms.subsystems :as subsystems]
-            [dvergr.runtime.clock :as clock]
             [dvergr.substrate.geschichte :as geschichte]
             ;; dvergr.web.server lives in src-clients/ and is loaded
             ;; opt-in via the :cli/:tui aliases. Use `web-server-fn`
@@ -61,7 +60,8 @@
             [dvergr.security.allowlist :as allowlist]
             [dvergr.rooms :as rooms]
             [dvergr.room.registry :as rreg]
-            [dvergr.runtime.peer-bus :as peer-bus]
+            [dvergr.runtime.control :as control]
+            [dvergr.rooms.tree :as rooms-tree]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.discourse.definitions :as defs]
             ;; Intakes now live as sandbox SOURCE (resources/sandbox stdlib (cloned from ../dvergr-sandbox)/intake/*),
@@ -69,12 +69,6 @@
             ;; dvergr.intake.mail (optional) is guard-required in start! below.
             [dvergr.tools.llm-call]
             [datahike.api :as dh]
-            [yggdrasil.adapters.datahike :as dh-adapter]
-            [org.replikativ.spindel.engine.core :as rtc]
-            [org.replikativ.spindel.engine.context :as ctx]
-            [org.replikativ.spindel.yggdrasil :as ygg]
-            [org.replikativ.spindel.core :as sp :refer [spin await]]
-            [org.replikativ.spindel.spin.combinators :as comb]
             [clojure.string :as str]
             [clojure.set]
             [clojure.java.io :as io]
@@ -86,7 +80,8 @@
 
 (defrecord Daemon
            [config          ;; Original config map
-            execution-ctx   ;; Spindel execution context (== room's :ctx)
+            control         ;; the daemon's control plane (dvergr.runtime.control):
+                            ;; its control world, the peer bus, the rooms tree
             discourse-room  ;; ROOT room — every agent is a participant here, so presence ==
                    ;; membership (an agent is "online" by being joined). Also the
                    ;; venue for daemon-injected system notices (`:from :_system`).
@@ -136,57 +131,6 @@
    so the registry is fully populated."
   []
   (into {} (remove (fn [[k _]] (excluded-from-daemon k))) @tools/registry))
-
-;; ============================================================================
-;; Shared Execution Context
-;;
-;; Each daemon owns one spindel execution context and its peer-bus. The daemon
-;; registers no workspace on it (`:with-git? false`): rooms carry their own
-;; Geschichte workspaces and stores. The daemon is the only caller.
-;; ============================================================================
-
-(defn create-shared-context
-  "Create a shared execution context, optionally with the fallback Geschichte
-   workspace system registered, and the daemon peer-bus.
-
-   Options:
-     :with-git?       — register the Geschichte workspace system (legacy option
-                        name retained for callers)
-                        (default true)
-     :with-datahike?  — no-op, kept for callers (there is no shared chat DB)
-     :repo-path       — Geschichte Datahike store path
-     :worktrees-dir   — ignored legacy option; virtual workspaces are Datahike
-                        branches and have no worktree directory
-     :db-path         — no-op, kept for callers"
-  [& {:keys [with-git? with-datahike? repo-path worktrees-dir db-path]
-      :or {with-git?      true
-           with-datahike? true
-           ;; The authoritative agent workspace store, never dvergr's checkout.
-           repo-path      (paths/workspace-store)}}]
-  (let [base-ctx (ctx/create-execution-context)]
-    (binding [rtc/*execution-context* base-ctx]
-      (when with-git?
-        (try
-          ;; create-system initializes/imports the sandbox seed when necessary.
-          (ygg/register! (geschichte/create-system :scope repo-path))
-          (catch Exception e
-            (tel/log! {:level :warn :id :daemon/git-init-failed
-                       :data {:error (.getMessage e)}}
-                      "Could not register Geschichte workspace system"))))
-      ;; RF5 S4.3: the shared "dvergr-chat-db" datahike is GONE. The room registry
-      ;; + identity live in the global system-db (dvergr.system.db); each room's
-      ;; conversation + cost ledger live in its OWN per-room messages store. The
-      ;; `with-datahike?`/`db-path` args are retained (no-op) for caller compat.
-
-      ;; Daemon-wide peer-bus. Sits on the base-ctx; every room/fork
-      ;; bus relays into it (see dvergr.discourse/fork-room and the
-      ;; future Room constructor). Cross-cutting subscribers — TUI
-      ;; pending-review badge, audit, oversight agents — tap one
-      ;; place instead of N rooms.
-      (peer-bus/create! base-ctx)
-      (tel/log! {:id :daemon/peer-bus-registered}
-                "Registered daemon peer-bus")
-      base-ctx)))
 
 ;; ============================================================================
 ;; Agent Profiles
@@ -330,8 +274,7 @@
    as an ordinary turn (huginn prompt + intake tools make it an intake agent —
    plain config, no engine knowledge)."
   [daemon safe-config target-room]
-  (let [exec-ctx      (:execution-ctx daemon)
-        base-prompt   (or (:system-prompt safe-config)
+  (let [base-prompt   (or (:system-prompt safe-config)
                           (load-agent-prompt (or (:profile safe-config)
                                                  (:id safe-config)))
                           ;; No profile file and no explicit :system-prompt → still
@@ -367,8 +310,7 @@
                   :isolation     (or (:isolation safe-config) :sci)}
         :tools   tools-map
         :sandbox (:sandbox safe-config)
-        :budget  {:dollars (or (:budget-dollars safe-config) 0.25)}
-        :ctx     exec-ctx}))))
+        :budget  {:dollars (or (:budget-dollars safe-config) 0.25)}}))))
 
 (defn join-agent-to-room!
   "Join the agent described by `safe-config` into `room` as a room-bound
@@ -377,8 +319,7 @@
    to attach the routed agent to a per-chat Room on demand. Returns the room."
   [daemon safe-config room]
   (when-not (contains? @(:participants room) (:id safe-config))
-    (binding [rtc/*execution-context* (:ctx room)]
-      (d/join room (build-room-participant daemon safe-config room))))
+    (d/join room (build-room-participant daemon safe-config room)))
   room)
 
 (defn create-agent!
@@ -402,8 +343,7 @@
 
    Returns the registered Participant."
   [daemon agent-config]
-  (let [exec-ctx        (:execution-ctx daemon)
-        room            (:discourse-room daemon)
+  (let [room            (:discourse-room daemon)
         safe-config     (resolve-safe-config agent-config)
         agent-id        (:id safe-config)
         room-slugs      (:rooms safe-config)]
@@ -417,22 +357,21 @@
     (let [;; Base Participant joined to the daemon's root room (for
           ;; Telegram dispatch, system events, ad-hoc messaging).
           participant (build-room-participant daemon safe-config room)]
-      (binding [rtc/*execution-context* exec-ctx]
-        (d/join room participant)
+      (do (d/join room participant)
       ;; ALSO join into:
       ;;   (a) the global room — every agent should be reachable here
       ;;       so the user can chat with anyone in one shared transcript
       ;;   (b) each :rooms slug from the agent's config (extra project rooms, etc.)
       ;; Deduplicate so an agent doesn't join the same room twice if
       ;; their config already lists the global slug.
-        (let [global-slug (or (:global-room-slug (:config daemon)) "boardroom")
-              all-slugs   (distinct (cons global-slug (map str room-slugs)))]
-          (doseq [slug all-slugs]
-            (let [room-id (keyword (str slug))]
-              (if-let [pr-room (rreg/lookup room-id)]
-                (join-agent-to-room! daemon safe-config pr-room)
-                (tel/log! {:level :warn :id :daemon/agent-room-not-found
-                           :data {:agent-id agent-id :slug slug}})))))
+          (let [global-slug (or (:global-room-slug (:config daemon)) "boardroom")
+                all-slugs   (distinct (cons global-slug (map str room-slugs)))]
+            (doseq [slug all-slugs]
+              (let [room-id (keyword (str slug))]
+                (if-let [pr-room (rreg/lookup room-id)]
+                  (join-agent-to-room! daemon safe-config pr-room)
+                  (tel/log! {:level :warn :id :daemon/agent-room-not-found
+                             :data {:agent-id agent-id :slug slug}})))))
       ;; Ensure a durable actor row exists for this agent (idempotent) — this is
       ;; the SINGLE materialization point for every hosted agent (config-declared,
       ;; file-autostarted, or runtime-created), so the actors ⋈ membership view
@@ -440,8 +379,8 @@
       ;; Use the RAW agent-config, not safe-config: safe-config's :tools
       ;; has been resolved to a tool-def map (with fns), which isn't
       ;; EDN-round-trippable for the actor :config field.
-        (when-let [conn (daemon-sys-conn)]
-          (actors/ensure-agent! conn agent-id agent-config)))
+          (when-let [conn (daemon-sys-conn)]
+            (actors/ensure-agent! conn agent-id agent-config)))
     ;; Identity = the actor row (above); presence = room membership (the
     ;; d/join calls above). No separate runtime registry.
       participant)))
@@ -455,8 +394,7 @@
    `fields` is the ops/create-agent! field map (:id required). Returns the
    agent view, or nil if the id already exists / no chat DB."
   [daemon fields]
-  (let [view (binding [rtc/*execution-context* (:execution-ctx daemon)]
-               (ops/create-agent! fields))]
+  (let [view (ops/create-agent! fields)]
     (when view
       (create-agent! daemon (-> (select-keys fields [:provider :model :tags :tools
                                                      :description :budget-dollars :rooms])
@@ -469,20 +407,14 @@
    pumps are cancelled and its subscriptions closed (`d/leave`). The
    durable actor row is left intact (use actors/dismiss! to retire it)."
   [daemon agent-id]
-  (binding [rtc/*execution-context* (:execution-ctx daemon)]
-    ;; create-agent! joins the agent to several rooms (daemon + global +
-    ;; each config :rooms slug). Leave ALL of them so presence correctly
-    ;; drops — leaving only the daemon room would leak membership in the
-    ;; global/config rooms and keep `online?` true.
-    (doseq [room (rreg/list-rooms)]
-      (when-let [participant (get @(:participants room) agent-id)]
-        (binding [rtc/*execution-context* (:ctx room)]
-          (d/leave room agent-id (:participant/incarnation participant)))
-        (preparation/drain-participant! room participant)
+  (do (doseq [room (rreg/list-rooms)]
+        (when-let [participant (get @(:participants room) agent-id)]
+          (d/leave room agent-id (:participant/incarnation participant))
+          (preparation/drain-participant! room participant)
         ;; Drop the agent's cached working ctx for this room (unsubscribe its
         ;; bus fold). It re-seeds from the store next time the agent rejoins.
-        (room-context/drop-ctx! room agent-id {:if-absent? true})))
-    :stopped))
+          (room-context/drop-ctx! room agent-id {:if-absent? true})))
+      :stopped))
 
 ;; ============================================================================
 ;; Online-agent view — actors ⋈ room membership (replaces registry reads)
@@ -506,18 +438,17 @@
    boot-time `daemon :config` when no row exists yet. nil if unknown to both.
    Callers pass the result through `resolve-safe-config`."
   [daemon agent-id]
-  (binding [rtc/*execution-context* (:execution-ctx daemon)]
-    (if-let [actor (when-let [conn (daemon-sys-conn)]
-                     (actors/lookup conn agent-id))]
-      (let [boot (get-in daemon [:config :agents agent-id])]
-        (cond-> (assoc (or (:config actor) {}) :id agent-id)
-          (:name actor)        (assoc :name (:name actor))
-          (seq (:skills actor)) (assoc :tags (:skills actor))
+  (if-let [actor (when-let [conn (daemon-sys-conn)]
+                   (actors/lookup conn agent-id))]
+    (let [boot (get-in daemon [:config :agents agent-id])]
+      (cond-> (assoc (or (:config actor) {}) :id agent-id)
+        (:name actor)        (assoc :name (:name actor))
+        (seq (:skills actor)) (assoc :tags (:skills actor))
           ;; a row written before agents had :sandbox keeps the declared one
-          (and (not (contains? (:config actor) :sandbox)) (contains? boot :sandbox))
-          (assoc :sandbox (:sandbox boot))))
-      (when-let [cfg (get-in daemon [:config :agents agent-id])]
-        (assoc cfg :id agent-id)))))
+        (and (not (contains? (:config actor) :sandbox)) (contains? boot :sandbox))
+        (assoc :sandbox (:sandbox boot))))
+    (when-let [cfg (get-in daemon [:config :agents agent-id])]
+      (assoc cfg :id agent-id))))
 
 ;; ============================================================================
 ;; Medium adapter — Telegram (D/E/F step 3b-1)
@@ -535,21 +466,19 @@
    venue) and ensure `agent-id` (a configured agent) is joined. Returns the
    live discourse Room, or nil if there's no chat DB conn."
   [daemon chat-id agent-id]
-  (binding [rtc/*execution-context* (:execution-ctx daemon)]
-    (let [slug    (str "tg-" chat-id)
-          room-id (rstore/slug->room-id slug)
-          room    (or (rreg/lookup room-id)
-                      (do (rooms/create-room!
-                           {:title            (str "Telegram " chat-id)
-                            :slug             slug
-                            :type             :telegram-mirror
-                            :telegram-chat-id chat-id
-                            :ctx              (:execution-ctx daemon)})
-                          (rreg/lookup room-id)))]
-      (when (and room agent-id)
-        (when-let [cfg (agent-join-config daemon agent-id)]
-          (join-agent-to-room! daemon (resolve-safe-config cfg) room)))
-      room)))
+  (let [slug    (str "tg-" chat-id)
+        room-id (rstore/slug->room-id slug)
+        room    (or (rreg/lookup room-id)
+                    (do (rooms/create-room!
+                         {:title            (str "Telegram " chat-id)
+                          :slug             slug
+                          :type             :telegram-mirror
+                          :telegram-chat-id chat-id})
+                        (rreg/lookup room-id)))]
+    (when (and room agent-id)
+      (when-let [cfg (agent-join-config daemon agent-id)]
+        (join-agent-to-room! daemon (resolve-safe-config cfg) room)))
+    room))
 
 (defn- fmt-tool-use
   "One line of tool detail — '🔧 name  <input>' (input stripped of :db/id noise,
@@ -567,17 +496,16 @@
    send time for the collapsed detail block). Best-effort."
   [daemon chat-id]
   (try
-    (binding [rtc/*execution-context* (:execution-ctx daemon)]
-      (when-let [room (rreg/lookup (rstore/slug->room-id (str "tg-" chat-id)))]
-        (->> (d/messages room {:limit 40})
-             reverse
-             (take-while #(not= :user (:role %)))
-             (mapcat :tool-uses)
-             (remove nil?)
-             (map fmt-tool-use)
-             (remove str/blank?)
-             distinct
-             vec)))
+    (when-let [room (rreg/lookup (rstore/slug->room-id (str "tg-" chat-id)))]
+      (->> (d/messages room {:limit 40})
+           reverse
+           (take-while #(not= :user (:role %)))
+           (mapcat :tool-uses)
+           (remove nil?)
+           (map fmt-tool-use)
+           (remove str/blank?)
+           distinct
+           vec))
     (catch Throwable _ nil)))
 
 (defn- telegram-caps
@@ -585,8 +513,7 @@
    (`dvergr.channels.telegram/make-daemon-adapter`). Built here because the
    telegram ns must not depend on the daemon."
   [daemon token default-agent-id tool-exec?]
-  {:ctx           (:execution-ctx daemon)
-   :token         token
+  {:token         token
    :default-agent default-agent-id
    ;; The daemon value, so the Telegram handler can build the host ctx for the
    ;; unified slash-command registry (dvergr.discourse.commands) — passed as
@@ -652,20 +579,18 @@
    another room (a principal's own DM with the agent, `agent_open`)."
   ([daemon agent-id] (ensure-agent-room! daemon agent-id nil))
   ([daemon agent-id {:keys [slug]}]
-   (binding [rtc/*execution-context* (:execution-ctx daemon)]
-     (let [slug    (or slug (str "dm-" (name agent-id)))
-           room-id (rstore/slug->room-id slug)
-           room    (or (rreg/lookup room-id)
-                       (do (rooms/create-room!
-                            {:title (str "Chat with " (name agent-id))
-                             :slug  slug
-                             :type  :dm
-                             :ctx   (:execution-ctx daemon)})
-                           (rreg/lookup room-id)))]
-       (when (and room agent-id)
-         (when-let [cfg (agent-join-config daemon agent-id)]
-           (join-agent-to-room! daemon (resolve-safe-config cfg) room)))
-       room))))
+   (let [slug    (or slug (str "dm-" (name agent-id)))
+         room-id (rstore/slug->room-id slug)
+         room    (or (rreg/lookup room-id)
+                     (do (rooms/create-room!
+                          {:title (str "Chat with " (name agent-id))
+                           :slug  slug
+                           :type  :dm})
+                         (rreg/lookup room-id)))]
+     (when (and room agent-id)
+       (when-let [cfg (agent-join-config daemon agent-id)]
+         (join-agent-to-room! daemon (resolve-safe-config cfg) room)))
+     room)))
 
 ;; ============================================================================
 ;; Daemon Lifecycle
@@ -683,32 +608,31 @@
 ;; ---------------------------------------------------------------------------
 (defonce ^:private gc-thread (atom nil))
 
-(defn- run-gc-sweep! [exec-ctx {:keys [retention-days]}]
+(defn- run-gc-sweep! [{:keys [retention-days]}]
   (let [remove-before (when retention-days
                         (java.util.Date. (- (System/currentTimeMillis)
                                             (* (long retention-days) 24 60 60 1000))))
         opts (cond-> {} remove-before (assoc :remove-before remove-before))]
-    (binding [rtc/*execution-context* exec-ctx]
-      (try (let [r (srooms/gc-stores! opts)]
-             (tel/log! {:id :rooms/gc-sweep :data r} "Storage GC sweep complete"))
-           (catch Throwable e
-             (tel/log! {:level :warn :id :rooms/gc-failed :data {:error (.getMessage e)}}
-                       "Storage GC sweep failed"))))))
+    (try (let [r (srooms/gc-stores! opts)]
+           (tel/log! {:id :rooms/gc-sweep :data r} "Storage GC sweep complete"))
+         (catch Throwable e
+           (tel/log! {:level :warn :id :rooms/gc-failed :data {:error (.getMessage e)}}
+                     "Storage GC sweep failed")))))
 
 (defn- start-gc-loop!
   "The storage GC loop: a boot sweep, then one every `interval-ms`. It waits
    on a stop promise, not in `Thread/sleep`: an interrupt can be swallowed
    inside a sweep (store I/O), and a loop that then slept on would hold
    `stop-gc-loop!` for its whole timeout."
-  [exec-ctx {:keys [interval-ms] :or {interval-ms 21600000} :as gc-cfg}]
+  [{:keys [interval-ms] :or {interval-ms 21600000} :as gc-cfg}]
   (let [stop (promise)
         t (Thread.
            (fn []
              (when-not (realized? stop)
-               (run-gc-sweep! exec-ctx gc-cfg))          ; boot sweep
+               (run-gc-sweep! gc-cfg))          ; boot sweep
              (loop []
                (when (= ::sweep (deref stop (long interval-ms) ::sweep))
-                 (run-gc-sweep! exec-ctx gc-cfg)
+                 (run-gc-sweep! gc-cfg)
                  (recur))))
            "dvergr-storage-gc")]
     (.setDaemon t true)
@@ -849,14 +773,15 @@
   ;; (sidecar/REPL) fall back to the `.dvergr/workspace` directory directly
   ;; (workspace-root), so we just keep that dir present.
   (geschichte/ensure-repository! (paths/workspace-store))
-  (let [exec-ctx       (create-shared-context :with-git? false
-                                              :with-datahike? true
-                                              :db-path (:db-path config))
+  (let [;; the daemon's control plane: its own world with the peer bus and
+        ;; the rooms tree (no root execution context: rooms are worlds of
+        ;; their own)
+        control        (control/create!)
         discourse-room (doto (d/room :daemon (rctx/world))
                          ;; until the start completes, `abort-start!` closes it
                          (->> (reset! starting-room)))
         status-a       (atom :starting)
-        daemon         (->Daemon config exec-ctx discourse-room
+        daemon         (->Daemon config control discourse-room
                                  nil nil status-a)]
     ;; Name the root discourse-room in the host registry so the SCI sandbox
     ;; (and any other consumer) can reach it without a Daemon handle.
@@ -874,15 +799,12 @@
     ;; datahike connection. The legacy dvergr.rooms.bus is gone —
     ;; agents subscribe to rooms by being Participants in their
     ;; discourse Rooms.
-    (binding [rtc/*execution-context* exec-ctx]
-      ;; RF5 S4.3: chat-db is gone (registry → system-db, conversations → per-room
-      ;; stores). stats/rooms init were already no-ops; boot the rest directly.
-      (do
+    (do
 
         ;; Derive the agent-scoped tool commands (/clojure_eval <agent> …,
         ;; /shell, /knowledge_search) into the unified slash-command registry,
         ;; now that the tool registry is populated. Idempotent.
-        ((requiring-resolve 'dvergr.agent.tool-commands/register!))
+      ((requiring-resolve 'dvergr.agent.tool-commands/register!))
 
         ;; (Config-declared agents are materialized into the durable :actor/*
         ;; table lazily by the create-agent! loop below — its ensure-agent! call
@@ -897,22 +819,22 @@
         ;; its systems into it — the composite + room-ctx map are in-memory, so a
         ;; restart must rebuild them. hydrate-registry! then builds each Room ON
         ;; its room-ctx, so this MUST run before it.
-        (srooms/hydrate-rooms!)
-        (rooms/hydrate-registry! exec-ctx)
-        (doseq [room (dvergr.room.registry/list-rooms :where #(some? (:store %)))]
-          (binding [rtc/*execution-context* (:ctx room)]
-            ((requiring-resolve 'dvergr.agent.review/recover-interrupted!) room)))
+      (srooms/hydrate-rooms!)
+      (rooms/hydrate-registry!)
+      (rooms-tree/refresh!)
+      (doseq [room (dvergr.room.registry/list-rooms :where #(some? (:store %)))]
+        ((requiring-resolve 'dvergr.agent.review/recover-interrupted!) room))
 
         ;; P3: GC abandoned fork worktrees/branches. Fork rooms are in-memory only,
         ;; so any fork branch on disk now is an orphan from a prior run — prune it.
-        (try
-          (let [n (srooms/gc-orphan-fork-branches!)]
-            (when (pos? n)
-              (tel/log! {:id :rooms/fork-gc :data {:pruned n}}
-                        (str "Pruned " n " orphan fork branch(es) on boot"))))
-          (catch Throwable e
-            (tel/log! {:level :warn :id :rooms/fork-gc-failed :data {:error (.getMessage e)}}
-                      "Orphan-fork GC failed")))
+      (try
+        (let [n (srooms/gc-orphan-fork-branches!)]
+          (when (pos? n)
+            (tel/log! {:id :rooms/fork-gc :data {:pruned n}}
+                      (str "Pruned " n " orphan fork branch(es) on boot"))))
+        (catch Throwable e
+          (tel/log! {:level :warn :id :rooms/fork-gc-failed :data {:error (.getMessage e)}}
+                    "Orphan-fork GC failed")))
 
         ;; Storage GC loop (datahike index reclamation) on a dedicated thread —
         ;; boot sweep + periodic. Prevents the unbounded `.dvergr` growth that
@@ -921,48 +843,46 @@
         ;; as the experiment, as they did before homes)
         ;; `:gc {:enabled? true}` only: datahike's gc-storage can delete a whole
         ;; store when its mark is incomplete (datahike#1117)
-        (if (and (map? (:gc config)) (:enabled? (:gc config)))
-          (do (srooms/enable-storage-gc! true)
-              (start-gc-loop! exec-ctx (:gc config)))
-          (do (srooms/enable-storage-gc! false)
-              (tel/log! {:id :rooms/gc-off} "Storage GC is off (enable with :gc {:enabled? true})")))
+      (if (and (map? (:gc config)) (:enabled? (:gc config)))
+        (do (srooms/enable-storage-gc! true)
+            (start-gc-loop! (:gc config)))
+        (do (srooms/enable-storage-gc! false)
+            (tel/log! {:id :rooms/gc-off} "Storage GC is off (enable with :gc {:enabled? true})")))
 
         ;; Auto-create THE global room — the single default channel
         ;; every registered agent auto-joins. Slug is configurable via
         ;; :global-room-slug in config (default "boardroom"). All
         ;; user-created rooms are sub-rooms of this one unless they
         ;; opt out by setting their own :parent-id.
-        (let [global-slug (or (:global-room-slug config) "boardroom")
-              global-title (or (:global-room-title config) "Boardroom")]
-          (when-not (rooms/get-room-by-slug global-slug)
-            (rooms/create-room!
-             {:title global-title
-              :slug  global-slug
-              :type  :internal
-              :ctx   exec-ctx})
-            (tel/log! {:id :daemon/global-room-created
-                       :data {:slug global-slug}}
-                      "Created global room")))
+      (let [global-slug (or (:global-room-slug config) "boardroom")
+            global-title (or (:global-room-title config) "Boardroom")]
+        (when-not (rooms/get-room-by-slug global-slug)
+          (rooms/create-room!
+           {:title global-title
+            :slug  global-slug
+            :type  :internal})
+          (tel/log! {:id :daemon/global-room-created
+                     :data {:slug global-slug}}
+                    "Created global room")))
 
         ;; Optional additional rooms from config (:bootstrap-rooms).
         ;; Each entry: {:slug "..." :title "..." :parent-slug "..."}.
         ;; Parent defaults to the global room via create-room!.
-        (doseq [{:keys [slug title parent-slug]} (:bootstrap-rooms config)]
-          (when-not (rooms/get-room-by-slug slug)
-            (rooms/create-room!
-             (cond-> {:title title
-                      :slug  slug
-                      :type  :internal
-                      :ctx   exec-ctx}
-               parent-slug (assoc :parent-id parent-slug)))
-            (tel/log! {:id :daemon/bootstrap-room-created :data {:slug slug}}
-                      "Created bootstrap room")))
+      (doseq [{:keys [slug title parent-slug]} (:bootstrap-rooms config)]
+        (when-not (rooms/get-room-by-slug slug)
+          (rooms/create-room!
+           (cond-> {:title title
+                    :slug  slug
+                    :type  :internal}
+             parent-slug (assoc :parent-id parent-slug)))
+          (tel/log! {:id :daemon/bootstrap-room-created :data {:slug slug}}
+                    "Created bootstrap room")))
 
 ;; (RF5: the calendar folded into the per-room scheduler — `scheduler/*`
         ;; schedules ARE the calendar (`:once` at `:schedule/next-fire` = an event),
         ;; rendered via `dvergr.room/schedules`; the room scheduler spin fires them.
         ;; The standalone calendar subsystem + dispatcher + iCal sync are gone.)
-        nil))
+      nil)
 
     ;; Create configured agents (after bus init so room sources can subscribe)
     (doseq [[agent-id agent-config] (:agents config)]
@@ -990,21 +910,20 @@
     ;; optional sugar, not the only path. `rooms: ["*"]` expands to every room.
     ;; Idempotent: the first boot writes the actor row, so subsequent boots host
     ;; it via the durable-rows loop above instead.
-    (binding [rtc/*execution-context* exec-ctx]
-      (let [conn      (daemon-sys-conn)
-            all-slugs (mapv :slug (rreg/list-rooms))
-            durable?  (fn [aid] (when conn
-                                  (some-> (actors/lookup conn aid)
-                                          :status (not= :retired))))]
-        (doseq [[aid cfg] (when-not (:headless? config) (defs/autostart-agents))
-                :when (and (not (get-in config [:agents aid]))
-                           (not (durable? aid)))]
-          (let [cfg (cond-> cfg
-                      (some #{"*"} (:rooms cfg))
-                      (assoc :rooms (vec (remove #{"*"} (concat (:rooms cfg) all-slugs)))))]
-            (tel/log! {:id :daemon/autostart-agent :data {:agent-id aid :rooms (:rooms cfg)}}
-                      "Autostarting file-defined agent")
-            (create-agent! daemon cfg)))))
+    (let [conn      (daemon-sys-conn)
+          all-slugs (mapv :slug (rreg/list-rooms))
+          durable?  (fn [aid] (when conn
+                                (some-> (actors/lookup conn aid)
+                                        :status (not= :retired))))]
+      (doseq [[aid cfg] (when-not (:headless? config) (defs/autostart-agents))
+              :when (and (not (get-in config [:agents aid]))
+                         (not (durable? aid)))]
+        (let [cfg (cond-> cfg
+                    (some #{"*"} (:rooms cfg))
+                    (assoc :rooms (vec (remove #{"*"} (concat (:rooms cfg) all-slugs)))))]
+          (tel/log! {:id :daemon/autostart-agent :data {:agent-id aid :rooms (:rooms cfg)}}
+                    "Autostarting file-defined agent")
+          (create-agent! daemon cfg))))
 
     ;; Restore ROOM-side membership. An agent added to a UI-created room is
     ;; stored in that room's durable `:room/agent-ids`, but the loops above only
@@ -1013,15 +932,14 @@
     ;; restart even though the membership persisted. Now that every agent is
     ;; online, re-join each room's durable members — `join-agent-to-room!` is
     ;; idempotent, so this composes with the config/:rooms joins. (dvergr #12)
-    (binding [rtc/*execution-context* exec-ctx]
-      (doseq [{:room/keys [slug agent-ids]} (when-not (:headless? config) (sdb/all-rooms))
-              :when (seq agent-ids)
-              :let  [room (rreg/lookup (rstore/slug->room-id slug))]
-              :when room
-              aid   agent-ids
-              :let  [cfg (agent-join-config daemon aid)]
-              :when cfg]
-        (join-agent-to-room! daemon (resolve-safe-config cfg) room)))
+    (doseq [{:room/keys [slug agent-ids]} (when-not (:headless? config) (sdb/all-rooms))
+            :when (seq agent-ids)
+            :let  [room (rreg/lookup (rstore/slug->room-id slug))]
+            :when room
+            aid   agent-ids
+            :let  [cfg (agent-join-config daemon aid)]
+            :when cfg]
+      (join-agent-to-room! daemon (resolve-safe-config cfg) room))
 
     ;; Boardroom-mirror sink: DROPPED (D/E/F 3b-1). Agent replies now live in
     ;; the room where the conversation happened; an agent that should post to
@@ -1119,7 +1037,7 @@
         ;; schedulers, RF5). Room subsystems self-attach on register via hooks
         ;; armed by loading dvergr.rooms.subsystems.
         (try
-          (subsystems/start-room-subsystems! exec-ctx config)
+          (subsystems/start-room-subsystems! config)
           (catch Exception e
             (tel/log! {:level :warn :id :daemon/subsystems-start-failed
                        :data {:error (.getMessage e)}} "Room subsystems failed to start")))
@@ -1162,16 +1080,11 @@
   ;; Leave all registered participants from the discourse room and
   ;; unregister them (`d/leave` cancels their spins and pumps). Reserved `_`-prefixed ids (e.g. the
   ;; `:_activity` lane) are not agents — skip them.
-  (binding [rtc/*execution-context* (:execution-ctx daemon)]
-    (doseq [agent-id (->> (some-> (:discourse-room daemon) :participants deref keys)
-                          (remove #(.startsWith (name %) "_")))]
-      (tel/log! {:id :daemon/stop-agent :data {:agent-id agent-id}} "Stopping agent")
-      (try (stop-agent! daemon agent-id)
-           (catch Exception _))))
-
-  ;; Stop the reactive clock heartbeat (per-room scheduler spins go quiet with
-  ;; it; their rows persist in each room's store and resume on next boot).
-  (clock/stop!)
+  (doseq [agent-id (->> (some-> (:discourse-room daemon) :participants deref keys)
+                        (remove #(.startsWith (name %) "_")))]
+    (tel/log! {:id :daemon/stop-agent :data {:agent-id agent-id}} "Stopping agent")
+    (try (stop-agent! daemon agent-id)
+         (catch Exception _)))
 
   ;; Stop HTTP server (only if dvergr.web.server is on the classpath)
   (when (:http-server daemon)
@@ -1192,41 +1105,43 @@
     (tel/log! {:id :daemon/telegram-disconnecting} "Disconnecting Telegram")
     (channels/disconnect! (:id tg-ch)))
 
-  ;; Every Room owns work before a working context or Run exists. Do not infer
-  ;; quiescence from the cache or only the daemon Room. Keep the shared executor
-  ;; alive until ALL canonical Rooms have drained; failures retain stores/ctxs.
-  (let [shutdown (d/close-registered-rooms! (:execution-ctx daemon))]
+  ;; Close every Room: each one's world (or a fork's owner) is released and
+  ;; joined against one deadline — its schedulers, clocks, projections and
+  ;; participants with it. A room whose close missed the deadline stays
+  ;; registered and reachable, and its stores stay open.
+  (let [{:keys [stuck]} (d/close-registered-rooms!)]
     (room-context/clear-all!)
     (rreg/set-discourse-root! nil)
-    (peer-bus/release!)
-    (binding [rtc/*execution-context* (:execution-ctx daemon)]
+    (if (seq stuck)
+      (tel/log! {:level :warn :id :daemon/rooms-stuck :data {:rooms stuck}}
+                "Rooms did not stop in time: they stay registered, their stores open")
       (srooms/release-room-stores!))
-    (d/close-shutdown-contexts! shutdown))
-
-  (reset! (:status daemon) :stopped)
-  (reset! current-daemon nil)
-  (tel/log! {:id :daemon/stopped} "Daemon stopped")
-  :stopped)
+    (control/stop! (:control daemon))
+    (reset! (:status daemon) :stopped)
+    (reset! current-daemon nil)
+    (tel/log! {:id :daemon/stopped} "Daemon stopped")
+    (if (seq stuck)
+      {:status :stuck :rooms stuck}
+      :stopped)))
 
 (defn abort-start!
   "Undo what a `start!` that threw had begun, with no daemon to `stop!`: the
-   GC loop, the host slots (root discourse room, peer-bus), the root discourse
-   room (its context's drain), the room contexts and their stores. Best-effort; for a
-   host that retries in the same process (`runner/open-home!`)."
+   GC loop, the root discourse room slot, every registered room (closed), the
+   room worlds' stores and the control plane. Best-effort; for a host that
+   retries in the same process (`runner/open-home!`)."
   []
   (stop-gc-loop!)
   (srooms/enable-storage-gc! false)
   (try (mail/stop-sync!) (catch Throwable _ nil))
   (rreg/set-discourse-root! nil)
-  (peer-bus/release!)
-  (if-let [room @starting-room]
-    (let [shutdown (d/close-registered-rooms! (:ctx room))]
-      (room-context/clear-all!)
-      (binding [rtc/*execution-context* (:ctx room)]
-        (srooms/release-room-stores!))
-      (d/close-shutdown-contexts! shutdown)
-      (reset! starting-room nil))
-    (srooms/release-room-stores!))
+  (let [{:keys [stuck]} (d/close-registered-rooms!)]
+    (room-context/clear-all!)
+    (if (seq stuck)
+      (tel/log! {:level :warn :id :daemon/rooms-stuck :data {:rooms stuck}}
+                "Rooms did not stop in time: they stay registered, their stores open")
+      (srooms/release-room-stores!)))
+  (reset! starting-room nil)
+  (control/stop! (control/current))
   (reset! current-daemon nil)
   :aborted)
 
@@ -1248,30 +1163,23 @@
 ;; ============================================================================
 
 (defn list-agents
-  "List all agents managed by the daemon.
-
-   Self-binds the daemon's execution context so the ctx-scoped registry
-   reads land on the daemon's ctx regardless of caller binding."
-  [daemon]
-  (binding [rtc/*execution-context* (or (:execution-ctx daemon)
-                                        rtc/*execution-context*)]
-    (actors/online-actors)))
+  "List all agents managed by the daemon (presence: the host registry)."
+  [_daemon]
+  (actors/online-actors))
 
 (defn daemon-status
   "Get daemon status summary."
   [daemon]
-  (binding [rtc/*execution-context* (or (:execution-ctx daemon)
-                                        rtc/*execution-context*)]
-    {:status @(:status daemon)
-     :agents (count (actors/online-actors))
-     :telegram-connected? (some? (:telegram-ch daemon))
-     :http-running? (if-let [f (try (requiring-resolve 'dvergr.web.server/running?)
+  {:status @(:status daemon)
+   :agents (count (actors/online-actors))
+   :telegram-connected? (some? (:telegram-ch daemon))
+   :http-running? (if-let [f (try (requiring-resolve 'dvergr.web.server/running?)
+                                  (catch Throwable _ nil))]
+                    (f) false)
+   :http-port     (when-let [f (try (requiring-resolve 'dvergr.web.server/server-port)
                                     (catch Throwable _ nil))]
-                      (f) false)
-     :http-port     (when-let [f (try (requiring-resolve 'dvergr.web.server/server-port)
-                                      (catch Throwable _ nil))]
-                      (f))
-     :schedules (count (scheduler/list-all-schedules))}))
+                    (f))
+   :schedules (count (scheduler/list-all-schedules))})
 
 (comment
   ;; Example usage:

@@ -3,9 +3,9 @@
    booted-lite) daemon, on the spindel/discourse algebra.
 
    Mental model:
-     - A `Room` is the one handle. It carries its own execution context, so every
-       fn binds the ctx for you — you never write `(binding …)`, and forking just
-       works because a fork's Room carries the fork's ctx.
+     - A `Room` is the one handle. It carries its own world, so there is nothing
+       to bind — you never write `(binding …)`, and forking just works because a
+       fork's Room carries the fork's world.
      - `(room :id)` and `(spawn …)` hand you a Room; every other fn takes one.
      - `(invoke op args)` reaches ANY operation in the `dvergr.ops` spec by name —
        the same call-path the web / MCP / Telegram / TUI use, so the REPL is
@@ -28,6 +28,7 @@
    daemon needed — `start!` boots a lite one)."
   (:require [dvergr.runtime.threads :as threads]
             [dvergr.runtime.ctx :as rctx]
+            [dvergr.runtime.control :as control]
             [clojure.java.shell]
             [dvergr.audio.record :as rec]
             [dvergr.actors :as actors]
@@ -42,11 +43,10 @@
             [dvergr.orchestration.skills :as skills]
             [dvergr.orchestration.tasks :as tasks]
             [dvergr.system.db :as sdb]
-            [org.replikativ.spindel.engine.core :as rtc]
             [org.replikativ.spindel.yggdrasil :as ygg]))
 
 ;; ============================================================================
-;; Daemon attach + ctx binding
+;; Daemon attach
 ;; ============================================================================
 
 (defn- current-daemon! []
@@ -54,66 +54,49 @@
       (throw (ex-info "No daemon running — `(c/start!)` or launch `clj -M:cli`."
                       {:cause :daemon-not-running}))))
 
-(defn- with-ctx
-  "Bind the daemon's ctx; pass `[daemon ctx conn]` to `f`. For daemon-level ops
-   (registry, actors). Room-level ops bind the Room's own ctx instead.
-   RF5 S4.3: there is no chat-db — `conn` is nil; ops read system-db (sdb) or the
-   in-memory registry directly. The arg is kept for call-site shape compat."
+(defn- with-daemon
+  "Call `(f daemon)` with the attached daemon (throws when none runs). Rooms
+   are worlds of their own: nothing is bound."
   [f]
-  (let [daem (current-daemon!)
-        ctx  (:execution-ctx daem)]
-    (binding [rtc/*execution-context* ctx]
-      (f daem ctx nil))))
-
-(defmacro ^:private in-room
-  "Run body with the ROOM's execution context bound (forks carry their own)."
-  [room & body]
-  `(binding [rtc/*execution-context* (:ctx ~room)] ~@body))
+  (f (current-daemon!)))
 
 ;; ============================================================================
 ;; Lifecycle — boot-lite-or-attach
 ;; ============================================================================
 
-(defonce ^:private !lite-ctx (atom nil))
+;; the control plane of a lite daemon `start!` booted (nil when attached)
+(defonce ^:private !lite (atom nil))
 
 (defn start!
   "Ensure a daemon is attached. If one is running (`clj -M:cli` sets
-   current-daemon), no-op (attach). Otherwise boot a lightweight daemon — ctx +
-   peer-bus + git — and register it as current-daemon so every `c/*` fn drives it.
-   Idempotent. Returns :attached | :booted-lite.
-
-   `:worktrees-dir` is accepted as a legacy no-op; workspaces are virtual
-   Datahike branches."
-  [& {:keys [worktrees-dir]
-      :or {worktrees-dir ".dvergr/worktrees"}}]
+   current-daemon), no-op (attach). Otherwise boot a lightweight daemon — its
+   control plane (control world, peer bus, rooms tree) — and register it as
+   current-daemon so every `c/*` fn drives it. Idempotent. Returns :attached |
+   :booted-lite."
+  [& _]
   (if @daemon/current-daemon
     :attached
-    ;; :with-git? false — like the real daemon (daemon.clj). Booting a root git on
-    ;; the host cwd would register dvergr's OWN checkout as a git system that every
-    ;; room ctx then inherits, so current-git-system could resolve to the dvergr
-    ;; source tree (a sandbox escape). Rooms register their own repo; room-less use
-    ;; falls back to safe-workspace-root.
-    (let [ctx (daemon/create-shared-context
-               :worktrees-dir worktrees-dir
-               :with-git? false :with-datahike? true)]
-      (reset! !lite-ctx ctx)
-      (reset! daemon/current-daemon {:execution-ctx ctx :status (atom :running) :config {}})
+    (let [control (control/create!)]
+      (reset! !lite control)
+      (reset! daemon/current-daemon {:control control :status (atom :running) :config {}})
       :booted-lite)))
 
 (defn stop!
-  "Tear down a lite daemon booted by `start!` (no-op when attached to a real one)."
+  "Tear down a lite daemon booted by `start!` (no-op when attached to a real
+   one): every registered room is closed (joined), then the control plane.
+   Returns :stopped, or {:status :stuck :rooms …} when rooms missed the close
+   deadline (they stay registered)."
   []
-  (if-let [ctx @!lite-ctx]
-    (let [shutdown (d/close-registered-rooms! ctx)]
-      (binding [rtc/*execution-context* ctx]
-        ((requiring-resolve 'dvergr.agent.room-context/clear-all!))
-        (try ((requiring-resolve 'dvergr.rooms.messages/clear-all!))     (catch Throwable _))
+  (if-let [control @!lite]
+    (let [{:keys [stuck]} (d/close-registered-rooms!)]
+      ((requiring-resolve 'dvergr.agent.room-context/clear-all!))
+      (try ((requiring-resolve 'dvergr.rooms.messages/clear-all!)) (catch Throwable _))
+      (when-not (seq stuck)
         ((requiring-resolve 'dvergr.system.rooms/release-room-stores!)))
-        ;; release the ctx's drain thread / executor (was leaked — never closed)
-      (d/close-shutdown-contexts! shutdown)
-      (reset! !lite-ctx nil)
+      (control/stop! control)
+      (reset! !lite nil)
       (reset! daemon/current-daemon nil)
-      :stopped)
+      (if (seq stuck) {:status :stuck :rooms stuck} :stopped))
     :attached-noop))
 
 ;; ============================================================================
@@ -123,13 +106,13 @@
 (defn rooms
   "All Rooms in the registry (persistent + forks) — a vector of Room values."
   []
-  (with-ctx (fn [_ _ _] (vec (rreg/list-rooms)))))
+  (with-daemon (fn [_] (vec (rreg/list-rooms)))))
 
 (defn room
   "Look up a Room by id (keyword) or slug (string). → Room | nil. The ONE explicit
    id→Room step; every other fn takes the Room."
   [id-or-slug]
-  (with-ctx (fn [_ _ _] (rreg/lookup (if (string? id-or-slug) (keyword id-or-slug) id-or-slug)))))
+  (with-daemon (fn [_] (rreg/lookup (if (string? id-or-slug) (keyword id-or-slug) id-or-slug)))))
 
 (defn active-runs
   "Live Run snapshots. With a Room handle, restrict to that Room."
@@ -159,22 +142,20 @@
    `personas/coder`), :tools, :model, :provider, :system-prompt, :budget (dollars),
    :register? (add to the registry so the web/TUI see it)."
   [{:keys [id persona register?] :or {persona personas/coder} :as opts}]
-  (with-ctx
-    (fn [_ ctx _]
-      (let [id    (or id (keyword (str "agent-" (subs (str (random-uuid)) 0 8))))
-            room  (d/room id (rctx/world))
-            agent (binding [rtc/*execution-context* ctx]
-                    (persona (-> (dissoc opts :persona :register?)
-                                 (assoc :id id :ctx ctx))))]
-        (binding [rtc/*execution-context* ctx] (d/join room agent))
-        (when register? (rreg/register! room))
-        room))))
+  (with-daemon (fn [_]
+                 (let [id    (or id (keyword (str "agent-" (subs (str (random-uuid)) 0 8))))
+                       room  (d/room id (rctx/world))
+                       agent (persona (-> (dissoc opts :persona :register?)
+                                          (assoc :id id :ctx (:ctx room))))]
+                   (d/join room agent)
+                   (when register? (rreg/register! room))
+                   room))))
 
 (defn register!
   "Put `room` in the registry so the web/TUI/other REPL sessions can reach it by
    id. Returns the Room. (Orthogonal to spawn — spawn :register? true is the same.)"
   [room]
-  (with-ctx (fn [_ _ _] (rreg/register! room))))
+  (with-daemon (fn [_] (rreg/register! room))))
 
 ;; ============================================================================
 ;; Messages — one explicit verb
@@ -186,10 +167,9 @@
    ignores it). Returns the posted Message. The agent's reply is async — read it
    with `history`/`watch`."
   [room from to text]
-  (in-room room
-           (let [m (d/message from to text nil {:role :user})]
-             (d/post! room m)
-             m)))
+  (let [m (d/message from to text nil {:role :user})]
+    (d/post! room m)
+    m))
 
 (defn voice!
   "Voice input from the terminal/REPL: record the microphone until you
@@ -210,7 +190,7 @@
                      {:bytes bytes :mime "audio/wav"}))]
         (if text
           (do (println (str "→ 🎤 " text))
-              (post! room from (in-room room (d/room-target room)) (str "🎤 " text)))
+              (post! room from (d/room-target room) (str "🎤 " text)))
           (do (println "voice!: no speech recognized") nil))))
     (println "voice!: no recorder found (need pw-record or arecord)")))
 
@@ -222,29 +202,20 @@
   "The room's message history (store-backed) as `[{:from :role :content} …]`."
   ([room] (history room 50))
   ([room n]
-   (in-room room
-            (->> (d/messages room {:limit n})
-                 (mapv (fn [m] {:from (:from m) :role (:role m) :content (:content m)}))))))
+   (->> (d/messages room {:limit n})
+        (mapv (fn [m] {:from (:from m) :role (:role m) :content (:content m)})))))
 
 (defn watch
   "The last `n` messages off the live bus log (poll-friendly)."
   ([room] (watch room 20))
-  ([room n] (in-room room (->> (d/log room) (take-last n) vec))))
+  ([room n] (->> (d/log room) (take-last n) vec)))
 
 (defn close!
-  "Stop the room's agent(s) and tear down the room (closes the bus + spins).
-   A Room on the attached daemon's own context does not own that context's
-   executor; stop! (for a lite daemon) or the owning host releases it. Other
-   standalone/child contexts retain discourse's ordinary close semantics."
+  "Stop the room's agent(s) and close the room: everything it ran is joined
+   (`dvergr.discourse/close-room!`). Returns :closed, or the stuck report when
+   the close missed its deadline."
   [room]
-  (let [context (:ctx room)
-        daemon-context (:execution-ctx @daemon/current-daemon)
-        daemon-owned? (and daemon-context
-                           (= (:fork-id context) (:fork-id daemon-context))
-                           (every? #(identical? (get context %) (get daemon-context %))
-                                   [:backend :running :executor]))]
-    (in-room room (d/close-room! room {:close-context? (not daemon-owned?)})))
-  :closed)
+  (or (d/close-room! room) :closed))
 
 ;; ============================================================================
 ;; Forks — the self-modifying flow
@@ -254,7 +225,7 @@
   "Fork `room` into a Geschichte workspace branch + Datahike branches (CoW).
    Returns the fork Room."
   ([room] (fork room {:isolation :ctx}))
-  ([room opts] (in-room room (d/fork-room room opts))))
+  ([room opts] (d/fork-room room opts)))
 
 (defn diff
   "The workspace diff this fork has accumulated over its parent — {:branch :parent-branch
@@ -265,24 +236,23 @@
 (defn merge!
   "Merge the fork into its parent (derived from the fork's :parent-id) — land it."
   [fork]
-  (with-ctx
-    (fn [_ ctx _]
-      (let [parent (rreg/lookup (:parent-id fork))]
-        (binding [rtc/*execution-context* ctx] (d/merge-room parent fork))
-        :merged))))
+  (with-daemon (fn [_]
+                 (let [parent (rreg/lookup (:parent-id fork))]
+                   (d/merge-room parent fork)
+                   :merged))))
 
 (defn discard!
   "Drop the fork and its branches without merging."
   [fork]
-  (with-ctx (fn [_ ctx _]
-              (let [{:keys [outcome settlement in-progress?]}
-                    (binding [rtc/*execution-context* ctx] (d/discard-outcome fork))]
-                (when (and (= :lost outcome)
-                           (or in-progress? (not= :discarded (:op settlement))))
-                  (throw (ex-info (str "Fork " (:id fork) (if in-progress? " is being " " was ")
-                                       (name (:op settlement)))
-                                  {:type ::discard-refused :settlement settlement})))
-                :discarded))))
+  (with-daemon (fn [_]
+                 (let [{:keys [outcome settlement in-progress?]}
+                       (d/discard-outcome fork)]
+                   (when (and (= :lost outcome)
+                              (or in-progress? (not= :discarded (:op settlement))))
+                     (throw (ex-info (str "Fork " (:id fork) (if in-progress? " is being " " was ")
+                                          (name (:op settlement)))
+                                     {:type ::discard-refused :settlement settlement})))
+                   :discarded))))
 
 (defn- promise-watching-log
   "A Java promise delivered the first time `(pred snapshot entry)` is truthy for an
@@ -332,7 +302,7 @@
    with `diff`, land with `merge!`, drop with `discard!`, await with `quiet`/`done`."
   [room goal & {:keys [from] :or {from :repl}}]
   (let [f (fork room)]
-    (post! f from (in-room f (d/room-target f)) goal)
+    (post! f from (d/room-target f) goal)
     f))
 
 ;; ============================================================================
@@ -362,26 +332,26 @@
 (defn actors
   "Actors in the durable table. Filter kwargs: :kind :status :skill."
   [& kvs]
-  (with-ctx (fn [_ _ _] (apply actors/list-actors (sdb/get-conn) kvs))))
+  (with-daemon (fn [_] (apply actors/list-actors (sdb/get-conn) kvs))))
 
 (defn actor
   "Actor record by id, or nil."
   [id]
-  (with-ctx (fn [_ _ _] (actors/lookup (sdb/get-conn) id))))
+  (with-daemon (fn [_] (actors/lookup (sdb/get-conn) id))))
 
 (defn register-actor!
   "Persist a durable actor row (identity in the roster — NOT a live agent; use
    `spawn` for that). opts {:id …, :kind :agent|:human, …}. Default :agent."
   [opts]
-  (with-ctx (fn [_ _ _]
-              (if (= :human (:kind opts))
-                (actors/spawn-human! (sdb/get-conn) opts)
-                (actors/spawn-agent! (sdb/get-conn) opts)))))
+  (with-daemon (fn [_]
+                 (if (= :human (:kind opts))
+                   (actors/spawn-human! (sdb/get-conn) opts)
+                   (actors/spawn-agent! (sdb/get-conn) opts)))))
 
 (defn dismiss-actor!
   "Flag an actor as :retired."
   [id]
-  (with-ctx (fn [_ _ _] (actors/dismiss! (sdb/get-conn) id))))
+  (with-daemon (fn [_] (actors/dismiss! (sdb/get-conn) id))))
 
 ;; ============================================================================
 ;; Operating the daemon — system verbs (distinct from the room programming model)
@@ -390,10 +360,9 @@
 (defn daemon-info
   "Status summary of the running daemon."
   []
-  (with-ctx (fn [daem _ _]
-              {:status              @(:status daem)
-               :execution-ctx-bound true
-               :global-room         (or (:global-room-slug (:config daem)) "boardroom")})))
+  (with-daemon (fn [daem]
+                 {:status              @(:status daem)
+                  :global-room         (or (:global-room-slug (:config daem)) "boardroom")})))
 
 (defn dispatch
   "Pick an actor for `skill` and route `task` through its transport. See
@@ -403,10 +372,10 @@
   ;; dispatch! runs on ONE conn — the actor-pick and the task write are coherent
   ;; again (resolving the S3a split). The bound ctx is still needed for the
   ;; transport (it posts the task into the room).
-  (with-ctx (fn [_ _ _]
-              (skills/dispatch! (sdb/get-conn) skill
-                                (cond-> {:task task :room-id room-id}
-                                  from-actor (assoc :from-actor from-actor))))))
+  (with-daemon (fn [_]
+                 (skills/dispatch! (sdb/get-conn) skill
+                                   (cond-> {:task task :room-id room-id}
+                                     from-actor (assoc :from-actor from-actor))))))
 
 (defn list-tasks
   "Human task-ledger entries (filters: :actor-id, :status)."
