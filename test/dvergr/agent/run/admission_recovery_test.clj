@@ -15,7 +15,7 @@
             [dvergr.room.registry :as registry]
             [org.replikativ.spindel.engine.core :as ec]
             [dvergr.room.store :as store]
-            [dvergr.runtime.threads :as threads]
+            [dvergr.runtime.host :as host]
             [org.replikativ.spindel.yggdrasil :as ygg]))
 
 (defn- team []
@@ -150,7 +150,7 @@
                          (run/retain-child-preparation! #(do (deliver entered true) @release))
                          (throw (ex-info "Preparation interrupted" {}))))))
          (let [expected (obligation room parent)]
-           (reset! recovery (threads/native-future (run/reconcile-settlement! room parent expected)))
+           (reset! recovery (host/submit! #(run/reconcile-settlement! room parent expected)))
            (is (= true (deref entered 5000 false)))
            (is (thrown? clojure.lang.ExceptionInfo (run/reconcile-settlement! room parent expected)))
            (run/cancel-run! parent)

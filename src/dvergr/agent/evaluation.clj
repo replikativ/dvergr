@@ -6,7 +6,7 @@
    outcome, invokes a matching host-owned verifier, and produces an attempt
    receipt. Parallelism, races, quorums, and later inference policies compose
    these Spins with the existing Spindel combinators."
-  (:require [dvergr.runtime.threads :as threads]
+  (:require [dvergr.runtime.host :as host]
             [clojure.string :as str]
             [dvergr.agent.environment :as environment]
             [dvergr.effects :as effects]
@@ -173,7 +173,9 @@
     (swap! pending-tasks update scope (fnil assoc {}) token
            {:gate gate :group group})
     (let [worker
-          (threads/future
+          ;; host executor, until evaluation work is a task (steps 5/6)
+          (host/submit!
+           (fn []
             (deliver started true)
             (let [outcome
                   (try
@@ -189,7 +191,7 @@
               ;; until a teardown owner observes them rather than being silently
               ;; forgotten.
               (when (contains? outcome :ok)
-                (remove-task! scope token))))]
+                (remove-task! scope token)))))]
       {:token token :gate gate :started started :future worker})))
 
 (defn track-controller!

@@ -32,7 +32,7 @@
    namespaces become callable host code, so nothing is approved by pattern.
    A `:local/root` source is refused outright — the agent could rewrite it
    after approval."
-  (:require [dvergr.runtime.threads :as threads]
+  (:require [dvergr.runtime.host :as host]
             [dvergr.substrate.load :as load]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
@@ -136,14 +136,17 @@
    into the sandbox.deps dependency graph."
   [ctx d]
   (let [p (promise)]
-    (threads/future
-      (try
-        (binding [ec/*execution-context* ctx]
-          (sp/spawn!
-           (sp/spin
-            (deliver p (sp/await d)))))
-        (catch Throwable t
-          (deliver p {:deny (str "Bridge error: " (.getMessage t))}))))
+    ;; host executor, until approvals are v2 deferreds of the tool's task
+    ;; (step 6)
+    (host/submit!
+     (fn []
+       (try
+         (binding [ec/*execution-context* ctx]
+           (sp/spawn!
+            (sp/spin
+             (deliver p (sp/await d)))))
+         (catch Throwable t
+           (deliver p {:deny (str "Bridge error: " (.getMessage t))})))))
     @p))
 
 (defn- ask-human

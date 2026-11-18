@@ -4,6 +4,7 @@
             [dvergr.jobs :as jobs]
             [dvergr.jobs-cleanup-test :as fixture]
             [dvergr.room.store :as store]
+            [dvergr.runtime.host :as host]
             [dvergr.runtime.threads :as threads]
             [org.replikativ.spindel.core :as sp]
             [org.replikativ.spindel.spin.sync :as sync]))
@@ -193,10 +194,10 @@
                  (execute [task] (.run ^Runnable task))
                  (shutdown []) (shutdownNow [] []) (isShutdown [] false)
                  (isTerminated [] false) (awaitTermination [_ _] false))]
-    (with-redefs [threads/native-executor inline]
+    (with-redefs [host/executor inline]
       (binding [*native-task-binding* :caller]
         (is (= :caller (.get ^java.util.concurrent.Future
-                        (threads/native-future-call
+                        (host/submit!
                          #(do (assert (= :caller *native-task-binding*))
                               (set! *native-task-binding* :task)
                               :caller)))))

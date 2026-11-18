@@ -32,7 +32,7 @@
             [dvergr.model.api.claude-code :as claude-code]
             [dvergr.resource :as resource]
             [dvergr.room.store :as room-store]
-            [dvergr.runtime.threads :as threads]
+            [dvergr.runtime.host :as host]
             [dvergr.system.rooms :as system-rooms]
             [dvergr.tools :as tools]
             [datahike.api :as dh]
@@ -63,7 +63,9 @@
 
 (def ^:private default-max-model-steps 32)
 
-(def ^:private native-executor threads/native-executor)
+(def ^:private native-executor
+  ;; the host executor until the supervisor's workers are tasks (steps 5/6)
+  host/executor)
 
 (declare with-owned-child! cancel!)
 

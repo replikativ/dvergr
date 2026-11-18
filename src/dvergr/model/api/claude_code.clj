@@ -113,8 +113,8 @@
                  argv [(:path binary) "--version"]
                  process (.start (doto (ProcessBuilder. ^java.util.List (if owned? (cli-process/command argv) argv))
                                    (.redirectErrorStream true)))
-                 output (threads/future (with-open [reader (java.io.InputStreamReader. (.getInputStream process))]
-                                          (cli-process/read-bounded reader 4096 #(stop! process))))]
+                 output (host/submit! #(with-open [reader (java.io.InputStreamReader. (.getInputStream process))]
+                                         (cli-process/read-bounded reader 4096 (fn [] (stop! process)))))]
              (try
                (when (and (.waitFor process 2000 TimeUnit/MILLISECONDS) (zero? (.exitValue process)))
                  (let [out (deref output 1000 nil)]
@@ -792,7 +792,8 @@
         on-text (:on-text opts)
         ;; Claude can fill the OS stderr pipe before producing stdout. Drain it
         ;; from process start so neither stream can block the other.
-        stderr-future (threads/future (cli-process/read-bounded stderr-reader 2097152 #(terminate-process! process)))
+        ;; an I/O pump of the process, on the host executor (O1a)
+        stderr-future (host/submit! #(cli-process/read-bounded stderr-reader 2097152 (fn [] (terminate-process! process))))
         stdout-remaining (volatile! 16777216)
         cancelled? (atom false)
         monitor-done? (atom false)
@@ -938,7 +939,7 @@
         (stage! :cleanup-complete {:pid (.pid process)})
         (when cancel-monitor
           (future-cancel cancel-monitor))
-        (when-not (realized? stderr-future)
+        (when-not (.isDone stderr-future)
           (future-cancel stderr-future))))))
 
 ;; ============================================================================

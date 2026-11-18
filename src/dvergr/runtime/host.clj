@@ -9,7 +9,10 @@
    does not wait for; bodies never use it.
 
    `refuse-in-body!` is the refusal of a host-only operation called from a
-   body (H2)."
+   body (H2).
+
+   The host executor (`executor`, `settle!`, `submit!`, O1a) runs host work no
+   task can own: bookkeeping after a join and the I/O pumps of processes."
   (:require [org.replikativ.spindel.v2.core :as v2]))
 
 (defmacro blocking
@@ -55,19 +58,39 @@
   (when v2/*op-ctl* (v2/on-cancel! f))
   nil)
 
-(defonce ^:private ^java.util.concurrent.ExecutorService settler
-  ;; Host bookkeeping that follows a join (a Run's durable end, a job's
-  ;; cleanup stages, a preparation's cleanups). An `on-joined` callback runs on
-  ;; the world's processing thread, after its gate, and must not block it.
-  (java.util.concurrent.Executors/newCachedThreadPool
-   (reify java.util.concurrent.ThreadFactory
-     (newThread [_ r]
-       (doto (Thread. ^Runnable r "dvergr-host-settler") (.setDaemon true))))))
+;; ---------------------------------------------------------------------------
+;; The host executor (spec-v2 O1a)
+
+(defonce ^java.util.concurrent.ExecutorService executor
+  ;; Host work no task can own: bookkeeping after a join (a Run's durable end,
+  ;; a job's cleanup stages, a turn's preparation cleanups) and the I/O pumps
+  ;; of a process whose owner is a task. A virtual thread per task: no pool
+  ;; thread outlives its task, so none keeps a task's binding frame (a new
+  ;; thread starts from the root frame).
+  (java.util.concurrent.Executors/newThreadPerTaskExecutor
+   (-> (Thread/ofVirtual) (.name "dvergr-host-" 0) (.factory))))
+
+(defn- conveying
+  "`f` with the caller's dynamic bindings installed around it (fresh binding
+   boxes, so a `set!` in the task stays in the task; an executor that runs it
+   on the calling thread gets the caller's frame back after)."
+  [f]
+  (let [bindings (get-thread-bindings)]
+    (fn [] (with-bindings* bindings f))))
+
+(defn submit!
+  "Run `(f)` on the host executor with the caller's bindings; returns its
+   `java.util.concurrent.Future` (deref, `future-cancel`). For the I/O pumps
+   of a process (its stdout/stderr readers)."
+  ^java.util.concurrent.Future [f]
+  (.submit executor ^java.util.concurrent.Callable (conveying f)))
 
 (defn settle!
-  "Run `(f)` on the host settler: host work an owner does after a join."
+  "Run `(f)` on the host executor: host work an owner does after a join. It
+   runs with no dynamic bindings (an `on-joined` callback's thread is the
+   world's): what it needs, its closure carries."
   [f]
-  (.execute settler ^Runnable f)
+  (.execute executor ^Runnable f)
   nil)
 
 (defn after-join!

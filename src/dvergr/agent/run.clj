@@ -650,27 +650,25 @@
          run)))))
 
 (defn- retry-in-background!
-  "Retry `attempt!` on a daemon thread with backoff (up to 5 s apart) while
-   `pending?` holds, until it returns without throwing. Never gives up: what
-   it retries would otherwise stay undone once the store recovers."
+  "Retry `attempt!` on the host executor (a Run's durable bookkeeping, O1a)
+   with backoff (up to 5 s apart) while `pending?` holds, until it returns
+   without throwing. Never gives up: what it retries would otherwise stay
+   undone once the store recovers."
   [thread-name pending? attempt! log-data]
-  (doto (Thread.
-         ^Runnable
-         (fn []
-           (loop [delay-ms 25 attempt 1]
-             (Thread/sleep (long delay-ms))
-             (when (pending?)
-               (let [outcome (try (attempt!) :done (catch Throwable t t))]
-                 (when (instance? Throwable outcome)
-                   (when (zero? (mod attempt 20))
-                     (tel/log! {:level :error :id ::durable-write-still-refused
-                                :data (assoc log-data :attempts attempt
-                                             :error (ex-message outcome))}
-                               "A durable Run write is still refused; retrying"))
-                   (recur (min 5000 (* 2 delay-ms)) (inc attempt)))))))
-         thread-name)
-    (.setDaemon true)
-    (.start))
+  (host/settle!
+   (fn []
+     (.setName (Thread/currentThread) thread-name)
+     (loop [delay-ms 25 attempt 1]
+       (Thread/sleep (long delay-ms))
+       (when (pending?)
+         (let [outcome (try (attempt!) :done (catch Throwable t t))]
+           (when (instance? Throwable outcome)
+             (when (zero? (mod attempt 20))
+               (tel/log! {:level :error :id ::durable-write-still-refused
+                          :data (assoc log-data :attempts attempt
+                                       :error (ex-message outcome))}
+                         "A durable Run write is still refused; retrying"))
+             (recur (min 5000 (* 2 delay-ms)) (inc attempt))))))))
   nil)
 
 (defn- finish-durably-at! [run-id status opts]

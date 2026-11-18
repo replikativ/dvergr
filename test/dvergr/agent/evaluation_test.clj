@@ -3,6 +3,7 @@
             [dvergr.agent.environment :as environment]
             [dvergr.agent.episode :as episode]
             [dvergr.agent.evaluation :as evaluation]
+            [dvergr.runtime.host :as host]
             [dvergr.agent.program :as program]
             [dvergr.agent.roster :as roster]
             [dvergr.agent.run :as run]
@@ -1189,7 +1190,7 @@
         admitted (atom 0)]
     (try
       (binding [ec/*execution-context* (:ctx room)]
-        (let [admission (with-redefs [clojure.core/future-call
+        (let [admission (with-redefs [host/submit!
                                       (fn [f] (deliver queued f) (promise))]
                           (#'evaluation/tracked-admission
                            room group #(swap! admitted inc) (fn [_]) (fn [_ _] {:ok? true})))]
