@@ -1,7 +1,6 @@
 (ns dvergr.tools
   "Tool registry and execution for the agent harness."
-  (:require [dvergr.runtime.threads :as threads]
-            [babashka.fs :as fs]
+  (:require [babashka.fs :as fs]
             [clojure.string :as str]
             [clojure.java.io :as io]
             [clojure.edn :as edn]
@@ -818,18 +817,6 @@
       :else
       {:type :error
        :error (str "Unknown tool: " tool-name)})))
-
-(defn execute-parallel
-  "Execute multiple tool calls in parallel."
-  [tool-calls ctx]
-  (let [futures (mapv (fn [{:keys [id name input]}]
-                        {:id id
-                         :future (threads/future (execute name input (assoc ctx :tool-use-id id)))})
-                      tool-calls)]
-    (mapv (fn [{:keys [id future]}]
-            {:id id
-             :result (deref future 60000 {:type :error :error "Timeout"})})
-          futures)))
 
 ;; ---------------------------------------------------------------------------
 ;; Code Indexing Hooks

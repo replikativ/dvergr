@@ -33,10 +33,7 @@
                (agent/run-agent-turn! ctx {:provider :test :model "stub" :tools {}
                                            :tool-ctx {:tool-use-id "stale"}
                                            :auto-compact? false :turn-number 0})))
-        (is (= ["call-a" "call-b"] @observed))
-        (reset! observed [])
-        (tools/execute-parallel calls {:tool-use-id "stale"})
-        (is (= #{"call-a" "call-b"} (set @observed))))
+        (is (= ["call-a" "call-b"] @observed)))
       (finally (chat-ctx/close-chat! ctx)))))
 
 (deftest provider-usage-is-accounted-once-with-model-pricing
