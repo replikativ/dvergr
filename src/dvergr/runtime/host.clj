@@ -20,6 +20,28 @@
   [& body]
   `(v2/offload (bound-fn* (fn [] ~@body))))
 
+(defonce ^:private ^java.util.concurrent.ExecutorService settler
+  ;; Host bookkeeping that follows a join (a Run's durable end, a job's
+  ;; cleanup stages, a preparation's cleanups). An `on-joined` callback runs on
+  ;; the world's processing thread, after its gate, and must not block it.
+  (java.util.concurrent.Executors/newCachedThreadPool
+   (reify java.util.concurrent.ThreadFactory
+     (newThread [_ r]
+       (doto (Thread. ^Runnable r "dvergr-host-settler") (.setDaemon true))))))
+
+(defn settle!
+  "Run `(f)` on the host settler: host work an owner does after a join."
+  [f]
+  (.execute settler ^Runnable f)
+  nil)
+
+(defn after-join!
+  "Call `(f)` on the host once task `h` has joined (K3: it and everything it
+   ran have stopped), off the world's processing thread. Returns a fn that
+   withdraws it."
+  [h f]
+  (v2/on-joined h #(settle! f)))
+
 (defn refuse-in-body!
   "Throw `::requires-host` when called inside a body: `operation` is host
    only (it spawns or joins work, or blocks)."

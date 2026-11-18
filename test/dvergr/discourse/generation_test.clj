@@ -80,21 +80,20 @@
           (future (deliver p (await-ctx c (:done h))))
           (is (gen/error-result? (deref p 2000 ::timeout))))))))
 
-(deftest a-call-fence-ends-an-abandoned-turn-after-its-call
-  (let [fence (gen/call-fence)
-        ended (atom 0)
-        entered (promise)
-        release (promise)
-        call (future (gen/fenced-call fence
-                                      (fn [] (deliver entered true) @release :done)
-                                      :abandoned))]
-    @entered
-    (is (gen/abandon-fence! fence #(swap! ended inc)))
-    (is (zero? @ended) "the call is still running")
-    (deliver release true)
-    (is (= :done @call))
-    (is (= 1 @ended) "ended once the call returned")
-    (is (= :abandoned (gen/fenced-call fence (fn [] :ran) :abandoned))
-        "no call starts after abandonment")
-    (is (not (gen/abandon-fence! fence #(swap! ended inc))))
-    (is (= 1 @ended))))
+(deftest a-future-handle-made-in-a-body-is-the-callers-child
+  ;; O1/K2: cancelling the caller cancels the call; the caller joins only once
+  ;; the call's host work has exited (K3)
+  (let [c (rctx/world)
+        entered (promise) exited (atom false)
+        caller (binding [v2/*world* c]
+                 (v2/task
+                  (let [h (gen/future-handle c (fn [] (deliver entered true)
+                                                 (try (Thread/sleep 60000)
+                                                      (finally (Thread/sleep 50) (reset! exited true)))))]
+                    (v2/await (:done h)))))]
+    (is (true? (deref entered 5000 false)))
+    (v2/cancel-task! caller)
+    (is (true? (v2/await-joined caller 5000 false)))
+    (is (true? @exited))
+    (v2/release-world! c)
+    (is (true? (v2/await-complete c 5000 false)))))

@@ -15,14 +15,14 @@
    arms. Adapters wrap different F-side shapes:
 
      sync-handle      — F runs inline in the spin body (scripted)
-     future-handle    — F runs on a Clojure future (blocking LLM call)
+     future-handle    — F is host work of an owned task (blocking LLM call)
      external-handle  — F is fed in by external post! (human-in-loop)
      streaming-handle — F streams deltas via gen-aseq (real SSE pump)
 
    The bialgebra distributive law `λ : F G ⇒ G F` is named here: each
    adapter is a particular λ that fits its F-side. Swap adapters to
    change F's shape without touching the agent's G-side spin."
-  (:require [dvergr.runtime.threads :as threads]
+  (:require [dvergr.runtime.host :as host]
             [org.replikativ.spindel.v2.core :as v2]
             [taoensso.telemere :as tel]))
 
@@ -69,74 +69,32 @@
     (->GenerationHandle nil nil done (constantly nil))))
 
 (defn future-handle
-  "Run `f` on a Clojure future (a separate thread). Result is bridged
-   into world `w` via :done. :cancel! cancels the underlying future
-   (best-effort — interrupts the thread if it's blocked in I/O); :done is
-   delivered either way, by the body or, when the body never started, by
-   :cancel!.
+  "Run `f` as host work (`dvergr.runtime.host/blocking`, the offload effect)
+   of a task: from a body the task is the caller's child, from the host it is
+   created in world `w`'s root scope. Either way it is owned (O1): cancelling
+   its owner cancels it. Result is bridged into :done. :cancel! cancels the
+   task (K1): its host work is interrupted, the task joins once that work has
+   exited (K3), and :done receives an error result.
 
-   This is the current llm-agent shape: blocking LLM call kept off the
+   This is the current llm-agent shape: the blocking LLM call kept off the
    world so the participant stays reactive."
   [w f]
-  (let [done   (v2/deferred w)
-        fut-a  (atom nil)
-        ;; :pending → :running (the body delivers :done) or :cancelled (cancel!
-        ;; won before the body started, so cancel! delivers it)
-        phase  (atom :pending)
-        cancel (fn []
-                 (when (compare-and-set! phase :pending :cancelled)
-                   (v2/deliver! done {::error "cancelled before it started"}))
-                 (when-let [f @fut-a] (future-cancel f))
-                 nil)]
-    (reset! fut-a
-            (threads/future
-              (when (compare-and-set! phase :pending :running)
-                (v2/deliver! done
-                             (try (f)
-                                  (catch Throwable t
-                                    (tel/log! {:level :warn :id ::future-handle-error
-                                               :data {:err (.getMessage t)}})
-                                    {::error (.getMessage t)}))))))
-    (->GenerationHandle nil nil done cancel)))
-
-(defn call-fence
-  "A fence over a turn's native calls (each `future-handle` body), so a turn
-   abandoned from outside ends its lifecycle only once its in-flight call has
-   returned: the execution acknowledges termination, and nothing waits for it.
-   See `fenced-call` and `abandon-fence!`."
-  []
-  (atom {:state :idle}))
-
-(defn fenced-call
-  "Run `(f)` as the fence's in-flight call. When the fence was abandoned before
-   the call starts, return `abandoned-value` without calling `f`; when it is
-   abandoned while the call runs, run the abandoning `on-quiet` on this thread
-   after `f` returns."
-  [fence f abandoned-value]
-  (let [[before _] (swap-vals! fence #(if (= :idle (:state %)) {:state :calling} %))]
-    (if-not (= :idle (:state before))
-      abandoned-value
-      (try
-        (f)
-        (finally
-          (let [[before _] (swap-vals! fence #(case (:state %)
-                                                :calling {:state :idle}
-                                                :abandoning {:state :abandoned}
-                                                %))]
-            (when (= :abandoning (:state before))
-              ((:on-quiet before)))))))))
-
-(defn abandon-fence!
-  "Abandon `fence`: run `on-quiet` now when no call is in flight, else once the
-   in-flight call returns (`fenced-call`). Later calls are not started.
-   Returns true when this call abandoned the fence."
-  [fence on-quiet]
-  (let [[before _] (swap-vals! fence #(case (:state %)
-                                        :idle {:state :abandoned}
-                                        :calling {:state :abandoning :on-quiet on-quiet}
-                                        %))]
-    (when (= :idle (:state before)) (on-quiet))
-    (contains? #{:idle :calling} (:state before))))
+  (let [done (v2/deferred w)
+        t (binding [v2/*world* w]
+            (v2/task
+             (try
+               (v2/deliver! done (host/blocking (f)))
+               (catch Throwable t
+                 (when-not (v2/cancelled? t)
+                   (tel/log! {:level :warn :id ::future-handle-error
+                              :data {:err (.getMessage t)}})
+                   (v2/deliver! done {::error (.getMessage t)}))
+                 (throw t)))))]
+    ;; a cancelled call (also one cancelled before it started) delivers an
+    ;; error once it has joined
+    (host/after-join! t #(try (v2/deliver! done {::error "cancelled"}) (catch Throwable _ nil)))
+    (->GenerationHandle nil nil done
+                        (fn [] (try (v2/cancel-task! t) (catch Throwable _ nil)) nil))))
 
 (defn external-handle
   "F is fed in by external post! to `done-deferred`. Use when the
@@ -153,30 +111,31 @@
 (defn streaming-handle
   "F streams deltas from the v2 position `token-source` (in world `w`).
    Result is the accumulator the streaming task builds; delivered to :done
-   when the source ends.
+   when the source ends. :cancel! cancels the task (K1): :done receives
+   `{::cancelled true}`.
 
    `accumulate-fn` is (fn [acc delta] -> new-acc); `acc0` is the initial
    accumulator."
   [w token-source accumulate-fn acc0]
-  (let [done   (v2/deferred w)
-        cancelled? (atom false)
-        cancel (fn [] (reset! cancelled? true) nil)]
-    (binding [v2/*world* w]
-      (v2/task
-       (v2/deliver!
-        done
-        (try
-          (loop [p token-source acc acc0]
-            (if @cancelled?
-              {::cancelled true ::partial acc}
-              (if-let [[delta nx] (v2/await p)]
-                (recur nx (accumulate-fn acc delta))
-                acc)))
-          (catch Throwable t
-            (tel/log! {:level :warn :id ::streaming-handle-error
-                       :data {:err (.getMessage t)}})
-            {::error (.getMessage t)})))))
-    (->GenerationHandle token-source nil done cancel)))
+  (let [done (v2/deferred w)
+        t (binding [v2/*world* w]
+            (v2/task
+             (try
+               (v2/deliver!
+                done
+                (loop [p token-source acc acc0]
+                  (if-let [[delta nx] (v2/await p)]
+                    (recur nx (accumulate-fn acc delta))
+                    acc)))
+               (catch Throwable t
+                 (when-not (v2/cancelled? t)
+                   (tel/log! {:level :warn :id ::streaming-handle-error
+                              :data {:err (.getMessage t)}})
+                   (v2/deliver! done {::error (.getMessage t)}))
+                 (throw t)))))]
+    (host/after-join! t #(try (v2/deliver! done {::cancelled true}) (catch Throwable _ nil)))
+    (->GenerationHandle token-source nil done
+                        (fn [] (try (v2/cancel-task! t) (catch Throwable _ nil)) nil))))
 
 ;; ============================================================================
 ;; Combinators
