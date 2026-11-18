@@ -3,12 +3,11 @@
             [dvergr.discourse :as d]
             [dvergr.room.registry :as registry]
             [dvergr.room.store.memory :as memory]
-            [org.replikativ.spindel.engine.context :as context]
-            [org.replikativ.spindel.engine.core :as ec]))
+            [dvergr.runtime.ctx :as rctx]
+            [org.replikativ.spindel.v2.core :as v2]))
 
 (deftest fork-registration-runs-admission-fences-before-publication
-  (let [root-ctx (context/create-execution-context)
-        child-ctx (context/fork-context root-ctx :mode :frozen)
+  (let [child-ctx (rctx/world)
         room-id (keyword (str "rejected-fork-" (random-uuid)))
         parent-id (keyword (str "parent-" (random-uuid)))
         room (d/make-room {:id room-id
@@ -17,10 +16,9 @@
         hook-id ::reject-this-fork]
     ;; make-room auto-registers ordinary Rooms; remove that initial projection
     ;; so this test exercises register-fork!'s publication boundary itself.
-    (binding [ec/*execution-context* root-ctx]
-      (registry/unregister! room-id))
+    (registry/unregister! room-id)
     (try
-      (binding [ec/*execution-context* root-ctx]
+      (do
         (registry/add-pre-register-hook!
          hook-id
          (fn [candidate]
@@ -38,5 +36,4 @@
         ;; Hooks are process-global and keyed for reload; neutralize this
         ;; test-specific fence without disturbing production hooks.
         (registry/add-pre-register-hook! hook-id (constantly nil))
-        (context/close-context! child-ctx)
-        (context/close-context! root-ctx)))))
+        (v2/release-world! child-ctx)))))

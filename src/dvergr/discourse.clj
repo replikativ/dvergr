@@ -31,7 +31,6 @@
   (:require [clojure.set :as set]
             [clojure.string :as str]
             [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.engine.context :as ctx]
             [org.replikativ.spindel.engine.impl.delayed :as delayed]
             [org.replikativ.spindel.spin.core :as spin-core]
             [org.replikativ.spindel.v2.core :as v2]
@@ -41,8 +40,8 @@
             [dvergr.runtime.bus :as bus]
             [dvergr.substrate.geschichte :as geschichte]
             [dvergr.runtime.peer-bus :as peer-bus]
-            [dvergr.runtime.ctx :as runtime-ctx]
             [dvergr.runtime.preparation :as preparation]
+            [dvergr.runtime.room-scope :as room-scope]
             [dvergr.agent.run :as agent-run]
             [dvergr.sandbox.work :as sandbox-work]
             [dvergr.room.store :as rstore]
@@ -112,8 +111,12 @@
   ;;                 spindel.yggdrasil/ForkHandle for an isolated fork. Durable
   ;;                 identity is exposed through fork-descriptor; the live
   ;;                 settlement capability is deliberately never persisted.
+  ;; scope         : who owns what the room runs (`dvergr.runtime.room-scope`):
+  ;;                 nil — the root scope of the room's own world (closed by
+  ;;                 releasing the world); an Owner — a `:none` fork's room
+  ;;                 task in its parent's world
            [id slug title parent-id participants bus ctx forked-at-len store meta fork-handle
-            incarnation])
+            incarnation scope])
 
 ;; A Room's bus + participants reference back to the Room, so the default record
 ;; printer recurses forever and StackOverflows at the REPL (e.g. when `(d/room …)`
@@ -306,15 +309,24 @@
 ;; Construction
 ;; ============================================================================
 
+(defn spawn-in!
+  "Run `f` — a function that creates a task (`v2/task`) and returns its
+   handle — in `room`'s scope (`dvergr.runtime.room-scope`): everything a
+   room runs is started through here, so closing the room joins it. Host
+   only."
+  [room f]
+  (room-scope/spawn! (:ctx room) (:scope room) f))
+
 (defn- bus-with-peer-relay
   "Build a bus that mirrors every message to the daemon-wide peer-bus
    (when one is registered). Falls back to a plain bus if not — keeps
    tests / library use happy without daemon bootstrap. `:history` is the
-   log a `:none` fork starts with (its parent's, at the fork point)."
-  [ctx room-id scope & [{:keys [durable-append! durable-append-batch! history]}]]
+   log a `:none` fork starts with (its parent's, at the fork point).
+   `owner` is the room's scope (nil: the world's root scope)."
+  [ctx room-id scope owner & [{:keys [durable-append! durable-append-batch! history]}]]
   (let [peer (peer-bus/current)]
     (bus/create-bus
-     (cond-> {:ctx ctx}
+     (cond-> {:ctx ctx :spawn #(room-scope/spawn! ctx owner %)}
        durable-append! (assoc :durable-append! durable-append!)
        durable-append-batch! (assoc :durable-append-batch! durable-append-batch!)
        (seq history) (assoc :history history)
@@ -372,12 +384,12 @@
                                                        [(conj out s) more]
                                                        [(conj out nil) ss]))
                                                    [[] statuses] msgs)))))
-        b     (bus-with-peer-relay ctx id :room
+        b     (bus-with-peer-relay ctx id :room nil
                                    (when durable-append!
                                      {:durable-append! durable-append!
                                       :durable-append-batch! durable-append-batch!}))
         room  (->Room id slug title parent-id (atom {}) b ctx 0 store
-                      (atom (or meta {})) nil (random-uuid))]
+                      (atom (or meta {})) nil (random-uuid) nil)]
     (agent-run/open-room-admission! id ctx)
     ;; Persist metadata on creation so the store has it for re-hydration.
     (when store
@@ -540,11 +552,13 @@
 
 (defn spin-cancellation?
   "True when `t` is (or is caused by) Spindel cancelling a run: a handler
-   cancelled from outside, e.g. because its participant left."
+   cancelled from outside, e.g. because its participant left, or work refused
+   because its room's world was released (the room closed)."
   [t]
   (loop [error t]
     (when error
       (or (v2/cancelled? error)
+          (:spindel/released (ex-data error))
           (= spin-core/spin-cancelled (:type (ex-data error)))
           (contains? #{"Spin cancelled" "Spin cancelled by user"} (ex-message error))
           (recur (ex-cause error))))))
@@ -676,7 +690,7 @@
                    (try
                      {:reply (v2/await handler)}
                      (catch Throwable t
-                       (tel/log! {:level :error :id ::on-message-error
+                       (tel/log! {:level (if (spin-cancellation? t) :debug :error) :id ::on-message-error
                                   :data {:participant (:id p) :error (.getMessage t)}}
                                  "participant on-message error — turn dropped, participant continues")
                        {:error t})
@@ -748,11 +762,12 @@
         lifecycle (atom {:status :open})
         ;; a task in the room's world reads the room log; each callback runs
         ;; off the world (it may block: a channel egress, a store write)
-        listener (binding [v2/*world* (:ctx room)]
-                   (v2/task
+        listener (spawn-in!
+                  room
+                  #(v2/task
                     (loop [pos (:position sub)]
                       (when-let [[msg nx] (v2/await pos)]
-                        (v2/await (vc/blocking #(run-listener-callback! room lifecycle f msg)))
+                        (v2/await (vc/blocking (fn [] (run-listener-callback! room lifecycle f msg))))
                         (recur nx)))))
         _ (vc/spawn! listener
                      {:on-error
@@ -1033,8 +1048,7 @@
                     ;; on-message, joined to a fork, must rehydrate/account
                     ;; against the FORK, not the parent it was built for.
                     :room room)
-          proc (binding [v2/*world* (:ctx room)]
-                 (participant-task p' room))]
+          proc (spawn-in! room #(participant-task p' room))]
       (vc/spawn! proc
                  {:on-error
                   (fn [error]
@@ -1168,156 +1182,196 @@
       (finally
         (agent-run/unwatch-runs! watch-key)))))
 
-(defn- assert-context-unshared! [room]
-  ;; A room's world is a v2 world: only a `:none` fork shares it (a v2 fork is
-  ;; a world of its own).
-  (let [execution-context (:ctx room)
-        others (filterv #(and (not (identical? room %))
-                              (identical? execution-context (:ctx %)))
-                        (rreg/list-rooms))]
-    (when (seq others)
-      (throw (ex-info "Execution context is still owned by other registered Rooms"
-                      {:type ::context-still-owned :room-id (:id room)
-                       :other-room-ids (mapv :id others)})))))
+(def default-close-deadline-ms
+  "How long `close-room!` waits for everything a room ran to be joined."
+  30000)
+
+(defn- close-owner!
+  "Close a `:none` fork's owner: cancel it and join everything it ran. Throws
+   when that is not joined in time (fork construction and settlement)."
+  [owner]
+  (when-not (room-scope/close! owner default-close-deadline-ms)
+    (throw (ex-info "A fork's work was not joined in time"
+                    {:type ::fork-owner-not-joined}))))
+
+(defn- world-owner?
+  "Whether `room` owns its world: not a `:none` fork (it runs under an owner
+   in its parent's world) and not a `:ctx` fork (its world is the fork
+   handle's: port step 5)."
+  [room]
+  (and (nil? (:scope room)) (nil? (:fork-handle room))))
 
 (defn room-closed?
-  "Whether this native Room acknowledged runtime close. Store-acquisition
-   retirement is a separate owner-layer obligation."
+  "Whether this Room's close completed: everything it ran was joined and it
+   left the registry."
   [room]
   (= :closed (get-in @(:meta room) [fork-transfer-state-key :state])))
 
-(defn- finish-room-context-close! [room required?]
-  (when required?
-    (assert-context-unshared! room)
-    (when-let [room-ctx (:ctx room)] (v2/release-world! room-ctx)))
+(defn- mark-closed! [room]
   (swap! (:meta room) assoc fork-transfer-state-key {:state :closed :operation :close})
   nil)
 
-(defn- resume-removed-room-close! [room]
-  ;; The empty registry slot is reserved by the caller. This is ONLY the
-  ;; already-owned local context phase, never another Room-id teardown.
-  (let [plan (locking (:meta room)
-               (let [state (get @(:meta room) fork-transfer-state-key)]
-                 (when-not (and (= :close (:operation state)) (:registry-removed? state)
-                                (= :recovery-required (:state state)))
-                   (throw (ex-info "Room context cleanup is already active or unavailable"
-                                   {:type ::room-lifecycle-in-progress :room-id (:id room)})))
-                 (swap! (:meta room) assoc-in [fork-transfer-state-key :state] :tearing-down)
-                 state))]
-    (try
-      (finish-room-context-close! room (:context-close-required? plan))
-      (catch Throwable error
-        (mark-room-recovery-if-owned! room (:token plan) :close error)
-        (throw error)))))
+(defn- begin-room-close!
+  "Fence `room` for close and return its lifecycle state (with the Runs
+   admitted before the fence). A close that was stuck or failed resumes on
+   its original fence: admission stays closed and is not fenced again (the
+   room's world may already be released)."
+  [room]
+  (let [state (get @(:meta room) fork-transfer-state-key)]
+    (if (and (= :close (:operation state)) (#{:stuck :recovery-required} (:state state)))
+      (do (swap! (:meta room) update fork-transfer-state-key assoc :state :tearing-down)
+          state)
+      (do (begin-room-quiescence! room :close)
+          (get @(:meta room) fork-transfer-state-key)))))
+
+(defn- forks-in-world
+  "The registered `:none` forks below `room` (forks of it and of its forks):
+   they run in `room`'s world, so they close with it."
+  [room]
+  (let [below? (fn below? [r seen]
+                 (when-let [pid (:parent-id r)]
+                   (or (= pid (:id room))
+                       (when-not (contains? seen pid)
+                         (some-> (rreg/lookup pid) (below? (conj seen pid)))))))]
+    (filterv #(and (:scope %) (identical? (:ctx %) (:ctx room)) (below? % #{}))
+             (rreg/list-rooms))))
+
+(defn- cancel-room!
+  "Ask everything `room` runs to stop, without waiting: participants leave,
+   host operations are interrupted, the Runs admitted before the fence are
+   cancelled, and its scope is closed — its world released (a top-level room)
+   or its owner cancelled (a `:none` fork). Idempotent."
+  [room admitted-runs]
+  (leave-all! room)
+  (preparation/cancel-room! room)
+  (doseq [run-id admitted-runs]
+    (try (agent-run/cancel-room-run! (:id room) run-id)
+         (catch Throwable t
+           (tel/log! {:level :warn :id ::run-cancel-failed
+                      :data {:room (:id room) :run run-id :error (ex-message t)}}))))
+  (cond
+    (:scope room) (cancel-task! (:task (:scope room)))
+    (world-owner? room) (v2/release-world! (:ctx room)))
+  nil)
+
+(defn- open-obligations
+  "What `room` still runs (a snapshot): its world or owner when not joined,
+   host operations that have not exited, admitted Runs still live. Empty when
+   everything is joined."
+  [room admitted-runs]
+  (let [scope-open? (cond (:scope room) (not (room-scope/joined? (:scope room)))
+                          (world-owner? room) (not (v2/complete? (:ctx room)))
+                          :else false)
+        leases (preparation/open-leases room)
+        live (into #{} (map :run/id) (agent-run/active-runs (:id room)))
+        runs (set/intersection (set admitted-runs) live)]
+    (cond-> {}
+      scope-open? (assoc :world (if (:scope room) :fork-owner-running :running))
+      (seq leases) (assoc :host-operations
+                          (mapv #(select-keys % [:id :kind :agent-id]) leases))
+      (seq runs) (assoc :runs runs))))
+
+(defn- join-room!
+  "Wait until everything `room` ran is joined, or `deadline-ns` (System/
+   nanoTime) passes. The world (or the fork's owner) is joined by the engine:
+   every run retired, offloaded host work physically exited. Host operations
+   and Runs are joined against the same deadline. Returns nil when all is
+   joined, else what is still open."
+  [room admitted-runs deadline-ns]
+  (let [remaining #(max 0 (quot (- deadline-ns (System/nanoTime)) 1000000))]
+    (cond
+      (:scope room) (room-scope/close! (:scope room) (remaining))
+      (world-owner? room) (v2/await-complete (:ctx room) (remaining) false))
+    (preparation/join-room! room (remaining))
+    (loop []
+      (let [open (open-obligations room admitted-runs)]
+        (cond (empty? open) nil
+              (zero? (remaining)) open
+              :else (do (Thread/sleep 10) (recur)))))))
 
 (defn close-room!
-  "Tear down a room: leave every participant, unregister the Room, and close
-   its execution context. Any in-flight drain completes before this returns.
+  "Close `room`: everything it ran stops and is joined, then it leaves the
+   registry.
 
-   Use this when a room's lifecycle is bounded — tests, the daemon's
-   shutdown path, an MCP session ending — so the room doesn't depend on
-   GC running before the JVM reclaims its resources. Closing a fork leaves its
-   participants and unregisters it, but never closes the root context: `:none`
-   forks share the exact parent context and `:ctx` forks share its executor.
+   Close fences the room (no post, join or Run is admitted), cancels what it
+   runs — participants leave, host operations are interrupted, admitted Runs
+   are cancelled, and its scope closes: a top-level room releases its world,
+   a `:none` fork cancels its owner (`dvergr.runtime.room-scope`) — and joins
+   all of it against one deadline (`:deadline-ms`, default
+   `default-close-deadline-ms`). The `:none` forks running in the room's
+   world close with it. Nothing the room ran outlives the close.
 
-   A host shutting down several Rooms sharing an executor may pass
-   {:close-context? false}; it then owns closing their exact contexts AFTER
-   every Room has quiesced. This is not fork settlement/discard authority.
+   Returns nil when the room closed. When the deadline passes first (host
+   work that ignores interruption), returns `{:status :stuck :room-id …
+   :open …}` with what is still open; the room stays registered and fenced,
+   its world reachable, and a later `close-room!` resumes the join.
 
-   A failed merge/discard whose canonical substrate already settled and whose
-   attempt ended may be explicitly closed to finish physical teardown. Its
-   original settlement claim/outcome is preserved; transferred or partitioned
-   handles and active settlement attempts cannot be reclaimed this way.
-
-   Reserves the exact registered incarnation BEFORE any cancellation or drain.
-   A stale handle cannot fence work belonging to its replacement. If registry
-   removal committed but context close failed, retry reserves an empty slot and
-   finishes only that recorded context phase; it never repeats Room-id teardown
-   or adopts a replacement. No-op on already-closed rooms."
+   Reserves the exact registered incarnation first: a stale handle cannot
+   fence its replacement. If the registry removal committed but its
+   acknowledgement was lost, a retry reserves the empty slot and only records
+   the close. No-op on a closed room."
   ([room] (close-room! room {}))
-  ([room {:keys [close-context?] :or {close-context? true}}]
-   (when (and room (not= :closed (get-in @(:meta room)
-                                         [fork-transfer-state-key :state])))
+  ([room {:keys [deadline-ms] :or {deadline-ms default-close-deadline-ms}}]
+   (when (and room (not (room-closed? room)))
      (preparation/assert-not-host-owner! room)
-     (let [removed? (true? (get-in @(:meta room) [fork-transfer-state-key :registry-removed?]))
-           caller-context ec/*execution-context*]
+     (when (v2/active-run)
+       (throw (ex-info "close-room! joins: call it from the host"
+                       {:type ::close-in-body :room-id (:id room)})))
+     (let [removed? (true? (get-in @(:meta room) [fork-transfer-state-key :registry-removed?]))]
        (rreg/with-close-reservation!
          room (if removed? :removed :registered)
          (fn [{unregister! :unregister! removal-committed? :removed?}]
-            ;; Preserve the caller's execution bindings for existing teardown
-            ;; bodies; registry capability calls use their original root.
-           (binding [ec/*execution-context* caller-context]
-             (if removed?
-               (resume-removed-room-close! room)
-               (let [fence-token* (volatile! nil)
-                     context-required? (and close-context? (not (fork-room? room)))]
-                 (try
-                   (drain-room-listeners! room :close #(vreset! fence-token* %))
-                   (preparation/drain-room! room)
-                   (sandbox-work/close-room-work! room)
-                   (drain-room-runs! room)
-                   (seal-room-quiescence! room :close)
-                   (when context-required? (assert-context-unshared! room))
-                   (leave-all! room)
-                   (release-fork-timers! room)
-                   (binding [ec/*execution-context* (room-home-ctx room)]
-                     (try (unregister!)
-                          (finally
-                            (when (removal-committed?)
-                              (swap! (:meta room) update fork-transfer-state-key assoc
-                                     :registry-removed? true :context-close-required? context-required?)))))
-                    ;; A branchless fork shares its parent's context. The
-                    ;; recorded original obligation controls any later retry.
-                   (finish-room-context-close! room context-required?)
-                   (catch Throwable error
-                     (mark-room-recovery-if-owned! room @fence-token* :close error)
-                     (throw error))))))))))
-   nil))
+           (if removed?
+             ;; everything was joined before the removal
+             (mark-closed! room)
+             (let [deadline (+ (System/nanoTime) (* 1000000 (long deadline-ms)))
+                   token* (volatile! nil)]
+               (try
+                 (let [{:keys [token admitted-run-ids]} (begin-room-close! room)
+                       _ (vreset! token* token)
+                       _ (doseq [fork (forks-in-world room)]
+                           (close-room! fork {:deadline-ms (max 0 (quot (- deadline (System/nanoTime)) 1000000))}))
+                       _ (cancel-room! room admitted-run-ids)
+                       open (join-room! room admitted-run-ids deadline)]
+                   (if open
+                     (do (swap! (:meta room) update fork-transfer-state-key assoc
+                                :state :stuck :open open)
+                         (tel/log! {:level :warn :id ::close-stuck
+                                    :data {:room (:id room) :open open}}
+                                   "Room close missed its deadline; the room stays reachable")
+                         {:status :stuck :room-id (:id room) :open open})
+                     (do (try (unregister!)
+                              (finally
+                                (when (removal-committed?)
+                                  (swap! (:meta room) update fork-transfer-state-key assoc
+                                         :registry-removed? true))))
+                         (mark-closed! room))))
+                 (catch Throwable error
+                   (mark-room-recovery-if-owned! room @token* :close error)
+                   (throw error)))))))))))
 
 (defn close-registered-rooms!
-  "Host shutdown boundary: close/drain this root registry's Rooms without
-   prematurely closing a shared executor. Return a process-local cleanup plan
-   for close-shutdown-contexts! AFTER stores are released. Refuse release when
-   work registered an unexpected Room during shutdown; callers may retry.
-   Ingress must already be stopped. No close/drain error is swallowed."
-  [execution-context]
-  (binding [ec/*execution-context* execution-context]
-    (let [rooms (vec (rreg/list-rooms))
-          root (runtime-ctx/root-ctx execution-context)
-          receipt (rreg/shutdown-context-receipt!)]
-      ;; Record BEFORE unregister. The host may retry after partial Room drain;
-      ;; otherwise contexts belonging to earlier unregistered Rooms are lost.
-      (swap! receipt
-             (fn [retained]
-               (reduce (fn [m context]
-                         (let [id (:fork-id context)]
-                           (when-let [previous (get m id)]
-                             (when-not (identical? previous context)
-                               (throw (ex-info "Shutdown context identity changed"
-                                               {:type ::shutdown-context-changed :fork-id id}))))
-                           (assoc m id context)))
-                       retained (concat [root execution-context] (map :ctx rooms)))))
-      (doseq [room rooms]
-        (close-room! room {:close-context? false}))
-      (when-let [remaining (seq (rreg/list-rooms))]
-        (throw (ex-info "Rooms were registered while shutdown was draining"
-                        {:type ::shutdown-not-quiescent
-                         :room-ids (mapv :id remaining)})))
-      {:receipt receipt
-       :contexts (conj (vec (remove #(identical? root %) (vals @receipt))) root)})))
-
-(defn close-shutdown-contexts!
-  "Finish an owned host shutdown plan after stores are released. Children go
-   first, owning root executor last; acknowledge only successful physical close.
-   The receipt is a host atom captured before closure, so root acknowledgement
-   needs no access to an already closed ExecutionContext."
-  [{:keys [contexts receipt]}]
-  (doseq [execution-context contexts]
-    (ctx/close-context! execution-context)
-    (swap! receipt
-           #(if (identical? execution-context (get % (:fork-id execution-context)))
-              (dissoc % (:fork-id execution-context)) %)))
-  nil)
+  "Host shutdown: close every registered Room against one deadline
+   (`:deadline-ms`, default `default-close-deadline-ms`). Every room is first
+   asked to stop (a close with no wait), then each one not yet closed is joined
+   with the time left. Ingress must already be stopped. Returns
+   `{:closed [room-id …] :stuck {room-id open}}`; a stuck room stays
+   registered and reachable for a later close."
+  ([] (close-registered-rooms! {}))
+  ([{:keys [deadline-ms] :or {deadline-ms default-close-deadline-ms}}]
+   (let [deadline (+ (System/nanoTime) (* 1000000 (long deadline-ms)))
+         rooms (vec (rreg/list-rooms))]
+     (doseq [room rooms]
+       (when-not (room-closed? room)
+         (close-room! room {:deadline-ms 0})))
+     (reduce (fn [acc room]
+               (let [result (when-not (room-closed? room)
+                              (close-room! room {:deadline-ms (max 0 (quot (- deadline (System/nanoTime)) 1000000))}))]
+                 (if (= :stuck (:status result))
+                   (assoc-in acc [:stuck (:id room)] (:open result))
+                   (update acc :closed conj (:id room)))))
+             {:closed [] :stuck {}}
+             rooms))))
 
 ;; ============================================================================
 ;; Drivers — §5.5 (multi-channel event sources alongside the inbox)
@@ -1426,7 +1480,7 @@
 ;; ============================================================================
 
 (defn- rollback-fork-construction!
-  [{:keys [parent child handle recovery state published?]}]
+  [{:keys [parent child handle recovery state published? owner]}]
   (when-not @published?
     (let [child @child handle @handle
           phase! (fn [phase f]
@@ -1439,6 +1493,8 @@
       (phase! :participants #(when child (leave-all! child)))
       (phase! :preparation #(when child (preparation/drain-room! child)))
       (phase! :timers #(when child (release-fork-timers! child)))
+      (phase! :owner #(when-let [owner (some-> owner deref)]
+                        (close-owner! owner)))
       (phase! :projections
               #(when child
                  ((requiring-resolve 'dvergr.agent.room-context/drop-unpublished-room!) parent child)))
@@ -1519,6 +1575,7 @@
            new-id     (rstore/slug->room-id new-slug)
            parent-log (log room)
            room*       (volatile! nil)
+           owner*      (volatile! nil)
            _ (when acquisition
                (vreset! (:key acquisition) new-id)
                (when-not (:external-owner? acquisition)
@@ -1567,7 +1624,12 @@
          ;; have their OWN log, so live messages do not leak between parent
          ;; and fork. (A `:ctx` fork's world is step 5's: it inherits the
          ;; parent's stream by value there.)
-               child-bus  (bus-with-peer-relay child-ctx new-id :fork
+               ;; a `:none` fork runs in its parent's world under a room
+               ;; task of its own (D1): closing it joins exactly its work
+               owner      (when (= :none isolation) (room-scope/start! child-ctx))
+               _          (vreset! owner* owner)
+               _          (when acquisition (vreset! (:owner acquisition) owner))
+               child-bus  (bus-with-peer-relay child-ctx new-id :fork owner
                                                (cond-> {:history parent-log}
                                                  fork-store
                                                  (assoc :durable-append!
@@ -1593,7 +1655,8 @@
                                                                 (:slug room))
                                                :conversation-id conv-id))
                                   (when fork-handle (atom fork-handle))
-                                  (random-uuid))
+                                  (random-uuid)
+                                  owner)
            ;; The child is not registered or otherwise visible yet. Initializing its
        ;; admission without the global lifecycle lock avoids parent-meta ->
        ;; lifecycle lock inversion during concurrent parent teardown.
@@ -1685,6 +1748,10 @@
                        (catch Throwable cleanup-error
                          (.addSuppressed error cleanup-error)))
                      (rreg/unregister! new-id))))
+               (when-let [owner @owner*]
+                 (try (close-owner! owner)
+                      (catch Throwable cleanup-error
+                        (.addSuppressed error cleanup-error))))
                (when fork-handle
                  (let [pending (try
                                  (binding [ec/*execution-context*
@@ -1711,7 +1778,7 @@
   ([room opts]
    (if-not (get opts :clone-participants? true)
      (fork-room-locked room opts)
-     (let [acquisition {:parent room :child (volatile! nil) :handle (volatile! nil)
+     (let [acquisition {:parent room :child (volatile! nil) :handle (volatile! nil) :owner (volatile! nil)
                         :recovery (volatile! nil) :key (volatile! nil) :lease (volatile! nil)
                         :published? (atom false) :state (atom {:done #{}})}
            outcome (try {:value (fork-room-locked room opts acquisition)}
@@ -1735,7 +1802,7 @@
    native entry. retain! receives the original idempotent HOST disposal closure;
    it must retain it through constructor failure. No HOST join runs on a drain."
   [room opts retain!]
-  (let [acquisition {:parent room :child (volatile! nil) :handle (volatile! nil)
+  (let [acquisition {:parent room :child (volatile! nil) :handle (volatile! nil) :owner (volatile! nil)
                      :recovery (volatile! nil) :key (volatile! nil) :lease (volatile! nil)
                      :published? (atom false) :state (atom {:done #{}})
                      :native-entered? (atom false) :external-owner? true}
@@ -2522,6 +2589,7 @@
                       (srooms/drop-fork-grants! pending)))
                   (leave-all! fork)
                   (release-fork-timers! fork)
+                  (some-> (:scope fork) close-owner!)
                   (binding [ec/*execution-context* (fork-home-ctx fork)]
                     (rreg/untrack-fork! (:id fork) (some-> fork fork-handle :fork-id))
                     (rreg/unregister! (:id fork))
@@ -2691,6 +2759,7 @@
                   (catch Throwable _ nil))
              (leave-all! fork)
              (release-fork-timers! fork)
+             (some-> (:scope fork) close-owner!)
              (binding [ec/*execution-context* (fork-home-ctx fork)]
                (rreg/untrack-fork! (:id fork) (some-> fork fork-handle :fork-id))
                (rreg/unregister! (:id fork))

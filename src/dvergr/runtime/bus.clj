@@ -133,11 +133,10 @@
    each message, with `relay-tag` merged underneath (the original's fields
    win), to `target`'s world (`send-world!`: cross-world, never blocking this
    world). The daemon peer-bus is the usual target."
-  [bus target relay-tag]
+  [bus target relay-tag spawn]
   (let [start (:root bus)
         tw (:world target)]
-    (in-bus-world
-     bus
+    (spawn
      #(v2/task
        (loop [p start]
          (when-let [[msg nx] (v2/await p)]
@@ -165,8 +164,11 @@
                         (typically the daemon-wide peer-bus), with
                         `:relay-tag` merged *underneath* (the original's
                         fields win)
-     :relay-tag       — e.g. `{:dvergr/origin <room-id> :dvergr/scope :room}`"
-  [{:keys [ctx durable-append! durable-append-batch! history relay-to relay-tag]}]
+     :relay-tag       — e.g. `{:dvergr/origin <room-id> :dvergr/scope :room}`
+     :spawn           — (fn [f]) runs `f`, which creates the relay task, in
+                        the owning room's scope (`dvergr.runtime.room-scope`);
+                        default: the root scope of `:ctx`"
+  [{:keys [ctx durable-append! durable-append-batch! history relay-to relay-tag spawn]}]
   (assert ctx ":ctx (the owning world) is required")
   (let [s (v2/stream ctx)
         root (v2/position s)
@@ -175,7 +177,8 @@
                  (atom []) (java.util.concurrent.locks.ReentrantLock.) (atom [])
                  (atom {:pos root :entries history}))]
     (when relay-to
-      (start-relay! b relay-to (or relay-tag {})))
+      (start-relay! b relay-to (or relay-tag {})
+                    (or spawn (fn [f] (in-bus-world b f)))))
     b))
 
 ;; ============================================================================

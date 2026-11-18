@@ -203,6 +203,32 @@
           (when (seq remaining) (recur remaining))))))
   nil)
 
+(defn open-leases
+  "The leases of `room` that have not physically exited (a snapshot)."
+  [room]
+  (locking (:meta room)
+    (prune! room)
+    (vec (vals (get @(:meta room) leases-key)))))
+
+(defn cancel-room!
+  "Fence and request cancellation of every lease of `room`, without waiting
+   (a HOST operation's thread is interrupted). Room close joins them with
+   `join-room!` against its one deadline."
+  [room]
+  (doseq [lease (open-leases room)]
+    (try (cancel! lease) (catch Throwable _ nil)))
+  nil)
+
+(defn join-room!
+  "Wait until every lease of `room` physically exited or `timeout-ms` passed.
+   Returns the leases still open (empty when all exited)."
+  [room timeout-ms]
+  (let [deadline (+ (System/nanoTime) (* 1000000 (long timeout-ms)))]
+    (doseq [lease (open-leases room)]
+      (try ((:join! lease) (max 0 (quot (- deadline (System/nanoTime)) 1000000)))
+           (catch Throwable _ nil)))
+    (open-leases room)))
+
 (defn drain-room! [room]
   (drain! room (locking (:meta room)
                  (vec (vals (get @(:meta room) leases-key))))))

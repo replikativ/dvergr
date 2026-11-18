@@ -9,7 +9,8 @@
   (:require [clojure.test :refer [deftest is testing use-fixtures]]
             [dvergr.agent.run :as agent-run]
             [dvergr.runtime.bus :as bus]
-            [dvergr.orchestration.daemon :as daemon]
+            [dvergr.runtime.control :as control]
+            [dvergr.runtime.ctx :as rctx]
             [dvergr.discourse :as d]
             [dvergr.intake.bash :as b]
             [dvergr.substrate.geschichte :as geschichte]
@@ -33,19 +34,19 @@
     {:out (slurp (.getInputStream proc))}))
 
 (def ^:dynamic *sandbox-dir* nil)
-(def ^:dynamic *base-ctx* nil)
 
+;; The daemon's control plane (its control world, the peer bus, the rooms
+;; tree) for one test; rooms are worlds of their own. `:isolation :ctx` forks
+;; register yggdrasil systems into a fork of the room's world: port step 5.
 (defn- with-sandbox [test-fn]
-  (let [dir (str (System/getProperty "java.io.tmpdir") "/dvergr-pb-" (System/nanoTime))]
+  (let [dir (str (System/getProperty "java.io.tmpdir") "/dvergr-pb-" (System/nanoTime))
+        control (control/create!)]
     (try
-      (let [ctx (daemon/create-shared-context
-                 :repo-path (str dir "/repository")
-                 :with-git? true
-                 :with-datahike? false)]
-        (binding [*sandbox-dir* dir
-                  *base-ctx* ctx]
-          (test-fn)))
+      (binding [*sandbox-dir* dir]
+        (test-fn))
       (finally
+        (doseq [room (registry/list-rooms)] (d/close-room! room))
+        (control/stop! control)
         (run-shell "rm" "-rf" dir)))))
 
 (use-fixtures :each with-sandbox)
@@ -55,7 +56,7 @@
 ;; ============================================================================
 
 (defn- peer-events-of-type [tag]
-  (binding [ec/*execution-context* *base-ctx*]
+  (do
     (->> (peer-bus/log)
          (filter #(= tag (:type %)))
          vec)))
@@ -74,12 +75,12 @@
 ;; ============================================================================
 
 (deftest peer-bus-is-registered-on-daemon-init
-  (binding [ec/*execution-context* *base-ctx*]
+  (do
     (is (some? (peer-bus/current)))))
 
 (deftest fork-room-emits-fork-created-event
-  (binding [ec/*execution-context* *base-ctx*]
-    (let [parent (d/room :parent *base-ctx*)
+  (do
+    (let [parent (d/room :parent (rctx/world))
           fork   (d/fork-room parent {:isolation :ctx})]
       (is (= {:fork/purpose :workroom
               :fork/owner (:id fork)
@@ -95,8 +96,8 @@
         (is (vector? (:workspace-id (first evts))))))))
 
 (deftest failed-fork-construction-rolls-back-the-world
-  (binding [ec/*execution-context* *base-ctx*]
-    (let [parent (d/room :rollback-parent *base-ctx*)
+  (do
+    (let [parent (d/room :rollback-parent (rctx/world))
           bad (assoc (d/echo :bad)
                      :factory (fn [_]
                                 (throw (ex-info "clone failed" {:type ::clone-failed}))))
@@ -118,8 +119,8 @@
           "no stale settlement topology survived rollback"))))
 
 (deftest failed-fork-construction-drops-deferred-grants
-  (binding [ec/*execution-context* *base-ctx*]
-    (let [parent (d/room :rollback-grant-parent *base-ctx*)
+  (do
+    (let [parent (d/room :rollback-grant-parent (rctx/world))
           grant {:room-id (random-uuid) :name "scratch" :scope :room}
           dropped (atom [])
           bad (assoc (d/echo :bad-grant)
@@ -136,8 +137,8 @@
           "rollback releases storage grants provisioned inside the child world"))))
 
 (deftest fork-created-observability-failure-does-not-roll-back-publication
-  (binding [ec/*execution-context* *base-ctx*]
-    (let [parent (d/room :event-failure-parent *base-ctx*)
+  (do
+    (let [parent (d/room :event-failure-parent (rctx/world))
           discarded (atom 0)
           fork (with-redefs [peer-bus/post! (fn [_]
                                               (throw (ex-info "observer unavailable" {})))
@@ -154,8 +155,8 @@
           (d/discard fork))))))
 
 (deftest propose-merge!-emits-event-and-tagged-message
-  (binding [ec/*execution-context* *base-ctx*]
-    (let [parent (d/room :p *base-ctx*)
+  (do
+    (let [parent (d/room :p (rctx/world))
           fork   (d/fork-room parent {:isolation :ctx})
           _      (bash (:ctx fork)
                        "echo added > side.txt && git add . && git commit -q -m wip")
@@ -172,8 +173,8 @@
         (is (= 1 (count (d/pending-proposals fork))))))))
 
 (deftest merge-room-emits-fork-merged
-  (binding [ec/*execution-context* *base-ctx*]
-    (let [parent (d/room :p *base-ctx*)
+  (do
+    (let [parent (d/room :p (rctx/world))
           fork   (d/fork-room parent {:isolation :ctx})
           handle (d/fork-handle fork)]
       (bash (:ctx fork) "echo m > m.txt && git add . && git commit -q -m wip")
@@ -185,8 +186,8 @@
         (is (= (:id fork) (:dvergr/origin (first evts))))))))
 
 (deftest discard-emits-fork-discarded
-  (binding [ec/*execution-context* *base-ctx*]
-    (let [parent (d/room :p *base-ctx*)
+  (do
+    (let [parent (d/room :p (rctx/world))
           fork   (d/fork-room parent {:isolation :ctx})
           handle (d/fork-handle fork)]
       (d/discard fork)
@@ -197,8 +198,8 @@
         (is (= (:id fork) (:dvergr/origin (first evts))))))))
 
 (deftest fork-transfer-is-durability-first-and-affine
-  (binding [ec/*execution-context* *base-ctx*]
-    (let [parent (d/room :transfer-parent *base-ctx*)
+  (do
+    (let [parent (d/room :transfer-parent (rctx/world))
           fork (d/fork-room parent {:isolation :ctx})
           original (d/fork-handle fork)
           owner (random-uuid)
@@ -260,13 +261,13 @@
           (is (= owner (:fork/owner (first events)))))))))
 
 (deftest transferred-world-partitions-into-exhaustive-affine-authority
-  (binding [ec/*execution-context* *base-ctx*]
+  (do
     ;; The fixture has one Geschichte system. A second independent repository
     ;; gives this world two real settlement scopes without a mock substrate.
     (ygg/register! (geschichte/create-system
                     :scope (str *sandbox-dir* "/second-repository")
                     :system-name :second-repository))
-    (let [parent (d/room :partition-transfer-parent *base-ctx*)
+    (let [parent (d/room :partition-transfer-parent (rctx/world))
           fork (d/fork-room parent {:isolation :ctx})
           transfer (d/transfer-fork! fork :proposal
                                      {:prepare! (constantly :adoption-receipt)
@@ -328,11 +329,11 @@
         (is (nil? (d/release-transferred-fork! settled-tree)))))))
 
 (deftest partition-commit-failure-returns-every-live-capability
-  (binding [ec/*execution-context* *base-ctx*]
+  (do
     (ygg/register! (geschichte/create-system
                     :scope (str *sandbox-dir* "/commit-failure-repository")
                     :system-name :commit-failure-repository))
-    (let [parent (d/room :partition-commit-parent *base-ctx*)
+    (let [parent (d/room :partition-commit-parent (rctx/world))
           fork (d/fork-room parent {:isolation :ctx})
           transfer (d/transfer-fork! fork :proposal
                                      {:prepare! (constantly :adoption-receipt)
@@ -378,8 +379,8 @@
           (d/release-transferred-fork! recovered-tree))))))
 
 (deftest governed-settlement-prepares-exactly-one-concurrent-decision
-  (binding [ec/*execution-context* *base-ctx*]
-    (let [parent (d/room :governed-settlement-parent *base-ctx*)
+  (do
+    (let [parent (d/room :governed-settlement-parent (rctx/world))
           fork (d/fork-room parent {:isolation :ctx})
           transfer (d/transfer-fork! fork :governance
                                      {:prepare! (constantly :adoption-receipt)
@@ -415,8 +416,8 @@
         (d/release-transferred-fork! winner)))))
 
 (deftest whole-world-governance-retries-only-portable-durable-commit
-  (binding [ec/*execution-context* *base-ctx*]
-    (let [parent (d/room :whole-world-governance-parent *base-ctx*)
+  (do
+    (let [parent (d/room :whole-world-governance-parent (rctx/world))
           fork (d/fork-room parent {:isolation :ctx})
           transfer (d/transfer-fork! fork :governance
                                      {:prepare! (constantly :adoption-receipt)
@@ -437,8 +438,8 @@
         (d/release-transferred-fork! recovered)))))
 
 (deftest failed-settlement-compensation-retains-recovery-receipt
-  (binding [ec/*execution-context* *base-ctx*]
-    (let [parent (d/room :settlement-abort-parent *base-ctx*)
+  (do
+    (let [parent (d/room :settlement-abort-parent (rctx/world))
           fork (d/fork-room parent {:isolation :ctx})
           transfer (d/transfer-fork! fork :governance
                                      {:prepare! (constantly :adoption-receipt)
@@ -464,8 +465,8 @@
         (d/release-transferred-fork! discarded)))))
 
 (deftest failed-transfer-preparation-preserves-the-review-world
-  (binding [ec/*execution-context* *base-ctx*]
-    (let [parent (d/room :failed-transfer-parent *base-ctx*)
+  (do
+    (let [parent (d/room :failed-transfer-parent (rctx/world))
           fork (d/fork-room parent {:isolation :ctx})
           original (d/fork-handle fork)
           relayed (promise)
@@ -486,21 +487,26 @@
       (d/discard fork))))
 
 (deftest transfer-waits-for-an-active-listener-callback
-  (binding [ec/*execution-context* *base-ctx*]
-    (let [parent (d/room :transfer-listener-parent *base-ctx*)
+  (do
+    (let [parent (d/room :transfer-listener-parent (rctx/world))
           fork (d/fork-room parent {:isolation :ctx})
           entered (promise)
           release (promise)
+          ;; the callback ignores interruption: the first merge's listener
+          ;; drain waits for it to exit, so that merge holds the settlement
           _listener (d/on-each-message
                      fork
                      (fn [_]
                        (deliver entered true)
-                       @release))]
+                       (loop []
+                         (when-not (try (deref release) true
+                                        (catch InterruptedException _ false))
+                           (recur)))))]
       (d/post! fork (d/message :human nil "block relay"))
       (is (= true (deref entered 2000 ::timeout)))
       (let [transfer-future
             (future
-              (binding [ec/*execution-context* *base-ctx*]
+              (do
                 (d/transfer-fork! fork :owner
                                   {:prepare! (fn [_] :row)
                                    :abort! (fn [_])})))]
@@ -514,8 +520,8 @@
           (d/release-transferred-fork! transfer))))))
 
 (deftest transfer-requires-compensation-before-fencing-the-room
-  (binding [ec/*execution-context* *base-ctx*]
-    (let [parent (d/room :transfer-contract-parent *base-ctx*)
+  (do
+    (let [parent (d/room :transfer-contract-parent (rctx/world))
           fork (d/fork-room parent {:isolation :ctx})
           error (try
                   (d/transfer-fork! fork :owner {:prepare! identity})
@@ -526,8 +532,8 @@
       (d/discard fork))))
 
 (deftest transfer-fence-rejects-participants-and-children-during-prepare
-  (binding [ec/*execution-context* *base-ctx*]
-    (let [parent (d/room :transfer-fence-parent *base-ctx*)
+  (do
+    (let [parent (d/room :transfer-fence-parent (rctx/world))
           fork (d/fork-room parent {:isolation :ctx})
           join-error (atom nil)
           child-error (atom nil)
@@ -577,8 +583,8 @@
       (d/release-transferred-fork! transfer))))
 
 (deftest failed-compensation-keeps-the-world-fenced-for-recovery
-  (binding [ec/*execution-context* *base-ctx*]
-    (let [parent (d/room :transfer-recovery-parent *base-ctx*)
+  (do
+    (let [parent (d/room :transfer-recovery-parent (rctx/world))
           fork (d/fork-room parent {:isolation :ctx})
           original (d/fork-handle fork)
           error (try
@@ -600,8 +606,8 @@
       (registry/unregister! (:id fork)))))
 
 (deftest transfer-race-aborts-the-durable-preparation
-  (binding [ec/*execution-context* *base-ctx*]
-    (let [parent (d/room :transfer-race-parent *base-ctx*)
+  (do
+    (let [parent (d/room :transfer-race-parent (rctx/world))
           fork (d/fork-room parent {:isolation :ctx})
           original (d/fork-handle fork)
           winner (atom nil)
@@ -632,8 +638,8 @@
       (is (= ::ygg/stale-fork-handle (:type (ex-data result)))))))
 
 (deftest parent-transfer-requires-children-to-settle-first
-  (binding [ec/*execution-context* *base-ctx*]
-    (let [root (d/room :transfer-tree-root *base-ctx*)
+  (do
+    (let [root (d/room :transfer-tree-root (rctx/world))
           parent (d/fork-room root {:isolation :ctx})
           child (binding [ec/*execution-context* (:ctx parent)]
                   (d/fork-room parent {:isolation :ctx}))
@@ -653,8 +659,8 @@
       (d/discard parent))))
 
 (deftest transferred-child-remains-structurally-owned-until-settlement
-  (binding [ec/*execution-context* *base-ctx*]
-    (let [root (d/room :transfer-adopted-tree-root *base-ctx*)
+  (do
+    (let [root (d/room :transfer-adopted-tree-root (rctx/world))
           parent (d/fork-room root {:isolation :ctx})
           child (binding [ec/*execution-context* (:ctx parent)]
                   (d/fork-room parent {:isolation :ctx}))
@@ -692,8 +698,8 @@
         (d/release-transferred-fork! parent-transfer)))))
 
 (deftest transferred-ancestry-requires-a-terminal-authority-state
-  (binding [ec/*execution-context* *base-ctx*]
-    (let [root (d/room :transfer-terminal-root *base-ctx*)
+  (do
+    (let [root (d/room :transfer-terminal-root (rctx/world))
           fork (d/fork-room root {:isolation :ctx})
           transfer (d/transfer-fork! fork :owner
                                      {:prepare! (fn [_] :row)
@@ -712,8 +718,8 @@
       (d/release-transferred-fork! transfer))))
 
 (deftest failed-merge-reopens-listener-admission
-  (binding [ec/*execution-context* *base-ctx*]
-    (let [parent (d/room :failed-merge-listener-parent *base-ctx*)
+  (do
+    (let [parent (d/room :failed-merge-listener-parent (rctx/world))
           fork (d/fork-room parent {:isolation :ctx})
           relayed (promise)
           _listener (d/on-each-message fork (fn [_] (deliver relayed true)))
@@ -736,20 +742,25 @@
       (d/discard fork))))
 
 (deftest concurrent-merge-has-one-integration-owner
-  (binding [ec/*execution-context* *base-ctx*]
-    (let [parent (d/room :single-merge-owner-parent *base-ctx*)
+  (do
+    (let [parent (d/room :single-merge-owner-parent (rctx/world))
           fork (d/fork-room parent {:isolation :none :clone-participants? false})
           entered (promise)
           release (promise)
+          ;; the callback ignores interruption: the first merge's listener
+          ;; drain waits for it to exit, so that merge holds the settlement
           _listener (d/on-each-message
                      fork
                      (fn [_]
                        (deliver entered true)
-                       @release))]
+                       (loop []
+                         (when-not (try (deref release) true
+                                        (catch InterruptedException _ false))
+                           (recur)))))]
       (d/post! fork (d/message :human nil "merge exactly once"))
       (is (= true (deref entered 2000 ::timeout)))
       (let [first-merge (future
-                          (binding [ec/*execution-context* *base-ctx*]
+                          (do
                             (d/merge-room parent fork)))
             _ (Thread/sleep 50)
             contender (try
@@ -766,13 +777,13 @@
                                 (d/log parent)))))))))
 
 (deftest room-messages-relay-to-peer-bus-with-scope-tag
-  (binding [ec/*execution-context* *base-ctx*]
-    (let [parent (d/room :pp *base-ctx*)
+  (do
+    (let [parent (d/room :pp (rctx/world))
           fork   (d/fork-room parent {:isolation :ctx})]
       (bus/post! (:bus parent) {:type :test/ping :from :tester :body "parent"})
       (bus/post! (:bus fork)   {:type :test/ping :from :tester :body "fork"})
       (Thread/sleep 100)
-      (let [pings (binding [ec/*execution-context* *base-ctx*]
+      (let [pings (do
                     (->> (peer-bus/log)
                          (filter #(= :test/ping (:type %)))
                          vec))

@@ -3,10 +3,9 @@
             [dvergr.discourse :as discourse]
             [dvergr.room.registry :as registry]
             [dvergr.runtime.preparation :as preparation]
+            [dvergr.runtime.ctx :as rctx]
             [dvergr.sandbox.work :as work]
-            [org.replikativ.spindel.core :as sp]
-            [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.engine.impl.simple :as simple])
+            [org.replikativ.spindel.v2.core :as v2])
   (:import [java.util.concurrent CountDownLatch Executors Callable TimeUnit]))
 
 (defn- failure-type [f]
@@ -19,7 +18,7 @@
       (recur))))
 
 (deftest lexical-ownership-exact-room-current-thread-and-self-close
-  (let [room (discourse/make-room {:id :host-operation-lexical})
+  (let [room (discourse/make-room {:id :host-operation-lexical :ctx (rctx/world)})
         retained (atom nil)]
     (try
       (is (= :done
@@ -60,7 +59,7 @@
       (finally (discourse/close-room! room)))))
 
 (deftest close-retains-ownership-until-physical-exit-and-fences-admission
-  (let [room (discourse/make-room {:id :host-operation-close})
+  (let [room (discourse/make-room {:id :host-operation-close :ctx (rctx/world)})
         entered (promise) interrupted (promise) closing (promise)
         gate (CountDownLatch. 1)
         task (future
@@ -77,7 +76,7 @@
         (preparation/drain-participant! room {:active (atom nil)})
         (is (= :pending @(:state lease)))
         (is (= ::preparation/not-quiescent (failure-type #(preparation/assert-quiescent! room))))
-        (binding [ec/*execution-context* (:ctx room)]
+        (do
           ;; Independent registration fences have no ordering contract: either
           ;; the active host lease or the existing sandbox incarnation may
           ;; refuse first. Neither may replace or release the original owner.
@@ -115,7 +114,7 @@
         (discourse/close-room! room)))))
 
 (deftest stale-drain-snapshot-does-not-interrupt-the-next-pool-job
-  (let [room (discourse/make-room {:id :host-operation-reused-thread})
+  (let [room (discourse/make-room {:id :host-operation-reused-thread :ctx (rctx/world)})
         pool (Executors/newSingleThreadExecutor)
         started (promise) interrupted (promise)
         gate (CountDownLatch. 1)]
@@ -139,7 +138,7 @@
         (discourse/close-room! room)))))
 
 (deftest host-leases-share-bounded-native-capacity
-  (let [room (discourse/make-room {:id :host-operation-capacity})
+  (let [room (discourse/make-room {:id :host-operation-capacity :ctx (rctx/world)})
         finished (atom false) dispatched (atom false)]
     (try
       (doseq [i (range 64)]
@@ -158,7 +157,7 @@
         (discourse/close-room! room)))))
 
 (deftest failed-join-retains-the-owner-and-later-exit-allows-cleanup
-  (let [room (discourse/make-room {:id :host-operation-join-retry})
+  (let [room (discourse/make-room {:id :host-operation-join-retry :ctx (rctx/world)})
         entered (promise) interrupted (promise)
         gate (CountDownLatch. 1)
         task (future (preparation/with-host-operation!
@@ -181,22 +180,18 @@
         (deref task 10000 nil)
         (discourse/close-room! room)))))
 
-(deftest engine-drain-cannot-own-a-blocking-host-operation
-  (let [room (discourse/make-room {:id :host-operation-engine})
-        result (promise) dispatched (atom false)
-        gate (binding [ec/*execution-context* (:ctx room)] (sp/deferred))]
+(deftest a-body-cannot-own-a-blocking-host-operation
+  (let [room (discourse/make-room {:id :host-operation-engine :ctx (rctx/world)})
+        result (promise) dispatched (atom false)]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
-        (sp/spawn!
-         (sp/spin
-          ;; The eager prefix of a Spin may run on its caller. Resume from a
-          ;; real deferred event to test physical drain ownership, without a delay.
-          (sp/await gate)
-          (deliver result {:drain? (simple/on-drain-thread?)
-                           :type (failure-type #(preparation/with-host-operation!
-                                                  room (fn [_] (reset! dispatched true))))})))
-        (sp/deliver! gate true))
-      (is (= {:drain? true :type ::preparation/blocking-host-operation} (deref result 3000 ::timeout)))
+      ;; a task of the room's world: its body may not block on a HOST operation
+      (discourse/spawn-in!
+       room
+       #(v2/task
+         (deliver result {:in-body? (some? (v2/active-run))
+                          :type (failure-type (fn [] (preparation/with-host-operation!
+                                                       room (fn [_] (reset! dispatched true)))))})))
+      (is (= {:in-body? true :type ::preparation/blocking-host-operation} (deref result 3000 ::timeout)))
       (is (false? @dispatched))
       (is (empty? (get @(:meta room) preparation/leases-key)))
       (finally (discourse/close-room! room)))))

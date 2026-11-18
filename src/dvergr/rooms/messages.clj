@@ -9,7 +9,8 @@
    (those carry an agent's POV roles + private tool scratch); this is the room's
    conversation as everyone sees it (global roles, including tool-activity rows).
 
-   The signal and its fold live in the room's world. The fold is a task that
+   The signal and its fold live in the room's world, owned by the room's
+   scope: they end when the room closes. The fold is a task that
    reads the room log from a seed position: for a room with a store, a
    position taken together with the store read (`bus/position-with!`, no post
    published in between); for a room without one, the log's start. Every
@@ -105,8 +106,9 @@
    (`[:type :user/message]`) from `position` into `signal`."
   [room signal position]
   (let [view (bus/filtered (:bus room) position #(= :user/message (:type %)))]
-    (binding [v2/*world* (:ctx room)]
-      (v2/task
+    (d/spawn-in!
+     room
+     #(v2/task
        (loop [p view]
          (when-let [[m nx] (v2/await p)]
            (dbg! (:id room) :recv (:id m))

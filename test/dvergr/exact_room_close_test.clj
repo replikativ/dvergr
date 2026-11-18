@@ -1,58 +1,200 @@
 (ns dvergr.exact-room-close-test
-  (:require [clojure.test :refer [deftest is]]
+  "Room close: a room is a world whose scope owns everything it runs. Close
+   joins all of it against one deadline (a stuck close reports what is open
+   and keeps the room reachable), nothing outlives a closed room, and the
+   registry slot is reserved for exactly the registered incarnation."
+  (:require [clojure.test :refer [deftest is testing]]
             [dvergr.agent.run :as run]
             [dvergr.discourse :as discourse]
             [dvergr.room.registry :as registry]
             [dvergr.room.store.memory :as memory]
-            [dvergr.runtime.ctx :as runtime]
-            [org.replikativ.spindel.engine.context :as context]
-            [org.replikativ.spindel.engine.core :as ec]))
+            [dvergr.runtime.ctx :as rctx]
+            [dvergr.runtime.room-scope :as room-scope]
+            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.v2.combinators :as vc])
+  (:import [java.util.concurrent CountDownLatch]))
 
 (defn- failure [f] (try (f) nil (catch Throwable error error)))
 
 (defn- fixture [f]
-  (let [root (context/create-execution-context) owned (atom [])
+  (let [owned (atom [])
         make! (fn [id]
-                (let [room (discourse/make-room {:id id :ctx root :store (memory/make)})]
+                (let [room (discourse/make-room {:id id :ctx (rctx/world) :store (memory/make)})]
                   (swap! owned conj room) room))]
-    (binding [ec/*execution-context* root]
-      (try (f root make!)
-           (finally
-             (doseq [room (reverse @owned)
-                     :when (or (identical? room (registry/lookup (:id room)))
-                               (get-in @(:meta room) [:dvergr/fork-transfer-state :registry-removed?]))]
-               (discourse/close-room! room {:close-context? false}))
-             ;; Stale, explicitly unregistered test handles have no id authority;
-             ;; their remaining native computation belongs to this test root.
-             (context/close-context! root))))))
+    (try (f make!)
+         (finally
+           (doseq [room (reverse @owned)
+                   :when (or (identical? room (registry/lookup (:id room)))
+                             (get-in @(:meta room) [:dvergr/fork-transfer-state :registry-removed?]))]
+             (discourse/close-room! room))))))
+
+(defn- admission [room]
+  (v2/get-in-world (:ctx room) (#'run/admission-path (:id room))))
+
+(defn- await-uninterruptibly! [^CountDownLatch gate interrupted]
+  (loop []
+    (when-not (try (.await gate) true
+                   (catch InterruptedException _ (deliver interrupted true) false))
+      (recur))))
+
+(defmacro ^:private with-lost-removal-ack
+  "Run `body` while the registry removal of `id` commits but its
+   acknowledgement throws (once): a state watch that fails after the commit."
+  [id & body]
+  `(let [lost?# (atom false) key# (gensym "lost-ack")]
+     (add-watch @#'registry/registry key#
+                (fn [_# _# old# new#]
+                  (when (and (get-in old# [:rooms ~id]) (nil? (get-in new# [:rooms ~id]))
+                             (compare-and-set! lost?# false true))
+                    (throw (ex-info "Removal committed; ACK lost" {})))))
+     (try ~@body (finally (remove-watch @#'registry/registry key#)))
+     @lost?#))
+
+;; ---------------------------------------------------------------------------
+;; The contract: close joins everything the room ran
+
+(deftest close-joins-everything-the-room-ran
+  (fixture
+   (fn [make!]
+     (let [room (make! (keyword (str "joins-" (random-uuid))))
+           handler-started (promise) handler-interrupted (promise)
+           listener-started (promise) listener-interrupted (promise)
+           host-task-started (promise)
+           gate (CountDownLatch. 1)
+           blocker (fn [started interrupted]
+                     (deliver started true)
+                     (try (.await gate) (catch InterruptedException _ (deliver interrupted true))))]
+       ;; a participant whose handler is in a blocking call
+       (discourse/join room (discourse/participant
+                             {:id :worker
+                              :on-message (fn [_ _]
+                                            (vc/blocking #(blocker handler-started handler-interrupted)))}))
+       ;; a listener whose callback is running
+       (discourse/on-each-message room (fn [_] (blocker listener-started listener-interrupted)))
+       ;; a task the room runs on its own
+       (let [task (discourse/spawn-in! room #(v2/task (deliver host-task-started true) (v2/sleep 600000)))]
+         (discourse/post! room (discourse/message :human :worker "work" nil))
+         (is (true? (deref handler-started 3000 ::timeout)))
+         (is (true? (deref listener-started 3000 ::timeout)))
+         (is (true? (deref host-task-started 3000 ::timeout)))
+         (let [t0 (System/nanoTime)]
+           (is (nil? (discourse/close-room! room)) "the close completed")
+           (is (< (/ (- (System/nanoTime) t0) 1e6) 5000.0) "cancellation, not waiting out the work"))
+         (testing "everything it ran was cancelled and has physically exited"
+           (is (true? (deref handler-interrupted 0 ::not-interrupted)))
+           (is (true? (deref listener-interrupted 0 ::not-interrupted)))
+           (is (true? (v2/await-joined task 0 false)))
+           (is (v2/complete? (:ctx room)) "the room's world is complete")))
+       (testing "nothing outlives a closed room"
+         (is (nil? (registry/lookup (:id room))))
+         (is (discourse/room-closed? room))
+         (is (some? (failure #(discourse/post! room (discourse/message :human nil "late" nil)))))
+         (is (some? (failure #(discourse/spawn-in! room (fn [] (v2/task nil)))))
+             "the released world admits no new work"))))))
+
+(deftest a-stuck-close-reports-what-is-open-and-keeps-the-room-reachable
+  (fixture
+   (fn [make!]
+     (let [room (make! (keyword (str "stuck-" (random-uuid))))
+           gate (CountDownLatch. 1) entered (promise) interrupted (promise)]
+       ;; host work that ignores interruption
+       (discourse/on-each-message room (fn [_] (deliver entered true) (await-uninterruptibly! gate interrupted)))
+       (discourse/post! room (discourse/message :human nil "block" nil))
+       (is (true? (deref entered 3000 ::timeout)))
+       (let [result (discourse/close-room! room {:deadline-ms 200})]
+         (is (= :stuck (:status result)))
+         (is (= (:id room) (:room-id result)))
+         (is (= {:world :running} (:open result)) "what is still open")
+         (is (true? (deref interrupted 1000 ::timeout)) "it was asked to stop"))
+       (testing "the room stays registered, fenced and reachable"
+         (is (identical? room (registry/lookup (:id room))))
+         (is (= :stuck (get-in @(:meta room) [:dvergr/fork-transfer-state :state])))
+         (is (not (v2/complete? (:ctx room))))
+         (is (some? (failure #(discourse/post! room (discourse/message :human nil "late" nil))))))
+       (testing "a later close joins it"
+         (.countDown gate)
+         (is (nil? (discourse/close-room! room {:deadline-ms 5000})))
+         (is (v2/complete? (:ctx room)))
+         (is (nil? (registry/lookup (:id room))))
+         (is (discourse/room-closed? room)))))))
+
+(deftest a-stuck-host-operation-is-reported-open
+  (fixture
+   (fn [make!]
+     (let [room (make! (keyword (str "stuck-host-" (random-uuid))))
+           gate (CountDownLatch. 1) entered (promise) interrupted (promise)
+           op (future ((requiring-resolve 'dvergr.runtime.preparation/with-host-operation!)
+                       room (fn [_] (deliver entered true) (await-uninterruptibly! gate interrupted))))]
+       (is (true? (deref entered 3000 ::timeout)))
+       (let [{:keys [status open]} (discourse/close-room! room {:deadline-ms 200})]
+         (is (= :stuck status))
+         (is (= [:host-operation] (mapv :kind (:host-operations open)))))
+       (.countDown gate)
+       (deref op 3000 nil)
+       (is (nil? (discourse/close-room! room)))))))
+
+(deftest closing-a-room-closes-the-none-forks-in-its-world
+  (fixture
+   (fn [make!]
+     (let [parent (make! (keyword (str "parent-" (random-uuid))))
+           _ (discourse/join parent (discourse/echo :echo))
+           fork (discourse/fork-room parent {:isolation :none})]
+       (is (some? (:scope fork)) "a :none fork runs under an owner in its parent's world")
+       (is (identical? (:ctx parent) (:ctx fork)))
+       (discourse/post! fork (discourse/message :human :echo "in fork" nil))
+       (is (nil? (discourse/close-room! parent)))
+       (is (nil? (registry/lookup (:id fork))))
+       (is (discourse/room-closed? fork))
+       (is (room-scope/joined? (:scope fork)))
+       (is (v2/complete? (:ctx parent)))))))
+
+(deftest closing-a-none-fork-leaves-its-parent-running
+  (fixture
+   (fn [make!]
+     (let [parent (make! (keyword (str "parent-" (random-uuid))))
+           _ (discourse/join parent (discourse/echo :echo))
+           fork (discourse/fork-room parent {:isolation :none})
+           replies #(->> (discourse/log %) (map :content) (filter #{"echo: x"}) count)]
+       (discourse/post! fork (discourse/message :human :echo "x" nil))
+       (is (nil? (discourse/close-room! fork)))
+       (is (room-scope/joined? (:scope fork)) "the fork's owner and its work are joined")
+       (is (not (v2/complete? (:ctx parent))))
+       (discourse/post! parent (discourse/message :human :echo "x" nil))
+       (let [deadline (+ (System/currentTimeMillis) 3000)]
+         (while (and (zero? (replies parent)) (< (System/currentTimeMillis) deadline))
+           (Thread/sleep 10)))
+       (is (= 1 (replies parent)) "the parent's participant still answers")))))
+
+;; ---------------------------------------------------------------------------
+;; The registry slot: exactly the registered incarnation
 
 (deftest stale-close-cannot-fence-a-replacement-before-reporting-staleness
   (fixture
-   (fn [_ make!]
+   (fn [make!]
      (let [id (keyword (str "stale-" (random-uuid))) old (make! id)]
        (registry/unregister! id)
        (let [replacement (make! id) metadata @(:meta old)
-             path (#'run/admission-path id)
-             error (failure #(discourse/close-room! old {:close-context? false}))]
+             error (failure #(discourse/close-room! old))]
          (is (= ::registry/stale-incarnation (:type (ex-data error))))
-         (is (= :open (ec/get-state path)))
+         (is (= :open (admission replacement)))
+         (is (= :open (admission old)) "the stale close fenced nothing")
          (is (identical? replacement (registry/lookup id)))
          (is (= metadata @(:meta old))))))))
 
 (deftest entire-close-reserves-only-its-slot-without-holding-the-global-monitor
   (fixture
-   (fn [_ make!]
+   (fn [make!]
      (let [id (keyword (str "closing-" (random-uuid))) room (make! id)
-           entered (promise) release (promise) drain @#'discourse/drain-room-listeners!]
+           entered (promise) release (promise) join @#'discourse/join-room!]
        (with-redefs-fn
-         {#'discourse/drain-room-listeners!
-          (fn [& args]
-            (when (identical? room (first args))
+         {#'discourse/join-room!
+          (fn [r & args]
+            (when (identical? room r)
               (deliver entered true)
               (when (= ::timeout (deref release 5000 ::timeout)) (throw (ex-info "Test latch timed out" {}))))
-            (apply drain args))}
+            (apply join r args))}
          (fn []
-           (let [closing (future (discourse/close-room! room {:close-context? false}))]
+           (let [closing (future (discourse/close-room! room))]
              (try
                (is (true? (deref entered 5000 ::timeout)))
                (is (= ::registry/lifecycle-in-progress
@@ -61,141 +203,112 @@
                       (:type (ex-data (failure #(registry/unregister! id))))))
                (let [other (make! (keyword (str "unrelated-" (random-uuid))))]
                  (is (identical? other (registry/lookup (:id other))))
-                 (is (nil? (discourse/close-room! other {:close-context? false}))))
+                 (is (nil? (discourse/close-room! other))))
                (finally (deliver release true)))
              (is (nil? (deref closing 5000 ::timeout)))
              (is (nil? (registry/lookup id))))))))))
 
-(deftest close-capability-cannot-escape-its-thread-root-or-dynamic-extent
+(deftest close-capability-cannot-escape-its-thread-or-dynamic-extent
   (fixture
-   (fn [_ make!]
+   (fn [make!]
      (let [room (make! (keyword (str "extent-" (random-uuid))))
            expired (registry/with-close-reservation!
                      room :registered
                      (fn [cap]
                        (is (= ::registry/invalid-close-extent
                               (:type (ex-data @(future (failure (:unregister! cap)))))))
-                       (let [foreign (context/create-execution-context)]
-                         (try
-                           (binding [ec/*execution-context* foreign]
-                             (is (= ::registry/lifecycle-reservation-lost
-                                    (:type (ex-data (failure (:unregister! cap)))))))
-                           (finally (context/close-context! foreign))))
                        cap))]
        (is (= ::registry/invalid-close-extent (:type (ex-data (failure (:unregister! expired))))))
        (is (= ::registry/invalid-close-extent (:type (ex-data (failure (:removed? expired))))))
        (is (identical? room (registry/lookup (:id room))))))))
 
-(deftest context-failure-retries-only-the-recorded-post-removal-phase
+(deftest a-resumed-close-reserves-its-slot-until-joined
   (fixture
-   (fn [root make!]
-     (let [room (make! (keyword (str "context-retry-" (random-uuid))))
-           close! context/close-context! calls (atom 0)]
-       (with-redefs [context/close-context!
-                     (fn [ctx]
-                       (if (= 1 (swap! calls inc)) (throw (ex-info "Context close failed" {})) (close! ctx)))]
-         (is (some? (failure #(discourse/close-room! room))))
-         (is (nil? (registry/lookup (:id room))))
-         (is (true? (get-in @(:meta room) [:dvergr/fork-transfer-state :registry-removed?])))
-         (is (= :recovery-required (get-in @(:meta room) [:dvergr/fork-transfer-state :state])))
-         (let [drain @#'discourse/drain-room-listeners!]
-           (with-redefs-fn {#'discourse/drain-room-listeners!
-                            (fn [& args]
-                              (if (identical? room (first args))
-                                (throw (AssertionError. "Never repeat id-based teardown"))
-                                (apply drain args)))}
-             #(is (nil? (discourse/close-room! room)))))
-         (is (= 2 @calls))
-         (is (= {:state :closed :operation :close} (:dvergr/fork-transfer-state @(:meta room)))))))))
+   (fn [make!]
+     (let [id (keyword (str "resumed-" (random-uuid))) room (make! id)
+           gate (CountDownLatch. 1) entered (promise)]
+       (discourse/on-each-message room (fn [_] (deliver entered true) (await-uninterruptibly! gate (promise))))
+       (discourse/post! room (discourse/message :human nil "block" nil))
+       (is (true? (deref entered 3000 ::timeout)))
+       (is (= :stuck (:status (discourse/close-room! room {:deadline-ms 100}))))
+       (let [joining (promise) release (promise) join @#'discourse/join-room!]
+         (with-redefs-fn
+           {#'discourse/join-room!
+            (fn [r & args]
+              (when (identical? room r)
+                (deliver joining true)
+                (when (= ::timeout (deref release 5000 ::timeout)) (throw (ex-info "Test latch timed out" {}))))
+              (apply join r args))}
+           (fn []
+             (let [retry (future (discourse/close-room! room))]
+               (try
+                 (is (true? (deref joining 5000 ::timeout)))
+                 (is (= ::registry/lifecycle-in-progress
+                        (:type (ex-data (failure #(registry/register! (assoc room :incarnation (random-uuid))))))))
+                 (is (= ::registry/lifecycle-in-progress
+                        (:type (ex-data (failure #(discourse/close-room! room))))))
+                 (finally (.countDown gate) (deliver release true)))
+               (is (nil? (deref retry 5000 ::timeout)))))))
+       (is (discourse/room-closed? room))))))
+
+(deftest a-failed-join-releases-the-reservation-and-keeps-the-recovery-owner
+  (fixture
+   (fn [make!]
+     (let [room (make! (keyword (str "failed-join-" (random-uuid))))
+           join @#'discourse/join-room!]
+       (with-redefs-fn {#'discourse/join-room!
+                        (fn [& args] (apply join args) (throw (ex-info "Join ACK failed" {})))}
+         #(is (some? (failure (fn [] (discourse/close-room! room))))))
+       (is (identical? room (registry/lookup (:id room))))
+       (is (= :recovery-required (get-in @(:meta room) [:dvergr/fork-transfer-state :state])))
+       (is (nil? (discourse/close-room! room)))
+       (is (discourse/room-closed? room))))))
+
+(deftest committed-registry-removal-with-lost-ack-only-records-the-close-on-retry
+  (fixture
+   (fn [make!]
+     (let [id (keyword (str "lost-removal-" (random-uuid))) room (make! id)]
+       (is (true? (with-lost-removal-ack id
+                    (is (some? (failure #(discourse/close-room! room)))))))
+       (is (true? (get-in @(:meta room) [:dvergr/fork-transfer-state :registry-removed?])))
+       (is (v2/complete? (:ctx room)) "everything was joined before the removal")
+       (is (nil? (discourse/close-room! room)))
+       (is (discourse/room-closed? room))
+       ;; Post-removal hooks ran despite the lost ACK, so the old sandbox-work
+       ;; lifecycle does not block a fresh incarnation.
+       (let [replacement (make! id)] (is (identical? replacement (registry/lookup id))))))))
 
 (deftest removed-close-retry-never-adopts-a-replacement
   (fixture
-   (fn [_ make!]
+   (fn [make!]
      (let [id (keyword (str "replaced-recovery-" (random-uuid))) old (make! id)]
-       (with-redefs [context/close-context! (fn [_] (throw (ex-info "Context close failed" {})))]
-         (is (some? (failure #(discourse/close-room! old)))))
+       (with-lost-removal-ack id (is (some? (failure #(discourse/close-room! old)))))
        (let [replacement (make! id) before @(:meta replacement)
              error (failure #(discourse/close-room! old))]
          (is (= ::registry/stale-incarnation (:type (ex-data error))))
          (is (= before @(:meta replacement)))
-         (is (= :open (ec/get-state (#'run/admission-path id))))
+         (is (= :open (admission replacement)))
          (is (identical? replacement (registry/lookup id)))
-         (discourse/close-room! replacement {:close-context? false}))
-       ;; The fixture's finalizer can finish old only after the slot is empty.
+         (is (nil? (discourse/close-room! replacement))))
+       ;; the fixture finishes old once the slot is empty
        ))))
 
-(deftest committed-registry-removal-with-lost-ack-retains-its-context-close-obligation
+(deftest unconfirmed-removal-cannot-report-success
   (fixture
-   (fn [_ make!]
-     (let [id (keyword (str "lost-removal-" (random-uuid))) room (make! id)
-           swap! runtime/shared-swap-state! lost? (atom false)]
-       (with-redefs [runtime/shared-swap-state!
-                     (fn [path f & args]
-                       (let [result (apply swap! path f args)]
-                         (when (and (= path [:dvergr/rooms]) (nil? (registry/lookup id))
-                                    (compare-and-set! lost? false true))
-                           (throw (ex-info "Removal committed; ACK lost" {})))
-                         result))]
-         (is (some? (failure #(discourse/close-room! room {:close-context? false})))))
-       (is @lost?)
-       (is (true? (get-in @(:meta room) [:dvergr/fork-transfer-state :registry-removed?])))
-       (is (nil? (discourse/close-room! room {:close-context? false})))
-       ;; Post-removal hooks ran despite the lost ACK, so the old sandbox-work
-       ;; lifecycle does not block a fresh incarnation after recovery.
-       (let [replacement (make! id)] (is (identical? replacement (registry/lookup id))))))))
-
-(deftest unconfirmed-removal-cannot-close-context-or-report-success
-  (fixture
-   (fn [_ make!]
+   (fn [make!]
      (let [id (keyword (str "unconfirmed-" (random-uuid))) room (make! id)
-           publish! runtime/shared-swap-state! skipped? (atom false) context-closes (atom 0)
-           error (with-redefs [runtime/shared-swap-state!
-                               (fn [path f & args]
-                                 (if (and (= path [:dvergr/rooms]) (compare-and-set! skipped? false true))
-                                   (runtime/shared-get-state path)
-                                   (apply publish! path f args)))
-                               context/close-context! (fn [_] (swap! context-closes inc)
-                                                        (throw (AssertionError. "Unconfirmed Room must retain its context")))]
-                   (failure #(discourse/close-room! room)))]
-       (is (= ::registry/removal-unconfirmed (:type (ex-data error))))
-       (is (zero? @context-closes))
+           undone? (atom false) key (gensym "undo")]
+       ;; the removal is undone right after it commits: no positive ACK
+       (add-watch @#'registry/registry key
+                  (fn [_ reg old new]
+                    (when (and (get-in old [:rooms id]) (nil? (get-in new [:rooms id]))
+                               (compare-and-set! undone? false true))
+                      (swap! reg assoc-in [:rooms id] room))))
+       (let [error (try (failure #(discourse/close-room! room))
+                        (finally (remove-watch @#'registry/registry key)))]
+         (is (= ::registry/removal-unconfirmed (:type (ex-data error)))))
        (is (identical? room (registry/lookup id)))
        (is (not (get-in @(:meta room) [:dvergr/fork-transfer-state :registry-removed?])))
-       (is (nil? (discourse/close-room! room {:close-context? false})))))))
-
-(deftest failed-drain-releases-reservation-and-keeps-the-original-recovery-owner
-  (fixture
-   (fn [_ make!]
-     (let [room (make! (keyword (str "failed-drain-" (random-uuid))))
-           drain @#'discourse/drain-room-listeners!]
-       (with-redefs-fn {#'discourse/drain-room-listeners!
-                        (fn [& args] (apply drain args) (throw (ex-info "Drain ACK failed" {})))}
-         #(is (some? (failure (fn [] (discourse/close-room! room {:close-context? false}))))))
-       (is (identical? room (registry/lookup (:id room))))
-       (is (= :recovery-required (get-in @(:meta room) [:dvergr/fork-transfer-state :state])))
-       (is (nil? (discourse/close-room! room {:close-context? false})))))))
-
-(deftest post-removal-retry-reserves-the-empty-slot-until-context-ack
-  (fixture
-   (fn [_ make!]
-     (let [id (keyword (str "retry-slot-" (random-uuid))) room (make! id)
-           entered (promise) release (promise) close! context/close-context!]
-       (with-redefs [context/close-context! (fn [_] (throw (ex-info "Initial context close failed" {})))]
-         (is (some? (failure #(discourse/close-room! room)))))
-       (with-redefs [context/close-context!
-                     (fn [ctx]
-                       (deliver entered true)
-                       (when (= ::timeout (deref release 5000 ::timeout)) (throw (ex-info "Test latch timed out" {})))
-                       (close! ctx))]
-         (let [retry (future (discourse/close-room! room))]
-           (try
-             (is (true? (deref entered 5000 ::timeout)))
-             ;; This runs AFTER assert-context-unshared! but BEFORE context
-             ;; close: the reservation, not a prior sharing check, fences it.
-             (is (= ::registry/lifecycle-in-progress
-                    (:type (ex-data (failure #(registry/register! (assoc room :incarnation (random-uuid))))))))
-             (is (= ::registry/lifecycle-in-progress
-                    (:type (ex-data (failure #(discourse/close-room! room))))))
-             (finally (deliver release true)))
-           (is (nil? (deref retry 5000 ::timeout)))))
-       (is (= :closed (get-in @(:meta room) [:dvergr/fork-transfer-state :state])))))))
+       (is (not (discourse/room-closed? room)))
+       (is (nil? (discourse/close-room! room)))
+       (is (discourse/room-closed? room))))))
