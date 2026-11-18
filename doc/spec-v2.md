@@ -115,7 +115,8 @@ asks they created are cancelled.
 admission is open from creation until close.
 
 **L2 Close.** Close of an incarnation: fence admission (no new post, Run, host operation or child);
-close the `:none` forks below it; cancel everything the room owns; then join it all — the world
+close the `:none` forks below it and the runtimes of its `:ctx` forks (which stay unsettled, F11);
+cancel everything the room owns; then join it all — the world
 (`release-world!` + `await-complete`), its host operations and its admitted Runs — against **one**
 deadline. A close holds no other room's or the daemon's lock while it joins.
 
@@ -214,32 +215,71 @@ clock; everything else waits on joins.
 ## 6. Forks and settlement
 
 **F1 Two kinds.** A `:none` fork is a message-only probe living in its parent's world under its own
-owner task; the parent may await its asks. A `:ctx` fork is a v2 fork of the room's world plus
-branched stores (yggdrasil-on-v2): side effects are isolated until settlement.
+owner task; the parent may await its asks. A `:ctx` fork is a v2 host fork of the room's world,
+owned by the parent's root scope, plus a fork of the yggdrasil-on-v2 layer
+(`org.replikativ.spindel.v2.yggdrasil`): the layer records each store's base at the fork, and a store
+branches the first time the fork resolves it (`system`); `view` reads without branching. Side effects
+are isolated until settlement.
 
 **F2 `:none` forks run no Runs or tools** [Q7]: they share the parent's world state and
 cannot narrow effects; anything with side effects needs a `:ctx` fork.
 
-**F3 Affine settlement.** A `:ctx` fork is settled exactly once: merge, discard, transfer (then only
-the adopter settles) or partition into disjoint leaves (each settles once).
+**F3 Affine settlement.** A `:ctx` fork is settled exactly once: merge, discard, transfer (the
+settlement record moves to another owner, who then settles) or partition (the record splits into
+leaves with disjoint, exhaustive store sets; each leaf settles once). Transfer and partition act on a
+fork whose runtime has ended (simmis proposals). The layer's settlement record is the one claim.
 
-**F4 Immediate parent.** A fork merges only into its immediate parent; a world never merges itself.
+**F4 Immediate parent.** A fork merges only into its immediate parent, and only while the parent's
+runtime is live; a world never merges itself. A fork with open forks does not merge (they settle
+first); a discard cascades to them.
 
-**F5 Quiescence.** Settlement requires the fork quiescent and sealed (engine `seal!` + §9
-quiescence): no running work, no outstanding resource, no admitted Run.
+**F5 Stop, merge, close.** A merge first stops the fork **without releasing it**: fence admission,
+engine `seal!`, cancel and join the fork's runtime owner (and host operations), against one deadline.
+Then the precheck and guards, then the store merges (F6). On success the fork is closed (release and
+join) and the hook runs. On a refusal before any store changed, the fork is unsealed and its runtime
+restarted (participants from their factories); its world, SCI state and chat context survive. A Run
+world settles after its task joined, so its stop step is empty.
 
 **F6 Recoverable, not atomic.** Settlement is prechecked, journaled and recoverable; it is not ACID
-across stores.
+across stores. The plan merges the stores that can refuse at merge time first: the repo (dirty parent,
+conflict), then the book, then the datahike stores. Each per-store step is idempotent (the adapter
+contract); a failure mid-plan leaves the record `:incomplete` and `recover!` resumes it in the
+process. Hooks run once and are retryable.
 
-**F7 What merges.** Stores merge through yggdrasil (per store, with its policy). Engine world state
+**F6a Durable fork rows.** At fork creation dvergr writes a durable row per `:ctx` fork: fork id,
+parent room, store locators (branch names, bases, child-only store configs), wallet, and later the
+settlement plan and done set. At boot, before GC, the rows of forks that did not reach a terminal
+state are used to report interrupted settlements to the parent room (which stores landed), delete
+exactly the listed branches and stores, and return the listed wallet remainders. Settlements are not
+resumed across a restart; forks do not survive one.
+
+**F7 What merges.** Stores merge through the layer (per store, with its policy). Engine world state
 does not merge (law 7 kept); data that must survive a merge lives in a store. Engine `merge!` (with a
 resolver) is used only for signals the fork contract lists explicitly [Q2: none in v1].
 
 **F8 Grants.** Grants a fork makes are pending until merge, committed on merge, dropped on discard;
-a transient fork never resurrects a grant. Merge grants are rechecked at the substrate frontier.
+a transient fork never resurrects a grant. A store created in a fork is a child-only registration
+carrying its grant as metadata: the merge adopts it and its hook commits the grant; a discard deletes
+it. Merge grants are rechecked at the substrate frontier: a guard immediately before each store's
+durable merge.
 
-**F9 Inert inheritance.** Schedules and other autonomous work inherited by a fork or a Run world are
-inert until explicitly started in it.
+**F9 Inert inheritance.** The room's runtime (participant loops, listeners, relay, fold, facts,
+scheduler, clock, Run tasks) runs under one runtime owner task started **fork-local** (★ engine:
+work in a fork-local subtree is retired in every fork, whoever makes it: never resumed, no finalizers,
+no timers). Everything else (world state, signals, sources, computations, other tasks) is inherited
+live, which foerster's forks rely on. Schedules and other autonomous work start in a fork only when
+started explicitly in it.
+
+**F10 Forks dvergr does not make.** foerster's `:world-policy :fork` source for room state is a layer
+fork dvergr makes and passes as foerster's frozen source. A fork the layer did not make reads the
+stores of its nearest managed ancestor through `view` (read-only, frozen bases) and cannot resolve
+`system` (writes). A fork with no managed ancestor resolves no store.
+
+**F11 Closing an unsettled fork.** Closing a `:ctx` fork ends its runtime only; it stays unsettled
+and reviewable (the state of a `:review` Run world after its join). Deleting or archiving its parent
+room is refused while it has unsettled `:ctx` forks, unless the caller asks to discard them. Purging
+the parent, and the end of the parent's world, discard them. Daemon stop closes fork runtimes, returns
+their wallet remainders (B2) and leaves their branches to boot cleanup (F6a).
 
 ---
 
@@ -364,3 +404,16 @@ buffers, subscriptions, forks), `doc/worlds-and-forks.md`, `doc/architecture.md`
 11. **Replies after a fence** — a reply to an admitted message is allowed until the close joins;
     after `:stuck`, replies are refused.
 12. **Daemon** — one per process by spec; registries and slots are process-wide.
+
+Step 5 (user, 2026-11-18, after a second review of the options,
+`.internal/port-step-5-options.md`):
+
+13. **Inherited work in forks** — fork-local runtime owner (F9, ★ engine item); not a per-fork flag,
+    which leaves forks dvergr does not make exposed.
+14. **Merge order** — stop without release, merge, close; a refused merge leaves the fork live (F5).
+15. **Unsettled forks on close** — close keeps them reviewable; parent delete/archive refuses unless
+    told to discard; purge and parent end discard; stop returns budgets (F11).
+16. **Durability** — durable fork rows for cleanup and budget return, no resume; refusable stores
+    merge first (F6, F6a).
+17. **Transfer and partition** — kept, on forks whose runtime ended (F3; simmis proposals).
+18. **foerster forks of rooms** — dvergr provides the frozen source; unmanaged forks read only (F10).
