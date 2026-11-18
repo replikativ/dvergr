@@ -265,56 +265,6 @@
   [& {:keys [max-bytes] :or {max-bytes (* 4 1024 1024 1024)}}]
   (allocation/interrupt-policy max-bytes))
 
-(defn make-timeout
-  "Start a watchdog daemon thread that interrupts the calling thread after timeout-ms.
-
-   Returns {:cancel! fn} — call cancel! when eval completes to stop the watchdog.
-   If you don't cancel and the timeout fires, the eval thread receives Thread.interrupt().
-
-   The interrupt signal is picked up by:
-     1. make-resource-limits check-fn (next SCI op after the interrupt is set)
-     2. Java blocking IO that checks the interrupt flag (sockets, NIO channels)
-     3. Thread.sleep / Object.wait inside JVM code
-
-   For non-interruptible blocking syscalls, pair with eval-code's :timeout-ms option
-   which uses future/deref as an outer fence.
-
-   Legacy standalone usage. eval-code uses the owned invocation guard instead.
-   Always cancel this helper before leaving the calling thread's operation:
-     (let [{:keys [cancel!]} (make-timeout 5000)]
-       (try (eval-code ctx code)
-            (finally (cancel!))))"
-  [timeout-ms]
-  (let [target     (Thread/currentThread)
-        cancelled? (atom false)
-        ;; Set true when the watchdog actually fired its interrupt (as
-        ;; opposed to being cancelled by `cancel!` after a clean
-        ;; completion). Callers use this to distinguish a
-        ;; watchdog-caused InterruptedException from one with another
-        ;; origin, so the timeout can be surfaced clearly rather than
-        ;; as a bare InterruptedException.
-        fired?     (atom false)
-        watchdog (doto (Thread.
-                        ^Runnable
-                        (fn []
-                          (try
-                            (Thread/sleep (long timeout-ms))
-                             ;; Timeout elapsed — signal the eval thread unless cancelled
-                            (locking cancelled?
-                              (when-not @cancelled?
-                                (reset! fired? true)
-                                (.interrupt target)))
-                            (catch InterruptedException _
-                               ;; Watchdog interrupted by cancel! — exit quietly
-                              nil)))
-                        "sci-sandbox-watchdog")
-                   (.setDaemon true)
-                   .start)]
-    {:cancel! (fn []
-                (locking cancelled? (reset! cancelled? true))
-                (.interrupt watchdog))
-     :fired?  (fn [] @fired?)}))
-
 ;; ---------------------------------------------------------------------------
 ;; IO Audit Log + Policies
 ;; ---------------------------------------------------------------------------

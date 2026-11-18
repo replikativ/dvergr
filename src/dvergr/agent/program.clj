@@ -1937,33 +1937,6 @@
           (= "Spin cancelled" (ex-message error))
           (recur (ex-cause error))))))
 
-(defn- publish-result-and-release-spin
-  "Retry terminal persistence without losing the computed result. The Run keeps
-   its live execution lease and its completion remains unresolved until the
-   durable projection succeeds. This makes a transient store outage visible as
-   a still-active Run and gives it a real recovery path instead of silently
-   leaving a durable `:running` projection behind."
-  [id completion result finish-opts]
-  (sp/spin
-   (loop []
-     (let [retained (try
-                      (run/retain-finished! id (:run/status result) finish-opts)
-                      (catch Throwable t t))]
-       (cond
-         (instance? Throwable retained)
-         (do
-           ;; Store calls are normally immediate. Only the backoff is async, so
-           ;; an unavailable durable store never parks Spindel's drain thread.
-           (sp/await (comb/sleep 25))
-           (recur))
-
-         retained
-         (run/publish-finished! id completion result)
-
-         ;; Another exactly-once settlement path already retained/released it.
-         :else nil)))
-   result))
-
 (defn- publish-result-and-release!
   "Blocking counterpart for the process-local settlement watcher.
 
