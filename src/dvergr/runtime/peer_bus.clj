@@ -1,5 +1,6 @@
 (ns dvergr.runtime.peer-bus
-  "Daemon-wide pub/sub bus — one per JVM, in a host slot (`create!`). Every per-room bus (and every fork bus) is created with
+  "Daemon-wide pub/sub bus — one per JVM, in a host slot (`create!`): a bus
+   (a v2 stream) in a host-level world of its own. Every per-room bus (and every fork bus) is created with
    `:relay-to <peer-bus>` so messages mirror up automatically, tagged
    with `:dvergr/origin <room-id>` + `:dvergr/scope :room | :fork`.
 
@@ -18,8 +19,13 @@
 
    Matches the replikativ/kabel peer-bus idiom: a `:type`-keyed
    `bus-in`/`bus-out` pair carrying every event on the machine,
-   subscribers filter."
-  (:require [dvergr.runtime.bus :as bus]))
+   subscribers filter.
+
+   A room relays into it with a task in the room's world that hands each
+   message over with `send-world!` (never blocking the room)."
+  (:require [dvergr.runtime.bus :as bus]
+            [dvergr.runtime.ctx :as rctx]
+            [org.replikativ.spindel.v2.core :as v2]))
 
 ;; ============================================================================
 ;; Construction + lookup
@@ -30,18 +36,24 @@
 (defonce ^:private peer (atom nil))
 
 (defn create!
-  "Create the peer-bus on `base-ctx` and register it in the host slot.
-   Returns the bus. Called by daemon init; idempotent — re-creating would
-   orphan existing subscribers, so we no-op if one's already there."
-  [base-ctx]
+  "Create the peer-bus, a bus in a new host-level world, and register it in
+   the host slot. Returns the bus. Called by daemon init (`_base-ctx` is the
+   daemon's context, unused: the peer bus has its own world); idempotent —
+   re-creating would orphan existing subscribers, so we no-op if one's
+   already there."
+  [_base-ctx]
   (or @peer
-      (let [b (bus/create-bus {:ctx base-ctx})]
-        (swap! peer #(or % b)))))
+      (let [b (bus/create-bus {:ctx (rctx/world)})
+            winner (swap! peer #(or % b))]
+        (when-not (identical? winner b) (v2/release-world! (:world b)))
+        winner)))
 
 (defn release!
-  "Forget the peer-bus (daemon stop): later rooms relay nowhere."
+  "Forget the peer-bus (daemon stop) and release its world: later rooms relay
+   nowhere."
   []
-  (reset! peer nil)
+  (let [[old _] (reset-vals! peer nil)]
+    (when old (v2/release-world! (:world old))))
   nil)
 
 (defn current
@@ -55,7 +67,7 @@
 
 (defn post!
   "Post a control-plane event to the peer-bus. `msg` should at minimum
-   carry `:type` (so :type-pub subscribers can route it). Adds nothing
+   carry `:type` (so `[:type …]` subscribers see it). Adds nothing
    else — callers attach `:dvergr/origin`, `:dvergr/scope`, etc.
    themselves as needed.
 
@@ -67,20 +79,17 @@
   nil)
 
 (defn subscribe!
-  "Subscribe to peer-bus events. Topic forms are the same as
+  "Subscribe to peer-bus events. Topic forms and opts are the same as
    `dvergr.runtime.bus/subscribe!` — `[:to id]` or `[:type tag]`. Returns a
-   `dvergr.runtime.bus.Subscription` (`:aseq` is a `PAsyncSeq` of events).
+   `dvergr.runtime.bus.Subscription` (`:position` is a position in the
+   peer-bus world).
 
    Throws if no peer-bus is registered — there's no sensible
    fallback for a subscriber."
-  ([topic]
+  ([topic] (subscribe! topic nil))
+  ([topic opts]
    (if-let [b (current)]
-     (bus/subscribe! b topic)
-     (throw (ex-info "dvergr.runtime.peer-bus: no peer-bus registered"
-                     {:topic topic}))))
-  ([topic buffer]
-   (if-let [b (current)]
-     (bus/subscribe! b topic buffer)
+     (bus/subscribe! b topic opts)
      (throw (ex-info "dvergr.runtime.peer-bus: no peer-bus registered"
                      {:topic topic})))))
 

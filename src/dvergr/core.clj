@@ -104,18 +104,14 @@
 (def from-chat-context       @#'dvergr.participant.context/from-chat-context)
 
 ;; ============================================================================
-;; Bus (compositional pub/sub kernel — usually accessed via Room, but useful
-;; for tag-routed handlers that don't need a full Participant)
+;; Bus (the room log, a v2 stream with routing views — usually accessed via
+;; Room, but useful for tag-routed readers that don't need a full Participant)
 ;; ============================================================================
 
 (def create-bus              @#'dvergr.runtime.bus/create-bus)
 (def bus-post!               @#'dvergr.runtime.bus/post!)
 (def bus-subscribe!          @#'dvergr.runtime.bus/subscribe!)
-(def bus-unsubscribe!        @#'dvergr.runtime.bus/unsubscribe!)
 (def bus-log                 @#'dvergr.runtime.bus/log)
-;; The root value of `*default-buffers*` when this ns loaded: a `binding` or a
-;; later root change does not show here.
-(def default-buffers         @#'dvergr.runtime.bus/*default-buffers*)
 
 ;; ============================================================================
 ;; GenerationHandle (F-side primitive for swapping the decider shape)

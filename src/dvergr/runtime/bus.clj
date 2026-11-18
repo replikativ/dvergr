@@ -1,116 +1,47 @@
 (ns dvergr.runtime.bus
-  "Opinionated pub/sub programming model over spindel.pubsub.
+  "A room's message log as one spindel v2 stream, with routing views.
 
-   A Bus is a routing substrate where messages are posted as a stream and
-   subscribers tap by topic. Two routing dimensions are supported per Bus:
+   `post!` makes a message durable when the bus carries a durability hook
+   (rooms with a store: durability BEFORE visibility, group commit), then
+   appends it to the bus's stream. Log order = append order = post order.
 
-     [:to   <participant-id>]  — direct routing to a participant
-     [:type <tag>]             — capability routing by message tag
+   Readers hold positions. A position is a value: `(v2/await p)` in a body,
+   or `(v2/value p)` on the host, returns `[msg next-position]` (nil at the
+   end). Reading consumes nothing, so every reader sees every message it
+   reaches, once, in log order; there is no pump, no fan-out topology and no
+   redelivery.
 
-   Both dimensions are pubs over one upstream mult, so each message
-   reaches every matching subscription.
+   `subscribe!` returns a position on a filtered view starting at the tail:
 
-   LOG-FIRST FAN-OUT (durable-cursor model): `post!` (1) durably
-   persists the message when the bus carries a `:durable-append!` hook
-   (rooms with a store — durability BEFORE visibility), (2) appends it
-   to the bus log — the fan-out source of truth, so log order == post
-   order — and (3) rings a doorbell. A SUPERVISED pump delivers log
-   entries into the mult and advances a cursor AFTER each handoff.
-   Losing the pump loses promptness, never data: the supervisor
-   restarts it and it resumes from the cursor, re-delivering at most
-   the one in-flight entry (participants dedup by message :id, so the
-   observed contract is effectively-once). This replaces the previous
-   ephemeral-first pipeline, whose losses were total and whose pump
-   was only recoverable by the out-of-band watchdog healing.
+     [:to   <participant-id>]  — messages addressed to the participant: `:to`
+                                 it, or naming it among the multicast
+                                 recipients (`:metadata {:dvergr/recipients}`)
+     [:to   nil]               — broadcast: `:to nil` and no recipients
+     [:type <tag>]             — messages whose `:type` is `tag`
 
-   The opinionated layer is `default-buffers` — a map from tag namespace
-   (the `namespace` of `:type`) to a 0-arg buffer-builder. The defaults
-   express the discourse programming model:
+   Reader policies replace the old buffers (no producer ever blocks): by the
+   tag namespace of a `[:type …]` topic, `tick` reads only the newest
+   message (`latest`), `source` and `telemetry` read vectors of the newest 8
+   and 32 (`take-latest`); everything else reads every message. Override
+   with `(subscribe! bus topic {:policy …})`.
 
-     :message    → fixed-buffer 64        (first-class content; generous backpressure)
-     :directive  → fixed-buffer 16        (imperatives; serial; never lose)
-     :escalation → fixed-buffer ##Inf-ish (must be answered or explicitly time out)
-     :partial    → fixed-buffer 256       (LLM tokens / stream chunks are discrete
-                                            data — losing one loses information.
-                                            UI consumers wanting \"current
-                                            accumulated state\" should override
-                                            with sliding-buffer 1 themselves.)
-     :tick       → sliding-buffer 1       (cadence; current pulse only — latest
-                                            tick is the meaningful snapshot)
-     :source     → sliding-buffer 8       (external readings; recent N tunable)
-     :telemetry  → sliding-buffer 32      (observation events — turn-complete,
-                                            tool-called, etc. UIs want recent
-                                            activity, not full backlog. Loggers
-                                            wanting every event override.)
+   The bus keeps a position at the stream's start, so `log` returns the full
+   history.
 
-   These are not law — `(subscribe! bus topic buf-override)` lets a caller
-   pick any policy.
-
-   Buses are spindel-execution-context-bound. Open the bus's ctx with
-   `(binding [ec/*execution-context* (:ctx bus)] ...)` when posting from
-   threads outside a spin."
-  (:refer-clojure :exclude [await])
-  (:require [is.simm.partial-cps.sequence :as aseq]
-            [is.simm.partial-cps.async :as async]
-            [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.spin.cps :refer [spin]]
-            [org.replikativ.spindel.spin.sync :as sync]
-            [org.replikativ.spindel.effects.await :refer [await]]
-            [org.replikativ.spindel.pubsub.mult :as mult]
-            [org.replikativ.spindel.pubsub.pub :as pub]
-            [org.replikativ.spindel.pubsub.buffer :as buf]
-            [org.replikativ.spindel.spin.supervisor :as supervisor]
+   A body must never call `post!` (it blocks on the store and the commit
+   lock): use `dvergr.discourse/post`, which runs it through `v2/blocking`."
+  (:require [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.v2.seq :as vseq]
             [taoensso.telemere :as tel]))
 
 ;; ============================================================================
-;; Default Buffer Policy
-;; ============================================================================
-
-(def ^:dynamic *default-buffers*
-  "Map from tag namespace (the `namespace` of a message's `:type`) to a
-   zero-arg fn that constructs the default buffer for that namespace.
-
-   Functions, not buffer values, because each subscription needs its own
-   buffer. Override per call via `(subscribe! bus topic buf)` or app-wide
-   via `(alter-var-root #'*default-buffers* assoc ...)`."
-  {"message"    #(buf/fixed-buffer 64)
-   "directive"  #(buf/fixed-buffer 16)
-   "escalation" #(buf/fixed-buffer Long/MAX_VALUE)
-   "partial"    #(buf/fixed-buffer 256)
-   "tick"       #(buf/sliding-buffer 1)
-   "source"     #(buf/sliding-buffer 8)
-   "telemetry"  #(buf/sliding-buffer 32)})
-
-(defn- buf-for-topic
-  "Resolve a buffer for `topic`.
-
-   Topic forms:
-     [:to   <id>]    → :message policy
-     [:type <tag>]   → lookup (namespace tag); fall back to (name tag) for
-                       unqualified keywords (e.g. :tick); else :message"
-  [topic]
-  (let [[dim value] topic
-        ns-key      (cond
-                      (and (= :type dim) (keyword? value))
-                      (or (namespace value) (name value))
-
-                      (= :to dim)
-                      "message"
-
-                      :else
-                      "message")
-        builder     (get *default-buffers* ns-key
-                         (get *default-buffers* "message"))]
-    (builder)))
-
-;; ============================================================================
-;; Bus
+;; Routing
 ;; ============================================================================
 
 (defn recipients
   "The routing keys of one immutable envelope. Explicit multicast uses
    :metadata {:dvergr/recipients #{actor ...}} with :to nil; it is NOT broadcast.
-   Validate before durability, so a bad address cannot poison the fan-out pump."
+   Validate before durability, so a bad address cannot reach the log."
   [msg]
   (if (and (map? (:metadata msg)) (contains? (:metadata msg) :dvergr/recipients))
     (let [targets (get-in msg [:metadata :dvergr/recipients])]
@@ -121,157 +52,105 @@
       (sort-by str targets))
     [(:to msg)]))
 
-;; These async-sequence views are immutable. In particular do not use a
-;; transducer sequence with mutable cursor/pending state: that would entangle
-;; execution-context forks. Routing wrappers never leave the :to topology;
-;; every subscriber receives the exact envelope that was made durable.
-(defrecord RecipientRoutes [source pending]
-  aseq/PAsyncSeq
-  (anext [_]
-    (async/async
-     (if-let [route (first pending)]
-       [route (->RecipientRoutes source (next pending))]
-       (when-let [[msg more] (async/await (aseq/anext source))]
-         (async/await
-          (aseq/anext
-           (->RecipientRoutes more (map (fn [target] {::target target ::message msg})
-                                        (recipients msg))))))))))
+(defn history?
+  "True for a log entry absorbed as history (`append-log!`): on record, never
+   delivered to live readers."
+  [msg]
+  (boolean (::history (meta msg))))
 
-(defrecord Envelopes [source]
-  aseq/PAsyncSeq
-  (anext [_]
-    (async/async
-     (when-let [[route more] (async/await (aseq/anext source))]
-       [(::message route) (->Envelopes more)]))))
+(defn topic-matches?
+  "Whether `msg` belongs to `topic` ([:to id] / [:type tag])."
+  [[dim value :as topic] msg]
+  (case dim
+    :to (let [targets (get-in msg [:metadata :dvergr/recipients])]
+          (if (nil? value)
+            (and (nil? (:to msg)) (nil? targets))
+            (or (= value (:to msg)) (contains? targets value))))
+    :type (= value (:type msg))
+    (throw (ex-info "Unknown topic dimension"
+                    {:topic topic :supported #{:to :type}}))))
+
+(defn- default-policy
+  "The reader policy of `topic`: by the tag namespace of a [:type …] topic."
+  [[dim value]]
+  (if (and (= :type dim) (keyword? value))
+    (case (or (namespace value) (name value))
+      "tick" :latest
+      "source" [:take-latest 8]
+      "telemetry" [:take-latest 32]
+      :all)
+    :all))
+
+;; ============================================================================
+;; Bus
+;; ============================================================================
 
 (defrecord Bus
-           [;; spindel execution context
-            ctx
-   ;; mailbox feeding the mult — written ONLY by the fan-out pump
-            source-mbox
-   ;; mult fanning out to the routing pubs + relay
-            source-mult
-   ;; recipient-keyed pub of private routing wrappers (direct/multicast)
-            to-pub
-   ;; pub keyed by :type (capability routing)
-            type-pub
-   ;; atom of {:entries [msg…] :cursor n} — the LOG-FIRST fan-out model:
-   ;; post! appends here (upstream of delivery, so log order == post
-   ;; order and a message is on record before any consumer sees it);
-   ;; the pump delivers entries[cursor..] into the mult and advances.
-   ;; One atom for both so seed/append-as-history compose race-free
-   ;; with live posts (see append-log!).
-            log
-   ;; mailbox used as a data-free doorbell: post! rings it, the pump
-   ;; parks on it when the log is drained
-            hint-mbx
-   ;; optional (fn [msg]) called by post! BEFORE the message becomes
-   ;; visible — the durability-first hook (rooms pass a store append).
-   ;; A throw here fails the post loudly; nothing is half-delivered.
+           [;; the owning v2 world
+            world
+            ;; the log: a v2 stream in `world`
+            stream
+            ;; a position at the stream's start: `log` reads the history from it
+            root
+            ;; entries the log starts with, before the stream (a `:none` fork's
+            ;; copy of its parent's log at the fork point: on record, never
+            ;; delivered)
+            history
+            ;; optional (fn [msg]) called by post! BEFORE the message becomes
+            ;; visible — the durability-first hook (rooms pass a store append).
+            ;; A throw here fails the post loudly; nothing is half-delivered.
             durable-append!
-   ;; the supervised fan-out pump (spin) — kept for introspection
-            pump
-   ;; optional (fn [msgs]) → one status per message: several posts in one
-   ;; durable write (group commit, see `post!`)
+            ;; optional (fn [msgs]) → one status per message: several posts in one
+            ;; durable write (group commit, see `post!`)
             durable-append-batch!
-   ;; group commit: posts admitted but not yet durable and on the log, in
-   ;; post order, and the lock one committer at a time holds
+            ;; group commit: posts admitted but not yet durable and on the log, in
+            ;; post order, and the lock one committer at a time holds
             pending
             ^java.util.concurrent.locks.ReentrantLock commit-lock
-   ;; the batch being committed (taken from `pending`, not yet published):
-   ;; with `pending`, every post admitted but not yet on the log
-            committing])
+            ;; the batch being committed (taken from `pending`, not yet published):
+            ;; with `pending`, every post admitted but not yet on the log
+            committing
+            ;; memo of the walk from `root`: {:pos p :entries [...]}, starting
+            ;; with `history`
+            log-cache])
 
-(def ^:private history-key
-  "Metadata key marking log entries absorbed as HISTORY (fork seeding /
-   merge-as-history) — on record, never delivered to live handlers.
-   Metadata, not an entry field, so log readers see unpolluted messages."
-  ::history)
+(defn- in-bus-world
+  "Call `f` with the bus's world bound for host-created positions (a body
+   creates them in its own run)."
+  [bus f]
+  (binding [v2/*world* (:world bus)] (f)))
 
-(defn- spawn-fanout-pump!
-  "Spawn the supervised fan-out pump: delivers log entries[cursor..]
-   into `source-mbox` (feeding the existing mult topology) and advances
-   the cursor AFTER each handoff; parks on `hint-mbx` when drained.
-
-   Crash-only by construction: the cursor lives in the log-state atom,
-   so a pump that dies mid-stream is restarted by its supervisor and
-   resumes where it left off. The restart re-delivers at most the one
-   entry whose handoff was in flight (at-least-once); participants
-   dedup by message :id (see discourse/participant-spin), making the
-   observed contract effectively-once. Entries marked as history
-   (fork seeding / merge absorption) advance the cursor without
-   delivery.
-
-   The cursor advance uses a max-guard so it composes with seed-log!'s
-   cursor reset (which only ever moves it forward past history)."
-  [ctx log-state hint-mbx source-mbox]
-  (binding [ec/*execution-context* ctx]
-    (let [pump-fn
-          (fn []
-            (spin
-             (loop []
-               (let [{:keys [entries cursor]} @log-state]
-                 (if (< cursor (count entries))
-                   (let [e (nth entries cursor)]
-                     (when-not (history-key (meta e))
-                       (sync/post! source-mbox e))
-                     (swap! log-state update :cursor
-                            (fn [c] (max c (inc cursor))))
-                     (recur))
-                   (do (await hint-mbx) ; doorbell; content ignored
-                       (recur)))))))
-          sup (supervisor/supervisor
-               [{:id :fanout-pump :start pump-fn}]
-               {:strategy :one-for-one
-                :max-restarts 5
-                :window-ms 60000
-                :on-fatal (fn [e]
-                            (tel/log! {:level :error :id ::pump-fatal
-                                       :msg "bus fan-out pump exceeded its restart budget"
-                                       :data {:error (str e)}}))})]
-      (sync/spawn! sup)
-      sup)))
+(defn tail-position
+  "A position at the bus's tail: a reader there sees every message appended
+   after it."
+  [bus]
+  (v2/position (:stream bus)))
 
 (declare post!)
 
-(defn- spawn-relay-drain!
-  "Spawn a spin that taps `source-mult` and re-posts every message to
-   `target-bus`, with `relay-tag` merged in. Used so a per-room bus can
-   mirror its traffic up to a daemon-wide peer-bus.
-
-   The relayed message gets two added fields by default:
-     :dvergr/origin   — the room id (or whatever the caller set in
-                         relay-tag's `:room`)
-     :dvergr/scope    — `:room` for normal rooms, `:fork` for forks,
-                         or whatever the caller set"
-  [ctx source-mult target-bus relay-tag]
-  (binding [ec/*execution-context* ctx]
-    (let [relay-tap (mult/tap source-mult (buf/fixed-buffer 1024))]
-      (sync/spawn!
-       (spin
-        (loop [s relay-tap]
-          (when-let [r (await (aseq/anext s))]
-            (let [[msg rest-s] r
-                    ;; The relay-tag is a plain map. We don't overwrite
-                    ;; keys the original message already has — the
-                    ;; origin's view of itself wins.
-                  tagged    (merge relay-tag msg)]
-              ;; Through the PUBLIC post! — under the log-first model the
-              ;; target's log is written at post time (there is no
-              ;; delivery-side log tap anymore), so poking its
-              ;; source-mbox directly would deliver without recording.
-              (post! target-bus tagged)
-              (recur rest-s)))))))))
+(defn- start-relay!
+  "A task in the bus's world that walks its stream from the start and hands
+   each message, with `relay-tag` merged underneath (the original's fields
+   win), to `target`'s world (`send-world!`: cross-world, never blocking this
+   world). The daemon peer-bus is the usual target."
+  [bus target relay-tag]
+  (let [start (:root bus)
+        tw (:world target)]
+    (in-bus-world
+     bus
+     #(v2/task
+       (loop [p start]
+         (when-let [[msg nx] (v2/await p)]
+           (when-not (history? msg)
+             (let [tagged (merge relay-tag msg)]
+               (try (v2/send-world! tw (fn [] (post! target tagged)))
+                    (catch Throwable t
+                      (tel/log! {:level :warn :id ::relay-failed
+                                 :data {:error (ex-message t)}})))))
+           (recur nx)))))))
 
 (defn create-bus
-  "Construct a Bus.
-
-   LOG-FIRST fan-out (the durable-cursor model): `post!` appends to the
-   bus log (and, for rooms with a store, durably persists FIRST via
-   `:durable-append!`), then rings a doorbell; a supervised pump
-   delivers log entries into the mult topology and advances a cursor.
-   Losing the pump loses promptness, never data — the supervisor
-   restarts it and it resumes from the cursor.
+  "Construct a Bus: a stream in the world `:ctx`.
 
    Options:
      :ctx             — the owning world (required)
@@ -279,33 +158,25 @@
                         message becomes visible anywhere. Rooms pass a
                         store append here (idempotent by :id at the
                         store layer). A throw fails the post loudly.
+     :durable-append-batch! — optional (fn [msgs]) → statuses (group commit)
+     :history         — entries the log starts with, never delivered (a
+                        `:none` fork's copy of its parent's log)
      :relay-to        — another Bus to mirror every message into
-                        (typically the daemon-wide peer-bus). Messages
-                        are re-posted verbatim with `:relay-tag` merged
-                        in *underneath* (the original's fields win).
-     :relay-tag       — extras to merge into each relayed message —
-                        typically `{:dvergr/origin <room-id>
-                        :dvergr/scope :room}` or `:fork`. Required when
-                        `:relay-to` is set."
-  ([{:keys [ctx durable-append! durable-append-batch! relay-to relay-tag] :as _opts}]
-   (assert ctx ":ctx (the owning world) is required")
-   (binding [ec/*execution-context* ctx]
-     (let [source     (sync/create-mailbox ctx)
-           hint-mbx   (sync/create-mailbox ctx)
-           m          (mult/mult source)
-           to-tap     (mult/tap m (buf/fixed-buffer 256))
-           type-tap   (mult/tap m (buf/fixed-buffer 256))
-           to-pub-v   (pub/pub (->RecipientRoutes to-tap nil) ::target)
-           type-pub-v (pub/pub type-tap :type)
-           log-state  (atom {:entries [] :cursor 0})]
-       (when relay-to
-         (spawn-relay-drain! ctx m relay-to (or relay-tag {})))
-       (let [pump (spawn-fanout-pump! ctx log-state hint-mbx source)]
-         (->Bus ctx source m to-pub-v type-pub-v
-                log-state hint-mbx durable-append! pump
-                durable-append-batch! (atom [])
-                (java.util.concurrent.locks.ReentrantLock.)
-                (atom [])))))))
+                        (typically the daemon-wide peer-bus), with
+                        `:relay-tag` merged *underneath* (the original's
+                        fields win)
+     :relay-tag       — e.g. `{:dvergr/origin <room-id> :dvergr/scope :room}`"
+  [{:keys [ctx durable-append! durable-append-batch! history relay-to relay-tag]}]
+  (assert ctx ":ctx (the owning world) is required")
+  (let [s (v2/stream ctx)
+        root (v2/position s)
+        history (vec history)
+        b (->Bus ctx s root history durable-append! durable-append-batch!
+                 (atom []) (java.util.concurrent.locks.ReentrantLock.) (atom [])
+                 (atom {:pos root :entries history}))]
+    (when relay-to
+      (start-relay! b relay-to (or relay-tag {})))
+    b))
 
 ;; ============================================================================
 ;; Posting
@@ -345,12 +216,19 @@
       (mapv one msgs))))
 
 (defn- publish!
-  "Make one durable message visible: the log (the fan-out source of truth,
-   so log order == post order) and the pump's doorbell."
+  "Make one message visible: append it to the stream, a host item of the
+   bus's world (run at once when the world is free or this thread is
+   processing it, else queued in order; a later host read of the world sees
+   it). Never waits for the world, so a committer holding the commit lock
+   cannot deadlock with a slice. From a body or callback of another world it
+   is sent (`send-world!`)."
   [bus msg]
-  (swap! (:log bus) update :entries conj msg)
-  (binding [ec/*execution-context* (:ctx bus)]
-    (sync/post! (:hint-mbx bus) ::hint)))
+  (let [w (:world bus) s (:stream bus)
+        current (v2/cw)]
+    (if (and current (not (identical? current w)))
+      (v2/send-world! w #(v2/append! s msg))
+      (v2/append! s msg))
+    nil))
 
 (defn- commit-pending!
   "Commit and publish every admitted post, in order, as one durable write;
@@ -445,32 +323,23 @@
   nil)
 
 (defn post!
-  "Enqueue `msg` onto the bus. Safe from any thread. Returns nil once `msg`
-   is durable (for a bus with a durability hook) and on the log.
+  "Post `msg` to the bus. Host only (a body uses `dvergr.discourse/post`).
+   Returns nil once `msg` is durable (for a bus with a durability hook) and
+   on the log.
 
-   A well-formed message has at least `:to` (direct routing) or
-   `:type` (capability routing) — typically both. The bus does not
-   validate shape; conventions are an application concern.
-
-   Every message is stamped with an `:id` (random-uuid) if it lacks one — done
-   HERE, before the mult fans it out, so a message reaching a participant via
-   several matching subscriptions carries the SAME id on each copy. That is what
-   lets `dvergr.discourse/participant-spin` dedup and deliver each message once
-   (a broadcast that also carries a subscribed `:type` matches both `[:to nil]`
-   and `[:type …]`).
+   Every message is stamped with an `:id` (random-uuid) if it lacks one: every
+   reader sees the same envelope with the same id.
 
    Durability FIRST: for a room with a store the message is persisted before
    it is visible anywhere — a store failure fails the post loudly and nothing
    is half-delivered. Concurrent posts share one durable write (group
    commit): each is admitted in post order, one committer persists everything
-   admitted in one write and publishes it in that order."
+   admitted in one write and appends it in that order."
   [bus msg]
   (if (or (:durable-append! bus) (:durable-append-batch! bus))
     (await-post! bus (enqueue! bus msg))
-    ;; Nothing to make durable: on the log at once, as before group commit,
-    ;; without the commit lock (a post from the drain thread never waits on
-    ;; another poster's commit).
-    (do (publish! bus (stamp msg)) nil)))
+    ;; Nothing to make durable: on the log at once, without the commit lock.
+    (publish! bus (stamp msg))))
 
 (defn post-many!
   "Post a sequence of messages in order."
@@ -478,109 +347,109 @@
   (doseq [m msgs] (post! bus m))
   nil)
 
+(defn append-log!
+  "Append entries to the bus's log as HISTORY (merge-as-history: the parent
+   absorbs a fork's exchange into its record without re-firing live
+   readers). Entries are marked via metadata (invisible to log readers); no
+   view, relay or fold delivers them. The carry for a branchless
+   (`:isolation :none`) fork on merge; fork settlement proper is port step 5."
+  [bus entries]
+  (doseq [e entries]
+    (publish! bus (if (instance? clojure.lang.IObj e)
+                    (vary-meta e assoc ::history true)
+                    e)))
+  nil)
+
 ;; ============================================================================
-;; Subscribing
+;; Reading
 ;; ============================================================================
 
-(defrecord Subscription
-           [bus topic aseq buffer])
+(defrecord Subscription [bus topic position policy])
 
-;; A Bus's mult holds each Subscription's tap, and a Subscription holds its Bus —
-;; so the default record printer recurses forever and StackOverflows when one is
-;; auto-printed at the REPL (e.g. the result of `subscribe!`). Print compact,
-;; acyclic summaries instead.
+;; A Bus holds its world (a large array); print compact summaries.
 (defmethod print-method Bus [^Bus b ^java.io.Writer w]
-  (let [{:keys [entries cursor]} @(:log b)]
-    (.write w (str "#Bus{:log " (count entries) " :cursor " cursor "}"))))
+  (.write w (str "#Bus{:log " (count (:entries @(:log-cache b))) "}")))
 
 (defmethod print-method Subscription [^Subscription s ^java.io.Writer w]
   (.write w (str "#Subscription{:topic " (pr-str (:topic s)) "}")))
 
+(defn filtered
+  "A view of `position`: the live messages (not history) for which
+   `(pred msg)` is truthy. Created in the running body, else in the bus's
+   world."
+  [bus position pred]
+  (in-bus-world bus #(vseq/afilter (fn [m] (and (map? m) (not (history? m)) (pred m))) position)))
+
+(defn- newest-view
+  "A view of the raw stream `position`: each read waits for a message
+   matching `pred`, then takes every matching message already appended,
+   keeping the newest `n` (a sliding window: a reader that falls behind skips
+   the older ones). Yields the vector, or with `one?` its newest message."
+  [bus position pred n one?]
+  (let [pred (fn [m] (and (map? m) (not (history? m)) (pred m)))
+        keep-n (fn [acc] (if (> (count acc) n) (subvec acc (- (count acc) n)) acc))
+        out (fn [acc] (if one? (peek acc) acc))]
+    (in-bus-world
+     bus
+     #(v2/aseq [p position]
+               (when p
+                 (loop [p p]
+                   (when-let [[v nx] (v2/await p)]
+                     (if (pred v)
+                       (loop [acc [v] nx nx]
+                         (if (v2/ready? nx)
+                           (if-let [[v' nx'] (v2/await nx)]
+                             (recur (if (pred v') (keep-n (conj acc v')) acc) nx')
+                             [(out acc) nil])
+                           [(out acc) nx]))
+                       (recur nx)))))))))
+
 (defn subscribe!
-  "Subscribe to `topic`. Returns a `Subscription` whose `:aseq` is a
-   `PAsyncSeq` of matching messages.
+  "Subscribe to `topic` from the tail. Returns a `Subscription` whose
+   `:position` is the head of the filtered view (`[msg next]` per await).
+   Opts: `:policy` — `:all`, `:latest` or `[:take-latest n]` (default by the
+   topic's tag namespace, see the ns doc).
 
-   Topic forms:
-     [:to   <participant-id>]   — direct messages addressed to <id>
-     [:type <tag>]              — messages whose :type equals <tag>
+   Reading consumes nothing and there is nothing to unsubscribe: a reader
+   stops by not reading on (cancel its task)."
+  ([bus topic] (subscribe! bus topic nil))
+  ([bus topic {:keys [policy]}]
+   (topic-matches? topic {})            ; validates the topic
+   (let [policy (or policy (default-policy topic))
+         pred #(topic-matches? topic %)
+         start (tail-position bus)
+         view (cond
+                (= :all policy) (filtered bus start pred)
+                (= :latest policy) (newest-view bus start pred 1 true)
+                (and (vector? policy) (= :take-latest (first policy)) (pos-int? (second policy)))
+                (newest-view bus start pred (second policy) false)
+                :else (throw (ex-info "Unknown reader policy" {:policy policy})))]
+     (tel/log! {:level :debug :id ::subscribe :data {:topic topic}})
+     (->Subscription bus topic view policy))))
 
-   Buffer defaults to `*default-buffers*` lookup by topic's tag namespace.
-   Override via the 3-arg form."
-  ([bus topic]
-   (subscribe! bus topic (buf-for-topic topic)))
-  ([bus topic buffer]
-   (let [[dim value] topic
-         raw         (binding [ec/*execution-context* (:ctx bus)]
-                       (case dim
-                         :to   (pub/sub (:to-pub bus)   value buffer)
-                         :type (pub/sub (:type-pub bus) value buffer)
-                         (throw (ex-info "Unknown topic dimension"
-                                         {:topic topic :supported #{:to :type}}))))]
-     (tel/log! {:level :debug :id ::subscribe
-                :data {:topic topic}})
-     (assoc (->Subscription bus topic (if (= :to dim) (->Envelopes raw) raw) buffer)
-            :raw-aseq raw))))
-
-(defn unsubscribe!
-  "Remove `sub`'s subscription from its bus."
-  [{:keys [bus topic aseq raw-aseq]}]
-  (let [[dim value] topic]
-    (binding [ec/*execution-context* (:ctx bus)]
-      (case dim
-        :to   (pub/unsub (:to-pub bus)   value (or raw-aseq aseq))
-        :type (pub/unsub (:type-pub bus) value (or raw-aseq aseq)))))
-  nil)
-
-;; ============================================================================
-;; Inspection
-;; ============================================================================
+(defn position-with!
+  "`[position (f)]` with no post published in between: a position at the tail
+   and what `f` reads (e.g. the store), so a reader that starts at the
+   position and seeds from `(f)` sees every message once. Holds the commit
+   lock: a durable message is on the log when the lock is free. Meant for a
+   bus with a durability hook (its history is in the store); a bus without
+   one has no history outside the log."
+  [bus f]
+  (let [^java.util.concurrent.locks.ReentrantLock lock (:commit-lock bus)]
+    (.lock lock)
+    (try [(tail-position bus) (f)]
+         (finally (.unlock lock)))))
 
 (defn log
-  "Return the bus's full message log (vector)."
+  "The bus's full message log (vector), history included. Host only."
   [bus]
-  (:entries @(:log bus)))
-
-(defn log-cursor
-  "The fan-out cursor: entries below this index have been handed to the
-   delivery topology (or absorbed as history). Introspection/tests."
-  [bus]
-  (:cursor @(:log bus)))
-
-(defn clear-log!
-  "Reset the bus's log to empty (cursor included)."
-  [bus]
-  (reset! (:log bus) {:entries [] :cursor 0})
-  nil)
-
-(defn seed-log!
-  "Seed the bus's log with a prior history vector (e.g. a fork seeding the
-   parent's log so log-based consumers see a continuous record). Replaces the
-   current log; the cursor starts past the history so none of it is delivered
-   to live handlers. This is the public op for the fork seam — callers should
-   not touch the `:log` atom directly."
-  [bus history]
-  (let [h (vec history)]
-    (reset! (:log bus) {:entries h :cursor (count h)}))
-  nil)
-
-(defn append-log!
-  "Append entries to the bus's log without re-posting them (merge-as-history:
-   the parent absorbs a fork's exchange into its record without re-firing live
-   handlers). The carry for a branchless (`:isolation :none`/ephemeral) fork on
-   merge — a `:ctx` fork merges its datahike branch natively instead.
-
-   Entries are marked as history via METADATA (invisible to log readers);
-   the pump advances past them without delivering. A single swap!, so this
-   composes race-free with concurrent live post!s — no cursor arithmetic
-   can skip a live entry."
-  [bus entries]
-  (swap! (:log bus) update :entries into
-         (map (fn [e] (if (instance? clojure.lang.IObj e)
-                        (vary-meta e assoc history-key true)
-                        e))
-              entries))
-  ;; Ring the doorbell so a parked pump advances its cursor past the
-  ;; absorbed history promptly (no delivery happens for marked entries).
-  (binding [ec/*execution-context* (:ctx bus)]
-    (sync/post! (:hint-mbx bus) ::hint))
-  nil)
+  (let [cache (:log-cache bus)]
+    (locking cache
+      (let [{:keys [pos entries]} @cache]
+        (loop [p pos acc (transient entries)]
+          (let [r (when (v2/ready? p) (v2/value p))]
+            (if r
+              (recur (nth r 1) (conj! acc (nth r 0)))
+              (let [entries (persistent! acc)]
+                (reset! cache {:pos p :entries entries})
+                entries))))))))

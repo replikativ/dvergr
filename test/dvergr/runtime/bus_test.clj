@@ -1,31 +1,30 @@
 (ns dvergr.runtime.bus-test
-  "Tests for dvergr.runtime.bus — the pub/sub substrate underneath discourse.
-   No LLM, no participants — exercises just the routing topology."
+  "Tests for dvergr.runtime.bus — the room log underneath discourse.
+   No LLM, no participants — exercises just the routing views."
   (:require [clojure.test :refer [deftest is testing]]
-            [is.simm.partial-cps.sequence :as aseq]
-            [org.replikativ.spindel.core :as sp]
-            [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.spin.cps :refer [spin]]
-            [org.replikativ.spindel.effects.await :refer [await]]
-            [org.replikativ.spindel.pubsub.buffer :as buf]
-            [dvergr.runtime.bus :as bus]))
+            [org.replikativ.spindel.v2.core :as v2]
+            [dvergr.runtime.bus :as bus]
+            [dvergr.runtime.ctx :as rctx]))
 
 ;; ============================================================================
 ;; Helpers
 ;; ============================================================================
 
+(defn new-bus
+  "A bus in a world of its own."
+  ([] (new-bus {}))
+  ([opts] (bus/create-bus (assoc opts :ctx (rctx/world)))))
+
 (defn drain-into!
-  "Spawn a spin that drains `(:aseq sub)` into `acc` (atom of vector),
-   extracting items with `pick`. Returns nil; control returns to caller."
+  "Start a task in the bus's world that reads `(:position sub)` into `acc`
+   (atom of vector), extracting items with `pick`. Returns the task."
   [bus sub acc pick]
-  (binding [ec/*execution-context* (:ctx bus)]
-    (sp/spawn!
-     (spin
-      (loop [s (:aseq sub)]
-        (when-let [r (await (aseq/anext s))]
-          (let [[m rest-s] r]
-            (swap! acc conj (pick m))
-            (recur rest-s))))))))
+  (binding [v2/*world* (:world bus)]
+    (v2/task
+     (loop [p (:position sub)]
+       (when-let [[m nx] (v2/await p)]
+         (swap! acc conj (pick m))
+         (recur nx))))))
 
 (defn wait-until
   "Busy-wait until `pred` is true or timeout-ms elapses. Returns true if
@@ -44,7 +43,7 @@
 
 (deftest test-routing-by-to
   (testing "direct :to routing delivers only to addressee"
-    (let [b      (bus/create-bus)
+    (let [b      (new-bus)
           alice  (atom [])
           bob    (atom [])
           s-a    (bus/subscribe! b [:to :alice])
@@ -61,7 +60,7 @@
 
 (deftest test-routing-by-type
   (testing ":type routing delivers to subscribers regardless of recipient"
-    (let [b           (bus/create-bus)
+    (let [b           (new-bus)
           directives  (atom [])
           escalations (atom [])
           s-d (bus/subscribe! b [:type :directive/wrap-up])
@@ -79,7 +78,7 @@
 
 (deftest test-both-dimensions
   (testing "a single message reaches both a :to and a :type subscriber"
-    (let [b   (bus/create-bus)
+    (let [b   (new-bus)
           to-recv (atom [])
           ty-recv (atom [])
           s-to (bus/subscribe! b [:to :alice])
@@ -100,7 +99,7 @@
 
 (deftest test-broadcast-within-topic
   (testing "multiple subscribers to the same topic each receive every message"
-    (let [b   (bus/create-bus)
+    (let [b   (new-bus)
           a   (atom [])
           c   (atom [])
           s-a (bus/subscribe! b [:type :user/message])
@@ -116,26 +115,38 @@
       (is (= [1 2 3] @c)))))
 
 ;; ============================================================================
-;; Buffer policy
+;; Reader policy (replaces the old buffers: no producer ever blocks)
 ;; ============================================================================
 
-(deftest test-default-buffers
-  (testing "subscribe! resolves the right buffer policy per namespace"
-    (let [b (bus/create-bus)
-          sub-name #(-> (bus/subscribe! b %) :buffer class .getSimpleName)]
-      (is (= "FixedBuffer"   (sub-name [:to :alice])))
-      (is (= "FixedBuffer"   (sub-name [:type :user/message])))
-      (is (= "FixedBuffer"   (sub-name [:type :directive/wrap-up])))
-      (is (= "FixedBuffer"   (sub-name [:type :escalation/budget])))
-      (is (= "FixedBuffer"   (sub-name [:type :partial/token])))
-      (is (= "SlidingBuffer" (sub-name [:type :tick])))
-      (is (= "SlidingBuffer" (sub-name [:type :source/sensor]))))))
+(deftest test-default-policies
+  (testing "subscribe! resolves the reader policy per tag namespace"
+    (let [b (new-bus)
+          policy #(:policy (bus/subscribe! b %))]
+      (is (= :all (policy [:to :alice])))
+      (is (= :all (policy [:type :user/message])))
+      (is (= :all (policy [:type :directive/wrap-up])))
+      (is (= :all (policy [:type :escalation/budget])))
+      (is (= :all (policy [:type :partial/token])))
+      (is (= :latest (policy [:type :tick])))
+      (is (= [:take-latest 8] (policy [:type :source/sensor])))
+      (is (= [:take-latest 32] (policy [:type :telemetry/turn]))))))
 
-(deftest test-buffer-override
-  (testing "3-arg subscribe! lets caller override the policy"
-    (let [b (bus/create-bus)
-          s (bus/subscribe! b [:type :user/message] (buf/sliding-buffer 1))]
-      (is (= "SlidingBuffer" (-> s :buffer class .getSimpleName))))))
+(deftest test-latest-policy-reads-the-newest
+  (testing "a :latest reader that falls behind sees only the newest message"
+    (let [b (new-bus)
+          s (bus/subscribe! b [:type :tick])]
+      (dotimes [i 5] (bus/post! b {:type :tick :n i}))
+      (let [[m _] (v2/value (:position s) 2000 ::timeout)]
+        (is (= 4 (:n m)))))))
+
+(deftest test-policy-override
+  (testing "the opts form lets caller override the policy"
+    (let [b (new-bus)
+          s (bus/subscribe! b [:type :user/message] {:policy [:take-latest 2]})]
+      (is (= [:take-latest 2] (:policy s)))
+      (dotimes [i 5] (bus/post! b {:type :user/message :n i}))
+      (let [[batch _] (v2/value (:position s) 2000 ::timeout)]
+        (is (= [3 4] (mapv :n batch)))))))
 
 ;; ============================================================================
 ;; FIFO order through the bus
@@ -143,7 +154,7 @@
 
 (deftest test-fifo-through-bus
   (testing "burst-posted messages arrive in :n order through the bus"
-    (let [b   (bus/create-bus)
+    (let [b   (new-bus)
           got (atom [])
           n   20
           sub (bus/subscribe! b [:to :alice])]
@@ -157,21 +168,34 @@
 ;; Unsubscribe
 ;; ============================================================================
 
-(deftest test-unsubscribe
-  (testing "after unsubscribe, no new messages arrive on that subscription"
-    (let [b   (bus/create-bus)
+(deftest test-reader-stops-by-cancelling
+  (testing "a reader stops by cancelling its task: nothing more arrives"
+    (let [b   (new-bus)
           got (atom [])
-          sub (bus/subscribe! b [:to :alice])]
-      (drain-into! b sub got :n)
+          sub (bus/subscribe! b [:to :alice])
+          t   (drain-into! b sub got :n)]
       (bus/post! b {:to :alice :type :user/message :n 1})
       (bus/post! b {:to :alice :type :user/message :n 2})
       (is (wait-until #(= 2 (count @got)) 500))
-      (bus/unsubscribe! sub)
+      (v2/cancel-task! t)
       (bus/post! b {:to :alice :type :user/message :n 3})
       (bus/post! b {:to :alice :type :user/message :n 4})
       ;; Give time for any errant deliveries.
       (Thread/sleep 200)
       (is (= [1 2] @got)))))
+
+(deftest test-relay-tags-underneath
+  (testing "a bus relays every message to its target, the tag underneath"
+    (let [target (new-bus)
+          b (new-bus {:relay-to target :relay-tag {:dvergr/origin :room-a
+                                                   :dvergr/scope :room
+                                                   :n :tag-loses}})]
+      (bus/post! b {:type :test/ping :n 1})
+      (bus/post! b {:type :test/ping :n 2})
+      (is (wait-until #(= 2 (count (bus/log target))) 2000))
+      (is (= [[:room-a :room 1] [:room-a :room 2]]
+             (mapv (juxt :dvergr/origin :dvergr/scope :n) (bus/log target)))
+          "in post order, tagged, the original's fields win"))))
 
 ;; ============================================================================
 ;; Log
@@ -179,7 +203,7 @@
 
 (deftest test-log-captures-every-message
   (testing "every posted message lands in (bus/log bus)"
-    (let [b (bus/create-bus)]
+    (let [b (new-bus)]
       (bus/post! b {:to :a :type :user/message :n 1})
       (bus/post! b {:to :b :type :directive/wrap-up})
       (bus/post! b {:to :c :type :user/message :n 3})
