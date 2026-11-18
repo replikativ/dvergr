@@ -430,27 +430,27 @@
     ;; host executor, until the process is a task of its owner (step 6)
     (host/submit!
      (fn []
-      (binding [*current-process*    process
-                ec/*execution-context* world]
-        (try
-          (let [result (body-fn)]
-            (reset! (:status-signal process) :completed)
-            (mark-terminated! process)
-            (when on-complete (on-complete result))
-            result)
-          (catch CancellationException e
-            (reset! (:status-signal process) :aborted)
-            (mark-terminated! process)
-            (when on-abort (on-abort (.getMessage e)))
-            nil)
-          (catch Throwable e
-            (reset! (:status-signal process) :aborted)
-            (mark-terminated! process)
-            (tel/log! {:level :error :id :process/error
-                       :data {:process-id pid
-                              :description description}
-                       :error e}
-                      "Process threw")
-            (when on-abort (on-abort (.getMessage e)))
-            nil)))))
+       (binding [*current-process*    process
+                 ec/*execution-context* world]
+         (try
+           (let [result (body-fn)]
+             (reset! (:status-signal process) :completed)
+             (mark-terminated! process)
+             (when on-complete (on-complete result))
+             result)
+           (catch CancellationException e
+             (reset! (:status-signal process) :aborted)
+             (mark-terminated! process)
+             (when on-abort (on-abort (.getMessage e)))
+             nil)
+           (catch Throwable e
+             (reset! (:status-signal process) :aborted)
+             (mark-terminated! process)
+             (tel/log! {:level :error :id :process/error
+                        :data {:process-id pid
+                               :description description}
+                        :error e}
+                       "Process threw")
+             (when on-abort (on-abort (.getMessage e)))
+             nil)))))
     process))

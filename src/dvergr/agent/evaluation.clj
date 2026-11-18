@@ -176,22 +176,22 @@
           ;; host executor, until evaluation work is a task (steps 5/6)
           (host/submit!
            (fn []
-            (deliver started true)
-            (let [outcome
-                  (try
-                    (let [result (task-fn)]
-                      (if (and (map? result) (false? (:ok? result)))
-                        {:error (ex-info "Evaluation task failed"
-                                         {:type ::cleanup-failed
-                                          :result result})}
-                        {:ok result}))
-                    (catch Throwable error {:error error}))]
-              (deliver gate outcome)
+             (deliver started true)
+             (let [outcome
+                   (try
+                     (let [result (task-fn)]
+                       (if (and (map? result) (false? (:ok? result)))
+                         {:error (ex-info "Evaluation task failed"
+                                          {:type ::cleanup-failed
+                                           :result result})}
+                         {:ok result}))
+                     (catch Throwable error {:error error}))]
+               (deliver gate outcome)
               ;; Successful work no longer needs a barrier entry. Failures stay
               ;; until a teardown owner observes them rather than being silently
               ;; forgotten.
-              (when (contains? outcome :ok)
-                (remove-task! scope token)))))]
+               (when (contains? outcome :ok)
+                 (remove-task! scope token)))))]
       {:token token :gate gate :started started :future worker})))
 
 (defn track-controller!

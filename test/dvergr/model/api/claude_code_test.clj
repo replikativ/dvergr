@@ -426,7 +426,7 @@
       (claude-code/configure! {:cli (.getAbsolutePath script) :stall-timeout-ms 1000})
       (let [t0 (System/currentTimeMillis)
             e (deref (in-call-task #(@#'claude-code/run-claude-streaming [{:role :user :content "hi"}]
-                                                                        {:model "claude-code-haiku"}))
+                                                                         {:model "claude-code-haiku"}))
                      20000 ::timeout)]
         (is (= ::claude-code/stalled (:type (ex-data e))) (pr-str e))
         (is (= 504 (:status (ex-data e))) "retried like an upstream timeout")
