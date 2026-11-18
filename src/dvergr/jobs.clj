@@ -13,15 +13,20 @@
    job, its attempts and their Attempts are one tree in the room's store,
    visible to progress, the Run tree and simmis alike, and a job outlives the
    daemon: after a restart its Run reads `:failed` (orphaned) or whatever it
-   finished as. Only the handles to wait on and cancel the work live in this
-   process."
-  (:require [dvergr.runtime.threads :as threads]
-            [dvergr.agent.run :as run]
+   finished as. Only the owner that waits on and cancels the work lives in
+   this process (spec-v2 J1).
+
+   The work is a task in the world of the room that admitted the job (J2):
+   the job's task, created by its owner, runs `(work job-id)` in its body, so
+   everything the work starts is the job task's child. Cancelling the job
+   cancels its Run, which cancels the task (K1, R7); once the task has joined
+   (K3) the owner finishes the job: the cleanup stages, then the Run's end
+   (R2: `:cancelled` only after the join, R9)."
+  (:require [dvergr.agent.run :as run]
             [dvergr.room.registry :as rreg]
             [dvergr.room.store :as store]
-            [org.replikativ.spindel.engine.core :as ec]
+            [dvergr.runtime.host :as host]
             [org.replikativ.spindel.v2.core :as v2]
-            [org.replikativ.spindel.spin.core :as spin-core]
             [taoensso.telemere :as tel]))
 
 (def kinds
@@ -32,9 +37,20 @@
   "Longest a status call blocks: below the shortest common client timeout."
   25000)
 
-;; The existing process-local Job owner retains cleanup stages/callbacks and
+;; The process-local Job owner retains its task, cleanup stages/callbacks and
 ;; waiters until native acknowledgement. Execution status remains the Run's.
 (defonce ^:private live (atom {}))
+
+(defn- changed!
+  "Wake the waiters of `owner`: its cleanup reached `:done` or `:held`."
+  [{:keys [changed]}]
+  (let [[old _] (swap-vals! changed (fn [_] (promise)))]
+    (deliver old true)))
+
+(defn- await-change!
+  "Wait up to `ms` for `owner`'s next cleanup change (`changed!`)."
+  [{:keys [changed]} ms]
+  (deref @changed (max 0 (long ms)) nil))
 
 (defn job-room
   "The room job `id` (its Run's uuid) is stored in, or nil."
@@ -42,8 +58,7 @@
   (when (uuid? id)
     (or (get-in @live [id :room])
         (some (fn [room]
-                (when (and (:store room)
-                           (binding [ec/*execution-context* (:ctx room)] (run/run room id)))
+                (when (and (:store room) (run/run room id))
                   room))
               (rreg/list-rooms :where #(some? (:store %)))))))
 
@@ -53,7 +68,7 @@
   [id]
   (when-let [room (job-room id)]
     {:room room
-     :owner (:run/actor (binding [ec/*execution-context* (:ctx room)] (run/run room id)))}))
+     :owner (:run/actor (run/run room id))}))
 
 (defn- job [room r]
   (when r
@@ -100,20 +115,18 @@
 
 (defn- perform-stage! [{:keys [id room before-finish settled state] :as owner} stage]
   (let [{:keys [status value error opts]} (:outcome @state)]
-    ;; The execution context may be destroyed by adapter retirement. All
-    ;; lifecycle/cleanup callbacks use the surviving control Room context.
-    (binding [ec/*execution-context* (:ctx room)]
-      (case stage
-        :before-finish (do (run/await-family! room id)
-                           (when before-finish (before-finish id status (or error value))))
-        :core-ack (run/acknowledge-job-cleanup! room id :core)
-        :adapter-ack (run/acknowledge-job-cleanup! room id :adapter)
-        :persist (do (validate-result-binding! owner value)
-                     (run/retain-finished! id status opts) (retained-run! owner))
-        :settled (when settled (settled status (or error value)))
-        :release (when (some #(= id (:run/id %)) (run/active-runs (:id room)))
-                   (retained-run! owner)
-                   (run/release-finished! id))))))
+    ;; Host callbacks: they run after the job's task joined, on the host.
+    (case stage
+      :before-finish (do (run/await-family! room id)
+                         (when before-finish (before-finish id status (or error value))))
+      :core-ack (run/acknowledge-job-cleanup! room id :core)
+      :adapter-ack (run/acknowledge-job-cleanup! room id :adapter)
+      :persist (do (validate-result-binding! owner value)
+                   (run/retain-finished! id status opts) (retained-run! owner))
+      :settled (when settled (settled status (or error value)))
+      :release (when (some #(= id (:run/id %)) (run/active-runs (:id room)))
+                 (retained-run! owner)
+                 (run/release-finished! id)))))
 
 (defn- drive-finish! [{:keys [id done state] :as owner}]
   (loop []
@@ -124,6 +137,7 @@
           (reset! state {:phase :done})
           (swap! live dissoc id)
           (deliver done true)
+          (changed! owner)
           {:id id :settled? true})
         (let [failure (try (perform-stage! owner stage) nil (catch Throwable error error))]
           (if failure
@@ -131,6 +145,7 @@
               ;; Keep the original callbacks/outcome private in this existing
               ;; Job owner. Every failed attempt gets a distinct recovery token.
               (swap! state assoc :phase :held :error failure :token (random-uuid))
+              (changed! owner)
               (tel/log! {:level :warn :id ::cleanup-held
                          :data {:job id :stage stage :error (error-message failure)}}
                         "Job cleanup requires explicit HOST recovery")
@@ -185,7 +200,7 @@
         ;; A persistence acknowledgement cannot invent a missing durable ACK.
         (when-let [ack-stage ({:core-ack :core :adapter-ack :adapter} (:stage current))]
           (let [room (:room owner)
-                durable (binding [ec/*execution-context* (:ctx room)] (run/run room id))]
+                durable (run/run room id)]
             (when-not (and (store/job-cleanup-acknowledged? durable ack-stage)
                            (store/family-return-acknowledged? durable))
               (throw (ex-info "Job cleanup acknowledgement is not durable"
@@ -203,19 +218,44 @@
       (drive-finish! owner)
       (catch Throwable error
         (swap! state assoc :phase :held :error error :token (random-uuid))
+        (changed! owner)
         (throw error)))))
 
+(defn- joined!
+  "The job's task has joined (K3): derive its outcome from what the work
+   recorded and finish the job (the cleanup stages, then the Run's end). Host,
+   on the Run settler."
+  [{:keys [id state finish reason-of] :as owner}]
+  (let [{:keys [work]} @state
+        cancelled? (run/cancel-requested? id)
+        [status value error reason]
+        (cond
+          (contains? work :value)
+          (let [value (:value work)]
+            (try (when finish (finish value))
+                 [:completed value nil (when reason-of (reason-of value))]
+                 (catch Throwable error [:failed nil error nil])))
+          (and (:error work) (not cancelled?)) [:failed nil (:error work) nil]
+          ;; stopped: cancelled through its Run, or its room's world released
+          :else [:cancelled nil nil nil])]
+    (finish-owned! owner status value error reason)))
+
 (defn- start-unowned!
-  "Start `(work job-id)`, a Spin, as one durable Job Run. Work construction is
-   synchronous, then its monitor waits off the engine drain. `:before-finish`
-   joins physical work/returns resources before terminal persistence. `:settled`
-   retires adapters after terminal persistence while the Run's execution lease
-   is still held. Callbacks run under the control Room context, even when :ctx
-   names a separate work context. Cleanup failure retains this Job owner and
-   its active lease until explicit HOST recovery; :settled? remains false.
+  "Start `(work job-id)` as one durable Job Run. `work` runs in the body of
+   the job's task, in `room`'s world (J2), and returns a v2 handle (a task,
+   computation or deferred) whose value is the job's; what it creates is the
+   job task's child, cancelled and joined with it. Host work inside it goes
+   through `dvergr.runtime.host/blocking`. A failure constructing the work is
+   thrown here, after the job finished `:failed`.
+
+   Once the task has joined, `:before-finish` joins physical work/returns
+   resources before terminal persistence and `:settled` retires adapters
+   after terminal persistence while the Run's execution lease is still held;
+   both are host callbacks. Cleanup failure retains this Job owner and its
+   active lease until explicit HOST recovery; :settled? remains false.
    :parent names a parent Run and :actor the owner (default :dvergr). `finish`
    observes the work value; `reason-of` supplies an optional reason keyword."
-  [room {:keys [id kind parent ctx actor observation]} work & {:keys [finish settled reason-of before-finish]}]
+  [room {:keys [id kind parent actor observation]} work & {:keys [finish settled reason-of before-finish]}]
   (when-not (satisfies? store/PRoomStore (:store room))
     (throw (ex-info "Jobs require a durable Room store" {:type ::durable-store-required})))
   (when-not (contains? kinds kind)
@@ -225,47 +265,53 @@
                        (= #{:offer :experiment} (set (keys observation)))
                        (every? uuid? (vals observation)))))
     (throw (ex-info "Invalid native Job observation descriptor" {:type ::invalid-observation})))
-  (let [ctx (or ctx (:ctx room))
-        r (binding [ec/*execution-context* (:ctx room)]
-            (run/start! room (or actor :dvergr) (random-uuid) nil
-                        (cond-> {:id id :kind kind}
-                          parent (assoc :parent parent)
-                          observation (assoc :provenance {:run/job-offer (:offer observation)
-                                                          :run/job-experiment (:experiment observation)}))))
+  (let [r (run/start! room (or actor :dvergr) (random-uuid) nil
+                      (cond-> {:id id :kind kind}
+                        parent (assoc :parent parent)
+                        observation (assoc :provenance {:run/job-offer (:offer observation)
+                                                        :run/job-experiment (:experiment observation)})))
         id (:run/id r)
-        owner {:id id :room room :observation observation :done (promise) :state (atom {:phase :working})
-               :before-finish before-finish :settled settled}]
+        state (atom {:phase :working})
+        owner {:id id :room room :observation observation :done (promise) :state state
+               :changed (atom (promise))
+               :before-finish before-finish :settled settled :finish finish :reason-of reason-of}
+        constructed (promise)
+        task (binding [v2/*world* (:ctx room)]
+               (v2/task
+                (let [h (try (work id)
+                             (catch Throwable t
+                               (swap! state assoc :work {:error t})
+                               (deliver constructed t)
+                               (throw t)))]
+                  (deliver constructed nil)
+                  (try
+                    (let [value (v2/await h)]
+                      (swap! state assoc :work {:value value})
+                      value)
+                    (catch Throwable t
+                      ;; a cancellation records nothing: the work was stopped
+                      (when-not (v2/cancelled? t) (swap! state assoc :work {:error t}))
+                      (throw t))))))]
     (swap! live assoc id owner)
-    (run/register-cancel-hook! id ::family #(run/cancel-family! room id))
-    (try
-      (when (run/cancel-requested? id)
-        (throw (java.util.concurrent.CancellationException. "Job admission cancelled")))
-      (let [spin (binding [ec/*execution-context* ctx] (work id))]
-        (run/register-cancel-hook! id ::spin
-                                   #(binding [ec/*execution-context* ctx]
-                                      (spin-core/cancel-spin! spin)))
-        (threads/native-future
-         (let [[status value error reason]
-               (try
-                 (let [value (binding [ec/*execution-context* ctx] @spin)]
-                   (when finish (finish value))
-                   [:completed value nil (when reason-of (reason-of value))])
-                 (catch Throwable error
-                   (if (run/cancel-requested? id)
-                     [:cancelled nil nil nil]
-                     [:failed nil error nil])))]
-           (finish-owned! owner status value error reason))))
-      (catch Throwable error
-        ;; No monitor owns synchronous construction failure. The SAME staged
-        ;; owner joins cleanup and adapter retirement exactly once here.
-        (finish-owned! owner (if (run/cancel-requested? id) :cancelled :failed) nil error nil)
-        (throw error)))
+    ;; a task that never ran (its world released) constructed nothing
+    (v2/on-joined task #(deliver constructed nil))
+    (run/own! id task {:on-joined #(joined! owner)})
+    (when-let [error @constructed]
+      ;; No caller owns the failed construction: the job finished `:failed`
+      ;; (or is held for recovery) before this throws.
+      (loop []
+        (when-not (or (realized? (:done owner)) (= :held (:phase @state)))
+          (await-change! owner max-wait-ms)
+          (recur)))
+      (throw error))
     (job room r)))
 
 (defn start!
   "Start a durable Job under its original parent's admission lease. The lease
-   precedes work construction and survives exceptions after Run admission."
+   precedes work construction and survives exceptions after Run admission.
+   Host only."
   [room opts work & options]
+  (host/refuse-in-body! "jobs/start!" {:room-id (:id room)})
   (let [id (or (:id opts) (random-uuid))]
     (run/call-with-child-admission!
      room (:parent opts) id
@@ -296,7 +342,7 @@
    witnesses certify configured hooks, not arbitrary effects or acceptance.
    Missing owner without witnesses is unknown, never settled."
   [room id]
-  (settlement-observation room (binding [ec/*execution-context* (:ctx room)] (run/run room id))))
+  (settlement-observation room (run/run room id)))
 
 (defn status-in
   "HOST observation in an explicit original control Room. Does not search the
@@ -306,7 +352,7 @@
   (let [owner (get @live id)]
     (when (and owner (not (identical? room (:room owner))))
       (throw (ex-info "Job belongs to another control Room" {:type ::foreign-owner})))
-    (let [r (binding [ec/*execution-context* (:ctx room)] (run/run room id))]
+    (let [r (run/run room id)]
       (when (and r (kinds (:run/kind r)))
         (let [current (some-> owner :state deref)]
           (cond-> (assoc (job room r)
@@ -324,19 +370,21 @@
   "HOST wait on the existing native Job owner, outside engine execution.
    DEADLINE-NANOS is an absolute finite host deadline. No model polling, admission,
    cancellation or recovery is performed here. Interruption propagates to the
-   owning worker. Returns only positively settled status; held/missing ownership
-   is refused rather than inferred as successful completion."
+   waiting thread only. Returns only positively settled status; held/missing
+   ownership is refused rather than inferred as successful completion. Waits
+   on the owner: it wakes when the job settles or its cleanup is held."
   [room id deadline-nanos]
   (run/assert-unlocked-host-thread! room ::worker-required)
-  (when ec/*spin-id*
-    (throw (ex-info "Job await requires a native worker" {:type ::worker-required})))
   (when-not (and (uuid? id) (integer? deadline-nanos))
     (throw (ex-info "Job await requires an id and finite host deadline" {:type ::invalid-await})))
   (loop []
     (check-await-deadline! id deadline-nanos)
-    (let [status (or (status-in room id)
-                     (throw (ex-info "Job is unavailable in this Room" {:type ::unknown-job})))
-          owner (get @live id)]
+    (let [owner (get @live id)
+          ;; the next change is taken before the status is read: a change
+          ;; between the two wakes the wait at once
+          change (some-> owner :changed deref)
+          status (or (status-in room id)
+                     (throw (ex-info "Job is unavailable in this Room" {:type ::unknown-job})))]
       (when (and owner (not (identical? room (:room owner))))
         (throw (ex-info "Job belongs to another control Room" {:type ::foreign-owner})))
       (cond
@@ -354,9 +402,19 @@
         (let [remaining (- deadline-nanos (System/nanoTime))]
           (when-not (pos? remaining)
             (throw (ex-info "Job observation deadline expired" {:type ::await-deadline :job id})))
-          ;; A short native wait allows held-stage detection. It creates no new
-          ;; model turn and leaves the original Job's custody unchanged.
-          (deref (:done owner) (min 100 (max 1 (long (Math/ceil (/ remaining 1000000.0))))) nil)
+          ;; wait for the owner's next change (settled or held), not a poll
+          (deref change (long (Math/ceil (/ remaining 1000000.0))) nil)
+          (recur))))))
+
+(defn- await-settled!
+  "Wait up to `ms` until `owner` has settled or its cleanup is held."
+  [{:keys [done state] :as owner} ms]
+  (let [deadline (+ (System/nanoTime) (* 1000000 (long ms)))]
+    (loop []
+      (let [change @(:changed owner)
+            remaining (quot (- deadline (System/nanoTime)) 1000000)]
+        (when-not (or (realized? done) (= :held (:phase @state)) (not (pos? remaining)))
+          (deref change remaining nil)
           (recur))))))
 
 (defn status
@@ -369,9 +427,9 @@
   ([id wait-ms]
    (when-let [room (job-room id)]
      (when (pos? (or wait-ms 0))
-       (when-let [done (get-in @live [id :done])]
-         (deref done (min max-wait-ms (long wait-ms)) nil)))
-     (let [r (binding [ec/*execution-context* (:ctx room)] (run/run room id))]
+       (when-let [owner (get @live id)]
+         (await-settled! owner (min max-wait-ms (long wait-ms)))))
+     (let [r (run/run room id)]
        ;; Terminal persistence alone is insufficient: the retained lease and
        ;; this owner remain until every native cleanup stage acknowledges.
        (let [current (some-> (get @live id) :state deref)]
@@ -387,8 +445,8 @@
   [id]
   (when (job-room id)
     (when (run/cancel-run! id)
-      (when-let [done (get-in @live [id :done])]
-        (deref done max-wait-ms nil)))
+      (when-let [owner (get @live id)]
+        (await-settled! owner max-wait-ms)))
     (status id)))
 
 (defn jobs
@@ -397,9 +455,8 @@
   ([room]
    (->> (if room [room] (rreg/list-rooms :where #(some? (:store %))))
         (mapcat (fn [r]
-                  (binding [ec/*execution-context* (:ctx r)]
-                    (->> (run/runs r {:limit 1000})
-                         (filter #(contains? kinds (:run/kind %)))
-                         (map #(job r %))))))
+                  (->> (run/runs r {:limit 1000})
+                       (filter #(contains? kinds (:run/kind %)))
+                       (map #(job r %)))))
         (sort-by #(some-> ^java.util.Date (:started-at %) .getTime) #(compare %2 %1))
         vec)))
