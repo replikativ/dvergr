@@ -9,10 +9,12 @@
    are OPTIONAL deps (the :cli/:tui/:dev aliases), so everything here is lazy via
    requiring-resolve — this namespace loads fine without them."
   (:require [org.replikativ.spindel.engine.core :as ec]
+            [org.replikativ.spindel.v2.core :as v2]
+            [dvergr.runtime.control :as control]
+            [dvergr.runtime.host :as host]
             [dvergr.substrate.config :as config]
             [dvergr.substrate.datahike :as sdh]
-            [taoensso.telemere :as tel])
-  (:import [java.util.concurrent Executors TimeUnit]))
+            [taoensso.telemere :as tel]))
 
 (def mail-system-name "mail")
 (def ^:private accounts (atom {})) ; account-id → briefkasten handle (cached)
@@ -59,32 +61,59 @@
     ((requiring-resolve 'org.replikativ.briefkasten.core/sync!) acct :folders folders)))
 
 ;; ---------------------------------------------------------------------------
-;; Daemon integration: attach to a room + a scheduled background pull
+;; Daemon integration: attach to a room + a background pull (a control-world task)
 ;; ---------------------------------------------------------------------------
 
-(defonce ^:private sync-pool (atom nil))
+(defonce ^:private sync-task (atom nil)) ; the running sync loop's task, or nil
+
+(def ^:private stop-join-ms
+  "How long `stop-sync!` (a step of the daemon's stop, K6) waits for the
+   cancelled loop to join; a sync in flight is interrupted."
+  30000)
+
+(defn- cancel! [h]
+  (try (v2/cancel-task! h) (catch Throwable _ nil)))
 
 (defn start-sync!
-  "Start a daemon background thread that runs `sync!` for `account-id` every
-   `interval-ms` (fixed delay; first run after one interval). Idempotent — replaces
-   any prior loop. Errors are logged, never fatal."
+  "Start the background pull: a task in the daemon's control world (spec-v2
+   O1a, F1) that runs `sync!` for `account-id` every `interval-ms` (fixed
+   delay; the first run after one interval) as host work of the task. Errors
+   are logged, never fatal. Replaces any prior loop (cancelled; the control
+   world joins it). Stopped by `stop-sync!` or by the control world's stop.
+   Without a running daemon nothing starts. Returns the task, or nil."
   [account-id interval-ms]
-  (when @sync-pool (.shutdownNow ^java.util.concurrent.ExecutorService @sync-pool))
-  (let [pool (Executors/newSingleThreadScheduledExecutor)]
-    (.scheduleWithFixedDelay pool
-                             (fn [] (try (sync! account-id)
-                                         (catch Throwable e
-                                           (tel/log! {:level :warn :id :mail/sync-failed
-                                                      :data {:account account-id :error (.getMessage e)}}
-                                                     "Mail IMAP sync failed"))))
-                             interval-ms interval-ms TimeUnit/MILLISECONDS)
-    (reset! sync-pool pool)))
+  (some-> (first (reset-vals! sync-task nil)) cancel!)
+  (if-let [c (control/current)]
+    (let [h (binding [v2/*world* (:world c)]
+              (v2/task
+               (loop []
+                 (v2/sleep interval-ms)
+                 (try (host/blocking (sync! account-id))
+                      (catch Throwable e
+                        (when (v2/cancelled? e) (throw e))
+                        (tel/log! {:level :warn :id :mail/sync-failed
+                                   :data {:account account-id :error (ex-message e)}}
+                                  "Mail IMAP sync failed")))
+                 (recur))))]
+      (reset! sync-task h)
+      h)
+    (do (tel/log! {:level :warn :id :mail/no-control-world :data {:account account-id}}
+                  "No daemon control plane: mail sync not started")
+        nil)))
 
 (defn stop-sync!
-  "Stop the background sync loop."
-  []
-  (when-let [pool @sync-pool] (.shutdownNow ^java.util.concurrent.ExecutorService pool))
-  (reset! sync-pool nil))
+  "Stop the background pull: cancel its task and join it (a sync in flight is
+   interrupted), waiting at most `timeout-ms` (default 30 s; a step of the
+   daemon's stop). Returns true when it joined (or nothing ran)."
+  ([] (stop-sync! stop-join-ms))
+  ([timeout-ms]
+   (if-let [h (first (reset-vals! sync-task nil))]
+     (do (cancel! h)
+         (or (true? (v2/await-joined h timeout-ms false))
+             (do (tel/log! {:level :warn :id :mail/sync-not-joined :data {:timeout-ms timeout-ms}}
+                           "The mail sync did not stop in time; the control world's stop joins it")
+                 false)))
+     true)))
 
 (defn start-integration!
   "Daemon hook (local-only, no write-back): attach `account-id`'s mailbox to
@@ -93,10 +122,9 @@
    attach."
   [{:keys [account-id room-ctx interval-ms] :or {interval-ms 600000}}]
   (when (and (available?) room-ctx (config/mail-account account-id))
-    (binding [ec/*execution-context* room-ctx]
-      (when (attach! account-id)
-        (start-sync! account-id interval-ms)
-        (tel/log! {:id :mail/integration-started
-                   :data {:account account-id :interval-ms interval-ms}}
-                  "Mail integration started (attach + scheduled pull)")
-        true))))
+    (when (binding [ec/*execution-context* room-ctx] (attach! account-id))
+      (start-sync! account-id interval-ms)
+      (tel/log! {:id :mail/integration-started
+                 :data {:account account-id :interval-ms interval-ms}}
+                "Mail integration started (attach + scheduled pull)")
+      true)))

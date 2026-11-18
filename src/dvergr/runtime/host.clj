@@ -59,6 +59,16 @@
   (when v2/*op-ctl* (v2/on-cancel! f))
   nil)
 
+(defmacro uninterrupted
+  "Run `body` as host work of the enclosing task through `v2/await-op` and
+   return its value, like `cancellable`, but a cancel does not interrupt it:
+   the task joins once the work has finished. For host work that must not be
+   cut short (a store sweep). Lexical inside the body."
+  [& body]
+  `(v2/await-op (fn [resolve# reject#]
+                  (try (resolve# (do ~@body))
+                       (catch Throwable e# (reject# e#))))))
+
 ;; ---------------------------------------------------------------------------
 ;; The host executor (spec-v2 O1a)
 

@@ -1,0 +1,70 @@
+(ns dvergr.system.mail-sync-test
+  "The background IMAP pull is an owned task of the daemon's control world
+   (spec-v2 O1a, F1), not a scheduled thread: the control world's stop, or
+   `stop-sync!`, cancels and joins it."
+  (:require [clojure.test :refer [deftest is]]
+            [dvergr.runtime.control :as control]
+            [dvergr.system.mail :as mail]
+            [org.replikativ.spindel.v2.core :as v2]))
+
+(defn- wait-until [pred ms]
+  (let [deadline (+ (System/currentTimeMillis) ms)]
+    (loop []
+      (cond (pred) true
+            (> (System/currentTimeMillis) deadline) false
+            :else (do (Thread/sleep 10) (recur))))))
+
+(defn- blocking-sync
+  "A `sync!` stub that counts its calls and blocks (as an IMAP pull does)
+   until interrupted."
+  [calls interrupted]
+  (fn [_ & _]
+    (swap! calls inc)
+    (try (Thread/sleep 100000)
+         (catch InterruptedException e (swap! interrupted inc) (throw e)))))
+
+(deftest mail-sync-stops-with-the-control-world
+  (let [calls (atom 0) interrupted (atom 0)
+        c (control/create!)]
+    (try
+      (with-redefs [mail/sync! (blocking-sync calls interrupted)]
+        (let [h (mail/start-sync! :test-account 20)]
+          (is (some? h) "started as a task")
+          (is (wait-until #(pos? @calls) 5000) "it syncs after its interval")
+          (is (true? (control/stop! c 5000)) "the control world completes")
+          (is (true? (v2/await-joined h 1000 false)) "the sync task joined")
+          (is (= 1 @interrupted) "the sync in flight was interrupted")
+          (let [n @calls]
+            (Thread/sleep 200)
+            (is (= n @calls) "nothing syncs after the stop"))))
+      (finally
+        (mail/stop-sync! 1000)
+        (control/stop! c 1000)))))
+
+(deftest stop-sync-cancels-and-joins-the-loop
+  (let [calls (atom 0) interrupted (atom 0)
+        c (control/create!)]
+    (try
+      (with-redefs [mail/sync! (blocking-sync calls interrupted)]
+        (let [h (mail/start-sync! :test-account 20)]
+          (is (wait-until #(pos? @calls) 5000))
+          (is (true? (mail/stop-sync! 5000)) "joined")
+          (is (true? (v2/await-joined h 0 false)))
+          (is (= 1 @interrupted))
+          (is (true? (mail/stop-sync! 1000)) "stopping again does nothing")))
+      (finally (control/stop! c 1000)))))
+
+(deftest a-failed-sync-is-logged-and-the-loop-goes-on
+  (let [calls (atom 0)
+        c (control/create!)]
+    (try
+      (with-redefs [mail/sync! (fn [_ & _] (swap! calls inc) (throw (ex-info "imap down" {})))]
+        (mail/start-sync! :test-account 20)
+        (is (wait-until #(>= @calls 3) 5000) "it keeps syncing after failures"))
+      (finally
+        (mail/stop-sync! 1000)
+        (control/stop! c 1000)))))
+
+(deftest without-a-daemon-nothing-syncs
+  (is (nil? (control/current)))
+  (is (nil? (mail/start-sync! :test-account 20))))

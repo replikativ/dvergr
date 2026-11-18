@@ -61,6 +61,8 @@
             [dvergr.rooms :as rooms]
             [dvergr.room.registry :as rreg]
             [dvergr.runtime.control :as control]
+            [dvergr.runtime.host :as host]
+            [org.replikativ.spindel.v2.core :as v2]
             [dvergr.rooms.tree :as rooms-tree]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.discourse.definitions :as defs]
@@ -597,16 +599,16 @@
 ;; ============================================================================
 
 ;; ---------------------------------------------------------------------------
-;; Storage GC — periodic datahike index reclamation on a DEDICATED thread.
-;; Runs OFF the reactive loop (it blocking-derefs datahike's async writer at a
-;; boundary; doing that on a spin/dispatch thread could deadlock). Config:
+;; Storage GC — periodic datahike index reclamation: a task in the daemon's
+;; control world (periodic host work, spec-v2 O1a) whose sweeps are host work
+;; off the world (a sweep blocking-derefs datahike's async writer). Config:
 ;;   :gc {:enabled? true :interval-ms <ms, default 6h> :retention-days <n, default nil = keep all>}
 ;; OFF unless `:enabled? true` (`srooms/enable-storage-gc!`: datahike's
 ;; gc-storage fails open, datahike#1117).
 ;; retention-days nil ⇒ keep ALL history, reclaim only orphan (fork/branch) garbage;
 ;; set it to actually collapse old history (the load-bearing knob for bounded growth).
 ;; ---------------------------------------------------------------------------
-(defonce ^:private gc-thread (atom nil))
+(defonce ^:private gc-task (atom nil)) ; the GC loop's task, or nil
 
 (defn- run-gc-sweep! [{:keys [retention-days]}]
   (let [remove-before (when retention-days
@@ -620,35 +622,32 @@
                      "Storage GC sweep failed")))))
 
 (defn- start-gc-loop!
-  "The storage GC loop: a boot sweep, then one every `interval-ms`. It waits
-   on a stop promise, not in `Thread/sleep`: an interrupt can be swallowed
-   inside a sweep (store I/O), and a loop that then slept on would hold
-   `stop-gc-loop!` for its whole timeout."
-  [{:keys [interval-ms] :or {interval-ms 21600000} :as gc-cfg}]
-  (let [stop (promise)
-        t (Thread.
-           (fn []
-             (when-not (realized? stop)
-               (run-gc-sweep! gc-cfg))          ; boot sweep
+  "The storage GC loop: a boot sweep, then one every `interval-ms`, as a task
+   in `control`'s world. A sweep is host work a cancel does not interrupt
+   (`host/uninterrupted`: an interrupt inside store I/O can be swallowed, or
+   close a channel under the store); the stop waits for it."
+  [control {:keys [interval-ms] :or {interval-ms 21600000} :as gc-cfg}]
+  (reset! gc-task
+          (binding [v2/*world* (:world control)]
+            (v2/task
+             (host/uninterrupted (run-gc-sweep! gc-cfg)) ; boot sweep
              (loop []
-               (when (= ::sweep (deref stop (long interval-ms) ::sweep))
-                 (run-gc-sweep! gc-cfg)
-                 (recur))))
-           "dvergr-storage-gc")]
-    (.setDaemon t true)
-    (.start t)
-    (reset! gc-thread {:thread t :stop stop})))
+               (v2/sleep interval-ms)
+               (host/uninterrupted (run-gc-sweep! gc-cfg))
+               (recur))))))
 
 (defn- stop-gc-loop!
-  "Stop the GC loop and wait (a minute at most) for a sweep in flight: the
-   stores it sweeps are released next, and a daemon that stops right after
-   it started (an experiment's home, `runner/open-home!`) would pull them
-   from under its boot sweep."
+  "Stop the GC loop: cancel its task and join it, waiting (a minute at most,
+   a step of the daemon's stop, K6) for a sweep in flight: the stores it
+   sweeps are released next, and a daemon that stops right after it started
+   (an experiment's home, `runner/open-home!`) would pull them from under its
+   boot sweep."
   []
-  (when-let [{:keys [^Thread thread stop]} @gc-thread]
-    (deliver stop true)
-    (reset! gc-thread nil)
-    (when-not (= thread (Thread/currentThread)) (.join thread 60000))))
+  (when-let [h (first (reset-vals! gc-task nil))]
+    (try (v2/cancel-task! h) (catch Throwable _ nil))
+    (when-not (true? (v2/await-joined h 60000 false))
+      (tel/log! {:level :warn :id :rooms/gc-not-joined}
+                "A storage GC sweep did not end in time; the control world's stop joins it"))))
 
 (defn check-telegram-owners!
   "Refuse `:telegram {:owners …}` entries that are not numeric Telegram user
@@ -845,7 +844,7 @@
         ;; store when its mark is incomplete (datahike#1117)
       (if (and (map? (:gc config)) (:enabled? (:gc config)))
         (do (srooms/enable-storage-gc! true)
-            (start-gc-loop! (:gc config)))
+            (start-gc-loop! control (:gc config)))
         (do (srooms/enable-storage-gc! false)
             (tel/log! {:id :rooms/gc-off} "Storage GC is off (enable with :gc {:enabled? true})")))
 
