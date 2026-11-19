@@ -1708,35 +1708,47 @@
 
 (defn stop-forks!
   "Daemon stop (F11): every registered `:ctx` fork that is not settled has
-   its runtime closed, its wallet's remainder returned (B2) and its
-   settlement record abandoned to boot cleanup
-   (`dvergr.substrate.systems/abandon!`): its branches and stores stay and
-   its durable row stays non-terminal (F6a), so the end of its parent's
-   world does not discard it. Returns `{:abandoned [id …] :not-abandoned
-   [id …] :stuck {id open}}`; `:not-abandoned` names forks the pinned layer
-   could not abandon (they are discarded when their parent's world ends)."
+   its settlement record abandoned to boot cleanup
+   (`dvergr.substrate.systems/abandon!`; its branches and stores stay, its
+   durable row stays non-terminal, F6a), then its runtime closed and its
+   wallet's remainder returned (B2). The records are abandoned first, the
+   outermost fork of each tree only (the layer takes its forks with it):
+   closing a fork's world is the end of its own forks' parent, which would
+   start discarding them. Returns `{:abandoned [id …] :not-abandoned [id …]
+   :stuck {id open}}`; `:not-abandoned` names forks the pinned layer could
+   not abandon (they are discarded when their parent's world ends)."
   ([] (stop-forks! {}))
   ([{:keys [deadline-ms] :or {deadline-ms default-close-deadline-ms}}]
-   (reduce
-    (fn [acc fork]
-      (let [r (try (close-room! fork {:deadline-ms deadline-ms})
-                   (catch clojure.lang.ExceptionInfo e
-                     (if (= ::room-lifecycle-in-progress (:type (ex-data e)))
-                       {:status :stuck :open {:settling true}}
-                       (throw e))))]
-        (if (= :stuck (:status r))
-          (assoc-in acc [:stuck (:id fork)] (:open r))
-          (do (try (forks/return! (:id (fork-handle fork)))
-                   (catch Throwable t
-                     (tel/log! {:level :warn :id ::fork-wallet-not-returned
-                                :data {:room (:id fork) :error (ex-message t)}}
-                               "A fork's wallet could not be returned at stop; boot cleanup returns it")))
-              (if (and (= :open (fork-status fork)) (systems/abandon! (fork-handle fork)))
-                (update acc :abandoned conj (:id fork))
-                (update acc :not-abandoned conj (:id fork)))))))
-    {:abandoned [] :not-abandoned [] :stuck {}}
-    ;; children before their parents
-    (sort-by #(- (count (str (:slug %)))) (filterv unsettled-fork? (rreg/list-rooms))))))
+   (let [forks (filterv unsettled-fork? (rreg/list-rooms))
+         by-id (into {} (map (juxt :id identity)) forks)
+         root-of (fn root-of [f] (if-let [p (get by-id (:parent-id f))] (root-of p) f))
+         abandoned (into {}
+                         (keep (fn [f]
+                                 (when (identical? f (root-of f))
+                                   [(:id f) (and (contains? #{:open :transferred :incomplete} (fork-status f))
+                                                 (systems/abandon! (fork-handle f)))])))
+                         forks)]
+     (reduce
+      (fn [acc fork]
+        (let [r (try (close-room! fork {:deadline-ms deadline-ms})
+                     (catch clojure.lang.ExceptionInfo e
+                       (if (= ::room-lifecycle-in-progress (:type (ex-data e)))
+                         {:status :stuck :open {:settling true}}
+                         (throw e))))
+              acc (if (get abandoned (:id (root-of fork)))
+                    (update acc :abandoned conj (:id fork))
+                    (update acc :not-abandoned conj (:id fork)))]
+          (if (= :stuck (:status r))
+            (assoc-in acc [:stuck (:id fork)] (:open r))
+            (do (try (forks/return! (:id (fork-handle fork)))
+                     (catch Throwable t
+                       (tel/log! {:level :warn :id ::fork-wallet-not-returned
+                                  :data {:room (:id fork) :error (ex-message t)}}
+                                 "A fork's wallet could not be returned at stop; boot cleanup returns it")))
+                acc))))
+      {:abandoned [] :not-abandoned [] :stuck {}}
+      ;; children before their parents
+      (sort-by #(- (count (str (:slug %)))) forks)))))
 
 (defn- post-event! [event]
   (try (peer-bus/post! event)

@@ -47,8 +47,10 @@
         {:room room :conn conn}))))
 
 (defn- close-ledger! [{:keys [room conn]}]
+  ;; what a test left unsettled; one the layer is discarding already (a
+  ;; fork of a closed fork) is left to it and to the parent's end
   (doseq [r (registry/list-rooms) :when (= (:id room) (:parent-id r))]
-    (d/discard r))
+    (try (d/discard r) (catch clojure.lang.ExceptionInfo _ nil)))
   (d/close-room! room)
   (kontor-governance/ungovern! conn))
 
@@ -198,23 +200,30 @@
         (close-ledger! ledger)))))
 
 (deftest a-daemon-stop-returns-fork-wallets-and-leaves-forks-to-boot
+  ;; F11: a fork and its own fork are abandoned to boot cleanup (the
+  ;; outermost first, before any world closes), their runtimes closed and
+  ;; their wallets returned
   (let [{:keys [room] :as ledger} (ledger-room 10)]
     (try
-      (let [fork (d/fork-room room {:isolation :ctx :fork-opts {:grant {usd 3M}}})]
+      (let [fork (d/fork-room room {:isolation :ctx :fork-opts {:grant {usd 3M}}})
+            nested (d/fork-room fork {:isolation :ctx :fork-opts {:grant {usd 1M}}})]
         (write-kb! fork "unsettled work")
-        (let [{:keys [abandoned not-abandoned]} (d/stop-forks!)]
-          (is (= 10M (room-usd room)) "the stop returned the fork's wallet (B2)")
-          (is (d/room-closed? fork) "its runtime closed")
+        (write-kb! nested "nested unsettled work")
+        (let [{:keys [abandoned not-abandoned stuck]} (d/stop-forks!)]
+          (is (empty? stuck))
+          (is (= 10M (room-usd room)) "the stop returned both wallets (B2)")
+          (is (every? d/room-closed? [fork nested]) "their runtimes closed")
           (if (seq abandoned)
             (do
-              (is (= [(:id fork)] abandoned))
+              (is (= #{(:id fork) (:id nested)} (set abandoned)))
               (d/close-room! room)
-              (is (not= :discarded (:status (row fork))) "the parent's end did not discard it")
+              (is (not-any? #(= :discarded (:status (row %))) [fork nested])
+                  "the parent's end discarded neither")
               (is (contains? (set (yp/branches (systems/system (:ctx room) "room-kb-ledger")))
                              (get-in (row fork) [:locators "room-kb-ledger" :branch]))
-                  "its branch is left to boot cleanup (F6a)"))
+                  "the branch is left to boot cleanup (F6a)"))
             (do
-              (is (= [(:id fork)] not-abandoned))
+              (is (= #{(:id fork) (:id nested)} (set not-abandoned)))
               (test-support/skip! (str "a-daemon-stop-returns-fork-wallets-and-leaves-forks-to-boot: "
                                        "leaving branches and rows needs the layer's abandon! (spindel)"))))))
       (finally (close-ledger! ledger)))))

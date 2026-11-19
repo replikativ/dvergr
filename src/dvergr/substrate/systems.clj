@@ -195,7 +195,8 @@
    parent's world does not discard it and its branches and stores stay for
    boot cleanup (F6a). Returns true when the layer abandoned it, false when
    the pinned layer has no such operation (the parent-ended rule then
-   discards the fork when its parent's world ends)."
+   discards the fork when its parent's world ends). Call it before the
+   fork's world closes: that close is the end of its own forks' parent."
   [fork]
   (if-let [f (some-> (find-ns 'org.replikativ.spindel.v2.yggdrasil) (ns-resolve 'abandon!))]
     (do (f fork) true)
