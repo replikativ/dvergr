@@ -62,7 +62,7 @@
   (doseq [order [true false]]
     (with-target order
       (fn [room {:keys [system conn]} other]
-        (let [opened (condition conn) selection (workspace/selected-system-id)
+        (let [opened (condition conn) selection (workspace/selected-system-id (:ctx room))
               other-before (snapshot (:conn other))
               result (files/write-to! room system {"workflows/example/main.clj" {:text "updated"}}
                                       {:expected-subtree opened})
@@ -77,7 +77,7 @@
           (repo/write! conn "workflows/example/helper.clj" (.getBytes "later draft" "UTF-8"))
           (is (= expected (:subtree result)) "Original ACK is not a later live worktree read")
           (is (not= (condition conn) (:subtree result)))
-          (is (= selection (workspace/selected-system-id)))
+          (is (= selection (workspace/selected-system-id (:ctx room))))
           (is (= other-before (snapshot (:conn other)))))))))
 
 (deftest untouched-dirty-untracked-and-deleted-helpers-are-not-silently-staged

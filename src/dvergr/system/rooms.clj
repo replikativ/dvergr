@@ -3,11 +3,11 @@
    registry.
 
    A room's own KB (datahike) and repo (a Geschichte workspace) are registered as **yggdrasil
-   systems** in the room's execution context composite, so they fork + merge
-   with the room (as its messages store does) and resolve **fork-aware** via
-   `ygg/system`. The registry (`dvergr.system.db`) records *which* systems a room
-   owns/attaches and with what permission; this namespace turns that into the
-   concrete, ctx-resolved stores the sandbox/tools use:
+   systems** in the room's world (`dvergr.substrate.systems`, over spindel's
+   v2 layer), so they fork + merge with the room (as its messages store does)
+   and resolve **fork-aware**. The registry (`dvergr.system.db`) records *which*
+   systems a room owns/attaches and with what permission; this namespace turns
+   that into the concrete, world-resolved stores the sandbox/tools use:
 
    - `room-kb-conn`     — a room's OWN writable KB conn (for `knowledge_add`).
    - `room-kb-conns`    — all KBs a room may read (own + attached).
@@ -17,8 +17,9 @@
                           sandbox may write it (`grant-permits?`; the host's
                           vocabulary through `set-grant-permits!`).
 
-   Resolvers require a bound execution context (always true in a turn; tests bind
-   one). No manual conn caching — yggdrasil owns resolution."
+   Resolvers take the world as their first argument (a room's `:ctx`, or
+   `v2/current-world` in `offload` work) and refuse nil (P6). No manual conn
+   caching — yggdrasil owns resolution."
   (:require [datahike.api :as d]
             [clojure.java.io :as io]
             [dvergr.system.db :as sdb]
@@ -40,9 +41,14 @@
             [dvergr.substrate.datahike :as sdh]
             [dvergr.substrate.kontor-book :as kontor-book]
             [yggdrasil.adapters.datahike :as dh-adapter]
+            [dvergr.substrate.systems :as systems]
+            ;; the old layer and context: only the fork-settlement checks
+            ;; below (`assert-merge-permitted!`, `assert-fork-merge-permitted!`)
+            ;; still use them; port step 5c replaces them
             [org.replikativ.spindel.yggdrasil :as ygg]
             [org.replikativ.spindel.engine.core :as ec]
             [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.v2.yggdrasil :as v2-ygg]
             [taoensso.telemere :as tel]
             [yggdrasil.gc :as ygg-gc]
             [yggdrasil.protocols :as ygg-protocols]))
@@ -163,8 +169,7 @@
             (when (get @room-hydration-errors id)
               (throw (ex-info "Room preparation still requires reconciliation"
                               {:type ::pending-room-preparation :room/id id})))
-            (binding [ec/*execution-context* (:ctx entry)]
-              (preparation/retire-published! (:owner entry) current!))
+            (preparation/retire-published! (:ctx entry) (:owner entry) current!)
             (current!)
             ;; Record a native acknowledgement before eviction; a lost eviction
             ;; ACK can then be observed without replaying any lease release.
@@ -226,8 +231,7 @@
                      (throw (ex-info "Room native shutdown has no quiescent exact owner"
                                      {:type ::room-runtime-held :room/id id}))))
         release! (fn []
-                   (binding [ec/*execution-context* ctx]
-                     (preparation/retire-published! (:owner entry) current!))
+                   (preparation/retire-published! ctx (:owner entry) current!)
                    (current!)
                    (replace-entry! id entry nil))]
     (current!)
@@ -251,10 +255,9 @@
     (if owner
       (release-published-entry! id entry)
       (do
-        (binding [ec/*execution-context* ctx]
-          (doseq [[_ system] (try (ygg/registered-systems) (catch Throwable _ {}))
-                  :let [conn (:conn system)] :when conn]
-            (try (d/release conn true) (catch Throwable _ nil))))
+        (doseq [[_ system] (try (systems/registered ctx) (catch Throwable _ {}))
+                :let [conn (:conn system)] :when conn]
+          (try (d/release conn true) (catch Throwable _ nil)))
         (replace-entry! id entry nil))))
   (clear-room-ctxs!))
 
@@ -355,16 +358,31 @@
              (sdh/connect (assoc cfg :schema-flexibility :read))
              (throw e))))))
 
-(defn- book-system-name
+(defn book-system-name
   "Yggdrasil system id for a room's kontor book at `path`."
   [path] (str "room-book-" (.getName (io/file path))))
 
 (defn kb-system-name   "Yggdrasil system id for a KB store path."  [path]
   (str "room-kb-" (.getName (io/file path))))
-(defn- repo-system-name "Yggdrasil system id for a repo path."      [path]
+(defn repo-system-name "Yggdrasil system id for a repo path."      [path]
   (str "room-repo-" (.getName (io/file path))))
-(defn- msgs-system-name "Yggdrasil system id for a messages store path." [path]
+(defn msgs-system-name "Yggdrasil system id for a messages store path." [path]
   (str "room-msgs-" (.getName (io/file path))))
+(defn data-system-name "Yggdrasil system id for an agent-created data DB path." [path]
+  (str "room-data-" (.getName (io/file path))))
+
+(defn room-system
+  "The handle `room`'s world uses for system `sid` (fork-aware: in a fork
+   the first call branches it), or nil when the world holds no such system.
+   `sid` is one of the `*-system-name`s."
+  [room sid]
+  (systems/system (systems/require-world! (:ctx room) "room-system") sid))
+
+(defn room-view
+  "A read-only view of system `sid` in `room`'s world that never branches,
+   or nil when the world holds no such system."
+  [room sid]
+  (systems/view (systems/require-world! (:ctx room) "room-view") sid))
 
 (defn msgs-chat-id
   "Deterministic `:chat/id` for a room's own messages store, so the room↔chat
@@ -405,27 +423,28 @@
   (search-secondary/declare-message-fulltext! (sdh/connect (msgs-cfg path)) path))
 
 (defn register-room-systems!
-  "Register a room's messages store + KB (DatahikeSystems) + repo (GitSystem) as
-   yggdrasil systems in the CURRENT execution context's composite, so they
-   fork/merge with it and resolve fork-aware via `ygg/system`. Requires a bound
-   execution context. Used by `provision-room!`."
-  [msgs-path kb-path repo-path]
+  "Register a room's messages store + KB (DatahikeSystems) + repo (Geschichte)
+   as yggdrasil systems in world `w`, so they fork/merge with it and resolve
+   fork-aware (`dvergr.substrate.systems`). Used by `provision-room!`."
+  [w msgs-path kb-path repo-path]
+  (systems/require-world! w "register-room-systems!")
   ;; Schema was installed at creation (seed-msgs-store! / provision-room!) —
   ;; registration is a boot concern, so :schema? false keeps it connect+register.
-  (-> (sdh/provision! {:cfg (msgs-cfg msgs-path) :schema? false
-                       :system-name (msgs-system-name msgs-path)})
+  (-> (sdh/provision! w {:cfg (msgs-cfg msgs-path) :schema? false
+                         :system-name (msgs-system-name msgs-path) :system-type :msgs})
       ensure-msgs-resources!)
-  (sdh/provision! {:cfg (kb-cfg kb-path) :schema? false
-                   :system-name (kb-system-name kb-path)})
-  (ygg/register! (geschichte/create-system :scope repo-path
-                                           :system-name (repo-system-name repo-path))))
+  (sdh/provision! w {:cfg (kb-cfg kb-path) :schema? false
+                     :system-name (kb-system-name kb-path) :system-type :kb})
+  (systems/register! w (geschichte/create-system :scope repo-path
+                                                 :system-name (repo-system-name repo-path))
+                     :repo))
 
-(defn- register-system-into-current!
-  "Register one registry system (`{:system/type :system/scope}`) into the bound
-   ctx's composite. Optional systems remain best-effort; a messages-store
+(defn- register-system-into!
+  "Register one registry system (`{:system/type :system/scope}`) into world
+   `w`. Optional systems remain best-effort; a messages-store
    resource-governance failure is fatal because publishing that Room would
    silently remove its mandatory accounting boundary."
-  [{:system/keys [type scope]}]
+  [w {:system/keys [type scope]}]
   (try
     (case type
       :msgs (let [conn (sdh/provision! {:cfg (msgs-cfg scope)
@@ -437,28 +456,29 @@
                 ;; install therefore cannot leave a partially registered Room
                 ;; context behind.
                 (ensure-msgs-resources! conn)
-                (sdh/provision! {:conn conn :schema? false
-                                 :system-name (msgs-system-name scope)})
+                (sdh/provision! w {:conn conn :schema? false
+                                   :system-name (msgs-system-name scope) :system-type :msgs})
                 (catch Throwable error
                   ;; Governance is store-global and idempotent, not owned by
                   ;; this connection attempt. It may protect another live Room
                   ;; sharing the store, so release only this connection.
                   (d/release conn)
                   (throw error))))
-      :kb   (sdh/provision! {:cfg (kb-cfg scope) :schema? false
-                             :system-name (kb-system-name scope)})
-      :repo (ygg/register! (geschichte/create-system :scope scope
-                                                     :system-name (repo-system-name scope)))
+      :kb   (sdh/provision! w {:cfg (kb-cfg scope) :schema? false
+                               :system-name (kb-system-name scope) :system-type :kb})
+      :repo (systems/register! w (geschichte/create-system :scope scope
+                                                           :system-name (repo-system-name scope))
+                               :repo)
       ;; agent-created data DBs (see create-room-db!) — re-register so they survive
       ;; restart, same as the room's own KB/msgs. Custom connect (schema-flexibility
       ;; fallback), so pass the conn; never impose dvergr schema on agent stores.
       ;; the room's business book settles by replay (kontor ADR-172), so it is
       ;; registered with its settlement hooks, never as a plain datom store
       :book (kontor-book/register-book!
-             (sdh/provision! {:cfg (store-cfg scope) :schema? false :register? false})
+             w (sdh/provision! {:cfg (store-cfg scope) :schema? false :register? false})
              (book-system-name scope))
-      :data (sdh/provision! {:conn (connect-data-store scope) :schema? false
-                             :system-name (str "room-data-" (.getName (io/file scope)))})
+      :data (sdh/provision! w {:conn (connect-data-store scope) :schema? false
+                               :system-name (data-system-name scope) :system-type :data})
       nil)
     (catch Throwable error
       (when (= :msgs type)
@@ -472,7 +492,7 @@
 (defn- fork-room-ctx
   "A new room's own world: an independent v2 world (`dvergr.runtime.ctx/world`).
    It inherits nothing from the daemon; the room registers its own systems
-   into it afterwards (yggdrasil registration on a v2 world: port step 5)."
+   into it afterwards."
   []
   (rctx/world))
 
@@ -506,7 +526,7 @@
 (defn- mandatory-system-spec
   [{:system/keys [type scope repository-profile]} repository-profiles slug]
   (case type
-    :msgs {:id (msgs-system-name scope)
+    :msgs {:id (msgs-system-name scope) :type :msgs
            :acquire! #(sdh/connect (msgs-cfg scope))
            :prepare! (fn [conn]
                        (let [snapshot @conn]
@@ -516,7 +536,7 @@
                        (ensure-msgs-resources! conn)
                        (dh-adapter/create conn {:system-name (msgs-system-name scope)}))}
     :kb (let [cfg (kb-cfg scope)]
-          {:id (kb-system-name scope)
+          {:id (kb-system-name scope) :type :kb
            :acquire! (fn []
                        (when-not (d/database-exists? cfg)
                          (throw (ex-info "Owned profiled knowledge store is missing"
@@ -524,7 +544,7 @@
                        (sdh/connect cfg))
            :prepare! #(dh-adapter/create % {:system-name (kb-system-name scope)})})
     :repo (let [cfg (geschichte/repository-config scope)]
-            {:id (repo-system-name scope)
+            {:id (repo-system-name scope) :type :repo
              :acquire! (fn []
                          (when-not (d/database-exists? cfg)
                            (throw (ex-info "Profiled repository is missing; hydration cannot initialize it"
@@ -557,7 +577,7 @@
         (swap! room-hydration-errors dissoc id)))
     ;; Existing optional best-effort adapters are not part of mandatory
     ;; readiness. Keep their native I/O outside the publication callback.
-    (doseq [system optional] (register-system-into-current! system))))
+    (doseq [system optional] (register-system-into! room-ctx system))))
 
 (defn hydrate-rooms!
   "Recreate each room's OWN execution context (RF5 S2) on daemon boot and
@@ -582,22 +602,20 @@
                               (= :ready (:room/provisioning-state room-intent)))))
            (throw (ex-info "Room creation intent is not ready for ordinary hydration"
                            {:type ::unready-room-intent :room/id id})))
-         (binding [ec/*execution-context* room-ctx]
-          ;; The mandatory messages/accounting system is always first. If it
-          ;; cannot be governed, the fresh fork has not registered any Room
-          ;; systems and can be safely withheld without a separate fork-close
-          ;; lifecycle (Spindel forks share their root lifecycle).
-           (let [attachments (sdb/systems-for-room id)
-                 systems (mapv :system attachments)
-                 owned-system-ids (into #{} (comp (filter #(= :owner (:permission %)))
-                                                  (map #(get-in % [:system :system/id]))) attachments)]
-             (if (some #(contains? % :system/repository-profile) systems)
-               (hydrate-profiled-room! id room-ctx systems repository-profiles slug owned-system-ids)
-               (do
-                 (doseq [system (sort-by #(if (= :msgs (:system/type %)) 0 1) systems)]
-                   (register-system-into-current! system))
-                 (cache-context! id room-ctx nil)
-                 (swap! room-hydration-errors dissoc id)))))
+         ;; The mandatory messages/accounting system is always first. If it
+         ;; cannot be governed, the fresh world has not registered any Room
+         ;; systems and can be safely withheld.
+         (let [attachments (sdb/systems-for-room id)
+               systems (mapv :system attachments)
+               owned-system-ids (into #{} (comp (filter #(= :owner (:permission %)))
+                                                (map #(get-in % [:system :system/id]))) attachments)]
+           (if (some #(contains? % :system/repository-profile) systems)
+             (hydrate-profiled-room! id room-ctx systems repository-profiles slug owned-system-ids)
+             (do
+               (doseq [system (sort-by #(if (= :msgs (:system/type %)) 0 1) systems)]
+                 (register-system-into! room-ctx system))
+               (cache-context! id room-ctx nil)
+               (swap! room-hydration-errors dissoc id))))
          (catch Throwable e
            (swap! room-hydration-errors assoc id e)
           ;; Fork contexts share the root lifecycle and are not independently
@@ -645,7 +663,7 @@
                                (throw (ex-info "New Room store scope is already populated"
                                                {:type ::creation-scope-populated})))
                              (sdh/connect! cfg))
-              specs [{:id (msgs-system-name msgs-path)
+              specs [{:id (msgs-system-name msgs-path) :type :msgs
                       :acquire! #(acquire-new! (msgs-cfg msgs-path))
                       :prepare! (fn [conn]
                                   (sdh/provision! {:conn conn :register? false :extra-schema sched-schema/schema
@@ -655,7 +673,7 @@
                                   (ensure-msgs-resources! conn)
                                   (dh-adapter/create conn {:system-name (msgs-system-name msgs-path)}))}
                      (mandatory-system-spec (get by-type :repo) trusted-profiles slug)
-                     {:id (kb-system-name kb-path)
+                     {:id (kb-system-name kb-path) :type :kb
                       :acquire! #(acquire-new! (kb-cfg kb-path))
                       :prepare! (fn [conn]
                                   (sdh/provision! {:conn conn :register? false :schema? false
@@ -729,8 +747,7 @@
           ;; The room's OWN world. Register its systems INTO it so its
           ;; composite holds only them (scoped forks).
             room-ctx  (fork-room-ctx)]
-        (binding [ec/*execution-context* room-ctx]
-          (register-room-systems! msgs-path kb-path repo-path))
+        (register-room-systems! room-ctx msgs-path kb-path repo-path)
         (cache-context! room-id room-ctx nil)
         (swap! room-hydration-errors dissoc room-id)
         (sdb/attach! room-id repo-id :owner)
@@ -777,27 +794,28 @@
   (reset! trunk-write-policy-hook f))
 
 (defn trunk-write-refusal
-  "The refusal for writing registry system `system-id` in the current world,
-   or nil. An isolated Room marked by `forks/fork?` is unaffected."
-  [room-id system-id]
+  "The refusal for writing registry system `system-id` in world `w`, or nil.
+   A world of an isolated Room marked by `forks/fork?` (or a fork of one) is
+   unaffected. `w` nil is no world: the trunk policy applies."
+  [w room-id system-id]
   (when-let [policy @trunk-write-policy-hook]
     (when (and (= :fork-only (policy room-id system-id))
-               (not (and (ec/execution-context-bound?)
+               (not (and w
                          (some (fn [room]
                                  (and ((requiring-resolve 'dvergr.rooms.forks/fork?) room)
                                       (not (identical? (:ctx room)
                                                        (:ctx ((requiring-resolve 'dvergr.room.registry/lookup)
                                                               (:parent-id room)))))
-                                      (rctx/descendant-world?
-                                       (ec/current-execution-context) (:ctx room))))
+                                      (rctx/descendant-world? w (:ctx room))))
                                ((requiring-resolve 'dvergr.room.registry/list-rooms))))))
       "this room's workflow writes through forks")))
 
 (defn effect-write-refusal
-  "The trunk policy refusal at an effect gate. File effects target repos;
-   database effects target databases. Opaque tools and native/process code
-   may write any attached system. Merge and conversation posting stay available."
-  [room-id {:keys [effect resource]}]
+  "The trunk policy refusal at an effect gate, for an effect performed in
+   world `w` (nil: the trunk). File effects target repos; database effects
+   target databases. Opaque tools and native/process code may write any
+   attached system. Merge and conversation posting stay available."
+  [w room-id {:keys [effect resource]}]
   (when (and room-id @trunk-write-policy-hook)
     (let [types (cond
                   (contains? #{:fs/write :fs/delete :fs/mkdir :fs/move :fs/copy
@@ -810,15 +828,16 @@
               (when (and (contains? types (:system/type system))
                          (or (nil? (:system-id resource))
                              (= (:system-id resource) (:system/id system))))
-                (trunk-write-refusal room-id (:system/id system))))
+                (trunk-write-refusal w room-id (:system/id system))))
             (sdb/systems-for-room room-id)))))
 
 (defn room-effect-write-refusal
-  "The policy refusal for an effect acting on a Room. No policy means no
-   registry access, preserving host calls on rooms without provisioned stores."
-  [room effect]
+  "The policy refusal for an effect acting on a Room, performed in world `w`
+   (nil: the trunk). No policy means no registry access, preserving host
+   calls on rooms without provisioned stores."
+  [w room effect]
   (when (and room @trunk-write-policy-hook)
-    (effect-write-refusal (:room/id (sdb/room-by-slug
+    (effect-write-refusal w (:room/id (sdb/room-by-slug
                                      (or (some-> room :meta deref :origin-slug) (:slug room))))
                           effect)))
 
@@ -885,10 +904,9 @@
                       (= (:system/id registered) (:system/id (first owners))))
          (throw (ex-info "Default repository physical ownership is ambiguous"
                          {:type ::default-workspace-mismatch :room/id room-id}))))
-     (binding [ec/*execution-context* ctx]
-       (let [expected (repo-system-name (:system/scope registered))
-             matches (filterv #(= expected (str (ygg-protocols/system-id %)))
-                              (vals (ygg/registered-systems)))]
+     (let [expected (repo-system-name (:system/scope registered))
+           matches (filterv #(= expected (str (ygg-protocols/system-id %)))
+                            (vals (systems/registered ctx #{:repo})))]
          (when-not (and (= 1 (count matches))
                         (= :geschichte (ygg-protocols/system-type (first matches))))
            (throw (ex-info "Default repository runtime identity is missing or ambiguous"
@@ -905,7 +923,7 @@
                              {:type ::default-workspace-mismatch :room/id room-id})))
            {:registry-system (:system/id registered) :runtime-system expected
             :system system :conn conn :id (geschichte/gy-workspace-id system)
-            :repository {:conn conn :config config :workspace-branch (:branch config)}}))))))
+            :repository {:conn conn :config config :workspace-branch (:branch config)}})))))
 
 (defn room-kbs
   "Ordered KBs attached to a room (own first), each `{:slug :path :permission}`."
@@ -931,18 +949,28 @@
   [room-id]
   (some-> (room-msgs-path room-id) store-id))
 
+(defn- conn-of
+  "The conn of system `sid` in world `w` (fork-aware), or nil when `w` holds
+   no such system."
+  [w sid]
+  (:conn (systems/system w sid)))
+
 (defn room-msgs-conn
-  "Fork-aware conn to a room's OWN messages store — where the room store writes
-   conversation. nil if the room isn't provisioned / not registered in this ctx."
-  [room-id]
-  (some-> (room-msgs-path room-id) msgs-system-name ygg/system :conn))
+  "Fork-aware conn to a room's OWN messages store in world `w` — where the
+   room store writes conversation. nil if the room isn't provisioned / its
+   store is not registered in `w`."
+  [w room-id]
+  (systems/require-world! w "room-msgs-conn")
+  (some->> (room-msgs-path room-id) msgs-system-name (conn-of w)))
 
 (defn msgs-conn-for-slug
-  "Fork-aware conn to the OWN messages store of the system-DB room with `slug`,
-   or nil if it isn't provisioned. The conn a Room's `:store` wraps."
-  [slug]
+  "Fork-aware conn, in world `w`, to the OWN messages store of the system-DB
+   room with `slug`, or nil if it isn't provisioned. The conn a Room's
+   `:store` wraps."
+  [w slug]
+  (systems/require-world! w "msgs-conn-for-slug")
   (when-let [r (sdb/room-by-slug slug)]
-    (room-msgs-conn (:room/id r))))
+    (room-msgs-conn w (:room/id r))))
 
 (defn writable-kbs
   "The room's writable KBs, `:owner` first — every one `knowledge_add` MAY
@@ -951,38 +979,39 @@
   (filterv #(grant-permits? (:permission %) :write) (room-kbs room-id)))
 
 (defn room-kb-conn
-  "Fork-aware conn to a room's writable KB — where `knowledge_add` writes.
+  "Fork-aware conn, in world `w`, to a room's writable KB — where
+   `knowledge_add` writes.
 
    With no `slug`, the default is the highest-precedence writable KB, which is
    the room's own. That default is the reason a room's wiki could be invisible
    to its agent: a room whose knowledge actually lives in an ATTACHED KB still
    wrote into its own empty one, and nothing said so. Passing a slug names the
    target explicitly; `writable-kbs` lists what is nameable."
-  ([room-id] (room-kb-conn room-id nil))
-  ([room-id slug]
+  ([w room-id] (room-kb-conn w room-id nil))
+  ([w room-id slug]
+   (systems/require-world! w "room-kb-conn")
    (let [kbs (writable-kbs room-id)]
-     (some-> (if slug
-               (first (filter #(= slug (:slug %)) kbs))
-               (first kbs))
-             :path kb-system-name ygg/system :conn))))
+     (some->> (if slug
+                (first (filter #(= slug (:slug %)) kbs))
+                (first kbs))
+              :path kb-system-name (conn-of w)))))
 
 (defn room-kb-conns
-  "All KB conns a room may READ (own + attached), each `{:conn :permission :slug}` —
-   `knowledge_search` unions these. Fork-aware via ygg."
-  [room-id]
+  "All KB conns a room may READ (own + attached) in world `w`, each
+   `{:conn :permission :slug}` — `knowledge_search` unions these. Fork-aware."
+  [w room-id]
+  (systems/require-world! w "room-kb-conns")
   (vec (keep (fn [{:keys [path permission slug]}]
-               (when-let [sys (ygg/system (kb-system-name path))]
-                 {:conn (:conn sys) :permission permission :slug slug}))
+               (when-let [conn (conn-of w (kb-system-name path))]
+                 {:conn conn :permission permission :slug slug}))
              (room-kbs room-id))))
 
 ;; ---------------------------------------------------------------------------
 ;; Agent-created room data DBs — a room OWNS its KB + msgs; the sandbox can also
 ;; create additional datahike databases (`:type :data`) that register into the
-;; room's composite (so they fork/merge/discard with the room) + a system-db grant
+;; room's world (so they fork/merge/discard with the room) + a system-db grant
 ;; (so they survive restart + hydrate). Resolved fork-aware by their logical name.
 ;; ---------------------------------------------------------------------------
-
-(defn- data-system-name [path] (str "room-data-" (.getName (io/file path))))
 
 (defn room-data-dbs
   "The room's OWN created data DBs, each `{:slug :path :permission}` (`:slug` is the
@@ -990,84 +1019,80 @@
   [room-id] (resolve-type room-id :data))
 
 (defn room-db-conn
-  "Fork-aware conn to the room's data DB named `db-name` (a `:type :data` system),
-   or nil. (KB/msgs have their own resolvers; this is for agent-created DBs.)"
-  [room-id db-name]
+  "Fork-aware conn, in world `w`, to the room's data DB named `db-name` (a
+   `:type :data` system), or nil. (KB/msgs have their own resolvers; this is
+   for agent-created DBs.)"
+  [w room-id db-name]
+  (systems/require-world! w "room-db-conn")
   (some->> (room-data-dbs room-id)
            (filter #(= (name db-name) (:slug %)))
-           first :path data-system-name ygg/system :conn))
+           first :path data-system-name (conn-of w)))
 
 (defn room-book-conn
-  "Fork-aware conn to the room's kontor book, or nil when it has none."
-  [room-id]
-  (some->> (resolve-type room-id :book) first :path book-system-name ygg/system :conn))
+  "Fork-aware conn, in world `w`, to the room's kontor book, or nil when it
+   has none."
+  [w room-id]
+  (systems/require-world! w "room-book-conn")
+  (some->> (resolve-type room-id :book) first :path book-system-name (conn-of w)))
+
+(defn- grant-system!
+  "Record the system-db grant of a store created in world `w`. A fork the
+   layer made (F8) writes none: the grant is the system's registration
+   metadata, committed when the fork merges (port step 5c), so a discarded
+   fork never leaves a grant that `hydrate-rooms!` would resurrect."
+  [w room-id grant]
+  (when-not (v2-ygg/fork? w)
+    (sdb/attach! room-id (sdb/register-system! grant) :owner)))
 
 (defn create-room-book!
-  "Create the room's kontor business book, register it into the CURRENT ctx's
-   composite as a book that settles by replay (`dvergr.substrate.kontor-book`)
+  "Create the room's kontor business book, register it into world `w` (the
+   room's) as a book that settles by replay (`dvergr.substrate.kontor-book`)
    and record its system-db grant. Returns the fork-aware conn. Idempotent per
-   room. Requires a bound ctx (the room's)."
-  [room-id & {:keys [owner-id]}]
-  (or (room-book-conn room-id)
+   room."
+  [w room-id & {:keys [owner-id]}]
+  (or (room-book-conn w room-id)
       (let [path (scope-path (str (random-uuid)))
+            grant {:type :book :name "book" :scope path :owner-id owner-id}
             conn (sdh/provision! {:cfg (store-cfg path) :schema? false :register? false})]
-        (kontor-book/register-book! conn (book-system-name path))
-        (if (ec/get-state [:dvergr/transient-fork?])
-          (ec/swap-state! [:dvergr/pending-grants]
-                          (fn [v] (conj (or v [])
-                                        {:room-id room-id :name "book" :type :book
-                                         :scope path :owner-id owner-id})))
-          (sdb/attach! room-id
-                       (sdb/register-system! {:type :book :name "book"
-                                              :scope path :owner-id owner-id})
-                       :owner))
-        (room-book-conn room-id))))
+        (kontor-book/register-book! w conn (book-system-name path) {:grant (assoc grant :room-id room-id)})
+        (grant-system! w room-id grant)
+        (room-book-conn w room-id))))
 
 (defn create-room-db!
-  "Create a room-OWNED datahike DB `db-name`, register it into the CURRENT ctx's
-   composite (forks/merges/discards with the room) + record its system-db grant
-   (survives restart). Returns the fork-aware conn. Idempotent on (room, name).
-   `schema` (optional) is transacted once; `schema-flexibility` defaults to :write
-   — datahike's own default (schema-on-write): attrs must be declared, which gives
-   typed values, refs, and `:db.unique/identity` so the store MERGES soundly with
-   the room on fork (identity-keyed, not blind-union). Pass :read explicitly for a
-   schema-free append-only scratch db (no conflict detection — divergent forks
-   duplicate rather than merge). Requires a bound ctx (the room's)."
-  [room-id db-name & {:keys [schema schema-flexibility owner-id] :or {schema-flexibility :write}}]
-  (or (room-db-conn room-id db-name)
+  "Create a room-OWNED datahike DB `db-name`, register it into world `w` (the
+   room's: it forks/merges/discards with the room) + record its system-db
+   grant (survives restart). Returns the fork-aware conn. Idempotent on
+   (room, name). `schema` (optional) is transacted once; `schema-flexibility`
+   defaults to :write — datahike's own default (schema-on-write): attrs must be
+   declared, which gives typed values, refs, and `:db.unique/identity` so the
+   store MERGES soundly with the room on fork (identity-keyed, not
+   blind-union). Pass :read explicitly for a schema-free append-only scratch
+   db (no conflict detection — divergent forks duplicate rather than merge)."
+  [w room-id db-name & {:keys [schema schema-flexibility owner-id] :or {schema-flexibility :write}}]
+  (or (room-db-conn w room-id db-name)
       (let [path (scope-path (str (random-uuid)))
-            cfg  (assoc (data-cfg path) :schema-flexibility schema-flexibility)]
-        (let [conn (sdh/provision! {:cfg cfg :schema? false :extra-schema schema
-                                    :system-name (data-system-name path)})]
-          ;; The GLOBAL system-db grant must NOT be written from inside a transient
-          ;; fork — discarding the fork would then leave a grant that hydrate-rooms!
-          ;; resurrects (P2). In a transient fork, record the pending grant FORK-
-          ;; LOCALLY (ctx-state, discarded with the fork for free); merge-room
-          ;; replays it, discard drops it + deletes the store. (reconcile-fork-grants!)
-          (if (ec/get-state [:dvergr/transient-fork?])
-            (ec/swap-state! [:dvergr/pending-grants]
-                            (fn [v] (conj (or v [])
-                                          {:room-id room-id :name (name db-name)
-                                           :scope path :owner-id owner-id})))
-            (sdb/attach! room-id
-                         (sdb/register-system! {:type :data :name (name db-name)
-                                                :scope path :owner-id owner-id})
-                         :owner))
-          conn))))
+            cfg  (assoc (data-cfg path) :schema-flexibility schema-flexibility)
+            grant {:type :data :name (name db-name) :scope path :owner-id owner-id}
+            conn (sdh/provision! w {:cfg cfg :schema? false :extra-schema schema
+                                    :system-name (data-system-name path) :system-type :data
+                                    :meta {:grant (assoc grant :room-id room-id)}})]
+        (grant-system! w room-id grant)
+        conn)))
 
 (defn gc-orphan-fork-branches!
   "Boot-time GC for abandoned virtual Geschichte workspace branches. Room forks
   are in-memory and do not survive restart, so every non-canonical Datahike
-  workspace branch is orphaned after hydration."
+  workspace branch is orphaned after hydration. Each room's repositories are
+  resolved in the room's own world; a room without one (not hydrated) is
+  skipped."
   []
   (reduce
    (fn [n {:room/keys [id]}]
-     (binding [ec/*execution-context* (or (room-ctx-for id)
-                                          (ec/current-execution-context))]
+     (if-let [w (room-ctx-for id)]
        (+ n
           (reduce
            (fn [m {:keys [path]}]
-             (if-let [system (ygg/system (repo-system-name path))]
+             (if-let [system (systems/system w (repo-system-name path))]
                (let [conn (geschichte/gy-connection system)
                      branches (gworkspace/list conn)]
                  (doseq [branch branches]
@@ -1075,7 +1100,8 @@
                         (catch Throwable _ nil)))
                  (+ m (count branches)))
                m))
-           0 (room-repos id)))))
+           0 (room-repos id)))
+       n))
    0 (sdb/all-rooms)))
 
 (defonce ^:private storage-gc-homes
@@ -1190,11 +1216,17 @@
              (tel/log! {:level :warn :id :rooms/gc-failed :data {:system :system-db :error (:error sysdb)}}
                        "System DB storage GC failed"))
          rooms (atom 0)]
-     ;; Each room runs on its OWN ctx whose composite workspace holds all its
-     ;; systems — one coordinated `ygg/gc!` sweeps kb+msgs+repo+data together.
+     ;; Each room's world holds all its systems (kb+msgs+repo+data). As the
+     ;; old layer's `gc!` did, this asks each GC-able system for its
+     ;; collection; `gc-system!` answers a computation that is not run here
+     ;; (unchanged by the port, reported in port step 5b).
      (doseq [{:room/keys [id]} (sdb/all-rooms)]
-       (binding [ec/*execution-context* (or (room-ctx-for id) (ec/current-execution-context))]
-         (try (ygg/gc! opts) (swap! rooms inc) (catch Throwable _ nil))))
+       (try (let [w (room-ctx-for id)]
+              (doseq [[_ sys] (systems/registered w)
+                      :when (satisfies? ygg-protocols/GarbageCollectable sys)]
+                (ygg-gc/gc-system! sys opts))
+              (swap! rooms inc))
+            (catch Throwable _ nil)))
      {:rooms @rooms :system-db sysdb})))
 
 (defn commit-fork-grants!
@@ -1239,65 +1271,68 @@
 
 (defn delete-room-db!
   "Remove an agent-created data DB `db-name` from the room: detach + retract the
-   grant + drop it from the composite + delete the store. KB/msgs are NOT
-   deletable here, and neither is a data DB the room holds on any grant but
+   grant + drop it from world `w` (the room's) + delete the store. KB/msgs are
+   NOT deletable here, and neither is a data DB the room holds on any grant but
    `:owner` (one attached from another room): deleting it would delete the
    owner's store. Returns true if a DB was removed."
-  [room-id db-name]
+  [w room-id db-name]
+  (systems/require-world! w "delete-room-db!")
   (when-let [{:keys [path]} (first (filter #(and (= (name db-name) (:slug %))
                                                  (= :owner (:permission %)))
                                            (room-data-dbs room-id)))]
-    (try (ygg/unregister! (data-system-name path)) (catch Throwable _))
+    (try (systems/unregister! w (data-system-name path)) (catch Throwable _))
     (sdb/delete-system-by-scope! room-id path)
     (try (sdh/delete-database! (data-cfg path)) (catch Throwable _))
     true))
 
 (defn- sandbox-writable?
-  "Whether sandbox code may transact a database of `type` the room holds on a
-   grant with `permission`. A messages store never: messages are posted
-   through the posting API, which records who posted them."
-  [room-id type permission system-id]
+  "Whether sandbox code in world `w` may transact a database of `type` the
+   room holds on a grant with `permission`. A messages store never: messages
+   are posted through the posting API, which records who posted them."
+  [w room-id type permission system-id]
   (and (not= :msgs type) (grant-permits? permission :write)
-       (nil? (trunk-write-refusal room-id system-id))))
+       (nil? (trunk-write-refusal w room-id system-id))))
 
 (defn room-databases
   "Every datahike database attached to `room-id` as `{:name :type :permission
    :writable?}` — the room's own KB + messages store + any agent-created data
    DBs, and the KBs attached from other rooms. `:writable?` is whether sandbox
    code may transact it (`sandbox-writable?`). This is the
-   `dvergr.room/databases` discovery surface."
-  [room-id]
+   `dvergr.room/databases` discovery surface, for sandbox code in world `w`."
+  [w room-id]
   (vec (for [[type dbs] [[:kb (room-kbs room-id)] [:msgs (room-msgs room-id)] [:data (room-data-dbs room-id)]]
              {:keys [slug permission system-id]} dbs]
          {:name slug :type type :permission permission
-          :writable? (sandbox-writable? room-id type permission system-id)})))
+          :writable? (sandbox-writable? w room-id type permission system-id)})))
 
 (defn room-database-by-name
   "The datahike database attached to `room-id` named `db-name` — a data DB,
    KB or messages store, in that order — as `{:conn :type :permission
-   :writable?}`, the conn fork-aware; nil if no match. `:writable?` is
-   whether sandbox code may transact it (`room-databases`)."
-  [room-id db-name]
+   :writable?}`, the conn resolved in world `w` (fork-aware); nil if no
+   match. `:writable?` is whether sandbox code may transact it
+   (`room-databases`)."
+  [w room-id db-name]
+  (systems/require-world! w "room-database-by-name")
   (let [nm (name db-name)]
     (some (fn [[type dbs system-name]]
             (some (fn [{:keys [slug path permission system-id]}]
                     (when (= nm slug)
-                      (when-let [conn (:conn (ygg/system (system-name path)))]
+                      (when-let [conn (conn-of w (system-name path))]
                         {:conn conn :type type :permission permission
-                         :writable? (sandbox-writable? room-id type permission system-id)
-                         :write-refusal (trunk-write-refusal room-id system-id)})))
+                         :writable? (sandbox-writable? w room-id type permission system-id)
+                         :write-refusal (trunk-write-refusal w room-id system-id)})))
                   dbs))
           [[:data (room-data-dbs room-id) data-system-name]
            [:kb (room-kbs room-id) kb-system-name]
            [:msgs (room-msgs room-id) msgs-system-name]])))
 
 (defn room-conn-by-name
-  "Fork-aware conn to ANY datahike database attached to `room-id` resolved by its
-   name — KB, messages store, or an agent-created data DB. nil if no match.
-   Host code only: it ignores the grant's permission (`room-database-by-name`
-   says what it allows)."
-  [room-id db-name]
-  (:conn (room-database-by-name room-id db-name)))
+  "Fork-aware conn, in world `w`, to ANY datahike database attached to
+   `room-id` resolved by its name — KB, messages store, or an agent-created
+   data DB. nil if no match. Host code only: it ignores the grant's
+   permission (`room-database-by-name` says what it allows)."
+  [w room-id db-name]
+  (:conn (room-database-by-name w room-id db-name)))
 
 (declare registry-system-for)
 
@@ -1363,14 +1398,14 @@
                       (throw (ex-info "KB runtime adapter has a conflicting physical identity"
                                       {:type ::conflicting-kb-adapter :system/id system-id})))
                     system)]
-      (binding [ec/*execution-context* ctx]
+      (do
         (when (some (fn [[key adapter]]
                       (and (not= key id) (:conn adapter)
                            (= (get-in cfg [:store :id]) (get-in @(:conn adapter) [:config :store :id]))))
-                    (ygg/registered-systems))
+                    (systems/registered ctx))
           (throw (ex-info "KB physical store is already registered under another runtime key"
                           {:type ::conflicting-kb-adapter :system/id system-id})))
-        (if-let [existing (ygg/system id)]
+        (if-let [existing (systems/system ctx id)]
           (do (verify! existing) (current!)
               {:room/id room-id :system/id system-id :status :already-attached})
           (do
@@ -1379,7 +1414,7 @@
                               {:type ::missing-kb :system/id system-id})))
             (try
               (preparation/with-addition!
-                ctx {:id id :acquire! #(sdh/connect cfg)
+                ctx {:id id :type :kb :acquire! #(sdh/connect cfg)
                      :prepare! #(verify! (dh-adapter/create % {:system-name id}))}
                 current!)
               {:room/id room-id :system/id system-id :status :attached}
@@ -1429,14 +1464,15 @@
      (unambiguous-system (registry-system-index db) runtime-id))))
 
 (defn connection-system-id
-  "The registry id of `conn` in the bound world, when a trunk policy is set.
-   Tool transaction effects carry this so an unrelated protected KB does not
-   refuse a write to this connection."
-  [conn]
-  (when (and conn @trunk-write-policy-hook (ec/execution-context-bound?))
+  "The registry id of `conn` in world `w`, when a trunk policy is set. Tool
+   transaction effects carry this so an unrelated protected KB does not
+   refuse a write to this connection. nil without a world (no system of it
+   can be identified)."
+  [w conn]
+  (when (and w conn @trunk-write-policy-hook)
     (some (fn [{:system/keys [id type scope]}]
             (when-let [sid (system-name type scope)]
-              (when (identical? conn (let [system (ygg/system sid)]
+              (when (identical? conn (let [system (systems/system w sid)]
                                        (if (= :repo type)
                                          (when system (geschichte/gy-connection system))
                                          (:conn system)))) id)))
@@ -1452,9 +1488,12 @@
    again after the grants change. The trunk policy is checked on each call
    of the predicate. Ambiguous runtime identities refuse; registry identities
    and room grants are read from one DB snapshot. The second arity disables
-   only that policy for merge settlement, which still checks grants."
-  ([room-id] (system-write-check room-id true))
-  ([room-id trunk-policy?]
+   only that policy for merge settlement, which still checks grants. The
+   third names the world the write happens in (`trunk-write-refusal`; nil,
+   the default, is the trunk)."
+  ([room-id] (system-write-check room-id true nil))
+  ([room-id trunk-policy?] (system-write-check room-id trunk-policy? nil))
+  ([room-id trunk-policy? w]
    (let [db @(sdb/get-conn)
          index (registry-system-index db)
          writable (into #{}
@@ -1466,7 +1505,7 @@
        (let [system (unambiguous-system index sid)
              id (:system/id system)]
          (and (or (nil? system) (contains? writable id))
-              (or (not trunk-policy?) (nil? (trunk-write-refusal room-id (or id sid))))))))))
+              (or (not trunk-policy?) (nil? (trunk-write-refusal w room-id (or id sid))))))))))
 
 (defn- delta-changed?
   "Whether a fork's merge-base delta of one system (`ygg/context-diff`)
@@ -1585,8 +1624,8 @@
   :started)
 
 (defn gc-room!
-  "Reclaim unreachable storage of the room's systems in the bound ctx (the
-   room's, or a fork of it), as `ygg/gc!` does, but only of the systems the
+  "Reclaim unreachable storage of the room's systems in world `w` (the
+   room's, or a fork of it), every GC-able system, but only of the systems the
    room may write (`system-write-check`): one attached on a grant that does
    not permit `:write` (a KB attached `:read` from another room), or no
    longer attached, is its owner's storage, and its GC (`:remove-before`
@@ -1594,26 +1633,28 @@
    and completes in the background (logged as `:rooms/gc-done` or
    `:rooms/gc-failed`). Returns {system-id -> :started}, or nil if no system
    may be collected."
-  ([room-id] (gc-room! room-id {}))
-  ([room-id opts]
+  ([w room-id] (gc-room! w room-id {}))
+  ([w room-id opts]
    (refuse-gc-unless-enabled! opts)
-   (let [may-write? (system-write-check room-id)
+   (systems/require-world! w "gc-room!")
+   (let [may-write? (system-write-check room-id true w)
          reports (into {}
                        (keep (fn [[sid sys]]
                                (when (and (may-write? sid)
                                           (satisfies? ygg-protocols/GarbageCollectable sys))
                                  [sid (start-gc! sid (ygg-gc/gc-system! sys opts))])))
-                       (ygg/registered-systems))]
+                       (systems/registered w))]
      (when (seq reports) reports))))
 
 (defn room-load-roots
   "Ordered virtual Geschichte roots for the SCI load-fn — own first, attached
-  after. Each descriptor is fork-aware and contains a Muschel FS, not a host
-  filesystem path."
-  [room-id]
+  after — resolved in world `w`. Each descriptor is fork-aware and contains a
+  Muschel FS, not a host filesystem path."
+  [w room-id]
+  (systems/require-world! w "room-load-roots")
   (->> (room-repos room-id)
        (keep (fn [{:keys [path]}]
-               (when-let [system (ygg/system (repo-system-name path))]
+               (when-let [system (systems/system w (repo-system-name path))]
                  (let [conn (geschichte/gy-connection system)]
                    {:id (geschichte/gy-workspace-id system)
                     :root "/"
@@ -1624,24 +1665,30 @@
        vec))
 
 (defn roots-for-slug
-  "Load-roots for the system-DB room with `slug`, or nil if it isn't provisioned."
-  [slug]
+  "Load-roots, in world `w`, for the system-DB room with `slug`, or nil if it
+   isn't provisioned."
+  [w slug]
+  (systems/require-world! w "roots-for-slug")
   (when-let [r (sdb/room-by-slug slug)]
-    (room-load-roots (:room/id r))))
+    (room-load-roots w (:room/id r))))
 
 (defn kb-conn-for-slug
-  "Fork-aware conn to the OWN (writable) KB of the system-DB room with `slug`,
-   or nil if it isn't provisioned. The `:kb-conn` the knowledge tools write to."
-  [slug]
+  "Fork-aware conn, in world `w`, to the OWN (writable) KB of the system-DB
+   room with `slug`, or nil if it isn't provisioned. The `:kb-conn` the
+   knowledge tools write to."
+  [w slug]
+  (systems/require-world! w "kb-conn-for-slug")
   (when-let [r (sdb/room-by-slug slug)]
-    (room-kb-conn (:room/id r))))
+    (room-kb-conn w (:room/id r))))
 
 (defn room-mount-spec
-  "Virtual Geschichte mount data for attached room repositories."
-  [room-id]
+  "Virtual Geschichte mount data for attached room repositories, resolved in
+   world `w`."
+  [w room-id]
+  (systems/require-world! w "room-mount-spec")
   (->> (room-repos room-id)
        (keep (fn [{:keys [slug path permission]}]
-               (when-let [system (ygg/system (repo-system-name path))]
+               (when-let [system (systems/system w (repo-system-name path))]
                  [(str "/" slug)
                   (geschichte/filesystem
                    (let [conn (geschichte/gy-connection system)]
@@ -1665,20 +1712,21 @@
   (let [owned (->> (sdb/systems-for-room room-id)
                    (filter #(= :owner (:permission %)))
                    (map :system))]
-    ;; The systems live in the room's OWN ctx (RF5 S2), so unregister there.
-    (binding [ec/*execution-context* (or (room-ctx-for room-id)
-                                         (ec/current-execution-context))]
+    ;; The systems live in the room's OWN world (RF5 S2), so unregister there;
+    ;; a room without one (not hydrated) only has its stores deleted.
+    (let [w (room-ctx-for room-id)
+          unregister! #(when w (systems/unregister! w %))]
       (doseq [{:system/keys [type scope]} owned]
         (case type
-          :repo (do (ygg/unregister! (repo-system-name scope))
+          :repo (do (unregister! (repo-system-name scope))
                     (geschichte/delete-repository! scope)
                     (delete-tree! scope))
-          :kb   (do (ygg/unregister! (kb-system-name scope))
+          :kb   (do (unregister! (kb-system-name scope))
                     (try (when (d/database-exists? (kb-cfg scope))
                            (sdh/delete-database! (kb-cfg scope)))
                          (catch Throwable _ nil))
                     (delete-tree! scope))
-          :msgs (do (ygg/unregister! (msgs-system-name scope))
+          :msgs (do (unregister! (msgs-system-name scope))
                     (try (when (d/database-exists? (msgs-cfg scope))
                            (sdh/delete-database! (msgs-cfg scope)))
                          (catch Throwable _ nil))

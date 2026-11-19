@@ -1,7 +1,7 @@
 (ns dvergr.substrate.datahike
   "ONE idempotent helper to provision a dvergr-shaped datahike DB:
    create-if-missing → connect → install dvergr's schema → register as a
-   forkable yggdrasil system on the bound execution context.
+   forkable yggdrasil system in a world (`dvergr.substrate.systems`).
 
    This is the seam shared with product layers (simmis): every per-room /
    per-KB / system store is opened through the same call, so schema +
@@ -11,8 +11,8 @@
    beside it."
   (:require [datahike.api :as d]
             [yggdrasil.adapters.datahike :as dh-adapter]
-            [org.replikativ.spindel.yggdrasil :as ygg]
             [dvergr.chat.schema :as cschema]
+            [dvergr.substrate.systems :as systems]
             [dvergr.substrate.store-ids :as store-ids]))
 
 (def diff-buf-size
@@ -68,6 +68,10 @@
   "Provision a dvergr-shaped datahike DB. Idempotent — safe to call on every
    boot/open. Returns the conn.
 
+   `world` is the world the system is registered in (the first argument,
+   P6); the one-argument arity is `(provision! nil opts)`, which only
+   provisions (`:register? false`).
+
    Opts (one of :conn / :cfg is required):
      :cfg          datahike config map — create-if-missing + connect
      :conn         an already-connected conn (e.g. briefkasten mail) — used as-is
@@ -81,20 +85,26 @@
                    (e.g. a room's `:chat/*` row). Caller owns idempotency
                    (use upserting identity attrs).
      :system-name  yggdrasil system id (required when registering)
-     :register?    register as a forkable yggdrasil DatahikeSystem on the BOUND
-                   execution context (default true; requires `:system-name` and
-                   `*execution-context*`). Re-registration replaces by id."
-  [{:keys [cfg conn schema? extra-schema seed-tx system-name register?]
-    :or   {schema? true register? true}}]
-  {:pre [(or conn cfg)]}
-  (let [conn (or conn (connect! cfg))]
-    (when schema?
-      (cschema/ensure-full-schema! conn))
-    (when (seq extra-schema)
-      (d/transact conn (vec extra-schema)))
-    (when (seq seed-tx)
-      (d/transact conn (vec seed-tx)))
-    (when register?
-      (assert system-name "provision!: :register? true requires :system-name")
-      (ygg/register! (dh-adapter/create conn {:system-name system-name})))
-    conn))
+     :system-type  dvergr's system type for the registration's metadata
+                   (`dvergr.substrate.systems`; default `:data`)
+     :meta         more registration metadata (plain data, e.g. a grant)
+     :register?    register as a forkable yggdrasil DatahikeSystem in `world`
+                   (default true; requires `:system-name` and a world)."
+  ([opts] (provision! nil opts))
+  ([world {:keys [cfg conn schema? extra-schema seed-tx system-name system-type meta register?]
+           :or   {schema? true register? true system-type :data}}]
+   {:pre [(or conn cfg)]}
+   (when register?
+     (systems/require-world! world "provision!")
+     (assert system-name "provision!: :register? true requires :system-name"))
+   (let [conn (or conn (connect! cfg))]
+     (when schema?
+       (cschema/ensure-full-schema! conn))
+     (when (seq extra-schema)
+       (d/transact conn (vec extra-schema)))
+     (when (seq seed-tx)
+       (d/transact conn (vec seed-tx)))
+     (when register?
+       (systems/register! world (dh-adapter/create conn {:system-name system-name}) system-type
+                         {:meta meta}))
+     conn)))

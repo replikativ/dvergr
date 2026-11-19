@@ -14,7 +14,8 @@
             [dvergr.runtime.ctx :as runtime-ctx]
             [dvergr.sandbox.ns.doc :as doc]
             [org.replikativ.spindel.core :as sp]
-            [org.replikativ.spindel.engine.core :as ec]))
+            [org.replikativ.spindel.engine.core :as ec]
+            [org.replikativ.spindel.v2.core :as v2]))
 
 ;; ============================================================================
 ;; Malli shapes for the injected fns' function schemas.
@@ -890,10 +891,11 @@
         ;; upper bound of the rendered file)
         utf8        (fn [x] (alength (.getBytes (str x) "UTF-8")))
         skill-resource (fn [skill-name]
-                         (let [workspace (when (ec/execution-context-bound?)
-                                           ((requiring-resolve 'dvergr.substrate.geschichte/current-workspace)))
+                         ;; step 6 names the sandbox's world; the current one until then
+                         (let [workspace (some-> (v2/current-world)
+                                                 ((requiring-resolve 'dvergr.substrate.geschichte/optional-workspace)))
                                id ((requiring-resolve 'dvergr.system.rooms/connection-system-id)
-                                   (:conn workspace))]
+                                   (:world workspace) (:conn workspace))]
                            (cond-> {:path (str "skills/" skill-name ".md")}
                              id (assoc :system-id id))))
         skill-write (fn [skill-name frontmatter body]

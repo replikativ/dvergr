@@ -32,7 +32,6 @@
             [geschichte.query :as query]
             [jsonista.core :as json]
             [muschel.fs :as mfs]
-            [org.replikativ.spindel.engine.core :as ec]
             [org.replikativ.spindel.v2.core :as v2])
   (:import [java.nio ByteBuffer]
            [java.nio.charset CharacterCodingException CodingErrorAction StandardCharsets]
@@ -99,7 +98,7 @@
 (defn- workspace!
   "`room`'s workspace descriptor (`gs/current-workspace`), or throws."
   [room]
-  (or (binding [ec/*execution-context* (:ctx room)] (gs/current-workspace))
+  (or (gs/current-workspace (:ctx room))
       (throw (ex-info (str "Room " (some-> (:id room) name) " has no workspace")
                       {:type ::no-workspace :room (:id room)}))))
 
@@ -594,13 +593,11 @@
          subtree-basis (when expected-subtree (volatile! nil))
          stage-witness (when expected-subtree (volatile! false))
          {:keys [conn] :as ws} (gs/assert-workspace-current! workspace)
-         system-id (binding [ec/*execution-context* (:ctx room)]
-                     (srooms/connection-system-id conn))
-         _ (binding [ec/*execution-context* (:ctx room)]
-             (when-let [reason (srooms/room-effect-write-refusal
-                                room {:effect :room/write :resource {:system-id system-id}})]
-               (effects/deny! {:effect :room/write :resource {:system-id system-id}}
-                              :trunk-write-policy reason)))
+         system-id (srooms/connection-system-id (:ctx room) conn)
+         _ (when-let [reason (srooms/room-effect-write-refusal
+                              (:ctx room) room {:effect :room/write :resource {:system-id system-id}})]
+             (effects/deny! {:effect :room/write :resource {:system-id system-id}}
+                            :trunk-write-policy reason))
          fs (gs/filesystem ws)
          boundary (or boundary (host-boundary room (effects/make-sink)))
          outer-boundary (guarded-boundary boundary completion false)
@@ -866,20 +863,18 @@
   [room files opts]
   (let [gate (when (contains? opts :validated-basis) (completion-gate))]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
-        (write-workspace! room (workspace! room) files opts gate))
+      (write-workspace! room (workspace! room) files opts gate)
       (finally (when gate (seal-completion! gate))))))
 
 (defn write-to!
   "HOST API: write/commit a batch to this exact registered Geschichte system
-   object in room's context, independent of its selected workspace. Same
+   object in room's world, independent of its selected workspace. Same
    options, effects, permissions, receipts and recovery contract as write!.
    No selection mutation, Room facade or serializable descriptor capability."
   [room system files opts]
   (let [gate (when (contains? opts :validated-basis) (completion-gate))]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
-        (write-workspace! room (gs/workspace-for-system! system) files opts gate))
+      (write-workspace! room (gs/workspace-for-system! (:ctx room) system) files opts gate)
       (finally (when gate (seal-completion! gate))))))
 
 (defn- interrupted-failure? [failure]
@@ -902,8 +897,7 @@
       (when (v2/active-run)
         (throw (ex-info "Native file completion requires a host worker"
                         {:type ::blocking-completion})))
-      (binding [ec/*execution-context* (:ctx room)]
-        (vreset! result (write-workspace! room (gs/workspace-for-system! system) files opts gate source-plan)))
+      (vreset! result (write-workspace! room (gs/workspace-for-system! (:ctx room) system) files opts gate source-plan))
       (catch Throwable failure (vreset! error failure))
       (finally (vreset! closed (seal-completion! gate))))
     (when (interrupted-failure? @error) (.interrupt (Thread/currentThread)))

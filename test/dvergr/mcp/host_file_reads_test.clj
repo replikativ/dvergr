@@ -121,7 +121,7 @@
       owned-first?
       (fn [{:keys [room owned other stamp calls]}]
         (repo/write! owned "docs/a.md" (.getBytes "Owned document" "UTF-8"))
-        (let [selected (workspace/selected-system-id) before @other handle (name (:id room))]
+        (let [selected (workspace/selected-system-id (:ctx room)) before @other handle (name (:id room))]
           (doseq [version versions]
             (let [send (session version alice)
                   read-result (data (tool send "room_read" {:room handle :path "identity.txt"}))]
@@ -143,7 +143,7 @@
           (is (= (* 6 (count versions)) (count @calls)) "ONE resolver call per tool/resource, directory fallback included")
           (is (= #{:list :read :resource} (set (map :operation @calls))))
           (is (every? #(= handle (:room %)) @calls))
-          (is (= selected (workspace/selected-system-id)))
+          (is (= selected (workspace/selected-system-id (:ctx room))))
           (is (= before @other)))))))
 
 (deftest directory-fallback-and-file-bodies-use-the-returned-db-not-a-later-target
@@ -214,7 +214,7 @@
     (fn [{:keys [room host owned other]}]
       (let [handle (name (:id room))
             legacy (update host :config dissoc :room-files)
-            filesystem (workspace/filesystem (workspace/current-workspace))]
+            filesystem (workspace/filesystem (workspace/current-workspace (:ctx room)))]
         (fs/mkdir filesystem "/mounted")
         (mounted/mount-repository! filesystem "/mounted" {:conn owned} {:allow-nested? true})
         (with-redefs [server/current-daemon (constantly legacy)

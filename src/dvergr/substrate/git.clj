@@ -10,8 +10,7 @@
    for a host that registers one."
   (:require [yggdrasil.adapters.git :as git-adapter]
             [yggdrasil.protocols :as p]
-            [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.yggdrasil :as ygg]
+            [dvergr.substrate.systems :as systems]
             [dvergr.substrate.paths :as paths]
             [clojure.java.io :as io]
             [clojure.string :as str]
@@ -308,39 +307,35 @@
    Returns: Absolute path string to the working directory
 
    Example:
-     (def ygit (ygg/register! (create-git-system)))
+     (systems/register! w (create-git-system) :git)
      (spit (str (worktree-path @ygit) \"/new-file.clj\") \"...\")"
   [git-sys]
   (p/working-path git-sys))
 
 (defn current-git-system
-  "Find the registered git system in the **current** execution context
-   (must be bound via `binding [ec/*execution-context* …]`).
+  "Find the registered git system (type `:git`) of world `w`.
 
-   When the context has been forked, the git system stored under the
-   same external-ref id will be the forked one — pointing at the
-   child's worktree — so its `working-path` returns the per-fork
-   workspace.
+   When `w` is a fork, the git system stored under the same id is the
+   forked one — pointing at the child's worktree — so its `working-path`
+   returns the per-fork workspace.
 
-   When a ctx holds more than one git system (e.g. a room composite that inherited
-   a workspace git from its parent, or a multi-repo room), prefer the room's OWN
-   repo — its system-id is `room-repo-<dir>` (see system/rooms/repo-system-name).
-   Resolving by name is fork-correct because `checkout` preserves system-name.
-   Falls back to the sole/first git system (e.g. the default `.dvergr/workspace`).
+   When `w` holds more than one git system (e.g. a multi-repo room), prefer
+   the room's OWN repo — its system-id is `room-repo-<dir>` (see
+   system/rooms/repo-system-name). Falls back to the first git system.
 
    Returns the git system, or nil if no git system is registered."
-  []
-  (let [gits (->> (ygg/registered-systems)
-                  vals
-                  (filter #(= :git (p/system-type %))))]
-    (or (first (filter #(some-> (p/system-id %) str (str/starts-with? "room-repo-")) gits))
-        (first gits))))
+  [w]
+  (let [gits (sort (keep (fn [[sid meta]] (when (= :git (:type meta)) sid))
+                         (systems/metas w)))]
+    (some->> (or (first (filter #(str/starts-with? (str %) "room-repo-") gits))
+                 (first gits))
+             (systems/system w))))
 
 (defn current-worktree-path
-  "Working-tree filesystem path of the registered git system in the
-   current execution context. nil if no git system is registered."
-  []
-  (some-> (current-git-system) p/working-path))
+  "Working-tree filesystem path of the registered git system of world `w`.
+   nil if no git system is registered."
+  [w]
+  (some-> (current-git-system w) p/working-path))
 
 (defn- git-in
   "Run `git <args>` inside `dir`, return {:exit :out}. Best-effort —
@@ -375,8 +370,8 @@
       :files          [\"side.txt\" \"x.clj\" …] ; changed file paths
       :empty?         false}                    ; true when no diff"
   [fork-ctx]
-  (let [in-ctx (fn [c] (binding [ec/*execution-context* c]
-                         (current-git-system)))
+  ;; port step 5c: the parent comes from the layer's fork, not `:parent-ctx`
+  (let [in-ctx current-git-system
         fork-sys (in-ctx fork-ctx)]
     (when fork-sys
       (let [fork-branch   (name (p/current-branch fork-sys))

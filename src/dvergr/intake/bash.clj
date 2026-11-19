@@ -57,6 +57,7 @@
             [muschel.session :as msession]
             [muschel.session.spindel :as ms]
             [org.replikativ.spindel.engine.core :as ec]
+            [org.replikativ.spindel.v2.core :as v2]
             [taoensso.telemere :as tel]))
 
 ;; ============================================================================
@@ -238,7 +239,8 @@
    Callers can still pass `:workspace` explicitly to `make-host` to
    override this."
   []
-  (or (geschichte/optional-workspace)
+  ;; step 6 names the session's world explicitly; the current one until then
+  (or (geschichte/optional-workspace (v2/current-world))
       ;; Never use the daemon source checkout as a fallback.
       (dgit/safe-workspace-root)))
 

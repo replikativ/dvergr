@@ -1,5 +1,5 @@
 (ns dvergr.system.mail
-  "Attach a briefkasten mailbox to a room's execution context as a yggdrasil
+  "Attach a briefkasten mailbox to a room's world as a yggdrasil
    datahike system, so the room's sandbox reads it (fork-aware) via the mounted
    `dvergr.mail/*inbox*`. A forked agent's triage runs on a CoW copy — the real
    inbox is untouched until merged.
@@ -8,12 +8,12 @@
    has no SMTP — a postal-based send can come later). briefkasten + clojure-mail
    are OPTIONAL deps (the :cli/:tui/:dev aliases), so everything here is lazy via
    requiring-resolve — this namespace loads fine without them."
-  (:require [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.v2.core :as v2]
+  (:require [org.replikativ.spindel.v2.core :as v2]
             [dvergr.runtime.control :as control]
             [dvergr.runtime.host :as host]
             [dvergr.substrate.config :as config]
             [dvergr.substrate.datahike :as sdh]
+            [dvergr.substrate.systems :as systems]
             [taoensso.telemere :as tel]))
 
 (def mail-system-name "mail")
@@ -38,14 +38,17 @@
             acct)))))
 
 (defn attach!
-  "Register `account-id`'s mailbox datahike conn as the `mail` system in the
-   CURRENT (room) execution context — the context MUST be bound. Mirrors how
-   rooms register their kb/msgs/repo. Returns the account handle, or nil."
-  [account-id]
+  "Register `account-id`'s mailbox datahike conn as the `mail` system (type
+   `:mail`) in world `w`, a room's. Mirrors how rooms register their
+   kb/msgs/repo. Attaching the same mailbox again is a no-op. Returns the
+   account handle, or nil."
+  [w account-id]
+  (systems/require-world! w "attach!")
   (when-let [acct (open-account! account-id)]
     ;; briefkasten owns this conn + its schema — register only.
-    (sdh/provision! {:conn (:conn acct) :schema? false
-                     :system-name mail-system-name})
+    (when-not (identical? (:conn acct) (:conn (systems/system w mail-system-name)))
+      (sdh/provision! w {:conn (:conn acct) :schema? false
+                         :system-name mail-system-name :system-type :mail}))
     (tel/log! {:id :mail/attached :data {:account account-id}}
               "Mailbox attached to room execution context")
     acct))
@@ -124,7 +127,7 @@
    attach."
   [{:keys [account-id room-ctx interval-ms] :or {interval-ms 600000}}]
   (when (and (available?) room-ctx (config/mail-account account-id))
-    (when (binding [ec/*execution-context* room-ctx] (attach! account-id))
+    (when (attach! room-ctx account-id)
       (start-sync! account-id interval-ms)
       (tel/log! {:id :mail/integration-started
                  :data {:account account-id :interval-ms interval-ms}}

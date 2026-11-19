@@ -10,9 +10,7 @@
             [dvergr.system.room-preparation :as preparation]
             [dvergr.system.rooms :as rooms]
             [dvergr.room.registry :as registry]
-            [dvergr.runtime.ctx :as rctx]
-            [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.yggdrasil :as ygg]
+            [dvergr.test-support :as test-support]
             [yggdrasil.adapters.datahike :as dh-adapter]
             [yggdrasil.protocols :as p]))
 
@@ -20,10 +18,11 @@
 ;; publication is intentionally quarantined and cannot safely be torn down.
 ;; These tests must not abandon live stores to exercise that fault boundary.
 (defn- with-publication-fixture [f]
+  (test-support/with-room-world [ctx]
   (let [cfg {:store {:backend :memory :id (random-uuid)} :schema-flexibility :write :keep-history? false}]
     (d/create-database cfg)
     (let [control (d/connect cfg) connection? connector/connection?
-          root {} ctx {:parent-ctx root} lease (Object.)
+          lease (Object.)
           systems (atom {}) contexts (atom {}) errors (atom {}) events (atom [])
           spec (fn [system]
                  {:id (str "fixture-repo-" (:system/id system))
@@ -32,9 +31,12 @@
       (try
         (d/transact control db/schema)
         (with-redefs-fn
+          (merge
+           (test-support/system-map-redefs
+            ctx systems
+            :unregister (fn [_ id] (swap! events conj [:unregister id]) (swap! systems dissoc id) true))
           {#'db/get-conn (constantly control)
            #'paths/systems-dir (constantly "/virtual/publication-test")
-           #'rctx/current-root (constantly root)
            #'rooms/fork-room-ctx (constantly ctx)
            #'rooms/room-ctxs contexts
            #'rooms/room-hydration-errors errors
@@ -45,22 +47,17 @@
            #'geschichte/ensure-repository! (fn [& _] nil)
            #'d/database-exists? (constantly false)
            #'sdh/connect! (constantly lease)
-           #'sdh/provision! (fn [options] (:conn options))
+           #'sdh/provision! (fn [& args] (:conn (last args)))
            #'connector/connection? #(or (identical? lease %) (connection? %))
            #'registry/list-rooms (constantly [])
            #'dh-adapter/create (fn [conn options] {:id (:system-name options) :conn conn})
            #'p/system-id :id
-           #'ygg/registered-systems #(deref systems)
-           #'ygg/system #(get @systems %)
-           #'ygg/register! (fn [system] (swap! systems assoc (:id system) system))
-           #'ygg/unregister! (fn [id] (swap! events conj [:unregister id]) (swap! systems dissoc id))
            #'d/release (fn [conn] (is (identical? lease conn)) (swap! events conj :release))
-           #'d/delete-database (fn [& _] (swap! events conj :delete))}
-          #(binding [ec/*execution-context* root]
-             (f {:control control :contexts contexts :errors errors :events events :systems systems})))
+           #'d/delete-database (fn [& _] (swap! events conj :delete))})
+          #(f {:control control :contexts contexts :errors errors :events events :systems systems}))
         (finally
           (d/release control)
-          (d/delete-database cfg))))))
+          (d/delete-database cfg)))))))
 
 (deftest grant-change-during-publication-retains-owner-with-pending-intent
   (with-publication-fixture

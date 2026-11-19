@@ -154,15 +154,15 @@
                         {:db-conn (or (:db-conn chat-ctx) db-conn)
                          :chat-ctx chat-ctx :sci-ctx (or interpreter (cc/sci-context chat-ctx))
                          :tools tool-map :isolation (or (:isolation spec) :sci)
-                         :actor actor})
+                         :actor actor :room room})
                        (assoc :workspace-roots
                               (when room
                                 (srooms/roots-for-slug
-                                 (rstore/room-id->slug (:id room)))))
+                                 (:ctx room) (rstore/room-id->slug (:id room)))))
                        (assoc :kb-conn
                               (when room
                                 (srooms/kb-conn-for-slug
-                                 (rstore/room-id->slug (:id room)))))
+                                 (:ctx room) (rstore/room-id->slug (:id room)))))
                        (assoc :room room)))}))
 
 (defn- assistant-text

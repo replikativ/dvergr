@@ -20,9 +20,11 @@
   nil)
 
 (defn- current-virtual-workspace
-  "Virtual Geschichte workspace registered in the bound execution context."
+  "Virtual Geschichte workspace of the current world (step 6 names the
+   sandbox's world explicitly)."
   []
-  ((requiring-resolve 'dvergr.substrate.geschichte/optional-workspace)))
+  ((requiring-resolve 'dvergr.substrate.geschichte/optional-workspace)
+   ((requiring-resolve 'org.replikativ.spindel.v2.core/current-world))))
 
 (defn room-workspace-root
   "The workspace root of the bound ROOM (or fork), or nil when none is in scope:

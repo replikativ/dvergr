@@ -7,15 +7,15 @@
             [dvergr.rooms.publication :as publication]
             [dvergr.substrate.geschichte :as gs]
             [geschichte.content :as content]
+            [dvergr.runtime.ctx :as rctx]
+            [dvergr.substrate.systems :as systems]
             [geschichte.repo :as repo]
-            [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.yggdrasil :as ygg]
             [yggdrasil.adapters.geschichte :as gy]))
 
 (defn- with-repository [history? f]
   (let [cfg (assoc gs/repository-options :keep-history? history?
                    :store {:backend :memory :id (random-uuid)})
-        room (discourse/make-room {:id (keyword (str "validated-basis-" (random-uuid)))})]
+        room (discourse/make-room {:id (keyword (str "validated-basis-" (random-uuid))) :ctx (rctx/world)})]
     (d/create-database cfg)
     (let [conn (d/connect cfg)]
       (try
@@ -24,10 +24,9 @@
         (repo/write! conn "other.md" (.getBytes "reused" "UTF-8"))
         (repo/stage-all! conn)
         (repo/commit! conn {:message "Seed"})
-        (binding [ec/*execution-context* (:ctx room)]
-          (let [system (gy/create conn {:system-name "validated-source"})]
-            (ygg/register! system)
-            (f room system conn)))
+        (let [system (gy/create conn {:system-name "validated-source"})]
+          (systems/register! (:ctx room) system :repo)
+          (f room system conn))
         (finally
           (let [shutdown (discourse/close-registered-rooms!)]
             (try (d/release conn) (d/delete-database cfg)

@@ -1081,6 +1081,7 @@
                        ;; Database handles check their exact target themselves.
                        (when-not (= :db/transact (:effect effect))
                          ((requiring-resolve 'dvergr.system.rooms/effect-write-refusal)
+                          (runtime-ctx/selected-world execution-ctx)
                           (or (some-> binding-resolver (apply []) :room-id) room-id) effect)))
       :world #(effects/world-handlers (runtime-ctx/selected-world execution-ctx))
       :world-sink #(effects/world-sink (runtime-ctx/selected-world execution-ctx))})))
@@ -1132,10 +1133,9 @@
                                  spindel-ctx capability-id f args)))
         workspace-resolver
         (fn []
-          (binding [v2/*world* (runtime-ctx/selected-world spindel-ctx)]
-            ((requiring-resolve 'dvergr.substrate.geschichte/optional-workspace))))
-        workspace  (binding [v2/*world* spindel-ctx]
-                     ((requiring-resolve 'dvergr.substrate.geschichte/optional-workspace)))
+          ((requiring-resolve 'dvergr.substrate.geschichte/optional-workspace)
+           (runtime-ctx/selected-world spindel-ctx)))
+        workspace  ((requiring-resolve 'dvergr.substrate.geschichte/optional-workspace) spindel-ctx)
         filesystem (when workspace
                      ((requiring-resolve 'dvergr.substrate.geschichte/filesystem)
                       workspace))

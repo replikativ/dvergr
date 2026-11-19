@@ -1,12 +1,14 @@
 (ns dvergr.sandbox.ns.mail
   "Mount the room's attached mailbox datahike conn for the SCI sandbox.
-   `(dvergr.mail/inbox)` resolves it LIVE through `ygg/system` under the bound ctx
-   (fork-aware + sees a mailbox attached after this ctx was built); `*inbox*` is the
+   `(dvergr.mail/inbox)` resolves it LIVE in the current world
+   (`dvergr.substrate.systems`; fork-aware + sees a mailbox attached after this
+   ctx was built; step 6 names the sandbox's world explicitly); `*inbox*` is the
    same handle, set when a mailbox was attached at mount (kept for the seed's
    existing usage). nil when no mailbox is attached. Read helpers (recent/search/unread) are agent-readable
    stdlib SOURCE in dvergr/mail/inbox.clj."
   (:require [sci.core :as sci]
-            [org.replikativ.spindel.yggdrasil :as ygg]
+            [dvergr.substrate.systems :as systems]
+            [org.replikativ.spindel.v2.core :as v2]
             [dvergr.sandbox.ns.datahike :as ns-datahike]
             [dvergr.sandbox.ns.doc :as doc]))
 
@@ -21,7 +23,7 @@
   [sci-ctx]
   (let [;; resolved in the selected world at each use: a handle kept across a
         ;; fork reaches the fork's mailbox, never the parent's
-        mailbox-conn #(some-> (ygg/system "mail") :conn)
+        mailbox-conn #(some-> (v2/current-world) (systems/system "mail") :conn)
         handle (fn [] (when (mailbox-conn) (ns-datahike/world-connection mailbox-conn)))]
     (sci/add-namespace! sci-ctx 'dvergr.mail
                         (doc/with-docs

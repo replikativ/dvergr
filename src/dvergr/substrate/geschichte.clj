@@ -18,8 +18,7 @@
             [geschichte.repo :as repo]
             [geschichte.query :as query]
             [muschel.fs.geschichte :as mgeschichte]
-            [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.yggdrasil :as ygg]
+            [dvergr.substrate.systems :as systems]
             [org.replikativ.spindel.v2.core :as v2]
             [taoensso.telemere :as tel]
             [yggdrasil.adapters.geschichte :as gy]
@@ -280,67 +279,65 @@
 
 (def ^:private selection-path [:dvergr :workspace :selected-system])
 
-(defn- selection-state []
-  (let [state (some-> (v2/current-world) (v2/get-in-world (pop selection-path)))]
+(defn- selection-state [w]
+  (let [state (v2/get-in-world (systems/require-world! w "workspace selection") (pop selection-path))]
     (when-not (or (nil? state) (map? state))
       (throw (ex-info "Workspace selection state is malformed"
                       {:type ::invalid-workspace-selection})))
     state))
 
 (defn workspace-selected?
-  "Whether the current world has an explicit selection marker. Presence matters:
+  "Whether world `w` has an explicit selection marker. Presence matters:
    a corrupt nil/invalid selected id must never enable legacy fallback."
-  []
-  (contains? (selection-state) (peek selection-path)))
+  [w]
+  (contains? (selection-state w) (peek selection-path)))
 
 (defn selected-system-id
-  "The explicit logical workspace selection in the current world (world
-   state), or nil when no host selection was made. Portable data only: forks inherit
+  "The explicit logical workspace selection in world `w` (world state), or
+   nil when no host selection was made. Portable data only: forks inherit
    the identity, not a parent connection or filesystem handle."
-  []
-  (get (selection-state) (peek selection-path)))
+  [w]
+  (get (selection-state w) (peek selection-path)))
 
-(defn- selected-system! [id]
+(defn- selected-system! [w id]
   (when-not (and (string? id) (<= 1 (count id) 4096) (not (str/blank? id)))
     (throw (ex-info "Workspace selection requires an exact logical system id"
                     {:type ::invalid-workspace-selection})))
-  (let [matches (filterv #(= id (str (p/system-id %)))
-                         (vals (ygg/registered-systems)))]
-    (when-not (and (= 1 (count matches))
-                   (= :geschichte (p/system-type (first matches))))
+  (let [system (systems/system w id)]
+    (when-not (and system (= id (str (p/system-id system)))
+                   (= :geschichte (p/system-type system)))
       (throw (ex-info "Selected Geschichte workspace is missing or ambiguous"
                       {:type ::selected-workspace-unavailable :system/id id})))
-    (first matches)))
+    system))
 
 (defn select-workspace!
-  "HOST API: select one registered Geschichte system by its exact string id
-   in the bound Spindel context. This is resolution, NOT authorization. It
-   neither changes registry ownership nor returns a connection/capability.
-   The selection is fork-local computation state and follows async work that
-   binds that context. Missing selections never fall back to another repo.
-   Validation is a snapshot, not a lease against concurrent unregistration."
-  [id]
-  (selected-system! id)
-  (v2/assoc-in-world! (or (v2/current-world)
-                          (throw (ex-info "Workspace selection needs a world" {:type ::no-world})))
-                      selection-path id))
+  "HOST API: select one registered Geschichte system of world `w` by its
+   exact string id. This is resolution, NOT authorization. It neither
+   changes registry ownership nor returns a connection/capability. The
+   selection is world state, so a fork inherits it. Missing selections
+   never fall back to another repo. Validation is a snapshot, not a lease
+   against concurrent unregistration."
+  [w id]
+  (selected-system! w id)
+  (v2/assoc-in-world! w selection-path id))
 
 (defn current-system
-  "The selected Geschichte system in the bound Spindel context. An explicit
-   host selection must resolve exactly, including after a fork; unavailable
-   selections throw. Only unselected legacy callers use the room-prefix/first
-   registered fallback."
-  []
-  (let [selection (selection-state)]
+  "The selected Geschichte system of world `w`. An explicit host selection
+   must resolve exactly, including after a fork; unavailable selections
+   throw. Only unselected legacy callers use the room-prefix/first
+   registered fallback (among the world's `:repo` systems, resolving only
+   the one chosen)."
+  [w]
+  (let [selection (selection-state w)]
     (if (contains? selection (peek selection-path))
-      (selected-system! (get selection (peek selection-path)))
-      (let [systems (->> (ygg/registered-systems)
-                         vals
-                         (filter #(= :geschichte (p/system-type %))))]
-        (or (first (filter #(some-> (p/system-id %) str
-                                    (str/starts-with? "room-repo-"))
-                           systems))
-            (first systems))))))
+      (selected-system! w (get selection (peek selection-path)))
+      (let [repos (sort (keep (fn [[sid meta]] (when (= :repo (:type meta)) sid))
+                              (systems/metas w)))
+            sid (or (first (filter #(str/starts-with? (str %) "room-repo-") repos))
+                    (first repos))
+            system (when sid (systems/system w sid))]
+        (when (and system (= :geschichte (p/system-type system)))
+          system)))))
 
 ;; Small named accessors keep dvergr.system.rooms independent of Geschichte's
 ;; record fields while it resolves a specific attached repository by system id.
@@ -348,8 +345,8 @@
 (def gy-workspace-id gy/workspace-id)
 
 (defn- workspace-descriptor
-  ([system] (workspace-descriptor system (gy/connection system)))
-  ([system conn]
+  ([w system] (workspace-descriptor w system (gy/connection system)))
+  ([w system conn]
    (when-not (instance? clojure.lang.IDeref conn)
      (throw (ex-info "Geschichte workspace has no active connection"
                      {:type ::workspace-unavailable})))
@@ -364,6 +361,7 @@
        (throw (ex-info "Geschichte workspace is not initialized"
                        {:type ::workspace-unavailable})))
      {:system system
+      :world w
       :conn conn
       :id [(:store physical) branch]
       ::physical-target physical
@@ -371,12 +369,15 @@
 
 (defn workspace-for-system!
   "HOST API: resolve this exact registered Geschichte SystemIdentity object in
-   the bound context, independently of ambient selection. Its logical id and
+   world `w`, independently of its selection. Its logical id and
    connection must be unique; aliases cannot select another system's policy.
    A parent/facade/replacement object is not the registered capability.
    The descriptor freezes repository/store/branch/ref identity, not HEAD.
-   Resolution is a snapshot, NOT authorization or a registration lifetime lease."
-  [system]
+   Resolution is a snapshot, NOT authorization or a registration lifetime lease.
+   The descriptor names `w` (`:world`), where `assert-workspace-current!`
+   revalidates it."
+  [w system]
+  (systems/require-world! w "workspace-for-system!")
   (when-not (and (satisfies? p/SystemIdentity system)
                  (string? (p/system-id system))
                  (not (str/blank? (p/system-id system)))
@@ -384,7 +385,7 @@
     (throw (ex-info "Expected a registered Geschichte SystemIdentity object"
                     {:type ::invalid-workspace-system})))
   (let [id (p/system-id system)
-        registered (vec (vals (ygg/registered-systems)))
+        registered (vec (vals (systems/registered w)))
         matches (filterv #(and (satisfies? p/SystemIdentity %)
                                (= id (p/system-id %)))
                          registered)]
@@ -403,18 +404,19 @@
                                     registered)))
         (throw (ex-info "Geschichte connection has ambiguous registered system ownership"
                         {:type ::workspace-unavailable :system/id id})))
-      (workspace-descriptor system conn))))
+      (workspace-descriptor w system conn))))
 
 (defn assert-workspace-current!
-  "HOST API: revalidate a retained descriptor's exact registered system,
-   connection, canonical filesystem configuration and frozen physical target.
+  "HOST API: revalidate a retained descriptor's exact registered system (in
+   the world the descriptor names, `:world`), connection, canonical
+   filesystem configuration and frozen physical target.
    Returns the ORIGINAL descriptor. Does not change selection or admit writes;
    callers retain their existing effect/permission gates and physical lock."
   [workspace]
-  (when-not (and (map? workspace) (map? (:repository workspace)))
-    (throw (ex-info "Expected a host workspace descriptor"
+  (when-not (and (map? workspace) (map? (:repository workspace)) (some? (:world workspace)))
+    (throw (ex-info "Expected a host workspace descriptor naming its world"
                     {:type ::invalid-workspace-descriptor})))
-  (let [current (workspace-for-system! (:system workspace))
+  (let [current (workspace-for-system! (:world workspace) (:system workspace))
         conn (:conn current)]
     (when-not (and (identical? conn (:conn workspace))
                    (identical? conn (get-in workspace [:repository :conn]))
@@ -427,32 +429,32 @@
     workspace))
 
 (defn current-workspace
-  "Virtual workspace descriptor for the bound context, or nil."
-  []
-  (some-> (current-system) workspace-descriptor))
+  "Virtual workspace descriptor of world `w`, or nil."
+  [w]
+  (some->> (current-system w) (workspace-descriptor w)))
 
 (defn optional-workspace
   "Compatibility boundary for legacy callers that have no workspace. Resolve
-   the current virtual workspace, or nil after an unselected resolution error.
-   An explicit marker before OR after a failed lookup makes the error fatal,
-   including a corrupt nil/invalid selection: never switch those callers to a
-   native or other-repository fallback."
-  []
-  (when (v2/current-world)
-    (let [selected? (workspace-selected?)]
+   world `w`'s virtual workspace, or nil after an unselected resolution error
+   (and nil when there is no world, `w` nil). An explicit marker before OR
+   after a failed lookup makes the error fatal, including a corrupt
+   nil/invalid selection: never switch those callers to a native or
+   other-repository fallback."
+  [w]
+  (when w
+    (let [selected? (workspace-selected? w)]
       (try
-        (current-workspace)
+        (current-workspace w)
         (catch Throwable e
-          (when (or selected? (workspace-selected?)) (throw e))
+          (when (or selected? (workspace-selected? w)) (throw e))
           nil)))))
 
 (defn filesystem
   "Create a Muschel MountFS rooted in a workspace descriptor. The returned
   filesystem is fully virtual and supports nested Geschichte worktree mounts."
-  ([] (some-> (current-workspace) filesystem))
-  ([{:keys [repository] :as workspace}]
-   (when workspace
-     (mgeschichte/make-root repository))))
+  [{:keys [repository] :as workspace}]
+  (when workspace
+    (mgeschichte/make-root repository)))
 
 (defonce ^:private workspace-locks (java.util.WeakHashMap.))
 
@@ -469,19 +471,18 @@
           lock))))
 
 (defn execute-git
-  "Execute Git-compatible argv against a virtual workspace, under its
-   `workspace-lock`."
-  ([argv] (execute-git (current-workspace) argv))
-  ([workspace argv]
-   (if-let [{:keys [conn]} workspace]
-     (locking (workspace-lock conn)
-       (command/execute {:conn conn :root "/" :config (atom {})
-                         :repo-relative #(let [path (str %)]
-                                           (if (contains? #{"." "/"} path)
-                                             ""
-                                             (str/replace path #"^/+" "")))}
-                        argv))
-     {:stdout "" :stderr "fatal: not a Geschichte repository\n" :exit 128})))
+  "Execute Git-compatible argv against a virtual workspace descriptor (nil:
+   not a repository), under its `workspace-lock`."
+  [workspace argv]
+  (if-let [{:keys [conn]} workspace]
+    (locking (workspace-lock conn)
+      (command/execute {:conn conn :root "/" :config (atom {})
+                        :repo-relative #(let [path (str %)]
+                                          (if (contains? #{"." "/"} path)
+                                            ""
+                                            (str/replace path #"^/+" "")))}
+                       argv))
+    {:stdout "" :stderr "fatal: not a Geschichte repository\n" :exit 128}))
 
 (def review-excluded-prefixes
   "Worktree prefixes kept OUT of fork/merge review.
@@ -511,20 +512,17 @@
   Excludes `review-excluded-prefixes` — media travels with the fork, it just
   does not show up as something to review."
   [fork-ctx]
+  ;; port step 5c: the parent comes from the layer's fork, not `:parent-ctx`
   (let [{fork-system :system explicit? :explicit?}
-        (binding [ec/*execution-context* fork-ctx]
-          {:system (current-system) :explicit? (workspace-selected?)})
+        {:system (current-system fork-ctx) :explicit? (workspace-selected? fork-ctx)}
         parent-system
         (when fork-system
           (if-let [parent (:parent-ctx fork-ctx)]
-            (binding [ec/*execution-context* parent]
-              (let [id (str (p/system-id fork-system))
-                    matches (filterv #(= id (str (p/system-id %)))
-                                     (vals (ygg/registered-systems)))]
-                ;; A legacy child-only workspace has an empty baseline. An
-                ;; explicitly selected workspace must have its exact parent
-                ;; counterpart, never the parent's differently selected repo.
-                (when (or explicit? (seq matches)) (selected-system! id))))
+            (let [id (str (p/system-id fork-system))]
+              ;; A legacy child-only workspace has an empty baseline. An
+              ;; explicitly selected workspace must have its exact parent
+              ;; counterpart, never the parent's differently selected repo.
+              (when (or explicit? (systems/has? parent id)) (selected-system! parent id)))
             (when explicit?
               (throw (ex-info "Selected workspace diff requires its parent context"
                               {:type ::selected-workspace-unavailable})))))]

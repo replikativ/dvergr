@@ -8,15 +8,13 @@
             [dvergr.system.db :as db]
             [dvergr.system.rooms :as rooms]
             [geschichte.repo :as repo]
-            [kontor.governance :as governance]
-            [org.replikativ.spindel.engine.context :as context]
-            [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.yggdrasil :as ygg]))
+            [dvergr.substrate.systems :as systems]
+            [kontor.governance :as governance]))
 
 (defn- fixture [f]
   (let [cfg (fn [] {:store {:backend :memory :id (random-uuid)} :schema-flexibility :write
                     :crypto-hash? true :keep-history? false :attribute-refs? false})
-        msgs-cfg (cfg) repo-cfg (cfg) root (context/create-execution-context)
+        msgs-cfg (cfg) repo-cfg (cfg) worlds (atom [])
         room-id (random-uuid) slug (str "profile-" room-id) chat-id (rooms/msgs-chat-id slug)
         repo-id (random-uuid) msgs-id (random-uuid)
         control (atom (d/db-with (value-db/empty-db db/schema {:schema-flexibility :write})
@@ -38,21 +36,22 @@
                                                     :system/repository-profile :fixture/knowledge}}
                                           {:system {:system/id msgs-id :system/type :msgs :system/scope "/fixture/msgs"}}])
            #'rooms/msgs-cfg (constantly msgs-cfg)
-           #'g/repository-config (constantly repo-cfg)}
-          #(binding [ec/*execution-context* root]
-             (f {:room-id room-id :msgs msgs :repository repository :root root})))
+           #'g/repository-config (constantly repo-cfg)
+           ;; the room worlds hydration makes, to see what they hold
+           #'rooms/fork-room-ctx (let [make @#'rooms/fork-room-ctx]
+                                   (fn [] (let [w (make)] (swap! worlds conj w) w)))}
+          #(f {:room-id room-id :msgs msgs :repository repository :worlds worlds}))
         (finally
           (governance/ungovern! msgs)
-          (binding [ec/*execution-context* root] (rooms/release-room-stores!))
+          (rooms/release-room-stores!)
           (d/release msgs)
           (d/release repository)
           (d/delete-database msgs-cfg)
-          (d/delete-database repo-cfg)
-          (context/close-context! root))))))
+          (d/delete-database repo-cfg))))))
 
 (deftest profiled-hydration-prepares-real-adapters-before-publication
   (fixture
-   (fn [{:keys [room-id msgs repository]}]
+   (fn [{:keys [room-id msgs repository worlds]}]
      ;; Working agent ChatContexts share this store; their chat IDs are not
      ;; additional canonical Room markers and must survive cold hydration.
      (d/transact msgs (mapv (fn [_] {:chat/id (random-uuid) :chat/title "Agent context"}) (range 3)))
@@ -61,14 +60,17 @@
                   :abort-create! (fn [& _] (throw (AssertionError. "Hydration cannot delete")))
                   :prepare-open! (fn [conn _]
                                    (is (identical? repository conn))
-                                   (is (empty? (ygg/registered-systems)))
+                                   (is (= [true] (mapv #(empty? (systems/metas %)) @worlds))
+                                       "nothing is registered before every adapter is prepared")
                                    (is (some? (tx-preds/tx-pred-for (get-in @msgs [:config :store :id]))))
                                    (swap! opens inc))}]
        (rooms/hydrate-rooms! {:repository-profiles {:fixture/knowledge hooks}})
        (let [ctx (rooms/room-ctx-for room-id)]
          (is (some? ctx))
-         (binding [ec/*execution-context* ctx]
-           (is (= #{"room-repo-repo" "room-msgs-msgs"} (set (keys (ygg/registered-systems))))))
+         (is (= #{"room-repo-repo" "room-msgs-msgs"} (set (keys (systems/metas ctx)))))
+         (is (= {"room-repo-repo" {:type :repo :merge-rank 0} "room-msgs-msgs" {:type :msgs :merge-rank 2}}
+                (systems/metas ctx))
+             "registered with their type and merge rank")
          (rooms/hydrate-rooms! {:repository-profiles {}})
          (is (identical? ctx (rooms/room-ctx-for room-id)))
          (is (= 1 @opens)))))))

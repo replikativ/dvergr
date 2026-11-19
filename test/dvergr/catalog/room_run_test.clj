@@ -229,8 +229,7 @@
                                                 (throw (ex-info "listing failed" {}))
                                                 (list-dir fs path)))]
             (is (thrown-with-msg? Exception #"listing failed"
-                                  (binding [org.replikativ.spindel.engine.core/*execution-context* (:ctx r)]
-                                    (room-wf/bundle-files r "sums"))))))))))
+                                  (room-wf/bundle-files r "sums")))))))))
 
 (def ^:private fake-claude
   ;; `claude -p` as far as a room workflow sees it: it launches the MCP relay

@@ -16,8 +16,7 @@
             [dvergr.system.home :as home]
             [dvergr.substrate.paths :as paths]
             [dvergr.system.db :as sdb]
-            [dvergr.system.rooms :as srooms]
-            [org.replikativ.spindel.engine.core :as ec])
+            [dvergr.system.rooms :as srooms])
   (:import [java.nio.file Files LinkOption Path StandardCopyOption]
            [java.io File]
            [java.security MessageDigest]))
@@ -47,15 +46,13 @@
                (apply str (map #(format "%02x" %) (.digest md (Files/readAllBytes (.toPath f))))))]))))
 
 (defn- note! [room text]
-  (binding [ec/*execution-context* (:ctx room)]
-    (dh/transact (srooms/msgs-conn-for-slug "moved")
-                 [{:tool-call/id (random-uuid) :tool-call/name text
-                   :tool-call/status :completed :tool-call/started-at (java.util.Date.)}])))
+  (dh/transact (srooms/msgs-conn-for-slug (:ctx room) "moved")
+               [{:tool-call/id (random-uuid) :tool-call/name text
+                 :tool-call/status :completed :tool-call/started-at (java.util.Date.)}]))
 
 (defn- notes [room]
-  (binding [ec/*execution-context* (:ctx room)]
-    (set (dh/q '[:find [?n ...] :where [?e :tool-call/name ?n]]
-               @(srooms/msgs-conn-for-slug "moved")))))
+  (set (dh/q '[:find [?n ...] :where [?e :tool-call/name ?n]]
+             @(srooms/msgs-conn-for-slug (:ctx room) "moved"))))
 
 (defn- start-room-home!
   "Create home `dir` with room \"moved\" holding one note; stopped afterwards."

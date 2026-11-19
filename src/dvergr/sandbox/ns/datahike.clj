@@ -283,8 +283,7 @@
    room's grant on the database permits `:write` and it is not the room's
    messages store; otherwise it reads and refuses every write."
   [room-id-fn ctx-fn nm]
-  (let [lookup #(binding [ec/*execution-context* (ctx-fn)]
-                  (srooms/room-database-by-name (room-id-fn) nm))]
+  (let [lookup #(srooms/room-database-by-name (ctx-fn) (room-id-fn) nm)]
     (world-connection
      #(or (:conn (lookup))
           (throw (ex-info (str "No database named " (pr-str (name nm)) " in this room")
@@ -815,7 +814,7 @@
                                             (assert-no-code-attrs! @conn itx)
                                             (untrusted #(d/transact conn itx)))))
                                       cfg))
-                       room-id    (do (srooms/create-room-db! room-id nm
+                       room-id    (do (srooms/create-room-db! (selected-ctx) room-id nm
                                                              ;; honour datahike's own default (:write) — don't
                                                              ;; silently downgrade to :read. Explicit :read in cfg
                                                              ;; still wins (schema-free append-only scratch).
@@ -841,7 +840,7 @@
             (fn [] (let [nm (cfg-name cfg)]
                      (boolean (or (get (ephemeral-map) nm)
                                   (when-let [room-id (current-room-id)]
-                                    (srooms/room-conn-by-name room-id nm))))))))
+                                    (srooms/room-conn-by-name (selected-ctx) room-id nm))))))))
          'delete-database
          (fn [cfg]
            (in-ctx
@@ -856,7 +855,7 @@
                          (swap-ephemeral! dissoc nm)
                          true)
                        (boolean (when-let [room-id (current-room-id)]
-                                  (srooms/delete-room-db! room-id nm))))))))}
+                                  (srooms/delete-room-db! (selected-ctx) room-id nm))))))))}
         ;; writes and lifecycle are effects (dvergr.effects); queries read an
         ;; immutable value of a database and are not
         ;; a transaction's size, what a quota counts: its printed form

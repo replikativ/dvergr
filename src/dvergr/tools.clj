@@ -171,9 +171,16 @@
 ;; role lattice. A "role" is therefore just a reusable tool-set you name in agent
 ;; config (plain data), should you want one.
 
-(defn- resolve-default-workspace []
+(defn- options-world
+  "The world tool calls of `options` act in: their `:execution-ctx`, else
+   their `:room`'s, as `runtime-ctx/selected-world` refines it; nil without
+   either (no workspace is resolved then)."
+  [{:keys [execution-ctx room]}]
+  (some-> (or execution-ctx (:ctx room)) runtime-ctx/selected-world))
+
+(defn- resolve-default-workspace [w]
   (when-let [workspace ((requiring-resolve
-                         'dvergr.substrate.geschichte/optional-workspace))]
+                         'dvergr.substrate.geschichte/optional-workspace) w)]
     {:workspace workspace
      :filesystem ((requiring-resolve 'dvergr.substrate.geschichte/filesystem)
                   workspace)}))
@@ -181,18 +188,18 @@
 (defn- resolve-default-cwd
   "Working directory for tool calls when none is supplied. Priority:
 
-     1. \"/\" of the room's Geschichte workspace (`geschichte/current-workspace`
-        in the bound execution context; in a fork, the fork's branch), so
+     1. \"/\" of the Geschichte workspace of world `w`
+        (`geschichte/current-workspace`; in a fork, the fork's branch), so
         per-fork tool calls are anchored to it.
-     2. a registered native git system's working path, if any.
+     2. a registered native git system's working path in `w`, if any.
      3. the isolated `.dvergr/workspace` clone (`git/safe-workspace-root`),
         never the host JVM cwd.
 
-   Failures (no ctx bound, no workspace) fall through silently."
-  []
-  (or (when (resolve-default-workspace) "/")
+   Failures (no world, no workspace) fall through silently."
+  [w]
+  (or (when (resolve-default-workspace w) "/")
       (try
-        ((requiring-resolve 'dvergr.substrate.git/current-worktree-path))
+        (when w ((requiring-resolve 'dvergr.substrate.git/current-worktree-path) w))
         (catch Throwable _ nil))
       ;; no git system in scope → the isolated .dvergr/workspace clone, NEVER the
       ;; host cwd (the dvergr source tree). See safe-workspace-root / security audit.
@@ -203,9 +210,9 @@
 
    Options:
    - :cwd           - Working directory. If omitted: \"/\" of the given
-                      :filesystem, or of the bound context's Geschichte
-                      workspace (a fork's branch in a fork), else
-                      `resolve-default-cwd`.
+                      :filesystem, or of the Geschichte workspace of the
+                      world of `:execution-ctx` (else `:room`'s; a fork's
+                      branch in a fork), else `resolve-default-cwd`.
    - :sci-ctx       - SCI context for sandboxed eval
    - :db-conn       - Datahike connection for queries
    - :chat-ctx      - ChatContext for budget tracking
@@ -221,10 +228,11 @@
    - :agent-program-ceiling - attenuated child-program/effect authority"
   [{:keys [cwd workspace filesystem sci-ctx db-conn chat-ctx tools isolation
            eval-ns execution-ctx] :as options}]
-  (let [virtual (when-not (or workspace filesystem)
-                  (resolve-default-workspace))]
+  (let [w (options-world options)
+        virtual (when-not (or workspace filesystem)
+                  (resolve-default-workspace w))]
     (merge options
-           {:cwd (or cwd (when (or filesystem virtual) "/") (resolve-default-cwd))
+           {:cwd (or cwd (when (or filesystem virtual) "/") (resolve-default-cwd w))
             :workspace (or workspace (:workspace virtual))
             :filesystem (or filesystem (:filesystem virtual))
             :sci-ctx sci-ctx
@@ -451,7 +459,8 @@
        (effects/perform! (effect-boundary ctx)
                          {:effect :fs/write :resource {:path (str path)
                                                        :system-id (or (:system-id ctx)
-                                                                      (srooms/connection-system-id (get-in ctx [:workspace :conn])))}
+                                                                      (srooms/connection-system-id (get-in ctx [:workspace :world])
+                                                                                                   (get-in ctx [:workspace :conn])))}
                         ;; bytes are digested as they are (a byte array prints by identity)
                           :result-of (constantly (if (bytes? content)
                                                    (String. ^bytes content "ISO-8859-1")
@@ -522,7 +531,8 @@
    (effects/perform! (effect-boundary ctx)
                      {:effect :fs/delete :resource {:path (str path)
                                                     :system-id (or (:system-id ctx)
-                                                                   (srooms/connection-system-id (get-in ctx [:workspace :conn])))}}
+                                                                   (srooms/connection-system-id (get-in ctx [:workspace :world])
+                                                                                                (get-in ctx [:workspace :conn])))}}
                      #(let [resolved (tool-path ctx path)]
                         (cond
                           (contains? opts :expect)
@@ -545,11 +555,13 @@
                             (fs/delete resolved)
                             resolved))))))
 
+(declare tool-world)
+
 (defn- transact!
   "Transact `tx-data` into `conn` for a tool, through the effect boundary (a
    `:db/transact`, as a sandbox `datahike.api/transact` is)."
   [ctx conn tx-data]
-  (let [system-id (srooms/connection-system-id conn)
+  (let [system-id (srooms/connection-system-id (tool-world ctx) conn)
         effect (cond-> (effects/transact-effect tx-data)
                  system-id (assoc-in [:resource :system-id] system-id))]
     (effects/perform! (effect-boundary ctx) effect #(d/transact conn tx-data))))
@@ -646,6 +658,16 @@
                                  (when ec {:world #(effects/world-handlers (world))
                                            :world-sink #(effects/world-sink (world))})))))
 
+(defn- tool-room [ctx] (or (:room ctx) (:control-room ctx) (:authz-room ctx)))
+
+(defn- tool-world
+  "The world the tool context `ctx` acts in (its room's, else its
+   `:execution-ctx`, else its chat's owner), as `runtime-ctx/selected-world`
+   refines it; nil without one."
+  [ctx]
+  (some-> (or (:ctx (tool-room ctx)) (:execution-ctx ctx) (get-in ctx [:chat-ctx :spindel-ctx]))
+          runtime-ctx/selected-world))
+
 (defn effect-boundary
   "The boundary for effects performed on behalf of the tool context `ctx`:
    its `:effect-boundary` when the caller set one, else its chat's."
@@ -653,16 +675,14 @@
   (let [boundary (or (:effect-boundary ctx) (tool-boundary ctx))]
     (fn []
       (let [b (when boundary (boundary))
-            room (or (:room ctx) (:control-room ctx) (:authz-room ctx))
-            world (or (:ctx room) (:execution-ctx ctx) (get-in ctx [:chat-ctx :spindel-ctx]))]
+            room (tool-room ctx)]
         (update b :handlers (fnil conj [])
                 (fn [effect next]
-                  (let [reason (when world
-                                 (binding [rtc/*execution-context* (runtime-ctx/selected-world world)]
-                                   (if room
-                                     (srooms/room-effect-write-refusal room effect)
-                                     (srooms/effect-write-refusal
-                                      (or (:room-id ctx) (get-in ctx [:chat-ctx :room-id])) effect))))]
+                  (let [reason (when-let [w (tool-world ctx)]
+                                 (if room
+                                   (srooms/room-effect-write-refusal w room effect)
+                                   (srooms/effect-write-refusal
+                                    w (or (:room-id ctx) (get-in ctx [:chat-ctx :room-id])) effect)))]
                     (if reason
                       (effects/deny! effect :trunk-write-policy reason)
                       (next effect)))))))))

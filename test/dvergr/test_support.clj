@@ -2,6 +2,7 @@
   "Shared by tests."
   (:require [clojure.test :as t]
             [dvergr.runtime.ctx :as rctx]
+            [dvergr.substrate.systems :as systems]
             [org.replikativ.spindel.v2.core :as v2]))
 
 (defn skip!
@@ -42,3 +43,22 @@
   (let [{:keys [stuck] :as result} ((requiring-resolve 'dvergr.discourse/close-registered-rooms!))]
     (t/is (empty? stuck) "every registered room closed")
     result))
+
+(defn system-map-redefs
+  "`with-redefs-fn` bindings that make the systems of world `w` the map in
+   the atom `registry` ({sid system}): every `dvergr.substrate.systems`
+   resolution must name `w` (the running test fails otherwise).
+   `:register`/`:unregister` replace what registering/unregistering does
+   (default: assoc/dissoc in `registry`); they get the world's arguments."
+  [w registry & {:keys [register unregister]}]
+  (let [world! (fn [x] (t/is (identical? w x) "resolution names the Room's world") x)]
+    {#'systems/registered (fn [x & _] (world! x) @registry)
+     #'systems/metas (fn [x] (world! x) (update-vals @registry (constantly {})))
+     #'systems/system (fn [x id] (world! x) (get @registry id))
+     #'systems/has? (fn [x id] (world! x) (contains? @registry id))
+     #'systems/register! (or register
+                             (fn [x system & _] (world! x)
+                               (swap! registry assoc (:id system) system)
+                               (:id system)))
+     #'systems/unregister! (or unregister
+                               (fn [x id] (world! x) (swap! registry dissoc id) true))}))

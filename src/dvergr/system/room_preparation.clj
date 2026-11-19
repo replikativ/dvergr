@@ -7,10 +7,15 @@
             [datahike.connector :as connector]
             [dvergr.room.registry :as registry]
             [dvergr.runtime.ctx :as rctx]
-            [org.replikativ.spindel.engine.core :as ec]
+            [dvergr.substrate.systems :as systems]
             [org.replikativ.spindel.v2.core :as v2]
-            [org.replikativ.spindel.yggdrasil :as ygg]
             [yggdrasil.protocols :as p]))
+
+(defn- spec-keys? [spec]
+  (and (map? spec)
+       (let [ks (set (keys spec))]
+         (or (= #{:id :acquire! :prepare!} ks) (= #{:id :type :acquire! :prepare!} ks)))
+       (or (nil? (:type spec)) (keyword? (:type spec)))))
 
 (def ^:private owner-token (Object.))
 
@@ -67,21 +72,22 @@
    Caller serializes attachment with lifecycle changes. current! rechecks the
    canonical context and current registry grant without acquiring native state.
    Existing adapters are never replaced or torn down. A started registration
-   may already be observable, so uncertainty retains ownership, not rollback."
-  [ctx {:keys [id acquire! prepare!] :as spec} current!]
+   may already be observable, so uncertainty retains ownership, not rollback.
+   `spec` may name the system's `:type` (registration metadata,
+   `dvergr.substrate.systems`)."
+  [ctx {:keys [id type acquire! prepare!] :as spec} current!]
   (when (v2/active-run) (refuse! :requires-host-thread))
-  (when-not (and ctx (rctx/world-token ctx) (map? spec)
-                 (= #{:id :acquire! :prepare!} (set (keys spec)))
+  (when-not (and ctx (rctx/world-token ctx) (spec-keys? spec)
                  (string? id) (not (str/blank? id)) (<= (count id) 256)
                  (every? fn? [acquire! prepare! current!]))
     (refuse! :invalid-host-specs))
-  (binding [ec/*execution-context* ctx]
+  (do
     (current!)
-    (let [baseline (ygg/registered-systems)
+    (let [baseline (systems/registered ctx)
           _ (when (contains? baseline id) (refuse! :registration-id-occupied))
           state (atom {:ctx ctx :phase :acquiring :conn nil :system nil})]
       (letfn [(baseline-intact? []
-                (let [actual (ygg/registered-systems)]
+                (let [actual (systems/registered ctx)]
                   (and (= (set (keys baseline)) (set (keys actual)))
                        (every? (fn [[key system]] (identical? system (get actual key))) baseline))))
               (audit! []
@@ -97,10 +103,9 @@
                 (swap! state assoc :phase :released)
                 true)
               (recover-owner! []
-                (binding [ec/*execution-context* ctx]
-                  (try (cleanup!)
-                       (catch Throwable error
-                         (throw (retained-error state recover-owner! error nil))))))]
+                (try (cleanup!)
+                     (catch Throwable error
+                       (throw (retained-error state recover-owner! error nil)))))]
         (try
           (let [conn (acquire!)]
             ;; Retain the result before validation/preparation. Even an invalid
@@ -116,8 +121,8 @@
               (current!)
               (audit!)
               (swap! state assoc :phase :registering)
-              (ygg/register! system)
-              (let [actual (ygg/registered-systems)]
+              (systems/register! ctx system type)
+              (let [actual (systems/registered ctx)]
                 (when-not (and (identical? system (get actual id))
                                (= (conj (set (keys baseline)) id) (set (keys actual)))
                                (every? (fn [[key previous]] (identical? previous (get actual key))) baseline))
@@ -142,13 +147,13 @@
   (when (v2/active-run) (refuse! :requires-host-thread))
   (when-not (and ctx (rctx/world-token ctx) (vector? specs) (<= 1 (count specs) 32) (fn? publish!)
                  (every? (fn [spec]
-                           (and (map? spec) (= #{:id :acquire! :prepare!} (set (keys spec)))
+                           (and (spec-keys? spec)
                                 (string? (:id spec)) (not (str/blank? (:id spec))) (<= (count (:id spec)) 256)
                                 (fn? (:acquire! spec)) (fn? (:prepare! spec)))) specs)
                  (= (count specs) (count (set (map :id specs)))))
     (refuse! :invalid-host-specs))
-  (binding [ec/*execution-context* ctx]
-    (when (or (seq (ygg/registered-systems))
+  (do
+    (when (or (seq (systems/metas ctx))
               (some #(identical? ctx (:ctx %)) (registry/list-rooms)))
       (refuse! :context-already-published-or-populated))
     (let [state (atom {:phase :preparing :leases [] :registrations []})]
@@ -156,7 +161,7 @@
                 ;; Callbacks can mutate and THEN throw. Their return path is
                 ;; not evidence that the unpublished context remains private.
                 (try
-                  (let [actual (ygg/registered-systems)
+                  (let [actual (systems/registered ctx)
                         expected (into {} (keep (fn [{:keys [id system state]}]
                                                   (when (#{:registering :registered} state) [id system])))
                                        (:registrations @state))]
@@ -183,10 +188,10 @@
                     (doseq [index (reverse (range (count (:registrations @state))))
                             :let [{:keys [id system] registration-state :state} (get-in @state [:registrations index])]
                             :when (#{:registering :registered} registration-state)]
-                      (let [current (ygg/system id)]
+                      (let [current (systems/system ctx id)]
                         (when (and current (not (identical? current system))) (refuse! :registration-owner-changed))
                         (swap! state assoc-in [:registrations index :state] :unregistering)
-                        (ygg/unregister! id)
+                        (systems/unregister! ctx id)
                         (swap! state assoc-in [:registrations index :state] :unregistered)
                         (audit-ownership!)))
                     ;; Vector positions are acquisition identities: equal/identical
@@ -202,12 +207,11 @@
               (assert-unpublished! []
                 (audit-ownership!))
               (recover-owner! []
-                (binding [ec/*execution-context* ctx]
-                  (try (cleanup!)
-                       (catch Throwable error
-                         (throw (retained-error state recover-owner! error nil))))))]
+                (try (cleanup!)
+                     (catch Throwable error
+                       (throw (retained-error state recover-owner! error nil)))))]
         (try
-          (doseq [{:keys [id acquire! prepare!]} specs]
+          (doseq [{:keys [id type acquire! prepare!]} specs]
             (let [conn (acquire!)]
               (when-not (connector/connection? conn) (refuse! :acquire-did-not-return-connection))
               (swap! state update :leases conj {:conn conn :state :owned})
@@ -215,14 +219,14 @@
               (let [system (prepare! conn)]
                 (when-not (and (= id (p/system-id system)) (identical? conn (:conn system)))
                   (refuse! :prepared-system-mismatch))
-                (swap! state update :registrations conj {:id id :system system :state :prepared})
+                (swap! state update :registrations conj {:id id :type type :system system :state :prepared})
                 (assert-unpublished!))))
           (swap! state assoc :phase :registering)
           (doseq [index (range (count (:registrations @state)))
-                  :let [{:keys [id system]} (get-in @state [:registrations index])]]
-            (when (ygg/system id) (refuse! :registration-id-occupied))
+                  :let [{:keys [id type system]} (get-in @state [:registrations index])]]
+            (when (systems/has? ctx id) (refuse! :registration-id-occupied))
             (swap! state assoc-in [:registrations index :state] :registering)
-            (ygg/register! system)
+            (systems/register! ctx system type)
             (swap! state assoc-in [:registrations index :state] :registered)
             (audit-ownership!))
           (swap! state assoc :phase :publishing)
@@ -253,15 +257,16 @@
 
 (defn retire-published!
   "INTERNAL HOST: release the exact published acquisition journal after its
-   owning Room has quiesced. CURRENT! is the fixed native cache owner's fence,
-   not a caller's permission predicate. Uncertain releases remain held."
-  [owner current!]
+   owning Room has quiesced, in world `w`, the Room's (the world the owner
+   published into). CURRENT! is the fixed native cache owner's fence, not a
+   caller's permission predicate. Uncertain releases remain held."
+  [w owner current!]
   (when-not (and (instance? PublishedOwner owner) (fn? current!)
                  (not (v2/active-run)))
     (refuse! :invalid-retirement-owner))
   (let [ctx (.-ctx ^PublishedOwner owner)
         state (.-state ^PublishedOwner owner)]
-    (when-not (identical? ctx ec/*execution-context*) (refuse! :foreign-retirement-context))
+    (when-not (and (some? w) (identical? ctx w)) (refuse! :foreign-retirement-context))
     (locking state
       (current!)
       (when-not (#{:published :retiring :retired} (:phase @state))
@@ -271,7 +276,7 @@
       (when-not (= :retired (:phase @state))
         (letfn [(audit! []
                   (current!)
-                  (let [actual (ygg/registered-systems)
+                  (let [actual (systems/registered ctx)
                         expected (into {} (keep (fn [{:keys [id system state]}]
                                                   (when-not (= :unregistered state) [id system])))
                                        (:registrations @state))]
@@ -287,13 +292,13 @@
                   :let [{:keys [id system] registration-state :state} (get-in @state [:registrations index])]
                   :when (not= :unregistered registration-state)]
             (current!)
-            (let [actual (ygg/system id)]
+            (let [actual (systems/system ctx id)]
               (when (and actual (not (identical? actual system))) (refuse! :registration-owner-changed))
               ;; A prior lost unregister ACK is observed through native absence;
               ;; a still-present identical registration has not been removed.
               (swap! state assoc-in [:registrations index :state] :unregistering)
-              (when actual (ygg/unregister! id))
-              (when (ygg/system id) (refuse! :unregister-unconfirmed))
+              (when actual (systems/unregister! ctx id))
+              (when (systems/has? ctx id) (refuse! :unregister-unconfirmed))
               (swap! state assoc-in [:registrations index :state] :unregistered))
             (audit!))
           (doseq [index (reverse (range (count (:leases @state))))

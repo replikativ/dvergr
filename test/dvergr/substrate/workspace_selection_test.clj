@@ -17,14 +17,15 @@
             [geschichte.query :as query]
             [geschichte.repo :as repo]
             [muschel.fs :as fs]
-            [org.replikativ.spindel.core :as sp]
-            [org.replikativ.spindel.engine.context :as context]
-            [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.yggdrasil :as ygg]
+            [dvergr.runtime.ctx :as rctx]
+            [dvergr.substrate.systems :as systems]
+            [dvergr.test-support :as test-support]
+            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.v2.yggdrasil :as ygg]
             [yggdrasil.adapters.geschichte :as gy]
             [yggdrasil.protocols :as protocols]))
 
-(defn- register-repository! [id marker]
+(defn- register-repository! [w id marker]
   (let [cfg (assoc g/repository-options :store {:backend :memory :id (random-uuid)})]
     (d/create-database cfg)
     (let [conn (d/connect cfg)]
@@ -34,219 +35,165 @@
         (repo/write! conn "out/selected.txt" (.getBytes "unchanged parent" "UTF-8"))
         (repo/stage-all! conn)
         (repo/commit! conn {:message "Seed workspace identity"})
-        (ygg/register! (gy/create conn {:system-name id}))
+        (systems/register! w (gy/create conn {:system-name id}) :repo)
         conn
         (catch Throwable e (d/release conn) (throw e))))))
 
 (defn- with-workspaces [ids f]
-  (let [ctx (sp/create-execution-context) opened (atom [])]
-    (try
-      (binding [ec/*execution-context* ctx]
+  (test-support/with-room-world [w]
+    (let [opened (atom [])]
+      (try
         (doseq [id ids]
-          (swap! opened conj [id (register-repository! id id)]))
-        (f ctx (into {} @opened)))
-      (finally
-        (binding [ec/*execution-context* ctx]
-          (doseq [[id _] @opened] (ygg/unregister! id)))
-        (doseq [[_ conn] @opened] (d/release conn))
-        (context/stop-context! ctx)))))
+          (swap! opened conj [id (register-repository! w id id)]))
+        (f w (into {} @opened))
+        (finally
+          (doseq [[id _] @opened] (systems/unregister! w id))
+          (doseq [[_ conn] @opened] (d/release conn)))))))
 
-(defn- current-id [] (some-> (g/current-system) protocols/system-id str))
+(defn- current-id [w] (some-> (g/current-system w) protocols/system-id str))
 
-(defn- corrupt-selection! [value]
-  ;; A nil LEAF update means deletion in Spindel. Corrupt the containing map
-  ;; instead, so even nil is genuinely present and cannot enable fallback.
-  (ec/swap-state! (pop @#'g/selection-path) #(assoc % (peek @#'g/selection-path) value))
-  (is (contains? (ec/get-state (pop @#'g/selection-path)) (peek @#'g/selection-path))))
+(defn- corrupt-selection! [w value]
+  ;; Corrupt the containing map, so even nil is genuinely present and cannot
+  ;; enable fallback.
+  (v2/update-in-world! w (pop @#'g/selection-path) #(assoc % (peek @#'g/selection-path) value))
+  (is (contains? (v2/get-in-world w (pop @#'g/selection-path)) (peek @#'g/selection-path))))
+
+(deftest every-resolution-refuses-a-missing-world
+  ;; P6: the world is the first argument; nil is refused, never replaced by
+  ;; an ambient world
+  (with-workspaces ["room-repo-owned"]
+    (fn [w _]
+      (binding [v2/*world* w]
+        (doseq [f [#(g/current-system nil) #(g/current-workspace nil) #(g/selected-system-id nil)
+                   #(g/workspace-selected? nil) #(g/select-workspace! nil "room-repo-owned")]]
+          (is (= ::systems/no-world (:type (ex-data (try (f) nil (catch Throwable t t)))))))
+        (is (nil? (g/selected-system-id w)) "nothing was selected through the ambient world")))))
 
 (deftest exact-selection-is-independent-of-registration-order-or-hashmap-order
   (doseq [ids [["room-repo-attached" "room-repo-owned"]
                ["room-repo-owned" "room-repo-attached"]
                (mapv #(str "room-repo-" %) (range 12))]]
     (with-workspaces ids
-      (fn [_ _]
-        (is (nil? (g/selected-system-id)))
-        (is (some? (g/current-system)) "unselected callers retain legacy resolution")
+      (fn [w _]
+        (is (nil? (g/selected-system-id w)))
+        (is (some? (g/current-system w)) "unselected callers retain legacy resolution")
         (let [selected (last ids)]
-          (is (= selected (g/select-workspace! selected)))
-          (is (= selected (g/selected-system-id) (current-id)))
-          (is (= selected (fs/read-file (g/filesystem) "/identity.txt"))))))))
+          (g/select-workspace! w selected)
+          (is (= selected (g/selected-system-id w) (current-id w)))
+          (is (= selected (fs/read-file (g/filesystem (g/current-workspace w)) "/identity.txt"))))))))
 
 (deftest invalid-or-missing-selection-never-replaces-a-valid-one
   (with-workspaces ["room-repo-attached" "room-repo-owned"]
-    (fn [_ _]
-      (g/select-workspace! "room-repo-owned")
+    (fn [w _]
+      (g/select-workspace! w "room-repo-owned")
       (doseq [id [nil :room-repo-owned "" " " (apply str (repeat 4097 "x")) "absent"]]
-        (is (thrown? clojure.lang.ExceptionInfo (g/select-workspace! id)))
-        (is (= "room-repo-owned" (current-id)))))))
+        (is (thrown? clojure.lang.ExceptionInfo (g/select-workspace! w id)))
+        (is (= "room-repo-owned" (current-id w)))))))
 
 (deftest removal-of-selected-system-fails-closed-instead-of-falling-back
   (with-workspaces ["room-repo-attached" "room-repo-owned"]
-    (fn [_ _]
-      (g/select-workspace! "room-repo-owned")
-      (ygg/unregister! "room-repo-owned")
-      (is (= "room-repo-owned" (g/selected-system-id)))
-      (is (thrown? clojure.lang.ExceptionInfo (g/current-system)))
-      (is (thrown? clojure.lang.ExceptionInfo (g/current-workspace))))))
+    (fn [w _]
+      (g/select-workspace! w "room-repo-owned")
+      (systems/unregister! w "room-repo-owned")
+      (is (= "room-repo-owned" (g/selected-system-id w)))
+      (is (thrown? clojure.lang.ExceptionInfo (g/current-system w)))
+      (is (thrown? clojure.lang.ExceptionInfo (g/current-workspace w))))))
 
-(deftest alias-ambiguity-and-a-non-geschichte-selection-are-not-fallback-cases
+(deftest a-non-geschichte-selection-is-not-a-fallback-case
   (with-workspaces ["room-repo-owned"]
-    (fn [_ _]
-      (let [system (g/current-system)]
-        (with-redefs [ygg/registered-systems (constantly {"one" system "two" system})]
-          (is (thrown? clojure.lang.ExceptionInfo (g/select-workspace! "room-repo-owned"))))
-        (with-redefs [ygg/registered-systems
-                      (constantly {"wrong-type" (reify protocols/SystemIdentity
-                                                  (system-id [_] "room-repo-owned")
-                                                  (system-type [_] :not-geschichte)
-                                                  (capabilities [_] {}))})]
-          (is (thrown? clojure.lang.ExceptionInfo (g/select-workspace! "room-repo-owned"))))
-        (is (nil? (g/selected-system-id)))))))
+    (fn [w _]
+      (with-redefs [systems/system (fn [_ _] (reify protocols/SystemIdentity
+                                               (system-id [_] "room-repo-owned")
+                                               (system-type [_] :not-geschichte)
+                                               (capabilities [_] {})))]
+        (is (thrown? clojure.lang.ExceptionInfo (g/select-workspace! w "room-repo-owned"))))
+      (is (nil? (g/selected-system-id w))))))
 
 (deftest a-corrupt-explicit-marker-is-not-an-unselected-workspace
   (with-workspaces ["room-repo-attached" "room-repo-owned"]
-    (fn [_ _]
+    (fn [w _]
       (doseq [value [nil false {} ""]]
-        (corrupt-selection! value)
-        (is (true? (g/workspace-selected?)))
-        (is (thrown? clojure.lang.ExceptionInfo (g/current-system)))))))
+        (corrupt-selection! w value)
+        (is (true? (g/workspace-selected? w)))
+        (is (thrown? clojure.lang.ExceptionInfo (g/current-system w)))))))
 
 (deftest selected-errors-cannot-become-native-fallbacks-in-tool-or-sandbox-consumers
   (with-workspaces ["room-repo-attached" "room-repo-owned"]
-    (fn [ctx _]
+    (fn [w _]
       (let [sci (sandbox/create-base-ctx)]
         (doseq [value [nil "missing"]]
-          (corrupt-selection! value)
-          (doseq [resolve-workspace [g/optional-workspace bash/default-workspace sandbox-workspace/workspace-root
-                                     #'tools/resolve-default-workspace
-                                     #(sandbox/setup-agent-namespaces! sci ctx)]]
+          (corrupt-selection! w value)
+          (doseq [resolve-workspace [#(g/optional-workspace w)
+                                     #(binding [v2/*world* w] (bash/default-workspace))
+                                     #(binding [v2/*world* w] (sandbox-workspace/workspace-root))
+                                     #(#'tools/resolve-default-workspace w)
+                                     #(sandbox/setup-agent-namespaces! sci w)]]
             (is (thrown? clojure.lang.ExceptionInfo (resolve-workspace)))))))))
 
 (deftest optional-resolution-preserves-only-the-unselected-legacy-fallback
   (with-workspaces ["room-repo-owned"]
-    (fn [_ _]
+    (fn [w _]
       (let [failure (ex-info "lookup failed" {})]
-        (with-redefs [g/current-workspace (fn [] (throw failure))
+        (with-redefs [g/current-workspace (fn [_] (throw failure))
                       git/safe-workspace-root (constantly "/isolated-legacy-test")]
-          (is (nil? (g/optional-workspace)))
-          (is (= "/isolated-legacy-test" (bash/default-workspace)))
-          (is (= "/isolated-legacy-test" (str (sandbox-workspace/workspace-root))))
-          (is (nil? (#'tools/resolve-default-workspace))))
-        (with-redefs [g/current-workspace (fn [] (g/select-workspace! "room-repo-owned") (throw failure))]
-          (is (identical? failure (try (g/optional-workspace) nil (catch Throwable e e)))))))))
+          (is (nil? (g/optional-workspace w)))
+          (binding [v2/*world* w]
+            (is (= "/isolated-legacy-test" (bash/default-workspace)))
+            (is (= "/isolated-legacy-test" (str (sandbox-workspace/workspace-root)))))
+          (is (nil? (#'tools/resolve-default-workspace w))))
+        (with-redefs [g/current-workspace (fn [w] (g/select-workspace! w "room-repo-owned") (throw failure))]
+          (is (identical? failure (try (g/optional-workspace w) nil (catch Throwable e e)))))))))
 
-(deftest unbound-legacy-consumers-retain-their-existing-native-fallback
-  (binding [ec/*execution-context* nil]
+(deftest worldless-legacy-consumers-retain-their-existing-native-fallback
+  (binding [v2/*world* nil]
     (with-redefs [git/safe-workspace-root (constantly "/isolated-unbound-test")]
-      (is (nil? (g/optional-workspace)))
+      (is (nil? (g/optional-workspace nil)))
       (is (= "/isolated-unbound-test" (bash/default-workspace)))
       (is (= "/isolated-unbound-test" (str (sandbox-workspace/workspace-root))))
-      (is (nil? (#'tools/resolve-default-workspace))))))
-
-(deftest inherited-selection-does-not-reacquire-a-parent-system-excluded-from-the-fork
-  (with-workspaces ["room-repo-attached" "room-repo-owned"]
-    (fn [_ _]
-      (g/select-workspace! "room-repo-owned")
-      (let [child (ygg/fork! {:systems #{"room-repo-attached"}})]
-        (try
-          (ygg/with-fork child
-            (is (= "room-repo-owned" (g/selected-system-id)))
-            (is (thrown? clojure.lang.ExceptionInfo (g/current-system)))
-            (is (thrown? clojure.lang.ExceptionInfo (g/select-workspace! "room-repo-owned"))))
-          (is (= "room-repo-owned" (current-id)))
-          (finally (ygg/discard-fork! child)))))))
+      (is (nil? (#'tools/resolve-default-workspace nil))))))
 
 (deftest selection-inherits-through-nested-forks-without-entangling-parents
+  ;; layer forks (v2 yggdrasil): the selection is world state and forks by
+  ;; value; each fork branches the selected store at its recorded base
   (with-workspaces ["room-repo-attached" "room-repo-owned"]
-    (fn [_ conns]
-      (g/select-workspace! "room-repo-owned")
-      (let [child (ygg/fork!)]
+    (fn [w conns]
+      (g/select-workspace! w "room-repo-owned")
+      (let [child (ygg/fork! w {})
+            cw (:world child)]
         (try
-          (ygg/with-fork child
-            (is (= "room-repo-owned" (g/selected-system-id) (current-id)))
-            (is (not (identical? (get conns "room-repo-owned") (:conn (g/current-workspace)))))
-            (g/select-workspace! "room-repo-attached")
-            (let [grandchild (ygg/fork!)]
-              (try
-                (ygg/with-fork grandchild
-                  (is (= "room-repo-attached" (g/selected-system-id) (current-id)))
-                  (g/select-workspace! "room-repo-owned")
-                  (is (= "room-repo-owned" (current-id)))
-                  (fs/write-string! (g/filesystem) "/out/selected.txt" "grandchild" false))
-                (finally (ygg/discard-fork! grandchild))))
-            (is (= "room-repo-attached" (g/selected-system-id) (current-id))))
-          (is (= "room-repo-owned" (g/selected-system-id) (current-id)))
-          (is (= "unchanged parent" (fs/read-file (g/filesystem) "/out/selected.txt")))
-          (finally (ygg/discard-fork! child))))
-      (is (= "room-repo-owned" (g/selected-system-id) (current-id))))))
+          (is (= "room-repo-owned" (g/selected-system-id cw) (current-id cw)))
+          (is (not (identical? (get conns "room-repo-owned") (:conn (g/current-workspace cw)))))
+          (g/select-workspace! cw "room-repo-attached")
+          (let [grandchild (ygg/fork! cw {})
+                gw (:world grandchild)]
+            (try
+              (is (= "room-repo-attached" (g/selected-system-id gw) (current-id gw)))
+              (g/select-workspace! gw "room-repo-owned")
+              (is (= "room-repo-owned" (current-id gw)))
+              (fs/write-string! (g/filesystem (g/current-workspace gw)) "/out/selected.txt" "grandchild" false)
+              (finally (ygg/discard! grandchild {}))))
+          (is (= "room-repo-attached" (g/selected-system-id cw) (current-id cw)))
+          (is (= "room-repo-owned" (g/selected-system-id w) (current-id w)))
+          (is (= "unchanged parent" (fs/read-file (g/filesystem (g/current-workspace w)) "/out/selected.txt")))
+          (finally (ygg/discard! child {}))))
+      (is (= "room-repo-owned" (g/selected-system-id w) (current-id w))))))
 
-(deftest substrate-merge-does-not-publish-the-childs-computation-selection
+(deftest a-fork-does-not-follow-later-parent-choices
   (with-workspaces ["room-repo-attached" "room-repo-owned"]
-    (fn [_ _]
-      (g/select-workspace! "room-repo-owned")
-      (let [child (ygg/fork!)]
-        (ygg/with-fork child
-          (g/select-workspace! "room-repo-attached")
-          (is (= "room-repo-attached" (current-id))))
-        (ygg/merge-fork! child)
-        (is (= "room-repo-owned" (g/selected-system-id) (current-id)))))))
-
-(deftest explicit-run-local-selection-and-frozen-forks-do-not-follow-later-parent-choices
-  (doseq [mode [:following :frozen]]
-    (with-workspaces ["room-repo-attached" "room-repo-owned"]
-      (fn [_ _]
-        (g/select-workspace! "room-repo-owned")
-        (let [child (ygg/fork! {:mode mode})]
-          (try
-            ;; A following world deliberately follows untouched parent state.
-            ;; A bound Run setup writes its own selection before any tools run.
-            (when (= :following mode)
-              (ygg/with-fork child (g/select-workspace! "room-repo-owned")))
-            (g/select-workspace! "room-repo-attached")
-            (ygg/with-fork child
-              (is (= "room-repo-owned" (g/selected-system-id) (current-id))))
-            (is (= "room-repo-attached" (current-id)))
-            (finally (ygg/discard-fork! child))))))))
-
-(deftest an-untouched-following-selection-retains-spindels-following-semantics
-  (with-workspaces ["room-repo-attached" "room-repo-owned"]
-    (fn [_ _]
-      (g/select-workspace! "room-repo-owned")
-      (let [child (ygg/fork! {:mode :following})]
+    (fn [w _]
+      (g/select-workspace! w "room-repo-owned")
+      (let [child (ygg/fork! w {})]
         (try
-          (g/select-workspace! "room-repo-attached")
-          (ygg/with-fork child
-            (is (= "room-repo-attached" (g/selected-system-id) (current-id))))
-          (finally (ygg/discard-fork! child)))))))
+          (g/select-workspace! w "room-repo-attached")
+          (is (= "room-repo-owned" (g/selected-system-id (:world child)) (current-id (:world child))))
+          (is (= "room-repo-attached" (current-id w)))
+          (finally (ygg/discard! child {})))))))
 
-(deftest review-diff-compares-the-same-logical-system-despite-a-different-parent-choice
-  (with-workspaces ["room-repo-attached" "room-repo-owned"]
-    (fn [_ conns]
-      (let [expected-base (:geschichte.commit/id (repo/head-commit (get conns "room-repo-owned")))
-            child (ygg/fork!)]
-        (try
-          (ygg/with-fork child
-            (g/select-workspace! "room-repo-owned")
-            (fs/write-string! (g/filesystem) "/out/selected.txt" "only selected child changed" false))
-          (is (= "room-repo-attached" (current-id)))
-          (let [changes repo/changes seen (atom nil)
-                diff (with-redefs [repo/changes (fn [conn base tip]
-                                                  (reset! seen base)
-                                                  (changes conn base tip))]
-                       (g/diff-since-fork (:child-ctx child)))]
-            (is (= expected-base @seen))
-            (is (= ["out/selected.txt"] (:files diff))))
-          (finally (ygg/discard-fork! child)))))))
-
-(deftest explicit-selected-diff-refuses-a-missing-parent-counterpart
-  (with-workspaces ["room-repo-attached" "room-repo-owned"]
-    (fn [_ _]
-      (let [child (ygg/fork!)]
-        (try
-          (ygg/with-fork child (g/select-workspace! "room-repo-owned"))
-          (ygg/unregister! "room-repo-owned")
-          (is (thrown? clojure.lang.ExceptionInfo (g/diff-since-fork (:child-ctx child))))
-          (finally (ygg/discard-fork! child)))))))
+;; Port step 5c: the fork cases that need fork settlement or the old layer's
+;; fork options come back with `:ctx` fork rooms there: a fork excluding a
+;; parent system (`:systems`), a merge not publishing the child's selection,
+;; `:following` forks, and `diff-since-fork` (comparing the same logical
+;; system, refusing a missing parent counterpart).
 
 (defn- sci-team []
   (let [child {:kind :sci :source "(ns selected.child)(defn main [_] (slurp \"/identity.txt\"))"
@@ -262,28 +209,30 @@
     (roster/make-agent (roster/make-roster) {:id :candidate :tools #{} :sandbox #{} :program parent})))
 
 (deftest async-sci-parent-child-tools-and-capture-use-the-same-selected-cloned-workspace
-  (let [room (discourse/make-room {:id (keyword (str "selected-sci-" (random-uuid))) :store (memory/make)})
+  ;; an evaluation in `:ctx` Run worlds with SCI programs: green with port
+  ;; steps 5d/6
+  (let [room (discourse/make-room {:id (keyword (str "selected-sci-" (random-uuid))) :ctx (rctx/world)
+                                   :store (memory/make)})
         opened (atom [])
         selected "room-repo-owned"]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
+      (let [w (:ctx room)]
         (registry/register! room)
         ;; The wrong attachment is first: no ordering convention may decide.
         (doseq [id ["room-repo-attached" selected]]
-          (swap! opened conj [id (register-repository! id id)]))
-        (is (= "room-repo-attached" (current-id)))
+          (swap! opened conj [id (register-repository! w id id)]))
+        (is (= "room-repo-attached" (current-id w)))
         (let [setup (evaluation/make-world-setup
                      {:id :test/selected-workspace :version 1 :basis selected
                       :prepare (fn [{world :room}]
-                                 (binding [ec/*execution-context* (:ctx world)]
-                                   (g/select-workspace! selected)))})
+                                 (g/select-workspace! (:ctx world) selected))})
               evaluator (evaluation/make-evaluator
                          {:id :test/selected-capture :version 1 :basis selected
                           :capture (fn [{world :world/room}]
-                                     (binding [ec/*execution-context* (:ctx world)]
-                                       {:id (current-id) :selected (g/selected-system-id)
-                                        :repository (:geschichte.repo/id (query/repository @(:conn (g/current-workspace))))
-                                        :text (fs/read-file (g/filesystem) "/out/selected.txt")}))
+                                     (let [w (:ctx world)]
+                                       {:id (current-id w) :selected (g/selected-system-id w)
+                                        :repository (:geschichte.repo/id (query/repository @(:conn (g/current-workspace w))))
+                                        :text (fs/read-file (g/filesystem (g/current-workspace w)) "/out/selected.txt")}))
                           :observe (fn [{:keys [default] evidence :execution/evidence}]
                                      (assoc default :workspace evidence))
                           :verify (fn [_ evidence]
@@ -305,8 +254,8 @@
           (is (= :completed (get-in result [:attempt-receipt :attempt/status])))
           (is (= {:selected? true} (get-in result [:attempt-receipt :attempt/checks])))
           (is (= selected (get-in certified [:attempt/evidence :workspace :text])))
-          (is (= "room-repo-attached" (current-id)) "Run selection did not mutate the control Room")
-          (is (nil? (g/selected-system-id)))
+          (is (= "room-repo-attached" (current-id w)) "Run selection did not mutate the control Room")
+          (is (nil? (g/selected-system-id w)))
           (doseq [[_ conn] @opened]
             (is (= "unchanged parent" (fs/read-file (g/filesystem {:conn conn :repository {:conn conn :config (:config @conn)}})
                                                     "/out/selected.txt"))))))

@@ -32,7 +32,7 @@
             [dvergr.tools.llm-call :as llm-call]
             [sci.core :as sci]
             [org.replikativ.spindel.v2.core :as v2]
-            [org.replikativ.spindel.yggdrasil]))
+            [yggdrasil.gc]))
 
 (defn- boundary
   "A stack as a world would have it: receipts into `sink`, then `specs`."
@@ -757,7 +757,7 @@
                     dvergr.intake.mail/sync-inbox! (touch :mail)
                     dvergr.intake.mail/list-inbox (touch :inbox)
                     dvergr.intake.mail/account-open? (constantly false)
-                    org.replikativ.spindel.yggdrasil/gc! (touch :gc)
+                    yggdrasil.gc/gc-system! (touch :gc)
                     llm-call/cheap-llm-call (fn [& _] (swap! touched conj :model) {:text "x"})]
         (with-world-sandbox {:effects {:handlers [[:read-only]]}}
           (fn [{:keys [eval]}]

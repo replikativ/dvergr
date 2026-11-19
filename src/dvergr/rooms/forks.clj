@@ -256,13 +256,12 @@
   "Uncommitted paths in `room`'s workspace (git porcelain status lines), or
    nil when it has none or no workspace."
   [room]
-  (binding [ec/*execution-context* (:ctx room)]
-    (try
-      (when (git/current-workspace)
-        (let [{:keys [stdout exit]} (git/execute-git ["status" "--porcelain"])]
-          (when (zero? exit)
-            (not-empty (vec (remove str/blank? (str/split-lines (str stdout))))))))
-      (catch Throwable _ nil))))
+  (try
+    (when-let [workspace (git/current-workspace (:ctx room))]
+      (let [{:keys [stdout exit]} (git/execute-git workspace ["status" "--porcelain"])]
+        (when (zero? exit)
+          (not-empty (vec (remove str/blank? (str/split-lines (str stdout))))))))
+    (catch Throwable _ nil)))
 
 (defn commit-workspace!
   "Commit every change in `room`'s workspace with `message`. A merge adopts
@@ -270,15 +269,14 @@
    parent refuses one. Returns the changed paths, or nil when clean."
   [room message]
   (when-let [changes (workspace-changes room)]
-    (binding [ec/*execution-context* (:ctx room)]
-      (let [workspace (git/current-workspace)]
-        ;; add and commit as one step: no other git operation stages between
-        (locking (git/workspace-lock (:conn workspace))
-          (doseq [argv [["add" "."] ["commit" "-m" message]]]
-            (let [{:keys [exit stderr]} (git/execute-git workspace argv)]
-              (when-not (zero? exit)
-                (throw (ex-info (str "git " (first argv) " failed in " (:id room) ": " stderr)
-                                {:type ::workspace-commit-failed :room (:id room) :argv argv}))))))))
+    (let [workspace (git/current-workspace (:ctx room))]
+      ;; add and commit as one step: no other git operation stages between
+      (locking (git/workspace-lock (:conn workspace))
+        (doseq [argv [["add" "."] ["commit" "-m" message]]]
+          (let [{:keys [exit stderr]} (git/execute-git workspace argv)]
+            (when-not (zero? exit)
+              (throw (ex-info (str "git " (first argv) " failed in " (:id room) ": " stderr)
+                              {:type ::workspace-commit-failed :room (:id room) :argv argv})))))))
     changes))
 
 (defn- configured-author
@@ -307,7 +305,7 @@
               (not (fn? (:validate-basis! publication))))
      (throw (ex-info "An explicit publication validator must be a host function"
                      {:type ::invalid-publication-validator})))
-   (binding [ec/*execution-context* (:ctx room)]
+   (do
      (let [{:keys [conn]} (git/assert-workspace-current! workspace)
            rel #(str/replace (str %) #"^/+" "")
            expected (update-keys expected rel)
@@ -364,8 +362,8 @@
                        ;; applying durably BEFORE the native operation can start.
                        (publication/authorize! publication)
                        (when-let [reason (srooms/room-effect-write-refusal
-                                          room {:effect :room/write
-                                                :resource {:system-id (srooms/connection-system-id conn)}})]
+                                          (:ctx room) room {:effect :room/write
+                                                            :resource {:system-id (srooms/connection-system-id (:ctx room) conn)}})]
                          (throw (ex-info "Room policy changed before publication"
                                          {:type ::publication-policy-changed :reason reason})))
                        (git/assert-workspace-current! workspace)
@@ -382,8 +380,8 @@
                        (when-not (= index (:index plan))
                          (throw (ex-info "Index changed before conditional publication" {:type ::concurrent-change})))
                        (when-let [reason (srooms/room-effect-write-refusal
-                                          room {:effect :room/write
-                                                :resource {:system-id (srooms/connection-system-id conn)}})]
+                                          (:ctx room) room {:effect :room/write
+                                                            :resource {:system-id (srooms/connection-system-id (:ctx room) conn)}})]
                          (throw (ex-info "Room policy changed before conditional publication"
                                          {:type ::publication-policy-changed :reason reason})))
                        (git/assert-workspace-current! workspace)
@@ -398,16 +396,16 @@
                  commit)))))))))
 
 (defn commit-paths!
-  "Commit exactly `expected` paths in the room's ambient workspace. Legacy
-   resolution happens once; the explicit host implementation retains that same
-   validated descriptor through staging and commit. See commit-paths-in-workspace!."
+  "Commit exactly `expected` paths in the room's workspace (its world's
+   selected one). Resolution happens once; the explicit host implementation
+   retains that same validated descriptor through staging and commit. See
+   commit-paths-in-workspace!."
   ([room expected message] (commit-paths! room expected message {}))
   ([room expected message opts]
-   (binding [ec/*execution-context* (:ctx room)]
-     (let [workspace (or (git/current-workspace)
-                         (throw (ex-info "Room has no workspace"
-                                         {:type ::no-workspace :room (:id room)})))]
-       (commit-paths-in-workspace! room workspace expected message opts)))))
+   (let [workspace (or (git/current-workspace (:ctx room))
+                       (throw (ex-info "Room has no workspace"
+                                       {:type ::no-workspace :room (:id room)})))]
+     (commit-paths-in-workspace! room workspace expected message opts))))
 
 (defn- refuse-dirty-parent! [parent]
   (when-let [dirty (workspace-changes parent)]
@@ -433,7 +431,7 @@
    Pinned review-state guards remain separate: they must not alter their input."
   [parent fork]
   (fn [merge-substrate!]
-    (let [workspace (binding [ec/*execution-context* (:ctx parent)] (git/current-workspace))
+    (let [workspace (git/current-workspace (:ctx parent))
           settle! (fn []
                     (prepare-workspaces! parent fork)
                     (when (d/fork-handle fork)
@@ -451,8 +449,8 @@
    (content id and mode: a symbolic link by its target, an executable bit
    too). Sorted by path; nil when clean or without a workspace."
   [room]
-  (binding [ec/*execution-context* (:ctx room)]
-    (when-let [{:keys [conn]} (git/current-workspace)]
+  (do
+    (when-let [{:keys [conn]} (git/current-workspace (:ctx room))]
       (let [entries (repo/status-entries conn)]
         (when (seq entries)
           (let [work (repo/worktree conn)
@@ -511,7 +509,7 @@
                                   {:type ::fork-changed :expected expect-state :actual now}))))
               (commit-workspace! fork (str "Work of fork " (name (:id fork))))
               (merge-substrate!))]
-        (if-let [ws (git/current-workspace)]
+        (if-let [ws (git/current-workspace (:ctx fork))]
           (locking (git/workspace-lock (:conn ws)) (check-and-merge))
           (check-and-merge))))))
 

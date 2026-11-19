@@ -710,7 +710,7 @@
               #(into [(fn [effect next]
                         (let [workspace (workspace-resolver)
                               id ((requiring-resolve 'dvergr.system.rooms/connection-system-id)
-                                  (:conn workspace))]
+                                  (:world workspace) (:conn workspace))]
                           (next (cond-> effect id (assoc-in [:resource :system-id] id)))))]
                      %)))))
 

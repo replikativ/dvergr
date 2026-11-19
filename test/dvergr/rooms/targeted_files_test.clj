@@ -8,9 +8,10 @@
             [dvergr.rooms.publication :as publication]
             [dvergr.substrate.geschichte :as gs]
             [geschichte.repo :as repo]
+            [dvergr.runtime.ctx :as rctx]
+            [dvergr.substrate.systems :as systems]
             [muschel.fs :as fs]
-            [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.yggdrasil :as ygg]
+            [org.replikativ.spindel.v2.core :as v2]
             [yggdrasil.adapters.geschichte :as gy]
             [yggdrasil.protocols :as protocols]))
 
@@ -33,16 +34,20 @@
       (repo/commit! conn {:message "Seed exact workspace"})
       {:cfg cfg :conn conn :system (gy/create conn {:system-name id})})))
 
+(def ^:private ^:dynamic *w*
+  "The room's world in the running fixture."
+  nil)
+
 (defn- with-repositories [ids f]
-  (let [room (d/make-room {:id (keyword (str "targeted-files-" (random-uuid)))})
+  (let [room (d/make-room {:id (keyword (str "targeted-files-" (random-uuid))) :ctx (rctx/world)})
         opened (atom [])]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
+      (binding [*w* (:ctx room)]
         (doseq [id ids]
           (let [repository (repository! id)]
             (swap! opened conj [id repository])
-            (ygg/register! (:system repository))))
-        (gs/select-workspace! other-id)
+            (systems/register! *w* (:system repository) :repo)))
+        (gs/select-workspace! *w* other-id)
         (f room (into {} @opened)))
       (finally
         (let [shutdown (d/close-registered-rooms!)]
@@ -58,7 +63,7 @@
    :worktree (repo/worktree conn)
    :index (repo/index-tree conn)})
 
-(defn- selection [] (ec/get-state [:dvergr :workspace]))
+(defn- selection [] (v2/get-in-world *w* [:dvergr :workspace]))
 
 (defn- error-type [f]
   (try (f) nil (catch clojure.lang.ExceptionInfo error (:type (ex-data error)))))
@@ -89,8 +94,8 @@
               resolve! gs/workspace-for-system!
               commit! forks/commit-paths-in-workspace!
               result (with-redefs [gs/workspace-for-system!
-                                   (fn [target]
-                                     (let [workspace (resolve! target)]
+                                   (fn [w target]
+                                     (let [workspace (resolve! w target)]
                                        (when (identical? target system)
                                          (compare-and-set! first-descriptor nil workspace))
                                        workspace))
@@ -106,27 +111,27 @@
           (is (identical? @first-descriptor @committed-descriptor))
           (is (not= owned-before (:head (snapshot conn))))
           (is (= "# Accepted insight"
-                 (fs/read-file (gs/filesystem (resolve! system)) "/out/wiki/brief.md")))
+                 (fs/read-file (gs/filesystem (resolve! *w* system)) "/out/wiki/brief.md")))
           (is (= other-before (snapshot other-conn)))
           (is (= selected-before (selection)))
-          (is (= other-id (gs/selected-system-id))))))))
+          (is (= other-id (gs/selected-system-id *w*))))))))
 
 (deftest legacy-write-resolves-once-even-when-a-handler-changes-selection
   (with-repositories [owned-id other-id]
     (fn [room repositories]
-      (gs/select-workspace! owned-id)
+      (gs/select-workspace! *w* owned-id)
       (let [other-conn (:conn (get repositories other-id))
             other-before (snapshot other-conn)
             result (files/write! room {"out/legacy.md" {:text "same captured target"}}
                                  {:boundary (constantly
                                              {:handlers [(fn [effect next]
                                                            (when (= :git/commit (:effect effect))
-                                                             (gs/select-workspace! other-id))
+                                                             (gs/select-workspace! *w* other-id))
                                                            (next effect))]})})]
         (is (:applied? result))
         (is (= other-before (snapshot other-conn)))
         (is (contains? (repo/worktree (:conn (get repositories owned-id))) "out/legacy.md"))
-        (is (= other-id (gs/selected-system-id)))))))
+        (is (= other-id (gs/selected-system-id *w*)))))))
 
 (deftest missing-replaced-duplicate-and-wrong-type-targets-refuse-before-mutation
   (with-repositories [owned-id other-id]
@@ -138,33 +143,33 @@
             unchanged! #(do
                           (is (= before (into {} (map (fn [[id repository]] [id (snapshot (:conn repository))])) repositories)))
                           (is (= selected-before (selection))))]
-        (ygg/unregister! owned-id)
+        (systems/unregister! *w* owned-id)
         (is (= ::gs/workspace-unavailable (error-type #(attempt system))))
         (unchanged!)
-        (ygg/register! (gy/create conn {:system-name owned-id}))
+        (systems/register! *w* (gy/create conn {:system-name owned-id}) :repo)
         (is (= ::gs/workspace-unavailable (error-type #(attempt system))))
         (unchanged!)
-        (ygg/unregister! owned-id)
-        (ygg/register! system)
-        (with-redefs [ygg/registered-systems (constantly {"first" system "alias" system})]
+        (systems/unregister! *w* owned-id)
+        (systems/register! *w* system :repo)
+        (with-redefs [systems/registered (fn [& _] {"first" system "alias" system})]
           (is (= ::gs/workspace-unavailable (error-type #(attempt system)))))
         (unchanged!)
         ;; A different logical identity over this native connection would make
         ;; connection-system-id's policy lookup ambiguous, even with a unique id.
-        (ygg/register! (gy/create conn {:system-name "same-conn-alias"}))
+        (systems/register! *w* (gy/create conn {:system-name "same-conn-alias"}) :repo)
         (is (= ::gs/workspace-unavailable (error-type #(attempt system))))
         (unchanged!)
-        (ygg/unregister! "same-conn-alias")
-        (let [registered (ygg/registered-systems)]
-          (with-redefs [ygg/registered-systems
-                        (constantly (assoc registered "datahike-conn-alias" (->ConnectionAlias conn)))]
+        (systems/unregister! *w* "same-conn-alias")
+        (let [registered (systems/registered *w*)]
+          (with-redefs [systems/registered
+                        (fn [& _] (assoc registered "datahike-conn-alias" (->ConnectionAlias conn)))]
             (is (= ::gs/workspace-unavailable (error-type #(attempt system))))))
         (unchanged!)
         (let [wrong (reify protocols/SystemIdentity
                       (system-id [_] "wrong-type")
                       (system-type [_] :not-geschichte)
                       (capabilities [_] {}))]
-          (with-redefs [ygg/registered-systems (constantly {"wrong-type" wrong})]
+          (with-redefs [systems/registered (fn [& _] {"wrong-type" wrong})]
             (is (= ::gs/invalid-workspace-system (error-type #(attempt wrong))))))
         (unchanged!)))))
 
@@ -180,11 +185,11 @@
                                   {:boundary (constantly
                                               {:handlers [(fn [effect next]
                                                             (when (= :git/commit (:effect effect))
-                                                              (ygg/unregister! owned-id))
+                                                              (systems/unregister! *w* owned-id))
                                                             (next effect))]})}))))
         (is (= before (snapshot conn)) "even an unnecessary compensating transaction is absent")
         (is (= selected-before (selection)))
-        (ygg/register! system)))))
+        (systems/register! *w* system :repo)))))
 
 (deftest inner-effect-registration-mutation-is-compensated-not-a-lifetime-lease
   (with-repositories [owned-id other-id]
@@ -201,20 +206,20 @@
                                     {:boundary (constantly
                                                 {:handlers [(fn [effect next]
                                                               (when (= :fs/write (:effect effect))
-                                                                (ygg/unregister! owned-id))
+                                                                (systems/unregister! *w* owned-id))
                                                               (next effect))]})}))))
           (is (= (dissoc before :basis) (dissoc (snapshot conn) :basis))
               "the retained target is restored, but rollback may transact")
           (is (= other-before (snapshot other-conn)))
           (is (= selected-before (selection)))
-          (finally (ygg/register! system)))))))
+          (finally (systems/register! *w* system :repo)))))))
 
 (deftest public-explicit-commit-rejects-substituted-descriptors-before-staging
   (with-repositories [owned-id other-id]
     (fn [room repositories]
       (let [{:keys [system conn]} (get repositories owned-id)
             other-conn (:conn (get repositories other-id))
-            workspace (gs/workspace-for-system! system)
+            workspace (gs/workspace-for-system! *w* system)
             before (snapshot conn)
             other-before (snapshot other-conn)
             selected-before (selection)]
@@ -233,7 +238,7 @@
   (with-repositories [owned-id other-id]
     (fn [room repositories]
       (let [{:keys [system conn]} (get repositories owned-id)
-            workspace (gs/workspace-for-system! system)]
+            workspace (gs/workspace-for-system! *w* system)]
         (repo/write! conn "human.md" (.getBytes "unrelated newer HEAD" "UTF-8"))
         (repo/stage-all! conn)
         (repo/commit! conn {:message "Unrelated human commit"})
@@ -250,7 +255,7 @@
   (with-repositories [owned-id other-id]
     (fn [room repositories]
       (let [{:keys [system conn]} (get repositories owned-id)
-            workspace (gs/workspace-for-system! system)
+            workspace (gs/workspace-for-system! *w* system)
             before (snapshot conn)
             fork (d/fork-room room {:isolation :ctx})]
         (try
@@ -260,7 +265,7 @@
                  (error-type #(forks/commit-paths-in-workspace!
                                fork workspace {"/absent.md" nil} "Refuse parent descriptor" {}))))
           (is (= before (snapshot conn)))
-          (is (= other-id (gs/selected-system-id)))
+          (is (= other-id (gs/selected-system-id *w*)))
           (finally (d/discard fork)))))))
 
 (deftest explicit-publication-recovers-lost-ack-only-in-its-owned-target
@@ -295,7 +300,7 @@
           (is (= (str committed) (:commit recovered)))
           (is (= before (snapshot conn)))
           (is (= "later human edit"
-                 (fs/read-file (gs/filesystem (gs/workspace-for-system! system)) "/out/wiki/result.md"))))
+                 (fs/read-file (gs/filesystem (gs/workspace-for-system! *w* system)) "/out/wiki/result.md"))))
         (is (= other-before (snapshot other-conn)))
         (is (= selected-before (selection)))
         (is (= 1 (count @journal)))))))

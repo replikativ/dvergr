@@ -1110,7 +1110,7 @@
                    :sandbox-extensions (:agent/sandbox agent)
                    :budget-dollars budget-dollars
                    :db-conn trace-db
-                   :kb-conn (when system-id (system-rooms/room-kb-conn system-id))
+                   :kb-conn (when system-id (system-rooms/room-kb-conn (:ctx work-room) system-id))
                    :room-id system-id
                    :room-runtime-id (:id work-room)
                    :room-incarnation (:incarnation work-room)
@@ -1148,9 +1148,9 @@
            :actor (:agent/id agent)
            :model-policy (:agent/model-policy agent)})
          (assoc :workspace-roots
-                (when system-id (system-rooms/room-load-roots system-id)))
+                (when system-id (system-rooms/room-load-roots (:ctx room) system-id)))
          (assoc :kb-conn
-                (when system-id (system-rooms/room-kb-conn system-id)))
+                (when system-id (system-rooms/room-kb-conn (:ctx room) system-id)))
          (assoc :room room))}))
 
 ;; ---------------------------------------------------------------------------

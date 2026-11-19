@@ -4,7 +4,7 @@
             [dvergr.substrate.paths :as paths]
             [dvergr.system.db :as sdb]
             [dvergr.system.rooms :as rooms]
-            [org.replikativ.spindel.yggdrasil :as ygg]
+            [dvergr.substrate.systems :as systems]
             [yggdrasil.gc :as gc]
             [yggdrasil.protocols :as yp])
   (:import [java.util.concurrent CountDownLatch TimeUnit]))
@@ -47,11 +47,11 @@
      (rooms/prohibit-storage-gc! :test/retained-snapshots)
      (let [calls (atom 0)
            forbidden (fn [& _] (swap! calls inc) (throw (AssertionError. "Collector boundary crossed")))]
-       (with-redefs [sdb/get-conn forbidden sdb/all-rooms forbidden ygg/registered-systems forbidden
+       (with-redefs [sdb/get-conn forbidden sdb/all-rooms forbidden systems/registered forbidden
                      d/gc-storage forbidden gc/gc-system! forbidden]
          (doseq [opts [{} {:dry-run? true}]]
            (is (= ::rooms/storage-gc-prohibited (outcome #(rooms/gc-stores! opts))))
-           (is (= ::rooms/storage-gc-prohibited (outcome #(rooms/gc-room! :test-room opts)))))
+           (is (= ::rooms/storage-gc-prohibited (outcome #(rooms/gc-room! (Object.) :test-room opts)))))
          (is (zero? @calls)))))))
 
 (deftest even-empty-or-failed-dry-run-admission-prevents-late-prohibition
@@ -84,11 +84,11 @@
                     (gc-sweep! [_ _] nil)
                     (gc-sweep! [_ _ _] nil))]
        (with-redefs-fn
-         {#'rooms/system-write-check (fn [_] (constantly true))
-          #'ygg/registered-systems (fn [] [[:test-system system]])
+         {#'rooms/system-write-check (fn [& _] (constantly true))
+          #'systems/registered (fn [& _] [[:test-system system]])
           #'gc/gc-system! (fn [& _] (fn [ok _] (reset! finish ok)))}
          (fn []
-           (is (= {:test-system :started} (rooms/gc-room! :test-room {:dry-run? true})))
+           (is (= {:test-system :started} (rooms/gc-room! (Object.) :test-room {:dry-run? true})))
            (try
              (is (= ::rooms/storage-gc-already-admitted
                     (outcome #(rooms/prohibit-storage-gc! :test/retained-snapshots))))

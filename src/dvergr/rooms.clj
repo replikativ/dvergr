@@ -24,7 +24,6 @@
             [dvergr.room.store.datahike :as datahike-store]
             [dvergr.room.registry :as rreg]
             [dvergr.runtime.ctx :as rctx]
-            [org.replikativ.spindel.engine.core :as ec]
             [org.replikativ.spindel.v2.core :as v2]
             [dvergr.agent.run :as agent-run]
             [dvergr.chat.schema :as chat-schema]
@@ -37,11 +36,11 @@
 
 (defn room-store
   "A DatahikeStore for `slug`'s OWN per-room messages store — wrapping the
-   `room-msgs-*` yggdrasil conn (fork-aware via `ygg/system`), so the room's
+   `room-msgs-*` yggdrasil conn of world `w` (fork-aware), so the room's
    conversation forks/merges with it (RF5). nil if the room isn't provisioned
-   with a `:msgs` system. Requires a bound execution context."
-  [slug]
-  (some-> (srooms/msgs-conn-for-slug slug) (datahike-store/make)))
+   with a `:msgs` system."
+  [w slug]
+  (some-> (srooms/msgs-conn-for-slug w slug) (datahike-store/make)))
 
 ;; ============================================================================
 ;; Room CRUD
@@ -49,7 +48,7 @@
 
 (defn- register-live-room!
   [{:keys [title slug type telegram-chat-id agent-ids parent-id]} room-ctx]
-  (let [store (when room-ctx (binding [ec/*execution-context* room-ctx] (room-store slug)))]
+  (let [store (when room-ctx (room-store room-ctx slug))]
     (when-not store
       (throw (ex-info (str "Room " slug " has no "
                            (if room-ctx "messages store" "execution context") " after provisioning")
@@ -143,7 +142,7 @@
            ctx (srooms/room-ctx-for room-id)
            _ (when-not (and ctx (rctx/world-token ctx))
                (throw (ex-info "Canonical prepared Room context required" {:type ::not-prepared :room/id room-id})))
-           conn (binding [ec/*execution-context* ctx] (srooms/room-msgs-conn room-id))
+           conn (srooms/room-msgs-conn ctx room-id)
           ;; Independently verify seeded durable identity: make-room's store
           ;; metadata writer currently logs/swallow failures, not an ACK proof.
            snapshot (when conn @conn)
@@ -304,13 +303,13 @@
                                   (catch Throwable t [nil t]))
                    room-ctx (:room-ctx prov)
                    store    (when room-ctx
-                              (binding [ec/*execution-context* room-ctx] (room-store slug)))]
+                              (room-store room-ctx slug))]
                (if-not store
                  (tel/log! {:level :error :id :rooms/not-loaded
                             :data {:slug slug :error (some-> error ex-message)
                                    :room-ctx? (some? room-ctx)}}
                            "Room not loaded: its context or messages store is unavailable")
-                 (binding [ec/*execution-context* room-ctx]
+                 (do
                    (let [room (d/make-room {:id        id
                                             :slug      slug
                                             :title     (or name slug)
@@ -323,7 +322,7 @@
                                                          telegram-chat-id (assoc :telegram-chat-id telegram-chat-id))})
                       ;; A Run the previous daemon left running has no owner
                       ;; now; mark it before the room admits new work.
-                         _ (try (some-> (srooms/msgs-conn-for-slug slug)
+                         _ (try (some-> (srooms/msgs-conn-for-slug room-ctx slug)
                                         (chat-schema/close-orphaned-tool-calls!))
                                 (catch Throwable t
                                   (tel/log! {:level :warn :id :rooms/reconcile-tool-calls-failed
@@ -364,16 +363,16 @@
 
 (defn post-to-slug!
   "Post a message directly into room `slug`'s OWN messages store (RF5 S4) — the
-   per-room conn + conversation chat-id are resolved here; requires a bound
-   execution context. No-op (nil) if the room isn't provisioned.
+   per-room conn (in world `w`) + conversation chat-id are resolved here.
+   No-op (nil) if the room isn't provisioned.
 
    New code should prefer `(dvergr.discourse/post! room …)` (bus-routed: it
    appends durably AND agents react). This direct path writes only the room
    log, and nothing in dvergr calls it.
 
    Opts: :content :role(:user) :source-user :source-username :source-user-id."
-  [slug {:keys [content role source-user source-username source-user-id]}]
-  (when-let [conn (srooms/msgs-conn-for-slug slug)]
+  [w slug {:keys [content role source-user source-username source-user-id]}]
+  (when-let [conn (srooms/msgs-conn-for-slug w slug)]
     (let [cid (srooms/msgs-chat-id slug)
           msg (cond-> (schema/create-message-entity
                        {:chat-id cid :role (or role :user) :content content})

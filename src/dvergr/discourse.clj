@@ -1671,8 +1671,8 @@
          ;; branch and merge-fork! collapses them natively. (RF5 S4.3: no
          ;; chat-db fallback — every room is provisioned with its own :msgs system.)
                fork-store (when (= :ctx isolation)
-                            (some-> (binding [ec/*execution-context* child-ctx]
-                                      (srooms/msgs-conn-for-slug (:slug room)))
+                            ;; port step 5c: a layer fork's world
+                            (some-> (srooms/msgs-conn-for-slug child-ctx (:slug room))
                                     store-dh/make))
          ;; Durability-first for the fork too: fork-local messages persist
          ;; onto the BRANCH (under the root conversation id) inside post!,
@@ -1772,7 +1772,7 @@
                                   :dvergr/parent   (:id room)
                                   :isolation       isolation
                                   :workspace-id    (when (= :ctx isolation)
-                                                     (:id (geschichte/current-workspace)))})
+                                                     (:id (geschichte/current-workspace child-ctx)))})
                  (catch Throwable event-error
                    (tel/log! {:level :error :id ::fork-created-event-failed
                               :error event-error

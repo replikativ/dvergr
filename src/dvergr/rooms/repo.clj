@@ -21,29 +21,26 @@
             [dvergr.substrate.geschichte :as gs]
             [geschichte.git.command :as command]
             [geschichte.git.local :as glocal]
-            [geschichte.git.transport :as transport]
-            [org.replikativ.spindel.engine.core :as ec]))
+            [geschichte.git.transport :as transport]))
 
 (def import-tag
   "The tag marking the imported commit: what `export` diffs against."
   "dvergr-import")
 
 (defn- workspace! [room]
-  (binding [ec/*execution-context* (:ctx room)]
-    (ws/ensure-workspace! room)
-    (or (gs/current-workspace)
-        (throw (ex-info "Room has no workspace" {:type ::no-workspace :room (:id room)})))))
+  (ws/ensure-workspace! room)
+  (or (gs/current-workspace (:ctx room))
+      (throw (ex-info "Room has no workspace" {:type ::no-workspace :room (:id room)}))))
 
 (defn- git
   "Run Git `argv` in `room`'s workspace; with `remote?`, with network transport."
   [room argv & {:keys [remote?]}]
-  (binding [ec/*execution-context* (:ctx room)]
-    (let [{:keys [conn]} (gs/current-workspace)]
-      (command/execute (cond-> {:conn conn :root "/" :config (atom {})
-                                :repo-relative #(let [p (str %)]
-                                                  (if (contains? #{"." "/"} p) "" (str/replace p #"^/+" "")))}
-                         remote? (assoc :remote-ops transport/operations))
-                       (vec argv)))))
+  (let [{:keys [conn]} (gs/current-workspace (:ctx room))]
+    (command/execute (cond-> {:conn conn :root "/" :config (atom {})
+                              :repo-relative #(let [p (str %)]
+                                                (if (contains? #{"." "/"} p) "" (str/replace p #"^/+" "")))}
+                       remote? (assoc :remote-ops transport/operations))
+                     (vec argv))))
 
 (defn- git! [room argv & opts]
   (let [{:keys [exit stdout stderr] :as r} (apply git room argv opts)]
@@ -74,8 +71,7 @@
       (throw (ex-info "The room's workspace already has history; import into a new room"
                       {:type ::not-empty :room (:id room)})))
     (if-let [path (local-source source)]
-      (binding [ec/*execution-context* (:ctx room)]
-        (glocal/import! conn path (cond-> {:clone? true} branch (assoc :branch branch))))
+      (glocal/import! conn path (cond-> {:clone? true} branch (assoc :branch branch)))
       (do
         (when branch
           (throw (ex-info "A remote import takes the remote's default branch"
@@ -102,8 +98,7 @@
 (defn import-room!
   "Create the room `slug` (titled `title`) with its workspace cloned from
    `source`, a local checkout (with `:branch`) or a remote URL, instead of the
-   sandbox stdlib a new room starts from; tag the imported commit. Must be
-   called with the context rooms are created in bound (the daemon's). Returns
+   sandbox stdlib a new room starts from; tag the imported commit. Returns
    `{:room :source :commit :files n}`."
   [{:keys [slug title source branch]}]
   (check-source! source)
@@ -134,13 +129,13 @@
     (when-not (zero? base)
       (throw (ex-info "The room was not imported from a repository (no import tag)"
                       {:type ::not-imported :room (:id room)}))))
-  (binding [ec/*execution-context* (:ctx room)]
-    (let [effect {:effect :git/commit
-                  :resource {:system-id (srooms/connection-system-id (:conn (gs/current-workspace)))
-                             :message "Changes for export"}}]
-      (when-let [reason (srooms/room-effect-write-refusal room effect)]
-        (effects/deny! effect :trunk-write-policy reason))
-      (forks/commit-workspace! room "Changes for export")))
+  (let [w (:ctx room)
+        effect {:effect :git/commit
+                :resource {:system-id (srooms/connection-system-id w (:conn (gs/current-workspace w)))
+                           :message "Changes for export"}}]
+    (when-let [reason (srooms/room-effect-write-refusal w room effect)]
+      (effects/deny! effect :trunk-write-policy reason))
+    (forks/commit-workspace! room "Changes for export"))
   (let [patch (:stdout (git! room ["diff" import-tag "HEAD"]))
         names (->> (str/split-lines (:stdout (git! room ["diff" "--name-status" import-tag "HEAD"])))
                    (remove str/blank?)

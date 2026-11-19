@@ -200,8 +200,7 @@
         room-view      (when (or room-id room-conn)
                          (ns-datahike/read-only-connection
                           #(if-let [room-id (current-room-id)]
-                             (binding [ec/*execution-context* (selected-ctx)]
-                               (srooms/room-msgs-conn room-id))
+                             (srooms/room-msgs-conn (selected-ctx) room-id)
                              room-conn)
                           (str "dvergr.room/*room* is the room's messages store; post messages "
                                "with dvergr.room/post!, keep your own data in a database you "
@@ -209,13 +208,11 @@
         kb-view        (when (or room-id kb-conn)
                          (ns-datahike/world-connection
                           #(if-let [room-id (current-room-id)]
-                             (binding [ec/*execution-context* (selected-ctx)]
-                               (srooms/room-kb-conn room-id))
+                             (srooms/room-kb-conn (selected-ctx) room-id)
                              kb-conn)
                           #(when-let [rid (current-room-id)]
-                             (binding [ec/*execution-context* (selected-ctx)]
-                               (let [kb (first (srooms/writable-kbs rid))]
-                                 (srooms/trunk-write-refusal rid (:system-id kb)))))))
+                             (let [kb (first (srooms/writable-kbs rid))]
+                               (srooms/trunk-write-refusal (selected-ctx) rid (:system-id kb))))))
         ;; EVERY readable KB, not just `*kb*`. A room's knowledge is spread over
         ;; its own KB plus whatever is granted to it, and the two are written
         ;; through different bindings of the same katzen schema — dvergr's
@@ -228,8 +225,7 @@
         title-attrs    [:entity/title :S.Page/title]
         readable       (fn []
                          (if-let [room-id (current-room-id)]
-                           (binding [ec/*execution-context* (selected-ctx)]
-                             (srooms/room-kb-conns room-id))
+                           (srooms/room-kb-conns (selected-ctx) room-id)
                            (when kb-conn [{:conn kb-conn :slug "kb"}])))
         titled         (fn [db]
                          ;; [{:title … :summary …}] across whichever binding the
@@ -285,8 +281,7 @@
         ;; Discovery: WHERE the agent's databases are + by-name access. Resolved
         ;; fork-aware under `ctx` so a fork lists/returns its branched systems.
         databases      (fn [] (safe #(when-let [room-id (current-room-id)]
-                                       (binding [ec/*execution-context* (selected-ctx)]
-                                         (srooms/room-databases room-id)))))
+                                       (srooms/room-databases (selected-ctx) room-id))))
         ;; the handle writes only where the room's grant permits it
         ;; (`ns-datahike/room-database`)
         db             (fn [db-name]
@@ -310,29 +305,25 @@
                                               ;; only the systems the room may
                                               ;; write: a KB attached :read is
                                               ;; its owner's storage
-                                              (fn [] (safe #(binding [ec/*execution-context* (selected-ctx)]
-                                                              (ns-datahike/seal
-                                                               (srooms/gc-room! (current-room-id) opts)))))))))
+                                              (fn [] (safe #(ns-datahike/seal
+                                                             (srooms/gc-room! (selected-ctx) (current-room-id) opts))))))))
         ;; Which KBs this room may WRITE, and which one `*kb*` is. A room's own
         ;; KB is the default, but a room whose knowledge lives in an ATTACHED KB
         ;; would otherwise write into its own empty one with nothing saying so —
         ;; the agent could not even name the alternatives. These make the choice
         ;; visible and addressable.
-        kbs (fn [] (safe #(binding [ec/*execution-context* (selected-ctx)]
-                            (let [ws (srooms/writable-kbs (current-room-id))]
-                              (into [] (map-indexed
-                                        (fn [i {:keys [slug permission]}]
-                                          {:name slug :permission permission
-                                           :default? (zero? i)}))
-                                    ws)))))
+        kbs (fn [] (safe #(let [ws (srooms/writable-kbs (current-room-id))]
+                            (into [] (map-indexed
+                                      (fn [i {:keys [slug permission]}]
+                                        {:name slug :permission permission
+                                         :default? (zero? i)}))
+                                  ws))))
         kb  (fn [slug]
               (safe #(ns-datahike/world-connection
                       (fn []
-                        (binding [ec/*execution-context* (selected-ctx)]
-                          (srooms/room-kb-conn (current-room-id) slug)))
+                        (srooms/room-kb-conn (selected-ctx) (current-room-id) slug))
                       (fn []
-                        (binding [ec/*execution-context* (selected-ctx)]
-                          (:write-refusal (srooms/room-database-by-name (current-room-id) slug)))))))
+                        (:write-refusal (srooms/room-database-by-name (selected-ctx) (current-room-id) slug))))))
         room-map (merge (ns-kb/room-ops-map ctx agent-program-ceiling
                                             current-source-room
                                             {:acting-agent acting-agent :effects effects}) ; create!/fork!/merge!/post!/messages/…

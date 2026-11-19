@@ -7,10 +7,13 @@
             [dvergr.system.db :as db]
             [dvergr.system.rooms :as rooms]
             [geschichte.repo :as repo]
+            [dvergr.substrate.systems :as systems]
+            [dvergr.test-support :as test-support]
             [kontor.governance :as governance]
-            [org.replikativ.spindel.engine.context :as context]
-            [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.yggdrasil :as ygg]))
+            [org.replikativ.spindel.v2.core :as v2]))
+
+;; the room worlds provisioning makes in the running fixture
+(def ^:private ^:dynamic *worlds* nil)
 
 (defn- memory-config []
   {:store {:backend :memory :id (random-uuid)} :schema-flexibility :write
@@ -24,10 +27,10 @@
 (defn- with-fixture [f]
   (when @held-native-fixture
     (throw (ex-info "Previous fixture requires native teardown investigation" {})))
-  (let [control-config (memory-config) configs (atom {}) root (context/create-execution-context)
+  (let [control-config (memory-config) configs (atom {}) worlds (atom [])
         conn-ref (atom nil) joined? (atom false)
         contexts (atom {}) errors (atom {}) cleanup-lease (atom nil)
-        owner {:control-config control-config :configs configs :root root
+        owner {:control-config control-config :configs configs
                :conn conn-ref :contexts contexts :errors errors :cleanup-lease cleanup-lease}
         config-for (fn [scope] (get (swap! configs #(if (contains? % scope) % (assoc % scope (memory-config)))) scope))]
     (try
@@ -41,11 +44,13 @@
            #'rooms/msgs-cfg config-for
            #'rooms/kb-cfg config-for
            #'rooms/room-ctxs contexts
-           #'rooms/room-hydration-errors errors}
-          #(binding [ec/*execution-context* root]
+           #'rooms/room-hydration-errors errors
+           #'rooms/fork-room-ctx (let [make @#'rooms/fork-room-ctx]
+                                   (fn [] (let [w (make)] (swap! worlds conj w) w)))}
+          #(binding [*worlds* worlds]
              (try
                (d/transact conn db/schema)
-               (f {:conn conn :root root :configs configs})
+               (f {:conn conn :configs configs})
                (finally
                  (rooms/release-room-stores!)
                  (reset! joined? true))))))
@@ -62,7 +67,6 @@
               (d/delete-database cfg))
             (d/release @conn-ref)
             (d/delete-database control-config)
-            (context/close-context! root)
             (catch Throwable error
               (reset! held-native-fixture owner)
               (throw error))))))))
@@ -71,7 +75,8 @@
   {:fixture/knowledge
    {:initialize! (fn [conn _] (swap! events conj :initialize) (repo/init! conn {:name "Typed fixture"}))
     :prepare-open! (fn [_ _] (swap! events conj :prepare-open)
-                     (is (empty? (ygg/registered-systems)) "Mandatory adapters are private until all are prepared"))
+                     (is (every? #(empty? (systems/metas %)) @*worlds*)
+                         "Mandatory adapters are private until all are prepared"))
     :abort-create! (fn [& _] (swap! events conj :abort))}})
 
 (deftest explicit-creation-publishes-three-prepared-systems-after-durable-readiness
@@ -84,8 +89,8 @@
         (is (= :ready (:room/provisioning-state (db/room-by-slug "typed-created"))))
         (is (identical? (:room-ctx result) (rooms/room-ctx-for id)))
         (is (= (:repo-id result) (:system/id (db/default-repository id))))
-        (binding [ec/*execution-context* (:room-ctx result)]
-          (is (= 3 (count (ygg/registered-systems)))))
+        (is (= {:msgs 2 :repo 0 :kb 2}
+               (into {} (map (juxt :type :merge-rank)) (vals (systems/metas (:room-ctx result))))))
         (let [before @conn]
           (is (thrown? clojure.lang.ExceptionInfo
                        (rooms/provision-profiled-room! {:slug "typed-created" :repository-profile :fixture/knowledge}
@@ -129,11 +134,17 @@
                                                        (policies events)))))
         (is (thrown? clojure.lang.ExceptionInfo
                      (rooms/provision-profiled-room! {:slug "unknown" :repository-profile :fixture/knowledge} {})))
-        (let [child (:child-ctx (ygg/fork! {:systems :none :purpose :fixture}))]
-          (is (thrown? clojure.lang.ExceptionInfo
-                       (binding [ec/*execution-context* child]
-                         (rooms/provision-profiled-room! {:slug "child" :repository-profile :fixture/knowledge}
-                                                         (policies events))))))
+        ;; there is no ambient world to provision into: what is refused is a
+        ;; body (provisioning is host work)
+        (test-support/with-room-world [w]
+          (is (= ::rooms/requires-host
+                 (:type (ex-data (try (v2/value (binding [v2/*world* w]
+                                                  (v2/task (rooms/provision-profiled-room!
+                                                            {:slug "child" :repository-profile :fixture/knowledge}
+                                                            (policies events))))
+                                                3000 nil)
+                                      nil
+                                      (catch Throwable t t)))))))
         (is (= before @conn))
         (is (empty? @events))))))
 
@@ -141,10 +152,12 @@
   (with-fixture
     (fn [{:keys [configs]}]
       (let [events (atom []) provision! sdh/provision! failure (ex-info "KB preparation failed after schema" {})]
-        (with-redefs [sdh/provision! (fn [options]
-                                       (let [result (provision! options)]
-                                         (when (false? (:schema? options)) (throw failure))
-                                         result))]
+        (with-redefs [sdh/provision! (fn redef
+                                       ([options] (redef nil options))
+                                       ([w options]
+                                        (let [result (provision! w options)]
+                                          (when (false? (:schema? options)) (throw failure))
+                                          result)))]
           (is (identical? failure
                           (try (rooms/provision-profiled-room! {:slug "failed-kb" :repository-profile :fixture/knowledge}
                                                                (policies events))

@@ -378,7 +378,7 @@
                     :title (str (name agent-id) "-" (name room-id))
                     :agent-id agent-id :budget-dollars budget-dollars
                     :db-conn (some-> room :store :conn)
-                    :kb-conn (some-> room-uuid srooms/room-kb-conn)
+                    :kb-conn (some->> room-uuid (srooms/room-kb-conn (:ctx room)))
                     :room-id room-uuid :room-runtime-id room-id
                     :room-incarnation (:incarnation room)
                     :allowed-domains (some-> (actors/lookup (sdb/get-conn) agent-id)
@@ -485,7 +485,7 @@
                         ;; under the room's bound ctx (so a fork hands the branched
                         ;; KB). nil for room-less ctxs. The sandbox must NEVER touch
                         ;; system-db for knowledge; this is how the room KB gets in.
-                     :kb-conn        (some-> room-uuid srooms/room-kb-conn)
+                     :kb-conn        (some->> room-uuid (srooms/room-kb-conn (:ctx room)))
                      :room-id        room-uuid
                        ;; Room registry identity is distinct from the system-db
                        ;; UUID above. SCI's agent-programming surface needs the
@@ -607,7 +607,7 @@
                     child-opts (assoc sandbox-opts
                                       :execution-ctx (:ctx child-room)
                                       :db-conn (some-> child-room :store :conn)
-                                      :kb-conn (some-> room-uuid srooms/room-kb-conn)
+                                      :kb-conn (some->> room-uuid (srooms/room-kb-conn (:ctx child-room)))
                                       :room-id room-uuid
                                       :room-runtime-id (:id child-room)
                                       :room-incarnation (:incarnation child-room)
