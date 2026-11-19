@@ -116,7 +116,7 @@
         ;; the same sha, so both move together. a2b3b24: engine-v2 with the
         ;; v2.yggdrasil layer (PR #305, used from port step 5b).
         org.replikativ/spindel     {:git/url "https://github.com/replikativ/spindel"
-                                    :git/sha "a2b3b24ed6f4999e4e2ca411b1d28b757b42c000"}
+                                    :git/sha "a8e7b8370d167bf8779555c0749433fc4c762e11"}
         ;; probabilistic inference in forkable worlds, split out of spindel:
         ;; the sandbox's infer/ and dist/ namespaces (foerster.core, .dist).
         ;; 0.1.45: savepoint inference throughout, resample-move, tempering,
