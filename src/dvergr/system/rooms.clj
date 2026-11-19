@@ -42,11 +42,6 @@
             [dvergr.substrate.kontor-book :as kontor-book]
             [yggdrasil.adapters.datahike :as dh-adapter]
             [dvergr.substrate.systems :as systems]
-            ;; the old layer and context: only the fork-settlement checks
-            ;; below (`assert-merge-permitted!`, `assert-fork-merge-permitted!`)
-            ;; still use them; port step 5c replaces them
-            [org.replikativ.spindel.yggdrasil :as ygg]
-            [org.replikativ.spindel.engine.core :as ec]
             [org.replikativ.spindel.v2.core :as v2]
             [org.replikativ.spindel.v2.yggdrasil :as v2-ygg]
             [taoensso.telemere :as tel]
@@ -1508,10 +1503,10 @@
               (or (not trunk-policy?) (nil? (trunk-write-refusal w room-id (or id sid))))))))))
 
 (defn- delta-changed?
-  "Whether a fork's merge-base delta of one system (`ygg/context-diff`)
-   changes it: datoms added or retracted, files changed, intents to settle.
-   A delta that is an error, or of a shape not known here, counts as a
-   change."
+  "Whether a fork's delta of one system (the layer's `diff`, from the base
+   recorded at the fork) changes it: datoms added or retracted, files
+   changed, intents to settle. A delta that is an error, or of a shape not
+   known here, counts as a change."
   [delta]
   (cond
     (nil? delta) false
@@ -1523,87 +1518,104 @@
                                      (pos? (long (or removed-datoms 0)))))
     :else true))
 
+(defn- merge-room-id [slug]
+  (some-> slug sdb/room-by-slug :room/id))
+
+(defn- merge-changes
+  "What merging `fork` (a layer `Fork`) would write, by system: a branched
+   system to its delta (nil when the diff omits it: fail closed), a
+   child-only one to `::introduced` (its adoption introduces it: shared
+   deltas omit that). When the diff cannot be read, every inherited system
+   maps to nil."
+  [fork]
+  (let [locators (v2-ygg/locators fork)
+        diff (try (v2-ygg/diff fork) (catch Throwable _ ::unreadable))
+        introduced (into {} (keep (fn [[sid {:keys [child-only]}]] (when child-only [sid ::introduced])))
+                         locators)]
+    (if (= ::unreadable diff)
+      (into introduced (keep (fn [[sid {:keys [child-only]}]] (when-not child-only [sid nil]))) locators)
+      (into introduced
+            (map (fn [sid] [sid (get diff sid)]))
+            (into (set (keys diff))
+                  (keep (fn [[sid {:keys [branch]}]] (when branch sid)))
+                  locators)))))
+
+(defn- refused-systems
+  "The systems of `changes` the room `room-id` may not write and that the
+   merge changes: an introduced one, a missing delta (fail closed) or a
+   delta that changes something."
+  [room-id changes]
+  (let [may-write? (system-write-check room-id false)]
+    (filterv (fn [sid]
+               (and (not (may-write? sid))
+                    (let [delta (get changes sid)]
+                      (or (= ::introduced delta) (nil? delta) (delta-changed? delta)))))
+             (sort (keys changes)))))
+
+(defn- merge-not-permitted [room-id systems]
+  (ex-info (str "The fork changed databases this room may not write (its grant does "
+                "not permit writes, or they were detached): " (pr-str systems)
+                "; discard the fork")
+           {:type ::merge-not-permitted :room/id room-id :systems systems}))
+
 (defn assert-merge-permitted!
-  "Throws when merging the `:ctx` fork whose context is `fork-ctx` into the
-   room `room-id` would change a system the room may not write
-   (`system-write-check`): a fork may have written a KB while the room's grant
-   permitted it, and the grant was downgraded or detached since. Only a
-   system the fork changed counts (`delta-changed?` on its merge-base delta,
-   retractions included). Introducing a child-only protected system also
-   requires a current write grant: shared-pair diffs omit that structural
-   change. Missing deltas for mergeable systems fail closed. Shared,
-   non-mergeable compatibility systems need no state merge. Nothing is
-   diffed when every system in the fork may be written.
-   The room is named by its `slug`: the durable room's, for a fork of a fork."
-  [slug fork-ctx]
-  (let [room-id (some-> slug sdb/room-by-slug :room/id)
-        may-write? (system-write-check room-id false)
-        systems (binding [ec/*execution-context* fork-ctx]
-                  (ygg/registered-systems))
-        blocked (into #{} (remove may-write?) (keys systems))]
-    (when (seq blocked)
-      (let [diff (ygg/context-diff fork-ctx)
-            parent-systems (when-let [parent (:parent-ctx fork-ctx)]
-                             (binding [ec/*execution-context* parent]
-                               (ygg/registered-systems)))
-            changed (filterv
-                     (fn [sid]
-                       (or (not (contains? parent-systems sid))
-                           (and (nil? (get diff sid))
-                                (or (contains? diff sid)
-                                    (satisfies? ygg-protocols/Mergeable (get systems sid))))
-                           (delta-changed? (get diff sid))))
-                     (sort blocked))]
-        (when (seq changed)
-          (throw (ex-info (str "The fork changed databases this room may not write (its grant does "
-                               "not permit writes, or they were detached): " (pr-str changed)
-                               "; discard the fork")
-                          {:type ::merge-not-permitted :room/id room-id :systems changed})))))))
+  "Throws when merging the `:ctx` fork `fork` (the layer's `Fork`) into the
+   room `slug` names would change a system the room may not write
+   (`system-write-check`): a fork may have written a KB while the room's
+   grant permitted it, and the grant was downgraded or detached since. Only
+   a system the fork changed counts (`delta-changed?` on its delta from the
+   recorded base, retractions included); an unbranched system did not
+   change. Introducing a child-only protected system also needs a current
+   write grant. A delta that cannot be read fails closed. The room is named
+   by its `slug`: the durable room's, for a fork of a fork."
+  [slug fork]
+  (let [room-id (merge-room-id slug)
+        changes (merge-changes fork)]
+    (when-let [refused (seq (refused-systems room-id changes))]
+      (throw (merge-not-permitted room-id (vec refused))))))
+
+(defn assert-system-merge-permitted!
+  "`assert-merge-permitted!` for system `sid` alone, against the grants as
+   they are now: the guard immediately before its durable merge (F8, the
+   recheck at the substrate frontier). Returns true when permitted."
+  [slug fork sid]
+  (let [room-id (merge-room-id slug)
+        may-write? (system-write-check room-id false)]
+    (or (may-write? sid)
+        (let [changes (merge-changes fork)]
+          (when (seq (refused-systems room-id (select-keys changes [sid])))
+            (throw (merge-not-permitted room-id [sid])))
+          true))))
 
 (defn assert-fork-merge-permitted!
-  "Fresh room-grant preflight for an adopted ForkHandle settlement leaf.
-
-   The trusted adopter supplies the durable origin room's slug, NOT ancestry
-   copied from an external descriptor. Call from its merge prepare! callback,
-   under the handle's authority lock, before journaling the decision. Only the
-   selected handle's authoritative scope/delta is checked, never its siblings.
-   Only fixed partition leaves are accepted (partition a singleton too).
-   Original handles can outgrow their creation metadata, and their shared
-   delta does not describe every child-only system a merge could introduce.
-   Missing/error deltas for blocked mergeable systems fail closed; unchanged
-   blocked systems do not prevent a no-op merge. Discard and persistence-only
-   commit retries need no write grant.
-
-   This is a fresh preflight, not a transaction with an independent grant
-   writer. It does not grant human decision authority or replace an adopter's
-   own permission checks."
-  [slug handle]
-  (when-not (ygg/fork-handle? handle)
-    (throw (ex-info "Merge permission check requires a ForkHandle"
+  "Fresh room-grant preflight for an adopted settlement leaf (a layer `Fork`
+   from a partition, port step 5c-3), against the durable origin room
+   `slug` the trusted adopter supplies (not ancestry copied from an
+   external descriptor). Only the leaf's own systems are checked, never its
+   siblings', and only fixed partition leaves are accepted. Missing/error
+   deltas for blocked systems fail closed; unchanged blocked systems do not
+   prevent a no-op merge. Discard and persistence-only retries need no
+   write grant. A fresh preflight, not a transaction with a grant writer."
+  [slug fork]
+  (when-not (instance? org.replikativ.spindel.v2.yggdrasil.Fork fork)
+    (throw (ex-info "Merge permission check requires a layer Fork"
                     {:type ::invalid-fork-handle})))
   (let [room-id (:room/id (sdb/room-by-slug slug))]
     (when-not room-id
       (throw (ex-info "Cannot resolve the adopted world's origin room"
                       {:type ::merge-not-permitted :room/slug slug})))
-    (let [may-write? (system-write-check room-id false)
-          descriptor (ygg/fork-descriptor handle)
-          _ (when-not (:fork/partition-of descriptor)
+    (let [descriptor (v2-ygg/describe fork)
+          _ (when-not (:partition-of descriptor)
               (throw (ex-info "Merge permission check requires a fixed partition leaf"
                               {:type ::merge-scope-not-fixed})))
-          diff (try (ygg/fork-diff handle)
-                    (catch Throwable error
-                      (throw (ex-info "Cannot inspect the selected world's merge delta"
-                                      {:type ::merge-not-permitted :room/id room-id} error))))
-          described (into #{} (keep (fn [[sid metadata]]
-                                      (when-not (= :shared (:kind metadata)) sid)))
-                          (:fork/systems descriptor))
-          systems (into described (keys diff))
-          blocked (remove may-write? systems)
-          changed (filterv #(or (nil? (get diff %)) (delta-changed? (get diff %)))
-                           (sort-by pr-str blocked))]
-      (when (seq changed)
+          changes (try (merge-changes fork)
+                       (catch Throwable error
+                         (throw (ex-info "Cannot inspect the selected world's merge delta"
+                                         {:type ::merge-not-permitted :room/id room-id} error))))
+          changes (select-keys changes (:systems descriptor))]
+      (when-let [refused (seq (refused-systems room-id changes))]
         (throw (ex-info "The selected world changed systems its origin room may no longer write"
-                        {:type ::merge-not-permitted :room/id room-id :systems changed}))))))
+                        {:type ::merge-not-permitted :room/id room-id :systems (vec refused)}))))))
 
 (defn- start-gc!
   "Start one system's GC: `gc-system!` answers a partial-cps computation,

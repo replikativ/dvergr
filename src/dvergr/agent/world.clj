@@ -9,9 +9,7 @@
             [dvergr.resource :as resource]
             [dvergr.rooms.forks :as forks]
             [kontor.resource :as kontor]
-            [org.replikativ.spindel.effects.savepoint :as savepoint]
-            [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.yggdrasil :as ygg]))
+            [org.replikativ.spindel.v2.core :as v2]))
 
 (def settlement-policies #{:automatic :review :discard :deferred})
 
@@ -32,46 +30,27 @@
                       :allowed settlement-policies})))
    (let [fork! (if retain-construction!
                  #(d/fork-room-owned! %1 %2 retain-construction!) d/fork-room)
-         work (fork! parent {:isolation :ctx
-                             :fork-opts {:purpose :run
-                                         :owner run-id
-                                               ;; resuming: the systems as the
-                                               ;; savepoint recorded them
-                                         :snapshots snapshots
-                                               ;; A one-admission HOST origin, never
-                                               ;; inheritable delegation authority.
-                                         :checkpoints checkpoints
-                                               ;; Hiring starts an independent computation,
-                                               ;; not a continuation of the parent's session.
-                                         :state-updates
-                                         (savepoint/independent-fork-state
-                                          (savepoint/derive-seed
-                                           (savepoint/seed (:ctx parent))
-                                           :dvergr/run run-id))
-                                              ;; A hired agent receives the
-                                              ;; durable substrate of its
-                                              ;; parent world, but constructs
-                                              ;; a fresh process-local runtime.
-                                              ;; In particular, recursively
-                                              ;; hiring from SCI must not try
-                                              ;; to fork the interpreter that
-                                              ;; is currently evaluating the
-                                              ;; hire! call.
-                                         :forkable-components #{}}
-                                  ;; A Run world is an internal transaction, not
-                                  ;; a child conversation. Nested agents enter
-                                  ;; only through explicit hire/tool effects.
-                             :clone-participants? false})]
+         ;; Port step 5d moves Run worlds onto the layer fully: the Run's
+         ;; task in the fork room's world, settle after its join. Step 7:
+         ;; `snapshots`/`checkpoints` become the fork's `:bases`, and the
+         ;; Run's independent savepoint seed.
+         _ (when (or snapshots checkpoints)
+             (throw (ex-info "Run worlds resumed from savepoints or checkpoints come with port step 7"
+                             {:type ::not-ported :step 7})))
+         ;; A Run world is an internal transaction, not a child
+         ;; conversation: nested agents enter only through explicit
+         ;; hire/tool effects, so no participant is cloned.
+         work (fork! parent {:isolation :ctx :clone-participants? false})]
      ;; the world knows its Run: a resource authority spends from its wallet
      (resource/register-ledger-room! record-room)
-     (binding [ec/*execution-context* (:ctx work)]
-       (ec/swap-state! [:dvergr/run-id] (constantly run-id))
-       ;; A Run owns its payer; never inherit a funded ancestor world's wallet.
-       (ec/swap-state! [:dvergr/wallet]
-                       (constantly {:kind :run :fork-id (:fork-id (:ctx work))
-                                    :run-id run-id :wallet (resource/run-wallet-id run-id)
-                                    :account (kontor/account-ref (resource/run-wallet-id run-id))
-                                    :room-id (:id record-room)})))
+     ;; A Run owns its payer; never inherit a funded ancestor world's wallet
+     ;; (B1, port step 5c-2: keyed by the fork room and world-id)
+     (v2/swap-world! (:ctx work) assoc
+                     :dvergr/run-id run-id
+                     :dvergr/wallet {:kind :run :fork-id (:id (d/fork-handle work))
+                                     :run-id run-id :wallet (resource/run-wallet-id run-id)
+                                     :account (kontor/account-ref (resource/run-wallet-id run-id))
+                                     :room-id (:id record-room)})
      (swap! (:meta work) assoc
             :run-world? true
             :run-id run-id
@@ -99,7 +78,7 @@
   [world reason error]
   (let [fork (:work world)
         handle (d/fork-handle fork)
-        status (some-> handle ygg/fork-disposition :status)
+        status (d/fork-status fork)
         completed (:op (d/settlement fork))]
     (cond->
      (cond
@@ -108,7 +87,7 @@
        (= :discarded completed) {:status :discarded :reason :settled-elsewhere}
        (= :merged status) {:status :merged :reason :settlement-cleanup-failed}
        (= :discarded status) {:status :discarded :reason :settlement-cleanup-failed}
-       (and handle (ygg/open-fork? handle)) {:status :review :reason reason}
+       (and handle (= :open status)) {:status :review :reason reason}
        :else {:status :recovery-required :reason :settlement-authority-unavailable})
       error (assoc :error error))))
 
@@ -121,10 +100,10 @@
       (= :discarded outcome) status
       (= :gone outcome) {:status :recovery-required :reason :discard-unacknowledged}
       (and in-progress?
-           (not= :incomplete (some-> (:work world) d/fork-handle ygg/fork-disposition :status)))
+           (not= :incomplete (d/fork-status (:work world))))
       {:status :review :reason :settlement-in-progress}
       (and (not in-progress?) (#{:merged :discarded} (:op settlement))
-           (not= :incomplete (some-> (:work world) d/fork-handle ygg/fork-disposition :status)))
+           (not= :incomplete (d/fork-status (:work world))))
       {:status (:op settlement) :reason :settled-elsewhere}
       :else (settlement-failure world :settlement-failed nil))))
 
@@ -148,7 +127,7 @@
        (if (= :deferred (:policy world))
          (do (d/discard-deferred (:work world))
              (if (and (= :discarded (:op (d/settlement (:work world))))
-                      (= :discarded (some-> (:work world) d/fork-handle ygg/fork-disposition :status)))
+                      (= :discarded (d/fork-status (:work world))))
                {:status :discarded :reason execution-status}
                {:status :recovery-required :reason :discard-unacknowledged}))
          (discarded world {:status :discarded :reason execution-status}))
@@ -168,11 +147,11 @@
        :else
        (try
          (d/merge-room (:parent world) (:work world)
-                       {:guard (forks/workspace-merge-guard (:parent world) (:work world))})
+                       (forks/workspace-merge-guard (:parent world) (:work world)))
          {:status :merged}
          (catch Throwable t
            (if (and (= :dvergr.discourse/already-settled (:type (ex-data t)))
                     (:in-progress? (ex-data t))
-                    (not= :incomplete (some-> (:work world) d/fork-handle ygg/fork-disposition :status)))
+                    (not= :incomplete (d/fork-status (:work world))))
              {:status :review :reason :settlement-in-progress}
              (settlement-failure world :automatic-merge-failed t))))))))

@@ -122,7 +122,7 @@
           subscribed (:version (v2/value signal))
           never (v2/deferred w)
           task (room-scope/spawn!
-                w (:scope room)
+                w (some-> (:runtime room) deref)
                 #(v2/task
                   (loop [seen subscribed]
                     (let [version (v2/await (next-version signal seen never))]

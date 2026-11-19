@@ -20,14 +20,28 @@
    a world completes, so dvergr keeps its own record of the systems it
    registered in a world (handle and metadata, until `unregister!`). Once
    the world is complete (a closed room), every query here answers from that
-   record, so the room's stores can still be released or retired."
+   record, so the room's stores can still be released or retired; a closed
+   fork that is not settled answers from the layer too (its holder lives
+   until settlement, F11), and from the world state retained at its close
+   (`retain-world-state!`), so it stays reviewable.
+
+   Forks dvergr makes (`fork!`, a `:ctx` fork room) are layer forks; dvergr
+   remembers each one's parent world (`parent-world`)."
   (:require [org.replikativ.spindel.v2.core :as v2]
-            [org.replikativ.spindel.v2.yggdrasil :as ygg])
+            [org.replikativ.spindel.v2.yggdrasil :as ygg]
+            [yggdrasil.protocols :as yp])
   (:import [java.util Collections Map WeakHashMap]))
 
 ;; world -> atom {sid {:handle h :meta m}}: what dvergr registered there and
 ;; has not unregistered (weakly held, by identity)
 (defonce ^:private ^Map records (Collections/synchronizedMap (WeakHashMap.)))
+
+;; world -> its state as it was when its runtime closed (weakly held)
+(defonce ^:private ^Map retained-states (Collections/synchronizedMap (WeakHashMap.)))
+
+;; fork world -> java.lang.ref.WeakReference of its parent world, for the
+;; forks dvergr made
+(defonce ^:private ^Map fork-parents (Collections/synchronizedMap (WeakHashMap.)))
 
 (defn- record-of [w]
   (locking records
@@ -74,13 +88,55 @@
         [before _] (swap-vals! (record-of w) dissoc sid)]
     (boolean (or layer? (contains? before sid)))))
 
+(defn retain-world-state!
+  "Keep `w`'s state as it is now, so it can still be read once `w` is
+   released (`get-in-world`): a room's close calls this before it releases
+   its world. Host only."
+  [w]
+  (require-world! w "retain-world-state!")
+  (when-not (complete? w)
+    (try (.put retained-states w (v2/world-state w))
+         (catch clojure.lang.ExceptionInfo e
+           (when-not (:spindel/released (ex-data e)) (throw e)))))
+  nil)
+
+(defn get-in-world
+  "`v2/get-in-world` that also answers for a released world from the state
+   retained at its close (nil when none was)."
+  [w path]
+  (require-world! w "get-in-world")
+  (if-let [state (when (complete? w) (.get retained-states w))]
+    (get-in state path)
+    (try (v2/get-in-world w path)
+         (catch clojure.lang.ExceptionInfo e
+           (if (:spindel/released (ex-data e))
+             (some-> (.get retained-states w) (get-in path))
+             (throw e))))))
+
+(defn fork!
+  "A layer fork of `parent` (`org.replikativ.spindel.v2.yggdrasil/fork!`,
+   same `opts`) whose parent dvergr remembers (`parent-world`). Returns the
+   layer's `Fork`."
+  [parent opts]
+  (require-world! parent "fork!")
+  (let [fork (ygg/fork! parent opts)]
+    (.put fork-parents (:world fork) (java.lang.ref.WeakReference. parent))
+    fork))
+
+(defn parent-world
+  "The world `w` was forked from when dvergr made the fork (`fork!`), else
+   nil."
+  [w]
+  (some-> (.get fork-parents w) (.get)))
+
 (defn metas
-  "{sid meta} of the systems `w` holds (of a complete world: those dvergr
-   registered and has not unregistered)."
+  "{sid meta} of the systems `w` holds (of a complete world: those the
+   layer still holds for it, an unsettled fork's, and those dvergr
+   registered there and has not unregistered)."
   [w]
   (require-world! w "metas")
   (if (complete? w)
-    (update-vals @(record-of w) :meta)
+    (merge (ygg/systems w) (update-vals @(record-of w) :meta))
     (ygg/systems w)))
 
 (defn has?
@@ -94,9 +150,8 @@
    `system`)."
   [w sid]
   (when (has? w sid)
-    (if (complete? w)
-      (get-in @(record-of w) [sid :handle])
-      (ygg/system w sid))))
+    (or (when (complete? w) (get-in @(record-of w) [sid :handle]))
+        (ygg/system w sid))))
 
 (defn view
   "A read-only view of system `sid` in `w` that never branches, or nil when
@@ -104,14 +159,27 @@
    handle dvergr registered)."
   [w sid]
   (when (has? w sid)
-    (if (complete? w)
-      (get-in @(record-of w) [sid :handle])
-      (ygg/view w sid))))
+    (or (when (complete? w) (get-in @(record-of w) [sid :handle]))
+        (ygg/view w sid))))
+
+(defn held
+  "{sid handle} of the systems `w` holds a handle of, without branching
+   anything: in the world that registered them, every system; in a fork,
+   those it registered or has branched already (an unbranched inherited
+   system has only a read-only view, which is left out). For checks over
+   a world's systems that must not make a fork branch all of them."
+  [w]
+  (into {}
+        (keep (fn [[sid _]]
+                (let [v (try (view w sid) (catch Throwable _ nil))]
+                  (when (satisfies? yp/SystemIdentity v) [sid v]))))
+        (metas w)))
 
 (defn registered
   "{sid handle} of the systems `w` holds, or of those whose `:type` is in
    `types` (a set). Resolves each one: in a fork that branches every system
-   it returns, so callers that need one system name it (`system`)."
+   it returns, so callers that need one system name it (`system`) and
+   checks over all of them use `held`."
   ([w] (registered w nil))
   ([w types]
    (into {}

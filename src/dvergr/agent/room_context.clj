@@ -39,6 +39,13 @@
 ;;                       :execution-ctx ExecutionContext :sandbox-opts map}
 (defonce ^:private room-agent-ctxs (atom {}))
 
+(defn working-context?
+  "Whether `agent-id` has an SCI working context in `room`: an SCI
+   participant, which a `:ctx` fork does not clone until port step 6 forks
+   interpreters."
+  [room agent-id]
+  (contains? @room-agent-ctxs [(:id room) agent-id]))
+
 (defn room-system-id
   "The system-db room UUID for `room`, or — for a FORK — its nearest provisioned
    ancestor's. A fork isn't a system-db room; it shares its parent's yggdrasil

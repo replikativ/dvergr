@@ -151,7 +151,7 @@
         (unchanged!)
         (systems/unregister! *w* owned-id)
         (systems/register! *w* system :repo)
-        (with-redefs [systems/registered (fn [& _] {"first" system "alias" system})]
+        (with-redefs [systems/held (fn [& _] {"first" system "alias" system})]
           (is (= ::gs/workspace-unavailable (error-type #(attempt system)))))
         (unchanged!)
         ;; A different logical identity over this native connection would make
@@ -160,8 +160,8 @@
         (is (= ::gs/workspace-unavailable (error-type #(attempt system))))
         (unchanged!)
         (systems/unregister! *w* "same-conn-alias")
-        (let [registered (systems/registered *w*)]
-          (with-redefs [systems/registered
+        (let [registered (systems/held *w*)]
+          (with-redefs [systems/held
                         (fn [& _] (assoc registered "datahike-conn-alias" (->ConnectionAlias conn)))]
             (is (= ::gs/workspace-unavailable (error-type #(attempt system))))))
         (unchanged!)
@@ -169,7 +169,7 @@
                       (system-id [_] "wrong-type")
                       (system-type [_] :not-geschichte)
                       (capabilities [_] {}))]
-          (with-redefs [systems/registered (fn [& _] {"wrong-type" wrong})]
+          (with-redefs [systems/held (fn [& _] {"wrong-type" wrong})]
             (is (= ::gs/invalid-workspace-system (error-type #(attempt wrong))))))
         (unchanged!)))))
 

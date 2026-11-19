@@ -370,13 +370,13 @@
       :files          [\"side.txt\" \"x.clj\" …] ; changed file paths
       :empty?         false}                    ; true when no diff"
   [fork-ctx]
-  ;; port step 5c: the parent comes from the layer's fork, not `:parent-ctx`
+  ;; the parent is the world dvergr forked (`dvergr.substrate.systems/fork!`)
   (let [in-ctx current-git-system
         fork-sys (in-ctx fork-ctx)]
     (when fork-sys
       (let [fork-branch   (name (p/current-branch fork-sys))
             worktree      (p/working-path fork-sys)
-            parent-ctx    (:parent-ctx fork-ctx)
+            parent-ctx    (systems/parent-world fork-ctx)
             parent-sys    (when parent-ctx (in-ctx parent-ctx))
             parent-wt     (some-> parent-sys p/working-path)
             ;; The fork worktree branches off the parent worktree's ACTUAL HEAD,

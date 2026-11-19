@@ -1,13 +1,20 @@
 (ns dvergr.system.child-only-merge-test
+  "A merge writes the parent room's systems only where the grants of the
+   durable room the fork descends from permit it, checked on the stopped
+   fork and again immediately before each system's durable merge (F8: the
+   recheck at the substrate frontier). A system the fork introduces
+   (child-only) needs a write grant too; a refused merge leaves the fork
+   open."
   (:require [clojure.test :refer [deftest is]]
             [datahike.api :as dh]
             [dvergr.discourse :as discourse]
             [dvergr.room.store.memory :as memory]
+            [dvergr.runtime.ctx :as rctx]
             [dvergr.substrate.datahike :as substrate]
+            [dvergr.substrate.systems :as systems]
             [dvergr.system.db :as sdb]
             [dvergr.system.rooms :as rooms]
-            [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.yggdrasil :as ygg]))
+            [org.replikativ.spindel.v2.yggdrasil :as vygg]))
 
 (defn- database []
   (let [cfg {:store {:backend :memory :id (random-uuid)}
@@ -23,7 +30,7 @@
         scope (str "/memory/child-only-" system-id)
         runtime-id (str "room-kb-child-only-" system-id)
         slug (str "child-only-" room-id)
-        parent (discourse/make-room {:id (keyword slug) :store (memory/make)})]
+        parent (discourse/make-room {:id (keyword slug) :ctx (rctx/world) :store (memory/make)})]
     (try
       (dh/transact (:conn registry) sdb/schema)
       (dh/transact (:conn registry)
@@ -34,11 +41,10 @@
       (dh/transact (:conn kb) [{:db/ident :datum/text :db/valueType :db.type/string
                                 :db/cardinality :db.cardinality/one}])
       (dh/transact (:conn kb) [{:db/id 100 :datum/text "base"}])
-      (binding [ec/*execution-context* (:ctx parent)]
-        (with-redefs [sdb/get-conn (constantly (:conn registry))]
-          (when protected? (sdb/attach! room-id system-id :read-write))
-          (f {:parent parent :room-id room-id :system-id system-id
-              :runtime-id runtime-id :conn (:conn kb)})))
+      (with-redefs [sdb/get-conn (constantly (:conn registry))]
+        (when protected? (sdb/attach! room-id system-id :read-write))
+        (f {:parent parent :room-id room-id :system-id system-id
+            :runtime-id runtime-id :conn (:conn kb)}))
       (finally
         (discourse/close-room! parent)
         (doseq [{:keys [cfg conn]} [registry kb]]
@@ -46,13 +52,15 @@
           (dh/delete-database cfg))))))
 
 (defn- register! [room runtime-id conn]
-  (binding [ec/*execution-context* (:ctx room)]
-    (substrate/provision! {:conn conn :schema? false :system-name runtime-id})))
+  (substrate/provision! (:ctx room) {:conn conn :schema? false :system-name runtime-id :system-type :kb}))
 
 (defn- revoke! [room-id system-id operation]
   (case operation
     :downgrade (sdb/attach! room-id system-id :read)
     :detach (sdb/detach! room-id system-id)))
+
+(defn- in-parent? [parent runtime-id]
+  (contains? (systems/metas (:ctx parent)) runtime-id))
 
 (deftest protected-child-only-adoption-rechecks-current-grants
   (doseq [operation [:downgrade :detach]]
@@ -62,17 +70,17 @@
         (let [fork (discourse/fork-room parent {:isolation :ctx})]
           (try
             (register! fork runtime-id conn)
-            (is (not (contains? (ygg/registered-systems) runtime-id)))
-            (is (not (contains? (ygg/context-diff (:ctx fork)) runtime-id))
-                "Shared-pair deltas omit the capability a merge would introduce")
+            (is (not (in-parent? parent runtime-id)))
+            (is (not (contains? (vygg/diff (discourse/fork-handle fork)) runtime-id))
+                "Shared deltas omit the system a merge would introduce")
             (revoke! room-id system-id operation)
             (is (false? ((rooms/system-write-check room-id false) runtime-id))
                 "The runtime identity must resolve to the revoked protected system")
             (is (thrown-with-msg? clojure.lang.ExceptionInfo #"may not write"
                                   (discourse/merge-room parent fork)))
-            (is (not (contains? (ygg/registered-systems) runtime-id))
+            (is (not (in-parent? parent runtime-id))
                 "Refused settlement must not introduce a protected system")
-            (is (ygg/open-fork? (discourse/fork-handle fork)))
+            (is (= :open (discourse/fork-status fork)))
             (is (nil? (discourse/settlement fork)))
             (finally (discourse/discard fork))))))))
 
@@ -85,7 +93,7 @@
           (try
             (register! fork runtime-id conn)
             (discourse/merge-room parent fork)
-            (is (contains? (ygg/registered-systems) runtime-id))
+            (is (in-parent? parent runtime-id) "the merge adopted it")
             (is (= :merged (:op (discourse/settlement fork))))
             (finally (discourse/discard fork))))))))
 
@@ -98,41 +106,53 @@
         (let [fork (discourse/fork-room parent {:isolation :ctx})
               diff (if (nil? missing-delta) {runtime-id nil} missing-delta)]
           (try
-            (binding [ec/*execution-context* (:ctx fork)]
-              (dh/transact (:conn (ygg/system runtime-id)) [{:db/id 100 :datum/text "changed"}]))
+            (dh/transact (:conn (systems/system (:ctx fork) runtime-id)) [{:db/id 100 :datum/text "changed"}])
             (sdb/detach! room-id system-id)
-            (with-redefs [ygg/context-diff (constantly diff)]
+            (with-redefs [vygg/diff (constantly diff)]
               (is (thrown? clojure.lang.ExceptionInfo (discourse/merge-room parent fork))))
             (is (= "base" (dh/q '[:find ?text . :where [_ :datum/text ?text]] @conn)))
-            (is (ygg/open-fork? (discourse/fork-handle fork)))
+            (is (= :open (discourse/fork-status fork)))
             (finally (discourse/discard fork))))))))
 
 (deftest late-guard-changes-are-rechecked-at-the-substrate-frontier
-  (doseq [operation [:downgrade :detach :register]]
+  (doseq [operation [:downgrade :detach]]
     (with-world
       true
       (fn [{:keys [parent room-id system-id runtime-id conn]}]
-        (when-not (= :register operation) (register! parent runtime-id conn))
-        (let [fork (discourse/fork-room parent {:isolation :ctx})]
+        (register! parent runtime-id conn)
+        (let [fork (discourse/fork-room parent {:isolation :ctx})
+              guarded (atom [])]
           (try
-            (if (= :register operation)
-              ;; At early preflight neither composite names this protected
-              ;; system. The guard introduces it only at the merge frontier.
-              (sdb/detach! room-id system-id)
-              (binding [ec/*execution-context* (:ctx fork)]
-                (dh/transact (:conn (ygg/system runtime-id)) [{:db/id 100 :datum/text "changed"}])))
+            (dh/transact (:conn (systems/system (:ctx fork) runtime-id)) [{:db/id 100 :datum/text "changed"}])
             (is (thrown-with-msg?
                  clojure.lang.ExceptionInfo #"may not write"
                  (discourse/merge-room
                   parent fork
-                  {:guard (fn [settle!]
-                            (if (= :register operation)
-                              (register! fork runtime-id conn)
-                              (revoke! room-id system-id operation))
-                            (settle!))})))
+                  ;; the precheck passed: the grant changes right before the
+                  ;; system's durable merge
+                  {:guard (fn [sid _meta]
+                            (swap! guarded conj sid)
+                            (revoke! room-id system-id operation))})))
+            (is (= [runtime-id] @guarded) "the guard ran at the frontier of the system's merge")
             (is (= "base" (dh/q '[:find ?text . :where [_ :datum/text ?text]] @conn)))
-            (is (ygg/open-fork? (discourse/fork-handle fork)))
+            (is (= :open (discourse/fork-status fork)))
             (is (nil? (discourse/settlement fork)))
-            (when (= :register operation)
-              (is (not (contains? (ygg/registered-systems) runtime-id))))
             (finally (discourse/discard fork))))))))
+
+(deftest a-system-registered-while-the-fork-settles-is-refused
+  ;; the old frontier case "a guard introduces a protected system": the
+  ;; layer refuses a registration in a fork whose settlement is not open,
+  ;; so nothing is introduced behind the precheck's back
+  (with-world
+    true
+    (fn [{:keys [parent room-id system-id runtime-id conn]}]
+      (sdb/detach! room-id system-id)
+      (let [fork (discourse/fork-room parent {:isolation :ctx})]
+        (try
+          (is (thrown-with-msg?
+               clojure.lang.ExceptionInfo #"settlement is not open"
+               (discourse/merge-room parent fork {:precheck #(register! fork runtime-id conn)})))
+          (is (not (in-parent? parent runtime-id)))
+          (is (not (contains? (systems/metas (:ctx fork)) runtime-id)))
+          (is (= :open (discourse/fork-status fork)))
+          (finally (discourse/discard fork)))))))

@@ -20,6 +20,7 @@
             [muschel.fs.geschichte :as mgeschichte]
             [dvergr.substrate.systems :as systems]
             [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.v2.yggdrasil :as ygg]
             [taoensso.telemere :as tel]
             [yggdrasil.adapters.geschichte :as gy]
             [yggdrasil.protocols :as p]))
@@ -280,7 +281,8 @@
 (def ^:private selection-path [:dvergr :workspace :selected-system])
 
 (defn- selection-state [w]
-  (let [state (v2/get-in-world (systems/require-world! w "workspace selection") (pop selection-path))]
+  ;; also of a closed fork, from the state retained at its close (F11)
+  (let [state (systems/get-in-world (systems/require-world! w "workspace selection") (pop selection-path))]
     (when-not (or (nil? state) (map? state))
       (throw (ex-info "Workspace selection state is malformed"
                       {:type ::invalid-workspace-selection})))
@@ -385,7 +387,8 @@
     (throw (ex-info "Expected a registered Geschichte SystemIdentity object"
                     {:type ::invalid-workspace-system})))
   (let [id (p/system-id system)
-        registered (vec (vals (systems/registered w)))
+        ;; the handles `w` holds: a fork branches no other system for this
+        registered (vec (vals (systems/held w)))
         matches (filterv #(and (satisfies? p/SystemIdentity %)
                                (= id (p/system-id %)))
                          registered)]
@@ -509,27 +512,38 @@
   "Review payload for a forked virtual workspace. Includes committed and dirty
   paths; unlike the old implementation it has no host worktree path.
 
+  `fork-ctx` is a fork's world: a `:ctx` fork room's, or any layer fork
+  dvergr made (`dvergr.substrate.systems/fork!`). The baseline is the base
+  the layer recorded for the workspace's system at the fork (the parent's
+  head then), so the diff is the fork's own work even after the parent
+  moved; the parent is the world the fork was made of. An explicitly
+  selected workspace must have its exact parent counterpart (its logical
+  id registered in the parent), never the parent's differently selected
+  repo; a legacy child-only workspace has an empty baseline.
+
   Excludes `review-excluded-prefixes` — media travels with the fork, it just
   does not show up as something to review."
   [fork-ctx]
-  ;; port step 5c: the parent comes from the layer's fork, not `:parent-ctx`
-  (let [{fork-system :system explicit? :explicit?}
-        {:system (current-system fork-ctx) :explicit? (workspace-selected? fork-ctx)}
+  (let [fork-system (current-system fork-ctx)
+        explicit? (workspace-selected? fork-ctx)
+        parent (systems/parent-world fork-ctx)
+        id (some-> fork-system p/system-id str)
         parent-system
         (when fork-system
-          (if-let [parent (:parent-ctx fork-ctx)]
-            (let [id (str (p/system-id fork-system))]
-              ;; A legacy child-only workspace has an empty baseline. An
-              ;; explicitly selected workspace must have its exact parent
-              ;; counterpart, never the parent's differently selected repo.
-              (when (or explicit? (systems/has? parent id)) (selected-system! parent id)))
+          (if parent
+            (when (or explicit? (systems/has? parent id))
+              (when-not (systems/has? parent id)
+                (throw (ex-info "Selected workspace diff requires its parent counterpart"
+                                {:type ::selected-workspace-unavailable :system/id id})))
+              (systems/view parent id))
             (when explicit?
-              (throw (ex-info "Selected workspace diff requires its parent context"
+              (throw (ex-info "Selected workspace diff requires its parent world"
                               {:type ::selected-workspace-unavailable})))))]
     (when fork-system
       (let [conn (gy/connection fork-system)
-            parent-conn (some-> parent-system gy/connection)
-            base (some-> parent-conn repo/head-commit :geschichte.commit/id)
+            recorded (some-> (ygg/fork-of fork-ctx) ygg/locators (get id) :base :snapshot)
+            base (or (some-> recorded str parse-uuid)
+                     (some-> parent-system gy/connection repo/head-commit :geschichte.commit/id))
             head (some-> conn repo/head-commit :geschichte.commit/id)
             changes (filterv reviewable?
                              (if base

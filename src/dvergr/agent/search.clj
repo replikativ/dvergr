@@ -45,8 +45,7 @@
             [dvergr.room.registry :as rreg]
             [dvergr.room.store :as store]
             [dvergr.rooms.forks :as forks]
-            [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.yggdrasil :as ygg]))
+            [org.replikativ.spindel.engine.core :as ec]))
 
 (def policies #{:automatic :review :keep-all})
 
@@ -170,16 +169,16 @@
    Message-only forks have no substrate handle and use completed settlement."
   [fork]
   (boolean
-   (if-let [handle (d/fork-handle fork)]
-     (= :merged (:status (ygg/fork-disposition handle)))
+   (if (d/fork-handle fork)
+     (= :merged (d/fork-status fork))
      (= :merged (:op (d/settlement fork))))))
 
 (defn- incomplete? [fork]
-  (= :incomplete (some-> fork d/fork-handle ygg/fork-disposition :status)))
+  (= :incomplete (d/fork-status fork)))
 
 (defn- reviewable? [fork]
-  (if-let [handle (d/fork-handle fork)]
-    (ygg/open-fork? handle)
+  (if (d/fork-handle fork)
+    (= :open (d/fork-status fork))
     (nil? (d/settlement fork))))
 
 (defn- project-merged!
@@ -245,7 +244,7 @@
                      ;; refused before merging, still there and unclaimed: it
                      ;; waits in review for a person
                      (and (rreg/lookup (:world member)) (reviewable? fork)
-                          (not (:active? (:dvergr.discourse/settlement-claim @(:meta fork)))))
+                          (nil? (d/settlement-claim fork)))
                      {:outcome :review :status :settled :error (:error merged)}
                      ;; another settlement is in progress: reconciled on retry
                      :else {:status :pending :error (:error merged)})))))))

@@ -120,7 +120,12 @@
             ids
             ;; memo of the walk from `root`: {:pos p :entries [...]}, starting
             ;; with `history`
-            log-cache])
+            log-cache
+            ;; the relay to the peer bus, nil without one: atom of {:pos p
+            ;; :target bus :tag m}, `:pos` the position after the last message
+            ;; it handed over, so a relay restarted after its room's runtime was
+            ;; stopped (a refused fork merge, F5) resumes there
+            relay])
 
 (defn- in-bus-world
   "Call `f` with the bus's world bound for host-created positions (a body
@@ -137,12 +142,15 @@
 (declare post!)
 
 (defn- start-relay!
-  "A task in the bus's world that walks its stream from the start and hands
-   each message, with `relay-tag` merged underneath (the original's fields
-   win), to `target`'s world (`send-world!`: cross-world, never blocking this
-   world). The daemon peer-bus is the usual target."
-  [bus target relay-tag spawn]
-  (let [start (:root bus)
+  "A task in the bus's world that walks its stream from the relay's position
+   and hands each message, with the relay's tag merged underneath (the
+   original's fields win), to its target's world (`send-world!`:
+   cross-world, never blocking this world), recording the position after
+   each. The daemon peer-bus is the usual target. `spawn` runs the
+   task-creating function in the room's runtime."
+  [bus spawn]
+  (let [relay (:relay bus)
+        {start :pos target :target relay-tag :tag} @relay
         tw (:world target)]
     (spawn
      #(v2/task
@@ -154,7 +162,18 @@
                     (catch Throwable t
                       (tel/log! {:level :warn :id ::relay-failed
                                  :data {:error (ex-message t)}})))))
+           (swap! relay assoc :pos nx)
            (recur nx)))))))
+
+(defn restart-relay!
+  "Start the bus's relay again from where the last one stopped, in the
+   room's runtime (`spawn` as for `create-bus`): after the runtime that ran
+   it was stopped (F5's restart of a fork whose merge was refused). No-op
+   for a bus without a relay. Host only."
+  [bus spawn]
+  (when (:relay bus)
+    (start-relay! bus spawn))
+  nil)
 
 (defn create-bus
   "Construct a Bus: a stream in the world `:ctx`.
@@ -185,10 +204,11 @@
                  (atom []) (java.util.concurrent.locks.ReentrantLock.) (atom [])
                  (java.util.concurrent.atomic.AtomicBoolean. false)
                  (atom (into #{} (keep :id) history))
-                 (atom {:pos root :entries history}))]
+                 (atom {:pos root :entries history})
+                 (when relay-to
+                   (atom {:pos root :target relay-to :tag (or relay-tag {})})))]
     (when relay-to
-      (start-relay! b relay-to (or relay-tag {})
-                    (or spawn (fn [f] (in-bus-world b f)))))
+      (start-relay! b (or spawn (fn [f] (in-bus-world b f)))))
     b))
 
 ;; ============================================================================

@@ -39,7 +39,7 @@
 
 ;; macros can't be re-exported via (def … @#'…) — delegate explicitly
 (defmacro with-room
-  "Bind a room's execution context for a block. See `dvergr.discourse/with-room`."
+  "Bind a room's world (`v2/*world*`) for a block. See `dvergr.discourse/with-room`."
   [room & body]
   `(dvergr.discourse/with-room ~room ~@body))
 

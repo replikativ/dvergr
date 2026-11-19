@@ -1,9 +1,13 @@
 (ns dvergr.test-support
   "Shared by tests."
   (:require [clojure.test :as t]
+            [datahike.api :as dh]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.substrate.systems :as systems]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [geschichte.repo :as repo]
+            [org.replikativ.spindel.v2.core :as v2]
+            [yggdrasil.adapters.datahike :as dh-adapter]
+            [yggdrasil.adapters.geschichte :as gy]))
 
 (defn skip!
   "Report the running test as pending. A test that needs a checkout the machine
@@ -55,6 +59,8 @@
     {#'systems/registered (fn [x & _] (world! x) @registry)
      #'systems/metas (fn [x] (world! x) (update-vals @registry (constantly {})))
      #'systems/system (fn [x id] (world! x) (get @registry id))
+     #'systems/view (fn [x id] (world! x) (get @registry id))
+     #'systems/held (fn [x] (world! x) @registry)
      #'systems/has? (fn [x id] (world! x) (contains? @registry id))
      #'systems/register! (or register
                              (fn [x system & _] (world! x)
@@ -62,3 +68,43 @@
                                (:id system)))
      #'systems/unregister! (or unregister
                                (fn [x id] (world! x) (swap! registry dissoc id) true))}))
+
+(defn register-repository!
+  "An in-memory Geschichte repository with `files` ({path text}) committed,
+   registered in world `w` as system `id` of type `:repo`. Returns its
+   connection."
+  ([w id] (register-repository! w id {"identity.txt" id}))
+  ([w id files]
+   (let [cfg (assoc @(requiring-resolve 'dvergr.substrate.geschichte/repository-options)
+                    :store {:backend :memory :id (random-uuid)})]
+     (dh/create-database cfg)
+     (let [conn (dh/connect cfg)]
+       (try
+         (repo/init! conn {:name id})
+         (doseq [[path text] files]
+           (repo/write! conn path (.getBytes (str text) "UTF-8")))
+         (repo/stage-all! conn)
+         (repo/commit! conn {:message "Seed"})
+         (systems/register! w (gy/create conn {:system-name id}) :repo)
+         conn
+         (catch Throwable e (dh/release conn) (throw e)))))))
+
+(defn register-datahike!
+  "An in-memory Datahike store with a `:datum/text` attribute, registered in
+   world `w` as system `id` of dvergr `type` (default `:kb`). Returns its
+   connection."
+  ([w id] (register-datahike! w id :kb))
+  ([w id type]
+   (let [cfg {:store {:backend :memory :id (random-uuid)} :schema-flexibility :write
+              :keep-history? true :commit-graph? true}]
+     (dh/create-database cfg)
+     (let [conn (dh/connect cfg)]
+       (dh/transact conn [{:db/ident :datum/text :db/valueType :db.type/string
+                           :db/cardinality :db.cardinality/one}])
+       (systems/register! w (dh-adapter/create conn {:system-name id}) type)
+       conn))))
+
+(defn texts
+  "The `:datum/text` values of a Datahike connection, sorted."
+  [conn]
+  (sort (dh/q '[:find [?t ...] :where [_ :datum/text ?t]] @conn)))

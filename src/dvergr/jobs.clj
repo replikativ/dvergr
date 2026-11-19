@@ -26,6 +26,7 @@
             [dvergr.room.registry :as rreg]
             [dvergr.room.store :as store]
             [dvergr.runtime.host :as host]
+            [dvergr.runtime.room-scope :as room-scope]
             [org.replikativ.spindel.v2.core :as v2]
             [taoensso.telemere :as tel]))
 
@@ -276,8 +277,11 @@
                :changed (atom (promise))
                :before-finish before-finish :settled settled :finish finish :reason-of reason-of}
         constructed (promise)
-        task (binding [v2/*world* (:ctx room)]
-               (v2/task
+        ;; the room's runtime owns it (F9): fork-local, never run in a fork
+        ;; of the room's world
+        task (room-scope/spawn!
+              (:ctx room) (some-> (:runtime room) deref)
+              #(v2/task
                 (let [h (try (work id)
                              (catch Throwable t
                                (swap! state assoc :work {:error t})

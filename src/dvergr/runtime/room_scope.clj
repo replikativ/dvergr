@@ -1,25 +1,38 @@
 (ns dvergr.runtime.room-scope
-  "Who owns what a room runs (port step 3, research F2).
+  "Who owns what a room runs (port step 3, research F2; F9).
 
-   A room is a v2 world. Everything a top-level room runs (participants,
-   listeners, the relay, projections, the scheduler) is a task created by the
-   host in the room's world, so the world's root scope owns it: closing the
-   room is `release-world!` + `await-complete`, which cancels and joins all of
-   it at once.
+   A room is a v2 world. Everything a room runs (participants, listeners,
+   the relay, projections, the scheduler, the clock, Run tasks) is a task in
+   the room's runtime: the subtree of one owner task (`start!`), started
+   **fork-local** (spec F9, engine Z#77). Every task the owner's runs create
+   is fork-local too (structured inheritance), so in any fork of the room's
+   world, whoever makes it (a `:ctx` fork room, a Run world, foerster), the
+   runtime is retired at the fork's first gate entry: never resumed, no
+   finalizers, no timers. Everything else of the world (its state, signals,
+   root-owned sources, computations) is inherited live. A fork room starts a
+   runtime owner of its own.
 
-   A `:none` fork (a message-only probe: `simulate-reply`,
-   `imagine-conversation`) stays in its parent's world, so the parent can
-   await the fork's asks. It gets an owner of its own: a room task in the
-   parent's world (D1). The host never spawns the fork's work directly; it
-   appends a spawn request to the owner's control stream, and the owner's
-   body runs it, so every task the fork runs is a structured child of the
-   owner's run scope. Closing the fork is `cancel-task!` on the owner +
-   `await-joined`: it cancels and joins exactly the fork's work, nothing of
-   the parent's.
+   The owner is a room task in the room's world. The host never spawns the
+   room's work directly; it appends a spawn request to the owner's control
+   stream, and the owner's body runs it, so every task the room runs is a
+   structured child of the owner's run scope. Coordination sources the
+   runtime shares with work outside it (semaphores, deferreds a runtime task
+   delivers) live inside it: a permit held by a retired runtime task is never
+   released in a fork.
 
-   `spawn!` is the one entry for both: `(spawn! world owner f)` calls `f`, a
-   function that creates a task (`v2/task`) and returns its handle, in the
-   room's scope."
+   A top-level room and a `:ctx` fork room own their world: closing them is
+   `release-world!` + `await-complete`, which cancels and joins the owner
+   with everything else. A `:none` fork (a message-only probe:
+   `simulate-reply`, `imagine-conversation`) stays in its parent's world
+   with an owner of its own there (D1), so the parent can await the fork's
+   asks: closing it is `cancel-task!` on the owner + `await-joined`, exactly
+   the fork's work. Stopping a `:ctx` fork for its merge (F5) is the same
+   cancel and join of its owner, without releasing the world.
+
+   `spawn!` is the one entry: `(spawn! world owner f)` calls `f`, a function
+   that creates a task (`v2/task`) and returns its handle, in the owner's
+   scope (the world's root scope when `owner` is nil).
+"
   (:require [org.replikativ.spindel.v2.core :as v2]
             [dvergr.runtime.host :as host]
             [taoensso.telemere :as tel]))
@@ -30,15 +43,17 @@
   (.write w "#Owner{}"))
 
 (defn start!
-  "A room task in world `w` owning a `:none` fork's work: it reads spawn
-   requests from its control stream and runs each in its body. Host only."
+  "A room's runtime owner in world `w`: a fork-local task (Z#77) that reads
+   spawn requests from its control stream and runs each in its body, so
+   every task of the room's runtime is a fork-local child of it. Host only."
   [w]
   (when (v2/active-run)
     (throw (ex-info "A room task is started from the host" {:type ::in-body})))
   (let [control (v2/stream w)
         pos (v2/position control)
         task (binding [v2/*world* w]
-               (v2/task
+               (v2/task-with
+                {:fork-local true}
                 (loop [p pos]
                   (when-let [[{:keys [f reply]} nx] (v2/await p)]
                     ;; `f` creates its task here: a child of this run's scope

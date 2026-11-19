@@ -2,12 +2,16 @@
   "Shared fork-management operations the TUI and web both call — describe a
    fork vs its parent, merge a fork back, or discard it. Thin wrappers over
    `dvergr.discourse` + `dvergr.substrate.geschichte` so the two surfaces behave
-   identically. Call with the daemon execution context bound.
+   identically.
 
    Two kinds of fork (see `dvergr.discourse/fork-room`):
-   - `:isolation :ctx` — its own forked context with real Datahike and
-     Geschichte workspace branches; merging actually collapses those branches into the parent.
-   - `:isolation :none` — shares the parent context; \"merge\" is just a
+   - `:isolation :ctx` — a layer fork of the room's world
+     (`org.replikativ.spindel.v2.yggdrasil`) whose Datahike and Geschichte
+     stores branch when the fork first uses them; merging collapses those
+     branches into the parent. Review (`review`, `state-token`,
+     `fork-diff`, `fork-conflicts`, `uncommitted`) reads host data, so it
+     also works on a fork whose runtime was closed (F11).
+   - `:isolation :none` — shares the parent world; \"merge\" is just a
      conversation-log append, and there is no git history to browse."
   (:require [dvergr.room.registry :as rreg]
             [dvergr.agent.run :as agent-run]
@@ -18,9 +22,8 @@
             [geschichte.repo :as repo]
             [clojure.string :as str]
             [hasch.core :as hasch]
-            [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.yggdrasil :as ygg]
-            [yggdrasil.protocols :as yp]))
+            [dvergr.substrate.systems :as systems]
+            [org.replikativ.spindel.v2.yggdrasil :as vygg]))
 
 (declare fork-diff)
 
@@ -141,10 +144,10 @@
   (boolean (some-> room :meta deref :forked-from)))
 
 (defn ctx-fork?
-  "True when the fork holds its OWN forked execution context (`:isolation
-   :ctx`) — i.e. it has real branches to merge. `:none` forks share the
-   parent ctx, which may itself already be forked. The canonical ForkHandle,
-   not the context's ancestry, distinguishes the two isolation modes."
+  "True when the fork holds its OWN forked world (`:isolation :ctx`) — i.e.
+   it has stores to merge. `:none` forks share the parent world, which may
+   itself be a fork. The fork's layer record, not the world's ancestry,
+   distinguishes the two isolation modes."
   [fork]
   (boolean (d/fork-handle fork)))
 
@@ -152,7 +155,7 @@
   "Fork `room` into an isolated `:ctx` branch — its own Geschichte workspace
    branch + Datahike branches — so the fork can later be merged (`reconcile-merge!`) or discarded
    (`discard!`). The canonical fork op both the TUI (`f`) and web (`/fork`) call.
-   Returns the new fork Room. Call with the daemon execution context bound."
+   Returns the new fork Room."
   [room]
   (d/fork-room room {:isolation :ctx}))
 
@@ -201,26 +204,26 @@
 
 ;; ---------------------------------------------------------------------------
 ;; Unified diff + tier classification — the substrate the agent merge-reviewer
-;; and the TUI/web review flow both read. The per-system merge-base diff/conflicts
-;; now live in the spindel bridge (`spindel.yggdrasil/context-diff` /
-;; `context-conflicts`), which resolves each sub-system on snapshot-ids over
-;; the forked context's registered systems. These are thin fork-shaped wrappers.
+;; and the TUI/web review flow both read: the layer's per-system diff (from the
+;; base recorded at the fork) and conflicts (against the parent's head), over
+;; the systems the fork branched. Host data: also on a closed fork.
 ;; ---------------------------------------------------------------------------
 
 (defn fork-diff
-  "Per-system delta of a `:ctx` fork vs its parent — the unified diff a reviewer
-   reads: {system-id → typed yggdrasil delta (GitDiff / DatahikeDiff / DiffError)}.
-   nil for `:none` forks (no branched substrate)."
+  "Per-system delta of a `:ctx` fork's own changes since its fork — the
+   unified diff a reviewer reads: {system-id → typed yggdrasil delta
+   (GitDiff / DatahikeDiff / DiffError, a book's `{:intents …}`)}, for the
+   systems it branched. nil for `:none` forks (no branched substrate)."
   [fork]
-  (when (ctx-fork? fork)
-    (ygg/context-diff (:ctx fork))))
+  (when-let [f (d/fork-handle fork)]
+    (vygg/diff f)))
 
 (defn fork-conflicts
   "Per-system conflicts of a `:ctx` fork vs its parent, each tagged `:system`.
    Often empty (datahike conflict detection is conservative today)."
   [fork]
-  (when (ctx-fork? fork)
-    (ygg/context-conflicts (:ctx fork))))
+  (when-let [f (d/fork-handle fork)]
+    (vygg/conflicts f)))
 
 (defn- delta-trivial?
   "Did the FORK contribute nothing meaningful in this system? Duck-typed over
@@ -306,6 +309,11 @@
      (throw (ex-info "An explicit publication validator must be a host function"
                      {:type ::invalid-publication-validator})))
    (do
+     ;; a descriptor acts in the world it names: it must be this room's (a
+     ;; parent's descriptor is no capability in its fork's room)
+     (when-not (identical? (:world workspace) (:ctx room))
+       (throw (ex-info "The workspace descriptor is not one of this room's world"
+                       {:type :dvergr.substrate.geschichte/workspace-unavailable :room (:id room)})))
      (let [{:keys [conn]} (git/assert-workspace-current! workspace)
            rel #(str/replace (str %) #"^/+" "")
            expected (update-keys expected rel)
@@ -415,32 +423,25 @@
                     {:type ::parent-dirty :parent (:id parent) :uncommitted dirty}))))
 
 (defn- prepare-workspaces!
-  "Make `fork` mergeable into `parent`: commit the fork's work (a merge adopts
-   commits only), and refuse a parent with uncommitted changes here, before
-   the merge fences the fork (geschichte refuses a merge into a dirty
-   workspace, and that refusal left the fork fenced, unmergeable)."
+  "Make `fork` mergeable into `parent`: refuse a parent with uncommitted
+   changes (geschichte refuses a merge into a dirty workspace) and commit the
+   fork's work (a merge adopts commits only)."
   [parent fork]
   (refuse-dirty-parent! parent)
   (commit-workspace! fork (str "Work of fork " (name (:id fork)))))
 
+(defn- parent-workspace-lock [parent]
+  (some-> (git/current-workspace (:ctx parent)) :conn git/workspace-lock))
+
 (defn workspace-merge-guard
-  "A `discourse/merge-room` guard for unpinned workspace settlement.
-   Runs after the fork's work is drained: refuse a dirty parent, commit the
-   quiescent fork, then recheck live merge permissions against those commits.
-   Hold the parent's workspace lock through preparation and substrate merge.
-   Pinned review-state guards remain separate: they must not alter their input."
+  "`discourse/merge-room` options for an unpinned workspace settlement: the
+   parent's workspace lock is held through the whole settlement, and the
+   precheck, on the stopped fork, refuses a dirty parent and commits the
+   fork's work, before the merge permissions are checked against those
+   commits."
   [parent fork]
-  (fn [merge-substrate!]
-    (let [workspace (git/current-workspace (:ctx parent))
-          settle! (fn []
-                    (prepare-workspaces! parent fork)
-                    (when (d/fork-handle fork)
-                      (srooms/assert-merge-permitted!
-                       (or (some-> fork :meta deref :origin-slug) (:slug parent)) (:ctx fork)))
-                    (merge-substrate!))]
-      (if workspace
-        (locking (git/workspace-lock (:conn workspace)) (settle!))
-        (settle!)))))
+  {:workspace-lock (parent-workspace-lock parent)
+   :precheck #(prepare-workspaces! parent fork)})
 
 (defn uncommitted
   "What `room`'s workspace holds that is not committed, exactly: one entry per
@@ -459,22 +460,21 @@
                    {:path path :status e :worktree (get work path) :index (get index path)}))))))))
 
 (defn state-token
-  "A content hash of `fork`'s state: its mergeable systems' snapshot ids
-   (workspace commit, datahike commit, …) and what its uncommitted files hold
-   (a merge commits them). It changes whenever the fork does, so a merge can
-   be pinned to the state that was reviewed (the `room_merge` op's
-   `expect-state`, `dvergr.ops` `:room/merge`; `merge!` checks it inside the
-   merge). nil for non-`:ctx` forks."
+  "A content hash of `fork`'s state: its systems' snapshot ids (the layer's
+   `snapshot-ids`: a branched system's head, else the base recorded at the
+   fork) and what its uncommitted files hold (a merge commits them). It
+   changes whenever the fork does, so a merge can be pinned to the state that
+   was reviewed (the `room_merge` op's `expect-state`, `dvergr.ops`
+   `:room/merge`; `merge!` checks it again on the stopped fork). Host data:
+   also of a closed fork. nil for non-`:ctx` forks."
   [fork]
   (when (ctx-fork? fork)
     (let [dirty (uncommitted fork)]
-      (binding [ec/*execution-context* (:ctx fork)]
-        (str (hasch/uuid
-              (cond-> (into (sorted-map)
-                            (for [[sid sys] (ygg/registered-systems)
-                                  :when (satisfies? yp/Mergeable sys)]
-                              [(str sid) (str (yp/snapshot-id sys))]))
-                dirty (assoc "workspace/uncommitted" dirty))))))))
+      (str (hasch/uuid
+            (cond-> (into (sorted-map)
+                          (map (fn [[sid id]] [(str sid) (str id)]))
+                          (vygg/snapshot-ids (:ctx fork)))
+              dirty (assoc "workspace/uncommitted" dirty)))))))
 
 (defn review
   "Everything a reviewer (agent or human) needs to decide a merge:
@@ -492,41 +492,49 @@
       {:tier (if (and (= :trivial tier) (seq uncommitted)) :reviewable tier)
        :diff diff :conflicts conf :uncommitted (vec uncommitted) :state state})))
 
+(defn- assert-state! [fork expect-state]
+  (let [now (state-token fork)]
+    (when (not= expect-state now)
+      (throw (ex-info (str "Fork " (name (:id fork)) " changed since it was reviewed"
+                           " (reviewed " expect-state ", now " now "); review it again")
+                      {:type ::fork-changed :expected expect-state :actual now})))))
+
 (defn- pinned
-  "A `discourse/merge-room` guard: inside the merge (the fork's work closed
-   and drained), under the fork's workspace lock (no write between the check
-   and the merge), the fork must still be in `expect-state`; then its
-   uncommitted files are committed and the substrate merged."
-  [fork expect-state]
-  (fn [merge-substrate!]
-    (binding [ec/*execution-context* (:ctx fork)]
-      (let [check-and-merge
-            (fn []
-              (let [now (state-token fork)]
-                (when (not= expect-state now)
-                  (throw (ex-info (str "Fork " (name (:id fork)) " changed since it was reviewed"
-                                       " (reviewed " expect-state ", now " now "); review it again")
-                                  {:type ::fork-changed :expected expect-state :actual now}))))
-              (commit-workspace! fork (str "Work of fork " (name (:id fork))))
-              (merge-substrate!))]
-        (if-let [ws (git/current-workspace (:ctx fork))]
-          (locking (git/workspace-lock (:conn ws)) (check-and-merge))
-          (check-and-merge))))))
+  "`discourse/merge-room` options for a merge pinned to `expect-state`: the
+   parent's workspace lock is held through the settlement, and the
+   precheck, on the stopped fork and under the fork's workspace lock (no
+   write between the check and the commit), refuses a dirty parent, checks
+   the fork is still in `expect-state`, then commits its uncommitted files."
+  [parent fork expect-state]
+  {:workspace-lock (parent-workspace-lock parent)
+   :precheck (fn []
+               (refuse-dirty-parent! parent)
+               (let [check-and-commit
+                     (fn []
+                       (assert-state! fork expect-state)
+                       (commit-workspace! fork (str "Work of fork " (name (:id fork)))))]
+                 (if-let [ws (git/current-workspace (:ctx fork))]
+                   (locking (git/workspace-lock (:conn ws)) (check-and-commit))
+                   (check-and-commit))))})
+
+(defn- merge-opts [parent fork expect-state]
+  (if expect-state
+    (pinned parent fork expect-state)
+    (workspace-merge-guard parent fork)))
 
 (defn merge!
   "Merge a fork into its parent (`discourse/merge-room`). With
-   `:expect-state` (a `state-token`), only if the fork is still in that state,
-   checked inside the merge. Returns {:ok? true :parent-slug ...} or {:ok?
+   `:expect-state` (a `state-token`), only if the fork is still in that state:
+   checked before the merge (a stale review never stops the fork) and again
+   on the stopped fork. Returns {:ok? true :parent-slug ...} or {:ok?
    false :error ...}."
   [fork & {:keys [expect-state]}]
   (try
     (require-settleable! fork :merge)
     (if-let [parent (rreg/lookup (:parent-id fork))]
       (let [run-id (some-> fork :meta deref :run-id)]
-        (if expect-state
-          (do (refuse-dirty-parent! parent)
-              (d/merge-room parent fork {:guard (pinned fork expect-state)}))
-          (d/merge-room parent fork {:guard (workspace-merge-guard parent fork)}))
+        (when expect-state (assert-state! fork expect-state))
+        (d/merge-room parent fork (merge-opts parent fork expect-state))
         (when run-id
           (agent-run/update-durable-settlement! (run-record-room fork parent) run-id :merged :review-approved))
         {:ok? true :parent-slug (:slug parent) :parent-id (:id parent)})
@@ -572,17 +580,16 @@
           conflicts))))
 
 (defn- apply-resolutions!
-  "Override conflicted fields in the parent with the agent's chosen values.
-   THEIRS picks already won the force-merge, so only non-THEIRS need a write."
-  [fork resolutions]
-  (let [pctx (or (some-> fork :ctx :parent-ctx) (:ctx fork))
-        tx   (requiring-resolve 'datahike.api/transact)]
-    (binding [ec/*execution-context* pctx]
-      (doseq [{:keys [system entity attr resolved theirs]} resolutions
-              :when (not= resolved theirs)]
-        (when-let [conn (:conn (ygg/system system))]
-          (try (tx conn [[:db/add entity attr resolved]])
-               (catch Throwable _ nil)))))))
+  "Override conflicted fields in the parent (its world's stores) with the
+   agent's chosen values. THEIRS picks already won the force-merge, so only
+   non-THEIRS need a write."
+  [parent resolutions]
+  (let [tx (requiring-resolve 'datahike.api/transact)]
+    (doseq [{:keys [system entity attr resolved theirs]} resolutions
+            :when (not= resolved theirs)]
+      (when-let [conn (:conn (systems/system (:ctx parent) system))]
+        (try (tx conn [[:db/add entity attr resolved]])
+             (catch Throwable _ nil))))))
 
 (defn reconcile-merge!
   "Merge a fork, reconciling genuine 3-way field conflicts with a one-shot agent.
@@ -611,13 +618,12 @@
       :else
       (if-let [parent (rreg/lookup (:parent-id fork))]
         (try
-          (if expect-state (refuse-dirty-parent! parent) (prepare-workspaces! parent fork))
+          (when expect-state (assert-state! fork expect-state))
           (let [call        (requiring-resolve 'dvergr.tools.llm-call/cheap-llm-call)
                 resp        (call reconcile-instruction (reconcile-prompt conflicts) {})
                 resolutions (parse-resolutions (:text resp) conflicts)]
-            (d/merge-room parent fork (cond-> {:merge-opts {:force true}}
-                                        expect-state (assoc :guard (pinned fork expect-state))))
-            (apply-resolutions! fork resolutions)
+            (d/merge-room parent fork (assoc (merge-opts parent fork expect-state) :force? true))
+            (apply-resolutions! parent resolutions)
             (try ((requiring-resolve 'dvergr.rooms.messages/refresh!) parent)
                  (catch Throwable _ nil))
             {:ok? true :reconciled (count resolutions) :resolutions resolutions

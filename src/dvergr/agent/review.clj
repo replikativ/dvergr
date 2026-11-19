@@ -49,7 +49,7 @@
             [dvergr.system.rooms :as rooms]
             [hasch.core :as hasch]
             [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.yggdrasil :as ygg]
+            [dvergr.substrate.systems :as systems]
             [yggdrasil.protocols :as yp]))
 
 (def default-spec
@@ -129,9 +129,11 @@
     (rooms/kb-system-name (:system/scope system))))
 
 (defn- kb-snapshots [fork sid]
-  (binding [ec/*execution-context* (:ctx fork)]
-    (let [child (ygg/system sid)
-          parent (when child (ygg/parent-system child))]
+  ;; the fork's KB and its parent world's (the world it was forked from)
+  (do
+    (let [parent-w (systems/parent-world (:ctx fork))
+          child (when parent-w (systems/system (:ctx fork) sid))
+          parent (when child (systems/system parent-w sid))]
       (when-not (and child parent)
         (throw (ex-info "Review KB is missing from fork or parent" {:system sid})))
       (let [head (yp/snapshot-id child)

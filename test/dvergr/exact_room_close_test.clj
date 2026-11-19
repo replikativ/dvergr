@@ -16,8 +16,14 @@
             [dvergr.runtime.ctx :as rctx]
             [dvergr.runtime.host :as host]
             [dvergr.runtime.room-scope :as room-scope]
+            [dvergr.rooms :as rooms]
+            [dvergr.rooms.forks :as forks]
+            [dvergr.substrate.geschichte :as geschichte]
+            [dvergr.test-support :as test-support]
+            [geschichte.repo :as repo]
             [org.replikativ.spindel.v2.core :as v2]
-            [org.replikativ.spindel.v2.combinators :as vc])
+            [org.replikativ.spindel.v2.combinators :as vc]
+            [org.replikativ.spindel.v2.yggdrasil :as vygg])
   (:import [java.util.concurrent CountDownLatch]))
 
 (defn- failure [f] (try (f) nil (catch Throwable error error)))
@@ -540,3 +546,133 @@
        (is (not (discourse/room-closed? room)))
        (is (nil? (discourse/close-room! room)))
        (is (discourse/room-closed? room))))))
+
+;; ---------------------------------------------------------------------------
+;; `:ctx` forks (port step 5c): closing a fork ends its runtime only (F11),
+;; a room's close ends its forks' runtimes and the end of its world discards
+;; them, deleting a room with unsettled forks is refused unless asked to
+;; discard them (D3), and the room's runtime never runs in a fork (F9)
+
+(defn- commit-in! [room path text]
+  (let [{:keys [conn]} (geschichte/current-workspace (:ctx room))]
+    (repo/write! conn path (.getBytes ^String text "UTF-8"))
+    (repo/stage-all! conn)
+    (repo/commit! conn {:message (str "Add " path)})))
+
+(defn- repo-room [make!]
+  (let [room (make! (keyword (str "forked-" (random-uuid))))]
+    (test-support/register-repository! (:ctx room) (str "room-repo-" (name (:id room))))
+    room))
+
+(defn- await-status [fork status]
+  (let [deadline (+ (System/currentTimeMillis) 10000)]
+    (while (and (not= status (discourse/fork-status fork)) (< (System/currentTimeMillis) deadline))
+      (Thread/sleep 20))
+    (discourse/fork-status fork)))
+
+(deftest close-keeps-ctx-forks-unsettled-and-reviewable
+  (fixture
+   (fn [make!]
+     (let [parent (repo-room make!)
+           fork (discourse/fork-room parent {:isolation :ctx})]
+       (discourse/join fork (discourse/echo :echo))
+       (commit-in! fork "work.txt" "reviewed work")
+       (let [token (forks/state-token fork)]
+         (is (nil? (discourse/close-room! fork)))
+         (testing "its runtime ended"
+           (is (discourse/room-closed? fork))
+           (is (v2/complete? (:ctx fork)))
+           (is (empty? @(:participants fork))))
+         (testing "it stays unsettled, registered and reviewable (F11, D3)"
+           (is (= :open (discourse/fork-status fork)))
+           (is (identical? fork (registry/lookup (:id fork))))
+           (is (= [(:id fork)] (mapv :id (discourse/unsettled-forks parent))))
+           (is (= token (forks/state-token fork)) "the reviewed state is still readable")
+           (is (= :reviewable (:tier (forks/review fork))))
+           (is (contains? (forks/fork-diff fork) (str "room-repo-" (name (:id parent))))))
+         (testing "and it settles later"
+           (is (= {:ok? true :parent-slug (:slug parent) :parent-id (:id parent)}
+                  (forks/merge! fork :expect-state token)))
+           (is (= "reviewed work"
+                  (String. ^bytes (repo/read (:conn (geschichte/current-workspace (:ctx parent))) "work.txt")
+                           "UTF-8")))
+           (is (nil? (registry/lookup (:id fork))) "its settlement unregistered it")))))))
+
+(deftest a-rooms-close-ends-its-forks-runtimes-and-its-worlds-end-discards-them
+  (fixture
+   (fn [make!]
+     (let [parent (make! (keyword (str "parent-" (random-uuid))))
+           live (discourse/fork-room parent {:isolation :ctx})
+           closed (discourse/fork-room parent {:isolation :ctx})
+           discarded (atom #{})]
+       (discourse/join live (discourse/echo :echo))
+       (is (nil? (discourse/close-room! closed)))
+       (registry/add-unregister-hook! ::forks-gone #(swap! discarded conj %))
+       (try
+         (is (nil? (discourse/close-room! parent)))
+         (is (v2/complete? (:ctx parent)))
+         (is (v2/complete? (:ctx live)) "the close ended the fork's runtime (L2)")
+         (testing "the end of the parent's world discards them (F11)"
+           (is (= :discarded (await-status live :discarded)))
+           (is (= :discarded (await-status closed :discarded)))
+           (is (= :parent-ended (:reason (vygg/status (discourse/fork-handle live)))))
+           (is (nil? (registry/lookup (:id live))))
+           (is (nil? (registry/lookup (:id closed))))
+           (is (= #{(:id live) (:id closed)} (into #{} (filter #{(:id live) (:id closed)}) @discarded))))
+         (finally (swap! @#'registry/unregister-hooks dissoc ::forks-gone)))))))
+
+(deftest delete-refuses-with-unsettled-forks-unless-discard-forks
+  (fixture
+   (fn [make!]
+     (let [parent (make! (keyword (str "parent-" (random-uuid))))
+           open-fork (discourse/fork-room parent {:isolation :ctx})
+           closed-fork (discourse/fork-room parent {:isolation :ctx})]
+       (is (nil? (discourse/close-room! closed-fork)))
+       (let [refusal (rooms/archive-room! parent)]
+         (is (false? (:ok? refusal)))
+         (is (string? (:error refusal)))
+         (is (= #{(:id open-fork) (:id closed-fork)} (set (:forks refusal)))
+             "a closed fork is unsettled too")
+         (is (identical? parent (registry/lookup (:id parent))) "the room was not closed")
+         (is (not (discourse/room-closed? parent)))
+         (is (= :open (discourse/fork-status open-fork))))
+       (is (= {:ok? true} (rooms/archive-room! parent {:discard-forks? true})))
+       (is (= :discarded (discourse/fork-status open-fork)))
+       (is (= :discarded (discourse/fork-status closed-fork)))
+       (is (nil? (registry/lookup (:id open-fork))))
+       (is (discourse/room-closed? parent))))))
+
+(deftest a-rooms-runtime-never-runs-in-a-fork-of-its-world
+  ;; F9: the room's runtime is a fork-local subtree (Z#77): retired in every
+  ;; fork of the room's world, whoever makes it, without finalizers or timers
+  (fixture
+   (fn [make!]
+     (let [room (make! (keyword (str "runtime-" (random-uuid))))
+           finals (atom [])
+           ticks (atom [])
+           never (v2/deferred (:ctx room))]
+       (is (true? (v2/fork-local? (:task (discourse/runtime-owner room))))
+           "the room's runtime owner is fork-local")
+       (discourse/spawn-in! room #(v2/task (try (v2/await never)
+                                                (finally (swap! finals conj (v2/current-world))))))
+       (discourse/spawn-in! room #(v2/task (loop []
+                                             (swap! ticks conj (v2/current-world))
+                                             (v2/sleep 10)
+                                             (recur))))
+       (Thread/sleep 50)
+       (let [fork (discourse/fork-room room {:isolation :ctx})
+             ;; a fork the layer and dvergr did not make (foerster's, SCI's)
+             foreign (v2/fork! (:ctx room))
+             in (fn [w] (count (filter #(identical? w %) @ticks)))]
+         (v2/swap-world! foreign assoc ::touched true)
+         (binding [v2/*world* foreign] (v2/task :touched))
+         (Thread/sleep 200)
+         (is (pos? (in (:ctx room))) "the room's runtime runs in its world")
+         (is (zero? (in (:ctx fork))) "nor in the fork room's world")
+         (is (zero? (in foreign)) "nor in a fork someone else made")
+         (discourse/discard fork)
+         (v2/release-world! foreign)
+         (is (true? (v2/await-complete foreign 10000 false)))
+         (is (empty? @finals) "no runtime finalizer ran in either fork")
+         (is (nil? (discourse/close-room! room)))
+         (is (= [(:ctx room)] @finals) "it runs once, in the room's world, at its close"))))))

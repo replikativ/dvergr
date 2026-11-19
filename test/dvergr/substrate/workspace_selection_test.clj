@@ -189,11 +189,79 @@
           (is (= "room-repo-attached" (current-id w)))
           (finally (ygg/discard! child {})))))))
 
-;; Port step 5c: the fork cases that need fork settlement or the old layer's
-;; fork options come back with `:ctx` fork rooms there: a fork excluding a
-;; parent system (`:systems`), a merge not publishing the child's selection,
-;; `:following` forks, and `diff-since-fork` (comparing the same logical
-;; system, refusing a missing parent counterpart).
+(deftest inherited-selection-branches-only-the-selected-system
+  ;; a fork resolves the selected workspace only: the parent's other
+  ;; systems stay unbranched at their recorded bases (port step 5c: a fork
+  ;; branches only what it touches)
+  (with-workspaces ["room-repo-attached" "room-repo-owned"]
+    (fn [w _]
+      (g/select-workspace! w "room-repo-owned")
+      (let [child (systems/fork! w {})
+            cw (:world child)]
+        (try
+          (is (= "room-repo-owned" (g/selected-system-id cw) (current-id cw)))
+          (is (some? (g/current-workspace cw)))
+          (is (= #{"room-repo-owned"} (set (keys (systems/held cw)))))
+          (is (contains? (get (ygg/locators child) "room-repo-owned") :branch))
+          (is (not (contains? (get (ygg/locators child) "room-repo-attached") :branch)))
+          (finally (ygg/discard! child {})))))))
+
+(deftest substrate-merge-does-not-publish-the-childs-computation-selection
+  (with-workspaces ["room-repo-attached" "room-repo-owned"]
+    (fn [w _]
+      (g/select-workspace! w "room-repo-owned")
+      (let [child (systems/fork! w {})]
+        (g/select-workspace! (:world child) "room-repo-attached")
+        (is (= "room-repo-attached" (current-id (:world child))))
+        (is (= :merged (:status (ygg/merge! child {}))))
+        (is (= "room-repo-owned" (g/selected-system-id w) (current-id w))
+            "world state does not merge (F7): only stores do")))))
+
+(deftest explicit-run-local-selection-does-not-follow-later-parent-choices
+  ;; v2 forks are frozen: an explicit selection in the fork, and an
+  ;; untouched one alike (`a-fork-does-not-follow-later-parent-choices`),
+  ;; keep the fork's choice whatever the parent selects after
+  (with-workspaces ["room-repo-attached" "room-repo-owned"]
+    (fn [w _]
+      (g/select-workspace! w "room-repo-owned")
+      (let [child (systems/fork! w {})
+            cw (:world child)]
+        (try
+          (g/select-workspace! cw "room-repo-owned")
+          (g/select-workspace! w "room-repo-attached")
+          (is (= "room-repo-owned" (g/selected-system-id cw) (current-id cw)))
+          (is (= "room-repo-attached" (current-id w)))
+          (finally (ygg/discard! child {})))))))
+
+(deftest review-diff-compares-the-same-logical-system-despite-a-different-parent-choice
+  (with-workspaces ["room-repo-attached" "room-repo-owned"]
+    (fn [w conns]
+      (let [expected-base (:geschichte.commit/id (repo/head-commit (get conns "room-repo-owned")))
+            child (systems/fork! w {})
+            cw (:world child)]
+        (try
+          (g/select-workspace! cw "room-repo-owned")
+          (fs/write-string! (g/filesystem (g/current-workspace cw)) "/out/selected.txt"
+                            "only selected child changed" false)
+          (is (= "room-repo-attached" (current-id w)))
+          (let [changes repo/changes seen (atom nil)
+                diff (with-redefs [repo/changes (fn [conn base tip]
+                                                  (reset! seen base)
+                                                  (changes conn base tip))]
+                       (g/diff-since-fork cw))]
+            (is (= expected-base @seen) "the base the layer recorded for that system at the fork")
+            (is (= ["out/selected.txt"] (:files diff))))
+          (finally (ygg/discard! child {})))))))
+
+(deftest explicit-selected-diff-refuses-a-missing-parent-counterpart
+  (with-workspaces ["room-repo-attached" "room-repo-owned"]
+    (fn [w _]
+      (let [child (systems/fork! w {})]
+        (try
+          (g/select-workspace! (:world child) "room-repo-owned")
+          (systems/unregister! w "room-repo-owned")
+          (is (thrown? clojure.lang.ExceptionInfo (g/diff-since-fork (:world child))))
+          (finally (ygg/discard! child {})))))))
 
 (defn- sci-team []
   (let [child {:kind :sci :source "(ns selected.child)(defn main [_] (slurp \"/identity.txt\"))"

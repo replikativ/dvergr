@@ -247,23 +247,50 @@
                             :telegram-chat-id telegram-chat-id :agent-ids agent-ids} room-ctx))
     (rstore/slug->room-id slug)))
 
+(defn- discard-forks!
+  "Discard every unsettled `:ctx` fork of `room` (F11). Returns nil, or the
+   refusal of the first one that did not discard."
+  [room]
+  (some (fn [fork]
+          (let [{:keys [outcome] :as r} (d/discard-outcome fork)]
+            (when-not (= :discarded outcome)
+              {:ok? false :error (str "Fork " (name (:id fork)) " of " (:slug room) " did not discard: "
+                                      (or (some-> r :settlement :op name) (name outcome)))
+               :forks [(:id fork)]})))
+        (d/unsettled-forks room)))
+
 (defn archive-room!
   "Retire `room`: close its live runtime and mark it archived in the registry, so
    it is not hydrated again at the next boot. Its conversation, records, ledger
    and stores are kept: history is kept, not deleted. What deleting a room does
    (the TUI's `d`, the web's delete, `room_delete`, the sandbox's `delete!`);
    `unarchive-room!` brings it back and `purge-room!` removes it for good.
+
+   A room with unsettled `:ctx` forks (closed ones included: they stay
+   reviewable, F11) is refused unless `:discard-forks?` asks to discard them
+   first: `{:ok? false :error … :forks [fork-id …]}` (D3).
    Returns {:ok? true} or {:ok? false :error …}."
-  [room]
-  (try
-    (if-let [stuck (when room (d/close-room! room))]
-      ;; the room's close missed its deadline: it stays live and unarchived
-      {:ok? false :error (str "Room " (:slug room) " did not stop in time; retry")
-       :open (:open stuck)}
-      (do (when-let [row (some->> room :slug sdb/room-by-slug)]
-            (sdb/archive-room! (:room/id row)))
-          {:ok? true}))
-    (catch Throwable t {:ok? false :error (.getMessage t)})))
+  ([room] (archive-room! room {}))
+  ([room {:keys [discard-forks?]}]
+   (try
+     (let [forks (when room (d/unsettled-forks room))]
+       (cond
+         (and (seq forks) (not discard-forks?))
+         {:ok? false
+          :error (str "Room " (:slug room) " has " (count forks) " unsettled fork(s); merge or discard "
+                      "them, or delete it with its forks discarded")
+          :forks (mapv :id forks)}
+
+         :else
+         (or (when (seq forks) (discard-forks! room))
+             (if-let [stuck (when room (d/close-room! room))]
+               ;; the room's close missed its deadline: it stays live and unarchived
+               {:ok? false :error (str "Room " (:slug room) " did not stop in time; retry")
+                :open (:open stuck)}
+               (do (when-let [row (some->> room :slug sdb/room-by-slug)]
+                     (sdb/archive-room! (:room/id row)))
+                   {:ok? true})))))
+     (catch Throwable t {:ok? false :error (.getMessage t)}))))
 
 (defn hydrate-registry!
   "For each room in the system-db registry (RF5 S4), build a discourse.Room
@@ -506,6 +533,9 @@
         ;; An archived room is closed; if something revived it, participant
         ;; Runs and SCI work acknowledge cancellation before its stores go.
         (when-let [live (rreg/lookup (rstore/slug->room-id slug))]
+          ;; purging discards its forks (F11)
+          (when-let [refused (discard-forks! live)]
+            (throw (ex-info (:error refused) refused)))
           (when-let [stuck (d/close-room! live)]
             (throw (ex-info (str "Room " slug " did not stop in time; retry") stuck))))
         (let [{:keys [owned-systems-removed]} (srooms/delete-room! (:room/id row))]

@@ -1440,12 +1440,16 @@
               "it back, room_purge removes it for good.")
     :authz {:action :admin} ;; archives the room (dvergr.authority: deleting is :admin)
     :kind :write
-    :schema [:map [:room Room]]
-    :impl (fn [daemon {:keys [room]}]
+    :schema [:map [:room Room]
+             [:discard-forks {:optional true}
+              [:boolean {:description "discard the room's unsettled forks first (a room with unsettled forks is refused otherwise)"}]]]
+    :impl (fn [daemon {:keys [room discard-forks]}]
             (when-let [r (resolve-room daemon room)]
-              (let [{:keys [ok? error]} (rooms/archive-room! r)]
+              (let [{:keys [ok? error forks]} (rooms/archive-room! r {:discard-forks? (boolean discard-forks)})]
                 (when-not ok?
-                  (throw (ex-info (str "Could not archive " room ": " error) {:type ::archive-failed :room room})))
+                  (throw (ex-info (str "Could not archive " room ": " error)
+                                  (cond-> {:type ::archive-failed :room room}
+                                    forks (assoc :forks (mapv id->str forks))))))
                 {:deleted (id->str (:id r)) :archived true})))}
 
    :room/unarchive

@@ -43,6 +43,13 @@
   ([w] (fork-world! w nil))
   ([w opts] (stamp! (v2/fork! w opts))))
 
+(defn stamp-fork!
+  "Give `w`, a fork another layer made of a dvergr world (the v2 yggdrasil
+   layer's `fork!`, for a `:ctx` fork room), a token of its own, as
+   `fork-world!` does. Returns `w`."
+  [w]
+  (stamp! w))
+
 (defn world-token
   "The token of `w` when dvergr made it, else nil. What a world owns (a
    wallet, a grant) names this token; a fork has another one, so it never owns
