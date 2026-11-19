@@ -113,9 +113,10 @@
         ;; 0.1.150 fixes await/mult lost wakeups and untap cancellation races.
         ;; migration/spindel-v2: engine v2 (`org.replikativ.spindel.v2.*`) from
         ;; the engine-v2 branch, pinned by git sha; foerster's port branch pins
-        ;; the same sha, so both move together.
+        ;; the same sha, so both move together. Stage 5b: feat/v2-yggdrasil 3a125d4
+        ;; (engine-v2 a79c3e0 + the v2.yggdrasil layer, PR #305).
         org.replikativ/spindel     {:git/url "https://github.com/replikativ/spindel"
-                                    :git/sha "50b84817b3234d25f5bf080fdb259698ea8f5b99"}
+                                    :git/sha "3a125d4be1d55a79bc8c2bc4f4bf92bc2d8ec4c9"}
         ;; probabilistic inference in forkable worlds, split out of spindel:
         ;; the sandbox's infer/ and dist/ namespaces (foerster.core, .dist).
         ;; 0.1.45: savepoint inference throughout, resample-move, tempering,
