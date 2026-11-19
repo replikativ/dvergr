@@ -47,6 +47,8 @@
             [dvergr.room.store.datahike :as store-dh]
             [dvergr.room.registry :as rreg]
             [dvergr.substrate.systems :as systems]
+            [dvergr.system.db :as sdb]
+            [dvergr.system.forks :as forks]
             [dvergr.system.rooms :as srooms]
             [taoensso.telemere :as tel]))
 
@@ -1566,29 +1568,13 @@
 ;; host executor, off the worlds' processing threads (§2.5)
 (defonce ^:private layer-executor (do (vygg/set-executor! host/settle!) true))
 
-;; ---------------------------------------------------------------------------
-;; F6a: the durable fork row. Port step 5c-2 writes it to the system db (fork
-;; id, parent room, locators, wallet, plan, done set) for boot cleanup and
-;; budget return; until then the journal keeps each unsettled fork's last
-;; descriptor in memory.
-
-(defonce ^:private fork-rows (atom {}))
-
-(defn- journal-fork-row!
-  "The layer's `:journal` hook: the fork's descriptor at creation and at
-   every change of status, plan, done set and branches. 5c-2: the durable
-   row."
-  [descriptor]
-  (if (#{:merged :discarded} (:status descriptor))
-    (swap! fork-rows dissoc (:fork/id descriptor))
-    (swap! fork-rows assoc (:fork/id descriptor) descriptor))
-  nil)
+;; F6a: the durable fork rows, wallets and store grants of `:ctx` forks are
+;; `dvergr.system.forks`.
 
 (defn ^:no-doc fork-row
-  "The last journaled descriptor of the unsettled fork `fork-id` (5c-2: the
-   durable fork row), or nil."
+  "The durable row of fork `fork-id` (F6a), or nil."
   [fork-id]
-  (get @fork-rows fork-id))
+  (sdb/fork-row fork-id))
 
 ;; ---------------------------------------------------------------------------
 ;; The settlement record
@@ -1685,6 +1671,40 @@
   [room]
   (filterv #(and (= (:id room) (:parent-id %)) (unsettled-fork? %)) (rreg/list-rooms)))
 
+(declare close-room!)
+
+(defn stop-forks!
+  "Daemon stop (F11): every registered `:ctx` fork that is not settled has
+   its runtime closed, its wallet's remainder returned (B2) and its
+   settlement record abandoned to boot cleanup
+   (`dvergr.substrate.systems/abandon!`): its branches and stores stay and
+   its durable row stays non-terminal (F6a), so the end of its parent's
+   world does not discard it. Returns `{:abandoned [id …] :not-abandoned
+   [id …] :stuck {id open}}`; `:not-abandoned` names forks the pinned layer
+   could not abandon (they are discarded when their parent's world ends)."
+  ([] (stop-forks! {}))
+  ([{:keys [deadline-ms] :or {deadline-ms default-close-deadline-ms}}]
+   (reduce
+    (fn [acc fork]
+      (let [r (try (close-room! fork {:deadline-ms deadline-ms})
+                   (catch clojure.lang.ExceptionInfo e
+                     (if (= ::room-lifecycle-in-progress (:type (ex-data e)))
+                       {:status :stuck :open {:settling true}}
+                       (throw e))))]
+        (if (= :stuck (:status r))
+          (assoc-in acc [:stuck (:id fork)] (:open r))
+          (do (try (forks/return! (:id (fork-handle fork)))
+                   (catch Throwable t
+                     (tel/log! {:level :warn :id ::fork-wallet-not-returned
+                                :data {:room (:id fork) :error (ex-message t)}}
+                               "A fork's wallet could not be returned at stop; boot cleanup returns it")))
+              (if (and (= :open (fork-status fork)) (systems/abandon! (fork-handle fork)))
+                (update acc :abandoned conj (:id fork))
+                (update acc :not-abandoned conj (:id fork)))))))
+    {:abandoned [] :not-abandoned [] :stuck {}}
+    ;; children before their parents
+    (sort-by #(- (count (str (:slug %)))) (filterv unsettled-fork? (rreg/list-rooms))))))
+
 (defn- post-event! [event]
   (try (peer-bus/post! event)
        (catch Throwable t
@@ -1704,28 +1724,65 @@
   (post-event! event))
 
 (defn- settlement-hooks!
-  "Port step 5c-2: what a settled fork owes beyond the layer. On merge:
-   commit the grants of the adopted child-only systems (F8,
-   `srooms/commit-fork-grants!` over the `:adopted` metas), return the
-   wallet remainder (B2), write the durable Run's and fork row's terminal
-   state (F6a). On discard: drop those grants (the child-only systems'
-   `:cleanup`), return the remainder, write the Run status."
-  [_operation _fork _payload]
-  nil)
+  "What a settled fork owes beyond the layer (`dvergr.system.forks/settled!`):
+   on a merge into a durable room the grants of the adopted child-only
+   stores are committed (F8); the wallet's remainder returns (B2). The
+   discarded child-only stores were deleted by their `:cleanup` (the layer
+   runs it before this hook). A fork the layer discarded by itself (its
+   parent's world ended, its parent's discard cascaded) records its Run's
+   status here; an explicit merge or discard records it with its caller's
+   reason (`dvergr.rooms.forks`). The fork row's terminal status is the
+   layer's journal."
+  [operation fork payload]
+  (let [into-fork? (when-let [parent (rreg/lookup (:parent-id fork))]
+                     (some? (fork-handle parent)))]
+    (forks/settled! operation (:id (fork-handle fork)) payload into-fork?))
+  (when (and (= :discard operation) (#{:parent-ended :parent-discarded} (:reason payload)))
+    (when-let [run-id (:run-id @(:meta fork))]
+      (when-let [record (rreg/lookup (or (:record-room-id @(:meta fork)) (:parent-id fork)))]
+        (try (agent-run/update-durable-settlement! record run-id :discarded (:reason payload))
+             (catch Throwable t
+               (tel/log! {:level :warn :id ::run-settlement-not-recorded
+                          :data {:fork (:id fork) :run run-id :error (ex-message t)}})))))))
 
 (defn- fork-discarded!
   "The layer's `:on-discard` of a `:ctx` fork room: an explicit discard, a
    cascade from its parent's discard, or the end of its parent's world
    (F11). Only a published fork room is unregistered and announced."
   [fork published? payload]
-  (settlement-hooks! :discard fork payload)
-  (when published?
-    (fork-settled! fork {:type :dvergr/fork-discarded
-                         :dvergr/origin (:id fork)
-                         :reason (:reason payload)})))
+  (try (settlement-hooks! :discard fork payload)
+       (finally
+         (when published?
+           (fork-settled! fork {:type :dvergr/fork-discarded
+                                :dvergr/origin (:id fork)
+                                :reason (:reason payload)})))))
 
 ;; ---------------------------------------------------------------------------
 ;; Runtime of a `:ctx` fork room: stop (F5) and restart
+
+;; incarnation -> {key (fn [room])}: how each part of a room's runtime that
+;; was started in it (a message projection, a facts watcher, …) is started
+;; again after the runtime was stopped and its merge refused
+(defonce ^:private runtime-restarts (atom {}))
+
+(defn add-runtime-restart!
+  "Register `(f room)` as how the runtime part `key` of `room` starts again
+   when the room's runtime is rebuilt (F5's restart after a refused merge):
+   every part a room's runtime runs, beyond its participants, listeners and
+   bus relay, registers itself when it starts. Dropped with the room's
+   incarnation. Host only."
+  [room key f]
+  (let [inc-id (:incarnation room)
+        [old _] (swap-vals! runtime-restarts assoc-in [inc-id key] f)]
+    (when-not (contains? old inc-id)
+      (room-scope/on-end! (:ctx room) (:scope room) #(swap! runtime-restarts dissoc inc-id))))
+  nil)
+
+(defn remove-runtime-restart!
+  "Withdraw the runtime part `key` of `room` (it was stopped on purpose)."
+  [room key]
+  (swap! runtime-restarts update (:incarnation room) dissoc key)
+  nil)
 
 (defn- stop-fork-runtime!
   "F5's stop: fence admission, cancel the fork's listeners, participants,
@@ -1773,11 +1830,13 @@
           (do (seal-room-quiescence! fork operation) nil))))))
 
 (defn- restart-fork-runtime!
-  "F5's restart after a refused merge (the world was unsealed): a new
-   runtime owner, the bus's relay resumed, admission reopened, the
-   listeners reinstalled and the participants rejoined from their
-   factories. Other runtime work started in the fork (schedules, watchers)
-   starts again only when started again (F9)."
+  "F5's restart after a refused merge (the world was unsealed): the runtime
+   is rebuilt as construction builds it: a new runtime owner, the bus's
+   relay resumed, admission reopened, the listeners reinstalled, the
+   participants rejoined from their factories, and every other part
+   started in the fork (projections, facts watchers, …:
+   `add-runtime-restart!`) started again. One-shot work it ran (admitted
+   Runs, background asks) was cancelled by the stop and stays ended."
   [fork]
   (let [{:keys [participants listeners work-fence]} (::stopped @(:meta fork))
         w (:ctx fork)
@@ -1798,6 +1857,14 @@
     (restore-room-listeners! fork listeners)
     (doseq [[_ fac] participants]
       (join fork (fac w)))
+    ;; every other part of the runtime started in the fork (its projections,
+    ;; facts watchers, …) starts again as it registered
+    (doseq [[k f] (get @runtime-restarts (:incarnation fork))]
+      (try (f fork)
+           (catch Throwable t
+             (tel/log! {:level :error :id ::runtime-part-not-restarted
+                        :data {:room (:id fork) :part k :error (ex-message t)}}
+                       "A part of a fork's runtime could not be started again"))))
     nil))
 
 (defn- close-fork-world!
@@ -1866,8 +1933,9 @@
           (ensure-room-work-admitted! room :fork-room)
           (preparation/assert-quiescent! room)
           [(systems/fork! (:ctx room)
-                       (cond-> {:meta {:room-id new-id :parent-id (:id room)}
-                                :journal journal-fork-row!
+                       (cond-> {:meta {:room-id new-id :parent-id (:id room)
+                                       :origin-slug (or (:origin-slug @(:meta room)) (:slug room))}
+                                :journal forks/journal!
                                 :on-discard (fn [payload]
                                               (when-let [r @room*] (fork-discarded! r @published? payload)))}
                          (:bases fork-opts) (assoc :bases (:bases fork-opts))))
@@ -1908,6 +1976,13 @@
                              nil
                              (atom owner))]
         (vreset! room* new-room)
+        ;; B2: a granted fork's wallet is funded before anything runs in it;
+        ;; a refused grant discards the fresh fork (below)
+        (when-let [resources (not-empty (:grant fork-opts))]
+          (forks/grant! (or (rreg/lookup (rstore/slug->room-id origin-slug))
+                            (throw (ex-info "A fork's grant needs its durable room's ledger"
+                                            {:type ::no-ledger :origin-slug origin-slug})))
+                        (:id fork) (:ctx room) child resources))
         (agent-run/initialize-unpublished-room-admission! new-id child)
         (when clone-participants?
           (clone-participants! room new-room true))
@@ -2424,10 +2499,11 @@
     (bus/append-log! (:bus parent) (vec entries)))
   (try ((requiring-resolve 'dvergr.rooms.messages/refresh!) parent)
        (catch Throwable _ nil))
-  (settlement-hooks! :merge fork payload)
-  (fork-settled! fork {:type :dvergr/fork-merged
-                       :dvergr/origin (:id fork)
-                       :dvergr/parent (:id parent)}))
+  (try (settlement-hooks! :merge fork payload)
+       (finally
+         (fork-settled! fork {:type :dvergr/fork-merged
+                              :dvergr/origin (:id fork)
+                              :dvergr/parent (:id parent)}))))
 
 (defn- merge-ctx!
   [parent fork {:keys [force? precheck guard workspace-lock deadline-ms]}]

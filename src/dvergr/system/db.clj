@@ -95,7 +95,23 @@
    {:db/ident :grant/room       :db/valueType :db.type/ref     :db/cardinality :db.cardinality/one}
    {:db/ident :grant/system     :db/valueType :db.type/ref     :db/cardinality :db.cardinality/one}
    {:db/ident :grant/permission :db/valueType :db.type/keyword :db/cardinality :db.cardinality/one} ; :owner | :read | :read-write
-   {:db/ident :grant/created    :db/valueType :db.type/instant :db/cardinality :db.cardinality/one}])
+   {:db/ident :grant/created    :db/valueType :db.type/instant :db/cardinality :db.cardinality/one}
+
+   ;; --- Fork rows (spec F6a): one per `:ctx` fork, written through the v2
+   ;; yggdrasil layer's journal, so boot cleanup after a crash reports an
+   ;; interrupted settlement, deletes exactly the fork's branches and stores
+   ;; and returns its wallet. Rooms and EDN values are stored as pr-str.
+   {:db/ident :fork-row/id          :db/valueType :db.type/uuid    :db/cardinality :db.cardinality/one :db/unique :db.unique/identity}
+   {:db/ident :fork-row/room        :db/valueType :db.type/string  :db/cardinality :db.cardinality/one}
+   {:db/ident :fork-row/parent-room :db/valueType :db.type/string  :db/cardinality :db.cardinality/one}
+   {:db/ident :fork-row/origin-slug :db/valueType :db.type/string  :db/cardinality :db.cardinality/one}
+   {:db/ident :fork-row/status      :db/valueType :db.type/keyword :db/cardinality :db.cardinality/one}
+   {:db/ident :fork-row/operation   :db/valueType :db.type/keyword :db/cardinality :db.cardinality/one}
+   {:db/ident :fork-row/locators    :db/valueType :db.type/string  :db/cardinality :db.cardinality/one}
+   {:db/ident :fork-row/wallet      :db/valueType :db.type/string  :db/cardinality :db.cardinality/one}
+   {:db/ident :fork-row/plan        :db/valueType :db.type/string  :db/cardinality :db.cardinality/one}
+   {:db/ident :fork-row/done        :db/valueType :db.type/string  :db/cardinality :db.cardinality/one}
+   {:db/ident :fork-row/updated     :db/valueType :db.type/instant :db/cardinality :db.cardinality/one}])
 
 ;; --- Actors: the global cast (humans + agents) ---
 ;; RF5 S3: identity is global (an actor spans rooms), so `:actor/*` lives in
@@ -676,3 +692,62 @@
     (when (seq eids)
       (d/transact conn (mapv (fn [e] [:db/retractEntity e]) eids)))
     (count eids)))
+
+;; ---------------------------------------------------------------------------
+;; Fork rows (F6a)
+
+(def fork-row-terminal
+  "Statuses after which a fork row needs no boot cleanup."
+  #{:merged :discarded :cleaned})
+
+(defn- edn-str [x] (pr-str x))
+(defn- read-edn [s] (when s (edn/read-string {:default tagged-literal} s)))
+
+(defn- fork-row-out [e]
+  (when e
+    {:fork/id (:fork-row/id e)
+     :room (read-edn (:fork-row/room e))
+     :parent-room (read-edn (:fork-row/parent-room e))
+     :origin-slug (:fork-row/origin-slug e)
+     :status (:fork-row/status e)
+     :operation (:fork-row/operation e)
+     :locators (read-edn (:fork-row/locators e))
+     :wallet (read-edn (:fork-row/wallet e))
+     :plan (read-edn (:fork-row/plan e))
+     :done (read-edn (:fork-row/done e))
+     :updated (:fork-row/updated e)}))
+
+(defn write-fork-row!
+  "Upsert the durable row of fork `id`: `row` names any of `:room`,
+   `:parent-room`, `:origin-slug`, `:status`, `:operation`, `:locators`,
+   `:wallet`, `:plan`, `:done` (absent keys keep their value)."
+  [id row]
+  (d/transact (get-conn)
+              [(cond-> {:fork-row/id id :fork-row/updated (now)}
+                 (contains? row :room) (assoc :fork-row/room (edn-str (:room row)))
+                 (contains? row :parent-room) (assoc :fork-row/parent-room (edn-str (:parent-room row)))
+                 (:origin-slug row) (assoc :fork-row/origin-slug (:origin-slug row))
+                 (:status row) (assoc :fork-row/status (:status row))
+                 (:operation row) (assoc :fork-row/operation (:operation row))
+                 (contains? row :locators) (assoc :fork-row/locators (edn-str (:locators row)))
+                 (contains? row :wallet) (assoc :fork-row/wallet (edn-str (:wallet row)))
+                 (contains? row :plan) (assoc :fork-row/plan (edn-str (:plan row)))
+                 (contains? row :done) (assoc :fork-row/done (edn-str (:done row))))])
+  nil)
+
+(defn fork-row
+  "The durable row of fork `id`, or nil."
+  [id]
+  (let [db @(get-conn)]
+    (when-let [e (d/q '[:find ?e . :in $ ?id :where [?e :fork-row/id ?id]] db id)]
+      (fork-row-out (d/pull db '[*] e)))))
+
+(defn open-fork-rows
+  "The fork rows that did not reach a terminal status (`fork-row-terminal`):
+   what boot cleanup has to settle after a crash or a stop."
+  []
+  (let [db @(get-conn)]
+    (->> (d/q '[:find [?e ...] :where [?e :fork-row/id _]] db)
+         (map #(d/pull db '[*] %))
+         (remove #(contains? fork-row-terminal (:fork-row/status %)))
+         (mapv fork-row-out))))

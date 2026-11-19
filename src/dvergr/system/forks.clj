@@ -1,0 +1,230 @@
+(ns dvergr.system.forks
+  "What a `:ctx` fork owes beyond its layer settlement (port step 5c-2):
+
+   - **Durable fork rows (F6a).** One system-db row per fork
+     (`dvergr.system.db/write-fork-row!`), written through the layer's
+     `:journal` at creation and at every change of status, plan, done set and
+     branches: parent room, the durable room its stores belong to, the
+     store locators (bases, branch names, child-only store configs), its
+     wallet, plan and done set. Forks do not survive a restart and
+     settlements are not resumed: `cleanup-fork-rows!` runs at boot, before
+     the orphan GC, and settles every row that did not reach a terminal
+     status.
+   - **Wallets (B1/B2).** A fork granted resources (`:grant`) gets a wallet
+     of its own, keyed by its fork id and its world (`v2/world-id`), funded
+     from its parent's wallet in one ledger transfer `[fork-id :grant]`; the
+     remainder returns at merge, discard, daemon stop and boot cleanup in
+     one idempotent transfer `[fork-id :return]`. A fork without a grant
+     owns no wallet: an inherited one is its parent's and cannot be spent
+     there (`dvergr.resource`).
+   - **Grants of stores a fork creates (F8).** A data DB or book created in a
+     fork is a child-only system whose registration carries its grant: the
+     merge into a durable room commits it (`settled!`), the fork's discard
+     deletes the store (`child-only-cleanup`)."
+  (:require [clojure.walk :as walk]
+            [dvergr.room.registry :as rreg]
+            [dvergr.room.store :as store]
+            [dvergr.resource :as resource]
+            [dvergr.system.db :as sdb]
+            [kontor.resource.identity :as kontor]
+            [org.replikativ.spindel.v2.core :as v2]
+            [taoensso.telemere :as tel]
+            [yggdrasil.protocols :as yp])
+  (:import [java.nio.charset StandardCharsets]
+           [java.util UUID]))
+
+(defn- stable-id [& parts]
+  (UUID/nameUUIDFromBytes (.getBytes (pr-str (vec parts)) StandardCharsets/UTF_8)))
+
+(defn wallet-id "The wallet of fork `fork-id`." [fork-id] (stable-id :dvergr/fork-wallet fork-id))
+(defn grant-transfer-id "The grant into fork `fork-id`'s wallet." [fork-id] (stable-id fork-id :grant))
+(defn return-transfer-id "The return of fork `fork-id`'s remainder." [fork-id] (stable-id fork-id :return))
+
+;; ---------------------------------------------------------------------------
+;; Rows
+
+(defn- plain
+  "`x` with every value EDN cannot read back (a checkpoint origin, a host
+   object) as its string."
+  [x]
+  (walk/postwalk (fn [v]
+                   (if (or (nil? v) (map? v) (vector? v) (set? v) (seq? v) (map-entry? v)
+                           (keyword? v) (symbol? v) (string? v) (number? v) (boolean? v)
+                           (uuid? v) (inst? v))
+                     v
+                     (str v)))
+                 x))
+
+(defn journal!
+  "The layer's `:journal` hook of a fork room: the fork's row from its
+   descriptor (`org.replikativ.spindel.v2.yggdrasil/describe` + `:event`). A
+   throw fails the step the layer journals (durability first)."
+  [descriptor]
+  (let [{:keys [room-id parent-id origin-slug]} (:meta descriptor)]
+    (sdb/write-fork-row! (:fork/id descriptor)
+                         (cond-> {:room room-id :parent-room parent-id :origin-slug origin-slug
+                                  :status (if (= :abandoned (:event descriptor)) :abandoned (:status descriptor))
+                                  :locators (plain (:locators descriptor))
+                                  :plan (plain (:plan descriptor)) :done (plain (:done descriptor))}
+                           (:operation descriptor) (assoc :operation (:operation descriptor))))))
+
+;; ---------------------------------------------------------------------------
+;; Wallets
+
+(defn- ledger-store [room]
+  (let [s (:store room)]
+    (when-not (satisfies? store/PResourceStore s)
+      (throw (ex-info "The fork's ledger Room has no conserved-resource store"
+                      {:type ::no-ledger :room-id (:id room)})))
+    s))
+
+(defn owned-wallet
+  "The wallet world `w` owns (`[:dvergr/wallet]` naming `w`'s world-id and
+   funded), or nil: an inherited one is its parent's."
+  [w]
+  (let [state (v2/get-in-world w [:dvergr/wallet])]
+    (when (and state (= (v2/world-id w) (:world-id state)) (:account state)
+               (not (contains? #{:pending :refused} (:funding state))))
+      state)))
+
+(defn- remaining [room account]
+  (not-empty (into {} (filter (fn [[_ v]] (pos? v)))
+                   (store/-resource-balance (ledger-store room) account))))
+
+(defn grant!
+  "Fund fork `fork-id` (world `child`, a fork of `parent-world`) with
+   `resources` from the parent's wallet (the one it owns, else the ledger
+   Room's root wallet), in one ledger transfer `[fork-id :grant]`. The row
+   names the wallet before the transfer can commit, so boot cleanup can
+   return what a crash left. Throws when the ledger refuses it (the caller
+   discards the fresh fork)."
+  [ledger-room fork-id parent-world child resources]
+  (let [source (or (:account (owned-wallet parent-world))
+                   (kontor/account-ref (resource/room-wallet-id (:id ledger-room))))
+        wid (wallet-id fork-id)
+        account (kontor/account-ref wid)
+        wallet {:kind :world :fork-id fork-id :world-id (v2/world-id child) :room-id (:id ledger-room)
+                :wallet wid :account account :from source}]
+    (resource/register-ledger-room! ledger-room)
+    (sdb/write-fork-row! fork-id {:wallet (assoc wallet :funding :pending)})
+    (store/-open-resource-wallet! (ledger-store ledger-room)
+                                  {:id wid :purpose :world :name (str "fork " fork-id)})
+    (store/-transfer-resources! (ledger-store ledger-room)
+                                {:id (grant-transfer-id fork-id) :kind :grant :source source
+                                 :destination account :resources resources
+                                 :effective-date (java.util.Date.)})
+    (v2/swap-world! child assoc :dvergr/wallet (assoc wallet :funding :funded))
+    (sdb/write-fork-row! fork-id {:wallet (assoc wallet :funding :funded)})
+    wallet))
+
+(defn return!
+  "Return what is left in fork `fork-id`'s wallet (named by its row) to where
+   it came from, in the one transfer `[fork-id :return]`. Idempotent; nil
+   when the fork has no wallet or nothing is left. A grant the row records
+   as pending is returned as far as it committed (a balance of nothing)."
+  [fork-id]
+  (when-let [{:keys [account from room-id]} (:wallet (sdb/fork-row fork-id))]
+    (let [room (or (rreg/lookup room-id) (resource/ledger-room room-id)
+                   (throw (ex-info "The fork's ledger Room is not registered"
+                                   {:type ::no-ledger :room-id room-id :fork/id fork-id})))]
+      (when-let [left (remaining room account)]
+        (store/-transfer-resources! (ledger-store room)
+                                    {:id (return-transfer-id fork-id) :kind :return
+                                     :source account :destination from :resources left
+                                     :effective-date (java.util.Date.)})
+        left))))
+
+;; ---------------------------------------------------------------------------
+;; Grants of child-only stores (F8)
+
+(def child-only-cleanup
+  "The `:cleanup` policy of a store created in a fork (a data DB, a book):
+   when the fork is discarded, the store is deleted; no grant was ever
+   written for it."
+  (fn [{:keys [meta]}]
+    (when-let [grant (:grant meta)]
+      ((requiring-resolve 'dvergr.system.rooms/drop-fork-grant!) grant))))
+
+(defn settled!
+  "The settlement hooks of fork `fork-id` (the layer's `:on-merge` /
+   `:on-discard` payload): on a merge into a durable room (`into-fork?`
+   false) the grants of the adopted child-only stores are committed (into a
+   fork they stay pending, carried by the adopting registration); the
+   wallet's remainder returns either way."
+  [operation fork-id payload into-fork?]
+  (when (and (= :merge operation) (not into-fork?))
+    (when-let [grants (seq (keep :grant (vals (:adopted payload))))]
+      ((requiring-resolve 'dvergr.system.rooms/commit-fork-grants!) grants)))
+  (return! fork-id)
+  nil)
+
+;; ---------------------------------------------------------------------------
+;; Boot cleanup (F6a)
+
+(def datahike-types
+  "dvergr system types whose fork branches are Datahike branches in the
+   durable room's store: boot cleanup deletes exactly those. A Geschichte
+   workspace branch is collected by `gc-orphan-fork-branches!`."
+  #{:kb :msgs :data :book :mail})
+
+(defn- delete-branch! [sys branch]
+  (when (and (satisfies? yp/Branchable sys)
+             (not= branch (yp/current-branch sys))
+             (contains? (set (yp/branches sys)) branch))
+    (yp/delete-branch! sys branch)
+    true))
+
+(defn room-system
+  "`[handle meta]` of system `sid` in the world of the durable room `slug`,
+   or nil."
+  [slug sid]
+  (when-let [w (some-> slug sdb/room-by-slug :room/id
+                       ((requiring-resolve 'dvergr.system.rooms/room-ctx-for)))]
+    (let [systems (requiring-resolve 'dvergr.substrate.systems/system)
+          metas (requiring-resolve 'dvergr.substrate.systems/metas)]
+      (when-let [h (systems w sid)]
+        [h (get (metas w) sid)]))))
+
+(defn- keep-wallet?
+  "Step 7 (direction D12): the wallet of a terminal Run that still has an
+   unclaimed checkpoint is kept for its resume. Until step 7 every listed
+   wallet returns."
+  [_row]
+  false)
+
+(defn cleanup-fork-rows!
+  "Boot, before `gc-orphan-fork-branches!`: settle every fork row a crash or
+   a daemon stop left non-terminal. Forks do not survive a restart and no
+   settlement is resumed. Per row: `report!` is called with the parent room
+   id and `{:fork/id :status :operation :landed [sid …]}` when a settlement
+   was interrupted (which stores landed); the listed Datahike branches are
+   deleted in the durable room's stores (`resolve-system`, `(fn [origin-slug
+   sid])` → `[handle meta]` in the room's world, default
+   `room-system`), the listed child-only stores deleted, the
+   wallet's remainder returned; the row becomes `:cleaned`. A row whose
+   cleanup fails stays for the next boot. Returns the cleaned fork ids."
+  [{:keys [report! resolve-system] :or {resolve-system room-system}}]
+  (reduce
+   (fn [cleaned {:keys [status operation done locators parent-room origin-slug] :as row}]
+     (let [fork-id (:fork/id row)]
+       (try
+         (when (and report! (contains? #{:settling :incomplete} status))
+           (report! parent-room {:fork/id fork-id :status status :operation operation
+                                 :landed (vec (sort-by str done))}))
+         (doseq [[sid {:keys [branch child-only meta]}] locators]
+           (cond
+             child-only (child-only-cleanup {:sid sid :meta meta})
+             branch
+             (when-let [[sys meta] (resolve-system origin-slug sid)]
+               (when (contains? datahike-types (:type meta))
+                 (delete-branch! sys branch)))))
+         (when-not (keep-wallet? row) (return! fork-id))
+         (sdb/write-fork-row! fork-id {:status :cleaned})
+         (conj cleaned fork-id)
+         (catch Throwable t
+           (tel/log! {:level :warn :id ::fork-row-cleanup-failed
+                      :data {:fork/id fork-id :error (ex-message t)}}
+                     "A fork row's boot cleanup failed: it stays for the next boot")
+           cleaned))))
+   []
+   (sdb/open-fork-rows)))

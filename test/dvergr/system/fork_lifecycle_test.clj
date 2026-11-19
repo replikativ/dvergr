@@ -1,0 +1,280 @@
+(ns dvergr.system.fork-lifecycle-test
+  "What a `:ctx` fork owes beyond its layer settlement (port step 5c-2):
+   durable fork rows (F6a) and their boot cleanup, fork wallets granted from
+   the parent's and returned at merge, discard and stop (B1/B2, conserved),
+   stores a fork creates (F8), a runtime rebuilt whole after a refused merge
+   (F5), and the close census with forks (L8)."
+  (:require [clojure.test :refer [deftest is testing]]
+            [datahike.api :as dh]
+            [dvergr.chat.schema :as chat-schema]
+            [dvergr.discourse :as d]
+            [dvergr.resource :as resource]
+            [dvergr.room.registry :as registry]
+            [dvergr.room.store :as room-store]
+            [dvergr.room.store.datahike :as datahike-store]
+            [dvergr.rooms.messages :as msgs]
+            [dvergr.runtime.ctx :as rctx]
+            [dvergr.substrate.datahike :as sdh]
+            [dvergr.substrate.systems :as systems]
+            [dvergr.system.db :as sdb]
+            [dvergr.system.forks :as forks]
+            [dvergr.system.rooms :as srooms]
+            [dvergr.test-support :as test-support]
+            [kontor.governance :as kontor-governance]
+            [kontor.resource :as kontor]
+            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.v2.yggdrasil :as vygg]
+            [yggdrasil.protocols :as yp]))
+
+(def ^:private usd resource/microdollars)
+
+(defn- ledger-room
+  "A room whose store holds a conserved-resource ledger, with `minted`
+   microdollars in its root wallet and a KB store `room-kb-ledger`."
+  [minted]
+  (let [id (keyword (str "ledger-" (random-uuid)))
+        cfg {:store {:backend :memory :id (random-uuid)} :keep-history? true :schema-flexibility :write}
+        chat-id (random-uuid)]
+    (dh/create-database cfg)
+    (let [conn (dh/connect cfg)]
+      (chat-schema/ensure-full-schema! conn)
+      (dh/transact conn [(merge (chat-schema/create-chat-entity {:id chat-id :title "ledger"})
+                                {:room/slug (room-store/room-id->slug id) :room/type :internal})])
+      (resource/install-connection! conn id chat-id)
+      (let [room (d/make-room {:id id :ctx (rctx/world) :store (datahike-store/make conn)})]
+        (test-support/register-datahike! (:ctx room) "room-kb-ledger")
+        (resource/mint! room {:id (random-uuid) :resources {usd (bigdec minted)}})
+        {:room room :conn conn}))))
+
+(defn- close-ledger! [{:keys [room conn]}]
+  (doseq [r (registry/list-rooms) :when (= (:id room) (:parent-id r))]
+    (d/discard r))
+  (d/close-room! room)
+  (kontor-governance/ungovern! conn))
+
+(defn- room-usd [room]
+  (get (resource/balance room) usd 0M))
+
+(defn- wallet-usd [room fork]
+  (get (resource/balance room (kontor/account-ref (forks/wallet-id (:id (d/fork-handle fork))))) usd 0M))
+
+(defn- row [fork] (sdb/fork-row (:id (d/fork-handle fork))))
+
+(defn- write-kb! [fork text]
+  (dh/transact (:conn (systems/system (:ctx fork) "room-kb-ledger")) [{:datum/text text}]))
+
+(deftest a-granted-fork-owns-a-wallet-and-returns-it
+  (let [{:keys [room] :as ledger} (ledger-room 10)]
+    (try
+      (let [fork (d/fork-room room {:isolation :ctx :fork-opts {:grant {usd 3M}}})]
+        (testing "one transfer from the parent's wallet into the fork's"
+          (is (= 3M (wallet-usd room fork)))
+          (is (= 7M (room-usd room)))
+          (is (= (v2/world-id (:ctx fork)) (:world-id (forks/owned-wallet (:ctx fork))))
+              "the wallet names the fork's world (B1)")
+          (is (nil? (forks/owned-wallet (:ctx room)))))
+        (testing "the durable row names the wallet"
+          (is (= :funded (get-in (row fork) [:wallet :funding]))))
+        (d/merge-room room fork)
+        (testing "the merge returns the remainder"
+          (is (= 0M (wallet-usd room fork)))
+          (is (= 10M (room-usd room)))
+          (is (= :merged (:status (row fork))) "the row is terminal")))
+      (let [fork (d/fork-room room {:isolation :ctx :fork-opts {:grant {usd 4M}}})]
+        (d/discard fork)
+        (is (= 10M (room-usd room)) "the discard returns it too")
+        (is (= :discarded (:status (row fork)))))
+      (testing "a grant the parent cannot afford discards the fresh fork"
+        (let [before (set (keys (registry/snapshot)))]
+          (is (thrown? Exception (d/fork-room room {:isolation :ctx :fork-opts {:grant {usd 100M}}})))
+          (is (= before (set (keys (registry/snapshot)))))
+          (is (empty? (d/unsettled-forks room)))
+          (is (= 10M (room-usd room)))))
+      (finally (close-ledger! ledger)))))
+
+(deftest budgets-are-conserved-over-fork-merge-discard-and-stop
+  ;; spec §11 budget conservation: whatever is forked, merged, discarded or
+  ;; stopped, the room's wallet and its forks' wallets sum to what was minted
+  (doseq [seed (range 4)]
+    (let [rnd (java.util.Random. seed)
+          {:keys [room] :as ledger} (ledger-room 100)
+          live (atom [])
+          total #(+ (room-usd room) (reduce + 0M (map (fn [f] (wallet-usd room f)) @live)))]
+      (try
+        (dotimes [_ 12]
+          (case (.nextInt rnd 4)
+            0 (let [g (bigdec (inc (.nextInt rnd 5)))]
+                (swap! live conj (d/fork-room room {:isolation :ctx :fork-opts {:grant {usd g}}})))
+            1 (when-let [f (first @live)]
+                (write-kb! f (str "work " (random-uuid)))
+                (d/merge-room room f)
+                (swap! live (comp vec rest)))
+            2 (when-let [f (last @live)]
+                (d/discard f)
+                (swap! live pop))
+            3 (when-let [f (first @live)]
+                ;; a stop returns the wallet of a fork it leaves to boot
+                (forks/return! (:id (d/fork-handle f)))))
+          (is (= 100M (total)) (str "conserved (seed " seed ")")))
+        (doseq [f @live] (d/discard f))
+        (is (= 100M (room-usd room)))
+        (finally (close-ledger! ledger))))))
+
+(deftest a-fork-row-names-its-branches-and-ends-terminal
+  (let [{:keys [room] :as ledger} (ledger-room 1)]
+    (try
+      (let [fork (d/fork-room room {:isolation :ctx})]
+        (is (= :open (:status (row fork))))
+        (is (= {:room (:id fork) :parent-room (:id room) :origin-slug (:slug room)}
+               (select-keys (row fork) [:room :parent-room :origin-slug])))
+        (is (nil? (get-in (row fork) [:locators "room-kb-ledger" :branch])) "nothing branched yet")
+        (write-kb! fork "in the fork")
+        (is (keyword? (get-in (row fork) [:locators "room-kb-ledger" :branch]))
+            "the branch is journaled when the fork first resolves the store")
+        (d/merge-room room fork)
+        (is (= :merged (:status (row fork))))
+        (is (= #{"room-kb-ledger"} (set (:done (row fork))))))
+      (finally (close-ledger! ledger)))))
+
+(deftest a-store-created-in-a-fork-is-deleted-by-its-discard-and-granted-by-its-merge
+  (let [{:keys [room] :as ledger} (ledger-room 1)
+        committed (atom [])
+        created (fn [fork]
+                  (let [scope (str (random-uuid))
+                        cfg {:store {:backend :memory :id (random-uuid)} :schema-flexibility :read}
+                        grant {:type :data :name "scratch" :scope scope :room-id (random-uuid)}]
+                    (sdh/provision! (:ctx fork) {:cfg cfg :schema? false :system-name (str "room-data-" scope)
+                                                 :system-type :data :meta {:grant grant}
+                                                 :policy {:cleanup forks/child-only-cleanup}})
+                    grant))]
+    (try
+      (with-redefs [srooms/commit-fork-grants! #(swap! committed into %)]
+        (let [dropped (atom [])
+              fork (d/fork-room room {:isolation :ctx})
+              grant (created fork)]
+          (with-redefs [srooms/drop-fork-grant! #(swap! dropped conj %)]
+            (d/discard fork))
+          (is (= [grant] @dropped) "the discard deleted the store the fork created")
+          (is (empty? @committed)))
+        (let [fork (d/fork-room room {:isolation :ctx})
+              grant (created fork)]
+          (d/merge-room room fork)
+          (is (= [grant] @committed) "the merge into the durable room committed its grant")
+          (is (contains? (systems/metas (:ctx room)) (str "room-data-" (:scope grant))))))
+      (finally (close-ledger! ledger)))))
+
+(deftest boot-cleanup-settles-what-a-crash-left
+  ;; a crash mid-merge: the row says :settling with nothing landed, a branch
+  ;; and a funded wallet exist; nothing of the fork is in the process
+  (let [{:keys [room] :as ledger} (ledger-room 10)
+        kb (systems/system (:ctx room) "room-kb-ledger")
+        fork-id (random-uuid)
+        scratch (v2/fork! (:ctx room))
+        reports (atom [])]
+    (try
+      (yp/branch! kb :overlay-crashed)
+      (is (contains? (set (yp/branches kb)) :overlay-crashed))
+      (sdb/write-fork-row! fork-id {:room :crashed-fork :parent-room (:id room) :origin-slug (:slug room)
+                                    :status :open :locators {"room-kb-ledger" {:base nil}} :done #{}})
+      (forks/grant! room fork-id (:ctx room) scratch {usd 4M})
+      (sdb/write-fork-row! fork-id {:status :settling :operation :merge
+                                    :locators {"room-kb-ledger" {:base {:snapshot "x"} :branch :overlay-crashed}}})
+      (is (= 6M (room-usd room)))
+      (let [cleaned (forks/cleanup-fork-rows!
+                     {:report! (fn [room-id report] (swap! reports conj [room-id report]))
+                      :resolve-system (fn [slug sid]
+                                        (when (= slug (:slug room))
+                                          [(systems/system (:ctx room) sid) (get (systems/metas (:ctx room)) sid)]))})]
+        (is (some #{fork-id} cleaned))
+        (is (= [[(:id room) {:fork/id fork-id :status :settling :operation :merge :landed []}]]
+               (filterv #(= fork-id (:fork/id (second %))) @reports))
+            "the parent room hears which stores landed")
+        (is (not (contains? (set (yp/branches kb)) :overlay-crashed)) "exactly the listed branch is gone")
+        (is (= 10M (room-usd room)) "the wallet's remainder returned")
+        (is (= :cleaned (:status (sdb/fork-row fork-id))))
+        (is (not-any? #(= fork-id (:fork/id %)) (sdb/open-fork-rows)) "no resume, nothing left for the next boot"))
+      (finally
+        (v2/release-world! scratch)
+        (close-ledger! ledger)))))
+
+(deftest a-daemon-stop-returns-fork-wallets-and-leaves-forks-to-boot
+  (let [{:keys [room] :as ledger} (ledger-room 10)]
+    (try
+      (let [fork (d/fork-room room {:isolation :ctx :fork-opts {:grant {usd 3M}}})]
+        (write-kb! fork "unsettled work")
+        (let [{:keys [abandoned not-abandoned]} (d/stop-forks!)]
+          (is (= 10M (room-usd room)) "the stop returned the fork's wallet (B2)")
+          (is (d/room-closed? fork) "its runtime closed")
+          (if (seq abandoned)
+            (do
+              (is (= [(:id fork)] abandoned))
+              (d/close-room! room)
+              (is (not= :discarded (:status (row fork))) "the parent's end did not discard it")
+              (is (contains? (set (yp/branches (systems/system (:ctx room) "room-kb-ledger")))
+                             (get-in (row fork) [:locators "room-kb-ledger" :branch]))
+                  "its branch is left to boot cleanup (F6a)"))
+            (do
+              (is (= [(:id fork)] not-abandoned))
+              (test-support/skip! (str "a-daemon-stop-returns-fork-wallets-and-leaves-forks-to-boot: "
+                                       "leaving branches and rows needs the layer's abandon! (spindel)"))))))
+      (finally (close-ledger! ledger)))))
+
+(deftest a-refused-merge-rebuilds-the-whole-runtime
+  ;; F5: everything the fork's runtime ran starts again, not only its
+  ;; participants: its message projection and whatever else registered
+  (let [parent (d/room (keyword (str "rebuilt-" (random-uuid))) (rctx/world))
+        fork (d/fork-room parent {:isolation :ctx})
+        ticks (atom 0)
+        start-ticker! (fn [room]
+                        (d/spawn-in! room #(v2/task (loop [] (swap! ticks inc) (v2/sleep 5) (recur)))))
+        signal (msgs/messages-signal fork)]
+    (try
+      (start-ticker! fork)
+      (d/add-runtime-restart! fork ::ticker start-ticker!)
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"refused for the test"
+                            (d/merge-room parent fork {:precheck #(throw (ex-info "refused for the test" {}))})))
+      (let [after @ticks]
+        (Thread/sleep 100)
+        (is (< after @ticks) "the registered part runs again"))
+      (d/post! fork (d/message :human nil "after the refusal"))
+      (let [deadline (+ (System/currentTimeMillis) 3000)]
+        (while (and (not-any? #(= "after the refusal" (:content %)) @signal)
+                    (< (System/currentTimeMillis) deadline))
+          (Thread/sleep 10)))
+      (is (some #(= "after the refusal" (:content %)) @signal) "the message projection folds again")
+      (finally
+        (d/discard fork)
+        (d/close-room! parent)))))
+
+(deftest closing-a-parent-leaves-no-fork-of-its-lineage
+  ;; L8 with forks: after a parent's close and its world's end no layer
+  ;; holder or settlement record of its lineage remains, and every fork row
+  ;; is terminal
+  (let [{:keys [room] :as ledger} (ledger-room 5)
+        live (d/fork-room room {:isolation :ctx :fork-opts {:grant {usd 2M}}})
+        closed (d/fork-room room {:isolation :ctx})
+        nested (d/fork-room live {:isolation :ctx})
+        forks [live closed nested]
+        lineage (into #{} (map :ctx) (cons room forks))]
+    (try
+      (write-kb! live "work")
+      (write-kb! nested "nested work")
+      (d/close-room! closed)
+      (is (nil? (d/close-room! room)))
+      (let [deadline (+ (System/currentTimeMillis) 10000)]
+        ;; the record turns terminal before its hooks run: wait for those too
+        (while (and (some #(or (not= :discarded (d/fork-status %)) (registry/lookup (:id %))) forks)
+                    (< (System/currentTimeMillis) deadline))
+          (Thread/sleep 20)))
+      (is (every? #(= :discarded (d/fork-status %)) forks))
+      (is (every? #(nil? (registry/lookup (:id %))) forks))
+      (is (every? #(= :discarded (:status (row %))) forks) "every fork row is terminal")
+      (is (= 5M (room-usd room)) "the wallets returned")
+      (let [deadline (+ (System/currentTimeMillis) 10000)
+            held #(filter (fn [[_ e]] (contains? lineage (some-> @e :world (.get)))) @@#'vygg/holders)]
+        (while (and (seq (held)) (< (System/currentTimeMillis) deadline)) (Thread/sleep 20))
+        (is (empty? (held)) "no layer holder of the lineage remains"))
+      (is (not-any? (fn [[id _]] (contains? (set (map #(:id (d/fork-handle %)) forks)) id))
+                    @@#'vygg/settlements)
+          "no settlement record of the lineage remains")
+      (finally (kontor-governance/ungovern! (:conn ledger))))))

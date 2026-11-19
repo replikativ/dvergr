@@ -44,6 +44,7 @@
             [dvergr.channels.telegram-send :as tg-send]
             [dvergr.chat.context :as chat-ctx]
             [dvergr.tools :as tools]
+            [dvergr.system.forks :as forks]
             [dvergr.system.rooms :as srooms]
             [dvergr.system.db :as sdb]
             [dvergr.system.home :as home]
@@ -722,6 +723,19 @@
       (tel/log! {:level :warn :id :daemon/claude-code-not-isolated}
                 "No Claude Code setup token: claude-code-* models use the interactive login, whose account details the CLI adds to every prompt"))))
 
+(defn report-interrupted-fork!
+  "Boot (F6a): tell the parent room of a fork whose settlement a crash
+   interrupted which of its stores landed."
+  [parent-room-id {:keys [landed operation] :as report}]
+  (when-let [room (dvergr.room.registry/lookup parent-room-id)]
+    (d/post! room (d/message :dvergr nil
+                             (str "A fork's " (name (or operation :settlement)) " was interrupted by a restart; "
+                                  (if (seq landed)
+                                    (str "these stores had landed: " (clojure.string/join ", " landed))
+                                    "no store had landed")
+                                  ". The fork was cleaned up.")
+                             nil {:dvergr/fork-interrupted report}))))
+
 (defn start!
   "Start the daemon with the given configuration.
 
@@ -824,6 +838,17 @@
       (doseq [room (dvergr.room.registry/list-rooms :where #(some? (:store %)))]
         ((requiring-resolve 'dvergr.agent.review/recover-interrupted!) room))
 
+        ;; F6a: fork rows a crash or a stop left non-terminal: report
+        ;; interrupted settlements to their parent rooms, delete exactly their
+        ;; branches and stores, return their wallets. Before the orphan GC.
+      (try
+        (let [cleaned (forks/cleanup-fork-rows! {:report! report-interrupted-fork!})]
+          (when (seq cleaned)
+            (tel/log! {:id :rooms/fork-rows-cleaned :data {:forks cleaned}}
+                      (str "Cleaned " (count cleaned) " fork(s) left by the last run"))))
+        (catch Throwable e
+          (tel/log! {:level :warn :id :rooms/fork-rows-cleanup-failed :data {:error (.getMessage e)}}
+                    "Fork row cleanup failed")))
         ;; P3: GC abandoned fork worktrees/branches. Fork rooms are in-memory only,
         ;; so any fork branch on disk now is an orphan from a prior run — prune it.
       (try
@@ -1070,6 +1095,12 @@
    contexts, the stores, the discourse root and the control world) and
    return the stuck map."
   [opts]
+  ;; F11: fork runtimes close, their wallets return and their settlement
+  ;; records are left to boot cleanup (F6a), before their parents close
+  (let [{:keys [not-abandoned]} (d/stop-forks! (select-keys opts [:deadline-ms]))]
+    (when (seq not-abandoned)
+      (tel/log! {:level :warn :id :daemon/forks-not-abandoned :data {:forks not-abandoned}}
+                "The layer cannot abandon forks at stop: their parents' end discards them")))
   (let [{:keys [stuck]} (d/close-registered-rooms! (select-keys opts [:deadline-ms]))]
     (if (seq stuck)
       (do (tel/log! {:level :warn :id :daemon/rooms-stuck :data {:rooms stuck}}

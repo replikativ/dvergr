@@ -145,6 +145,8 @@
   (swap! room-signals #(if (identical? ready (:ready (get % room-id))) (dissoc % room-id) %))
   nil)
 
+(declare refresh!)
+
 (defn messages-signal
   "Get-or-create the room's message signal — a reactive vector of the room's
    transcript (render shape), in the room's world. Created on first use (at
@@ -168,7 +170,10 @@
               signal (v2/signal (:ctx room) views)
               fold (start-fold! room signal position)]
           (dbg! id :spawn nil)
-          (deliver p {:signal signal :fold (atom fold)}))
+          (deliver p {:signal signal :fold (atom fold)})
+          ;; part of the room's runtime: a rebuilt runtime (a fork whose
+          ;; merge was refused) re-seeds it and folds again
+          (d/add-runtime-restart! room ::fold refresh!))
         (catch Throwable t
           (deliver p t)
           (drop-record! id p))))

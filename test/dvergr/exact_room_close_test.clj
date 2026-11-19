@@ -564,9 +564,15 @@
     (test-support/register-repository! (:ctx room) (str "room-repo-" (name (:id room))))
     room))
 
-(defn- await-status [fork status]
+(defn- await-status
+  "`fork`'s settlement status once it is `status` and, when terminal, its
+   hooks ran too (the record turns terminal before them; they unregister
+   the fork room)."
+  [fork status]
   (let [deadline (+ (System/currentTimeMillis) 10000)]
-    (while (and (not= status (discourse/fork-status fork)) (< (System/currentTimeMillis) deadline))
+    (while (and (or (not= status (discourse/fork-status fork))
+                    (and (#{:merged :discarded} status) (registry/lookup (:id fork))))
+                (< (System/currentTimeMillis) deadline))
       (Thread/sleep 20))
     (discourse/fork-status fork)))
 

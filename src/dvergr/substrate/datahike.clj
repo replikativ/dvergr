@@ -88,10 +88,12 @@
      :system-type  dvergr's system type for the registration's metadata
                    (`dvergr.substrate.systems`; default `:data`)
      :meta         more registration metadata (plain data, e.g. a grant)
+     :policy       the layer's settlement hooks for it (e.g. a fork-created
+                   store's `:cleanup`)
      :register?    register as a forkable yggdrasil DatahikeSystem in `world`
                    (default true; requires `:system-name` and a world)."
   ([opts] (provision! nil opts))
-  ([world {:keys [cfg conn schema? extra-schema seed-tx system-name system-type meta register?]
+  ([world {:keys [cfg conn schema? extra-schema seed-tx system-name system-type meta policy register?]
            :or   {schema? true register? true system-type :data}}]
    {:pre [(or conn cfg)]}
    (when register?
@@ -106,5 +108,5 @@
        (d/transact conn (vec seed-tx)))
      (when register?
        (systems/register! world (dh-adapter/create conn {:system-name system-name}) system-type
-                         {:meta meta}))
+                         (cond-> {:meta meta} policy (assoc :policy policy))))
      conn)))

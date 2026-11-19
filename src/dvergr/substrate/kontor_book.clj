@@ -85,10 +85,12 @@
   "Register the kontor book on `conn` as yggdrasil system `system-name` of
    type `:book` in world `w`, with its settlement policy. Installs kontor's
    schema (idempotent). `meta` is more registration metadata (e.g. its
-   grant). Returns the system id."
+   grant); `cleanup` the `:cleanup` hook of a book created in a fork.
+   Returns the system id."
   ([w conn system-name] (register-book! w conn system-name nil))
-  ([w conn system-name meta]
+  ([w conn system-name meta] (register-book! w conn system-name meta nil))
+  ([w conn system-name meta cleanup]
    (systems/require-world! w "register-book!")
    (kontor/install-schema! conn)
    (systems/register! w (dh-adapter/create conn {:system-name system-name}) :book
-                      {:meta meta :policy settlement-policy})))
+                      {:meta meta :policy (cond-> settlement-policy cleanup (assoc :cleanup cleanup))})))

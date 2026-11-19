@@ -187,3 +187,16 @@
                  (when (or (nil? types) (contains? types (:type meta)))
                    [sid (system w sid)])))
          (metas w))))
+
+(defn abandon!
+  "Seam (port step 5c-2, daemon stop F11) for the layer operation
+   `org.replikativ.spindel.v2.yggdrasil/abandon!`: the fork's settlement
+   record leaves the process without cleanup or hooks, so the end of its
+   parent's world does not discard it and its branches and stores stay for
+   boot cleanup (F6a). Returns true when the layer abandoned it, false when
+   the pinned layer has no such operation (the parent-ended rule then
+   discards the fork when its parent's world ends)."
+  [fork]
+  (if-let [f (some-> (find-ns 'org.replikativ.spindel.v2.yggdrasil) (ns-resolve 'abandon!))]
+    (do (f fork) true)
+    false))

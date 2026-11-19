@@ -9,6 +9,11 @@
    turns, any `world-scope/fork!` with `:grant`) spend and return dvergr
    budgets, so one ledger conserves everything.
 
+   v2 worlds (port step 5c-2): `world-wallet` — a granted `:ctx` fork room
+   owns a wallet keyed by its world (`dvergr.system.forks`), funded and
+   returned around the layer fork; `LedgerAuthority` below serves the old
+   engine's scopes until step 7.
+
    A world's wallet: a Run world's is its Run's (`[:dvergr/run-id]` in its
    state); a world an authority funded has one of its own
    (`[:dvergr/wallet]`), named by its fork id. Every transfer id is derived
@@ -17,6 +22,7 @@
             [dvergr.room.store :as store]
             [kontor.resource :as kontor]
             [org.replikativ.spindel.engine.protocols :as rtp]
+            [org.replikativ.spindel.v2.core :as v2]
             [org.replikativ.spindel.world.scope :as world-scope])
   (:import [java.nio.charset StandardCharsets]
            [java.util UUID]))
@@ -157,6 +163,26 @@
                            (constantly {:kind :unfunded :fork-id (:fork-id context) :claimed key})))))))
 
 (defn authority
-  "The ledger authority of control Room `room`."
+  "The ledger authority of control Room `room` for the OLD engine's scopes
+   (savepoint sessions, `world.scope`): port step 7 moves savepoint
+   sessions to v2; `:ctx` fork rooms are funded through `world-wallet` and
+   `dvergr.system.forks`."
   [room]
   (->LedgerAuthority (resource/register-ledger-room! room)))
+
+(defn world-wallet
+  "The wallet account v2 world `w` spends from (B1): the one it owns (a
+   granted `:ctx` fork's, a Run world's: `[:dvergr/wallet]` naming `w`'s
+   world-id), else the Room's root wallet when `w` has none. A world that
+   inherited a wallet it does not own (any fork of a funded world, a fork
+   someone else made) is refused: it cannot spend or return its ancestor's
+   budget."
+  [room w]
+  (let [state (v2/get-in-world w [:dvergr/wallet])]
+    (cond
+      (nil? state) (kontor/account-ref (resource/room-wallet-id (:id room)))
+      (and (= (v2/world-id w) (:world-id state)) (:account state)
+           (not (contains? #{:pending :refused} (:funding state))))
+      (:account state)
+      :else (throw (ex-info "World has no owned funding authority"
+                            {:type ::unfunded-world :world-id (v2/world-id w)})))))

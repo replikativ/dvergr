@@ -137,11 +137,17 @@
       (swap! feeds #(if (= (:incarnation room) (get-in % [(:id room) :incarnation]))
                       (assoc-in % [(:id room) :watchers key] task)
                       %))
+      ;; part of the room's runtime: a rebuilt runtime (a fork whose merge
+      ;; was refused) watches again
+      ((requiring-resolve 'dvergr.discourse/add-runtime-restart!)
+       room [::watch key] #(watch! % key f :min-interval-ms min-interval-ms))
       key)))
 
 (defn unwatch!
   "Stop the watcher `key` of `room-id`."
   [room-id key]
+  (when-let [room (rreg/lookup room-id)]
+    ((requiring-resolve 'dvergr.discourse/remove-runtime-restart!) room [::watch key]))
   (when-let [w (get-in @feeds [room-id :watchers key])]
     (stop-watcher! w)
     (swap! feeds update-in [room-id :watchers] dissoc key))

@@ -48,6 +48,7 @@
      (v2/swap-world! (:ctx work) assoc
                      :dvergr/run-id run-id
                      :dvergr/wallet {:kind :run :fork-id (:id (d/fork-handle work))
+                                     :world-id (v2/world-id (:ctx work))
                                      :run-id run-id :wallet (resource/run-wallet-id run-id)
                                      :account (kontor/account-ref (resource/run-wallet-id run-id))
                                      :room-id (:id record-room)})

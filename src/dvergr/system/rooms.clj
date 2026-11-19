@@ -42,6 +42,7 @@
             [dvergr.substrate.kontor-book :as kontor-book]
             [yggdrasil.adapters.datahike :as dh-adapter]
             [dvergr.substrate.systems :as systems]
+            [dvergr.system.forks :as forks]
             [org.replikativ.spindel.v2.core :as v2]
             [org.replikativ.spindel.v2.yggdrasil :as v2-ygg]
             [taoensso.telemere :as tel]
@@ -1049,7 +1050,9 @@
       (let [path (scope-path (str (random-uuid)))
             grant {:type :book :name "book" :scope path :owner-id owner-id}
             conn (sdh/provision! {:cfg (store-cfg path) :schema? false :register? false})]
-        (kontor-book/register-book! w conn (book-system-name path) {:grant (assoc grant :room-id room-id)})
+        (kontor-book/register-book! w conn (book-system-name path) {:grant (assoc grant :room-id room-id)}
+                                    ;; F8: discarding the fork deletes it
+                                    (when (v2-ygg/fork? w) forks/child-only-cleanup))
         (grant-system! w room-id grant)
         (room-book-conn w room-id))))
 
@@ -1068,9 +1071,11 @@
       (let [path (scope-path (str (random-uuid)))
             cfg  (assoc (data-cfg path) :schema-flexibility schema-flexibility)
             grant {:type :data :name (name db-name) :scope path :owner-id owner-id}
-            conn (sdh/provision! w {:cfg cfg :schema? false :extra-schema schema
-                                    :system-name (data-system-name path) :system-type :data
-                                    :meta {:grant (assoc grant :room-id room-id)}})]
+            conn (sdh/provision! w (cond-> {:cfg cfg :schema? false :extra-schema schema
+                                            :system-name (data-system-name path) :system-type :data
+                                            :meta {:grant (assoc grant :room-id room-id)}}
+                                     ;; F8: discarding the fork deletes it
+                                     (v2-ygg/fork? w) (assoc :policy {:cleanup forks/child-only-cleanup})))]
         (grant-system! w room-id grant)
         conn)))
 

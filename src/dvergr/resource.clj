@@ -8,8 +8,7 @@
   (:require [dvergr.model.registry :as registry]
             [dvergr.room.store :as store]
             [kontor.resource.identity :as kontor]
-            [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.engine.protocols :as rtp])
+            [org.replikativ.spindel.v2.core :as v2])
   (:import [java.nio.charset StandardCharsets]
            [java.util UUID]))
 
@@ -233,6 +232,13 @@
   ;; (store, connection) cannot live in forked state
   (atom {}))
 
+(defn ledger-room
+  "The control Room registered for ledger room id `room-id`
+   (`register-ledger-room!`), or nil: what returns a wallet after its Room
+   left the registry (a closing parent's forks)."
+  [room-id]
+  (get @ledger-rooms room-id))
+
 (defn register-ledger-room!
   "Make `room`'s ledger reachable from the wallets of worlds its authority
    funds (`dvergr.resource.authority/authority` calls it)."
@@ -240,20 +246,36 @@
   (swap! ledger-rooms assoc (:id room) room)
   room)
 
+(defn- charging-world
+  "The world a charge made now is made in: the running body's, else the
+   host's bound one (`v2/*world*`), or nil."
+  []
+  (or (v2/current-world) v2/*world*))
+
+(defn- wallet-state [w]
+  (when w
+    (try (v2/get-in-world w [:dvergr/wallet])
+         (catch clojure.lang.ExceptionInfo _ nil))))
+
+(defn- owns? [w state]
+  ;; B1: a wallet names the world that owns it (`v2/world-id`); a fork
+  ;; inherits its parent's by value and does not own it
+  (= (v2/world-id w) (:world-id state)))
+
 (defn- current-payer
   "Select one owned payer. Copied authority is never a fallback to ambient
    bindings; explicitly unfunded worlds cannot make governed charges."
   []
-  (let [ctx ec/*execution-context*
-        state (some-> ctx (rtp/get-state [:dvergr/wallet]))
+  (let [w (charging-world)
+        state (wallet-state w)
         bound (:payer *spend-wallet*)]
     (if state
       (do
-        (when (or (not= (:fork-id ctx) (:fork-id state))
+        (when (or (not (owns? w state))
                   (= :unfunded (:kind state))
                   (contains? #{:pending :refused} (:funding state)))
           (throw (ex-info "World has no owned spending authority"
-                          {:type ::unfunded-world :fork-id (:fork-id ctx)})))
+                          {:type ::unfunded-world :world-id (some-> w v2/world-id)})))
         (let [room (or (get @ledger-rooms (:room-id state))
                        (when (= (:room-id state) (get-in bound [:room :id])) (:room bound)))]
           (when-not room
@@ -276,13 +298,13 @@
    Money-only legacy Runs keep their accounting without admission enforcement;
    an explicitly unfunded speculative child is not a legacy Run."
   []
-  (when-let [state (some-> ec/*execution-context* (rtp/get-state [:dvergr/wallet]))]
+  (when-let [state (wallet-state (charging-world))]
     (let [{:keys [room run-id]} (current-payer)
           funded? (or (= :world (:kind state))
                       (and run-id (model-scope room run-id)))]
       (when (and funded? (nil? *model-scope*))
         (throw (ex-info "Funded world dispatch requires a host model-call scope"
-                        {:type ::missing-model-scope :fork-id (:fork-id ec/*execution-context*)}))))))
+                        {:type ::missing-model-scope :world-id (some-> (charging-world) v2/world-id)}))))))
 
 (defn- world-charge
   "Where a charge made now goes, and the ordinal of its debit.
@@ -296,25 +318,26 @@
    debits the same ids. Otherwise the binding's payer pays, as before."
   []
   (let [bound *spend-wallet*
-        ctx ec/*execution-context*
-        state (some-> ctx (rtp/get-state [:dvergr/wallet]))
+        w (charging-world)
+        state (wallet-state w)
+        world-key [(:room-id state) (some-> w v2/world-id)]
         payer (monetary-payer)]
     (cond
       (and payer (= :world (:kind state)))
       {:payer payer
        :id (if bound
-             (spend-debit-id [(:scope bound) (:fork-id ctx)] (swap! (:debits bound) inc))
+             (spend-debit-id [(:scope bound) world-key] (swap! (:debits bound) inc))
              (let [n (volatile! nil)]
-               (rtp/swap-state! ctx [:dvergr/wallet :debits] #(vreset! n (inc (or % 0))))
-               (spend-debit-id [:dvergr/world (:fork-id ctx)] @n)))}
+               (v2/swap-world! w update-in [:dvergr/wallet :debits] #(vreset! n (inc (or % 0))))
+               (spend-debit-id [:dvergr/world world-key] @n)))}
 
       payer
       {:payer payer
        :id (if bound
              (spend-debit-id (:scope bound) (swap! (:debits bound) inc))
              (let [n (volatile! nil)]
-               (rtp/swap-state! ctx [:dvergr/wallet :debits] #(vreset! n (inc (or % 0))))
-               (spend-debit-id [:dvergr/run (:fork-id ctx)] @n)))})))
+               (v2/swap-world! w update-in [:dvergr/wallet :debits] #(vreset! n (inc (or % 0))))
+               (spend-debit-id [:dvergr/run world-key] @n)))})))
 
 ;; ---------------------------------------------------------------------------
 ;; Dispatch reservations (doc/design/runs-as-worlds.md, Budgets as a tree)

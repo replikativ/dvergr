@@ -18,6 +18,9 @@
             [dvergr.rooms.forks :as forks]
             [dvergr.runtime.peer-bus :as peer-bus]
             [dvergr.sandbox.work :as sandbox-work]
+            [dvergr.substrate.datahike :as sdh]
+            [dvergr.system.forks :as fork-lifecycle]
+            [dvergr.system.rooms :as srooms]
             [dvergr.test-support :as test-support]
             [geschichte.repo :as repo]
             [org.replikativ.spindel.v2.core :as v2]
@@ -74,7 +77,7 @@
 (deftest fork-room-emits-fork-created-event
   (let [parent (d/room :parent (rctx/world))
         fork   (d/fork-room parent {:isolation :ctx})]
-    (is (= {:status :open :meta {:room-id (:id fork) :parent-id :parent}}
+    (is (= {:status :open :meta {:room-id (:id fork) :parent-id :parent :origin-slug "parent"}}
            (select-keys (d/fork-descriptor fork) [:status :meta]))
         "the Room projects its layer settlement record")
     (Thread/sleep 50)                                ; let drain catch up
@@ -112,9 +115,26 @@
         "an unpublished fork's rollback is not announced")))
 
 (deftest failed-fork-construction-drops-deferred-grants
-  ;; F8: a store a fork creates is a child-only registration whose discard
-  ;; deletes it; the grant commit/drop hooks are port step 5c-2
-  (test-support/skip! "failed-fork-construction-drops-deferred-grants: fork grants, port step 5c-2"))
+  ;; F8: a store a fork creates is a child-only registration carrying its
+  ;; grant; the rollback's discard deletes it (its `:cleanup`)
+  (let [parent (d/room :rollback-grant-parent (rctx/world))
+        grant {:room-id (random-uuid) :name "scratch" :scope (str (random-uuid)) :type :data}
+        dropped (atom [])
+        bad (assoc (d/echo :bad-grant)
+                   :factory (fn [child]
+                              (sdh/provision! child {:cfg {:store {:backend :memory :id (random-uuid)}
+                                                           :schema-flexibility :read}
+                                                     :schema? false :system-name "room-data-scratch"
+                                                     :system-type :data :meta {:grant grant}
+                                                     :policy {:cleanup fork-lifecycle/child-only-cleanup}})
+                              (throw (ex-info "clone failed after grant" {}))))]
+    (d/join parent bad)
+    (is (thrown-with-msg?
+         clojure.lang.ExceptionInfo #"clone failed after grant"
+         (with-redefs [srooms/drop-fork-grant! #(swap! dropped conj %)]
+           (d/fork-room parent {:isolation :ctx}))))
+    (is (= [grant] @dropped)
+        "rollback releases storage grants provisioned inside the child world")))
 
 (deftest fork-created-observability-failure-does-not-roll-back-publication
   (let [parent (d/room :event-failure-parent (rctx/world))
