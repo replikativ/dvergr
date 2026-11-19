@@ -213,16 +213,19 @@
   "Per-system delta of a `:ctx` fork's own changes since its fork — the
    unified diff a reviewer reads: {system-id → typed yggdrasil delta
    (GitDiff / DatahikeDiff / DiffError, a book's `{:intents …}`)}, for the
-   systems it branched. nil for `:none` forks (no branched substrate)."
+   systems it branched. nil for `:none` forks (no branched substrate).
+   `fork` is a fork room or an adoption node (a leaf: its systems only, P3);
+   host data, so also of a closed or adopted fork."
   [fork]
-  (when-let [f (d/fork-handle fork)]
+  (when-let [f (or (:fork/handle fork) (d/fork-handle fork))]
     (vygg/diff f)))
 
 (defn fork-conflicts
   "Per-system conflicts of a `:ctx` fork vs its parent, each tagged `:system`.
-   Often empty (datahike conflict detection is conservative today)."
+   Often empty (datahike conflict detection is conservative today). `fork`
+   is a fork room or an adoption node (a leaf: its systems only, P3)."
   [fork]
-  (when-let [f (d/fork-handle fork)]
+  (when-let [f (or (:fork/handle fork) (d/fork-handle fork))]
     (vygg/conflicts f)))
 
 (defn- delta-trivial?
@@ -661,67 +664,257 @@
            :else {:ok? false :error "fork has no completed discard acknowledgement"})))
      (catch Throwable t {:ok? false :error (.getMessage t)}))))
 
+;; ---------------------------------------------------------------------------
+;; Adoption (D1): a retained fork's settlement authority moves to an external
+;; durable owner (a simmis Proposal), splits into leaves with caller-chosen
+;; keys, and each leaf settles once. Over the layer's `transfer!`,
+;; `partition!`, `leaf-id`, `describe` and `recover!`. Nodes are maps:
+;;
+;;   {:fork/handle      the layer `Fork` (process-local: never persisted)
+;;    :fork/descriptor  the pinned plain-data descriptor (`fork-descriptor`)
+;;    :fork/room-id :fork/parent-id
+;;    :fork/receipt     what `:prepare!` returned (adopt!)
+;;    :fork/leaf        a leaf's key
+;;    :fork/partitions  [leaf-node …] (a partitioned tree, by leaf key)
+;;    :fork/settlement  {:status :committed|:commit-failed :operation op}}
+;;
+;; Errors are dvergr's (P4): `::not-owner`, `::settled`, `::settling`,
+;; `::fork-not-open`, `::open-children`, `::runtime-live`, `::parent-ended`,
+;; `::invalid-partition`, `::merge-refused` (`:landed? false`),
+;; `::merge-incomplete` (`:landed? true`), `::adoption-failed`.
+
+(defn fork-descriptor
+  "The pinned plain-data descriptor of a fork room or an adoption node (keys:
+   `dvergr.discourse/settlement-descriptor`)."
+  [fork-or-node]
+  (if-let [h (:fork/handle fork-or-node)]
+    (d/settlement-descriptor h)
+    (d/fork-descriptor fork-or-node)))
+
+(defn leaf-id
+  "The id leaf `leaf-key` of a partition of fork `fork-id` gets: the same for
+   every call, so the owner can name its components before partitioning."
+  [fork-id leaf-key]
+  (vygg/leaf-id fork-id leaf-key))
+
+(def ^:private layer->dvergr
+  {::vygg/not-owner ::not-owner
+   ::vygg/settled ::settled
+   ::vygg/settling ::settling
+   ::vygg/fork-not-open ::fork-not-open
+   ::vygg/open-children ::open-children
+   ::vygg/children-settling ::settling
+   ::vygg/runtime-live ::runtime-live
+   ::vygg/parent-ended ::parent-ended
+   ::vygg/parent-not-open ::parent-ended
+   ::vygg/partitioned ::partitioned
+   ::vygg/invalid-partition ::invalid-partition
+   ::vygg/overlapping-partition ::invalid-partition
+   ::vygg/incomplete-partition ::invalid-partition
+   ::vygg/invalid-owner ::invalid-owner
+   ::vygg/incomplete ::merge-incomplete})
+
+(defn- adoption-error
+  "A dvergr exception for the layer's `e` (P4: callers never match the
+   layer's types, renamed at the swap). `extra` is merged into its data."
+  [e extra]
+  (let [{t :type :as data} (ex-data e)]
+    (cond
+      (= ::vygg/refused t)
+      (let [cause (ex-cause e)]
+        (ex-info (str "The settlement was refused: " (or (some-> cause ex-message) (name (:reason data))))
+                 (merge {:type ::merge-refused :landed? false :reason (:reason data)} extra) e))
+      (contains? layer->dvergr t)
+      (ex-info (ex-message e)
+               (merge {:type (layer->dvergr t) :landed? (= ::vygg/incomplete t)} (dissoc data :type) extra) e)
+      (and t (= (namespace ::d/x) (namespace t))) (if (seq extra) (ex-info (ex-message e) (merge data extra) e) e)
+      (and t (= (namespace ::x) (namespace t))) (if (seq extra) (ex-info (ex-message e) (merge data extra) e) e)
+      :else (ex-info (str "Adoption failed: " (ex-message e))
+                     (merge {:type ::adoption-failed} extra) e))))
+
+(defmacro ^:private translating [extra & body]
+  `(try ~@body
+        (catch clojure.lang.ExceptionInfo e# (throw (adoption-error e# ~extra)))))
+
+(defn- node-of [h room-id parent-id]
+  {:fork/handle h :fork/descriptor (d/settlement-descriptor h)
+   :fork/room-id room-id :fork/parent-id parent-id})
+
 (defn adopt!
-  "Promote a retained isolated fork into an external durable owner.
+  "Promote a retained `:ctx` fork into the external durable owner `new-owner`
+   (an opaque host value, e.g. `[:world-adoption/id id]`).
 
-   `opts` is passed to `discourse/transfer-fork!` and must contain durable
-   `:prepare!` and compensating `:abort!` callbacks. The returned ForkHandle is live
-   process-local authority for the adopter. When this is a Run world, its
-   durable projection is correlated as `:adopted`; a projection failure is
-   reported without hiding the already-transferred capability.
+   The fork's runtime ends first (it stays registered and reviewable, F11),
+   then `(prepare! descriptor)` — the prospective descriptor naming the
+   owner — must durably record the owner before authority moves, then the
+   layer transfers the settlement record: from now on only `settle-adoption!`
+   with this owner settles it, and the room's own merge and discard are
+   refused (`:dvergr.discourse/adopted`). `:on-settled` is a standing hook
+   `(fn [{:fork/id :status :reason}])` run at every terminal outcome of the
+   record and its leaves, whoever settles it — the end of the parent's world
+   included (P2). A Run world's durable projection becomes `:adopted`.
 
-   Adoption initially transfers the whole world. Use `partition-adoption!` to
-   split its settlement authority before making per-system decisions; callers
-   must never settle descriptor systems by bypassing those handles."
-  [fork new-owner opts]
-  (try
-    (require-settleable! fork :adopt)
-    (let [parent (rreg/lookup (:parent-id fork))
-          run-id (some-> fork :meta deref :run-id)
-          transfer (d/transfer-fork! fork new-owner opts)
-          projection-error
-          (when (and parent run-id)
-            (try
-              (agent-run/update-durable-settlement! (run-record-room fork parent) run-id :adopted
-                                                    :governance-transfer)
-              nil
-              (catch Throwable error error)))]
-      (cond-> (assoc transfer :ok? true)
-        projection-error
-        (assoc :warning "Fork transferred, but the Run settlement projection was not updated"
-               :projection-error (ex-message projection-error))))
-    (catch Throwable error
-      {:ok? false :error (ex-message error)})))
+   Returns `{:ok? true :fork/handle :fork/descriptor :fork/receipt
+   :fork/room-id :fork/parent-id}`, or `{:ok? false :error msg :type t
+   :prepared? b :receipt r}`: when `:prepared?` is true the owner was
+   recorded but authority did not move — compensation is the caller's (D1)."
+  [fork new-owner {:keys [prepare! on-settled]}]
+  (let [prepared (volatile! nil)]
+    (try
+      (require-settleable! fork :adopt)
+      (when-not (fn? prepare!)
+        (throw (ex-info "Adoption requires a durable prepare! callback"
+                        {:type ::durable-prepare-required :fork/id (:id fork)})))
+      (when (nil? new-owner)
+        (throw (ex-info "The adoption's owner cannot be nil" {:type ::invalid-owner :fork/id (:id fork)})))
+      (let [h (or (d/fork-handle fork)
+                  (throw (ex-info "Only a :ctx fork can be adopted" {:type ::fork-not-isolated :fork/id (:id fork)})))
+            status (d/fork-status fork)]
+        (when-not (= :open status)
+          (throw (ex-info (str "Fork " (name (:id fork)) " is " (name status) ": it cannot be adopted")
+                          {:type ::fork-not-open :fork/id (:id fork) :status status})))
+        ;; its own forks settle first (F4), before anything is prepared
+        (when-let [children (seq (d/unsettled-forks fork))]
+          (throw (ex-info "The fork has unsettled forks: settle them first"
+                          {:type ::open-children :fork/id (:id fork) :children (mapv :id children)})))
+        ;; the layer transfers a fork whose runtime ended (F3)
+        (when-let [stuck (d/close-room! fork)]
+          (throw (ex-info "The fork's runtime did not end in time" {:type ::runtime-live :fork/id (:id fork) :open (:open stuck)})))
+        (let [receipt (prepare! (assoc (d/settlement-descriptor h) :fork/owner new-owner))]
+          (vreset! prepared {:prepared? true :receipt receipt})
+          (translating @prepared
+                       (vygg/transfer! h new-owner (cond-> {} on-settled (assoc :on-settled on-settled))))
+          (let [parent (rreg/lookup (:parent-id fork))
+                run-id (some-> fork :meta deref :run-id)
+                projection-error (when (and parent run-id)
+                                   (try (agent-run/update-durable-settlement!
+                                         (run-record-room fork parent) run-id :adopted :governance-transfer)
+                                        nil
+                                        (catch Throwable error error)))]
+            (cond-> (assoc (node-of h (:id fork) (:parent-id fork)) :ok? true :fork/receipt receipt)
+              projection-error (assoc :warning "Fork adopted, but the Run settlement projection was not updated"
+                                      :projection-error (ex-message projection-error))))))
+      (catch Throwable error
+        (merge {:ok? false :error (ex-message error) :type (:type (ex-data error))}
+               (or @prepared {:prepared? false}))))))
 
 (defn partition-adoption!
-  "Split an adopted world's settlement authority into exhaustive system scopes.
+  "Split an adopted fork's settlement into leaves: `leaves` is `{leaf-key
+   #{sid …}}` with caller-chosen keys, disjoint and exhaustive over its
+   systems; leaf `k` gets the id `(leaf-id fork-id k)`, so the owner can
+   record its components before this call. Repeating the same split returns
+   the same leaves (idempotent; there is no separate commit phase); a
+   different one is refused (`::invalid-partition`). `:on-settled` replaces
+   the standing hook for the leaves. Returns the tree: the adoption node
+   with `:fork/partitions` (leaf nodes, by leaf key)."
+  ([adoption leaves] (partition-adoption! adoption leaves {}))
+  ([adoption leaves {:keys [on-settled]}]
+   (let [h (:fork/handle adoption)
+         owner (:fork/owner (d/settlement-descriptor h))
+         made (try (vygg/partition! h leaves (cond-> {:owner owner} on-settled (assoc :on-settled on-settled)))
+                   (catch clojure.lang.ExceptionInfo e
+                     (throw (if (= ::vygg/partitioned (:type (ex-data e)))
+                              (ex-info "The adoption is partitioned already, into other leaves"
+                                       {:type ::invalid-partition :leaves leaves} e)
+                              (adoption-error e {})))))]
+     (assoc adoption
+            :fork/descriptor (d/settlement-descriptor h)
+            :fork/partitions (mapv (fn [[k f]]
+                                     (assoc (node-of f (:fork/room-id adoption) (:fork/parent-id adoption))
+                                            :fork/leaf k))
+                                   (sort-by (comp str key) made))))))
 
-   This is the Room-facing wrapper over `discourse/partition-transferred-fork!`.
-   See that function for partition shape and optional durability callbacks."
-  ([adoption partitions]
-   (d/partition-transferred-fork! adoption partitions))
-  ([adoption partitions lifecycle]
-   (d/partition-transferred-fork! adoption partitions lifecycle)))
+(defn- adoption-room [node]
+  (rreg/lookup (:fork/room-id node)))
+
+(defn- settled-node [node h operation]
+  (let [{:keys [hook-status status]} (vygg/status h)]
+    (assoc node
+           :fork/descriptor (d/settlement-descriptor h)
+           :fork/settlement {:status (cond (= :incomplete status) :incomplete
+                                           (= :failed hook-status) :commit-failed
+                                           :else :committed)
+                             :operation operation})))
+
+(defonce ^:private settling (java.util.concurrent.ConcurrentHashMap.))
+
+(defn- with-settling
+  "Run `f` as the one settlement of record `id` in this process: a second
+   one meanwhile is refused at once (`::settling`), before its `prepare!`."
+  [id f]
+  (when (.putIfAbsent ^java.util.concurrent.ConcurrentHashMap settling id true)
+    (throw (ex-info "Another settlement of this record is in progress" {:type ::settling :fork/id id})))
+  (try (f) (finally (.remove ^java.util.concurrent.ConcurrentHashMap settling id))))
 
 (defn settle-adoption!
-  "Settle one adopted leaf with optional durable governance callbacks."
-  ([adoption operation]
-   (d/settle-transferred-fork! adoption operation))
-  ([adoption operation lifecycle]
-   (d/settle-transferred-fork! adoption operation lifecycle)))
+  "Settle one adopted node (a leaf, or an unpartitioned transfer) as its
+   owner: `:merge` or `:discard`. `(prepare! descriptor)` runs first — for a
+   merge on the stopped record before any store changes (its permission
+   check, the owner's durable `settling` row); a throw refuses the
+   settlement and the record stays the owner's. The stores merge (grants
+   rechecked at the frontier, F8) or are dropped. `(commit! descriptor)` is
+   the post-commit hook: when it throws the outcome stands with
+   `:fork/settlement {:status :commit-failed}` and `retry-settlement-commit!`
+   runs it again (`recover!`). A refusal throws a dvergr error with the
+   record back where it was: compensation (retracting the owner's settling
+   row) is the caller's catch (D1). Returns the settled node."
+  ([node operation] (settle-adoption! node operation {}))
+  ([node operation {:keys [prepare! commit!]}]
+   (let [h (:fork/handle node)
+         {:fork/keys [owner room-id root-id] :as descriptor} (d/settlement-descriptor h)
+         root-id (or root-id (:fork/id descriptor))
+         room (adoption-room node)
+         origin-slug (some-> room :meta deref :origin-slug)
+         hook (fn [op payload]
+                (when room (d/adoption-settled! room op payload root-id))
+                (when commit! (commit! (d/settlement-descriptor h))))]
+     (with-settling
+      (:fork/id descriptor)
+      #(translating {}
+                  (case operation
+                    :merge
+                    (vygg/merge! h {:owner owner
+                                    :precheck (fn [_] (when prepare! (prepare! descriptor)))
+                                    :guard (fn [sid _]
+                                             (if origin-slug
+                                               (srooms/assert-system-merge-permitted! origin-slug h sid)
+                                               true))
+                                    :on-merge (fn [p] (hook :merge p))})
+                    :discard
+                    (do (when prepare! (prepare! descriptor))
+                        (vygg/discard! h {:owner owner :on-discard (fn [p] (hook :discard p))})))))
+     (settled-node node h operation))))
 
-(def retry-partition-commit!
-  "Retry durable persistence of an adoption's exact partition descriptors."
-  d/retry-partition-commit!)
+(defn retry-settlement-commit!
+  "Run a settled node's failed post-commit hook again (the layer's
+   `recover!`; the `commit!` given to `settle-adoption!` is what runs: the
+   second argument is accepted for the old call shape and ignored). Returns
+   the node with its settlement status."
+  ([node] (retry-settlement-commit! node nil))
+  ([node _commit!]
+   (let [h (:fork/handle node)
+         owner (:fork/owner (d/settlement-descriptor h))]
+     (translating {} (vygg/recover! h {:owner owner}))
+     (settled-node node h (get-in node [:fork/settlement :operation])))))
 
-(def retry-settlement-commit!
-  "Retry durable terminal persistence without touching substrate authority."
-  d/retry-settlement-commit!)
+(defn- terminal? [h]
+  (contains? #{:merged :discarded} (:status (vygg/status h))))
 
-(def retry-settlement-abort!
-  "Retry durable compensation after settlement preflight left authority open."
-  d/retry-settlement-abort!)
-
-(def release-adoption!
-  "Release Dvergr ancestry after the whole governed capability tree is durable."
-  d/release-transferred-fork!)
+(defn release-adoption!
+  "Release a whole adoption once every record of it settled: a settled
+   transfer, or a tree whose every leaf settled. The fork room leaves the
+   registry and the fork topology. A single leaf of a partition cannot
+   release the tree (`::partition-cannot-release`); an unsettled record
+   refuses (`::not-settled`). Returns true."
+  [tree]
+  (let [nodes (or (seq (:fork/partitions tree)) [tree])]
+    (when (and (empty? (:fork/partitions tree)) (:fork/root-id (d/settlement-descriptor (:fork/handle tree))))
+      (throw (ex-info "A leaf cannot release its partition: release the whole tree"
+                      {:type ::partition-cannot-release})))
+    (when-let [open (seq (remove (comp terminal? :fork/handle) nodes))]
+      (throw (ex-info "Every record of the adoption must be settled before its release"
+                      {:type ::not-settled
+                       :open (mapv #(:fork/id (d/settlement-descriptor (:fork/handle %))) open)})))
+    (when-let [room (adoption-room tree)]
+      (d/release-fork-room! room))
+    true))

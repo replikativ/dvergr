@@ -1,18 +1,20 @@
 (ns dvergr.system.component-merge-test
   "Merge permissions per system: the registry identity of a runtime system
    is exact, and a merge that would write a system the room may no longer
-   write is refused. The cases on adopted settlement leaves (transfer and
-   partition) come back with port step 5c-3."
+   write is refused, on a whole fork and on an adopted settlement leaf
+   (`dvergr.rooms.forks` adoption, D1)."
   (:require [clojure.test :refer [deftest is testing]]
             [datahike.api :as dh]
             [dvergr.discourse :as discourse]
             [dvergr.room.store.memory :as memory]
+            [dvergr.rooms.forks :as forks]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.substrate.datahike :as substrate]
             [dvergr.substrate.systems :as systems]
             [dvergr.system.db :as sdb]
             [dvergr.system.rooms :as rooms]
-            [dvergr.test-support :as test-support]))
+            [dvergr.test-support :as test-support]
+            [org.replikativ.spindel.v2.yggdrasil :as vygg]))
 
 (defn- database []
   (let [cfg {:store {:backend :memory :id (random-uuid)}
@@ -60,20 +62,89 @@
                    [{:datum/id room-id :datum/text (str "changed-" n)}]))
     fork))
 
-(defn- pending-5c-3 [what]
-  (test-support/skip! (str what ": adopted settlement leaves (transfer/partition), port step 5c-3")))
+(defn partition-world
+  "Adopt `fork` and split it into one leaf per system, keyed `:left` and
+   `:right`."
+  [fork systems]
+  (let [transfer (forks/adopt! fork :test-adopter {:prepare! (constantly :adoption-receipt)})]
+    (forks/partition-adoption! transfer (zipmap [:left :right] (map (comp hash-set :sid) systems)))))
+
+(defn leaf [tree sid]
+  (first (filter #(contains? (get-in % [:fork/descriptor :fork/systems]) sid) (:fork/partitions tree))))
+
+(defn lifecycle
+  "The owner's settlement callbacks: the grant preflight on a merge, then
+   its durable intent (counted)."
+  [slug node prepared]
+  {:prepare! (fn [_]
+               (rooms/assert-fork-merge-permitted! slug (:fork/handle node))
+               (swap! prepared inc))})
+
+(defn- settle [node operation lifecycle]
+  (forks/settle-adoption! node (if (= :discard operation) :discard :merge)
+                          (if (= :discard operation) (dissoc lifecycle :prepare!) lifecycle)))
 
 (deftest adopted-component-rechecks-downgraded-and-detached-grants-before-journaling
-  (pending-5c-3 "adopted-component-rechecks-downgraded-and-detached-grants-before-journaling"))
+  (doseq [revocation [:downgrade :detach]]
+    (with-world
+      (fn [{:keys [parent room-id slug systems left right]}]
+        (let [fork (fork-and-change parent room-id systems [0 1])
+              tree (partition-world fork systems)
+              blocked (leaf tree (:sid (first systems)))
+              allowed (leaf tree (:sid (second systems)))
+              prepared (atom 0)]
+          (if (= revocation :downgrade)
+            (sdb/attach! room-id (:system/id (first systems)) :read)
+            (sdb/detach! room-id (:system/id (first systems))))
+          (is (thrown-with-msg? clojure.lang.ExceptionInfo #"may no longer write"
+                                (settle blocked :merge (lifecycle slug blocked prepared))))
+          (is (zero? @prepared) "No durable settling intent before permission")
+          (is (= :transferred (:fork/status (forks/fork-descriptor blocked))))
+          (is (= "base" (value left)))
+          (let [merged (settle allowed :merge (lifecycle slug allowed prepared))
+                discarded (settle blocked :discard (lifecycle slug blocked prepared))]
+            (is (= "changed-1" (value right)) "A blocked sibling does not block the selected allowed leaf")
+            (is (= "base" (value left)))
+            (is (= 1 @prepared) "Revocation does not prevent discard")
+            (forks/release-adoption! (assoc tree :fork/partitions [merged discarded]))))))))
 
 (deftest unchanged-blocked-component-can-settle-without-authorizing-a-write
-  (pending-5c-3 "unchanged-blocked-component-can-settle-without-authorizing-a-write"))
+  (with-world
+    (fn [{:keys [parent room-id slug systems left right]}]
+      (let [tree (partition-world (fork-and-change parent room-id systems [1]) systems)
+            prepared (atom 0)]
+        (sdb/detach! room-id (:system/id (first systems)))
+        (let [settled (mapv #(settle % :merge (lifecycle slug % prepared)) (:fork/partitions tree))]
+          (is (= "base" (value left)))
+          (is (= "changed-1" (value right)))
+          (forks/release-adoption! (assoc tree :fork/partitions settled)))))))
 
 (deftest protected-unknown-error-and-uninspectable-deltas-fail-closed
-  (pending-5c-3 "protected-unknown-error-and-uninspectable-deltas-fail-closed"))
+  (with-world
+    (fn [{:keys [parent room-id slug systems left]}]
+      (let [tree (partition-world (fork-and-change parent room-id systems [0]) systems)
+            node (leaf tree (:sid (first systems))) handle (:fork/handle node)
+            sid (:sid (first systems))]
+        (sdb/detach! room-id (:system/id (first systems)))
+        (doseq [diff [{} {sid nil} {sid {:error :unavailable}}]]
+          (with-redefs [vygg/diff (constantly diff)]
+            (is (thrown? clojure.lang.ExceptionInfo (rooms/assert-fork-merge-permitted! slug handle)))))
+        (with-redefs [vygg/diff (fn [_] (throw (ex-info "Cannot diff" {})))]
+          (is (thrown? clojure.lang.ExceptionInfo (rooms/assert-fork-merge-permitted! slug handle))))
+        (is (thrown? clojure.lang.ExceptionInfo (rooms/assert-fork-merge-permitted! "missing-room" handle)))
+        (is (= "base" (value left)))
+        (is (= :transferred (:fork/status (forks/fork-descriptor node))))
+        (forks/release-adoption!
+         (assoc tree :fork/partitions (mapv #(settle % :discard {}) (:fork/partitions tree))))))))
 
 (deftest unpartitioned-authority-is-not-confused-with-a-fixed-settlement-leaf
-  (pending-5c-3 "unpartitioned-authority-is-not-confused-with-a-fixed-settlement-leaf"))
+  (with-world
+    (fn [{:keys [parent room-id slug systems]}]
+      (let [transfer (forks/adopt! (fork-and-change parent room-id systems []) :test-adopter
+                                   {:prepare! (constantly :receipt)})]
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"fixed partition leaf"
+                              (rooms/assert-fork-merge-permitted! slug (:fork/handle transfer))))
+        (forks/release-adoption! (forks/settle-adoption! transfer :discard))))))
 
 (deftest registry-identity-is-exact-and-ambiguity-refuses
   (with-world

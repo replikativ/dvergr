@@ -1603,12 +1603,45 @@
   [room]
   (contains? #{:open :settling :incomplete :transferred :partitioned} (fork-status room)))
 
+(defn settlement-descriptor
+  "The plain-data descriptor of a layer settlement record `f` (a `:ctx`
+   fork's `Fork`, or a leaf of its partition), pinned (D1; simmis persists
+   it as EDN):
+
+   - `:fork/id`, `:fork/settlement-id` — the record's id (a leaf's is
+     deterministic: `org.replikativ.spindel.v2.yggdrasil/leaf-id` of its root
+     and its leaf key); the same uuid twice, the second the name simmis keys
+     components by
+   - `:fork/root-id` — a leaf's partitioned root, else nil
+   - `:fork/leaf` — a leaf's caller-chosen key, else nil
+   - `:fork/systems` — `{sid meta}` of the systems the record settles
+   - `:fork/status` — `:open` `:settling` `:incomplete` `:merged`
+     `:discarded` `:transferred` `:partitioned`
+   - `:fork/owner` — the owner a transfer named, else nil
+   - `:fork/room-id`, `:fork/parent-id` — the fork room and its parent room
+   - `:fork/hook-status` — `:pending` `:failed` `:completed`, or nil
+   - `:fork/locators` — per system its base and branch (F6a)"
+  [f]
+  (let [d (vygg/describe f)
+        metas (systems/metas (:world f))
+        scope (or (:systems d) (keys metas))]
+    {:fork/id (:fork/id d)
+     :fork/settlement-id (:fork/id d)
+     :fork/root-id (:partition-of d)
+     :fork/leaf (:leaf d)
+     :fork/systems (select-keys metas scope)
+     :fork/status (:status d)
+     :fork/owner (:owner d)
+     :fork/room-id (get-in d [:meta :room-id])
+     :fork/parent-id (get-in d [:meta :parent-id])
+     :fork/hook-status (:hook-status d)
+     :fork/locators (:locators d)}))
+
 (defn fork-descriptor
-  "The plain-data descriptor of a `:ctx` fork room's settlement record (the
-   layer's `describe`: `:fork/id`, `:status`, `:meta`, `:locators`, …), or
-   nil."
+  "The pinned plain-data descriptor (`settlement-descriptor`) of a `:ctx`
+   fork room's settlement record, or nil for a room that is not one."
   [room]
-  (some-> (fork-handle room) vygg/describe))
+  (some-> (fork-handle room) settlement-descriptor))
 
 (defn- settlement-of
   "The settlement an operation names: {:op :merged :parent id} or {:op
@@ -2213,48 +2246,22 @@
                          :run/id (:run-id meta)}))))))
 
 ;; ---------------------------------------------------------------------------
-;; Transfer and partition (F3; simmis proposals): port step 5c-3 builds them
-;; on the layer's `transfer!`/`partition!` (D1: the adoption API in
-;; `dvergr.rooms.forks`). Until then they refuse.
+;; Transfer and partition (F3; simmis proposals): the adoption API is
+;; `dvergr.rooms.forks` (D1) over the layer's `transfer!`/`partition!`.
 
-(defn- not-ported! [op]
-  (throw (ex-info (str op ": fork transfer and partition come with port step 5c-3")
-                  {:type ::not-ported :op op :step "5c-3"})))
+(defn ^:no-doc adoption-settled!
+  "What a settled leaf or transferred record of `fork` owes beyond the layer
+   (`dvergr.system.forks/settled!`: grants, wallet), for the adoption API."
+  [fork operation payload root-id]
+  (let [into-fork? (when-let [parent (rreg/lookup (:parent-id fork))]
+                     (some? (fork-handle parent)))]
+    (forks/settled! operation root-id payload into-fork?)))
 
-(defn transfer-fork!
-  "Port step 5c-3 (refuses until then)."
-  [_fork _new-owner _prepare-or-opts]
-  (not-ported! "transfer-fork!"))
-
-(defn partition-transferred-fork!
-  "Port step 5c-3 (refuses until then)."
-  ([_transfer _partitions] (not-ported! "partition-transferred-fork!"))
-  ([_transfer _partitions _lifecycle] (not-ported! "partition-transferred-fork!")))
-
-(defn retry-partition-commit!
-  "Port step 5c-3 (refuses until then)."
-  [_transfer _commit!]
-  (not-ported! "retry-partition-commit!"))
-
-(defn settle-transferred-fork!
-  "Port step 5c-3 (refuses until then)."
-  ([_transfer _operation] (not-ported! "settle-transferred-fork!"))
-  ([_transfer _operation _lifecycle] (not-ported! "settle-transferred-fork!")))
-
-(defn retry-settlement-commit!
-  "Port step 5c-3 (refuses until then)."
-  [_transfer _commit!]
-  (not-ported! "retry-settlement-commit!"))
-
-(defn retry-settlement-abort!
-  "Port step 5c-3 (refuses until then)."
-  [_transfer _abort!]
-  (not-ported! "retry-settlement-abort!"))
-
-(defn release-transferred-fork!
-  "Port step 5c-3 (refuses until then)."
-  [_transfer]
-  (not-ported! "release-transferred-fork!"))
+(defn ^:no-doc release-fork-room!
+  "An adopted fork whose every record settled leaves the registry and the
+   fork topology (`dvergr.rooms.forks/release-adoption!`)."
+  [fork]
+  (fork-settled! fork {:type :dvergr/fork-released :dvergr/origin (:id fork)}))
 
 ;; ---------------------------------------------------------------------------
 ;; Binding a room's world
@@ -2314,6 +2321,9 @@
     (already-settled-ex fork s in-progress?)
     (case (layer-type e)
       ::already-settled e
+      (::vygg/not-owner ::vygg/partitioned)
+      (ex-info (str "Fork " (:id fork) " was adopted: its owner settles it")
+               {:type ::adopted :fork/id (:id fork) :reason (layer-type e)} e)
       ::vygg/refused
       (let [cause (ex-cause e)]
         (if (and cause (not (contains? #{::vygg/conflicts ::vygg/guard-refused ::vygg/precheck-refused}
@@ -2377,7 +2387,10 @@
       (catch clojure.lang.ExceptionInfo e
         (if-let [[s in-progress?] (held-by fork e)]
           {:outcome :lost :settlement s :in-progress? in-progress?}
-          (throw e))))))
+          (if (#{::vygg/not-owner ::vygg/partitioned} (layer-type e))
+            (throw (ex-info (str "Fork " (:id fork) " was adopted: its owner settles it")
+                            {:type ::adopted :fork/id (:id fork)} e))
+            (throw e)))))))
 
 (defn discard
   "Discard a fork: a `:ctx` fork through its layer settlement (its forks,
