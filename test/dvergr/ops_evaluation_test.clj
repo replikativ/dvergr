@@ -12,7 +12,8 @@
             [dvergr.ops :as ops]
             [dvergr.room.registry :as rreg]
             [dvergr.room.store.memory :as memory]
-            [org.replikativ.spindel.engine.core :as ec]))
+            [org.replikativ.spindel.v2.core :as v2]
+            [dvergr.runtime.ctx :as rctx]))
 
 (def ^:private exact-evaluator
   (evaluation/make-evaluator
@@ -70,11 +71,11 @@
                      :dataset (experiment/make-dataset {:id :ops-test/unknown-tasks
                                                         :environments [(environment :ops-test/unknown-task "task")]})
                      :candidates [(roster/agent team :alpha)]})
-        room (d/make-room {:id :ops-evaluation-unknown :store (memory/make)})]
+        room (d/make-room {:id :ops-evaluation-unknown :ctx (rctx/world) :store (memory/make)})]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
+      (binding [v2/*world* (:ctx room)]
         (rreg/register! room)
-        (let [{:keys [scorecard]} @(experiment/run room team definition {(:ref evaluator) evaluator})
+        (let [{:keys [scorecard]} (v2/value (experiment/run room team definition {(:ref evaluator) evaluator}))
               original-id (:scorecard/content-id scorecard)
               original-summary (:scorecard/summary scorecard)
               detail (@#'ops/scorecard-data scorecard)
@@ -106,14 +107,14 @@
                                                (environment :ops-test/t2 {:value 2})]})
                      :candidates [(roster/agent team :alpha)]
                      :repetitions 1})
-        room (d/make-room {:id :ops-evaluation-test :store (memory/make)})
+        room (d/make-room {:id :ops-evaluation-test :ctx (rctx/world) :store (memory/make)})
         daemon {:execution-ctx (:ctx room)}]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
+      (binding [v2/*world* (:ctx room)]
         (rreg/register! room)
-        (let [{:keys [scorecard]} @(experiment/run room team definition
+        (let [{:keys [scorecard]} (v2/value (experiment/run room team definition
                                                    {(:ref exact-evaluator) exact-evaluator}
-                                                   {:parallelism 1})]
+                                                   {:parallelism 1}))]
           (is (some? scorecard))
           (testing "the spec classifies the read model as reads, named for every binding"
             (doseq [op [:run/list :run/detail :attempt/list :attempt/detail

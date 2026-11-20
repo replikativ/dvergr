@@ -13,10 +13,11 @@
             [dvergr.jobs-cleanup-test :as fixture]
             [dvergr.discourse :as d]
             [dvergr.room.registry :as registry]
-            [org.replikativ.spindel.engine.core :as ec]
             [dvergr.room.store :as store]
             [dvergr.runtime.host :as host]
-            [org.replikativ.spindel.yggdrasil :as ygg]))
+            [dvergr.substrate.systems :as systems]
+            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.v2.yggdrasil :as vygg]))
 
 (defn- team []
   (roster/make-agent (roster/make-roster) {:id :worker :program {:kind :echo}}))
@@ -63,7 +64,7 @@
                             (program/hire-prepared-in! room room (team) :worker
                                                        {:task :done :parent-run parent :settlement :discard} nil))))
              (let [first-held (obligation room parent) id (:child-id first-held)
-                   disposition #(-> @opened :work :fork-handle deref ygg/fork-disposition :status)]
+                   disposition #(d/fork-status (:work @opened))]
                (is (= :starting (:phase first-held)))
                (is (= :open (disposition)))
                (is (= [parent] (mapv :run/id (run/active-runs (:id room)))))
@@ -93,13 +94,13 @@
   (@#'fixture/with-room
    (fn [room]
      (let [parent (:run/id (run/start! room :test (random-uuid) nil {}))
-           native ec/swap-state! fail? (atom true)]
+           native v2/swap-world! fail? (atom true)]
        (try
-         (with-redefs [ec/swap-state!
-                       (fn [path f & args]
-                         (if (and (= [:dvergr/run-id] path) (compare-and-set! fail? true false))
+         (with-redefs [v2/swap-world!
+                       (fn [w f & args]
+                         (if (and (some #{:dvergr/run-id} args) (compare-and-set! fail? true false))
                            (throw (ex-info "Setup failed after Room return" {::program/admission-cleanup :acknowledged}))
-                           (apply native path f args)))
+                           (apply native w f args)))
                        d/discard-outcome (fn [& _] {:outcome :lost})]
            (is (thrown? clojure.lang.ExceptionInfo
                         (program/hire-prepared-in! room room (team) :worker
@@ -121,15 +122,15 @@
   (@#'fixture/with-room
    (fn [room]
      (let [parent (:run/id (run/start! room :test (random-uuid) nil {}))
-           native ygg/fork! handle (atom nil)]
+           native systems/fork! handle (atom nil)]
        (try
-         (with-redefs [ygg/fork! (fn [& args] (let [value (apply native args)] (reset! handle value) value))
+         (with-redefs [systems/fork! (fn [& args] (let [value (apply native args)] (reset! handle value) value))
                        registry/register-fork! (fn [& _] (throw (ex-info "Publication refused" {})))]
            (is (thrown? clojure.lang.ExceptionInfo
                         (program/hire-prepared-in! room room (team) :worker
                                                    {:task :done :parent-run parent :settlement :discard} nil))))
          (is (nil? (obligation room parent)))
-         (is (= :discarded (:status (ygg/fork-disposition @handle))))
+         (is (= :discarded (:status (vygg/status @handle))))
          (is (nil? (obligation room parent)))
          (finally
            (recover! room parent)
@@ -211,7 +212,7 @@
               :world {:isolation :ctx :settlement :discard}
               :limits {:timeout-ms 5000 :cancel-timeout-ms 5000}})]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
+      (binding [v2/*world* (:ctx room)]
         (registry/register! room)
         (resource/install-unit! room {:symbol "model-dispatch" :name "Dispatches" :precision 0})
         (resource/mint! room {:id (random-uuid) :resources grant})
@@ -225,11 +226,11 @@
                            room {:kind :workflow}
                            (fn [id]
                              (reset! job-id id)
-                             (resource/allocate-run! room id nil grant)
-                             (evaluation/evaluate room (team) :worker env scorer
-                                                  {:parent-run id :cleanup-group id}))
+                             (v2/task
+                              (host/blocking (resource/allocate-run! room id nil grant))
+                              (v2/await (evaluation/evaluate room (team) :worker env scorer
+                                                             {:parent-run id}))))
                            :before-finish (fn [id _ _]
-                                            (evaluation/await-cleanups-for! room id 5000)
                                             (resource/return! room id nil (resource/run-balance room id))))
                       status (jobs/status (:id job) 5000)]
                   (is (= :failed (:status status)))
@@ -274,7 +275,7 @@
         (is (= 1 @disposed))
         (is (nil? (::program/admission-cleanup (ex-data failure))))
         (is (= "Family ACK failed" (ex-message (first (.getSuppressed original)))))))
-    (with-redefs [org.replikativ.spindel.engine.impl.simple/on-drain-thread? (constantly true)]
+    (with-redefs [v2/active-run (constantly true)]
       (let [original (ex-info "Refused" {})
             failure (@#'program/failed-world-construction original #(swap! disposed inc))]
         (is (= 1 @disposed) "No blocking disposer executes on the engine")

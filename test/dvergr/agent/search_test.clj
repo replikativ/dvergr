@@ -1,7 +1,8 @@
 (ns dvergr.agent.search-test
   "A search: alternatives of one task in their own worlds, weighed, joined by
    a policy, and recorded on every member's Run (doc/design/runs-as-worlds.md)."
-  (:require [clojure.test :refer [deftest is testing]]
+  (:require [dvergr.agent.roster :as roster]
+            [clojure.test :refer [deftest is testing]]
             [dvergr.agent.run :as run]
             [dvergr.agent.search :as search]
             [dvergr.agent.workflow :as workflow]
@@ -14,7 +15,8 @@
             [dvergr.room.registry :as rreg]
             [dvergr.room.store :as store]
             [dvergr.room.store.memory :as memory]
-            [org.replikativ.spindel.engine.core :as ec]))
+            [org.replikativ.spindel.v2.core :as v2]
+            [dvergr.runtime.ctx :as rctx]))
 
 (deftest decisions-follow-the-weights
   (let [w [-1.0 -0.2 ##-Inf -0.2 -3.0]]
@@ -36,8 +38,19 @@
   (is (= 0.0 (search/reward-weight {:attempt {:attempt/receipt {:attempt/reward 1.0}}})))
   (is (= ##-Inf (search/reward-weight {:attempt {:attempt/receipt {:attempt/reward 0.0}}}))))
 
+(defn- echo-candidates
+  "One deterministic candidate per model: the search's mechanics do not
+   depend on the program kind (an LLM candidate's working context is SCI,
+   port step 6)."
+  [{:keys [models]}]
+  (let [ids (mapv #(keyword "workflow" (str "echo-" %)) (range (max 1 (count models))))]
+    {:team (reduce #(roster/make-agent %1 {:id %2 :prompt "Echo" :tools #{} :program {:kind :echo}})
+                   (roster/make-roster {:id :search/test}) ids)
+     :ids ids}))
+
 (defmacro ^:private with-stub-model [& body]
-  `(with-redefs [providers/ensure-initialized! (constantly nil)
+  `(with-redefs [workflow/candidates echo-candidates
+                 providers/ensure-initialized! (constantly nil)
                  chat-agent/messages->api-format (fn [messages# _# _#] messages#)
                  model-chat/chat (fn [_# _#]
                                    {:content "done: nothing to change"
@@ -50,9 +63,9 @@
   (run/search-record (store/-load-run (:store room) (store/conversation-id room) run-id)))
 
 (defn- with-room [id f]
-  (let [room (d/make-room {:id id :store (memory/make)})]
+  (let [room (d/make-room {:id id :ctx (rctx/world) :store (memory/make)})]
     (try
-      (binding [ec/*execution-context* (:ctx room)] (rreg/register! room))
+      (binding [v2/*world* (:ctx room)] (rreg/register! room))
       (with-stub-model (f room))
       (finally
         ;; Review worlds intentionally remain live after these assertions. This
@@ -75,7 +88,7 @@
           (is (= [:discard :merge :review] (mapv :search/decision members)))
           (is (= (:run/id (second members)) (:search/selected outcome)))
           (is (every? #(= :settled (:search/status %)) members)))
-        (binding [ec/*execution-context* (:ctx room)]
+        (binding [v2/*world* (:ctx room)]
           (testing "only the retained world is still open"
             (is (some? (rreg/lookup (:world (first (:review by-decision))))))
             (is (nil? (rreg/lookup (:world (first (:merge by-decision))))))
@@ -123,7 +136,7 @@
       (let [rows (workflow/attempt! room {:task "t" :attempts 2 :models ["claude-haiku-4-5"]})]
         (is (thrown-with-msg? clojure.lang.ExceptionInfo #"not held by the search"
                               (search/select! room rows {:policy :automatic})))
-        (binding [ec/*execution-context* (:ctx room)]
+        (binding [v2/*world* (:ctx room)]
           (is (every? #(some? (rreg/lookup (:world %))) rows) "no world was settled"))
         (is (every? #(nil? (durable-search room (get-in % [:attempt :attempt/receipt :attempt/run-id]))) rows)
             "nothing was recorded")))))
@@ -343,16 +356,14 @@
               "the merged world is settled from this process's evidence"))))))
 
 (deftest only-a-landed-merge-is-evidence
+  ;; a message-only fork's settlement claim (a :ctx fork's is its layer
+  ;; record, port step 5c)
   (let [confirmed? @#'search/confirmed-merged?
-        fork (fn [meta] {:meta (atom meta)})]
-    (is (false? (confirmed? (fork {:dvergr.discourse/settlement-claim
-                                   {:settlement {:op :merged} :active? true}})))
+        fork (fn [claim] {:meta (atom {:dvergr.discourse/none-settlement claim})})]
+    (is (false? (confirmed? (fork {:op :merged :status :settling})))
         "a claim in progress may abort")
-    (is (false? (confirmed? (fork {:dvergr.discourse/settlement-claim
-                                   {:settlement {:op :merged} :active? false}})))
-        "an ended claim is not proof that all substrate mutation completed")
-    (is (true? (confirmed? (fork {:dvergr.discourse/settled {:op :merged}}))))
-    (is (false? (confirmed? (fork {:dvergr.discourse/settled {:op :discarded}}))))))
+    (is (true? (confirmed? (fork {:op :merged :status :settled}))))
+    (is (false? (confirmed? (fork {:op :discarded :status :settled}))))))
 
 (deftest a-merge-whose-reads-and-writes-failed-is-reconciled-from-the-evidence
   (with-room :search-read-failure-test
@@ -385,7 +396,7 @@
         (is (thrown-with-msg? clojure.lang.ExceptionInfo #"not its Run's world"
                               (search/select! room [(assoc c :world merged-world)] {:policy :automatic})))
         (is (nil? (durable-search room c-run)) "nothing was written for the mismatched member")
-        (binding [ec/*execution-context* (:ctx room)]
+        (binding [v2/*world* (:ctx room)]
           (is (some? (rreg/lookup (:world c))) "its own world is still held"))))))
 
 (deftest a-winner-settled-by-another-caller-is-recorded-as-it-ended
@@ -402,11 +413,16 @@
           (is (nil? (:search/selected outcome)))))
       (testing "a competing settlement still in progress stays pending"
         (let [members (held room 2 search/speculative-effects)
+              held-record (atom nil)
+              ;; another merge holds the fork's layer record (:settling)
               outcome (with-redefs [forks/merge! (fn [fork & _]
-                                                   (swap! (:meta fork) assoc :dvergr.discourse/settlement-claim
-                                                          {:settlement {:op :merged} :active? true})
+                                                   (let [rec (:record (d/fork-handle fork))]
+                                                     (reset! held-record rec)
+                                                     (swap! rec assoc :status :settling :operation :merge))
                                                    {:ok? false :error "busy"})]
                         (search/select! room members {:policy :automatic}))
               winner (some #(when (= :merge (:search/decision %)) %) (:search/members outcome))]
+          ;; the other merge gives up: the record is open again
+          (some-> @held-record (swap! assoc :status :open :operation nil))
           (is (= :pending (:search/status winner)))
           (is (nil? (:search/outcome winner))))))))

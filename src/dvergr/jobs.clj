@@ -235,7 +235,10 @@
           (let [value (:value work)]
             (try (when finish (finish value))
                  [:completed value nil (when reason-of (reason-of value))]
-                 (catch Throwable error [:failed nil error nil])))
+                 ;; a finish the job's cancellation stopped (its settlement
+                 ;; children are the job Run's family, R6) is the cancel's
+                 (catch Throwable error
+                   (if (run/cancel-requested? id) [:cancelled nil nil nil] [:failed nil error nil]))))
           (and (:error work) (not cancelled?)) [:failed nil (:error work) nil]
           ;; stopped: cancelled through its Run, or its room's world released
           :else [:cancelled nil nil nil])]

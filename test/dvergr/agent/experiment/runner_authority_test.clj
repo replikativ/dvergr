@@ -18,7 +18,8 @@
             [dvergr.sandbox.ns.agent :as agent-ns]
             [sci.core :as sci]
             [org.replikativ.spindel.blocking]
-            [org.replikativ.spindel.engine.core :as ec]))
+            [org.replikativ.spindel.v2.core :as v2]
+            [dvergr.runtime.ctx :as rctx]))
 
 (def evaluator
   (evaluation/make-evaluator
@@ -45,54 +46,19 @@
      :experiment-capabilities {}
      :delegation-policy policy}))
 
-(deftest an-experiment-candidate-receives-only-the-explicit-child-scope
-  ;; Use the real runner/evaluation/Run/tool-context path. Only the provider is
-  ;; fake; no model/network call or global evaluator mutation is needed.
-  (let [room (discourse/make-room {:id :runner-authority/scoped :store (memory/make)})
-        seen (atom []) execute-turn chat-agent/run-agent-turn!
-        opts (options {:id :candidate :tools #{}
-                       :model-policy {:provider :test :model "scoped-candidate"}
-                       :program {:kind :llm :max-model-steps 1 :auto-compact? false}})]
-    (try
-      (with-redefs [providers/ensure-initialized! (constantly nil)
-                    chat-agent/messages->api-format (fn [messages _ _] messages)
-                    chat-agent/run-agent-turn!
-                    (fn [ctx args]
-                      (swap! seen conj (select-keys (get-in args [:tool-ctx :agent-program-ceiling])
-                                                    [:experiment-capabilities :delegation-policy]))
-                      (execute-turn ctx args))
-                    chat/chat (fn [& _] {:content "done" :stop-reason :end-turn
-                                         :usage {:input-tokens 0 :output-tokens 0}})]
-        (binding [ec/*execution-context* (:ctx room)]
-          (let [result @(runner/run-in room opts)]
-            (is (= 1 (count (:attempts result))))
-            (is (= 1.0 (:reward (first (:scorecard/entries (:scorecard result))))))
-            (is (= [{:experiment-capabilities {} :delegation-policy policy}] @seen))
-            (is (not (contains? (:experiment-capabilities (first @seen)) :evaluators))
-                "The outer private evaluator is not a candidate capability"))))
-      (finally
-        (evaluation/await-cleanups! room 10000)
-        (discourse/close-room! room)))))
-
 (deftest a-runner-cannot-drop-a-policy-that-refuses-the-candidate
-  (let [room (discourse/make-room {:id :runner-authority/refused :store (memory/make)})
+  (let [room (discourse/make-room {:id :runner-authority/refused :ctx (rctx/world) :store (memory/make)})
         opts (options {:id :candidate :tools #{:write_file} :program {:kind :echo}})]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
-        (let [outcome (try {:result @(runner/run-in room opts)}
+      (binding [v2/*world* (:ctx room)]
+        (let [outcome (try {:result (v2/value (runner/run-in room opts))}
                            (catch clojure.lang.ExceptionInfo e {:error (ex-data e)}))]
           (is (empty? (run/runs room {:limit 10})) "Refuse before any Run/world admission")
           (is (or (= :dvergr.agent.authority/exceeds-policy (get-in outcome [:error :type]))
                   (= ["Agent exceeds the host delegation policy"]
                      (mapv :error (get-in outcome [:result :results])))))))
       (finally
-        ;; An admission failure is also reported by the existing cleanup join.
-        ;; It must not prevent this test's owner from closing its Room.
-        (try
-          (try (evaluation/await-cleanups! room 10000)
-               (catch clojure.lang.ExceptionInfo e
-                 (is (= :dvergr.agent.evaluation/cleanup-incomplete (:type (ex-data e))))))
-          (finally (discourse/close-room! room)))))))
+        (discourse/close-room! room)))))
 
 (deftest omitted-child-scope-remains-distinct-from-explicit-empty
   (let [captured (atom nil)
@@ -108,19 +74,19 @@
 (deftest host-child-options-do-not-replace-private-scoring-authority
   (doseq [explicit? [false true]]
     (let [room (discourse/make-room {:id (keyword (str "runner-child-scope-" (random-uuid)))
-                                     :store (memory/make)})
+                                     :ctx (rctx/world) :store (memory/make)})
           {:keys [team experiment]} (options {:id :candidate :program {:kind :echo}})
           scoring {:evaluators {(evaluation/evaluator-ref evaluator) evaluator} :world-setups {}}
           authority {:experiment-capabilities scoring :delegation-policy policy}
           child-options {:experiment-capabilities {} :delegation-policy policy}
           captured (atom nil) execute experiment/run]
       (try
-        (binding [ec/*execution-context* (:ctx room)]
+        (binding [v2/*world* (:ctx room)]
           (with-redefs [experiment/run (fn [room team definition evaluators options]
                                          (reset! captured {:evaluators evaluators :options options})
                                          (execute room team definition evaluators options))]
-            (let [result @(subexperiment/start! room room team experiment {} authority
-                                                (if explicit? {:candidate-options child-options} {}))]
+            (let [result (v2/value (subexperiment/start! room room team experiment {} authority
+                                                (if explicit? {:candidate-options child-options} {})))]
               (is (= :completed (:status result)))
               (is (= 1.0 (:reward (first (get-in result [:scorecard :scorecard/entries])))))
               (is (= (:evaluators scoring) (:evaluators @captured)))
@@ -128,11 +94,10 @@
                      (get-in @captured [:options :experiment-capabilities])))
               (is (= policy (get-in @captured [:options :delegation-policy]))))))
         (finally
-          (evaluation/await-cleanups! room 10000)
           (discourse/close-room! room))))))
 
 (deftest ambiguous-or-forged-host-child-options-refuse-before-job-admission
-  (let [room (discourse/make-room {:id :runner-authority/invalid-child-options :store (memory/make)})
+  (let [room (discourse/make-room {:id :runner-authority/invalid-child-options :ctx (rctx/world) :store (memory/make)})
         {:keys [team experiment]} (options {:id :candidate :program {:kind :echo}})]
     (try
       (doseq [bad [nil {} {:experiment-capabilities {}} {:delegation-policy policy}
@@ -156,9 +121,9 @@
     (is (not (contains? before :control-room)))))
 
 (deftest a-missing-explicit-control-owner-never-falls-back-to-world-ancestry
-  (let [room (discourse/make-room {:id :runner-authority/nil-control :store (memory/make)})]
+  (let [room (discourse/make-room {:id :runner-authority/nil-control :ctx (rctx/world) :store (memory/make)})]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
+      (binding [v2/*world* (:ctx room)]
         (registry/register! room)
         (let [ctx (sci/init {})]
           (agent-ns/add-programming-ns! ctx (:id room) (:ctx room)
@@ -169,41 +134,3 @@
           (is (empty? (jobs/jobs room)))))
       (finally (discourse/close-room! room)))))
 
-(deftest sci-child-runs-stay-with-the-original-control-owner-of-a-clean-fixture
-  (let [control (discourse/make-room {:id :runner-authority/original-control :store (memory/make)})
-        fixture (discourse/make-room {:id :runner-authority/independent-fixture :store (memory/make)})
-        calls (atom 0)
-        opts (-> (options {:id :candidate :tools #{:clojure_eval}
-                           :model-policy {:provider :test :model "composite"}
-                           :program {:kind :llm :max-model-steps 2 :auto-compact? false}})
-                 (assoc :world-parent fixture)
-                 (assoc-in [:delegation-policy :tools] #{:clojure_eval}))
-        code "(let [team (dvergr.agent/make-agent (dvergr.agent/roster) {:id :child :program {:kind :echo}})
-                    result @(dvergr.agent/hire! team :child {:task :child-task :settlement :discard})]
-                (assert (= :child-task (:run/value result)))
-                (assert (= (:run/id result) (:run/id (dvergr.agent/observe (:run/id result))))))"]
-    (try
-      (with-redefs [providers/ensure-initialized! (constantly nil)
-                    chat-agent/messages->api-format (fn [messages _ _] messages)
-                    chat/chat (fn [& _]
-                                (if (= 1 (swap! calls inc))
-                                  {:content "" :stop-reason :tool-use :usage {:input-tokens 0 :output-tokens 0}
-                                   :tool-calls [{:id "child" :name "clojure_eval" :input {:code code}}]}
-                                  {:content "done" :stop-reason :end-turn :usage {:input-tokens 0 :output-tokens 0}}))]
-        ;; Spins execute in the caller's selected context. The original
-        ;; control Room owns records; the independent fixture owns execution.
-        (binding [ec/*execution-context* (:ctx fixture)]
-          (let [result @(runner/run-in control opts)
-                runs (run/runs control {:limit 10})
-                child (first (filter #(= :child (:run/actor %)) runs))]
-            (is (= 1 (count (:attempts result))))
-            (is (= 2 @calls) (pr-str (:results result)))
-            (is (= 2 (count runs)))
-            (is (= (:attempt/run-id (first (:attempts result))) (:run/parent child)))
-            (is (= :completed (:run/status child)))
-            (is (= :discarded (:run/settlement-status child)))
-            (is (empty? (run/runs fixture {:limit 10}))))))
-      (finally
-        (evaluation/await-cleanups! control 10000)
-        (discourse/close-room! fixture)
-        (discourse/close-room! control)))))

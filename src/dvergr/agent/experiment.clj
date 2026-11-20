@@ -9,6 +9,7 @@
    authority."
   (:require [dvergr.agent.attempt :as attempt]
             [dvergr.agent.environment :as environment]
+            [dvergr.discourse :as d]
             [dvergr.agent.evaluation :as evaluation]
             [dvergr.agent.program :as program]
             [dvergr.agent.roster :as roster]
@@ -826,8 +827,8 @@
      [])))
 
 (defn run
-  "Return a task (a child of the caller's run, or a root task of
-   `v2/*world*` on the host) for one complete ExperimentDef.
+  "Return a task (a child of the caller's run, or on the host a task in the
+   runtime of `:world-parent`, default `room`) for one complete ExperimentDef.
 
    `evaluators` is a host-owned map from exact verifier refs to Evaluator
    capabilities. All candidates, evaluators, environment policies, and host
@@ -889,7 +890,12 @@
    (doseq [definition (get-in experiment
                               [:experiment/dataset :dataset/environments])]
      (evaluator! evaluators definition)
-     (world-setup! world-setups definition)
+     (when (and (seq (:checkpoints (world-setup! world-setups definition)))
+                (some? workspace/*workspace-dir*))
+       ;; the cells' inputs are predicted at the checkpoint, never at a
+       ;; host workspace override
+       (invalid! "Checkpoint prediction cannot use a host workspace override"
+                 ::checkpoint-workspace-override {}))
      (protocol! protocols definition)
      (when-not (= :discard (get-in definition
                                    [:environment/world :settlement]))
@@ -951,7 +957,10 @@
                                 :data {:experiment (:experiment/content-id experiment) :cells (count stale)}}
                                "Cells made with other inputs run again"))
                    {:current current :done done :stale stale}))]
-     (v2/task
+     ;; the cells' world-parent's runtime owns it on the host (F9)
+     (d/owned-task
+      (or (:world-parent opts) room)
+      (fn [] (v2/task
       (let [{:keys [current done stale]} (host/blocking (plan!))
             resumed (keep (fn [job]
                             (when-let [a (get done (cell-key job))]
@@ -1007,7 +1016,7 @@
            :results results
            :refused (first (map :refused refused))
            :attempts (mapv :attempt results)
-           :scorecard scorecard}))))))
+           :scorecard scorecard}))))))))
 
 ;; ============================================================================
 ;; Progress: derived from the Room's store

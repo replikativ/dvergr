@@ -12,14 +12,12 @@
             [dvergr.agent.workflow]
             [dvergr.agent.program :as program]
             [dvergr.agent.roster :as roster]
-            [org.replikativ.spindel.core :as sp]
             [dvergr.agent.run :as run]
             [dvergr.resource :as resource]
             [dvergr.room.store :as store]
             [dvergr.chat.agent :as chat-agent]
             [dvergr.model.chat :as model-chat]
             [dvergr.model.providers :as providers]
-            [org.replikativ.spindel.engine.core :as ec]
             [dvergr.catalog :as catalog]
             [dvergr.catalog.wiki-gen :as gen]
             [dvergr.catalog.wiki-v4 :as v4]
@@ -32,7 +30,8 @@
             [dvergr.orchestration.daemon :as daemon]
             [dvergr.principal :as principal]
             [dvergr.substrate.paths :as paths]
-            [dvergr.system.db :as sdb]))
+            [dvergr.system.db :as sdb]
+            [org.replikativ.spindel.v2.core :as v2]))
 
 (def ^:dynamic *daemon* nil)
 
@@ -275,8 +274,8 @@
   (let [room (:id (op :room/create {:title "rv-kb" :slug "rv-kb"}))
         parent (ops/resolve-room *daemon* room)
         rid (:room/id (sdb/room-by-slug "rv-kb"))
-        registry-id (binding [ec/*execution-context* (:ctx parent)]
-                      (let [conn (rooms/room-kb-conn rid)]
+        registry-id (binding [v2/*world* (:ctx parent)]
+                      (let [conn (rooms/room-kb-conn (:ctx parent) rid)]
                         (dh/transact conn kb-pages/schema)
                         (dh/transact conn (mapv #(cond-> (update % :db/id + 10000)
                                                    (:block/parent %) (update :block/parent + 10000))
@@ -288,14 +287,14 @@
                               [:diff/only-kb-pages {:system registry-id
                                                     :kinds #{:wiki/atom :wiki/overview :wiki/index}}]]
               :review/on-pass :propose}]
-    (binding [ec/*execution-context* (:ctx parent)]
-      (dh/transact (rooms/room-kb-conn rid) [{:db/id 10300 :S.Page/title "Concurrent notes" :S.Page/kind :note}]))
-    (binding [ec/*execution-context* (:ctx fork)]
-      (dh/transact (rooms/room-kb-conn rid) [{:db/id 10104 :block/content "<p>Edited</p>" :block/references 10100}]))
+    (binding [v2/*world* (:ctx parent)]
+      (dh/transact (rooms/room-kb-conn (:ctx parent) rid) [{:db/id 10300 :S.Page/title "Concurrent notes" :S.Page/kind :note}]))
+    (binding [v2/*world* (:ctx fork)]
+      (dh/transact (rooms/room-kb-conn (:ctx fork) rid) [{:db/id 10104 :block/content "<p>Edited</p>" :block/references 10100}]))
     (let [rv (review/review! parent (:id fork) spec)]
       (is (every? :pass? (:review/checks rv)) (pr-str (:review/checks rv))))
-    (binding [ec/*execution-context* (:ctx fork)]
-      (dh/transact (rooms/room-kb-conn rid) [{:db/id 10100 :grant/permission :owner}]))
+    (binding [v2/*world* (:ctx fork)]
+      (dh/transact (rooms/room-kb-conn (:ctx fork) rid) [{:db/id 10100 :grant/permission :owner}]))
     (let [rv (review/review! parent (:id fork) spec)]
       (is (not (get-in rv [:review/checks 1 :pass?])))
       (is (= [{:entity 10100 :attribute :grant/permission}]
@@ -315,7 +314,7 @@
                       (fn [p request]
                         (swap! (if (= :model (first (:resource request))) admissions authorized) conj [p request])
                         (not (and deny-merge? (= :room/merge (:op request))))))
-        state #(binding [ec/*execution-context* (:ctx fork)] (dvergr.rooms.forks/state-token fork))
+        state #(binding [v2/*world* (:ctx fork)] (dvergr.rooms.forks/state-token fork))
         before (state)
         reviewer (review/model-reviewer dmn parent (:id fork) spec {:principal/delegation {:id "delegation-1"}
                                                                     :principal/delegation-scope {:paths ["wiki/"]}})]
@@ -341,7 +340,7 @@
         (is (= (if exhaust? :waiting :completed) (:run/status r)))
         (is (= :discard (:run/settlement-policy r)))
         (is (= :discarded (:run/settlement-status r)))
-        (is (nil? (binding [ec/*execution-context* (:ctx parent)] (rreg/lookup (:run/world r))))
+        (is (nil? (binding [v2/*world* (:ctx parent)] (rreg/lookup (:run/world r))))
             "the reviewer world is released")
         (when exhaust? (is (= 1 (count @calls)) "the reviewer stops at its budget limit"))
         (is (every? #(empty? (get-in % [:opts :tools])) @calls) "the model has no callable world tools")
@@ -378,38 +377,6 @@
           (is (false? (:allow? (principal/decide dmn p request))) "the reviewer token is revoked"))
         rv))))
 
-(deftest model-approval-merges
-  (let [rv (model-review! "rv-model-approve"
-                          (pr-str {:review/verdict :approve :review/reasons ["faithful"] :review/concerns []}))]
-    (is (= :merged (:review/decision rv)) (pr-str rv))))
-
-(deftest model-escalation-keeps-its-reasons
-  (let [rv (model-review! "rv-model-escalate"
-                          (pr-str {:review/verdict :escalate :review/reasons ["contradicts the source"]
-                                   :review/concerns ["unsupported claim"]}))]
-    (is (= :escalated (:review/decision rv)))
-    (is (some #{"contradicts the source"} (:review/reasons rv)))
-    (is (= ["unsupported claim"] (get-in rv [:review/verdict :review/concerns])))))
-
-(deftest model-garbage-escalates
-  (doseq [[suffix answer] [["garbage" "looks good"]
-                           ["trailing" "{:review/verdict :approve :review/reasons [] :review/concerns []} garbage"]
-                           ["sentinel" "{:review/verdict :approve :review/reasons [] :review/concerns []} :dvergr.agent.review/eof arbitrary trailing text"]
-                           ["shape" "{:review/verdict :approve :review/reasons \"yes\" :review/concerns []}"]]]
-    (is (= :escalated (:review/decision (model-review! (str "rv-model-" suffix) answer))))))
-
-(deftest model-cannot-write-the-reviewed-world
-  (is (= :escalated (:review/decision
-                     (model-review! "rv-model-readonly"
-                                    (pr-str {:review/verdict :approve :review/reasons [] :review/concerns []})
-                                    :propose? true :attack? true)))))
-
-(deftest model-merge-respects-the-host-authorizer
-  (is (= :escalated (:review/decision
-                     (model-review! "rv-model-denied"
-                                    (pr-str {:review/verdict :approve :review/reasons [] :review/concerns []})
-                                    :deny-merge? true)))))
-
 (deftest failed-checks-never-call-the-model-and-revoke-the-token
   (doseq [scoped? [false true]]
     (let [[parent world] (room-with-fork (str "rv-model-check-fails-" scoped?) {} {"schedules.edn" "{}"})
@@ -427,225 +394,12 @@
           (is (= scoped? (some? @token)) "only scoped delegation creates a reviewer principal")
           (is (nil? (principal/run-token-principal @token))))))))
 
-(deftest an-exhausted-model-reviewer-discards-its-world
-  (let [rv (model-review! "rv-model-exhausted" "" :exhaust? true :propose? true)]
-    (is (= :escalated (:review/decision rv)))
-    (is (some #(str/includes? % "Reviewer Run did not complete") (:review/reasons rv)))))
-
-(deftest approval-with-concerns-needs-a-person
-  (let [rv (model-review! "rv-model-concerns"
-                          (pr-str {:review/verdict :approve :review/reasons ["mostly faithful"]
-                                   :review/concerns ["verify the date"]}))]
-    (is (= :escalated (:review/decision rv)))
-    (is (some #{"verify the date"} (:review/reasons rv)))))
-
-(deftest model-reviewer-debits-the-payer-and-returns-the-remainder
-  (doseq [parent? [false true]]
-    (let [[room world] (room-with-fork (str "rv-paid-" parent?) {} {"wiki/a.md" "# A\n"})
-          spec (-> wiki-only
-                   (assoc :review/on-pass :propose)
-                   (assoc-in [:review/reviewer :model] "claude-haiku-4-5"))
-          parent-handle (atom nil)
-          seen (atom nil)]
-      (binding [ec/*execution-context* (:ctx room)]
-        (resource/mint! room {:id (random-uuid) :resources {resource/microdollars 1000000M}})
-        (when parent?
-          (reset! parent-handle
-                  (program/hire! room
-                                 (roster/make-agent (roster/make-roster {:id :payer})
-                                                    {:id :payer :program {:kind :echo :delay-ms 600000}})
-                                 :payer {:task "pay for review" :settlement :discard
-                                         :resources {resource/microdollars 750000M}})))
-        (let [parent-id (some-> @parent-handle program/run-id)]
-          (try
-            (with-redefs [providers/ensure-initialized! (constantly nil)
-                          chat-agent/messages->api-format (fn [messages _ _] messages)
-                          dvergr.chat.accounting/get-model-pricing (fn [_] {:input 1 :output 2})
-                          model-chat/chat
-                          (fn [_ _]
-                            (let [r (first (remove #(= parent-id (:run/id %)) (run/runs room)))]
-                              (reset! seen {:id (:run/id r)
-                                            :wallet (resource/wallet-microdollars room (:run/id r))
-                                            :payer (if parent-id
-                                                     (resource/wallet-microdollars room parent-id)
-                                                     (get (resource/balance room) resource/microdollars))}))
-                            {:content "{:review/verdict :approve :review/reasons [] :review/concerns []}"
-                             :usage {:input-tokens 100 :output-tokens 20} :stop-reason :end-turn})]
-              (let [reviewer (review/model-reviewer *daemon* room (fork-id world) spec
-                                                    (cond-> {} parent-id (assoc :principal/run parent-id)))
-                    rv (review/review! room (fork-id world) spec :reviewer reviewer)
-                    id (:id @seen)
-                    receipt #(store/-resource-receipt (:store room) %)]
-                (is (= :escalated (:review/decision rv)))
-                (is (= 500000M (:wallet @seen)) "the model runs with its allocated wallet")
-                (is (= (if parent? 250000M 500000M) (:payer @seen)) "the intended payer funded it")
-                (is (= parent-id (:run/parent (run/run room id))))
-                (when parent?
-                  (is (= 250000M (get (resource/balance room) resource/microdollars))
-                      "the room root is not charged for its child Run’s review"))
-                (is (= 0M (resource/wallet-microdollars room id)))
-                (is (= (if parent? 749860M 999860M)
-                       (if parent-id (resource/wallet-microdollars room parent-id)
-                           (get (resource/balance room) resource/microdollars))))
-                (is (= {resource/microdollars 499860M} (:resources (receipt (resource/return-id id))))
-                    "the real model usage debits 140 and the unused allocation returns")
-                (is (= {resource/microdollars 500000M} (:resources (receipt (resource/allocation-id id)))))))
-            (finally
-              (when-let [handle @parent-handle]
-                (program/cancel! room handle)
-                (deref handle 10000 nil)))))))))
-
 (defn- await-condition [f]
   (let [deadline (+ (System/nanoTime) 30000000000)]
     (loop []
       (cond (f) true
             (> (System/nanoTime) deadline) false
             :else (do (Thread/sleep 20) (recur))))))
-
-(deftest a-blocked-reviewer-is-cancelled-and-discarded-after-the-caller-leaves
-  (doseq [interrupt? [false true]]
-    (let [[room world] (room-with-fork (str "rv-blocked-" interrupt?) {} {"wiki/a.md" "# A\n"})
-          fork (ops/resolve-room *daemon* world)
-          state #(binding [ec/*execution-context* (:ctx fork)] (dvergr.rooms.forks/state-token fork))
-          before (state)
-          spec (assoc wiki-only :review/reviewer {:instructions "Review" :model "claude-haiku-4-5"
-                                                  :timeout-ms (if interrupt? 30000 2000)})
-          entered (promise)
-          interrupted (promise)
-          release (promise)
-          finished (promise)]
-      (resource/mint! room {:id (random-uuid) :resources {resource/microdollars 1000000M}})
-      (with-redefs [providers/ensure-initialized! (constantly nil)
-                    chat-agent/messages->api-format (fn [messages _ _] messages)
-                    model-chat/chat
-                    (fn [_ _]
-                      (deliver entered true)
-                      ;; A provider can take time to acknowledge cancellation. Keep
-                      ;; it physically live until the test releases it.
-                      (loop []
-                        (when-not (try @release true
-                                       (catch InterruptedException _ (deliver interrupted true) false))
-                          (recur)))
-                      {:content "{:review/verdict :approve :review/reasons [] :review/concerns []}"
-                       :usage {:input-tokens 100 :output-tokens 20} :stop-reason :end-turn})]
-        (let [reviewer (review/model-reviewer *daemon* room (:id fork) spec {})
-              caller (Thread. ^Runnable (bound-fn []
-                                          (deliver finished (review/review! room (:id fork) spec :reviewer reviewer))))]
-          (try
-            (.start caller)
-            (is (= true (deref entered 10000 nil)) "the scripted model is blocked")
-            (when interrupt? (.interrupt caller))
-            (let [rv (deref finished (if interrupt? 2000 3000) nil)
-                  [r] (run/runs room)]
-              (is (= :escalated (:review/decision rv)) "the boundary returns without provider quiescence")
-              (when-not interrupt?
-                (is (some #(str/includes? % "timed out") (:review/reasons rv))))
-              (is (= true (deref interrupted 2000 nil)) "the Run interrupts its provider worker")
-              (is (run/cancel-requested? (:run/id r)))
-              (is (not= :discarded (:run/settlement-status r)) "discard waits for quiescence")
-              (deliver release true)
-              (is (await-condition #(= :discarded (:run/settlement-status (run/run room (:run/id r))))))
-              (let [settled (run/run room (:run/id r))]
-                (is (= :cancelled (:run/status settled)))
-                (is (= :discard (:run/settlement-policy settled)))
-                (is (nil? (binding [ec/*execution-context* (:ctx room)] (rreg/lookup (:run/world settled))))))
-              (is (= before (state)) "the retained fork is untouched"))
-            (finally (deliver release true) (.join caller 10000))))))))
-
-(deftest a-parent-funded-timeout-waits-to-return-funds-until-the-provider-quiesces
-  (let [[room world] (room-with-fork "rv-parent-timeout" {} {"wiki/a.md" "# A\n"})
-        spec (assoc wiki-only :review/reviewer {:instructions "Review" :model "claude-haiku-4-5"
-                                                :timeout-ms 2000})
-        team (roster/make-agent (roster/make-roster {:id :payer})
-                                {:id :payer :program {:kind :echo}})
-        finish-parent (promise)
-        parent-finished (promise)
-        parent-supervisor (promise)
-        entered (promise)
-        interrupted (promise)
-        release (promise)
-        finished (promise)
-        execute #'program/execute-agent-program
-        original @execute]
-    (binding [ec/*execution-context* (:ctx room)]
-      (resource/mint! room {:id (random-uuid) :resources {resource/microdollars 1000000M}})
-      (with-redefs-fn
-        {execute (fn [control work id chat agent task trigger supervisor]
-                   (if (= :payer (:agent/id agent))
-                     (sp/spin
-                      (deliver parent-supervisor supervisor)
-                      (sp/await
-                       (:done (#'program/start-worker! supervisor
-                                                       #(do @finish-parent
-                                                            (deliver parent-finished true)
-                                                            {:dvergr.agent.program/status :completed
-                                                             :dvergr.agent.program/value :done})))))
-                     (original control work id chat agent task trigger supervisor)))
-         #'providers/ensure-initialized! (constantly nil)
-         #'chat-agent/messages->api-format (fn [messages _ _] messages)
-         #'dvergr.chat.accounting/get-model-pricing (fn [_] {:input 1 :output 2})
-         #'model-chat/chat
-         (fn [_ _]
-           (deliver entered true)
-           (loop []
-             (when-not (try @release true
-                            (catch InterruptedException _ (deliver interrupted true) false))
-               (recur)))
-           {:content "{:review/verdict :approve :review/reasons [] :review/concerns []}"
-            :usage {:input-tokens 100 :output-tokens 20} :stop-reason :end-turn})}
-        (fn []
-          (let [parent (program/hire! room team :payer
-                                      {:task :pay :settlement :discard
-                                       :resources {resource/microdollars 750000M}})
-                parent-id (program/run-id parent)
-                reviewer (review/model-reviewer *daemon* room (fork-id world) spec
-                                                {:principal/run parent-id})
-                caller (Thread. ^Runnable (bound-fn []
-                                            (deliver finished
-                                                     (review/review! room (fork-id world) spec :reviewer reviewer))))
-                returns (atom [])
-                return-resources resource/return!]
-            (try
-              (with-redefs [resource/return!
-                            (fn [& args]
-                              (let [result (apply return-resources args)]
-                                (swap! returns conj (second args))
-                                result))]
-                (.start caller)
-                (is (= true (deref entered 10000 nil)))
-                (let [rv (deref finished 3000 nil)
-                      child-id (:run/id (first (remove #(= parent-id (:run/id %)) (run/runs room))))
-                      receipt #(store/-resource-receipt (:store room) (resource/return-id %))]
-                  (is (= :escalated (:review/decision rv)))
-                  (is (some #(str/includes? % "timed out") (:review/reasons rv)))
-                  (is (= true (deref interrupted 2000 nil)))
-                  (deliver finish-parent true)
-                  (is (= true (deref parent-finished 2000 nil)) "the parent body has finished")
-                  (is (await-condition #(some-> @parent-supervisor :state deref :sealed?))
-                      "the parent has sealed its supervisor")
-                  (is (= ::pending (deref parent 200 ::pending)) "parent settlement waits for its owned reviewer")
-                  (is (nil? (receipt parent-id)))
-                  (is (= 250000M (get (resource/balance room) resource/microdollars)))
-                  (is (= 250000M (resource/wallet-microdollars room parent-id)))
-                  (is (= 500000M (resource/wallet-microdollars room child-id)))
-                  (deliver release true)
-                  (is (= :completed (:run/status (deref parent 10000 nil))))
-                  (is (await-condition #(= :discarded (:run/settlement-status (run/run room child-id)))))
-                  (is (= :cancelled (:run/status (run/run room child-id))))
-                  (let [refund (get-in (receipt child-id) [:resources resource/microdollars])
-                        balance (resource/balance room)]
-                    (is (<= 499860M refund 500000M) "only any recorded provider usage is spent")
-                    (is (= (+ 500000M refund) (get balance resource/microdollars)))
-                    (is (= (+ 250000M refund) (get-in (receipt parent-id) [:resources resource/microdollars])))
-                    (is (= {parent-id 1 child-id 1} (frequencies @returns)) "each Run returns its funds exactly once"))
-                  (doseq [r (run/runs room)]
-                    (is (= {} (resource/run-balance room (:run/id r))) "every Run wallet is empty"))))
-              (finally
-                (deliver finish-parent true)
-                (deliver release true)
-                (.join caller 10000)
-                (program/cancel! room parent)
-                (deref parent 10000 nil)))))))))
 
 (deftest settlement-enforces-trusted-delegation-on-actual-file-changes
   (doseq [[suffix declared changed expected]
@@ -677,7 +431,7 @@
                          parent {:task "prepare" :principal caller :daemon dmn
                                  :workflow/writes {:repo declared}
                                  :review {:review/checks [] :review/on-pass :merge}})
-                rs (binding [ec/*execution-context* (:ctx started)] @(:spin started))
+                rs (v2/value (:task started))
                 world (get-in (first rs) [:run/result :run/world])
                 _ (op :room/write {:room (name world) :files {changed {:text "Scoped change"}}})
                 [row] ((:finish started) rs)

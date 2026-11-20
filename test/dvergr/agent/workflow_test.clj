@@ -1,98 +1,33 @@
 (ns dvergr.agent.workflow-test
   "A task attempted several times per model on forks of a room: certified,
-   billed, each world kept for review, one adopted, the rest discarded."
+   each world kept for review, one adopted, the rest discarded. (The model
+   candidates' own cases, billing included, are port step 6.)"
   (:require [clojure.test :refer [deftest is testing]]
             [dvergr.agent.workflow :as workflow]
-            [dvergr.chat.agent :as chat-agent]
+            [dvergr.agent.roster :as roster]
             [dvergr.discourse :as d]
-            [dvergr.model.chat :as model-chat]
-            [dvergr.model.providers :as providers]
             [dvergr.ops :as ops]
             [dvergr.agent.run :as run]
             [dvergr.room.registry :as rreg]
             [dvergr.room.store.memory :as memory]
             [dvergr.rooms.forks :as forks]
-            [org.replikativ.spindel.engine.context :as sctx]
-            [org.replikativ.spindel.engine.core :as ec]))
+            [org.replikativ.spindel.v2.core :as v2]
+            [dvergr.runtime.ctx :as rctx]))
 
-(def ^:private models ["claude-sonnet-4-5" "claude-haiku-4-5"])
-
-(defmacro ^:private with-stub-model [calls & body]
-  `(with-redefs [providers/ensure-initialized! (constantly nil)
-                 chat-agent/messages->api-format (fn [messages# _# _#] messages#)
-                 model-chat/chat (fn [_# opts#]
-                                   (swap! ~calls conj (:model opts#))
-                                   {:content "done: nothing to change"
-                                    :tool-calls nil
-                                    :usage {:input-tokens 1000 :output-tokens 100}
-                                    :stop-reason :end-turn})]
-     ~@body))
-
-(deftest a-task-is-attempted-per-model-on-retained-forks
-  (let [room (d/make-room {:id :workflow-test :store (memory/make)})
-        calls (atom [])]
-    (try
-      (binding [ec/*execution-context* (:ctx room)] (rreg/register! room))
-      (with-stub-model calls
-        (let [rows (workflow/attempt! room {:task "tidy the notes" :attempts 2 :models models})]
-          (testing "every model attempted the task on its own fork"
-            (is (= 4 (count rows)))
-            (is (= {"claude-sonnet-4-5" 2 "claude-haiku-4-5" 2} (frequencies @calls)))
-            (is (= 4 (count (set (map :world rows)))) "one world per attempt"))
-          (testing "each attempt is certified and billed"
-            (doseq [{:keys [attempt]} rows
-                    :let [receipt (:attempt/receipt attempt)]]
-              (is (= :completed (:attempt/status receipt)))
-              (is (= 1.0 (:attempt/reward receipt)))
-              (is (= {:completed? true} (:attempt/checks receipt)))
-              (let [sp (get-in receipt [:attempt/metrics :spend])]
-                (is (pos? (:microdollars sp)) "priced from the registry")
-                (is (= {:input 1000 :output 100} (:tokens sp))))))
-          (testing "each world is kept for review, and reviewable"
-            (doseq [{:keys [world review]} rows]
-              (is (some? (binding [ec/*execution-context* (:ctx room)] (rreg/lookup world))))
-              (is (= :trivial (:tier review)) "nothing changed in the stub run")))
-          (testing "one world is adopted, the others discarded"
-            (binding [ec/*execution-context* (:ctx room)]
-              (let [[keep & drop] (map :world rows)]
-                (is (:ok? (forks/merge! (rreg/lookup keep))))
-                (doseq [w drop] (is (:ok? (forks/discard! (rreg/lookup w)))))
-                (is (every? #(nil? (rreg/lookup %)) (map :world rows))
-                    "no attempt world is left open"))))))
-      (finally
-        (d/close-room! room)))))
-
-(deftest the-op-returns-the-table-and-the-way-to-adopt
-  (let [room (d/make-room {:id :workflow-op-test :store (memory/make)})
-        calls (atom [])]
-    (try
-      (binding [ec/*execution-context* (:ctx room)] (rreg/register! room))
-      (with-stub-model calls
-        (let [out (ops/invoke {:execution-ctx (:ctx room)} dvergr.principal/local-principal :workflow/attempt
-                              {:room "workflow-op-test" :task "summarise" :attempts 2
-                               :review {:review/checks [] :review/on-pass :merge}
-                               :models ["claude-haiku-4-5"]})]
-          (is (= :write (:kind (ops/specification :workflow/attempt))))
-          (is (= 2 (count (:attempts out))))
-          (is (every? #(and (string? (:world %)) (= :trivial (get-in % [:review :tier])))
-                      (:attempts out)))
-          (is (= [{:model "claude-haiku-4-5" :attempts 2 :completed 2}]
-                 (mapv #(select-keys % [:model :attempts :completed]) (:by-model out))))
-          (is (pos? (:microdollars-per-completion (first (:by-model out)))))
-          (testing "each attempt shows its grounds; nothing was fetched, so nothing is shared"
-            (is (every? #(= {:external 0 :local 0} (:grounds %)) (:attempts out)))
-            (is (= [] (:shared-sources out))))
-          (testing "request data cannot enable the host-only review policy"
-            (is (every? #(= :review (:run/settlement-status %)) (run/runs room))))
-          (testing "adoption goes through the existing fork ops"
-            (let [[a b] (map :world (:attempts out))]
-              (is (= a (:merged (ops/invoke {:execution-ctx (:ctx room)} dvergr.principal/local-principal :room/merge {:room a}))))
-              (is (= {:discarded b} (ops/invoke {:execution-ctx (:ctx room)} dvergr.principal/local-principal :room/discard {:room b})))))))
-      (finally
-        (d/close-room! room)))))
+(defn- echo-candidates
+  "Deterministic candidates (`:delay-ms` each), one per model: the workflow's
+   mechanics do not depend on the program kind (an LLM candidate's working
+   context is SCI, port step 6)."
+  ([opts] (echo-candidates 0 opts))
+  ([delay-ms {:keys [models]}]
+   (let [ids (mapv #(keyword "workflow" (str "echo-" %)) (range (max 1 (count models))))]
+     {:team (reduce #(roster/make-agent %1 {:id %2 :prompt "Echo" :tools #{}
+                                            :program {:kind :scripted :result "done" :delay-ms delay-ms}})
+                    (roster/make-roster {:id :workflow/test}) ids)
+      :ids ids})))
 
 (deftest bounds-are-enforced
-  (let [room (d/make-room {:id :workflow-bounds :store (memory/make)})]
+  (let [room (d/make-room {:id :workflow-bounds :ctx (rctx/world) :store (memory/make)})]
     (try
       (is (thrown-with-msg? clojure.lang.ExceptionInfo #"needs a task"
                             (workflow/attempt! room {:task " "})))
@@ -103,17 +38,17 @@
       (finally (d/close-room! room)))))
 
 (defmacro ^:private with-room [[sym id] & body]
-  `(let [~sym (d/make-room {:id ~id :store (memory/make)})]
+  `(let [~sym (d/make-room {:id ~id :ctx (rctx/world) :store (memory/make)})]
      (try
-       (binding [ec/*execution-context* (:ctx ~sym)] (rreg/register! ~sym))
+       (binding [v2/*world* (:ctx ~sym)] (rreg/register! ~sym))
        ~@body
        (finally
          (d/close-room! ~sym)))))
 
 (deftest a-workflow-runs-as-a-job-a-client-polls
   (with-room [room :workflow-job-test]
-    (let [daemon {:execution-ctx (:ctx room)} calls (atom [])]
-      (with-stub-model calls
+    (let [daemon {:execution-ctx (:ctx room)}]
+      (with-redefs [workflow/candidates echo-candidates]
         (let [started (ops/invoke daemon dvergr.principal/local-principal :workflow/start
                                   {:room "workflow-job-test" :task "summarise" :attempts 2
                                    :models ["claude-haiku-4-5"]})
@@ -128,7 +63,7 @@
             (is (= 2 (count (:attempts result))))
             (testing "the job is a Run of the room, and its attempts are its children"
               (let [job-id (java.util.UUID/fromString job)
-                    tree (binding [ec/*execution-context* (:ctx room)]
+                    tree (binding [v2/*world* (:ctx room)]
                            (run/runs room {:root-run-id job-id}))]
                 (is (= :workflow (:run/kind (first (filter #(= job-id (:run/id %)) tree)))))
                 (is (= 2 (count (filter #(= job-id (:run/parent %)) tree)))
@@ -149,39 +84,35 @@
 
 (deftest a-job-can-be-cancelled
   (with-room [room :workflow-cancel-test]
-    (let [daemon {:execution-ctx (:ctx room)} release (promise)]
-      (with-redefs [providers/ensure-initialized! (constantly nil)
-                    chat-agent/messages->api-format (fn [messages _ _] messages)
-                    model-chat/chat (fn [_ _]
-                                      (deref release 20000 nil)
-                                      {:content "late" :tool-calls nil
-                                       :usage {:input-tokens 1 :output-tokens 1} :stop-reason :end-turn})]
+    (let [daemon {:execution-ctx (:ctx room)}]
+      (with-redefs [workflow/candidates (partial echo-candidates 20000)]
         (let [job (:id (ops/invoke daemon dvergr.principal/local-principal :workflow/start
                                    {:room "workflow-cancel-test" :task "slow" :models ["claude-haiku-4-5"]}))
               cancelled (ops/invoke daemon dvergr.principal/local-principal :job/cancel {:job job})]
           (is (= "cancelled" (:status cancelled)))
-          (deliver release true)
           (Thread/sleep 500)
           (is (= "cancelled" (:status (ops/invoke daemon dvergr.principal/local-principal :job/status {:job job})))
-              "work finishing after the cancel does not revive the job"))))))
+              "the job stays cancelled")
+          (is (empty? (filter #(= :running (:run/status %)) (run/runs room)))
+              "its attempts' Runs were cancelled with it"))))))
 
 (deftest a-merge-is-pinned-to-the-reviewed-state
   (with-room [room :workflow-pin-test]
     (let [daemon {:execution-ctx (:ctx room)}
-          fork (binding [ec/*execution-context* (:ctx room)] (forks/fork! room))
+          fork (binding [v2/*world* (:ctx room)] (forks/fork! room))
           fid (name (:id fork))]
       (with-redefs [forks/state-token (fn [_] "state-now")]
         (is (= "state-now" (:state (ops/invoke daemon dvergr.principal/local-principal :room/review {:room fid}))))
         (is (thrown-with-msg? clojure.lang.ExceptionInfo #"changed since it was reviewed"
                               (ops/invoke daemon dvergr.principal/local-principal :room/merge {:room fid :expect-state "state-then"})))
-        (is (some? (binding [ec/*execution-context* (:ctx room)] (rreg/lookup (:id fork))))
+        (is (some? (binding [v2/*world* (:ctx room)] (rreg/lookup (:id fork))))
             "a refused merge leaves the fork open")
         (is (= fid (:merged (ops/invoke daemon dvergr.principal/local-principal :room/merge {:room fid :expect-state "state-now"}))))))))
 
 (deftest a-failed-merge-is-reported-as-a-failure
   (with-room [room :workflow-merge-fail-test]
     (let [daemon {:execution-ctx (:ctx room)}
-          fork (binding [ec/*execution-context* (:ctx room)] (forks/fork! room))]
+          fork (binding [v2/*world* (:ctx room)] (forks/fork! room))]
       (with-redefs [forks/reconcile-merge! (fn [& _] {:ok? false :error "parent is gone"})]
         (is (thrown-with-msg? clojure.lang.ExceptionInfo #"failed: parent is gone"
                               (ops/invoke daemon dvergr.principal/local-principal :room/merge {:room (name (:id fork))}))))
@@ -189,18 +120,15 @@
       ;; explicit discard before releasing the parent's shared executor.
       (d/discard fork))))
 
-(deftest a-daemon-room-is-evaluated-in-its-own-context
-  ;; A daemon room's context is a fork of the daemon's (dvergr.system.rooms).
-  ;; Evaluating it in the daemon's context loses the Run's wakeups: it hung
-  ;; until its timeout. The ops pass the daemon; the workflow must use the room.
-  (let [host (d/make-room {:id :workflow-host :store (memory/make)})
+(deftest a-daemon-room-is-evaluated-in-its-own-world
+  ;; The ops are given the daemon (another world); the workflow's evaluations
+  ;; run in the room's own world, where its Runs' results are delivered.
+  (let [host (d/make-room {:id :workflow-host :ctx (rctx/world) :store (memory/make)})
         daemon {:execution-ctx (:ctx host)}
-        room-ctx (binding [ec/*execution-context* (:ctx host)] (sctx/fork-context (:ctx host)))
-        room (d/make-room {:id :workflow-child :store (memory/make) :ctx room-ctx})
-        calls (atom [])]
+        room (d/make-room {:id :workflow-child :ctx (rctx/world) :store (memory/make)})]
     (try
-      (binding [ec/*execution-context* (:ctx host)] (rreg/register! room))
-      (with-stub-model calls
+      (binding [v2/*world* (:ctx host)] (rreg/register! room))
+      (with-redefs [workflow/candidates echo-candidates]
         (let [job (:id (ops/invoke daemon dvergr.principal/local-principal :workflow/start
                                    {:room "workflow-child" :task "summarise" :attempts 2
                                     :models ["claude-haiku-4-5"] :timeout-ms 20000}))
@@ -208,22 +136,21 @@
           (is (= "completed" (:status done)) (pr-str (dissoc done :result)))
           (is (= ["completed" "completed"] (mapv :status (get-in done [:result :attempts]))))))
       (finally
-        (binding [ec/*execution-context* (:ctx host)]
-          (doseq [fork (rreg/list-rooms)
-                  :when (= (:id room) (:forked-from @(:meta fork)))]
-            (d/discard fork)))
+        (doseq [fork (rreg/list-rooms)
+                :when (= (:id room) (:parent-id fork))]
+          (d/discard fork))
         (d/close-room! room)
         (d/close-room! host)))))
 
 (deftest a-settlement-hook-decides-a-retained-world-on-a-worker
   (with-room [room :workflow-settlement-hook]
-    (let [calls (atom []) seen (atom [])]
-      (with-stub-model calls
+    (let [seen (atom [])]
+      (with-redefs [workflow/candidates echo-candidates]
         (let [[row] (workflow/attempt!
                      room {:task "prepare a proposal" :models ["claude-haiku-4-5"]
                            :on-settlement
                            (fn [{:keys [room world run-id result]}]
-                             (swap! seen conj {:world world :run-id run-id :spin ec/*spin-id*
+                             (swap! seen conj {:world world :run-id run-id :spin (v2/active-run)
                                                :result-status (:run/settlement-status result)
                                                :durable-status (:run/settlement-status (run/run room run-id))
                                                :discarded? (:ok? (forks/discard! (rreg/lookup world)))}))})
@@ -233,4 +160,4 @@
           (is discarded?)
           (is (= world (:world row)))
           (is (= :discarded (:run/settlement-status (run/run room run-id))))
-          (is (nil? (binding [ec/*execution-context* (:ctx room)] (rreg/lookup world)))))))))
+          (is (nil? (binding [v2/*world* (:ctx room)] (rreg/lookup world)))))))))

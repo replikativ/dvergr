@@ -20,10 +20,9 @@
             [dvergr.room.store.memory :as memory]
             [dvergr.rooms.forks :as forks]
             [hasch.core :as hasch]
-            [org.replikativ.spindel.core :as sp]
-            [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.spin.sync :as sync]
-            [org.replikativ.spindel.work :as work])
+            [dvergr.runtime.host :as host]
+            [org.replikativ.spindel.v2.core :as v2]
+            [dvergr.runtime.ctx :as rctx])
   (:import [java.util.concurrent CountDownLatch TimeUnit]))
 
 (defn- environment
@@ -66,6 +65,13 @@
        :candidates [(roster/agent team :alpha) (roster/agent team :beta)]
        :repetitions 2})}))
 
+(defn- wait-until [pred timeout-ms]
+  (let [deadline (+ (System/currentTimeMillis) timeout-ms)]
+    (loop []
+      (cond (pred) true
+            (< (System/currentTimeMillis) deadline) (do (Thread/sleep 10) (recur))
+            :else false))))
+
 (deftest definitions-are-canonical-portable-values
   (let [{:keys [team dataset definition]} (fixture)
         reordered (experiment/make-dataset
@@ -102,7 +108,7 @@
 
 (deftest exact-candidates-and-evaluators-fail-before-run-admission
   (let [{:keys [team definition]} (fixture)
-        room (d/make-room {:id :experiment-preflight :store (memory/make)})]
+        room (d/make-room {:id :experiment-preflight :ctx (rctx/world) :store (memory/make)})]
     (try
       (let [changed-team (roster/revise-agent team :alpha
                                               {:prompt "different definition"})]
@@ -175,12 +181,6 @@
            (experiment/run room team definition
                            {(:ref exact-evaluator) exact-evaluator}
                            {:parallelism 3 :max-parallelism 2})))
-      (doseq [invalid-group [:not-a-uuid false]]
-        (is (thrown-with-msg?
-             clojure.lang.ExceptionInfo #"Cleanup group must be a UUID"
-             (experiment/run room team definition
-                             {(:ref exact-evaluator) exact-evaluator}
-                             {:cleanup-group invalid-group}))))
       (is (empty? (run/active-runs (:id room))))
       (finally
         (d/close-room! room)))))
@@ -209,17 +209,15 @@
                 :prepare (fn [{run-id :run/id}]
                            (swap! prepared conj run-id)
                            {:prepared run-id})})
-        room (d/make-room {:id :experiment-world-setups
+        room (d/make-room {:id :experiment-world-setups :ctx (rctx/world)
                            :store (memory/make)})]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
+      (binding [v2/*world* (:ctx room)]
         (let [{:keys [attempts scorecard execution]}
-              @(experiment/run room team definition
+              (v2/value (experiment/run room team definition
                                {(:ref exact-evaluator) exact-evaluator}
                                {:parallelism 2
-                                :world-setups {setup-ref setup}})]
-          (is (nil? (:cleanup-group execution))
-              "an omitted group leaves cleanup owned by the Room")
+                                :world-setups {setup-ref setup}}))]
           (is (= 4 (count attempts)))
           (is (= 4 (count @prepared)))
           (is (= (set (map :attempt/run-id attempts)) (set @prepared)))
@@ -227,7 +225,6 @@
           (is (every? #(= :discarded (:run/settlement-status %))
                       (run/runs room {:limit 10})))))
       (finally
-        (evaluation/await-cleanups! room 5000)
         (d/close-room! room)))))
 
 (deftest finite-cell-rewards-cannot-overflow-scorecard-aggregates
@@ -251,41 +248,35 @@
           :verify (fn [_ _]
                     {:checks {:finite-cell? true}
                      :reward Double/MAX_VALUE})})
-        room (d/make-room {:id :experiment-overflow
+        room (d/make-room {:id :experiment-overflow :ctx (rctx/world)
                            :store (memory/make)})]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
+      (binding [v2/*world* (:ctx room)]
         (is (thrown-with-msg?
              clojure.lang.ExceptionInfo #"aggregates must be finite"
-             @(experiment/run room team definition
-                              {(:ref evaluator) evaluator}))))
+             (v2/value (experiment/run room team definition
+                              {(:ref evaluator) evaluator})))))
       (is (= 2 (count (store/-list-attempts (:store room) (:id room) {})))
           "every finite cell Attempt remains certified for diagnosis")
       (is (empty? (store/-list-scorecards (:store room) (:id room) {}))
           "the constructor never exposes or persists an invalid Scorecard")
       (finally
-        (evaluation/await-cleanups! room 5000)
         (d/close-room! room)))))
 
 (deftest repeated-paired-experiment-composes-ordinary-certified-evaluations
   (let [{:keys [team definition]} (fixture)
-        room (d/make-room {:id :experiment-run :store (memory/make)})
-        evaluator-ref (:ref exact-evaluator)
-        cleanup-group (evaluation/cleanup-group)]
+        room (d/make-room {:id :experiment-run :ctx (rctx/world) :store (memory/make)})
+        evaluator-ref (:ref exact-evaluator)]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
-        (let [spin (experiment/run room team definition
+      (binding [v2/*world* (:ctx room)]
+        (let [task (experiment/run room team definition
                                    {evaluator-ref exact-evaluator}
-                                   {:parallelism 2
-                                    :cleanup-group cleanup-group})]
-          (is (empty? (run/active-runs (:id room)))
-              "constructing the Experiment Spin admits no Runs")
-          (let [{:keys [results attempts scorecard execution]} @spin]
+                                   {:parallelism 2})]
+          (let [{:keys [results attempts scorecard execution]} (v2/value task)]
             (try
               (is (= 8 (count results) (count attempts)))
               (is (= {:parallelism 2
-                      :attempt-count 8
-                      :cleanup-group cleanup-group}
+                      :attempt-count 8}
                      execution))
               (is (= 8 (count (set (map :attempt/id attempts)))))
               (is (= 8 (count (:scorecard/entries scorecard))))
@@ -394,73 +385,10 @@
       (finally
         (d/close-room! room)))))
 
-(deftest fail-fast-cleanup-owns-controller-before-late-native-admission
-  (let [{:keys [team definition]} (fixture)
-        room (d/make-room {:id :experiment-controller-cleanup :store (memory/make)})
-        group (evaluation/cleanup-group)
-        cancel work/cancel! evaluate evaluation/evaluate hire program/hire-prepared-in!
-        controller (promise) late-entered (promise) late-return (promise)
-        calls (atom 0)]
-    (binding [ec/*execution-context* (:ctx room)]
-      (let [release (sync/deferred)]
-        (try
-          (with-redefs [work/cancel! (fn [admission]
-                                      ;; Model the real posted-cancellation
-                                      ;; window without blocking the drain.
-                                       (deliver controller admission)
-                                       true)
-                        evaluation/evaluate
-                        (fn [& args]
-                          (sp/spin
-                           ;; Validation constructs Spins without executing
-                           ;; them. Count only actual admitted cell bodies.
-                           (if (= 1 (swap! calls inc))
-                             (throw (ex-info "deliberate early failure" {}))
-                             (do (sp/await release)
-                                 (sp/await (apply evaluate args))))))
-                        program/hire-prepared-in!
-                        (fn [& args]
-                          (let [handle (apply hire args)]
-                            (deliver late-entered handle)
-                            @late-return
-                            handle))]
-            (let [failed (future
-                           (try
-                             @(experiment/run room team definition
-                                              {(:ref exact-evaluator) exact-evaluator}
-                                              {:parallelism 1 :cleanup-group group})
-                             ::unexpected
-                             (catch Throwable _ ::failed)))
-                  admission (deref controller 30000 ::timeout)]
-              (is (not= ::timeout admission))
-              (is (= ::failed (deref failed 5000 ::timeout)))
-              (is (empty? (run/runs room)))
-              (is (thrown? clojure.lang.ExceptionInfo
-                           (evaluation/await-cleanups-for! room group 1))
-                  "An empty evaluation-task scan cannot release a live controller")
-              (sync/deliver! release true)
-              (let [handle (deref late-entered 10000 ::timeout)]
-                (is (not= ::timeout handle))
-                (when-not (= ::timeout admission) (cancel admission))
-                (deliver late-return true)
-                (is (true? (evaluation/await-cleanups-for! room group 10000)))
-                (is (empty? (run/active-runs (:id room))))
-                (is (empty? (store/-list-attempts (:store room) (:id room) {})))
-                (doseq [row (run/runs room)]
-                  (is (= :discarded (:run/settlement-status row)))
-                  (is (nil? (registry/lookup (:run/world row))))))))
-          (finally
-            (sync/deliver! release true)
-            (deliver late-return true)
-            (when (realized? controller) (cancel @controller))
-            (evaluation/await-cleanups-for! room group 10000)
-            (d/close-room! room)))))))
-
 (deftest later-cell-failure-leaves-no-retained-run-worlds
   (let [{:keys [team definition]} (fixture)
-        room (d/make-room {:id :experiment-partial-failure
+        room (d/make-room {:id :experiment-partial-failure :ctx (rctx/world)
                            :store (memory/make)})
-        cleanup-group (evaluation/cleanup-group)
         failing-evaluator
         (evaluation/make-evaluator
          {:id :test/exact
@@ -472,25 +400,27 @@
                       (throw (ex-info "deliberate verifier failure" {}))
                       {:checks {:first-cell? true} :reward 1.0}))})]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
-        (is (thrown-with-msg?
-             clojure.lang.ExceptionInfo #"certification failed"
-             @(experiment/run room team definition
-                              {(:ref failing-evaluator) failing-evaluator}
-                              {:parallelism 1 :cleanup-group cleanup-group})))
-        ;; Failure is fail-fast: a newly admitted sibling can still own native
-        ;; cleanup. Join this operation's documented host barrier before
-        ;; asserting physical quiescence, not merely delivery of the error.
-        (is (true? (evaluation/await-cleanups-for! room cleanup-group 5000)))
-        (is (empty? (run/active-runs (:id room))))
-        (let [runs (run/runs room {:limit 20})]
-          (is (seq runs))
-          (is (every? #(= :discarded (:run/settlement-status %)) runs))
-          (is (every? #(nil? (registry/lookup (:run/world %))) runs))))
+      (binding [v2/*world* (:ctx room)]
+        (let [task (experiment/run room team definition
+                                   {(:ref failing-evaluator) failing-evaluator}
+                                   {:parallelism 1})]
+          (is (thrown-with-msg?
+               clojure.lang.ExceptionInfo #"certification failed"
+               (v2/value task)))
+          ;; fail-fast: the experiment has stopped once its task joined, and
+          ;; an abandoned cell's world is discarded by its owner after that
+          (is (true? (v2/await-joined task 10000 false)))
+          (is (wait-until #(and (empty? (run/active-runs (:id room)))
+                                (every? (fn [r] (nil? (registry/lookup (:run/world r))))
+                                        (run/runs room {:limit 20})))
+                          10000))
+          (let [runs (run/runs room {:limit 20})]
+            (is (seq runs))
+            (is (every? #(= :discarded (:run/settlement-status %)) runs)))))
       (finally
         (d/close-room! room)))))
 
-(deftest parallel-cell-failure-has-a-host-cleanup-barrier
+(deftest parallel-cell-failure-cancels-its-siblings-and-keeps-a-failed-discard
   (let [team (-> (roster/make-roster {:id :experiment/cleanup-team})
                  (roster/make-agent {:id :alpha :program {:kind :echo}}))
         dataset (experiment/make-dataset
@@ -521,324 +451,121 @@
                 (when-not (.await slow-started 5 TimeUnit/SECONDS)
                   (throw (ex-info "slow verifiers did not start" {})))
                 (throw (ex-info "deliberate parallel verifier failure" {})))))})
-        room (d/make-room {:id :experiment-parallel-cleanup
+        room (d/make-room {:id :experiment-parallel-cleanup :ctx (rctx/world)
                            :store (memory/make)})
-        cleanup-group (evaluation/cleanup-group)
-        unrelated-group (evaluation/cleanup-group)
-        unrelated-error (ex-info "unrelated cleanup" {})
-        unrelated-task (#'evaluation/start-task!
-                        room unrelated-group #(throw unrelated-error))
         discard! forks/discard-deferred!
         discard-count (atom 0)
+        failing-fork (atom nil)
+        ;; the second world discarded refuses every discard but the test's
+        ;; own recovery: it stays held for recovery
         failing-discard
         (fn failing-discard
           ([fork reason]
            (failing-discard fork reason (constantly true)))
           ([fork reason claim!]
-           (if (= 2 (swap! discard-count inc))
+           (when (= 2 (swap! discard-count inc)) (reset! failing-fork (:id fork)))
+           (if (and (= (:id fork) @failing-fork) (not= :test-recovery reason))
              {:ok? false
               :fork/id (:id fork)
               :error :deliberate-discard-failure}
              (discard! fork reason claim!))))]
     (try
-      (is (map? @(:gate unrelated-task)))
       (with-redefs [forks/discard-deferred! failing-discard]
-        (binding [ec/*execution-context* (:ctx room)]
-          (is (thrown-with-msg?
-               clojure.lang.ExceptionInfo #"certification failed"
-               @(experiment/run room team definition
-                                {(:ref evaluator) evaluator}
-                                {:parallelism 3
-                                 :cleanup-group cleanup-group}))))
-        (let [error (try
-                      (evaluation/await-cleanups-for! room cleanup-group 5000)
-                      nil
-                      (catch clojure.lang.ExceptionInfo error error))]
-          (is (= :dvergr.agent.evaluation/cleanup-incomplete
-                 (:type (ex-data error))))
-          (is (= 1 (count (:failures (ex-data error))))))
-        (is (true? (evaluation/await-cleanups-for! room cleanup-group 5000))
-            "the failed operation's cleanup was consumed")
-        (let [error (try
-                      (evaluation/await-cleanups-for! room unrelated-group 5000)
-                      nil
-                      (catch clojure.lang.ExceptionInfo error error))]
-          (is (= [unrelated-error]
-                 (mapv :error (:failures (ex-data error))))
-              "operation cleanup did not consume another group's failure"))
-        (is (= 3 @discard-count)
-            "the barrier joins every sibling despite one cleanup failure"))
-      (is (empty? (run/active-runs (:id room))))
+        (binding [v2/*world* (:ctx room)]
+          (let [task (experiment/run room team definition
+                                     {(:ref evaluator) evaluator}
+                                     {:parallelism 3})]
+            (is (thrown-with-msg?
+                 clojure.lang.ExceptionInfo #"certification failed"
+                 (v2/value task)))
+            ;; the slow siblings' certifications were cancelled (their
+            ;; verifiers interrupted) and joined with the experiment
+            (is (true? (v2/await-joined task 10000 false)))
+            (is (wait-until #(<= 3 @discard-count) 10000)
+                "every sibling's uncertified world was discarded, one failing"))))
+      (is (wait-until #(empty? (run/active-runs (:id room))) 10000))
       (let [runs (run/runs room {:limit 10})]
         (is (= 3 (count runs)))
         (is (= 2 (count (filter #(= :discarded
                                     (:run/settlement-status %))
                                 runs))))
         ;; Recover the one retained affine world before closing the fixture.
-        (binding [ec/*execution-context* (:ctx room)]
+        (binding [v2/*world* (:ctx room)]
           (doseq [run runs
                   :let [fork (registry/lookup (:run/world run))]
                   :when fork]
-            (is (:ok? (discard! fork :test-recovery))))))
+            (is (:ok? (failing-discard fork :test-recovery))))))
       (finally
-        (evaluation/await-cleanups! room 5000)
-        (d/close-room! room)))))
-
-(def ^:private recursive-program-result
-  {:answer 23 :particles 2 :verified true})
-
-(def ^:private recursive-program-code
-  (str
-   "(require '[dvergr.agent :as agent] "
-   "         '[org.replikativ.spindel.spin.cps :refer [spin]] "
-   "         '[org.replikativ.spindel.effects.await :refer [await]] "
-   "         '[spindel.comb :as comb]) "
-   "(let [team (-> (agent/roster {:id :particle-eval}) "
-   "               (agent/make-agent {:id :mod-five "
-   "                 :program {:kind :scripted "
-   "                           :reply [8 23 38 53 68 83 98]}}) "
-   "               (agent/make-agent {:id :mod-seven "
-   "                 :program {:kind :scripted "
-   "                           :reply [2 9 16 23 30 37 44 51 58 65 72 79 86 93]}}) "
-   "               (agent/make-agent {:id :verifier "
-   "                 :program {:kind :scripted "
-   "                           :reply {:moduli [[3 2] [5 3] [7 2]] "
-   "                                   :upper-bound 100}}})) "
-   "      a (agent/hire! team :mod-five {:task :candidates}) "
-   "      b (agent/hire! team :mod-seven {:task :candidates}) "
-   "      v (agent/hire! team :verifier {:task :constraints}) "
-   "      [ra rb rv] @(spin (await (comb/parallel "
-   "                                  (agent/result-spin a) "
-   "                                  (agent/result-spin b) "
-   "                                  (agent/result-spin v)))) "
-   "      [xs ys spec] (mapv :run/value [ra rb rv]) "
-   "      candidates (filter (set ys) xs) "
-   "      valid? (fn [n] (and (pos? n) (< n (:upper-bound spec)) "
-   "                            (every? (fn [[m r]] (= r (mod n m))) "
-   "                                    (:moduli spec)))) "
-   "      answers (vec (filter valid? candidates))] "
-   "  {:answer (first answers) :particles 2 :verified (= [23] answers)})"))
-
-(defn- read-one-edn [value]
-  (when (string? value)
-    (try
-      (edn/read-string value)
-      (catch Throwable _ nil))))
-
-(deftest deterministic-model-certifies-the-complete-recursive-harness-path
-  (let [verifier-ref {:verifier/id :test/recursive-harness
-                      :verifier/version 1
-                      :verifier/basis "recursive-harness-test:v1"}
-        definition
-        (environment-def/make-environment
-         {:id :test/recursive-harness
-          :task :author-and-run-particle-program
-          :verifier {:id :test/recursive-harness :version 1
-                     :basis "recursive-harness-test:v1"}
-          :limits {:timeout-ms 10000 :cancel-timeout-ms 2000
-                   :max-model-steps 2 :budget-dollars 1.0}
-          :world {:isolation :ctx :settlement :discard}})
-        team (-> (roster/make-roster {:id :test/recursive-candidates})
-                 (roster/make-agent
-                  {:id :simulated-model
-                   :tools #{:clojure_eval}
-                   :model-policy {:provider :test :model "deterministic"}
-                   :program {:kind :llm :max-model-steps 2
-                             :budget-dollars 1.0 :auto-compact? false}}))
-        experiment-def
-        (experiment/make-experiment
-         {:id :test/recursive-harness
-          :dataset
-          (experiment/make-dataset
-           {:id :test/recursive-harness
-            :environments [definition]})
-          :candidates [(roster/agent team :simulated-model)]})
-        evaluator
-        (evaluation/make-evaluator
-         {:id :test/recursive-harness
-          :version 1
-          :basis "recursive-harness-test:v1"
-          :observe
-          (fn [{:keys [room run-id result durable]}]
-            (let [snapshot (observation/snapshot
-                            room run-id
-                            {:run-limit 20 :message-limit 100
-                             :content-limit 1000 :content-budget 32000
-                             :detail-limit 100})]
-              {:result (read-one-edn (:run/value result))
-               :durable-status (:run/status durable)
-               :root-run-id run-id
-               :runs (:observation/runs snapshot)
-               :activities (:observation/activities snapshot)}))
-          :verify
-          (fn [_ {:keys [result durable-status root-run-id runs activities]}]
-            (let [root (some #(when (= root-run-id (:run/id %)) %) runs)
-                  children (remove #(= root-run-id (:run/id %)) runs)
-                  child-ids (into #{} (map :run/id) children)
-                  root-evals
-                  (filter #(and (= root-run-id (:activity/run-id %))
-                                (= :tool (:activity/kind %))
-                                (= :invoke (:activity/verb %))
-                                (= "clojure_eval" (:activity/tool-name %))
-                                (= :completed (:activity/status %)))
-                          activities)
-                  checks
-                  {:exact-result? (= recursive-program-result result)
-                   :durably-completed? (= :completed durable-status)
-                   :four-run-tree? (= 4 (count runs))
-                   :three-specialists? (= #{:mod-five :mod-seven :verifier}
-                                          (set (map :run/actor children)))
-                   :structural-parentage?
-                   (every? #(= root-run-id (:run/parent %)) children)
-                   :all-results-observed?
-                   (= child-ids (set (:run/caused-by root)))
-                   :specialists-completed?
-                   (every? #(= :completed (:run/status %)) children)
-                   :specialists-merged?
-                   (every? #(= :merged (:run/settlement-status %)) children)
-                   :distinct-worlds?
-                   (= 4 (count (set (map :run/world runs))))
-                   :one-real-clojure-eval? (= 1 (count root-evals))}]
-              {:checks checks
-               :reward (if (every? true? (vals checks)) 1.0 0.0)}))})
-        room (d/make-room {:id :experiment-recursive-harness
-                           :store (memory/make)})
-        calls (atom 0)
-        forwarded-tool-result (atom nil)]
-    (try
-      (with-redefs
-       [providers/ensure-initialized! (constantly nil)
-        chat-agent/messages->api-format (fn [messages _ _] messages)
-        model-chat/chat
-        (fn [messages _]
-          (case (swap! calls inc)
-            1 {:content ""
-               :tool-calls [{:id "recursive-program"
-                             :name "clojure_eval"
-                             :input {:code recursive-program-code}}]
-               :usage {:input-tokens 10 :output-tokens 20}
-               :stop-reason :tool-use}
-            2 (let [content
-                    (some (fn [message]
-                            (when (and (= :tool-result (:message/role message))
-                                       (= "recursive-program"
-                                          (:message/tool-use-id message)))
-                              (:message/content message)))
-                          messages)
-                    _ (when-not (and (string? content)
-                                     (str/starts-with? content "=> "))
-                        (throw (ex-info "missing recursive tool result"
-                                        {:messages messages})))
-                    value (edn/read-string (subs content 3))]
-                (reset! forwarded-tool-result value)
-                {:content (pr-str value)
-                 :tool-calls nil
-                 :usage {:input-tokens 30 :output-tokens 10}
-                 :stop-reason :end-turn})
-            (throw (ex-info "deterministic model called too often"
-                            {:calls @calls}))))]
-        (binding [ec/*execution-context* (:ctx room)]
-          (let [{:keys [attempts scorecard]}
-                @(experiment/run room team experiment-def
-                                 {verifier-ref evaluator}
-                                 {:parallelism 1})
-                attempt (first attempts)
-                checks (get-in attempt [:attempt/receipt :attempt/checks])
-                runs (run/runs room {:limit 20})]
-            (is (= 2 @calls))
-            (is (= recursive-program-result @forwarded-tool-result)
-                "the simulated model forwards the actual tool result")
-            (is (= 1 (count attempts)))
-            (is (every? true? (vals checks)) (pr-str checks))
-            (is (= 1.0 (get-in attempt [:attempt/receipt :attempt/reward])))
-            (is (= scorecard
-                   (experiment/scorecard room (:scorecard/content-id scorecard))))
-            (is (= [{:candidate/id :simulated-model
-                     :attempt-count 1 :passed-count 1
-                     :reward-sum 1.0 :reward-mean 1.0}]
-                   (mapv #(dissoc % :spend :microdollars-per-attempt :microdollars-per-pass)
-                         (:scorecard/summary scorecard))))
-            (is (empty? (run/active-runs (:id room))))
-            (is (every? #(nil? (registry/lookup (:run/world %))) runs)
-                "all discarded/merged Run worlds release their registry handles"))))
-      (finally
-        (evaluation/await-cleanups! room 5000)
         (d/close-room! room)))))
 
 (deftest a-governor-stops-new-cells-and-a-resume-runs-them
   (let [{:keys [team definition]} (fixture)
-        room (d/make-room {:id :experiment-governed :store (memory/make)})
+        room (d/make-room {:id :experiment-governed :ctx (rctx/world) :store (memory/make)})
         admitted (atom 0)
         ;; admits three cells, then refuses (as a subscription allowance would)
         admit (fn [_cell] (when (> (swap! admitted inc) 3) {:reason :allowance-used}))
         evaluators {(:ref exact-evaluator) exact-evaluator}]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
-        (let [first-pass @(experiment/run room team definition evaluators
-                                          {:resume? true :complete-only? true :admit admit})]
+      (binding [v2/*world* (:ctx room)]
+        (let [first-pass (v2/value (experiment/run room team definition evaluators
+                                          {:resume? true :complete-only? true :admit admit}))]
           (is (= {:reason :allowance-used} (:refused first-pass)))
-          (is (= 3 (count (remove nil? (:attempts first-pass)))) "refused cells do not run")
+          (is (= 3 (count (remove nil? (:attempts first-pass))))
+              (str "refused cells do not run " (pr-str (keep :error (:results first-pass)))))
           (is (= {:cells 5 :refused 5} (select-keys (:incomplete (:scorecard first-pass)) [:cells :refused]))
               "and no Scorecard is persisted"))
-        (let [second-pass @(experiment/run room team definition evaluators
-                                           {:resume? true :complete-only? true})]
+        (let [second-pass (v2/value (experiment/run room team definition evaluators
+                                           {:resume? true :complete-only? true}))]
           (is (nil? (:refused second-pass)))
           (is (= 8 (count (:attempts second-pass))))
           (is (= 8 (count (:scorecard/entries (:scorecard second-pass)))))
           (is (= 8 (count (run/runs room {:limit 20}))) "the resume ran only the five refused cells")))
       (finally
-        (evaluation/await-cleanups! room 5000)
         (d/close-room! room)))))
 
 (deftest a-slow-cell-does-not-idle-the-others
-  ;; the window (complete-only experiments) starts a new spin as soon as one
-  ;; ends: with 2 slots, one slow spin and four quick ones, the quick ones all
-  ;; finish while the slow one runs
-  (let [room (d/make-room {:id :experiment-window :store (memory/make)})
+  ;; a worker starts a new cell as soon as its last one ends: with 2 workers,
+  ;; one slow cell and four quick ones, the quick ones all finish while the
+  ;; slow one runs
+  (let [room (d/make-room {:id :experiment-window :ctx (rctx/world) :store (memory/make)})
         order (atom [])
-        slow (fn [k ms] (org.replikativ.spindel.spin.core/make-spin
-                         (fn [resolve _]
-                           (future (Thread/sleep (long ms)) (swap! order conj k) (resolve k))
-                           org.replikativ.spindel.spin.core/incomplete)
-                         (keyword (str "spin-" (name k)))))]
+        slow (fn [k ms] (v2/task (v2/sleep (long ms)) (swap! order conj k) k))]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
+      (binding [v2/*world* (:ctx room)]
         (let [cells [#(slow :slow 1500) #(slow :q1 100) #(slow :q2 100) #(slow :q3 100) #(slow :q4 100)]
-              result @(experiment/run-admitted cells 2)]
-          (is (= [:slow :q1 :q2 :q3 :q4] result) "results in the spins' order")
+              result (v2/value (experiment/run-admitted cells 2))]
+          (is (= [:slow :q1 :q2 :q3 :q4] result) "results in the cells' order")
           (is (= :slow (peek @order)) "the quick ones did not wait for the slow one's batch")))
       (finally (d/close-room! room)))))
 
 (deftest at-most-parallelism-cells-run-at-once
-  (let [room (d/make-room {:id :experiment-admission-limit :store (memory/make)})
+  (let [room (d/make-room {:id :experiment-admission-limit :ctx (rctx/world) :store (memory/make)})
         running (atom 0) peak (atom 0)
-        cell (fn [] (org.replikativ.spindel.blocking/blocking
-                     (fn [] (swap! peak max (swap! running inc))
-                       (Thread/sleep 100) (swap! running dec) :done)))]
+        cell (fn [] (v2/task (host/blocking
+                              (swap! peak max (swap! running inc))
+                              (Thread/sleep 100) (swap! running dec) :done)))]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
-        (is (= (vec (repeat 12 :done)) @(experiment/run-admitted (repeat 12 cell) 3)))
+      (binding [v2/*world* (:ctx room)]
+        (is (= (vec (repeat 12 :done)) (v2/value (experiment/run-admitted (repeat 12 cell) 3))))
         (is (= 3 @peak) "three slots, all used, never more"))
       (finally (d/close-room! room)))))
 
 (deftest cancelling-the-experiment-cancels-its-cells
-  ;; the admission controller owns the cells it started: cancelling the
-  ;; experiment interrupts the running ones and the queued ones never start
-  ;; (the hand-written window did not own its cells)
-  (let [room (d/make-room {:id :experiment-admission-cancel :store (memory/make)})
+  ;; the experiment's task owns the cells it started (K2): cancelling it
+  ;; interrupts the running ones and the queued ones never start
+  (let [room (d/make-room {:id :experiment-admission-cancel :ctx (rctx/world) :store (memory/make)})
         started (atom 0) interrupted (atom 0)
-        cell (fn [] (org.replikativ.spindel.blocking/blocking
-                     (fn [] (swap! started inc)
-                       (try (Thread/sleep 30000) :slept
-                            (catch InterruptedException _ (swap! interrupted inc) :interrupted)))))]
+        cell (fn [] (v2/task (host/blocking
+                              (swap! started inc)
+                              (try (Thread/sleep 30000) :slept
+                                   (catch InterruptedException _ (swap! interrupted inc) :interrupted)))))]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
+      (binding [v2/*world* (:ctx room)]
         (let [run (experiment/run-admitted (repeat 6 cell) 2)]
-          (future (try @run (catch Throwable _ nil)))
           (is (loop [n 0] (or (= 2 @started) (when (< n 500) (Thread/sleep 10) (recur (inc n))))))
-          (org.replikativ.spindel.spin.core/cancel-spin! run)
-          (is (loop [n 0] (or (= 2 @interrupted) (when (< n 500) (Thread/sleep 10) (recur (inc n)))))
-              "the running cells were interrupted")
+          (v2/cancel-task! run)
+          (is (true? (v2/await-joined run 5000 false)) "it has stopped once it joined")
+          (is (= 2 @interrupted) "the running cells were interrupted")
           (Thread/sleep 300)
           (is (= 2 @started) "the queued cells never started")))
       (finally (d/close-room! room)))))

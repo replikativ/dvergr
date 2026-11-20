@@ -31,6 +31,7 @@
             [clojure.string :as str]
             [dvergr.authority :as authority]
             [malli.core :as m]
+            [dvergr.substrate.systems :as systems]
             [org.replikativ.spindel.v2.core :as v2])
   (:import [java.security MessageDigest]))
 
@@ -632,9 +633,10 @@
   (v2/update-in-world! w world-path #(compose % specs)))
 
 (defn world-handlers
-  "The handler configuration of world `w`."
+  "The handler configuration of world `w` (of a closed room's world: as it
+   was at its close, `dvergr.substrate.systems/get-in-world`)."
   [w]
-  (v2/get-in-world w world-path))
+  (systems/get-in-world w world-path))
 
 (defn set-world-recording!
   "Name `id` as the recording of world `w`, for host code that reads what the

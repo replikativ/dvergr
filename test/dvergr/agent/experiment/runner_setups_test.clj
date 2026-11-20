@@ -9,7 +9,8 @@
             [dvergr.discourse :as discourse]
             [dvergr.room.store.memory :as memory]
             [org.replikativ.spindel.blocking]
-            [org.replikativ.spindel.engine.core :as ec]))
+            [org.replikativ.spindel.v2.core :as v2]
+            [dvergr.runtime.ctx :as rctx]))
 
 (defn- setup [id prepare]
   (evaluation/make-world-setup {:id id :basis {:fixture id} :prepare prepare}))
@@ -83,13 +84,13 @@
                     {:id :runner-setups/paired
                      :dataset (experiment/make-dataset {:id :runner-setups/cases :environments environments})
                      :candidates [(roster/agent team :candidate)]})
-        room (discourse/make-room {:id :runner-setups/integration :store (memory/make)})
+        room (discourse/make-room {:id :runner-setups/integration :ctx (rctx/world) :store (memory/make)})
         options {:team team :experiment definition
                  :capabilities {:evaluator evaluator :world-setups {(:ref a) a (:ref b) b}}}]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
-        (let [first-run @(runner/run-in room options)
-              resumed @(runner/run-in room options)]
+      (binding [v2/*world* (:ctx room)]
+        (let [first-run (v2/value (runner/run-in room options))
+              resumed (v2/value (runner/run-in room options))]
           (is (= {:a 1 :b 1} (frequencies @prepared)))
           (is (= 2 (count (:attempts first-run))))
           (is (= 2 (count (:scorecard/entries (:scorecard first-run)))))
@@ -98,5 +99,4 @@
                  (set (map :attempt/id (:attempts resumed)))))
           (is (= 2 (count (run/runs room {:limit 10}))))))
       (finally
-        (evaluation/await-cleanups! room 5000)
         (discourse/close-room! room)))))

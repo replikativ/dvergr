@@ -19,6 +19,7 @@
             [dvergr.agent.environment :as environment]
             [dvergr.agent.evaluation :as evaluation]
             [dvergr.agent.evaluators :as evaluators]
+            [dvergr.discourse :as d]
             [dvergr.agent.experiment :as experiment]
             [dvergr.agent.roster :as roster]
             [dvergr.agent.program :as program]
@@ -344,8 +345,8 @@
 (defn start
   "Start `task` `attempts` times for each of `models` on forks of `room`.
    Returns `{:task t :finish f}`: `t` is a task yielding the evaluations (a
-   child of the caller's run in a body; on the host a root task of `room`'s
-   world, `v2/value` it or `cancel-task!` it), `(f evaluations)` the rows
+   child of the caller's run in a body; on the host a task in `room`'s
+   runtime, `v2/value` it or `cancel-task!` it), `(f evaluations)` the rows
    `attempt!` returns (host). Validates before starting anything.
 
    The evaluations run in `room`'s world: their Runs' results are sources
@@ -371,10 +372,11 @@
         evaluator (or (:evaluator opts) completion-evaluator)
         env (environment-def task opts)
         order (vec (for [id ids _ (range n)] id))]
-    {:task (binding [v2/*world* (:ctx room)]
-             (experiment/run-batches
-              (mapv (fn [id] #(evaluation/evaluate room team id env evaluator
-                                                   (select-keys opts [:parent-run :hold?])))
+    {:task (d/owned-task
+            room
+            #(experiment/run-batches
+              (mapv (fn [id] (fn [] (evaluation/evaluate room team id env evaluator
+                                                         (select-keys opts [:parent-run :hold?]))))
                     order)
               (max 1 (or (:parallelism opts) 4))))
      :finish (fn [results]

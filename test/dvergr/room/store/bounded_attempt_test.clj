@@ -14,16 +14,16 @@
             [dvergr.room.store :as store]
             [dvergr.room.store.datahike :as native]
             [konserve.core :as k]
-            [org.replikativ.spindel.engine.core :as ec]))
+            [org.replikativ.spindel.v2.core :as v2]
+            [dvergr.runtime.ctx :as rctx]))
 
 (defn- with-certified [f]
   (let [cfg {:store {:backend :memory :id (random-uuid)} :keep-history? false
              :schema-flexibility :write :max-string-length 0 :max-bytes-length 0}]
     (dh/create-database cfg)
     (let [conn (dh/connect cfg) st (native/make conn)
-          room (discourse/make-room {:id (keyword (str "bounded-attempt-" (random-uuid))) :store st})
+          room (discourse/make-room {:id (keyword (str "bounded-attempt-" (random-uuid))) :ctx (rctx/world) :store st})
           source-message (discourse/message :test :_room-log "Frozen source evidence" nil {:role :system})
-          group (evaluation/cleanup-group)
           team (roster/make-agent (roster/make-roster) {:id :candidate :program {:kind :echo}})
           env (environment/make-environment
                {:id :bounded/exact :task {:answer 42}
@@ -40,18 +40,16 @@
                       :verify (fn [_ evidence]
                                 {:checks {:exact? (= {:answer 42} (:result evidence))} :reward 1.0})})]
       (try
-        (binding [ec/*execution-context* (:ctx room)]
+        (binding [v2/*world* (:ctx room)]
           (store/-store-message! st (:id room) source-message)
-          (let [result @(evaluation/evaluate room team :candidate env evaluator {:cleanup-group group})
+          (let [result (v2/value (evaluation/evaluate room team :candidate env evaluator))
                 id (:run/id result)]
-            (is (true? (evaluation/await-cleanups-for! room group 30000)))
             (is (= :discarded (:run/settlement-status (run/run room id))))
             (is (nil? (registry/lookup (get-in result [:run/result :run/world]))))
             (f {:conn conn :store st :room room :id id :value (:attempt result)
                 :message (:id source-message)})))
         (finally
-          (try (evaluation/await-cleanups-for! room group 30000)
-               (finally (discourse/close-room! room)))
+          (discourse/close-room! room)
           (dh/release conn)
           (dh/delete-database cfg))))))
 

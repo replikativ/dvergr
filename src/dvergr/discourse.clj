@@ -340,6 +340,15 @@
   [room f]
   (room-scope/spawn! (:ctx room) (runtime-owner room) f))
 
+(defn owned-task
+  "Run `f` — a function that creates a task and returns its handle — as a
+   child of the caller's run inside a body, or in `room`'s runtime on the
+   host (`spawn-in!`). Work dvergr starts is never a root task of a room's
+   world: every fork of that world (a Run world, a `:ctx` fork) would
+   inherit it and run it again (F9)."
+  [room f]
+  (if (v2/active-run) (f) (spawn-in! room f)))
+
 (defn- bus-with-peer-relay
   "Build a bus that mirrors every message to the daemon-wide peer-bus
    (when one is registered). Falls back to a plain bus if not — keeps
@@ -1365,6 +1374,12 @@
                (try
                  (let [{:keys [token admitted-run-ids]} (begin-room-close! room)
                        _ (vreset! token* token)
+                       ;; the admitted Runs are asked to stop first: a Run
+                       ;; whose world is one of the `:ctx` forks closed below
+                       ;; reads :cancel-requested, not :abandoned (step 4)
+                       _ (doseq [run-id admitted-run-ids]
+                           (try (agent-run/cancel-room-run! (:id room) run-id)
+                                (catch Throwable _ nil)))
                        remaining #(max 0 (quot (- deadline (System/nanoTime)) 1000000))
                        ;; the forks in the room's world close first; a stuck
                        ;; one is closed again once the room's world joined
@@ -1747,6 +1762,10 @@
                        (tel/log! {:level :warn :id ::fork-wallet-not-returned
                                   :data {:room (:id fork) :error (ex-message t)}}
                                  "A fork's wallet could not be returned at stop; boot cleanup returns it")))
+                ;; its record left the process (boot cleanup owns it now):
+                ;; the closed fork room leaves the registry with its daemon
+                (when (get abandoned (:id (root-of fork)))
+                  (rreg/unregister! (:id fork)))
                 acc))))
       {:abandoned [] :not-abandoned [] :stuck {}}
       ;; children before their parents

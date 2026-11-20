@@ -9,6 +9,7 @@
             [dvergr.agent.evaluation :as evaluation]
             [dvergr.agent.program :as program]
             [dvergr.agent.run :as run]
+            [dvergr.discourse :as d]
             [dvergr.jobs :as jobs]
             [dvergr.resource :as resource]
             [org.replikativ.spindel.v2.core :as v2]))
@@ -109,5 +110,4 @@
                                   #(run/cancel-room-run! (:id control-room) id)))
      (if (:return-receipt? host-options)
        {:job id :owner-run parent :invocation (:observation-ref host-options)}
-       (binding [v2/*world* (or (v2/current-world) ctx)]
-         (v2/task (assoc (v2/await done) :job id)))))))
+       (d/owned-task work-room #(v2/task (assoc (v2/await done) :job id)))))))

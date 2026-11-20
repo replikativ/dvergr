@@ -15,6 +15,7 @@
             [dvergr.sandbox.extensions :as extensions]
             [dvergr.artifact :as artifact]
             [dvergr.agent.attempt :as attempt]
+            [dvergr.discourse :as d]
             [dvergr.agent.program :as program]
             [dvergr.agent.run :as run]
             [dvergr.agent.roster :as roster]
@@ -838,8 +839,9 @@
 
 (defn evaluate
   "Return a task which evaluates one AgentDef in one EnvironmentDef: created
-   in the caller's run (a body), or as a root task of `v2/*world*` (the host),
-   which is the world the Run's handle belongs to.
+   in the caller's run (a body), or in the runtime of `:world-parent` (default
+   `room`) on the host (`d/owned-task`); its world is the one the Run's handle
+   belongs to.
 
    The Run is the causal execution identity and its ordinary RunWorld is the
    isolated scenario. Environment `:world` may specify `:isolation`,
@@ -881,9 +883,13 @@
      (let [;; the evaluation's process-local claim record: who holds the Run's
            ;; world (admission, the Run, the scorer, a cancellation)
            state (atom {:phase :admitting})
-           w (v2/current-world)
+           ;; the world-parent's runtime owns it on the host (F9)
+           owner-room (or world-parent room)
+           w (if (v2/active-run) (v2/current-world) (:ctx owner-room))
            task
-           (v2/task
+           (d/owned-task
+            owner-room
+            (fn [] (v2/task
             (let [started-at (System/currentTimeMillis)
                   started-nanos (System/nanoTime)
                   deadline-nanos (+ started-nanos (* 1000000 timeout-ms))
@@ -1008,6 +1014,6 @@
                           :handle handle :timeout? timeout?
                           :setup-evidence setup-evidence :captured captured :world-sink world-sink
                           :started-at started-at :started-nanos started-nanos :metrics metrics
-                          :settlement settlement :hold? hold? :state state}))))]
+                          :settlement settlement :hold? hold? :state state}))))))]
        (host/after-join! task #(settle-abandoned! w state))
        task))))

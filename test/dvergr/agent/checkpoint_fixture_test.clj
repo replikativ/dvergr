@@ -11,7 +11,9 @@
             [geschichte.bytes :as bytes]
             [geschichte.repo :as repo]
             [muschel.fs :as fs]
-            [org.replikativ.spindel.world.scope :as scope]))
+            [dvergr.agent.checkpoint-prediction-lifetime-test :as lifetime]
+            [dvergr.substrate.systems :as systems]
+            [org.replikativ.spindel.v2.core :as v2]))
 
 (defn- failure [f]
   (try (f) nil (catch clojure.lang.ExceptionInfo e e)))
@@ -25,9 +27,9 @@
        (try
          (let [result
                (evaluation/with-checkpoint-fixture!
-                 room room nil selected
+                 room room selected
                  (fn []
-                   (let [child (:conn (workspace/current-workspace))]
+                   (let [child (:conn (workspace/current-workspace v2/*world*))]
                      (repo/write! child "case.md" (bytes/utf8 "CASE-ONLY"))
                      (repo/stage-all! child)
                      (repo/commit! child {:message "Build selected case"})
@@ -38,23 +40,22 @@
                       :observed (bytes/decode-utf8 (repo/read child "case.md"))})))]
            (is (= "CASE-ONLY" (:observed result)))
            (is (= branches (db/branches conn)))
-           (is (false? (boolean (fs/exists? (workspace/filesystem) "/case.md"))))
+           (is (false? (boolean (fs/exists? (workspace/filesystem (workspace/current-workspace (:ctx room))) "/case.md"))))
            (is (contains? (roots/roots (:store @conn) {:sync? true}) root))
            (let [snapshot (db/commit-as-db (:store @conn) (:commit result))]
              (is (= "CASE-ONLY" (bytes/decode-utf8 (repo/read (atom snapshot) "case.md")))))
-           (is (empty? (run/runs room)))
-           (is (true? (evaluation/await-cleanups! room 3000))))
+           (is (empty? (run/runs room))))
          (finally (roots/release! @conn root {:sync? true})))))))
 
-(deftest fixture-failure-uses-the-existing-native-recovery-owner
-  (@#'fixture/with-room-workspace
+(deftest fixture-failure-holds-its-world-for-recovery
+  (#'lifetime/with-failing-cleanup-workspace
    (fn [room conn]
      (@#'fixture/commit! conn "C0")
      (let [selected (@#'prediction/checkpoint conn) branches (db/branches conn)
-           cleanup-error (ex-info "Test cleanup refusal" {:private/owner (atom conn)})
-           error (with-redefs [scope/discard! (fn [_] (fn [_ reject] (reject cleanup-error)))]
-                   (failure #(evaluation/with-checkpoint-fixture!
-                               room room nil selected (fn [] (atom :not-portable)))))
+           _ (reset! @#'lifetime/cleanup-refusal (ex-info "Test cleanup refusal" {:private/owner (atom conn)}))
+           error (failure #(evaluation/with-checkpoint-fixture!
+                             room room selected
+                             (fn [] (systems/system v2/*world* "workspace") (atom :not-portable))))
            token (:cleanup/token (ex-data error))]
        (try
          (is (= ::evaluation/checkpoint-fixture-cleanup-required (:type (ex-data error))))
@@ -62,9 +63,10 @@
          (is (roster/data-value? (ex-data error)))
          (is (nil? (ex-cause error)))
          (is (= (inc (count branches)) (count (db/branches conn))))
+         (reset! @#'lifetime/cleanup-refusal nil)
          (is (true? (evaluation/recover-native-cleanup! room token)))
          (is (= branches (db/branches conn)))
-         (is (true? (evaluation/await-cleanups! room 3000)))
          (finally
+           (reset! @#'lifetime/cleanup-refusal nil)
            (when (and token (not= branches (db/branches conn)))
              (evaluation/recover-native-cleanup! room token))))))))

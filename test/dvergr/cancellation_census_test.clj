@@ -5,14 +5,19 @@
    the right status; `:cancelled` is read only after the work joined (R2).
 
    Turns use a SCI-free working context (the sandbox on v2 is port step 6).
-   Evaluations are not in the burst: they run in `:ctx` forks (step 5)."
+   A second burst cancels evaluations (port step 5d): their Runs run in
+   `:ctx` fork rooms, and none of those worlds outlives the burst."
   (:require [clojure.test :refer [deftest is testing]]
+            [dvergr.agent.environment :as environment]
+            [dvergr.agent.evaluation :as evaluation]
+            [dvergr.agent.roster :as roster]
             [dvergr.agent.room-context :as room-context]
             [dvergr.agent.run :as run]
             [dvergr.chat.context :as cc]
             [dvergr.discourse :as d]
             [dvergr.discourse.llm :as llm]
             [dvergr.jobs :as jobs]
+            [dvergr.room.registry :as registry]
             [dvergr.room.store.memory :as memory]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.runtime.host :as host]
@@ -93,3 +98,81 @@
                      (into {} (for [r rooms run (run/runs r {:limit 100})]
                                 [(:run/id run) [(:run/status run) (:run/reason run)]])))))))
         (finally (run/unwatch-runs! watch-key))))))
+
+(deftest a-burst-of-cancelled-evaluations-leaves-nothing-live
+  ;; Evaluations whose Runs are blocked in host work (a protocol), stopped
+  ;; four ways: the evaluation's own cancel (it owns its Run), the Run's
+  ;; cancel, the Run's deadline, and the room's close.
+  (let [running (atom #{})
+        run-ids (atom {})
+        early (atom [])
+        watch-key (Object.)
+        n 2
+        started (CountDownLatch. (* n 4))
+        protocol (evaluation/make-protocol
+                  {:id :census/blocked
+                   :run (fn [{id :run/id room :control-room task :task}]
+                          (swap! run-ids assoc [(:id room) task] id)
+                          (swap! running conj id)
+                          (.countDown started)
+                          (try (Thread/sleep 60000) {:done true}
+                               (finally (Thread/sleep 20) (swap! running disj id))))})
+        evaluator (evaluation/make-evaluator
+                   {:id :census/check :observe (fn [{:keys [default]}] default)
+                    :verify (fn [_ _] {:checks {:ok? true} :reward 1.0})})
+        env (fn [task timeout-ms]
+              (environment/make-environment
+               {:id :census/env :task task :verifier {:id :census/check :version 1}
+                :limits {:timeout-ms timeout-ms}
+                :world {:isolation :ctx :settlement :discard
+                        :protocol (evaluation/protocol-ref protocol)}}))
+        team (roster/make-agent (roster/make-roster) {:id :candidate :program {:kind :echo}})
+        settled (fn [t] (try (v2/value t wait-ms ::timeout) (catch Throwable e e)))]
+    (run/watch-runs! watch-key (fn [{:keys [type run]}]
+                                 (when (and (= :run/finished type) (contains? @running (:run/id run)))
+                                   (swap! early conj (:run/id run)))))
+    (try
+      (let [rooms (vec (for [_ (range n)]
+                         (d/make-room {:id (keyword (str "eval-census-" (random-uuid)))
+                                       :ctx (rctx/world) :store (memory/make)})))
+            evaluate (fn [room task timeout-ms]
+                       (binding [v2/*world* (:ctx room)]
+                         (evaluation/evaluate room team :candidate (env task timeout-ms) evaluator
+                                              {:protocol protocol})))
+            by-room (mapv (fn [r]
+                            (binding [v2/*world* (:ctx r)] (registry/register! r))
+                            {:room r
+                             :by-evaluation (evaluate r :by-evaluation 60000)
+                             :by-run (evaluate r :by-run 60000)
+                             :by-deadline (evaluate r :by-deadline 4000)
+                             :by-close (evaluate r :by-close 60000)})
+                          rooms)
+            run-of (fn [r task] (get @run-ids [(:id r) task]))]
+        ;; a cold JVM forks eight Run worlds and loads the evaluation path
+        (is (.await started 60000 TimeUnit/MILLISECONDS) "every evaluation's Run has host work in flight")
+        (testing "cancel an evaluation, cancel a Run, let one time out"
+          (doseq [{:keys [room by-evaluation by-run by-deadline]} by-room]
+            (v2/cancel-task! by-evaluation)
+            (is (true? (v2/await-joined by-evaluation wait-ms false)))
+            (run/cancel-run! (run-of room :by-run))
+            (is (map? (settled by-run)) "an evaluation certifies its cancelled Run")
+            (is (map? (settled by-deadline)) "and its timed-out Run")))
+        (testing "the rooms close; their close cancels the rest"
+          (is (every? nil? (mapv #(d/close-room! % {:deadline-ms wait-ms}) rooms)))
+          (doseq [{:keys [by-close]} by-room]
+            (is (true? (v2/await-joined by-close wait-ms false)))))
+        (testing "nothing is live"
+          (is (empty? @running) "every Run's host work exited")
+          (is (every? #(empty? (run/active-runs (:id %))) rooms))
+          (is (empty? @early) "R2: no Run read terminal while its work ran"))
+        (testing "every Run is terminal with the right status, and its world is gone"
+          (doseq [{:keys [room]} by-room
+                  :let [status #(let [r (run/run room (run-of room %))] [(:run/status r) (:run/reason r)])]]
+            (is (= {:by-evaluation [:cancelled :cancel-requested]
+                    :by-run [:cancelled :cancel-requested]
+                    :by-deadline [:cancelled :deadline]
+                    :by-close [:cancelled :cancel-requested]}
+                   (into {} (map (juxt identity status)) [:by-evaluation :by-run :by-deadline :by-close])))
+            (is (every? #(nil? (registry/lookup (:run/world %))) (run/runs room {:limit 100}))
+                "no Run world of the room's lineage is left registered"))))
+      (finally (run/unwatch-runs! watch-key)))))

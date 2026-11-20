@@ -9,9 +9,9 @@
             [dvergr.discourse :as d]
             [dvergr.effects :as effects]
             [dvergr.room.store.memory :as memory]
-            [org.replikativ.spindel.core :as sp]
-            [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.spin.sync :as sync]))
+            [dvergr.runtime.host :as host]
+            [org.replikativ.spindel.v2.core :as v2]
+            [dvergr.runtime.ctx :as rctx]))
 
 (def ^:private team
   (roster/make-agent (roster/make-roster) {:id :candidate :program {:kind :echo}}))
@@ -26,16 +26,13 @@
                :reward (if (:completed? evidence) 1.0 0.0)})}))
 
 (defn- run! [room definition]
-  (let [done (promise)]
-    (binding [ec/*execution-context* (:ctx room)]
-      (sync/spawn! (evaluation/evaluate room team :candidate definition evaluator)
-                   {:on-success #(deliver done {:ok %}) :on-error #(deliver done {:error %})}))
-    (let [r (deref done 15000 ::timeout)]
-      (when (= ::timeout r) (throw (ex-info "Test timed out" {})))
-      (if-let [e (:error r)] (throw e) (:ok r)))))
+  (let [r (binding [v2/*world* (:ctx room)]
+            (v2/value (evaluation/evaluate room team :candidate definition evaluator) 15000 ::timeout))]
+    (when (= ::timeout r) (throw (ex-info "Test timed out" {})))
+    r))
 
 (deftest the-environment-configures-the-attempts-world
-  (let [room (d/make-room {:id :evaluation-effects :store (memory/make)})
+  (let [room (d/make-room {:id :evaluation-effects :ctx (rctx/world) :store (memory/make)})
         seen (atom nil)
         original @#'program/execute-program
         definition (environment/make-environment
@@ -47,8 +44,9 @@
     (with-redefs-fn
       {#'program/execute-program
        (fn [& args]
-         (sp/spin
-          (let [world (:ctx (second args))
+         (v2/task
+          (host/blocking
+           (let [world (:ctx (second args))
                 specs (effects/world-handlers world)
                 ;; what a sandbox in this world would perform under
                 boundary (effects/boundary-resolver nil nil {:world #(effects/world-handlers world)
@@ -58,8 +56,8 @@
                                                         (constantly "a"))
                                       (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))
                           :read (effects/perform! boundary {:effect :fs/read :resource {:path "a"}}
-                                                  (constantly "content"))}))
-          (sp/await (apply original args))))}
+                                                  (constantly "content"))})))
+          (v2/await (apply original args))))}
       (fn []
         (let [result (run! room definition)]
           (testing "the Attempt ran in a world with the environment's handlers"
@@ -78,7 +76,7 @@
               (is (= 2 (:count fx)) (pr-str fx))
               (is (= 0 (:once fx)) "a write and a read may both be redone")))))))
   (testing "an unsupported configuration is refused up front"
-    (let [room (d/make-room {:id :evaluation-effects-bad :store (memory/make)})]
+    (let [room (d/make-room {:id :evaluation-effects-bad :ctx (rctx/world) :store (memory/make)})]
       (is (thrown-with-msg? Exception #"not a supported handler configuration"
                             (run! room (environment/make-environment
                                         {:id :test/effects :task :work

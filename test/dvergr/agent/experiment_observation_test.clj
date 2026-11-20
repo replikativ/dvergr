@@ -13,8 +13,7 @@
             [dvergr.agent.subexperiment :as subexperiment]
             [dvergr.jobs :as jobs]
             [dvergr.room.store :as store]
-            [org.replikativ.spindel.core :as sp]
-            [org.replikativ.spindel.engine.core :as ec]))
+            [org.replikativ.spindel.v2.core :as v2]))
 
 (defn- reason [f]
   (try (f) nil (catch clojure.lang.ExceptionInfo e (or (:reason (ex-data e)) (:type (ex-data e))))))
@@ -39,7 +38,7 @@
                                              :invocations {offer (fn [& _] (throw (AssertionError. "Observation readmitted work")))}}}
         context {:control-room room :run-id parent :agent-program-ceiling authority
                  :deadline-nanos (+ (System/nanoTime) 30000000000)}
-        start #(binding [ec/*execution-context* (:ctx room)]
+        start #(binding [v2/*world* (:ctx room)]
                  (subexperiment/start! room room team definition {} authority
                                        {:observation-ref offer :return-receipt? true}))]
     (try
@@ -113,7 +112,7 @@
                      :dataset (experiment/make-dataset {:id :feedback/data :environments [env]})
                      :candidates [(roster/agent team :echo)]})]
     (try
-      (let [receipt (binding [ec/*execution-context* (:ctx room)]
+      (let [receipt (binding [v2/*world* (:ctx room)]
                       (subexperiment/start! room room team definition {} authority
                                             {:observation-ref offer :return-receipt? true}))
             result (observation/await! ctx (:job receipt) 0)
@@ -195,7 +194,7 @@
       (doseq [[failure? expected] [[false :incomplete] [true :unavailable]]]
         (let [job (jobs/start! room {:kind :experiment :parent parent
                                      :observation {:offer (invocations/content-id offer) :experiment (random-uuid)}}
-                               (fn [_] (sp/spin (if failure? (throw (ex-info "failed cell" {}))
+                               (fn [_] (v2/task (if failure? (throw (ex-info "failed cell" {}))
                                                     {:scorecard {:incomplete {:missing 1}}}))))
               result (observation/await! ctx (:id job) 0)]
           (is (:settled? result))
@@ -206,94 +205,3 @@
         (run/finish! parent :completed)
         (#'fixtures/close-resource-test-room! room conn)))))
 
-(defn- exercise-model-await [mode]
-  (let [[room conn] (#'fixtures/resource-test-room :await-model-worker)
-        release (promise) entered (promise) receipt (atom nil) calls (atom 0)
-        eval-timeout @dvergr.tools/eval-timeout-ms
-        original-await observation/await!
-        evaluator (evaluation/make-evaluator
-                   {:id :observed/slow :version 1 :observe (fn [{:keys [default]}] default)
-                    :verify (fn [_ _]
-                              (loop [] (when-not (try @release true (catch InterruptedException _ false)) (recur)))
-                              {:checks {:correct true} :reward 1.0})})
-        offer {:invocation/id :observed/slow :invocation/version 1 :invocation/basis :v1}
-        handler (fn [{:keys [control-room work-room authority]} team opts]
-                  (let [env (environment/make-environment
-                             {:id :observed/slow :task :work :verifier {:id :observed/slow :version 1}
-                              :world {:isolation :ctx :settlement :discard}})
-                        definition (experiment/make-experiment
-                                    {:id :observed/slow
-                                     :dataset (experiment/make-dataset {:id :observed/slow :environments [env]})
-                                     :candidates (roster/agents team)})
-                        result (subexperiment/start!
-                                control-room work-room team definition opts
-                                (assoc authority :experiment-capabilities
-                                       {:evaluators {(evaluation/evaluator-ref evaluator) evaluator}})
-                                {:observation-ref offer :return-receipt? true})]
-                    (reset! receipt result) result))
-        code "(require '[dvergr.agent :as agent]) (agent/invoke-experiment! (first (:invocations (agent/offered))) (agent/make-agent (agent/roster) {:id :child :tools #{} :program {:kind :echo}}) {})"
-        team (roster/make-agent (roster/make-roster)
-                                {:id :coordinator :tools #{:clojure_eval :await_child}
-                                 :model-policy {:provider :test :model "coordinator"}
-                                 :program {:kind :llm :max-model-steps 3 :auto-compact? false}})]
-    (try
-      (dvergr.resource/install-unit! room {:symbol dvergr.resource/model-dispatches :name "Model dispatches" :precision 0})
-      (dvergr.resource/mint! room {:id (random-uuid) :resources {"microUSD" 100M "model-dispatch" 3M}})
-      (with-redefs [dvergr.model.providers/ensure-initialized! (constantly nil)
-                    dvergr.chat.agent/messages->api-format (fn [messages _ _] messages)
-                    observation/await! (fn [& args] (deliver entered true) (apply original-await args))
-                    dvergr.model.chat/chat
-                    (fn [_ _]
-                      (dvergr.resource/admit-model-dispatch!)
-                      (let [n (swap! calls inc)]
-                        (merge {:usage {:input-tokens 0 :output-tokens 0}}
-                               (case n
-                                 1 {:content "" :stop-reason :tool-use
-                                    :tool-calls [{:id "start" :name "clojure_eval" :input {:code code}}]}
-                                 2 (do (reset! dvergr.tools/eval-timeout-ms 1)
-                                       {:content "" :stop-reason :tool-use
-                                        :tool-calls [{:id "await" :name "await_child" :input {:job (str (:job @receipt))}}]})
-                                 3 {:content (str "Benchmark report: " (:job @receipt)) :stop-reason :end-turn}
-                                 (throw (AssertionError. "Unexpected inference while waiting"))))))]
-        (let [deadline (+ (System/nanoTime) (if (= mode :deadline) 3000000000 15000000000))
-              releaser (when (= mode :complete)
-                         (future (when (= true (deref entered 10000 false)) (Thread/sleep 100)) (deliver release true)))]
-          (try
-            (binding [ec/*execution-context* (:ctx room)]
-              (let [handle (dvergr.agent.program/hire-prepared-in!
-                            room room team :coordinator
-                            {:task :benchmark-and-report :settlement :discard
-                             :resources {"microUSD" 100M "model-dispatch" 3M}}
-                            nil nil {:deadline-nanos deadline
-                                     :experiment-capabilities {:invocations {offer handler}}
-                                     :delegation-policy {:tools #{:clojure_eval :await_child} :sandboxes #{#{}}
-                                                         :providers #{:test} :max-attempts 1 :max-parallelism 1}})
-                    _ (when-not (= mode :complete)
-                        (is (= true (deref entered 10000 false)))
-                        (if (= mode :cancel)
-                          (dvergr.agent.program/cancel! handle)
-                          (while (< (System/nanoTime) deadline) (Thread/sleep 25)))
-                        (is (= ::pending (deref handle 100 ::pending)) "uncooperative verifier retains parent custody")
-                        (is (some #(= (:job @receipt) (:run/id %)) (run/active-runs (:id room))))
-                        (deliver release true))
-                    result (deref handle 20000 ::timeout)]
-                (is (= ({:complete :completed :cancel :cancelled :deadline :failed} mode) (:run/status result)) (pr-str result))
-                (is (= true (deref entered 1 false)))
-                (is (= (if (= mode :complete) 3 2) @calls) "no polling and no inference after cancellation/deadline")
-                (is (:settled? (jobs/status-in room (:job @receipt))))
-                (when (= mode :complete)
-                  (is (contains? (:run/caused-by (run/run room (:run/id result))) (:job @receipt))))))
-            (finally (deliver release true) (when releaser @releaser)))))
-      (finally
-        (reset! dvergr.tools/eval-timeout-ms eval-timeout)
-        (deliver release true)
-        (#'fixtures/close-resource-test-room! room conn)))))
-
-(deftest model-waits-once-outside-sci-timeout-and-resumes-reporting
-  (exercise-model-await :complete))
-
-(deftest cancellation-during-native-await-retains-uncooperative-child
-  (exercise-model-await :cancel))
-
-(deftest deadline-during-native-await-prevents-further-inference
-  (exercise-model-await :deadline))

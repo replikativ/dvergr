@@ -9,11 +9,9 @@
             [dvergr.room.registry :as registry]
             [dvergr.room.store :as store]
             [dvergr.room.store.memory :as memory]
-            [org.replikativ.spindel.core :as sp]
-            [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.engine.protocols :as rtp]
-            [org.replikativ.spindel.spin.combinators :as comb]
-            [org.replikativ.spindel.spin.sync :as sync]))
+            [dvergr.runtime.host :as host]
+            [org.replikativ.spindel.v2.core :as v2]
+            [dvergr.runtime.ctx :as rctx]))
 
 (def team
   (roster/make-agent (roster/make-roster)
@@ -36,11 +34,12 @@
            :world {:isolation :ctx :settlement :discard}
            :limits {:timeout-ms 5000 :cancel-timeout-ms 5000}} opts)))
 
-(defn- launch! [room computation]
+(defn- launch!
+  "Await the task `computation` on a host thread; a promise of {:ok v} or
+   {:error e}."
+  [_room computation]
   (let [done (promise)]
-    (binding [ec/*execution-context* (:ctx room)]
-      (sync/spawn! computation {:on-success #(deliver done {:ok %})
-                                :on-error #(deliver done {:error %})}))
+    (future (deliver done (try {:ok (v2/value computation)} (catch Throwable e {:error e}))))
     done))
 
 (defn- result! [done]
@@ -52,12 +51,12 @@
   (doseq [status [:completed :failed :cancelled]]
     (testing (name status)
       (let [room (d/make-room {:id (keyword (str "capture-" (name status)))
-                               :store (memory/make)})
+                               :ctx (rctx/world) :store (memory/make)})
             wrote (promise)
             captured (atom [])
             check (evaluator
                    (fn [{:keys [world/room run-id]}]
-                     (let [value (rtp/get-state (:ctx room) [:test :source])]
+                     (let [value (v2/get-in-world (:ctx room) [:test :source])]
                        (swap! captured conj run-id)
                        {:source value :run-id run-id})))
             original @#'program/execute-program]
@@ -65,18 +64,17 @@
           (with-redefs-fn
             {#'program/execute-program
              (fn [& args]
-               (sp/spin
-                ;; The orchestration Spin lives in the control context. Tool
-                ;; execution explicitly enters the work context, as here.
-                (binding [ec/*execution-context* (:ctx (second args))]
-                  (ec/swap-state! [:test :source] (constantly "(def answer 42)")))
+               (v2/task
+                ;; the candidate's edit lands in its work world
+                (host/blocking
+                 (v2/assoc-in-world! (:ctx (second args)) [:test :source] "(def answer 42)"))
                 (deliver wrote true)
                 (case status
                   :failed (throw (ex-info "Candidate failed after edit" {}))
-                  :cancelled (sp/await (comb/sleep 60000))
-                  :completed (sp/await (apply original args)))))}
+                  :cancelled (v2/sleep 60000)
+                  :completed (v2/await (apply original args)))))}
             (fn []
-              (let [done (binding [ec/*execution-context* (:ctx room)]
+              (let [done (binding [v2/*world* (:ctx room)]
                            (launch! room (evaluation/evaluate room team :candidate
                                                               (definition {}) check)))]
                 (is (= true (deref wrote 5000 ::timeout)))
@@ -94,28 +92,28 @@
                              first :attempt/evidence :captured)))
                   (is (= [id] @captured))
                   (is (= :discarded (get-in result [:run/result :run/settlement-status])))
-                  (binding [ec/*execution-context* (:ctx room)]
+                  (binding [v2/*world* (:ctx room)]
                     (is (nil? (registry/lookup (get-in result [:run/result :run/world])))))
-                  (is (nil? (rtp/get-state (:ctx room) [:test :source])))
+                  (is (nil? (v2/get-in-world (:ctx room) [:test :source])))
                   (is (empty? (run/active-runs (:id room))))))))
           (finally
-            (evaluation/await-cleanups! room)
             (d/close-room! room)))))))
 
 (deftest capture-runs-after-resource-cleanup-in-the-work-context
-  (let [room (d/make-room {:id :capture-cleanup :store (memory/make)})
+  (let [room (d/make-room {:id :capture-cleanup :ctx (rctx/world) :store (memory/make)})
         setup (evaluation/make-world-setup
                {:id :test/setup
-                :prepare (fn [{:keys [register-cleanup!]}]
+                :prepare (fn [{:keys [register-cleanup!] work-room :room}]
                            (register-cleanup!
-                            #(ec/swap-state! [:test :cleaned] (constantly true)))
+                            #(v2/assoc-in-world! (:ctx work-room) [:test :cleaned] true))
                            nil)})
         check (evaluator
                (fn [{:keys [world/room]}]
-                 {:cleaned? (ec/get-state [:test :cleaned])
-                  :work-context? (identical? (:ctx room) (ec/current-execution-context))}))]
+                 ;; the capture is the last cleanup: it reads the work world
+                 ;; after the setup's own cleanup ran
+                 {:cleaned? (v2/get-in-world (:ctx room) [:test :cleaned])}))]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
+      (binding [v2/*world* (:ctx room)]
         (let [result (result!
                       (launch! room
                                (evaluation/evaluate
@@ -123,18 +121,16 @@
                                 (definition {:world {:isolation :ctx :settlement :discard
                                                      :setup (evaluation/world-setup-ref setup)}})
                                 check {:world-setup setup})))]
-          (is (= {:cleaned? true :work-context? true}
-                 (get-in result [:evidence :captured])))))
+          (is (= {:cleaned? true} (get-in result [:evidence :captured])))))
       (finally
-        (evaluation/await-cleanups! room)
         (d/close-room! room)))))
 
 (deftest capture-errors-prevent-certification-but-do-not-rewrite-the-run
   (doseq [capture [(fn [_] (throw (ex-info "Cannot read artifact" {})))
                    (fn [_] (atom :not-portable))]]
-    (let [room (d/make-room {:id :capture-error :store (memory/make)})]
+    (let [room (d/make-room {:id :capture-error :ctx (rctx/world) :store (memory/make)})]
       (try
-        (binding [ec/*execution-context* (:ctx room)]
+        (binding [v2/*world* (:ctx room)]
           (let [done (launch! room (evaluation/evaluate room team :candidate
                                                         (definition {}) (evaluator capture)))
                 error (:error (deref done 15000 nil))]
@@ -146,22 +142,25 @@
               (is (nil? (registry/lookup (:run/world value)))))
             (is (empty? (store/-list-attempts (:store room) (:id room) {})))))
         (finally
-          (evaluation/await-cleanups! room)
           (d/close-room! room))))))
 
 (deftest one-evaluator-captures-parallel-attempts-independently
-  (let [room (d/make-room {:id :capture-parallel :store (memory/make)})
+  (let [room (d/make-room {:id :capture-parallel :ctx (rctx/world) :store (memory/make)})
         check (evaluator (fn [{:keys [run-id]}] {:run-id run-id}))]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
+      (binding [v2/*world* (:ctx room)]
         (let [results (result!
                        (launch! room
-                                (comb/parallel
-                                 (evaluation/evaluate room team :candidate (definition {}) check)
-                                 (evaluation/evaluate room team :candidate (definition {}) check))))]
+                                ;; owned by the room's runtime, never a root task a
+                                ;; Run world's fork would inherit (F9)
+                                (d/owned-task
+                                 room
+                                 #(v2/task
+                                   (v2/await-all
+                                    [(evaluation/evaluate room team :candidate (definition {}) check)
+                                     (evaluation/evaluate room team :candidate (definition {}) check)])))))]
           (is (= 2 (count (set (map :run/id results)))))
           (doseq [result results]
             (is (= (:run/id result) (get-in result [:evidence :captured :run-id]))))))
       (finally
-        (evaluation/await-cleanups! room)
         (d/close-room! room)))))

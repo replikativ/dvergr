@@ -33,17 +33,18 @@
                       :allowed settlement-policies})))
    (let [fork! (if retain-construction!
                  #(d/fork-room-owned! %1 %2 retain-construction!) d/fork-room)
-         ;; Port step 5d moves Run worlds onto the layer fully: the Run's
-         ;; task in the fork room's world, settle after its join. Step 7:
-         ;; `snapshots`/`checkpoints` become the fork's `:bases`, and the
-         ;; Run's independent savepoint seed.
-         _ (when (or snapshots checkpoints)
-             (throw (ex-info "Run worlds resumed from savepoints or checkpoints come with port step 7"
+         ;; Step 7: a resume's recorded `snapshots` become bases too, with
+         ;; the Run's independent savepoint seed.
+         _ (when snapshots
+             (throw (ex-info "Run worlds resumed from savepoints come with port step 7"
                              {:type ::not-ported :step 7})))
          ;; A Run world is an internal transaction, not a child
          ;; conversation: nested agents enter only through explicit
-         ;; hire/tool effects, so no participant is cloned.
-         work (fork! parent {:isolation :ctx :clone-participants? false})]
+         ;; hire/tool effects, so no participant is cloned. Its stores start
+         ;; at the host's selected `checkpoints` ({sid origin}) when given.
+         work (fork! parent (cond-> {:isolation :ctx :clone-participants? false}
+                              (seq checkpoints)
+                              (assoc :fork-opts {:bases (update-vals checkpoints #(hash-map :checkpoint %))})))]
      ;; the world knows its Run: a resource authority spends from its wallet
      (resource/register-ledger-room! record-room)
      ;; A Run owns its payer; never inherit a funded ancestor world's wallet
