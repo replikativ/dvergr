@@ -1495,6 +1495,16 @@
         work-room (:work run-world)
         rc (run-context control-room id host-options)
         dispose-world! #((if (= :deferred settlement) d/discard-deferred d/discard) work-room)
+        ;; The handle's completion lives in the hiring world and is made
+        ;; before admission: once the Run is admitted, nothing but its own end
+        ;; may touch a world a concurrent close can release (an admitted Run
+        ;; that no path ends keeps that close waiting for it).
+        completion (try (v2/deferred (or owner-world (:ctx world-parent)))
+                        (catch Throwable t
+                          (when-not parent-run
+                            (try (dispose-world!)
+                                 (catch Throwable cleanup-error (.addSuppressed t cleanup-error))))
+                          (throw t)))
         allocation-state
         (atom (if (seq resources) :not-started :not-requested))
         ;; Private Run facts are still Room messages, but never addressed to an
@@ -1570,8 +1580,7 @@
                                      :settlement-status status
                                      :settlement-reason reason}))
           (throw t))))
-    (let [completion (v2/deferred (or owner-world (:ctx world-parent)))
-          outcome (atom nil)
+    (let [outcome (atom nil)
           phase (atom :admitted)
           ctx {:control-room control-room :work-room work-room :run-world run-world
                :agent (cond-> agent protocol (assoc ::protocol protocol))

@@ -1143,6 +1143,60 @@
         (deliver release-post true)
         (d/close-room! room)))))
 
+(deftest a-trigger-posted-just-before-the-close-releases-the-world-still-ends-the-run
+  ;; The other order of the race above: the trigger post lands, then the
+  ;; close releases the room's world before the hire made the rest of its
+  ;; handle. The admitted Run must still end (here by the hire itself), or the
+  ;; close waits for it forever.
+  (let [room (test-room :program-admission-race-late)
+        team (roster/make-agent
+              (roster/make-roster)
+              {:id :slow
+               :program {:kind :scripted :delay-ms 500 :reply "too late"}})
+        entered-post (promise)
+        release-post (promise)
+        posted (promise)
+        released (promise)
+        original-post d/post!
+        original-cancel @#'d/cancel-room!]
+    (try
+      (with-redefs-fn {#'d/post! (fn [target message]
+                                   (deliver entered-post true)
+                                   @release-post
+                                   (let [r (original-post target message)]
+                                     (deliver posted true)
+                                     ;; the close releases the world now
+                                     (deref released 5000 nil)
+                                     r))
+                       ;; the close releases the world once the trigger landed
+                       #'d/cancel-room! (fn [& args]
+                                          (deref posted 5000 nil)
+                                          (try (apply original-cancel args)
+                                               (finally (deliver released true))))}
+        (fn []
+          (let [hire-future
+                (future
+                  (binding [v2/*world* (:ctx room)]
+                    (program/hire! room team :slow {:task "racing close"})))
+                _ (is (= true (deref entered-post 5000 ::timeout)))
+                admitted-id (:run/id (first (run/active-runs (:id room))))
+                close-future (future (d/close-room! room))]
+            (is (wait-until #(run/cancel-requested? admitted-id) 5000))
+            (deliver release-post true)
+            (is (= true (deref released 5000 ::timeout)))
+            (let [outcome (try (deref hire-future 5000 ::timeout)
+                               (catch java.util.concurrent.ExecutionException e (.getCause e)))]
+              (is (not= ::timeout outcome))
+              (is (nil? (deref close-future 5000 ::timeout)) "the close is not left waiting")
+              (is (contains? #{:cancelled :failed}
+                             (:run/status (run/run room admitted-id))))
+              (is (empty? (run/active-runs (:id room))))))))
+      (finally
+        (deliver release-post true)
+        (deliver posted true)
+        (deliver released true)
+        (when (registry/lookup (:id room)) (d/close-room! room))))))
+
 (deftest structured-race-cancels-the-losing-run-spin
   (let [room (test-room :program-race)
         team (roster/make-agent
