@@ -1187,6 +1187,34 @@
     (seqable? r) {:reclaimed (count (seq r))}
     :else {:error (str "unexpected GC result " (pr-str r))}))
 
+(declare system-write-check)
+
+(defn- await-system-gc
+  "Run one system's collection and wait for it up to `timeout-ms`.
+   `gc-system!` answers a partial-cps computation that runs only when called
+   (datahike), or, for an adapter in synchronous mode (geschichte on the
+   JVM), the report itself, the collection already done. Returns the
+   adapter's report, or `{:error msg}` for a failure, a timeout (the
+   collection may still finish later) or an empty result; a failure is
+   logged."
+  [room-id sid gc timeout-ms]
+  (let [p (promise)
+        _ (if (map? gc)
+            (deliver p {:report gc})
+            (try (gc #(deliver p {:report %}) #(deliver p {:error %}))
+                 (catch Throwable e (deliver p {:error e}))))
+        r (deref p timeout-ms ::timeout)
+        report (cond
+                 (= ::timeout r) {:error "timed out"}
+                 (contains? r :error) {:error (let [e (:error r)]
+                                                (if (instance? Throwable e) (or (ex-message e) (str e)) (str e)))}
+                 (nil? (:report r)) {:error "the GC returned nothing (it may have died)"}
+                 :else (:report r))]
+    (when (and (map? report) (contains? report :error))
+      (tel/log! {:level :warn :id :rooms/gc-failed :data {:room room-id :system sid :error (:error report)}}
+                "Room storage GC failed"))
+    report))
+
 (defn gc-stores!
   "Reclaim unreachable storage across EVERY persistent store: the system-db plus
    each room's whole workspace (kb + msgs datahike, repo git, agent-created data).
@@ -1196,38 +1224,66 @@
    `.dvergr` is a few MB; a long-lived one reached tens of GB of orphaned `.ksv`
    blobs). Safe to run live: datahike keeps every branch head + its history, and
    git prunes only unreachable objects past its grace.
-     `opts` — forwarded to each adapter: `:remove-before <java.util.Date>` collapses
-       datahike snapshots before it (default epoch = keep ALL history); `:dry-run?`
-       reports without deleting. (No retention window ⇒ orphan garbage only.)
-   Returns `{:rooms n :system-db <report>}`. Best-effort, isolated per room."
+     `opts` — `:remove-before <java.util.Date>` collapses the SYSTEM DB's
+       snapshots before it (default epoch = keep ALL history); `:dry-run?`
+       reports without deleting; `:timeout-ms` bounds each collection (default
+       600 s).
+   Room stores are collected for orphan garbage only: their collection always
+   keeps all history (`:remove-before` epoch), whatever `opts` says, until
+   history collapse is reconciled with retained Run-checkpoint snapshots (port
+   step 7, D11). Each room system's collection runs here and is awaited, one
+   after the other, only for the systems the room may write by its grants
+   (`system-write-check`; a KB attached `:read` from another room is its
+   owner's storage). A failure or timeout is reported for its system and
+   does not stop the sweep.
+   Returns `{:rooms n :system-db <report> :systems {room-id {system-id <report>}}}`
+   (a room that could not be read reports `{:error msg}` in place of its systems)."
   ([] (gc-stores! {}))
   ([opts]
    (refuse-gc-unless-enabled! opts)
    (let [rb (or (:remove-before opts) (java.util.Date. 0))
+         timeout-ms (or (:timeout-ms opts) 600000)
+         room-opts (-> (select-keys opts [:dry-run? :grace-period-ms])
+                       (assoc :remove-before (java.util.Date. 0)))
+         _ (tel/log! {:id :rooms/gc-sweep-start
+                      :data {:system-db-remove-before rb :room-stores :orphans-only}}
+                     "Storage GC sweep: room stores keep all history (orphan garbage only); retention applies to the system DB only")
          ;; system-db is a plain root datahike (the registry itself), not in any
          ;; ctx workspace — GC it directly. BOUNDARY deref with timeout (the api
          ;; returns datahike's async throwable-promise), mirroring the ygg adapter.
          ;; datahike's gc-storage has no dry run: a dry run leaves the system DB
          sysdb (if (:dry-run? opts)
                  {:dry-run true :skipped "the system DB's GC has no dry run"}
-                 (try (gc-report (deref (d/gc-storage (sdb/get-conn) rb) 600000 ::timeout))
+                 (try (gc-report (deref (d/gc-storage (sdb/get-conn) rb) timeout-ms ::timeout))
                       (catch Throwable e {:error (.getMessage e)})))
          _ (when (:error sysdb)
              (tel/log! {:level :warn :id :rooms/gc-failed :data {:system :system-db :error (:error sysdb)}}
                        "System DB storage GC failed"))
-         rooms (atom 0)]
-     ;; Each room's world holds all its systems (kb+msgs+repo+data). As the
-     ;; old layer's `gc!` did, this asks each GC-able system for its
-     ;; collection; `gc-system!` answers a computation that is not run here
-     ;; (unchanged by the port, reported in port step 5b).
-     (doseq [{:room/keys [id]} (sdb/all-rooms)]
-       (try (let [w (room-ctx-for id)]
-              (doseq [[_ sys] (systems/registered w)
-                      :when (satisfies? ygg-protocols/GarbageCollectable sys)]
-                (ygg-gc/gc-system! sys opts))
-              (swap! rooms inc))
-            (catch Throwable _ nil)))
-     {:rooms @rooms :system-db sysdb})))
+         rooms (atom 0)
+         systems
+         (into {}
+               (map (fn [{:room/keys [id]}]
+                      [id (try (let [w (room-ctx-for id)
+                                     ;; grants only: the trunk policy is about
+                                     ;; a workflow's writes, not storage upkeep
+                                     may-write? (system-write-check id false)
+                                     reports (into {}
+                                                   (keep (fn [[sid sys]]
+                                                           (when (and (may-write? sid)
+                                                                      (satisfies? ygg-protocols/GarbageCollectable sys))
+                                                             [sid (await-system-gc id sid (try (ygg-gc/gc-system! sys room-opts)
+                                                                                        (catch Throwable e
+                                                                                          (fn [_ reject] (reject e))))
+                                                                                   timeout-ms)])))
+                                                   (systems/registered w))]
+                                 (swap! rooms inc)
+                                 reports)
+                               (catch Throwable e
+                                 (tel/log! {:level :warn :id :rooms/gc-failed :data {:room id :error (ex-message e)}}
+                                           "Room storage GC failed")
+                                 {:error (or (ex-message e) (str e))}))]))
+               (sdb/all-rooms))]
+     {:rooms @rooms :system-db sysdb :systems systems})))
 
 (defn commit-fork-grants!
   "Replay a discarded-or-merged fork's PENDING data-DB grants into the GLOBAL

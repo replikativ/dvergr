@@ -607,7 +607,9 @@
 ;; OFF unless `:enabled? true` (`srooms/enable-storage-gc!`: datahike's
 ;; gc-storage fails open, datahike#1117).
 ;; retention-days nil ⇒ keep ALL history, reclaim only orphan (fork/branch) garbage;
-;; set it to actually collapse old history (the load-bearing knob for bounded growth).
+;; set it to collapse the system DB's old history. Room stores are collected for
+;; orphan garbage only and keep all history either way (`srooms/gc-stores!`; history
+;; collapse vs retained Run-checkpoint snapshots is port step 7, D11).
 ;; ---------------------------------------------------------------------------
 (defonce ^:private gc-task (atom nil)) ; the GC loop's task, or nil
 
