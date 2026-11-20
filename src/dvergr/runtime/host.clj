@@ -24,18 +24,29 @@
   [& body]
   `(v2/offload (bound-fn* (fn [] ~@body))))
 
+(def ^:private ^:dynamic *cancel-scope*
+  "The hooks of the `cancellable` work running on this thread."
+  nil)
+
 (defn cancellable*
   "The op of `cancellable`: runs `f` on the world's executor as an `await-op`
-   start and settles with its value. On cancel the op's thread is interrupted
-   (only while `f` runs) and the hooks registered with `on-cancel!` run; the
-   op settles, and the task joins, once `f` has returned (K3)."
+   start and settles with its value. On cancel the hooks registered with
+   `on-cancel!` run, then the op's thread is interrupted (only while `f`
+   runs): what a hook records is visible to the code the interrupt unwinds.
+   The op settles, and the task joins, once `f` has returned (K3)."
   [f]
   (fn [resolve reject]
     (let [t (Thread/currentThread)
           gate (Object.)
-          live (volatile! true)]
-      (v2/on-cancel! #(locking gate (when @live (.interrupt t))))
-      (try (resolve (f))
+          live (volatile! true)
+          scope {:gate gate :cancelled (volatile! false) :hooks (volatile! [])}]
+      (v2/on-cancel! (fn []
+                       (let [hooks (locking gate
+                                     (vreset! (:cancelled scope) true)
+                                     (let [hs @(:hooks scope)] (vreset! (:hooks scope) []) hs))]
+                         (doseq [h hooks] (h))
+                         (locking gate (when @live (.interrupt t))))))
+      (try (resolve (binding [*cancel-scope* scope] (f)))
            (catch Throwable e (reject e))
            (finally
              (locking gate (vreset! live false))
@@ -56,7 +67,10 @@
    (at once if it already is), before its join. Elsewhere a no-op. Returns
    nil."
   [f]
-  (when v2/*op-ctl* (v2/on-cancel! f))
+  (if-let [{:keys [gate cancelled hooks]} *cancel-scope*]
+    (when (locking gate (or @cancelled (do (vswap! hooks conj f) false)))
+      (f))
+    (when v2/*op-ctl* (v2/on-cancel! f)))
   nil)
 
 (defmacro uninterrupted
