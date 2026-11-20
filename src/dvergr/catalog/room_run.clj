@@ -27,7 +27,6 @@
             [clojure.tools.cli :as cli]
             [dvergr.principal :as principal]
             [datahike.blob :as blob]
-            [dvergr.agent.evaluation :as evaluation]
             [dvergr.agent.experiment :as experiment]
             [dvergr.agent.experiment.runner :as runner]
             [dvergr.catalog.room :as room-wf]
@@ -213,9 +212,8 @@
                            (not (:complete report)) (< n fault-retries))
                     (recur (inc n))
                     [st exp-id report])))
+              ;; the job joined: its evaluations and their Runs have ended
               r (ops/resolve-room daemon name)
-              ;; detached evaluation cleanup, before the home closes
-              _ (try (evaluation/await-cleanups! r) (catch Throwable _ nil))
               scorecard (when-let [id (:scorecard report)]
                           (experiment/scorecard r (parse-uuid id)))]
           {:home (str home) :room name :job done :experiment exp-id

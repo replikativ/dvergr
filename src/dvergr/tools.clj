@@ -21,7 +21,8 @@
             [geschichte.content]
             [geschichte.repo]
             [muschel.fs :as mfs]
-            [org.replikativ.spindel.engine.core :as rtc])
+            [org.replikativ.spindel.engine.core :as rtc]
+            [org.replikativ.spindel.v2.core :as v2])
   (:import [java.util.concurrent TimeUnit]))
 
 ;; ---------------------------------------------------------------------------
@@ -2296,7 +2297,7 @@ Note: changes take effect on the next agent restart or reload."
                          :program {:kind :llm
                                    :budget-dollars (or budget 0.50)
                                    :max-model-steps default-delegate-model-steps}})
-          handle       (binding [rtc/*execution-context* ctx]
+          handle       (binding [v2/*world* ctx]
                          (let [admit-child!
                                #(hire-in! control-room room roster agent-id
                                           (cond-> {:task task
@@ -2309,7 +2310,7 @@ Note: changes take effect on the next agent restart or reload."
                              (own-child! admit-child!)
                              (admit-child!))))]
       (try
-        (let [result (binding [rtc/*execution-context* ctx] @handle)]
+        (let [result (binding [v2/*world* ctx] @handle)]
           {:type :success
            :content (if (= :completed (:run/status result))
                       (str "Sub-agent (" profile-name ") result:\n\n"
@@ -2322,7 +2323,7 @@ Note: changes take effect on the next agent restart or reload."
                       :world (:run/world result)
                       :settlement (:run/settlement-status result)}})
         (catch InterruptedException e
-          (binding [rtc/*execution-context* ctx]
+          (binding [v2/*world* ctx]
             (cancel! control-room handle))
           (.interrupt (Thread/currentThread))
           (throw e))))))

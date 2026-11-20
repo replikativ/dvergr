@@ -531,7 +531,6 @@
                      :cancel-hooks (or (:cancel-hooks native-controls) {})
                      :own-child! (:own-child! native-controls)
                      :settlement-observer (:settlement-observer native-controls)
-                     :settlement-reconciler (:settlement-reconciler native-controls)
                      :store (:store room)
                      :store-room-id (store/conversation-id room)}]
      (call-with-run-lock (:run/room run) (:run/id run) (fn []
@@ -843,26 +842,25 @@
                           {:type ::cleanup-owner-unavailable :run/id run-id})))
         (change-family! run-id (:native-owner entry) family/seal)
         (family-guard! (get @active run-id))
-        (binding [ec/*execution-context* (:ctx room)]
-          (let [st (:store entry) conversation (:store-room-id entry)
-                durable (store/-load-run st conversation run-id)]
-            (when-not durable
-              (throw (ex-info "Job cleanup owner is not durable" {:type ::run-not-found :run/id run-id})))
-            (when-not (confirmed? durable)
-              (when-not (store/-store-run! st conversation (merge durable attributes {:run/updated-at (java.util.Date.)}))
-                (throw (ex-info "Job cleanup acknowledgement was not durable"
-                                {:type ::cleanup-ack-unconfirmed :run/id run-id :stage stage}))))
-            (let [confirmed (store/-load-run st conversation run-id)]
-              (when-not (confirmed? confirmed)
-                (throw (ex-info "Job cleanup acknowledgement was not confirmed"
-                                {:type ::cleanup-ack-unconfirmed :run/id run-id :stage stage})))
-              (locking lifecycle-lock
-                ;; Cancellation can update the live lifecycle without taking
-                ;; this Run's persistence lock. Repair only the confirmed ACK
-                ;; fields; never replace a concurrent :cancelling projection.
-                (swap! active update-in [run-id :run]
-                       merge (select-keys confirmed store/native-run-ack-attributes)))
-              ack)))))))
+        (let [st (:store entry) conversation (:store-room-id entry)
+              durable (store/-load-run st conversation run-id)]
+          (when-not durable
+            (throw (ex-info "Job cleanup owner is not durable" {:type ::run-not-found :run/id run-id})))
+          (when-not (confirmed? durable)
+            (when-not (store/-store-run! st conversation (merge durable attributes {:run/updated-at (java.util.Date.)}))
+              (throw (ex-info "Job cleanup acknowledgement was not durable"
+                              {:type ::cleanup-ack-unconfirmed :run/id run-id :stage stage}))))
+          (let [confirmed (store/-load-run st conversation run-id)]
+            (when-not (confirmed? confirmed)
+              (throw (ex-info "Job cleanup acknowledgement was not confirmed"
+                              {:type ::cleanup-ack-unconfirmed :run/id run-id :stage stage})))
+            (locking lifecycle-lock
+              ;; Cancellation can update the live lifecycle without taking
+              ;; this Run's persistence lock. Repair only the confirmed ACK
+              ;; fields; never replace a concurrent :cancelling projection.
+              (swap! active update-in [run-id :run]
+                     merge (select-keys confirmed store/native-run-ack-attributes)))
+            ack))))))
 
 (defn record-savepoint!
   "Keep `data` (a portable savepoint, `savepoint.portable/persist`) as the live
@@ -1130,35 +1128,6 @@
   [run-id]
   (:cancel-requested-nanos (get @active run-id)))
 
-(defonce ^:private watched-cancel-times
-  ;; run-id -> nanoTime of the first cancellation request (nil: none yet), for
-  ;; Runs a host watches: kept after the Run retires, until unwatched
-  (atom {}))
-
-(defn watch-cancel-time!
-  "Keep when `run-id` is first asked to cancel, past its retirement, until
-   taken. Watch before the Run starts (its id chosen by the caller) so no
-   request can be missed; a request already made is kept too."
-  [run-id]
-  (locking lifecycle-lock
-    (swap! watched-cancel-times assoc run-id (cancel-requested-nanos run-id)))
-  nil)
-
-(defn watched-cancel-time
-  "The watched Run's first cancellation request (`System/nanoTime`), or nil."
-  [run-id]
-  (get @watched-cancel-times run-id))
-
-(defn take-cancel-time!
-  "Stop watching `run-id` and return its first cancellation request, or nil:
-   read and removed under the lifecycle lock, so a request in progress is
-   either seen or not recorded at all."
-  [run-id]
-  (locking lifecycle-lock
-    (let [t (get @watched-cancel-times run-id)]
-      (swap! watched-cancel-times dissoc run-id)
-      t)))
-
 (defn- request-cancel!
   "R7: record the request on the live Run (`:cancelling`, first time) and stop
    its work: cancel its task (`own!`), or call the hooks of an interpreter
@@ -1177,11 +1146,8 @@
                       (contains? finish-statuses
                                  (get-in entry [:run :run/status])))
                 entry
-                (let [;; when it was first asked, under the lock: what tells a
-                      ;; cancellation from a deadline
+                (let [;; when it was first asked, under the lock
                       now (System/nanoTime)
-                      _ (when (contains? @watched-cancel-times run-id)
-                          (swap! watched-cancel-times assoc run-id now))
                       entry' (-> entry
                                  (assoc-in [:run :run/status] :cancelling)
                                  (assoc :cancel-requested-nanos now))]
@@ -1311,25 +1277,6 @@
   [run-id]
   (:task (get @active run-id)))
 
-(defn register-child-owner!
-  "Attach the executor's process-local child admission lease to a live Run."
-  [run-id own-child!]
-  (locking lifecycle-lock
-    (when (get @active run-id)
-      (swap! active assoc-in [run-id :own-child!] own-child!)
-      true)))
-
-(defn register-settlement-observer!
-  "Attach read-only facts from the original native owner. Private callbacks
-   are never persisted, forked, or returned by Run snapshots."
-  [room run-id observe & [reconcile]]
-  (locking lifecycle-lock
-    (when-let [entry (get @active run-id)]
-      (when (and (= (:id room) (get-in entry [:run :run/room]))
-                 (identical? (:ctx room) (:execution-context entry)))
-        (swap! active update run-id assoc :settlement-observer observe :settlement-reconciler reconcile)
-        true))))
-
 (defn observe-settlement
   "HOST read-only facts for this exact live Room incarnation. Missing native
    owner is unknown, not a durable acknowledgement of any family obligation."
@@ -1409,13 +1356,10 @@
   [room run-id expected]
   (when (or (v2/active-run) (.get held-run) (Thread/holdsLock lifecycle-lock))
     (throw (ex-info "Native settlement recovery requires an unlocked HOST worker" {:type ::engine-thread})))
-  (binding [ec/*execution-context* (:ctx room)]
-    (if (= :child-admission (:kind expected))
-      (reconcile-child-admission! room run-id expected)
-      (let [reconcile (locking lifecycle-lock (:settlement-reconciler (family-entry! room run-id)))]
-        (when-not reconcile
-          (throw (ex-info "Original native owner has no supported recovery adapter" {:type ::recovery-unavailable})))
-        (reconcile expected)))))
+  (if (= :child-admission (:kind expected))
+    (reconcile-child-admission! room run-id expected)
+    ;; a Run's own work is a task: nothing of it is held for recovery
+    (throw (ex-info "Original native owner has no supported recovery adapter" {:type ::recovery-unavailable}))))
 
 (defn with-owned-child!
   "Admit under the original live native Run family. Program supervisors attach
@@ -1439,12 +1383,6 @@
             (cancel-requested-entry? entry)))]
     (when cancelled? (f))
     (some? cancelled?)))
-
-(defn unregister-cancel-hook! [run-id key]
-  (locking lifecycle-lock
-    (when (get @active run-id)
-      (swap! active update-in [run-id :cancel-hooks] dissoc key)))
-  nil)
 
 (defn cancel-run!
   "Request cooperative cancellation of exactly one live Run. Returns true when

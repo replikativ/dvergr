@@ -48,7 +48,7 @@
             [dvergr.system.db :as sdb]
             [dvergr.system.rooms :as rooms]
             [hasch.core :as hasch]
-            [org.replikativ.spindel.engine.core :as ec]
+            [org.replikativ.spindel.v2.core :as v2]
             [dvergr.substrate.systems :as systems]
             [yggdrasil.protocols :as yp]))
 
@@ -225,36 +225,18 @@
        :review/concerns []})))
 
 (defn- await-reviewer!
-  "Own settlement independently of the boundary thread. A handle publishes only
-   after physical quiescence; waiting Runs then need an explicit discard."
-  [room handle timeout-ms]
-  (let [finished (promise)
-        timeout (Object.)
-        watcher (Thread.
-                 ^Runnable
-                 (bound-fn []
-                   (deliver finished
-                            (try
-                              (let [result @handle]
-                                (when-let [work (rreg/lookup (:run/world result))]
-                                  (let [{:keys [ok? error]} (forks/discard! work :reviewer-finished)]
-                                    (when-not ok?
-                                      (throw (ex-info "Reviewer world could not be discarded" {:error error})))))
-                                result)
-                              (catch Throwable t t)))))]
-    (try
-      (doto watcher
-        (.setName (str "dvergr-review-settlement-" (:run/id handle)))
-        (.setDaemon true)
-        (.start))
-      (let [result (deref finished timeout-ms timeout)]
-        (when (identical? timeout result)
-          (throw (ex-info "Reviewer Run timed out" {:timeout-ms timeout-ms})))
-        (when (instance? Throwable result) (throw result))
-        result)
-      (catch Throwable t
-        (program/cancel! room handle)
-        (throw t)))))
+  "The reviewer Run's result once it ended: its deadline is the Run's own
+   (K5), so this waits on its end, not a clock. A world the Run retained (it
+   stopped `:waiting`) is discarded."
+  [room handle]
+  (let [result @handle]
+    (when-let [work (rreg/lookup (:run/world result))]
+      (let [{:keys [ok? error]} (forks/discard! work :reviewer-finished)]
+        (when-not ok?
+          (throw (ex-info "Reviewer world could not be discarded" {:error error})))))
+    (when (= :deadline (:run/reason (program/observe room handle)))
+      (throw (ex-info "Reviewer Run timed out" {:run/id (program/run-id handle)})))
+    result))
 
 (defn model-reviewer
   "A one-review callback for `review!`: `(model-reviewer daemon room world spec caller)`.
@@ -303,12 +285,12 @@
       (fn [input]
         (when-not (= world (:review/world input))
           (throw (ex-info "Reviewer is pinned to another world" {:world world})))
-        (binding [ec/*execution-context* (:ctx room)]
+        (binding [v2/*world* (:ctx room)]
           (let [diff (call :room/diff {:room world})
                 rev (call :room/review {:room world})
                 prefixes (mapcat second (filter #(and (vector? %) (= :diff/only-paths (first %)))
                                                 (:review/checks spec)))
-                contents (binding [ec/*execution-context* (:ctx fork)]
+                contents (binding [v2/*world* (:ctx fork)]
                            (into {} (for [path (get-in input [:review/diff :files])]
                                       (do
                                         (when (and (seq prefixes) (not (under? path prefixes)))
@@ -325,12 +307,16 @@
                 task (pr-str (assoc input :review/instructions instructions
                                     :review/fork-diff diff :review/fork-review rev :review/files contents))
                 parent-run (:principal/run caller)
-                admit! #(program/hire! room team :reviewer
-                                       (cond-> {:task task :from :reviewer :settlement :discard
-                                                :resources {resource/microdollars (* 1000000M (bigdec (or (get-in spec [:review/reviewer :budget-dollars]) 0.50)))}}
-                                         parent-run (assoc :parent-run parent-run)))
+                admit! #(program/hire-prepared-in!
+                         room room team :reviewer
+                         (cond-> {:task task :from :reviewer :settlement :discard
+                                  :resources {resource/microdollars (* 1000000M (bigdec (or (get-in spec [:review/reviewer :budget-dollars]) 0.50)))}}
+                           parent-run (assoc :parent-run parent-run))
+                         nil nil
+                         ;; the review's one deadline is its Run's (K5)
+                         {:deadline-nanos (+ (System/nanoTime) (* 1000000 (long timeout-ms)))})
                 handle (if parent-run (run/with-owned-child! room parent-run admit!) (admit!))
-                result (await-reviewer! room handle timeout-ms)]
+                result (await-reviewer! room handle)]
             (when-not (and (= :completed (:run/status result)) (= :discarded (:run/settlement-status result)))
               (throw (ex-info "Reviewer Run did not complete and discard" {:result result})))
             (parse-verdict (:run/value result)))))
@@ -394,7 +380,7 @@
    Returns the stored Review."
   [room world spec & {:keys [run-id reviewer invoke now id]}]
   ;; the room's context: its registry, its forks (never a caller's)
-  (binding [ec/*execution-context* (:ctx room)]
+  (binding [v2/*world* (:ctx room)]
     (let [spec (merge default-spec spec)
           _ (when (and (:review/reviewer spec) (not reviewer))
               (throw (ex-info "The spec names a reviewer, but none was given" {:type ::no-reviewer})))

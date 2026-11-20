@@ -51,7 +51,7 @@
             [dvergr.system.db :as sdb]
             [hasch.core :as hasch]
             [taoensso.telemere :as tel]
-            [org.replikativ.spindel.engine.core :as ec]))
+            [org.replikativ.spindel.v2.core :as v2]))
 
 (def host-context-note
   "Appended to every Claude Code system prompt in an experiment."
@@ -289,23 +289,20 @@
 
 (defn run-in
   "The experiment `experiment` (an ExperimentDef) of `team` in `room`, as a
-   Spin: every cell an evaluation in a fork of `room`, certified into its
+   task: every cell an evaluation in a fork of `room`, certified into its
    store, resumable; `:parent-run` makes every cell's Run its child. With
    `:world-parent`, the cells fork that room instead while `room` keeps the
    records (a benchmark set's fixture room, reported in the caller's room).
-   Constructs under the context of the room the cells fork (`:world-parent`,
-   else `room`). The returned Spin is stateless: callers must also execute or
-   await it with that context selected, e.g. bind *execution-context* around
-   the dereference, not just the call. Each cell's own fork context is chosen
-   inside `experiment/run`. Running in a different context loses its Run's
-   wakeups; the control Room still owns durable records and wallets. `capabilities` is
+   Called on the host it is a root task of the world of the room the cells
+   fork (`:world-parent`, else `room`), whose Runs' results it awaits; called
+   in a body it is the body's child. `capabilities` is
    `{:world-setup :protocol :evaluator}` (setup and protocol when named).
    For distinct environment setups, replace :world-setup with :world-setups,
    a map from exact setup references to HOST WorldSetup capabilities.
    Optional :experiment-capabilities and :delegation-policy govern the
    candidates' child work, independently of the outer scoring capabilities.
    Explicit empty scopes remain empty; absence retains trusted-host defaults."
-  [room {:keys [capabilities team experiment parallelism cleanup-group benchmark parent-run
+  [room {:keys [capabilities team experiment parallelism benchmark parent-run
                 world-parent admit resume?]
          :or {parallelism 1 resume? true} :as options}]
   (let [{:keys [protocol evaluator]} capabilities
@@ -313,7 +310,7 @@
         cells (* (count (:experiment/candidates experiment))
                  (count (get-in experiment [:experiment/dataset :dataset/environments]))
                  (:experiment/repetitions experiment))]
-    (binding [ec/*execution-context* (:ctx (or world-parent room))]
+    (binding [v2/*world* (:ctx (or world-parent room))]
       (experiment/run
        room team experiment
        {(evaluation/evaluator-ref evaluator) evaluator}
@@ -322,7 +319,6 @@
                :parallelism parallelism
                :max-parallelism (max 16 parallelism)
                :max-attempts (max 256 cells)
-               :cleanup-group cleanup-group
                :resume? resume?
                :complete-only? true
                :on-result #(log-cell benchmark %)
@@ -556,9 +552,6 @@
         ;; an embedder that serves the experiment's rooms learns the room
         ;; they fork from
         _ (when-let [f (:on-room opts)] (f room))
-        ;; Detached evaluation cleanup of this operation is joined before the
-        ;; call returns.
-        cleanup-group (evaluation/cleanup-group)
         ;; the cells made with other inputs when this call started (its
         ;; first run, the pilot's when there is one): they run again
         stale-cells (atom nil)
@@ -570,79 +563,76 @@
                     (when uses-cc? (cc/await-usage-window! {:threshold usage-pause-threshold}))
                     (let [spin (run-in room {:capabilities capabilities :team team :admit admit
                                              :experiment experiment-def :parallelism parallelism
-                                             :cleanup-group cleanup-group :benchmark benchmark})]
-                      (let [r (binding [ec/*execution-context* (:ctx room)] @spin)]
+                                             :benchmark benchmark})]
+                      (let [r (v2/value spin)]
                         (compare-and-set! stale-cells nil (:stale-cells r 0))
                         r))))]
-    (try
-      (let [estimate (when-let [pf (:preflight opts)]
-                       (run-preflight! {:preflight pf :experiment experiment-def :team team :metered metered
-                                        :parallelism parallelism :admit admit :run-once run-once}))]
-        (if (:over estimate)
-        ;; the pilot's cells are kept: running again with a larger budget
-        ;; (or none) resumes from them
-          (do (record-calibration! metered started-ms (:attempts (meta estimate)))
-              {:dir dir :room slug :experiment-room room-id :experiment experiment-def
-               :stale-cells (or @stale-cells 0)
-               :preflight estimate :stopped :over-budget})
-          (let [result (loop [n 0]
-                         (let [r (run-once)]
-                       ;; Cells a rejected subscription call failed are re-run
-                       ;; (resume skips the completed ones) after the reset.
-                           ;; So are cells that faulted or failed (a lost
-                           ;; connection): a fresh run with one such cell had
-                           ;; no Scorecard, its report nothing to show.
-                           (if (let [inc (:incomplete (:scorecard r))]
-                                 (and inc (not (:refused r))
-                                      (or (and (< n fault-retries) (or (pos? (:faults inc 0)) (seq (:errors inc))))
-                                          (and uses-cc? (< n usage-retries) (cc/usage-limited?)))))
-                             (recur (inc n))
-                             r)))
-                failed-cells (get-in result [:scorecard :incomplete :cells] 0)
-                ;; every Attempt this invocation ran, the pilot's included
-                ran (filter #(>= (or (get-in % [:attempt/receipt :attempt/started-at]) 0) started-ms)
-                            (keep :attempt (:results result)))
-                _ (record-calibration! metered started-ms ran)]
+    (let [estimate (when-let [pf (:preflight opts)]
+                     (run-preflight! {:preflight pf :experiment experiment-def :team team :metered metered
+                                      :parallelism parallelism :admit admit :run-once run-once}))]
+      (if (:over estimate)
+      ;; the pilot's cells are kept: running again with a larger budget
+      ;; (or none) resumes from them
+        (do (record-calibration! metered started-ms (:attempts (meta estimate)))
             {:dir dir :room slug :experiment-room room-id :experiment experiment-def
-             :results (count (:results result)) :failed-cells failed-cells
-             ;; cells kept from an earlier run but made with other inputs
-             ;; (prompt text, tools, resolved model): run again
              :stale-cells (or @stale-cells 0)
-             ;; the receipts of the Attempts this invocation has (a report's
-             ;; checks and times), by Attempt id
-             :receipts (mapv (fn [a] (assoc (:attempt/receipt a) :attempt/id (:attempt/id a)))
-                             (keep :attempt (:results result)))
-             :refused (:refused result)
-             :preflight estimate
-             ;; a fresh process has no reading before its first call: then
-             ;; the first one taken during the run
-             :subscription (into {} (map (fn [p] [p {:before (or (get before p)
-                                                                 (first (filter #(>= (:at-ms %) started-ms)
-                                                                                (subscription/samples p))))
-                                                     :after (subscription/reading p)}]))
-                                 metered)
-             :scorecard (:scorecard result)
-             ;; the report is the room's, read through the op every binding
-             ;; uses (experiment_report): nothing beside the stores
-             :report (some->
-                      (:markdown
-                       (try (op daemon :experiment/report
-                                (cond-> {:room slug :title title
-                                         :experiment (str (:experiment/content-id experiment-def))}
-                                  (:scorecard/content-id (:scorecard result))
-                                  (assoc :scorecard (str (:scorecard/content-id (:scorecard result))))))
-                            (catch Throwable e
-                              (tel/log! {:level :warn :id :experiment/report-failed
-                                         :data {:room slug :error (ex-message e)}})
-                              nil)))
-                      (str (let [n (get-in result [:scorecard :incomplete :unpredicted] 0)]
-                             (when (pos? n)
-                               (str "\n**Unpredicted inputs:** " n " cell" (when (not= 1 n) "s")
-                                    " ran with other inputs than computed before they started (a world setup "
-                                    "that rewrites the workspace's skills or AGENTS.md?), so no Scorecard "
-                                    "takes them, and a resume runs them again.\n")))))})))
-      (finally
-        (try (evaluation/await-cleanups-for! room cleanup-group) (catch Throwable _ nil))))))
+             :preflight estimate :stopped :over-budget})
+        (let [result (loop [n 0]
+                       (let [r (run-once)]
+                     ;; Cells a rejected subscription call failed are re-run
+                     ;; (resume skips the completed ones) after the reset.
+                         ;; So are cells that faulted or failed (a lost
+                         ;; connection): a fresh run with one such cell had
+                         ;; no Scorecard, its report nothing to show.
+                         (if (let [inc (:incomplete (:scorecard r))]
+                               (and inc (not (:refused r))
+                                    (or (and (< n fault-retries) (or (pos? (:faults inc 0)) (seq (:errors inc))))
+                                        (and uses-cc? (< n usage-retries) (cc/usage-limited?)))))
+                           (recur (inc n))
+                           r)))
+              failed-cells (get-in result [:scorecard :incomplete :cells] 0)
+              ;; every Attempt this invocation ran, the pilot's included
+              ran (filter #(>= (or (get-in % [:attempt/receipt :attempt/started-at]) 0) started-ms)
+                          (keep :attempt (:results result)))
+              _ (record-calibration! metered started-ms ran)]
+          {:dir dir :room slug :experiment-room room-id :experiment experiment-def
+           :results (count (:results result)) :failed-cells failed-cells
+           ;; cells kept from an earlier run but made with other inputs
+           ;; (prompt text, tools, resolved model): run again
+           :stale-cells (or @stale-cells 0)
+           ;; the receipts of the Attempts this invocation has (a report's
+           ;; checks and times), by Attempt id
+           :receipts (mapv (fn [a] (assoc (:attempt/receipt a) :attempt/id (:attempt/id a)))
+                           (keep :attempt (:results result)))
+           :refused (:refused result)
+           :preflight estimate
+           ;; a fresh process has no reading before its first call: then
+           ;; the first one taken during the run
+           :subscription (into {} (map (fn [p] [p {:before (or (get before p)
+                                                               (first (filter #(>= (:at-ms %) started-ms)
+                                                                              (subscription/samples p))))
+                                                   :after (subscription/reading p)}]))
+                               metered)
+           :scorecard (:scorecard result)
+           ;; the report is the room's, read through the op every binding
+           ;; uses (experiment_report): nothing beside the stores
+           :report (some->
+                    (:markdown
+                     (try (op daemon :experiment/report
+                              (cond-> {:room slug :title title
+                                       :experiment (str (:experiment/content-id experiment-def))}
+                                (:scorecard/content-id (:scorecard result))
+                                (assoc :scorecard (str (:scorecard/content-id (:scorecard result))))))
+                          (catch Throwable e
+                            (tel/log! {:level :warn :id :experiment/report-failed
+                                       :data {:room slug :error (ex-message e)}})
+                            nil)))
+                    (str (let [n (get-in result [:scorecard :incomplete :unpredicted] 0)]
+                           (when (pos? n)
+                             (str "\n**Unpredicted inputs:** " n " cell" (when (not= 1 n) "s")
+                                  " ran with other inputs than computed before they started (a world setup "
+                                  "that rewrites the workspace's skills or AGENTS.md?), so no Scorecard "
+                                  "takes them, and a resume runs them again.\n")))))})))))
 
 (defn- run-on
   "`run!` in `daemon`'s home, giving Claude Code's process-wide settings back

@@ -7,7 +7,7 @@
             [dvergr.agent.public-feedback :as feedback]
             [dvergr.agent.run :as run]
             [dvergr.jobs :as jobs]
-            [org.replikativ.spindel.engine.core :as ec]))
+            [org.replikativ.spindel.v2.core :as v2]))
 
 (defn- refuse! [reason]
   (throw (ex-info "Child experiment observation refused" {:type ::refused :reason reason})))
@@ -18,11 +18,11 @@
                  (identical? control-room (:control-room agent-program-ceiling)))
     (refuse! :missing-native-scope))
   (run/assert-unlocked-host-thread! control-room ::worker-required)
-  (when (or ec/*spin-id* (.isInterrupted (Thread/currentThread)))
+  (when (or (v2/active-run) (.isInterrupted (Thread/currentThread)))
     (throw (InterruptedException. "Child observation cannot execute on this thread")))
   (when (or (run/cancel-requested? run-id) (>= (System/nanoTime) deadline-nanos))
     (refuse! :owner-expired))
-  (let [parent (binding [ec/*execution-context* (:ctx control-room)] (run/run control-room run-id))]
+  (let [parent (binding [v2/*world* (:ctx control-room)] (run/run control-room run-id))]
     (when-not (= :running (:run/status parent)) (refuse! :owner-not-running)))
   (into {} (map (juxt invocations/content-id identity))
         (invocations/refs (:experiment-capabilities agent-program-ceiling))))
@@ -49,7 +49,7 @@
   [{:keys [control-room run-id] :as ctx} offset]
   (when-not (and (integer? offset) (<= 0 offset 1000000)) (refuse! :invalid-input))
   (let [offers (scope! ctx)
-        rows (binding [ec/*execution-context* (:ctx control-room)]
+        rows (binding [v2/*world* (:ctx control-room)]
                (run/runs control-room {:parent-run-id run-id :limit 129 :offset offset}))
         _ (scope! ctx)]
     (cond-> {:children (->> (take 128 rows) (filter #(admitted? run-id offers %))
@@ -64,12 +64,12 @@
   [{:keys [control-room run-id deadline-nanos] :as ctx} id offset]
   (when-not (and (uuid? id) (integer? offset) (<= 0 offset 4096)) (refuse! :invalid-input))
   (let [offers (scope! ctx)
-        child (binding [ec/*execution-context* (:ctx control-room)] (run/run control-room id))]
+        child (binding [v2/*world* (:ctx control-room)] (run/run control-room id))]
     (when-not (admitted? run-id offers child) (refuse! :not-admitted-child))
     (let [disclosure (get-in offers [(:run/job-offer child) :invocation/public-feedback])
           page-size (if disclosure feedback/page-size 32)
           status (jobs/await-in! control-room id deadline-nanos)
-          child (binding [ec/*execution-context* (:ctx control-room)] (run/run control-room id))
+          child (binding [v2/*world* (:ctx control-room)] (run/run control-room id))
           base {:job id :status (:status status) :settled? true :result-state (:run/job-result-state child)}
           result
           (if (= :available (:run/job-result-state child))
@@ -82,14 +82,14 @@
               ;; Certified Attempt ids are their Run ids. A same-Experiment
               ;; scorecard from an earlier invocation is still the wrong result.
               (doseq [entry entries]
-                (let [attempt-run (binding [ec/*execution-context* (:ctx control-room)]
+                (let [attempt-run (binding [v2/*world* (:ctx control-room)]
                                     (run/run control-room (:attempt/id entry)))]
                   (when-not (= id (:run/parent attempt-run)) (refuse! :foreign-result-attempt))))
               (cond-> (assoc base :scorecard-id (:scorecard/content-id card)
                              :entry-count (count entries) :offset offset
                              :entries
                              (mapv (fn [entry]
-                                     (let [row (binding [ec/*execution-context* (:ctx control-room)]
+                                     (let [row (binding [v2/*world* (:ctx control-room)]
                                                  (run/run control-room (:attempt/id entry)))
                                            _ (when-not (= id (:run/parent row)) (refuse! :foreign-result-attempt))
                                            projected (cond-> (assoc (select-keys entry [:candidate/agent-content-id :attempt/id

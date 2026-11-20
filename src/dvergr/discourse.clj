@@ -1269,6 +1269,8 @@
     ;; what a closed fork is reviewed by (its workspace selection) stays
     ;; readable after the release (F11)
     (world-owner? room) (do (systems/retain-world-state! (:ctx room))
+                            ;; and its message log (a store-less room's history)
+                            (try (bus/log (:bus room)) (catch Throwable _ nil))
                             (v2/release-world! (:ctx room))))
   nil)
 

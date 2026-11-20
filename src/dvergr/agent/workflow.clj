@@ -32,7 +32,7 @@
             [dvergr.rooms.forks :as forks]
             [dvergr.tools :as tools]
             [hasch.core :as hasch]
-            [org.replikativ.spindel.engine.core :as ec]))
+            [org.replikativ.spindel.v2.core :as v2]))
 
 (def max-attempts
   "Attempts per model, and models per call: bounded, since every attempt is a
@@ -177,15 +177,15 @@
         merge-p (choose :room/merge) discard-p (choose :room/discard)]
     {:merge? (boolean merge-p) :discard? (boolean discard-p)
      :close #(when token (principal/revoke-run-token! token))
+     ;; the settlement's own decision: refused once decided, or once its
+     ;; work (a settlement Run's task, `program/on-worker!`) was cancelled
      :invoke (fn [op args]
-               (program/with-worker-decision!
-                 (fn []
-                   (when (or ((review-fn "decision") room run-id)
-                             (.isInterrupted (Thread/currentThread))
-                             (and (:parent-run opts) (run/cancel-requested? (:parent-run opts))))
-                     (throw (ex-info "Settlement cancelled before decision" {})))
-                   ((requiring-resolve 'dvergr.ops/invoke) daemon
-                                                           (case op :room/merge merge-p :room/discard discard-p nil) op (merge args grant-args)))))}))
+               (when (or ((review-fn "decision") room run-id)
+                         (.isInterrupted (Thread/currentThread))
+                         (and (:parent-run opts) (run/cancel-requested? (:parent-run opts))))
+                 (throw (ex-info "Settlement cancelled before decision" {})))
+               ((requiring-resolve 'dvergr.ops/invoke) daemon
+                                                       (case op :room/merge merge-p :room/discard discard-p nil) op (merge args grant-args)))}))
 
 (defn effective-policy
   "Bundle review is a request. The host adds the declared write scope and
@@ -323,7 +323,7 @@
 
 (defn- settle-on-worker! [room opts result]
   (if-not (:review opts)
-    (program/on-worker! room #(settle! room opts result))
+    (settle! room opts result)
     (let [run-id (:run/id result)
           world (get-in result [:run/result :run/world])]
       (or ((review-fn "decision") room run-id)
@@ -343,13 +343,13 @@
 
 (defn start
   "Start `task` `attempts` times for each of `models` on forks of `room`.
-   Returns `{:spin s :ctx c :finish f}`: `s` yields the evaluations (deref or
-   cancel it with `c` bound), `(f evaluations)` the rows `attempt!` returns.
-   Validates before starting anything.
+   Returns `{:task t :finish f}`: `t` is a task yielding the evaluations (a
+   child of the caller's run in a body; on the host a root task of `room`'s
+   world, `v2/value` it or `cancel-task!` it), `(f evaluations)` the rows
+   `attempt!` returns (host). Validates before starting anything.
 
-   The evaluations run in `room`'s own context (`c`), never a caller's: a Run's
-   supervisor delivers into its room's context, and a daemon room's context is
-   a child of the daemon's, so evaluating in the latter loses every wakeup.
+   The evaluations run in `room`'s world: their Runs' results are sources
+   there.
 
    At most `:parallelism` attempts (default 4) run at once. With `:parent-run`
    every attempt's Run is that Run's child (a job, `dvergr.jobs`).
@@ -370,17 +370,15 @@
         {:keys [team ids]} (candidates (assoc opts :room (:id room)))
         evaluator (or (:evaluator opts) completion-evaluator)
         env (environment-def task opts)
-        ctx (:ctx room)
         order (vec (for [id ids _ (range n)] id))]
-    {:ctx ctx
-     :spin (binding [ec/*execution-context* ctx]
+    {:task (binding [v2/*world* (:ctx room)]
              (experiment/run-batches
-              (mapv #(evaluation/evaluate room team % env evaluator
-                                          (select-keys opts [:parent-run :hold?]))
+              (mapv (fn [id] #(evaluation/evaluate room team id env evaluator
+                                                   (select-keys opts [:parent-run :hold?])))
                     order)
               (max 1 (or (:parallelism opts) 4))))
      :finish (fn [results]
-               (binding [ec/*execution-context* ctx]
+               (do
                  ;; All completed attempts must survive a crash in the first review.
                  (let [intents (when (:review opts)
                                  (mapv (fn [r]
@@ -414,5 +412,5 @@
    with worlds retained unless a review spec or settlement hook decided them.
    Adopt an open world with `forks/merge!`, drop it with `forks/discard!`."
   [room opts]
-  (let [{:keys [spin ctx finish]} (start room opts)]
-    (finish (binding [ec/*execution-context* ctx] @spin))))
+  (let [{:keys [task finish]} (start room opts)]
+    (finish (v2/value task))))

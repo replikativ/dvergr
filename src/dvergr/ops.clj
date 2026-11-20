@@ -750,11 +750,11 @@
   (let [finish (promise)]
     (-> (jobs/start! r (job-opts {:kind :workflow})
                      (fn [job-id]
-                       (let [{:keys [spin] :as started}
+                       (let [{:keys [task] :as started}
                              (workflow/start r (assoc opts :parent-run job-id
                                                       :daemon daemon :principal *principal*))]
                          (deliver finish (:finish started))
-                         spin))
+                         task))
                              ;; The attempts' files, committed in their worlds.
                      :finish #(@finish %))
         (->> (job-data daemon))

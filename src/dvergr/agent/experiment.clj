@@ -3,8 +3,10 @@
 
    A DatasetDef contains exact EnvironmentDefs. An ExperimentDef pairs every
    environment with exact AgentDef identities and a repetition count. Running
-   an experiment merely composes ordinary evaluation Spins; Runs, worlds,
-   certified Attempts, and settlement retain their existing authority."
+   an experiment merely composes ordinary evaluation tasks (at most
+   `:parallelism` at a time, every cell a child of the experiment's task);
+   Runs, worlds, certified Attempts, and settlement retain their existing
+   authority."
   (:require [dvergr.agent.attempt :as attempt]
             [dvergr.agent.environment :as environment]
             [dvergr.agent.evaluation :as evaluation]
@@ -15,12 +17,8 @@
             [dvergr.scorecard.bounds :as read-bounds]
             [dvergr.sandbox.workspace :as workspace]
             [hasch.core :as hasch]
-            [org.replikativ.spindel.blocking :as blocking]
-            [org.replikativ.spindel.core :as sp]
-            [org.replikativ.spindel.spin.core :as spin-core]
-            [org.replikativ.spindel.spin.combinators :as comb]
-            [org.replikativ.spindel.spin.sync :as sync]
-            [org.replikativ.spindel.work :as work]
+            [dvergr.runtime.host :as host]
+            [org.replikativ.spindel.v2.core :as v2]
             [taoensso.telemere :as tel]))
 
 (defn- invalid! [message type data]
@@ -319,54 +317,54 @@
   [attempt]
   (boolean (get-in attempt [:attempt/receipt :attempt/metrics :inputs-drifted?])))
 
-(defn- result-spin
-  "One cell. With `contain?` (complete-only experiments) a cell whose
-   evaluation fails to certify becomes an `:error` result, so the other cells
-   run and the experiment reports it; otherwise the failure propagates and the
-   experiment fails fast. `admit` (optional, `(fn [cell])` → nil or a
-   refusal, `cell` as `experiment-job` describes it) is asked when the cell is
-   about to start: a refused cell does not run and
-   becomes a `:refused` result (a governor's decision, e.g. a subscription
-   allowance; resuming runs it later)."
+(defn- cell-task
+  "One cell, as a task (a child of the caller's run). With `contain?`
+   (complete-only experiments) a cell whose evaluation fails to certify
+   becomes an `:error` result, so the other cells run and the experiment
+   reports it; otherwise the failure propagates and the experiment fails
+   fast. `admit` (optional, `(fn [cell])` → nil or a refusal, `cell` as
+   `experiment-job` describes it) is asked when the cell is about to start: a
+   refused cell does not run and becomes a `:refused` result (a governor's
+   decision, e.g. a subscription allowance; resuming runs it later)."
   [room team evaluators capabilities opts experiment job on-result contain? admit predicted]
   (let [definition (:environment job)
         candidate (:candidate job)]
-    (sp/spin
-     (if-let [refusal (when admit (admit (experiment-job job)))]
+    (v2/task
+     (if-let [refusal (when admit (host/blocking (admit (experiment-job job))))]
        {:experiment/job (experiment-job job) :refused refusal}
        ;; One cell's failure to certify is that cell's, not the experiment's.
-       (let [evaluation-spin
-             (evaluation/evaluate room team (:candidate/agent candidate)
-                                  definition (evaluator! evaluators definition)
-                                  (assoc (cell-evaluation-opts capabilities opts definition)
-                                         :metrics (cell-metrics experiment job)))
-             result (try
-                      (assoc (sp/await evaluation-spin) :experiment/job (experiment-job job))
+       (let [result (try
+                      (assoc (v2/await
+                              (evaluation/evaluate room team (:candidate/agent candidate)
+                                                   definition (evaluator! evaluators definition)
+                                                   (assoc (cell-evaluation-opts capabilities opts definition)
+                                                          :metrics (cell-metrics experiment job))))
+                             :experiment/job (experiment-job job))
                       (catch Throwable t
                         (if contain?
                           {:experiment/job (experiment-job job)
                            :error (or (ex-message t) (str t))}
-                          (throw t))))]
-         ;; The Run records what it presented; a resume keeps a cell only
-         ;; when that is what it predicts, and a Scorecard takes a cell only
-         ;; then too, so kept and new cells never differ in their inputs. A
-         ;; difference (a world setup that rewrites the workspace's skills or
-         ;; AGENTS.md, which the prompt reads) leaves the cell without a
-         ;; usable verdict.
-         (let [a (:attempt result)
-               result (cond-> result
-                        (and a (not= predicted (inputs-id a)))
-                        (assoc :unpredicted? true))]
-           (when (:unpredicted? result)
-             (tel/log! {:level :warn :id ::inputs-not-predicted
-                        :data {:experiment (:experiment/content-id experiment)
-                               :candidate (:candidate/id candidate)
-                               :environment (:environment/content-id definition)
-                               :predicted predicted :recorded (inputs-id a)}}
-                       "A cell's Run recorded other inputs than predicted: it enters no Scorecard"))
-           (when on-result
-             (try (on-result result) (catch Throwable _ nil)))
-           result))))))
+                          (throw t))))
+             ;; The Run records what it presented; a resume keeps a cell only
+             ;; when that is what it predicts, and a Scorecard takes a cell
+             ;; only then too, so kept and new cells never differ in their
+             ;; inputs. A difference (a world setup that rewrites the
+             ;; workspace's skills or AGENTS.md, which the prompt reads) leaves
+             ;; the cell without a usable verdict.
+             a (:attempt result)
+             result (cond-> result
+                      (and a (not= predicted (inputs-id a)))
+                      (assoc :unpredicted? true))]
+         (when (:unpredicted? result)
+           (tel/log! {:level :warn :id ::inputs-not-predicted
+                      :data {:experiment (:experiment/content-id experiment)
+                             :candidate (:candidate/id candidate)
+                             :environment (:environment/content-id definition)
+                             :predicted predicted :recorded (inputs-id a)}}
+                     "A cell's Run recorded other inputs than predicted: it enters no Scorecard"))
+         (when on-result
+           (host/blocking (try (on-result result) (catch Throwable _ nil))))
+         result)))))
 
 (defn- attempt-cell
   "`[candidate-id environment-content-id repetition]` of an experiment
@@ -404,7 +402,7 @@
                       (invalid! "Checkpoint prediction cannot use a host workspace override"
                                 ::checkpoint-workspace-override {}))
                     (evaluation/with-checkpoint-world!
-                      room (or (:world-parent host-options) room) (:cleanup-group host-options)
+                      room (or (:world-parent host-options) room)
                       checkpoints read-inputs))
                   (read-inputs)))))]
     (into {}
@@ -499,83 +497,49 @@
   (every? #(contains? current (:attempt/id %)) (:scorecard/entries scorecard)))
 
 (defn run-batches
-  "A Spin yielding the values of `spins` in order, running at most
-   `parallelism` of them at a time."
-  [spins parallelism]
-  (if (seq spins)
-    (let [batch (vec (take parallelism spins))
-          rest-spins (drop parallelism spins)]
-      (sp/spin
-       (let [head (if (= 1 (count batch))
-                    [(sp/await (first batch))]
-                    (sp/await (apply comb/parallel batch)))
-             tail (sp/await (run-batches rest-spins parallelism))]
-         (into head tail))))
-    (sp/spin [])))
+  "A task (a child of the caller's run) yielding, in order, the values of the
+   tasks `task-fns` create (each a zero-arg fn, called when its task may
+   start), at most `parallelism` running at a time."
+  [task-fns parallelism]
+  (let [task-fns (vec task-fns)]
+    (v2/task
+     (loop [i 0 acc []]
+       (if (< i (count task-fns))
+         (let [batch (subvec task-fns i (min (count task-fns) (+ i parallelism)))
+               values (v2/await-all (mapv #(%) batch))]
+           (recur (+ i parallelism) (into acc values)))
+         acc)))))
 
 (defn run-admitted
-  "A Spin yielding, in order, the values of the cells `cell-fns` start (each a
-   zero-arg fn returning a Spin, called when its cell is admitted), at most
-   `parallelism` running at a time: a new cell starts as soon as one ends.
+  "A task (a child of the caller's run) yielding, in order, the values of the
+   cells `cell-fns` start (each a zero-arg fn returning a task, called when
+   its cell is admitted), at most `parallelism` running at a time: a new cell
+   starts as soon as one ends.
 
-   A `spindel.work` parallel admission controller runs them and owns every
-   cell it started, so cancelling this Spin cancels the queued and running
-   cells (structured cancellation). The first cell that rejects rejects the
-   whole and cancels the rest; cells that contain their failures (complete-only
-   experiments) never reject. Each cell's outcome is delivered to its own
-   deferred and read back in cell order. The optional host `track-controller!`
-   registers physical cleanup ownership before the first cell is submitted."
-  ([cell-fns parallelism] (run-admitted cell-fns parallelism nil))
-  ([cell-fns parallelism track-controller!]
-   (let [cell-fns (vec cell-fns)
-         n (count cell-fns)]
+   `parallelism` worker tasks take the cells in order; every cell is a child
+   of a worker, so cancelling this task cancels the running cells and starts
+   no queued one (K2). The first cell that fails fails the whole and cancels
+   the rest (fail-fast); cells that contain their failures (complete-only
+   experiments) never fail. (Port step 5d, D4: replaces the `spindel.work`
+   admission controller.)"
+  [cell-fns parallelism]
+  (let [cell-fns (vec cell-fns)
+        n (count cell-fns)]
+    (v2/task
      (if (zero? n)
-       (sp/spin [])
-       (sp/spin
-        (let [outcomes (vec (repeatedly n sync/deferred))
-             ;; the first cell to fail, whichever finishes first: a fail-fast
-             ;; experiment stops there, not at the failure's turn in order
-              first-failure (sync/deferred)
-              failed? (atom false)
-              admission (work/parallel {:concurrency (max 1 parallelism)
-                                        :capacity n :ingress-capacity n}
-                                       (fn [i]
-                                         (work/task
-                                          (let [outcome (try {:ok (sp/await ((nth cell-fns i)))}
-                                                             (catch Throwable e {:error e}))]
-                                            (when (and (:error outcome) (compare-and-set! failed? false true))
-                                              (sync/deliver! first-failure (:error outcome)))
-                                            (sync/deliver! (nth outcomes i) outcome)
-                                            outcome))))]
-          (try
-           ;; Register the host's physical completion edge BEFORE any cell can
-           ;; start. A fail-fast error may return before posted cancellation is
-           ;; processed; its cleanup group must still own this controller.
-            (when track-controller! (track-controller! admission))
-            (doseq [i (range n)]
-              (when-not (work/submit! admission i)
-                (throw (ex-info "Experiment cell not admitted" {:type ::cell-not-admitted :cell i}))))
-            (work/close! admission)
-            (let [values (sp/await
-                          (comb/race
-                           (sp/spin
-                            (loop [i 0 acc (transient [])]
-                              (if (= i n)
-                                (persistent! acc)
-                                (let [{:keys [ok error]} (sp/await (nth outcomes i))]
-                                  (if error
-                                    (throw error)
-                                    (recur (inc i) (conj! acc ok)))))))
-                           (sp/spin (throw (sp/await first-failure)))))]
-              (sp/await (work/completion admission))
-              values)
-            (catch Throwable e
-              (work/cancel! admission)
-              (throw e))
-            (finally
-             ;; cancelled while awaiting: the cells go with it (a no-op once
-             ;; the controller has drained)
-              (work/cancel! admission)))))))))
+       []
+       (let [taken (atom 0)
+             values (atom (vec (repeat n nil)))
+             worker (fn []
+                      (v2/task
+                       (loop []
+                         (let [i (dec (swap! taken inc))]
+                           (when (< i n)
+                             (let [v (v2/await ((nth cell-fns i)))]
+                               (swap! values assoc i v)
+                               (recur)))))))]
+         (v2/await-all (mapv (fn [_] (worker)) (range (min n (max 1 parallelism)))))
+         @values)))))
 
 (defn passed?
   "The pass criterion of a cell: every check of its receipt held. A Scorecard
@@ -862,21 +826,19 @@
      [])))
 
 (defn run
-  "Return a lazy Spin for one complete ExperimentDef.
+  "Return a task (a child of the caller's run, or a root task of
+   `v2/*world*` on the host) for one complete ExperimentDef.
 
    `evaluators` is a host-owned map from exact verifier refs to Evaluator
    capabilities. All candidates, evaluators, environment policies, and host
-   admission ceilings are preflighted before the Spin can admit a Run. Cells
-   are constructed one at a time as the admission controller (`run-admitted`,
-   at most `:parallelism` running) admits them. Options include
-   ordinary evaluation `:from`/`:parent-run`/`:world-parent` plus host-owned `:parallelism`,
-   `:max-parallelism`, `:max-attempts`, an optional process-local
-   `:cleanup-group`, an exact `:world-setups` capability map for environments
-   that name setup references, and `:protocols` likewise for protocol
-   references. A caller-supplied cleanup group is known before realization and
-   can be joined with `evaluation/await-cleanups-for!` after a failed or
-   cancelled operation. When omitted, detached cleanup remains owned by the
-   Room and must be joined with `evaluation/await-cleanups!` at teardown.
+   admission ceilings are preflighted before the task is created. Cells are
+   started one at a time as `run-admitted` (at most `:parallelism` running)
+   admits them. Options include ordinary evaluation
+   `:from`/`:parent-run`/`:world-parent` plus host-owned `:parallelism`,
+   `:max-parallelism`, `:max-attempts`, an exact `:world-setups` capability
+   map for environments that name setup references, and `:protocols` likewise
+   for protocol references. Every cell is the task's child: cancelling the
+   task cancels them, and it has stopped once it joined (K3).
    Experiment batches initially require discard settlement; retained partial
    experiments need durable execution identity and recovery first.
 
@@ -911,7 +873,7 @@
    (run room team experiment evaluators {}))
   ([room team experiment evaluators
     {:keys [parallelism max-parallelism max-attempts world-setups protocols
-            cleanup-group resume? complete-only? on-result admit]
+            resume? complete-only? on-result admit]
      :or {parallelism 1 max-parallelism 16 max-attempts 256 world-setups {}
           protocols {}}
      :as opts}]
@@ -938,7 +900,7 @@
                                       [:environment/world :settlement])})))
    (when-let [unknown (seq (remove #{:from :parent-run :world-parent :parallelism
                                      :max-parallelism :max-attempts
-                                     :world-setups :protocols :cleanup-group
+                                     :world-setups :protocols
                                      :resume? :complete-only? :on-result :admit :experiment-capabilities :delegation-policy}
                                    (keys opts)))]
      (invalid! "Experiment contains unknown run options"
@@ -961,8 +923,7 @@
                        ::attempts-exceed-ceiling
                        {:attempt-count attempt-count
                         :max-attempts max-attempts}))
-         base-evaluation-opts (assoc (select-keys opts [:from :parent-run :world-parent :experiment-capabilities :delegation-policy])
-                                     :cleanup-group cleanup-group)
+         base-evaluation-opts (select-keys opts [:from :parent-run :world-parent :experiment-capabilities :delegation-policy])
          capabilities {:world-setups world-setups :protocols protocols}
          ;; Validate every distinct candidate/environment pairing once before
          ;; execution. Repetitions are constructed lazily per bounded batch.
@@ -970,44 +931,47 @@
                    definition (get-in experiment
                                       [:experiment/dataset
                                        :dataset/environments])]
-             (evaluation/evaluate
+             (evaluation/validate-evaluation
               room team (:candidate/agent candidate)
               definition (evaluator! evaluators definition)
               (cell-evaluation-opts capabilities base-evaluation-opts
                                     definition)))
-         ;; what each cell's candidate would be presented with now: a kept
-         ;; cell must have been made with exactly that, and so must a new one
-         current (current-inputs-ids room team experiment protocols world-setups opts)
-         {:keys [done stale]} (if resume? (completed-cells room experiment current) {:done {} :stale #{}})
-         _ (when (seq stale)
-             (tel/log! {:level :info :id ::inputs-changed
-                        :data {:experiment (:experiment/content-id experiment) :cells (count stale)}}
-                       "Cells made with other inputs run again"))
          cell-key (fn [job] [(get-in job [:candidate :candidate/id])
                              (get-in job [:environment :environment/content-id])
                              (:repetition job)])
          all-jobs (jobs experiment)
-         resumed (keep (fn [job]
-                         (when-let [a (get done (cell-key job))]
-                           {:attempt a :experiment/job (experiment-job job)
-                            :resumed? true}))
-                       all-jobs)
-         ;; constructors: a cell's Spin (and its Run) exists only once the
-         ;; admission controller starts it
-         cell-fns (map (fn [job]
-                         #(result-spin room team evaluators capabilities
-                                       base-evaluation-opts experiment job on-result
-                                       (boolean complete-only?) admit
-                                       (get current [(get-in job [:candidate :candidate/id])
-                                                     (get-in job [:environment :environment/content-id])])))
-                       (remove #(contains? done (cell-key %)) all-jobs))]
-     (sp/spin
-      (let [results (into (vec resumed)
+         ;; host work before the cells: what each cell's candidate would be
+         ;; presented with now (a kept cell must have been made with exactly
+         ;; that, and so must a new one), and for a resume the cells done
+         plan! (fn []
+                 (let [current (current-inputs-ids room team experiment protocols world-setups opts)
+                       {:keys [done stale]} (if resume? (completed-cells room experiment current) {:done {} :stale #{}})]
+                   (when (seq stale)
+                     (tel/log! {:level :info :id ::inputs-changed
+                                :data {:experiment (:experiment/content-id experiment) :cells (count stale)}}
+                               "Cells made with other inputs run again"))
+                   {:current current :done done :stale stale}))]
+     (v2/task
+      (let [{:keys [current done stale]} (host/blocking (plan!))
+            resumed (keep (fn [job]
+                            (when-let [a (get done (cell-key job))]
+                              {:attempt a :experiment/job (experiment-job job)
+                               :resumed? true}))
+                          all-jobs)
+            ;; constructors: a cell's task (and its Run) exists only once
+            ;; `run-admitted` starts it
+            cell-fns (mapv (fn [job]
+                             #(cell-task room team evaluators capabilities
+                                         base-evaluation-opts experiment job on-result
+                                         (boolean complete-only?) admit
+                                         (get current [(get-in job [:candidate :candidate/id])
+                                                       (get-in job [:environment :environment/content-id])])))
+                           (remove #(contains? done (cell-key %)) all-jobs))
+            results (into (vec resumed)
                           ;; complete-only cells contain their failures, so
                           ;; every cell runs; a fail-fast experiment stops at
                           ;; the first cell that fails, cancelling the rest
-                          (sp/await (run-admitted cell-fns parallelism
-                                                  #(evaluation/track-controller! room cleanup-group %))))
+                          (v2/await (run-admitted cell-fns parallelism)))
             errors (filterv :error results)
             refused (filterv :refused results)]
         (when (and (seq errors) (not complete-only?))
@@ -1030,15 +994,14 @@
                                                       errors)
                                         :faults (count (filter #(and (:attempt %) (not (verdict? (:attempt %))))
                                                                results))}}
-                          ;; a durable write: off the drain
-                          (sp/await (blocking/blocking
-                                     #(->> results
-                                           (make-scorecard experiment)
-                                           (persist-scorecard! room)))))]
+                          ;; a durable write: host work
+                          (host/blocking
+                           (->> results
+                                (make-scorecard experiment)
+                                (persist-scorecard! room))))]
           {:experiment experiment
            :execution {:parallelism parallelism
-                       :attempt-count attempt-count
-                       :cleanup-group cleanup-group}
+                       :attempt-count attempt-count}
            ;; cells whose verdicts were made with other inputs: run again
            :stale-cells (count stale)
            :results results

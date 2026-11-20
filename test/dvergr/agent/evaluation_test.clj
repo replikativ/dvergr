@@ -12,16 +12,12 @@
             [dvergr.room.store :as store]
             [dvergr.room.store.memory :as memory]
             [dvergr.rooms.forks :as forks]
-            [org.replikativ.spindel.core :as sp]
-            [org.replikativ.spindel.blocking :as blocking]
-            [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.engine.protocols :as rtp]
-            [org.replikativ.spindel.spin.combinators :as comb]
-            [org.replikativ.spindel.spin.core :as spin-core]
-            [org.replikativ.spindel.yggdrasil :as ygg]))
+            [dvergr.runtime.ctx :as rctx]
+            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.v2.yggdrasil :as vygg]))
 
 (defn- test-room [id]
-  (d/make-room {:id id :store (memory/make)}))
+  (d/make-room {:id id :ctx (rctx/world) :store (memory/make)}))
 
 (defrecord RejectingAttemptStore [delegate]
   store/PRoomStore
@@ -59,51 +55,6 @@
         (do (Thread/sleep 5) (recur))
         :else false))))
 
-(deftest cleanup-groups-isolate-operation-failures
-  (let [room (test-room :cleanup-groups)
-        first-group (evaluation/cleanup-group)
-        second-group (evaluation/cleanup-group)
-        first-error (ex-info "first cleanup" {})
-        second-error (ex-info "second cleanup" {})
-        room-error (ex-info "room-owned cleanup" {})
-        first-task (#'evaluation/start-task!
-                    room first-group #(throw first-error))
-        second-task (#'evaluation/start-task!
-                     room second-group #(throw second-error))
-        room-task (#'evaluation/start-task! room nil #(throw room-error))]
-    (try
-      @(:gate first-task)
-      @(:gate second-task)
-      @(:gate room-task)
-      (let [failure (try
-                      (evaluation/await-cleanups-for! room first-group 1000)
-                      nil
-                      (catch clojure.lang.ExceptionInfo error error))]
-        (is (= :dvergr.agent.evaluation/cleanup-incomplete
-               (:type (ex-data failure))))
-        (is (= [first-error]
-               (mapv :error (:failures (ex-data failure))))))
-      (is (true? (evaluation/await-cleanups-for! room first-group 1000))
-          "the first group was consumed without touching the second")
-      (let [failure (try
-                      (evaluation/await-cleanups-for! room second-group 1000)
-                      nil
-                      (catch clojure.lang.ExceptionInfo error error))]
-        (is (= [second-error]
-               (mapv :error (:failures (ex-data failure))))))
-      (is (thrown? clojure.lang.ExceptionInfo
-                   (evaluation/await-cleanups-for! room :not-a-uuid 1000)))
-      (let [failure (try
-                      (evaluation/await-cleanups! room 1000)
-                      nil
-                      (catch clojure.lang.ExceptionInfo error error))]
-        (is (= [room-error]
-               (mapv :error (:failures (ex-data failure))))
-            "room teardown retains cleanup for operations without a group"))
-      (is (true? (evaluation/await-cleanups! room 1000)))
-      (finally
-        (d/close-room! room)))))
-
 (defn- definition [id opts]
   (environment/make-environment
    (merge {:id id
@@ -137,12 +88,10 @@
                :program {:kind :echo}})
         env (definition :test/parallel {})]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
+      (binding [v2/*world* (:ctx room)]
         (let [a (evaluation/evaluate room team :candidate env exact-evaluator)
               b (evaluation/evaluate room team :candidate env exact-evaluator)]
-          (is (empty? (run/active-runs (:id room)))
-              "constructing evaluation Spins has no execution effect")
-          (let [results @(apply comb/parallel [a b])]
+          (let [results (v2/value (v2/task (v2/await-all [a b])))]
             (try
               (is (= 2 (count results)))
               (is (= 2 (count (set (map :run/id results)))))
@@ -200,17 +149,17 @@
          {:id :test/exact
           :version 1
           :basis "test:v1"
+          ;; host functions: they may block and run tasks to completion
           :observe (fn [{:keys [default]}]
-                     @(sp/spin default))
+                     (v2/value (binding [v2/*world* (rctx/world)] (v2/task default))))
           :verify (fn [environment evidence]
-                    @(sp/spin
-                      (let [exact? (= (:environment/task environment)
-                                      (:result evidence))]
-                        {:checks {:exact? exact?}
-                         :reward (if exact? 1.0 0.0)})))})]
+                    (let [exact? (= (:environment/task environment)
+                                    (:result evidence))]
+                      {:checks {:exact? exact?}
+                       :reward (if exact? 1.0 0.0)}))})]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
-        (let [result @(evaluation/evaluate room team :candidate env evaluator)]
+      (binding [v2/*world* (:ctx room)]
+        (let [result (v2/value (evaluation/evaluate room team :candidate env evaluator))]
           (try
             (is (= {:exact? true}
                    (get-in result [:attempt-receipt :attempt/checks])))
@@ -218,21 +167,20 @@
             (finally
               (discard-retained! result)))))
       (finally
-        (evaluation/await-cleanups! room 5000)
         (d/close-room! room)))))
 
 (deftest evaluation-fails-closed-when-attempt-certification-is-not-durable
   (let [delegate (memory/make)
-        room (d/make-room {:id :evaluation-attempt-durability
+        room (d/make-room {:id :evaluation-attempt-durability :ctx (rctx/world)
                            :store (->RejectingAttemptStore delegate)})
         team (roster/make-agent (roster/make-roster)
                                 {:id :candidate :program {:kind :echo}})
         env (definition :test/attempt-durability {})]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
+      (binding [v2/*world* (:ctx room)]
         (let [error (try
-                      @(evaluation/evaluate room team :candidate env
-                                            exact-evaluator)
+                      (v2/value (evaluation/evaluate room team :candidate env
+                                            exact-evaluator))
                       nil
                       (catch Throwable error error))
               run-id (:run/id (ex-data error))]
@@ -289,9 +237,9 @@
           :observe (fn [_] {:live (atom 1)})
           :verify (fn [_ _] {:checks {} :reward 0.0})})]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
+      (binding [v2/*world* (:ctx room)]
         (let [error (try
-                      @(evaluation/evaluate room team :candidate env evaluator)
+                      (v2/value (evaluation/evaluate room team :candidate env evaluator))
                       nil
                       (catch clojure.lang.ExceptionInfo error error))]
           (is (= :dvergr.agent.evaluation/certification-failed
@@ -331,8 +279,8 @@
                      default)
           :verify (fn [_ _] {:checks {:verified? true} :reward 1.0})})]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
-        (let [result @(evaluation/evaluate room team :candidate env evaluator)
+      (binding [v2/*world* (:ctx room)]
+        (let [result (v2/value (evaluation/evaluate room team :candidate env evaluator))
               fork (registry/lookup (get-in result [:run/result :run/world]))]
           (is (false? (get-in @premature [:merge :ok?])))
           (is (false? (get-in @premature [:discard :ok?])))
@@ -350,12 +298,11 @@
 (defn- cancel-in-settlement-handoff
   ([stage] (cancel-in-settlement-handoff stage nil))
   ([stage failed-discard]
-   (let [room (test-room (keyword (str "evaluation-handoff-" (name stage))))
+   (let [room (test-room (keyword (str "evaluation-handoff-" (name stage) "-" (random-uuid))))
          team (roster/make-agent (roster/make-roster)
                                  {:id :candidate :program {:kind :echo}})
          env (definition :test/handoff {})
-         group (evaluation/cleanup-group)
-         entered (promise) release (promise)
+         entered (promise) release (java.util.concurrent.CountDownLatch. 1)
          hire program/hire-prepared-in! observe program/observe
          discard forks/discard-deferred!
          verified (atom 0)
@@ -363,18 +310,22 @@
                           (fn [& args]
                             (swap! verified inc)
                             (apply (:verify exact-evaluator) args)))
+         ;; host work that does not stop on interrupt, as native admission or
+         ;; a store read may not
          pause! (fn [handle]
                   (deliver entered handle)
-                  @release
+                  (loop []
+                    (when-not (try (.await release) true (catch InterruptedException _ false))
+                      (recur)))
                   handle)]
      (try
        (with-redefs [program/hire-prepared-in!
                      (fn [& args]
                        (let [handle (apply hire args)]
                          (when (= stage :admission)
-                          ;; Native work has returned, but the evaluation has
-                          ;; not received its handle. No timing assumption.
-                           @(program/result-spin handle)
+                           ;; The Run has ended, but the evaluation has not
+                           ;; received its handle. No timing assumption.
+                           @handle
                            (pause! handle))
                          handle))
                      program/observe
@@ -387,38 +338,31 @@
                        (if (and failed-discard (= :evaluation-cancelled (second args)))
                          failed-discard
                          (apply discard args)))]
-         (binding [ec/*execution-context* (:ctx room)]
-           (let [evaluation (evaluation/evaluate room team :candidate env evaluator {:cleanup-group group})]
-             (sp/spawn! evaluation)
-             (let [handle (deref entered 30000 ::timeout)]
-               (is (not= ::timeout handle) "The exact native handoff seam was reached")
-               (when-not (= ::timeout handle)
-                 (let [before (observe room handle)]
-                   (is (= :completed (:run/status before)))
-                   (is (= :deferred (:run/settlement-status before)))
-                   (spin-core/cancel-spin! evaluation)
-                   (deliver release true)
-                   (is (not= ::timeout
-                             (try (deref evaluation 5000 ::timeout)
-                                  (catch Throwable _ ::cancelled))))
-                   (if failed-discard
-                     (is (thrown? clojure.lang.ExceptionInfo
-                                  (evaluation/await-cleanups-for! room group 5000)))
-                     (is (true? (evaluation/await-cleanups-for! room group 5000))))
-                   (let [after (observe room handle)]
-                     (is (= (if failed-discard :deferred :discarded)
-                            (:run/settlement-status after)))
-                     (is (= (boolean failed-discard)
-                            (some? (registry/lookup (:run/world after)))))
-                     (is (zero? @verified))
-                     (is (empty? (store/-list-attempts (:store room) (:id room) {})))
-                     (is (empty? (run/active-runs (:id room)))))))))))
+         (binding [v2/*world* (:ctx room)]
+           (let [evaluation (evaluation/evaluate room team :candidate env evaluator)
+                 handle (deref entered 30000 ::timeout)]
+             (is (not= ::timeout handle) "The exact native handoff seam was reached")
+             (when-not (= ::timeout handle)
+               (let [before (observe room handle)]
+                 (is (= :completed (:run/status before)))
+                 (is (= :deferred (:run/settlement-status before)))
+                 (v2/cancel-task! evaluation)
+                 (.countDown release)
+                 (is (true? (v2/await-joined evaluation 5000 false)) "the cancelled evaluation joined")
+                 ;; its owner discards the uncertified world once it joined
+                 (is (wait-until #(let [after (observe room handle)]
+                                    (and (= (if failed-discard :deferred :discarded)
+                                            (:run/settlement-status after))
+                                         (= (boolean failed-discard)
+                                            (some? (registry/lookup (:run/world after))))))
+                                 5000))
+                 (let [after (observe room handle)]
+                   (is (zero? @verified))
+                   (is (empty? (store/-list-attempts (:store room) (:id room) {})))
+                   (is (empty? (run/active-runs (:id room))))))))))
        (finally
-         (deliver release true)
-        ;; The regression must leave even the OLD implementation's failed
-        ;; fixture recoverable; only these exact locally owned worlds qualify.
-         (binding [ec/*execution-context* (:ctx room)]
-           (evaluation/await-cleanups-for! room group 5000)
+         (.countDown release)
+         (binding [v2/*world* (:ctx room)]
            (doseq [row (run/runs room {:limit 10})
                    :let [fork (registry/lookup (:run/world row))]
                    :when (and fork (forks/deferred? fork))]
@@ -453,11 +397,10 @@
                      default)
           :verify (fn [_ _] {:checks {:verified? true} :reward 1.0})})]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
+      (binding [v2/*world* (:ctx room)]
         (let [attempt (evaluation/evaluate room team :candidate env evaluator)]
-          (sp/spawn! attempt)
           (is (= true (deref entered 5000 ::timeout)))
-          (spin-core/cancel-spin! attempt)
+          (v2/cancel-task! attempt)
           (deliver release true)
           (is (wait-until
                #(let [{:run/keys [id world]} @observed
@@ -483,6 +426,7 @@
         env (definition :test/cancel-release {})
         entered (promise)
         release (promise)
+        interrupted (promise)
         observed (atom nil)
         original-release forks/release-deferred!
         evaluator
@@ -497,13 +441,15 @@
       (with-redefs [forks/release-deferred!
                     (fn [fork reason claim!]
                       (deliver entered true)
-                      @release
+                      ;; the cancelled certification is interrupted here (K1)
+                      (try @release
+                           (catch InterruptedException e (deliver interrupted true) (throw e)))
                       (original-release fork reason claim!))]
-        (binding [ec/*execution-context* (:ctx room)]
+        (binding [v2/*world* (:ctx room)]
           (let [attempt (evaluation/evaluate room team :candidate env evaluator)]
-            (sp/spawn! attempt)
             (is (= true (deref entered 5000 ::timeout)))
-            (spin-core/cancel-spin! attempt)
+            (v2/cancel-task! attempt)
+            (is (= true (deref interrupted 5000 ::timeout)))
             (deliver release true)
             (is (wait-until
                  #(let [{:run/keys [id world]} @observed
@@ -512,7 +458,10 @@
                          (= :evaluation-cancelled
                             (:run/settlement-reason durable))
                          (nil? (registry/lookup world))))
-                 5000))
+                 10000)
+                (pr-str (select-keys (run/run room (:run/id @observed))
+                                     [:run/settlement-status :run/settlement-reason])
+                        (some-> (registry/lookup (:run/world @observed)) d/fork-status)))
             (is (nil? (store/-load-attempt (:store room) (:id room)
                                            (:run/id @observed)))
                 "cancellation at the affine claim gate wins before persistence"))))
@@ -536,16 +485,15 @@
             ;; Exercise the ordinary ambient Spindel state API, not only an
             ;; explicit Room operation. This state must land in the candidate
             ;; fork and disappear with its discard, never touch the parent.
-            (ec/swap-state! [:test :world-setup] (constantly run-id))
+            (v2/assoc-in-world! (v2/current-world) [:test :world-setup] run-id)
             (d/post! work-room
                      (d/message :fixture :_fixture {:run/id run-id}))
             {:fixture/run-id run-id
              :ambient-is-work-context?
-             (identical? (ec/current-execution-context) (:ctx work-room))
-             :ambient-spin-detached? (nil? ec/*spin-id*)
-             :work-state (ec/get-state [:test :world-setup])
-             :parent-state (rtp/get-state (:ctx room)
-                                          [:test :world-setup])})})
+             (identical? (v2/current-world) (:ctx work-room))
+             :ambient-spin-detached? (nil? (v2/active-run))
+             :work-state (v2/get-in-world (v2/current-world) [:test :world-setup])
+             :parent-state (v2/get-in-world (:ctx room) [:test :world-setup])})})
         evaluator
         (evaluation/make-evaluator
          {:id :test/exact :version 1 :basis "test:v1"
@@ -583,9 +531,9 @@
                          0.0)}))})]
     (try
       (is (= setup-ref (evaluation/world-setup-ref setup)))
-      (binding [ec/*execution-context* (:ctx room)]
-        (let [result @(evaluation/evaluate room team :candidate env evaluator
-                                           {:world-setup setup})]
+      (binding [v2/*world* (:ctx room)]
+        (let [result (v2/value (evaluation/evaluate room team :candidate env evaluator
+                                           {:world-setup setup}))]
           (is (= {:exact? true :isolated? true :same-run? true
                   :ambient-isolated? true}
                  (get-in result [:attempt-receipt :attempt/checks])))
@@ -594,7 +542,7 @@
           (is (nil? (registry/lookup
                      (get-in result [:run/result :run/world]))))))
       (is (empty? (filter #(= :fixture (:from %)) (d/messages room))))
-      (is (nil? (rtp/get-state (:ctx room) [:test :world-setup])))
+      (is (nil? (v2/get-in-world (:ctx room) [:test :world-setup])))
       (is (empty? (run/active-runs (:id room))))
       (finally
         (d/close-room! room)))))
@@ -624,19 +572,19 @@
                                                  exact-evaluator
                                                  {:world-setup wrong})))
       (is (empty? (run/runs room)))
-      (binding [ec/*execution-context* (:ctx room)]
+      (binding [v2/*world* (:ctx room)]
         (is (thrown-with-msg? clojure.lang.ExceptionInfo
                               #"deliberate setup failure"
-                              @(evaluation/evaluate room team :candidate env
+                              (v2/value (evaluation/evaluate room team :candidate env
                                                     exact-evaluator
-                                                    {:world-setup failing}))))
+                                                    {:world-setup failing})))))
       (let [[failed] (run/runs room)]
         (is (= :failed (:run/status failed)))
         (is (= :world-setup-failed (:run/reason failed)))
         (is (= :discarded (:run/settlement-status failed)))
         (is (some #(= (:run/trigger failed) (:id %)) (d/messages room))
             "the failed Run retains a real causal trigger")
-        (binding [ec/*execution-context* (:ctx room)]
+        (binding [v2/*world* (:ctx room)]
           (is (nil? (registry/lookup (:run/world failed))))))
       (is (empty? (filter #(= :fixture (:from %)) (d/messages room))))
       (is (empty? (run/active-runs (:id room))))
@@ -644,20 +592,19 @@
         (d/close-room! room)))))
 
 (deftest world-setup-timeout-is-supervised-and-never-scored
+  ;; The Run's one deadline (K5) expires while its trusted setup runs: the
+  ;; setup's host work is interrupted and joined, the Run fails as a host
+  ;; fault of setup, and nothing is scored.
   (let [room (test-room :evaluation-world-setup-timeout)
         team (roster/make-agent (roster/make-roster)
                                 {:id :candidate :program {:kind :echo}})
         env (definition :test/setup-timeout
-              {:limits {:timeout-ms 60000 :cancel-timeout-ms 2000}
+              {:limits {:timeout-ms 1500}
                :world {:isolation :ctx :settlement :discard
                        :setup {:setup/id :test/slow :setup/version 1}}})
-        group (evaluation/cleanup-group)
         entered (promise)
         interrupted (promise)
-        expired-at (promise)
-        deadlines (atom [])
         hold (java.util.concurrent.CountDownLatch. 1)
-        hire program/hire-prepared-in!
         setup (evaluation/make-world-setup
                {:id :test/slow
                 :prepare
@@ -669,51 +616,29 @@
                       (deliver interrupted true)
                       (throw error))))})]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
-        (with-redefs-fn
-          {#'evaluation/remaining-ms
-           (fn [deadline]
-             (swap! deadlines conj deadline)
-             (if (realized? entered)
-               (do (deliver expired-at (System/nanoTime)) 0)
-               60000))
-           #'program/hire-prepared-in!
-           (fn [& args]
-             (let [handle (apply hire args)]
-               ;; Expire this SAME execution deadline only once setup has
-               ;; actually entered. Cold admission is not the latency under
-               ;; test. The wait is on the native admission worker.
-               (when-not (true? (deref entered 30000 ::timeout))
-                 (throw (ex-info "World setup did not enter" {})))
-               handle))}
-          (fn []
-            (let [error (try
-                          @(evaluation/evaluate room team :candidate env
-                                                exact-evaluator
-                                                {:world-setup setup :cleanup-group group})
-                          nil
-                          (catch clojure.lang.ExceptionInfo error error))]
-              (is (= true (deref entered 1000 ::timeout)))
-              (is (= true (deref interrupted 1000 ::timeout)))
-              (is (= ::evaluation/world-setup-failed
-                     (:type (ex-data error))))
-              (is (realized? expired-at))
-              (when (realized? expired-at)
-                (is (< (- (System/nanoTime) @expired-at) 5000000000)))
-              (is (<= 2 (count @deadlines)))
-              (is (apply = @deadlines) "setup expiry does not reset the admission deadline")
-              (is (true? (evaluation/await-cleanups-for! room group 5000)))))))
-      (let [[cancelled] (run/runs room)]
-        (is (= :cancelled (:run/status cancelled)))
-        (is (= :world-setup-cancelled (:run/reason cancelled)))
-        (is (= :discarded (:run/settlement-status cancelled)))
-        (is (some #(= (:run/trigger cancelled) (:id %)) (d/messages room))))
+      (binding [v2/*world* (:ctx room)]
+        (let [started (System/nanoTime)
+              error (try
+                      (v2/value (evaluation/evaluate room team :candidate env
+                                                     exact-evaluator
+                                                     {:world-setup setup}))
+                      nil
+                      (catch clojure.lang.ExceptionInfo error error))]
+          (is (= true (deref entered 1000 ::timeout)))
+          (is (= true (deref interrupted 1000 ::timeout)))
+          (is (= ::evaluation/world-setup-failed (:type (ex-data error))))
+          (is (< (- (System/nanoTime) started) 10000000000)
+              "setup expiry ends the evaluation by the same deadline")))
+      (let [[expired] (run/runs room)]
+        (is (= :failed (:run/status expired)))
+        (is (= :world-setup-cancelled (:run/reason expired)))
+        (is (= :discarded (:run/settlement-status expired)))
+        (is (some #(= (:run/trigger expired) (:id %)) (d/messages room))))
       (is (empty? (filter #(= :candidate (:from %)) (d/messages room))))
       (is (empty? (episode/attempts room)))
       (is (empty? (run/active-runs (:id room))))
       (finally
         (.countDown hold)
-        (evaluation/await-cleanups-for! room group 5000)
         (d/close-room! room)))))
 
 (deftest world-setup-failure-retains-recovery-when-discard-fails
@@ -727,15 +652,15 @@
                {:id :test/failing
                 :prepare #(throw (ex-info "broken fixture" %))})]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
+      (binding [v2/*world* (:ctx room)]
         (with-redefs [d/discard-deferred
                       (fn [& _] (throw (ex-info "discard unavailable" {})))]
           (is (thrown-with-msg? clojure.lang.ExceptionInfo #"broken fixture"
-                                @(evaluation/evaluate room team :candidate env
+                                (v2/value (evaluation/evaluate room team :candidate env
                                                       exact-evaluator
-                                                      {:world-setup setup})))))
+                                                      {:world-setup setup}))))))
       (let [[failed] (run/runs room)
-            retained (binding [ec/*execution-context* (:ctx room)]
+            retained (binding [v2/*world* (:ctx room)]
                        (registry/lookup (:run/world failed)))]
         (is (= :failed (:run/status failed)))
         (is (= :world-setup-failed (:run/reason failed)))
@@ -745,7 +670,7 @@
         (is (empty? (episode/attempts room)))
         (is (empty? (run/active-runs (:id room))))
         (when retained
-          (binding [ec/*execution-context* (:ctx room)]
+          (binding [v2/*world* (:ctx room)]
             (d/discard-deferred retained))))
       (finally
         (d/close-room! room)))))
@@ -761,9 +686,9 @@
           :observe (fn [{:keys [default]}] default)
           :verify (fn [_ _] {:checks {:not :boolean} :reward ##NaN})})]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
+      (binding [v2/*world* (:ctx room)]
         (let [error (try
-                      @(evaluation/evaluate room team :candidate env evaluator)
+                      (v2/value (evaluation/evaluate room team :candidate env evaluator))
                       nil
                       (catch clojure.lang.ExceptionInfo error error))]
           (is (= :dvergr.agent.evaluation/certification-failed
@@ -787,14 +712,14 @@
               {:world {:isolation :ctx :settlement :discard}})
         world-id (atom nil)]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
+      (binding [v2/*world* (:ctx room)]
         (let [error
               (with-redefs [run/update-durable-settlement!
                             (fn [& _]
                               (throw (ex-info "store unavailable"
                                               {:type ::store-unavailable})))]
                 (try
-                  @(evaluation/evaluate room team :candidate env exact-evaluator)
+                  (v2/value (evaluation/evaluate room team :candidate env exact-evaluator))
                   nil
                   (catch clojure.lang.ExceptionInfo error
                     (reset! world-id (:run/world (ex-data error)))
@@ -827,7 +752,7 @@
         observations (atom 0)
         world-id (atom nil)]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
+      (binding [v2/*world* (:ctx room)]
         (let [error
               (with-redefs [run/update-durable-settlement!
                             (fn [parent id status & [reason]]
@@ -843,7 +768,7 @@
                                 (throw (ex-info "store remains unavailable"
                                                 {:type ::store-unavailable}))))]
                 (try
-                  @(evaluation/evaluate room team :candidate env exact-evaluator)
+                  (v2/value (evaluation/evaluate room team :candidate env exact-evaluator))
                   nil
                   (catch clojure.lang.ExceptionInfo error
                     (reset! world-id (:run/world (ex-data error)))
@@ -874,13 +799,13 @@
                                 {:id :candidate :program {:kind :echo}})
         original-update run/update-durable-settlement!]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
+      (binding [v2/*world* (:ctx room)]
         (let [handle (program/hire! room team :candidate
                                     {:task :work :settlement :deferred})
               result @handle
               run-id (program/run-id handle)
               fork (registry/lookup (:run/world result))]
-          (with-redefs [ygg/discard-fork!
+          (with-redefs [vygg/discard!
                         (fn [& _] (throw (ex-info "substrate failed" {})))]
             (is (false? (:ok? (forks/discard-deferred!
                                fork :test-discard))))
@@ -888,7 +813,7 @@
                    ((juxt :run/settlement-status :run/settlement-reason
                           (constantly (forks/deferred? fork)))
                     (run/run room run-id)))))
-          (with-redefs [ygg/discard-fork!
+          (with-redefs [vygg/discard!
                         (fn [& _] (throw (ex-info "substrate failed" {})))
                         run/update-durable-settlement!
                         (fn [parent id status & [reason]]
@@ -929,8 +854,8 @@
                       {:checks {:cancelled? cancelled? :observed-timeout? (true? (:timed-out? evidence))}
                        :reward (if cancelled? 1.0 0.0)}))})]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
-        (let [result @(evaluation/evaluate room team :slow env timeout-evaluator)
+      (binding [v2/*world* (:ctx room)]
+        (let [result (v2/value (evaluation/evaluate room team :slow env timeout-evaluator))
               receipt (:attempt-receipt result)]
           (is (= :cancelled (:attempt/status receipt)))
           (is (true? (get-in receipt [:attempt/metrics :timed-out?])))
@@ -962,7 +887,7 @@
                      default)
           :verify (fn [_ _] {:checks {:ok? true} :reward 1.0})})]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
+      (binding [v2/*world* (:ctx room)]
         (let [spin (evaluation/evaluate room team :slow env evaluator)
               ;; awaited at the host boundary, on its own thread
               pending (future (try @spin (catch clojure.lang.ExceptionInfo e e)))
@@ -984,61 +909,6 @@
               "not a model-timeout verdict")))
       (finally
         (d/close-room! room)))))
-
-(deftest a-failed-admission-leaves-no-cancellation-watch
-  (let [room (test-room :admission-registration)
-        team (roster/make-agent (roster/make-roster) {:id :candidate :program {:kind :echo}})
-        env (definition :test/admission-registration {:limits {:timeout-ms 5000 :cancel-timeout-ms 2000}})
-        evaluator (evaluation/make-evaluator
-                   {:id :test/exact :version 1 :basis "test:v1"
-                    :observe (fn [_] {}) :verify (fn [_ _] {:checks {:ok? true} :reward 1.0})})
-        watched #(set (keys @@#'run/watched-cancel-times))
-        before (watched)]
-    (try
-      (binding [ec/*execution-context* (:ctx room)]
-        (with-redefs-fn {#'evaluation/tracked-admission
-                         (fn [& _] (throw (ex-info "executor rejected" {:type ::rejected})))}
-          #(is (thrown? Exception @(evaluation/evaluate room team :candidate env evaluator))))
-        (is (= before (watched)) "the watch is taken when admission cannot be registered"))
-      (finally
-        (d/close-room! room)))))
-
-(deftest overdue-completion-is-a-host-fault-and-discards-its-world
-  (doseq [policy [:fault :verdict] mode [:timer-wins :observer-delayed]]
-    (let [room (test-room (keyword (str "overdue-" (name policy) "-" (name mode))))
-          team (roster/make-agent (roster/make-roster) {:id :candidate :program {:kind :echo}})
-          env (definition :test/overdue
-                {:limits {:timeout-ms 1000 :cancel-timeout-ms 2000 :on-timeout policy}})
-          calls (atom 0) timeout-calls (atom 0) timeout comb/timeout
-          evaluator (evaluation/make-evaluator
-                     {:id :test/exact :version 1 :basis "test:v1"
-                      :observe (fn [_] (swap! calls inc) {})
-                      :verify (fn [_ _] (swap! calls inc) {:checks {:ok? true} :reward 1.0})})]
-      (try
-        (binding [ec/*execution-context* (:ctx room)]
-          ;; The second timeout is the owned-result observer, after admission.
-          ;; Force both legal races without changing the candidate's outcome.
-          (with-redefs [comb/timeout
-                        (fn [source ms fallback]
-                          (if (= 2 (swap! timeout-calls inc))
-                            (sp/spin
-                             (let [result (sp/await source)]
-                               (if (= :timer-wins mode)
-                                 fallback
-                                 (do (sp/await (blocking/blocking #(Thread/sleep 1100))) result))))
-                            (timeout source ms fallback)))]
-            (let [error (try @(evaluation/evaluate room team :candidate env evaluator)
-                             nil (catch clojure.lang.ExceptionInfo e e))
-                  [durable] (run/runs room)]
-              (is (= ::evaluation/certification-failed (:type (ex-data error))))
-              (is (= ::evaluation/overdue-completion (:type (ex-data (ex-cause error)))))
-              (is (zero? @calls) "late observation is not evidence for an authored quality verifier")
-              (is (empty? (episode/attempts room)))
-              (is (= :completed (:run/status durable)) "do not rewrite the completed durable Run")
-              (is (nil? (registry/lookup (:run/world durable))))
-              (is (true? (evaluation/await-cleanups! room 2000)))
-              (is (empty? (run/active-runs (:id room)))))))
-        (finally (d/close-room! room))))))
 
 (defrecord BlockingStartStore [delegate entered release]
   store/PRoomStore
@@ -1064,30 +934,29 @@
 
 (deftest deadline-covers-blocked-admission-and-keeps-late-run-owned
   (let [entered (promise) release (promise)
-        group (evaluation/cleanup-group)
-        room (d/make-room {:id :evaluation-admission-deadline
+        room (d/make-room {:id :evaluation-admission-deadline :ctx (rctx/world)
                            :store (->BlockingStartStore (memory/make) entered release)})
         team (roster/make-agent (roster/make-roster)
                                 {:id :candidate :program {:kind :echo}})
         env (definition :test/admission-deadline
-              {:limits {:timeout-ms 250 :cancel-timeout-ms 2000}})]
+              {:limits {:timeout-ms 250}})]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
-        (let [attempt (evaluation/evaluate room team :candidate env exact-evaluator
-                                           {:cleanup-group group})
-              result (future (try @attempt (catch Throwable t t)))
+      (binding [v2/*world* (:ctx room)]
+        (let [attempt (evaluation/evaluate room team :candidate env exact-evaluator)
+              result (future (try (v2/value attempt) (catch Throwable t t)))
               id (deref entered 2000 ::timeout)
               error (deref result 3000 ::timeout)]
           (is (uuid? id))
           (is (= ::evaluation/admission-timeout (:type (ex-data error))))
           (is (= :admission (:phase (ex-data error))))
-          (is (thrown? clojure.lang.ExceptionInfo
-                       (evaluation/await-cleanups-for! room group 1))
-              "timing out the observer does not release blocked admission")
+          (is (false? (v2/await-joined attempt 100 false))
+              "timing out the admission does not abandon its blocked host work: the evaluation joins with it")
           (deliver release true)
-          (is (true? (evaluation/await-cleanups-for! room group 5000)))
-          (is (not= :running (:run/status (run/run room id))))
-          (is (empty? (run/active-runs (:id room))))
+          (is (true? (v2/await-joined attempt 5000 false)))
+          (is (wait-until #(and (not= :running (:run/status (run/run room id)))
+                                (empty? (run/active-runs (:id room))))
+                          5000)
+              "the late Run ends by the same deadline")
           (is (empty? (episode/attempts room)))
           (is (empty? (filter #(= :candidate (:from %)) (d/messages room)))
               "a late admitted Run never performs candidate work")))
@@ -1096,62 +965,38 @@
         (d/close-room! room)))))
 
 (deftest admission-and-execution-share-one-budget
+  ;; Admission takes most of the deadline; the Run's execution gets what is
+  ;; left of the same deadline, not a fresh one.
   (let [entered (promise) release (promise)
-        executing (promise)
-        hire program/hire-prepared-in!
-        execute @#'program/execute-deterministic-program
-        deadlines (atom [])
-        room (d/make-room {:id :evaluation-shared-deadline
+        room (d/make-room {:id :evaluation-shared-deadline :ctx (rctx/world)
                            :store (->BlockingStartStore (memory/make) entered release)})
         team (roster/make-agent (roster/make-roster)
                                 {:id :candidate :program {:kind :scripted :delay-ms 60000 :reply "late"}})
-        env (definition :test/shared-deadline
-              {:limits {:timeout-ms 60000 :cancel-timeout-ms 5000}})]
+        env (definition :test/shared-deadline {:limits {:timeout-ms 3000}})]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
-        (with-redefs-fn
-          {#'evaluation/remaining-ms
-           (fn [deadline]
-             ;; Admission has time; once it completes the same deadline is
-             ;; exhausted. No race between wall-clock sleep and CI scheduling.
-             (if (= 1 (count (swap! deadlines conj deadline))) 60000 0))
-           #'program/execute-deterministic-program
-           (fn [& args]
-             (let [execution (apply execute args)]
-               (sp/spin
-                (deliver executing true)
-                (sp/await execution))))
-           #'program/hire-prepared-in!
-           (fn [& args]
-             (let [handle (apply hire args)]
-               ;; This test exercises expiry DURING execution, not the
-               ;; separately tested world-setup cancellation path. Admission
-               ;; is native work: wait here, never on the engine drain.
-               (when-not (true? (deref executing 10000 ::timeout))
-                 (throw (ex-info "Candidate did not enter execution" {})))
-               handle))}
-          (fn []
-            (let [result (future @(evaluation/evaluate room team :candidate env exact-evaluator))]
-              (is (uuid? (deref entered 10000 ::timeout)))
-              (deliver release true)
-              (let [attempt (deref result 10000 ::timeout)]
-                (is (not= ::timeout attempt))
-                (is (true? (get-in attempt [:attempt-receipt :attempt/metrics :timed-out?])))
-                (is (not= :completed (get-in attempt [:run/result :run/status]))))
-              (is (<= 2 (count @deadlines)))
-              (is (apply = @deadlines) "execution must not start a fresh deadline")
-              (is (empty? (run/active-runs (:id room))))))))
+      (binding [v2/*world* (:ctx room)]
+        (let [started (System/nanoTime)
+              result (future (v2/value (evaluation/evaluate room team :candidate env exact-evaluator)))]
+          (is (uuid? (deref entered 10000 ::timeout)))
+          (Thread/sleep 2000)
+          (deliver release true)
+          (let [attempt (deref result 10000 ::timeout)
+                elapsed-ms (/ (- (System/nanoTime) started) 1e6)]
+            (is (not= ::timeout attempt))
+            (is (true? (get-in attempt [:attempt-receipt :attempt/metrics :timed-out?])))
+            (is (not= :completed (get-in attempt [:run/result :run/status])))
+            (is (< elapsed-ms 4500) "execution must not start a fresh deadline"))
+          (is (empty? (run/active-runs (:id room))))))
       (finally
         (deliver release true)
         (d/close-room! room)))))
 
 (deftest cancellation-during-admission-leaves-no-live-run
-  ;; admission runs off the drain and is not interrupted half way: a cell
+  ;; admission is host work that is not interrupted half way: a cell
   ;; cancelled while its Run is being admitted cancels the admitted Run
   (let [entered (promise)
         release (promise)
-        group (evaluation/cleanup-group)
-        room (d/make-room {:id :evaluation-cancel-admission
+        room (d/make-room {:id :evaluation-cancel-admission :ctx (rctx/world)
                            :store (->BlockingStartStore (memory/make) entered release)})
         team (roster/make-agent (roster/make-roster)
                                 ;; runs until cancelled: only the abandon step ends it
@@ -1162,184 +1007,24 @@
                     :observe (fn [{:keys [default]}] default)
                     :verify (fn [_ _] {:checks {:verified? true} :reward 1.0})})]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
-        (let [attempt (evaluation/evaluate room team :candidate env evaluator {:cleanup-group group})
-              settled (future (try @attempt (catch Throwable _ ::cancelled)))]
+      (binding [v2/*world* (:ctx room)]
+        (let [attempt (evaluation/evaluate room team :candidate env evaluator)
+              settled (future (try (v2/value attempt) (catch Throwable _ ::cancelled)))]
           (let [run-id (deref entered 5000 ::timeout)]
             (is (uuid? run-id) "admission reached the Run's durable start")
-            (spin-core/cancel-spin! attempt)
-            (is (= ::cancelled (deref settled 5000 ::timeout)) "the cell is cancelled while admission is blocked")
-            (is (thrown? clojure.lang.ExceptionInfo
-                         (evaluation/await-cleanups-for! room group 1))
+            (v2/cancel-task! attempt)
+            (is (false? (v2/await-joined attempt 100 false))
                 "a cancelled cell still owns its blocked admission")
             (deliver release true)
-            (is (true? (evaluation/await-cleanups-for! room group 5000)))
-            (is (let [r (run/run room run-id)]
-                  (and r (not= :running (:run/status r))
-                       (not (contains? (set (map :run/id (run/active-runs))) run-id))))
+            (is (= ::cancelled (deref settled 5000 ::timeout)))
+            (is (true? (v2/await-joined attempt 5000 false)))
+            (is (wait-until #(let [r (run/run room run-id)]
+                               (and r (not= :running (:run/status r))
+                                    (not (contains? (set (map :run/id (run/active-runs))) run-id))))
+                            5000)
                 "the Run admitted for the cancelled cell does not stay live")
             (is (nil? (store/-load-attempt (:store room) (:id room) run-id))
                 "a cancelled cell certifies no Attempt"))))
       (finally
         (d/close-room! room)))))
 
-(deftest queued-admission-is-owned-before-executor-start
-  (let [room (test-room :tracked-queued-admission)
-        group (evaluation/cleanup-group)
-        queued (promise)
-        admitted (atom 0)]
-    (try
-      (binding [ec/*execution-context* (:ctx room)]
-        (let [admission (with-redefs [host/submit!
-                                      (fn [f] (deliver queued f) (promise))]
-                          (#'evaluation/tracked-admission
-                           room group #(swap! admitted inc) (fn [_]) (fn [_ _] {:ok? true})))]
-          ((:cancel! admission))
-          (is (thrown? clojure.lang.ExceptionInfo
-                       (evaluation/await-cleanups-for! room group 1))
-              "the real cleanup gate exists while executor work is queued")
-          (@queued)
-          (is (zero? @admitted))
-          (is (true? (evaluation/await-cleanups-for! room group 5000)))
-          (is (thrown? java.util.concurrent.CancellationException
-                       ((:await admission))))))
-      (finally (d/close-room! room)))))
-
-(deftest cancelled-admission-remains-owned-until-physical-completion
-  (let [room (test-room :tracked-admission-completion)
-        group (evaluation/cleanup-group)
-        returned (promise)
-        observed (promise)
-        cancelled (promise)
-        discarded (atom [])]
-    (try
-      (binding [ec/*execution-context* (:ctx room)]
-        (with-redefs [program/result-spin (fn [h] (deliver observed h) returned)]
-          (let [admission (#'evaluation/tracked-admission
-                           room group (constantly :handle) #(deliver cancelled %)
-                           (fn [handle result]
-                             (swap! discarded conj [handle result])
-                             {:ok? true}))]
-            (is (= :handle ((:await admission))))
-            (is (= :handle (deref observed 5000 ::timeout)))
-            ((:cancel! admission))
-            (is (false? ((:handoff! admission))) "cancellation wins the ownership transfer")
-            (is (false? ((:await-handoff admission))))
-            (is (= :handle (deref cancelled 5000 ::timeout)))
-            (is (thrown? clojure.lang.ExceptionInfo
-                         (evaluation/await-cleanups-for! room group 1)))
-            (deliver returned {:run/status :cancelled})
-            (is (true? (evaluation/await-cleanups-for! room group 5000)))
-            (is (= [[:handle {:run/status :cancelled}]] @discarded)))))
-      (finally
-        (deliver returned {:run/status :cancelled})
-        (d/close-room! room)))))
-
-(deftest scorer-transfer-cannot-be-reclaimed-by-admission-cancellation
-  (let [room (test-room :tracked-scorer-transfer)
-        group (evaluation/cleanup-group)
-        completed (promise)
-        observed (promise)
-        abandoned (atom [])]
-    (try
-      (binding [ec/*execution-context* (:ctx room)]
-        (with-redefs [program/result-spin (fn [_] (deliver observed true) completed)]
-          (let [admission (#'evaluation/tracked-admission
-                           room group (constantly :handle)
-                           #(swap! abandoned conj [:cancel %])
-                           (fn [handle result]
-                             (swap! abandoned conj [:discard handle result])
-                             {:ok? true}))]
-            (is (= :handle ((:await admission))))
-            (is (true? (deref observed 5000 ::timeout)))
-            (is (true? ((:handoff! admission))))
-            ((:cancel! admission))
-            (is (true? ((:await-handoff admission))))
-            (is (thrown? clojure.lang.ExceptionInfo
-                         (evaluation/await-cleanups-for! room group 1))
-                "a handoff alone is not physical Run completion")
-            (deliver completed {:run/status :completed})
-            (is (true? (evaluation/await-cleanups-for! room group 5000)))
-            (is (empty? @abandoned)
-                "only the scorer may settle or compensate after transfer"))))
-      (finally
-        (deliver completed {:run/status :completed})
-        (d/close-room! room)))))
-
-(deftest uncertified-discard-must-acknowledge-before-cleanup-join
-  (doseq [ack [{:ok? true} {:ok? false :reason :test-discard-failed} nil]]
-    (let [room (test-room (keyword (str "tracked-discard-ack-" (random-uuid))))
-          group (evaluation/cleanup-group)
-          completed (promise)
-          discarding (promise)
-          release (promise)]
-      (try
-        (binding [ec/*execution-context* (:ctx room)]
-          (with-redefs [program/result-spin (fn [_] completed)]
-            (let [admission (#'evaluation/tracked-admission
-                             room group (constantly :handle) (fn [_])
-                             (fn [handle result]
-                               (deliver discarding [handle result])
-                               @release
-                               ack))]
-              (is (= :handle ((:await admission))))
-              (deliver completed {:run/status :completed :run/settlement-status :deferred})
-              (is (thrown? clojure.lang.ExceptionInfo
-                           (evaluation/await-cleanups-for! room group 1))
-                  "completed native work is still owned before a decision")
-              ((:cancel! admission))
-              (is (= [:handle {:run/status :completed :run/settlement-status :deferred}]
-                     (deref discarding 5000 ::timeout)))
-              (is (thrown? clojure.lang.ExceptionInfo
-                           (evaluation/await-cleanups-for! room group 1))
-                  "physical discard is still in progress")
-              (deliver release true)
-              (if (true? (:ok? ack))
-                (is (true? (evaluation/await-cleanups-for! room group 5000)))
-                (let [failure (try
-                                (evaluation/await-cleanups-for! room group 5000)
-                                nil
-                                (catch clojure.lang.ExceptionInfo error error))]
-                  (is (= ::evaluation/cleanup-incomplete (:type (ex-data failure))))
-                  (is (= ack (-> failure ex-data :failures first :error ex-data :result)))))
-              (is (true? (evaluation/await-cleanups-for! room group 5000)))
-              (is (false? ((:handoff! admission)))))))
-        (finally
-          (deliver completed {:run/status :completed})
-          (deliver release true)
-          (d/close-room! room))))))
-
-(deftest failed-abandon-cannot-release-a-live-child-cleanup-gate
-  (let [room (test-room :tracked-admission-abandon-error)
-        group (evaluation/cleanup-group)
-        entered (promise)
-        admit (promise)
-        observed (promise)
-        completed (promise)]
-    (try
-      (binding [ec/*execution-context* (:ctx room)]
-        (with-redefs [program/result-spin (fn [_] (deliver observed true) completed)]
-          (let [admission (#'evaluation/tracked-admission
-                           room group #(do (deliver entered true) @admit)
-                           (fn [_] (throw (ex-info "cancel transport failed" {})))
-                           (fn [_ _] {:ok? true}))]
-            (is (= true (deref entered 5000 ::timeout)))
-            ((:cancel! admission))
-            (deliver admit :handle)
-            (is (= :handle ((:await admission))))
-            (is (= true (deref observed 5000 ::timeout)))
-            (is (thrown? clojure.lang.ExceptionInfo
-                         (evaluation/await-cleanups-for! room group 1))
-                "failure to cancel does not imply physical completion")
-            (is (thrown? clojure.lang.ExceptionInfo
-                         (evaluation/await-cleanups-for! room group 1))
-                "repeated joins cannot forget a still-live child")
-            (deliver completed {:run/status :completed})
-            (is (thrown? clojure.lang.ExceptionInfo
-                         (evaluation/await-cleanups-for! room group 5000))
-                "the cancellation failure is reported, after physical completion")
-            (is (true? (evaluation/await-cleanups-for! room group 5000))))))
-      (finally
-        (deliver admit :handle)
-        (deliver completed {:run/status :completed})
-        (d/close-room! room)))))

@@ -11,23 +11,15 @@
             [dvergr.agent.run :as run]
             [dvergr.jobs :as jobs]
             [dvergr.resource :as resource]
-            [org.replikativ.spindel.core :as sp]
-            [org.replikativ.spindel.engine.core :as ec]))
-
-(defn- quiesce! [room group]
-  ;; A timeout is not permission to refund a live child. Failed tasks have
-  ;; quiesced but still make the job fail; retain that evidence across joins.
-  (loop [failure nil]
-    (let [error (try (evaluation/await-cleanups-for! room group) nil (catch Throwable t t))]
-      (if error
-        (do (Thread/sleep 25)
-            (recur (if (some :error (:failures (ex-data error))) (or failure error) failure)))
-        failure))))
+            [org.replikativ.spindel.v2.core :as v2]))
 
 (defn start!
-  "Start a preflighted child Job and return a Spin of its certified result.
-   Parent ownership is reserved BEFORE Job admission, even if the returned
-   Spin is ignored. The Job stays live until physical cleanup and wallet return.
+  "Start a preflighted child Job and return a task (a child of the caller's
+   run; on the host, a root task of `work-room`'s world) of its certified
+   result. Parent ownership is reserved BEFORE Job admission, even if the
+   returned task is ignored. The Job's work is the child experiment's task,
+   a child of the Job's task: the Job stays live until it joined and the
+   wallet returned.
    HOST-only :candidate-options may replace the child delegation scope with
    both explicit :experiment-capabilities and :delegation-policy. It does not
    change the original admission, ownership or funding authority.
@@ -62,37 +54,37 @@
          parent (:parent-run authority)
          ctx (:ctx work-room)
          world-parent (get host-options :world-parent work-room)
-         execution-ctx (:ctx world-parent)
-         done (binding [ec/*execution-context* ctx] (sp/deferred))
+         done (v2/deferred ctx)
          settled (promise)
-         group (evaluation/cleanup-group)
          allocation (atom (if (seq resources) :not-started :not-requested))
          admit!
          (fn []
            (let [job
                  (jobs/start!
-                  control-room (cond-> {:kind :experiment :ctx execution-ctx}
+                  control-room (cond-> {:kind :experiment}
                                  parent (assoc :parent parent)
                                  (:observation-ref host-options)
                                  (assoc :observation {:offer (invocations/content-id (:observation-ref host-options))
                                                       :experiment (:experiment/content-id definition)}))
+                  ;; the Job's work: a task in the control room's world (J2)
                   (fn [id]
-                    (when-let [admit! (:admit! host-options)] (admit! id))
-                    (when (seq resources)
-                      (reset! allocation :attempting)
-                      (resource/allocate-run! control-room id parent resources)
-                      (reset! allocation :allocated))
-                    (experiment/run
-                     control-room team definition (:evaluators capabilities)
-                     (merge candidate-options
-                            {:world-setups (:world-setups capabilities)
-                             :parallelism parallelism :parent-run id :world-parent world-parent
-                             :cleanup-group group :complete-only? true})))
+                    (v2/task
+                     (host/blocking
+                      (when-let [admit! (:admit! host-options)] (admit! id))
+                      (when (seq resources)
+                        (reset! allocation :attempting)
+                        (resource/allocate-run! control-room id parent resources)
+                        (reset! allocation :allocated)))
+                     (v2/await
+                      (experiment/run
+                       control-room team definition (:evaluators capabilities)
+                       (merge candidate-options
+                              {:world-setups (:world-setups capabilities)
+                               :parallelism parallelism :parent-run id :world-parent world-parent
+                               :complete-only? true})))))
                   :before-finish
                   (fn [id _ _]
-                    (let [failure (quiesce! control-room group)]
-                      (resource/reconcile-return! control-room id parent allocation)
-                      (when failure (throw failure))))
+                    (resource/reconcile-return! control-room id parent allocation))
                   :settled
                   (fn [status value]
                     (when-let [settled! (:settled! host-options)]
@@ -100,11 +92,10 @@
                        ;; acknowledgement held. Never publish before this hook.
                       (settled! status value))
                     (try
-                      (binding [ec/*execution-context* ctx]
-                        (sp/deliver! done (cond-> {:status status}
-                                            (= :completed status)
-                                            (merge (select-keys value [:scorecard :incomplete :refused :stale-cells]))
-                                            (instance? Throwable value) (assoc :error (ex-message value)))))
+                      (v2/deliver! done (cond-> {:status status}
+                                          (= :completed status)
+                                          (merge (select-keys value [:scorecard :incomplete :refused :stale-cells]))
+                                          (instance? Throwable value) (assoc :error (ex-message value))))
                       (finally (deliver settled true)))))]
              {:run/id (:id job)
               ::program/on-settled! (fn [acknowledge!] (host/submit! #(do @settled (acknowledge!))))
@@ -118,5 +109,5 @@
                                   #(run/cancel-room-run! (:id control-room) id)))
      (if (:return-receipt? host-options)
        {:job id :owner-run parent :invocation (:observation-ref host-options)}
-       (binding [ec/*execution-context* ctx]
-         (sp/spin (assoc (sp/await done) :job id)))))))
+       (binding [v2/*world* (or (v2/current-world) ctx)]
+         (v2/task (assoc (v2/await done) :job id)))))))

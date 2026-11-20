@@ -554,13 +554,18 @@
          (finally (.unlock lock)))))
 
 (defn log
-  "The bus's full message log (vector), history included. Host only."
+  "The bus's full message log (vector), history included. Host only. Once
+   the bus's world is released, the log read last (a room's close reads it
+   before the release) stays readable: a closed fork room is reviewed by it
+   (F11)."
   [bus]
   (let [cache (:log-cache bus)]
     (locking cache
       (let [{:keys [pos entries]} @cache]
         (loop [p pos acc (transient entries)]
-          (let [r (when (v2/ready? p) (v2/value p))]
+          (let [r (try (when (v2/ready? p) (v2/value p))
+                       (catch clojure.lang.ExceptionInfo e
+                         (if (:spindel/released (ex-data e)) nil (throw e))))]
             (if r
               (recur (nth r 1) (conj! acc (nth r 0)))
               (let [entries (persistent! acc)]
