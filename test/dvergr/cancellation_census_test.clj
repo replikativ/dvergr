@@ -144,7 +144,8 @@
                             {:room r
                              :by-evaluation (evaluate r :by-evaluation 60000)
                              :by-run (evaluate r :by-run 60000)
-                             :by-deadline (evaluate r :by-deadline 4000)
+                             ;; long enough for a cold JVM to admit eight Runs
+                             :by-deadline (evaluate r :by-deadline 20000)
                              :by-close (evaluate r :by-close 60000)})
                           rooms)
             run-of (fn [r task] (get @run-ids [(:id r) task]))]
