@@ -157,7 +157,8 @@
             (is (true? (v2/await-joined by-evaluation wait-ms false)))
             (run/cancel-run! (run-of room :by-run))
             (is (map? (settled by-run)) "an evaluation certifies its cancelled Run")
-            (is (map? (settled by-deadline)) "and its timed-out Run")))
+            (is (map? (try (v2/value by-deadline 60000 ::timeout) (catch Throwable e e)))
+                "and its timed-out Run")))
         (testing "the rooms close; their close cancels the rest"
           (is (every? nil? (mapv #(d/close-room! % {:deadline-ms wait-ms}) rooms)))
           (doseq [{:keys [by-close]} by-room]

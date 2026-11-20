@@ -25,16 +25,20 @@
       (roster/make-agent {:id :slow :program {:kind :scripted :delay-ms 10000 :reply "late"}})
       (roster/make-agent {:id :quick :program {:kind :scripted :reply "done"}})))
 
+(def ^:private interrupted (atom 0))
+
 (defn- blocking-protocol
-  "A protocol whose host work ignores interrupts until `release` counts
-   down; `exited` counts down once it returned."
+  "A protocol whose host work ignores interrupts (counting them in
+   `interrupted`) until `release` counts down; `exited` counts down once it
+   returned."
   [entered release exited]
   (evaluation/make-protocol
    {:id :run-world/blocking
     :run (fn [_]
            (.countDown ^CountDownLatch entered)
            (try (loop []
-                  (when-not (try (.await ^CountDownLatch release) true (catch InterruptedException _ false))
+                  (when-not (try (.await ^CountDownLatch release) true
+                                 (catch InterruptedException _ (swap! interrupted inc) false))
                     (recur)))
                 {:released true}
                 (finally (.countDown ^CountDownLatch exited))))}))
@@ -60,7 +64,10 @@
       (binding [v2/*world* (:ctx r)]
         (let [h (program/hire-prepared-in! r r team :quick {:task :t :settlement :discard} nil protocol)]
           (is (.await entered 5000 TimeUnit/MILLISECONDS))
+          (reset! interrupted 0)
           (is (true? (program/cancel! h)))
+          (is (loop [n 0] (or (pos? @interrupted) (when (< n 200) (Thread/sleep 10) (recur (inc n)))))
+              "the cancel stops the Run's task: its host work is interrupted (K1)")
           (testing "the request is recorded; the Run is not terminal while its work runs (R2)"
             (is (= ::pending (deref h 300 ::pending)))
             (is (= :cancelling (:run/status (first (filter #(= (program/run-id h) (:run/id %))

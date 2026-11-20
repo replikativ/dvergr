@@ -1,5 +1,5 @@
 (ns dvergr.agent.evaluation-test
-  (:require [clojure.test :refer [deftest is]]
+  (:require [clojure.test :refer [deftest is use-fixtures]]
             [dvergr.agent.environment :as environment]
             [dvergr.agent.episode :as episode]
             [dvergr.agent.evaluation :as evaluation]
@@ -13,8 +13,21 @@
             [dvergr.room.store.memory :as memory]
             [dvergr.rooms.forks :as forks]
             [dvergr.runtime.ctx :as rctx]
+            [dvergr.substrate.paths :as paths]
+            [dvergr.system.db :as sdb]
             [org.replikativ.spindel.v2.core :as v2]
             [org.replikativ.spindel.v2.yggdrasil :as vygg]))
+
+;; Run worlds are `:ctx` forks whose durable rows (F6a) go to the system DB:
+;; an isolated one per namespace, never a connection an earlier namespace of
+;; the same JVM released or broke.
+(use-fixtures :once
+  (fn [f]
+    (let [prev (paths/home)]
+      (paths/set-home! (str (System/getProperty "java.io.tmpdir") "/dvergr-evaluation-test-" (random-uuid)))
+      (sdb/reset-conn!)
+      (try (f)
+           (finally (sdb/reset-conn!) (paths/set-home! prev))))))
 
 (defn- test-room [id]
   (d/make-room {:id id :ctx (rctx/world) :store (memory/make)}))

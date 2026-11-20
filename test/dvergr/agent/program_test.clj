@@ -1317,7 +1317,7 @@
         team (roster/make-agent
               (roster/make-roster)
               {:id :slow
-               :program {:kind :scripted :delay-ms 500 :reply "too late"}})
+               :program {:kind :scripted :delay-ms 10000 :reply "too late"}})
         events (atom [])
         watch-key (Object.)]
     (run/watch-runs! watch-key #(swap! events conj %))
