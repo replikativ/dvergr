@@ -423,7 +423,7 @@
          watch-key
          (fn [{:keys [type run]}]
            (when (and (= :run/finished type)
-                      (= :run-output-frontier (:run/room run)))
+                      (= (:id r) (:run/room run)))
              (deliver observed
                       (boolean
                        (some #(and (= (:run/id run) (get-in % [:metadata :run-id]))
