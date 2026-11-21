@@ -63,6 +63,12 @@
   [w]
   (or (.get lineages w) (v2/get-in-world w lineage-path)))
 
+(defn lineage-tokens
+  "The tokens of the dvergr worlds `w` descends from, oldest first, its own
+   last when dvergr made it (an unmanaged fork has its parent's)."
+  [w]
+  (lineage w))
+
 (defn descendant-world?
   "True when `candidate` is `ancestor` or one of its forks."
   [candidate ancestor]

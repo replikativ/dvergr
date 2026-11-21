@@ -1,0 +1,101 @@
+(ns dvergr.sandbox.interpreters
+  "Which SCI interpreter a world runs an agent's code in (port step 6b,
+   option A).
+
+   An interpreter's key is its SCI lineage (`:sci.impl/lineage`), shared by
+   the interpreter and its `sci/fork`s; every interpreter dvergr makes is a
+   fresh `sci/init`, so a key names one working context's heap. The registry
+   maps a key to at most one interpreter per world (the world's dvergr token,
+   or the world itself when dvergr did not stamp it). It is host state: an
+   entry is owned by its world and by the working context holding the key,
+   never by a task (R2, F9), so restarting a room's runtime keeps it.
+
+   `own` is the exact lookup host management uses. `resolve` is the lookup of
+   the v2.sci resolver (`resolver`): the world's own interpreter, else the
+   nearest ancestor's along the lineage tokens (an unmanaged fork reads
+   through, D7), else, for a world in no lineage of the key, the interpreter
+   the code was captured in while it is registered.
+
+   `release!` retires and removes an entry; `register!` also releases it when
+   its world completes, so no entry outlives its world."
+  (:refer-clojure :exclude [resolve])
+  (:require [dvergr.runtime.ctx :as runtime-ctx]
+            [org.replikativ.spindel.v2.core :as v2]
+            [sci.core :as sci]
+            [taoensso.telemere :as tel]))
+
+;; key -> {world-key [interpreter world]}
+(defonce ^:private registry (atom {}))
+
+(defn key-of
+  "The registry key of `interpreter`: its SCI lineage."
+  [interpreter]
+  (or (:sci.impl/lineage interpreter)
+      (throw (ex-info "Not a forkable SCI interpreter" {:type ::not-forkable}))))
+
+(defn- world-key [w]
+  (or (runtime-ctx/world-token w) w))
+
+(defn own
+  "The interpreter registered for `key` in exactly world `w`, else nil."
+  [key w]
+  (when (and key w)
+    (first (get-in @registry [key (world-key w)]))))
+
+(defn world-of
+  "The world `interpreter` is registered in, else nil."
+  [interpreter]
+  (when-let [key (:sci.impl/lineage interpreter)]
+    (some (fn [[i w]] (when (identical? i interpreter) w)) (vals (get @registry key)))))
+
+(defn release!
+  "Retire and remove the interpreter registered for `key` in `w`, if any.
+   Returns it."
+  [key w]
+  (let [wk (world-key w)
+        [old _] (swap-vals! registry (fn [m]
+                                       (let [m (update m key dissoc wk)]
+                                         (if (empty? (get m key)) (dissoc m key) m))))]
+    (when-let [[interpreter] (get-in old [key wk])]
+      (sci/retire! interpreter)
+      interpreter)))
+
+(defn register!
+  "Register `interpreter` for world `w` (an interpreter is registered in one
+   world). It is released when `w` completes. Returns `interpreter`."
+  [interpreter w]
+  (let [key (key-of interpreter)
+        wk (world-key w)]
+    (swap! registry (fn [m]
+                      (when-let [[other] (get-in m [key wk])]
+                        (when-not (identical? other interpreter)
+                          (throw (ex-info "This world already has an interpreter of this lineage"
+                                          {:type ::registered}))))
+                      (assoc-in m [key wk] [interpreter w])))
+    (v2/on-complete w (fn []
+                        (try
+                          (when (identical? interpreter (own key w)) (release! key w))
+                          (catch Throwable t
+                            (tel/log! {:level :warn :id ::release-on-complete-failed
+                                       :data {:error (ex-message t)}}
+                                      "An interpreter could not be retired with its world")))))
+    interpreter))
+
+(defn- registered? [key interpreter]
+  (some #(identical? interpreter (first %)) (vals (get @registry key))))
+
+(defn resolve
+  "The interpreter code of `key` captured in `captured` runs in, in world `w`:
+   `w`'s own, else the nearest ancestor's (lineage tokens, newest first), else
+   `captured` while it is registered (a world outside the lineage, e.g. a
+   fresh inference world); nil refuses."
+  [key w captured]
+  (let [entries (get @registry key)]
+    (or (first (get entries w))
+        (some #(first (get entries %)) (rseq (vec (runtime-ctx/lineage-tokens w))))
+        (when (and captured (registered? key captured)) captured))))
+
+(defn resolver
+  "The v2.sci resolver of the interpreters of `key`."
+  [key]
+  (fn [w captured] (resolve key w captured)))

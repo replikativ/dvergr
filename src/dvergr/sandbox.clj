@@ -9,14 +9,14 @@
             [dvergr.sandbox.ns.malli :as ns-malli]
             [sci.core :as sci]
             [sci.ctx-store :as sci-ctx-store]
+            [org.replikativ.spindel.v2.sci :as v2sci]
+            [dvergr.sandbox.interpreters :as interpreters]
             [sci.impl.utils :refer [clojure-core-ns]]
             [clojure.string :as str]
             [datahike.api :as dh]
             [org.replikativ.spindel.engine.core :as rtc]
             [org.replikativ.spindel.v2.core :as v2]
             [org.replikativ.spindel.spin.core :as spin-core]
-            [org.replikativ.spindel.engine.component :as component]
-            [org.replikativ.spindel.sci.world :as sci-world]
             [org.replikativ.spindel.yggdrasil :as ygg]
             [org.replikativ.spindel.core :as sync]
             [dvergr.sci.clojure-test :as sci-test]
@@ -69,11 +69,6 @@
 (defn unregister-ns-injector! [f] (swap! ns-injectors* (fn [v] (vec (remove #{f} v)))) nil)
 
 (defn registered-ns-injectors [] @ns-injectors*)
-
-;; Lazy-load spindel SCI macro support to avoid compile-time dep
-(defn- spindel-sci-macro-ns []
-  (load/require! 'org.replikativ.spindel.sci.macro)
-  (find-ns 'org.replikativ.spindel.sci.macro))
 
 ;; ---------------------------------------------------------------------------
 ;; Base Context Creation
@@ -342,82 +337,49 @@
 ;; Spindel SCI Context (Full FRP)
 ;; ---------------------------------------------------------------------------
 
-(defn create-spindel-sci-ctx
-  "Create an SCI context with full spindel macro support (spin/await/track).
+(defn create-interpreter
+  "A fresh agent interpreter: a forkable SCI context (`:runtime-mode
+   :forkable`) with dvergr's base classes, core shims, denials, the workspace
+   `:load-fn`, the resource limits (which also stop an evaluation at its
+   deadline or cancellation) and the engine v2 body surface (`v2.sci`: `spin`,
+   `task`, `await`, … in `org.replikativ.spindel.v2.core`, and the old names
+   `org.replikativ.spindel.spin.cps/spin` (a one-shot task) and
+   `org.replikativ.spindel.effects.await/await`, D8). Its resolver is the
+   registry's (`dvergr.sandbox.interpreters`): code resumes in the
+   interpreter registered for the world it runs in. Interop stays gated by the
+   class allowlist (no `:allow :all`). Not registered: see
+   `register-interpreter!`."
+  []
+  (let [ctx (sci/init {:runtime-mode :forkable
+                       :classes base-classes
+                       :deny '[eval load-file clojure.core/eval clojure.core/load-file]
+                       :load-fn workspace/load-fn
+                       :namespaces {'clojure.core (core-extras)}
+                       :features #{:clj}
+                       :interrupt-fn (make-resource-limits)})
+        ctx (v2sci/install! ctx {:old-names :task})]
+    (v2sci/set-resolver! ctx (interpreters/resolver (interpreters/key-of ctx)))
+    (sci/merge-opts ctx {:namespaces {'clojure.test (sci-test/ctx-aware-test-namespace ctx)}})
+    ctx))
 
-   Uses spindel's create-spin-macro-context which provides CPS-transformed
-   spin macro, await effect, and track effect inside SCI. This gives agents
-   full reactive programming capabilities in sandboxed code.
-
-   Args:
-     spindel-ctx - Spindel execution context (from create-execution-context or fork-context)
-
-   Returns an SCI context that supports:
-     (require '[org.replikativ.spindel.spin.cps :refer [spin]])
-     (require '[org.replikativ.spindel.effects.await :refer [await]])
-     (spin (let [x (await some-spin)] (* x 2)))"
-  [spindel-ctx]
-  (let [macro-ns (spindel-sci-macro-ns)
-        create-fn (ns-resolve macro-ns 'create-spin-macro-context)]
-    ;; Hand spindel the same make-resource-limits interrupt-fn the
-    ;; non-spindel base context uses. Without it the spindel-backed
-    ;; sandbox couldn't notice Thread.interrupt() at SCI fn-entry, so
-    ;; user-cancel only fired at the eval-code outer fence (~100ms
-    ;; minimum). With it, the interrupt unwinds at the next fn entry.
-    (create-fn {:runtime      spindel-ctx
-                :interrupt-fn (make-resource-limits)
-                ;; Pass the workspace :load-fn through to SCI's init so agents can
-                ;; `(require '[my.ns])` their OWN files from the room repo. (Needs
-                ;; spindel ≥ the version whose create-spin-macro-context accepts
-                ;; :sci-opts and merges it into sci/init.)
-                :sci-opts     {:load-fn workspace/load-fn}})))
-
-(defn create-spindel-sci-world!
-  "Create a fork-selected SCI interpreter component in `spindel-ctx`.
-
-   Returns a stable Spindel ComponentRef rather than the interpreter itself.
-   Resolve it with `sci-context-in`; a descendant execution context selects its
-   own SCI fork while the reference remains unchanged."
-  [spindel-ctx]
-  (let [ref (sci-world/create!
-             spindel-ctx
-             {:interrupt-fn (make-resource-limits)
-              :sci-opts {:load-fn workspace/load-fn}})
-        interpreter (sci-world/context-in spindel-ctx ref)]
-    ;; The world constructor starts from Spindel's SCI environment, not
-    ;; dvergr's plain base context. Restore the same safe classes/core shims and
-    ;; bind clojure.test to this interpreter before any descendant forks it.
-    (sci/merge-opts interpreter
-                    {:classes base-classes
-                     :namespaces {'clojure.core (core-extras)}})
-    (sci/merge-opts interpreter
-                    {:namespaces
-                     {'clojure.test
-                      (sci-test/ctx-aware-test-namespace interpreter)}})
-    ref))
+(defn register-interpreter!
+  "A fresh interpreter (`create-interpreter`) registered for world `w`.
+   Returns its registry key, the stable ref a ChatContext keeps."
+  [w]
+  (interpreters/key-of (interpreters/register! (create-interpreter) w)))
 
 (defn sci-context-in
-  "Resolve stable SCI world `ref` in `spindel-ctx`."
-  [spindel-ctx ref]
-  (when ref
-    (sci-world/context-in spindel-ctx ref)))
+  "The interpreter of key `ref` registered for exactly world `w`, else nil."
+  [w ref]
+  (interpreters/own ref w))
 
-(defn replace-spindel-sci-context!
-  "Publish a privately prepared interpreter under the same stable world ref.
-   The caller owns quiescence, expected-identity fencing and resource leases."
-  [spindel-ctx ref expected replacement]
-  (sci-world/replace-context! spindel-ctx ref expected replacement))
+(defn release-interpreter!
+  "Retire the interpreter of key `ref` registered for world `w` (if any).
 
-(defn release-spindel-sci-world!
-  "Remove stable SCI world `ref` from `spindel-ctx`.
-
-   This releases only the selected process-local interpreter realization. It is
-   deliberately separate from closing durable room resources: a forked room
-   may share a ChatContext identity while selecting an independent SCI heap."
-  [spindel-ctx ref]
-  (when ref
-    (binding [rtc/*execution-context* spindel-ctx]
-      (component/unregister! ref)))
+   This releases only the process-local interpreter. It is deliberately
+   separate from closing durable room resources."
+  [w ref]
+  (when ref (interpreters/release! ref w))
   nil)
 
 ;; ---------------------------------------------------------------------------
@@ -432,23 +394,17 @@
    - Changes don't affect other sessions
    - clojure.test run-tests/test-ns enumerate vars in THIS forked ctx
 
-   When spindel-ctx is provided, creates a spindel-backed SCI context
-   with full spin/await/track macro support instead of a plain SCI fork."
+   With a world, returns a fresh agent interpreter (`create-interpreter`)
+   registered for it (engine v2 bodies; retired when the world completes)."
   ([] (fork-for-session nil))
-  ([spindel-ctx]
-   (let [forked (if spindel-ctx
-                  (create-spindel-sci-ctx spindel-ctx)
-                  (sci/fork @base-context))]
-     ;; Spindel creates a fresh SCI context without the base classes OR the 1.11
-     ;; core shims — re-add both (else agents lose `(catch Throwable …)` +
-     ;; `(random-uuid)`/`(parse-long …)` in the real sandbox they actually run in).
-     (when spindel-ctx
-       (sci/merge-opts forked {:classes    base-classes
-                               :namespaces {'clojure.core (core-extras)}}))
-     ;; Re-bind high-level test runners to close over the forked ctx, not the base.
-     ;; Without this, run-tests would look up vars in the base context and find none.
-     (sci/merge-opts forked {:namespaces {'clojure.test (sci-test/ctx-aware-test-namespace forked)}})
-     forked)))
+  ([world]
+   (if world
+     (interpreters/register! (create-interpreter) world)
+     (let [forked (sci/fork @base-context)]
+       ;; Re-bind high-level test runners to close over the forked ctx, not the base.
+       ;; Without this, run-tests would look up vars in the base context and find none.
+       (sci/merge-opts forked {:namespaces {'clojure.test (sci-test/ctx-aware-test-namespace forked)}})
+       forked))))
 
 ;; ---------------------------------------------------------------------------
 ;; Evaluation

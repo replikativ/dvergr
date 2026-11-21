@@ -9,8 +9,7 @@
 
    Budget tracking uses microdollars (μ$) as the numéraire:
    1 USD = 1,000,000 μ$"
-  (:require [org.replikativ.spindel.engine.core :as rtc]
-            [org.replikativ.spindel.v2.core :as v2]
+  (:require [org.replikativ.spindel.v2.core :as v2]
             [dvergr.runtime.ctx :as runtime-ctx]
             [dvergr.chat.schema :as schema]
             [dvergr.chat.accounting :as acct]
@@ -41,15 +40,18 @@
             db-conn           ; Datahike connection for persistence
 
      ;; SCI (optional - for agent computation)
-            sci-component     ; stable ref; resolves to this world's SCI interpreter
+            sci-component     ; the interpreter registry key (`dvergr.sandbox.interpreters`):
+                              ; resolves to the interpreter of a world
             ])
 
 (defn sci-context-in
-  "Resolve `chat-ctx`'s SCI interpreter in explicit `execution-context`.
+  "`chat-ctx`'s SCI interpreter registered for exactly world
+   `execution-context`, else nil.
 
-   The ChatContext retains only a stable world-component reference. A forked
-   Spindel context therefore selects a forked interpreter instead of retaining
-   the parent's mutable SCI heap."
+   The ChatContext retains only the interpreter's registry key. A world with
+   no interpreter of its own (a `:ctx` fork until port step 6d forks
+   interpreters) has none here; code inherited by it reads through to its
+   ancestor's (`dvergr.sandbox.interpreters/resolve`)."
   [chat-ctx execution-context]
   (sandbox/sci-context-in execution-context (:sci-component chat-ctx)))
 
@@ -350,7 +352,7 @@
        :db-conn - Datahike connection to use (the room path passes the room's
                   own store); without it a local DB is created
        :db-path - Path for that local DB (default in-memory)
-       :with-sci? - Register a fork-selected SCI world component (default true)
+       :with-sci? - Register a fresh SCI interpreter in the world (default true)
 
    There is no shared chat DB to fall back to: without :db-conn the chat-ctx
    gets a database of its own.
@@ -360,9 +362,8 @@
    isolation: when a room is forked via
    `d/fork-room :isolation :ctx`, yggdrasil's registered systems
    (Geschichte workspace, Datahike branches) live on the fork's ctx. The
-   ChatContext retains a stable SCI component ref; callers resolve its
-   interpreter through `sci-context-in`, so a fork selects a fork-local heap
-   without reconstructing the interpreter."
+   ChatContext retains its interpreter's registry key; callers resolve the
+   interpreter of a world through `sci-context-in`."
   [{:keys [chat-id title budget-dollars budget db-path with-sci?
            db-conn execution-context]
     :or {budget-dollars 1.0
@@ -467,7 +468,7 @@
         ;; durable/signal initialization step. Once registered, no operation
         ;; below can strand the component without returning its ChatContext.
         sci-component (when with-sci?
-                        (sandbox/create-spindel-sci-world! spindel-ctx))]
+                        (sandbox/register-interpreter! spindel-ctx))]
 
     (->ChatContext
      chat-id
@@ -505,7 +506,7 @@
    This is idempotent and does not close the chat's durable connection. Forked
    room caches use it when a child world is discarded."
   [chat-ctx execution-context]
-  (binding [rtc/*execution-context* execution-context]
+  (do
     (if (contains? chat-ctx :extension-owners)
       (doseq [{owner-context :execution-context :as owner}
               (reverse (:extension-owners chat-ctx))
@@ -516,12 +517,12 @@
     (sandbox/release-agent-resources! execution-context (:capability-id chat-ctx))
   ;; A failed resource callback must retain the selected heap, together with
   ;; its exact extension chain, in the caller's existing cleanup lease.
-    (sandbox/release-spindel-sci-world! execution-context (:sci-component chat-ctx))))
+    (sandbox/release-interpreter! execution-context (:sci-component chat-ctx))))
 
 (defn close-chat!
   "Close chat and release resources."
   [chat-ctx]
-  (binding [rtc/*execution-context* (:spindel-ctx chat-ctx)]
+  (do
     (release-sci-in! chat-ctx (:spindel-ctx chat-ctx))
     ;; Close datahike connection
     (when-let [conn (:db-conn chat-ctx)]

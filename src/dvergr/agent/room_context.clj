@@ -428,9 +428,10 @@
     (throw (ex-info "Working context changed during preparation"
                     {:type ::stale-context-preparation})))
   (when expected-interpreter
-    (sandbox/replace-spindel-sci-context! (:execution-ctx entry)
-                                          (:sci-component (:chat-ctx entry))
-                                          expected-interpreter interpreter))
+    ;; publishing a staged fork of the interpreter (`stage-ctx!` adding
+    ;; extensions) replaces the registered one: port step 6d
+    (throw (ex-info "Publishing a staged interpreter comes with port step 6d"
+                    {:type ::not-ported :step "6d"})))
   (when published? (reset! published? true))
   (swap! room-agent-ctxs assoc key entry)
   (when system-prompt
@@ -605,10 +606,9 @@
                                 {:type ::incomplete-projection :room-id (:id child-room)
                                  :agent-id agent-id})))
               (:chat-ctx entry))
-            (when (try
-                    (chat-ctx/sci-context-in chat-ctx (:ctx child-room))
-                    true
-                    (catch clojure.lang.ExceptionInfo _ false))
+            ;; the child world's own interpreter: none until port step 6d
+            ;; forks interpreters at `:ctx` fork construction
+            (when (chat-ctx/sci-context-in chat-ctx (:ctx child-room))
               (let [room-uuid (binding [ec/*execution-context* (:ctx child-room)]
                                 (room-system-id child-room))
                     child-opts (assoc sandbox-opts
