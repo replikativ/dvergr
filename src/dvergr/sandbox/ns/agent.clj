@@ -516,8 +516,10 @@
         post*          (requiring-resolve 'dvergr.discourse/post!)
         cancel*        (requiring-resolve 'dvergr.agent.program/cancel!)
         run-id*        (requiring-resolve 'dvergr.agent.program/run-id)
-        result-spin*   (requiring-resolve 'dvergr.agent.program/result-spin)
-        owned-result-spin* (requiring-resolve 'dvergr.agent.program/owned-result-spin)
+        ;; the v2 result (a deferred) and owned result (a task); the agent
+        ;; surface keeps the old names until port step 6c
+        result-spin*   (requiring-resolve 'dvergr.agent.program/result)
+        owned-result-spin* (requiring-resolve 'dvergr.agent.program/owned-result)
         room-balance*  (requiring-resolve 'dvergr.resource/balance)
         run-balance*   (requiring-resolve 'dvergr.resource/run-balance)
         room-lookup*   (requiring-resolve 'dvergr.room.registry/lookup)

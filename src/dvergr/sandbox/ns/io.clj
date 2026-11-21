@@ -13,23 +13,23 @@
             [dvergr.io.acquisition :as acquisition]
             [dvergr.io.binary :as binary]
             [dvergr.io.archive :as archive]
-            [org.replikativ.spindel.engine.core :as ec]
+            [org.replikativ.spindel.v2.core :as v2]
             [dvergr.sandbox.ns.doc :as doc])
   (:import [java.io File InputStream]))
 
 (declare fs-safe-resolve parse-porcelain-status parse-git-log git-log-format)
 
 (defn install-http-fixture!
-  "Host-only world setup: install an immutable offline capability in the current
-   Spindel context before constructing candidate interpreters. Forks inherit it;
-   it is not a durable function serialization scheme. Reconstruct via WorldSetup.
+  "Host-only world setup: install an immutable offline capability in world `w`
+   before constructing candidate interpreters. Forks inherit it; it is not a
+   durable function serialization scheme. Reconstruct via WorldSetup.
    Existing interpreters retain their installed transport. env contains dummy,
    non-secret configuration for the simulated service."
-  [{:keys [id transport env] :as fixture}]
+  [w {:keys [id transport env] :as fixture}]
   (when-not (and (uuid? id) (fn? transport) (map? env)
                  (every? string? (concat (keys env) (vals env))))
     (throw (ex-info "Invalid host HTTP fixture" {})))
-  (ec/swap-state! [::http-fixture] (constantly fixture))
+  (v2/swap-world! w assoc ::http-fixture fixture)
   id)
 
 (defn- fx

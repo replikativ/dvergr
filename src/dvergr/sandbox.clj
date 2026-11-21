@@ -1147,8 +1147,7 @@
     ;; env), and share it between `env` (returns placeholders) and `http`
     ;; (substitutes at egress + scrubs the response). requiring-resolve to avoid a
     ;; sandbox→config compile dep; nil specs ⇒ empty registry ⇒ no-op.
-    (let [fixture (binding [rtc/*execution-context* spindel-ctx]
-                    (rtc/get-state [:dvergr.sandbox.ns.io/http-fixture]))
+    (let [fixture (v2/get-in-world spindel-ctx [:dvergr.sandbox.ns.io/http-fixture])
           secret-specs (when-not fixture
                          (try ((requiring-resolve 'dvergr.substrate.config/secret-specs))
                               (catch Throwable _ nil)))
@@ -1198,13 +1197,22 @@
     (lock-interop! sci-ctx)
     audit-log))
 
+(defn- binding-of
+  "The capability binding `capability-id` in world `ctx`, nil when the world
+   is released: its state, and the scratch databases it recorded, went with
+   it (a room closed before the Run's cleanup ran)."
+  [ctx capability-id]
+  (try (runtime-ctx/sandbox-binding ctx capability-id)
+       (catch clojure.lang.ExceptionInfo e
+         (when-not (:spindel/released (ex-data e)) (throw e)))))
+
 (defn release-agent-resources!
   "Release disposable resources for the exact selected capability world.
    Failed scratch cleanup remains owned and prevents interpreter removal."
   [ctx capability-id]
   (when capability-id
     (binding [rtc/*execution-context* ctx]
-      (when (runtime-ctx/sandbox-binding ctx capability-id)
+      (when (binding-of ctx capability-id)
         (let [resolver (runtime-ctx/sandbox-binding-resolver ctx capability-id)
               swap! (fn [f & args]
                       (apply runtime-ctx/update-sandbox-binding! ctx capability-id f args))

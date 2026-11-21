@@ -37,7 +37,6 @@
             [dvergr.io.frozen-web :as frozen-web]
             [dvergr.resource :as resource]
             [dvergr.sandbox.ns.io :as sandbox-io]
-            [org.replikativ.spindel.engine.core :as ec]
             [hasch.core :as hasch]
             [malli.core :as m]
             [malli.error :as me]))
@@ -335,9 +334,9 @@
                  (ws/ensure-workspace! world)
                  (ws/seed! world (merge fixtures (:fixtures (case-of b environment))))
                  (when web
-                   (binding [ec/*execution-context* (:ctx world)]
-                     (sandbox-io/install-http-fixture!
-                      {:id web-id :transport transport :env {"BRAVE_API_KEY" "frozen-web"}})))
+                   (sandbox-io/install-http-fixture!
+                    (:ctx world)
+                    {:id web-id :transport transport :env {"BRAVE_API_KEY" "frozen-web"}}))
                  (cond-> {:fixtures digest :files (count fixtures)}
                    web (assoc :web (str web-id) :pages (count web))))})))
 

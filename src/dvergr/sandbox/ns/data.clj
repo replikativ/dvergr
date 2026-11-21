@@ -183,13 +183,9 @@
                                             [:=> [:cat :any] :any]]
                                cancel!     [([controller]) "Stop admission and cooperatively cancel queued and active owned work."
                                             [:=> [:cat :any] :any]]}))
-       (allocation/call-with-scope (fn [] (sci/eval-string*
-                                           sci-ctx
-                                           "(ns spindel.work (:require [is.simm.partial-cps.async :as pcps-async]))
-        (defmacro task
-          \"Create reusable one-shot CPS work. The controller gives every submission fresh Spin identity and ownership.\"
-          [& body]
-          `(pcps-async/async ~@body))")))
+       ;; `spindel.work/task` (reusable CPS work over the old engine's
+       ;; partial-cps async) comes back on v2 tasks with the agent surface
+       ;; (port step 6c); a v2 interpreter has no `is.simm.partial-cps.async`.
       ;; Signals — signal is a macro; wrap as a function using the underlying record
        (let [signal-ref-ctor (ns-resolve sig-ns '->SignalRef)
              addr-ns (do (load/require! 'org.replikativ.spindel.engine.addressing)

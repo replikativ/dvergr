@@ -979,11 +979,14 @@
                   (chat-context/release-sci-in! chat-ctx (:ctx work-room))))
               (let [inputs (run-inputs agent nil rc)
                     _ (update-llm-metrics! rc merge {:inputs-id (inputs-id inputs)})
-                    result (sci-program/execute!
-                            (chat-context/sci-context-in chat-ctx (:ctx work-room))
-                            program task
-                            #(when (Thread/interrupted)
-                               (throw (InterruptedException. "SCI program interrupted"))))]
+                    ;; the program's code acts in the Run's world: a `(task …)`
+                    ;; it starts runs there
+                    result (binding [v2/*world* (:ctx work-room)]
+                             (sci-program/execute!
+                              (chat-context/sci-context-in chat-ctx (:ctx work-room))
+                              program task
+                              #(when (Thread/interrupted)
+                                 (throw (InterruptedException. "SCI program interrupted")))))]
                 (select-keys result [:value]))))]
        (program-result :completed (:value outcome))))))
 
