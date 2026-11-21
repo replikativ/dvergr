@@ -22,7 +22,7 @@
             [dvergr.chat.context :as chat-ctx]
             [dvergr.chat.accounting :as acct]
             [taoensso.telemere :as tel])
-  (:import [java.util Collections Map WeakHashMap]
+  (:import [java.util Collections IdentityHashMap Map]
            [java.util.concurrent CancellationException CountDownLatch TimeUnit]
            [java.util.concurrent.atomic AtomicReference]))
 
@@ -30,15 +30,22 @@
 ;; Registry: per world (the chat-ctx's selected world), host state
 ;; ============================================================================
 
-;; world -> atom {id process}; weakly held. A process holds live host objects
-;; (signals, latches), so it is not world state: a fork has no processes.
-(defonce ^:private ^Map registries (Collections/synchronizedMap (WeakHashMap.)))
+;; world -> atom {id process}, by identity. A process holds live host objects
+;; (signals of the world, latches), so it is not world state: a fork has no
+;; processes. The entry is the world's: dropped when the world completes
+;; (never weakly keyed, since a process's signals reference the world).
+(defonce ^:private ^Map registries (Collections/synchronizedMap (IdentityHashMap.)))
 
 (defn- world-registry [w create?]
-  (locking registries
-    (or (.get registries w)
-        (when create?
-          (let [a (atom {})] (.put registries w a) a)))))
+  (or (.get registries w)
+      (when create?
+        (let [[a fresh?] (locking registries
+                           (if-let [a (.get registries w)]
+                             [a false]
+                             (let [a (atom {})] (.put registries w a) [a true])))]
+          ;; outside the lock: at once when the world is already complete
+          (when fresh? (v2/on-complete w #(.remove registries w)))
+          a))))
 
 (defn- registry
   "Current process registry on a chat-ctx (map of id → record). May be nil."
