@@ -1571,3 +1571,1029 @@
       (finally
         (doseq [id [c r]] (run/finish! id :completed))
         (close-resource-test-room! room conn)))))
+
+;; ---------------------------------------------------------------------------
+;; Cases with SCI working contexts, restored by port step 6b (parked in 5d)
+
+(deftest single-use-cli-run-consumes-admission-and-corrective-replies-consume-steps
+  (let [[room conn] (resource-test-room :cli-single-use)
+        calls (atom [])
+        team (roster/make-agent
+              (roster/make-roster)
+              {:id :worker :tools #{} :model-policy {:provider :claude-code :model "claude-code-haiku"}
+               :program {:kind :llm :execution-mode :text :single-use? true
+                         :max-model-steps 2 :auto-compact? false}})]
+    (try
+      (resource/install-unit! room {:symbol resource/cli-run-admissions :name "CLI Run admissions" :precision 0})
+      (resource/mint! room {:id (random-uuid) :resources {resource/cli-run-admissions 1M}})
+      (with-redefs [providers/ensure-initialized! (constantly nil)
+                    providers/get-provider! (constantly (claude-code/create {}))
+                    claude-code/execution-policy (constantly {:version 1 :mode :text :cli-version "test"})
+                    model-chat/chat (fn [_ opts]
+                                      (swap! calls conj opts)
+                                      {:content "" :usage {:input-tokens 0 :output-tokens 0}
+                                       :stop-reason :end-turn})]
+        (let [handle (binding [v2/*world* (:ctx room)]
+                       (program/hire! room team :worker
+                                      {:task "No hidden calls" :settlement :discard
+                                       :resources {resource/cli-run-admissions 1M}}))
+              result (binding [v2/*world* (:ctx room)] @handle)]
+          (is (= :failed (:run/status result)))
+          (is (= 2 (count @calls)) (pr-str result))
+          (is (every? #(= :text (:execution-mode %)) @calls))
+          (is (= 2 (get-in result [:run/metrics :model-steps])))
+          (is (= 0M (get (resource/run-balance room (program/run-id handle)) resource/cli-run-admissions 0M)))
+          ;; resume! comes with port step 7, which restores the
+          ;; `::program/resume-denied` expectation of a single-use Run
+          (is (= ::program/not-ported
+                 (try (program/resume! room room (program/run-id handle)) nil
+                      (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))))))
+      (finally (close-resource-test-room! room conn)))))
+
+(deftest controlled-stop-persists-failure-and-accounted-usage-without-output-nudging
+  (let [room (test-room :controlled-tool-stop)
+        calls (atom 0)
+        model "codex-subscription-luna-6"
+        team (roster/make-agent
+              (roster/make-roster)
+              {:id :worker :tools #{} :model-policy {:provider :test :model model}
+               :program {:kind :llm :max-model-steps 4 :auto-compact? false}})]
+    (try
+      (with-redefs [providers/ensure-initialized! (constantly nil)
+                    chat-agent/run-agent-turn!
+                    (fn [ctx _]
+                      (swap! calls inc)
+                      (chat-context/account-tokens! ctx :input-tokens 3 {:model model})
+                      (chat-context/account-tokens! ctx :output-tokens 1 {:model model})
+                      (chat-context/add-message! ctx {:role :assistant :content "Tool calls: [fixture]"})
+                      turn-outcome/repeated-tool-call)]
+        (let [handle (binding [v2/*world* (:ctx room)]
+                       (program/hire! room team :worker
+                                      {:task "produce a file" :settlement :discard
+                                       :limits {:required-outputs ["/out/missing"]}}))
+              result (binding [v2/*world* (:ctx room)] @handle)
+              durable (run/run room (program/run-id handle))]
+          (is (= :failed (:run/status result) (:run/status durable)))
+          (is (= :repeated-tool-call (:run/reason result) (:run/reason durable)))
+          (is (= turn-outcome/stop-diagnostic (:run/error result) (:run/error durable)))
+          (is (not (contains? result :run/value)))
+          (is (not (contains? result :run/output)))
+          (is (= 1 @calls) "Required-output correction cannot override a controlled stop")
+          (is (= 1 (get-in result [:run/metrics :model-steps])))
+          (is (= {:input-tokens 3 :output-tokens 1} (get-in result [:run/metrics :usage :by-type])))
+          (is (empty? (get-in result [:run/metrics :usage :unreported-types])))
+          (is (= :model (get-in result [:run/metrics :failure :kind])))
+          (is (= :discarded (:run/settlement-status durable)))
+          (is (empty? (run/active-runs (:id room))))))
+      (finally (d/close-room! room)))))
+
+(deftest llm-program-lifts-the-native-turn-loop
+  (let [room (test-room :program-llm)
+        team (roster/make-agent
+              (roster/make-roster {:id :native-team})
+              {:id :researcher
+               :prompt "Investigate carefully."
+               :tools #{:clojure_eval}
+               :model-policy {:provider :codex-subscription
+                              :model "codex-subscription-sol"}
+               :program {:kind :llm :max-model-steps 4 :auto-compact? false}})
+        calls (atom [])]
+    (try
+      (with-redefs [providers/ensure-initialized! (constantly nil)
+                    chat-agent/run-agent-turn!
+                    (fn [chat-ctx opts]
+                      (swap! calls conj {:chat-id (:chat-id chat-ctx)
+                                         :opts opts
+                                         :system (->> (chat-context/get-messages chat-ctx)
+                                                      (filter #(= :system
+                                                                  (:message/role %)))
+                                                      first
+                                                      :message/content)
+                                         :thread (.getName (Thread/currentThread))})
+                      (if (= 1 (count @calls))
+                        (do
+                          (chat-context/add-message!
+                           chat-ctx
+                           {:role :assistant
+                            :content ""
+                            :tool-uses [{:tool-use/id "call-1"
+                                         :tool-use/name "clojure_eval"
+                                         :tool-use/input {:code "(+ 1 1)"}}]})
+                          (chat-context/add-message!
+                           chat-ctx
+                           {:role :tool-result
+                            :tool-use-id "call-1"
+                            :content "=> 2"})
+                          :continue)
+                        (do
+                          (chat-context/add-message!
+                           chat-ctx {:role :assistant :content "The result is 2."})
+                          :complete)))]
+        (let [handle (binding [v2/*world* (:ctx room)]
+                       (program/hire! room team :researcher
+                                      {:task "calculate"}))
+              result (binding [v2/*world* (:ctx room)] @handle)
+              durable (program/observe room handle)
+              messages (d/messages room {:limit 20})
+              activity (first (filter #(= :_activity (:to %)) messages))]
+          (is (= :completed (:run/status result)))
+          (is (= "The result is 2." (:run/value result)))
+          (is (uuid? (get-in result [:run/metrics :prompt-id])))
+          (is (uuid? (get-in result [:run/metrics :inputs-id])))
+          (is (= {:provider :codex-subscription
+                  :model "codex-subscription-sol"
+                  :model-steps 2
+                  :usage {:used 0 :by-type {}}}
+                 (dissoc (:run/metrics result) :prompt-id :inputs-id)))
+          (is (= :completed (:run/status durable)))
+          (is (uuid? (:run/chat-id durable)))
+          (is (= 2 (count @calls)))
+          (is (= [0 1] (mapv #(get-in % [:opts :turn-number]) @calls)))
+          (is (re-find #"Your sandbox" (:system (first @calls))))
+          (is (not (re-find #"shared room" (:system (first @calls))))
+              "private Run programs use the workflow prompt profile")
+          (is (every? #(= :codex-subscription
+                          (get-in % [:opts :provider])) @calls))
+          (is (every? #(= (program/run-id handle)
+                          (get-in % [:opts :run-id])) @calls))
+          (is (= (get-in activity [:metadata :run-id])
+                 (program/run-id handle)))
+          (is (= ["clojure_eval"]
+                 (mapv :tool-use/name
+                       (get-in activity [:metadata :tool-uses]))))
+          (is (= [:completed]
+                 (mapv :activity/status
+                       (get-in activity [:metadata :activities]))))
+          (is (= [{:activity/kind :tool
+                   :activity/verb :invoke
+                   :activity/run-id (program/run-id handle)
+                   :activity/tool-name "clojure_eval"
+                   :activity/tool-use-id "call-1"}]
+                 (mapv #(select-keys % [:activity/kind :activity/verb
+                                        :activity/run-id :activity/tool-name
+                                        :activity/tool-use-id])
+                       (get-in activity [:metadata :activities]))))))
+      (finally
+        (d/close-room! room)))))
+
+(deftest a-run-that-ends-silently-answers-nothing
+  ;; acted, wrote a code fragment as prose, then ended silently: the answer is
+  ;; empty, neither the fragment nor the tool-call message
+  (let [room (test-room :program-silent)
+        team (roster/make-agent
+              (roster/make-roster {:id :silent-team})
+              {:id :booker
+               :tools #{:clojure_eval}
+               :model-policy {:provider :codex-subscription :model "codex-subscription-sol"}
+               :program {:kind :llm :max-model-steps 4 :auto-compact? false}})
+        steps (atom 0)
+        bound (atom [])]
+    (try
+      (with-redefs [providers/ensure-initialized! (constantly nil)
+                    chat-agent/run-agent-turn!
+                    (fn [chat-ctx _]
+                      (swap! bound conj (some? chat-agent/*run-activity*))
+                      (case (swap! steps inc)
+                        1 (do (chat-context/add-message!
+                               chat-ctx {:role :assistant :content ""
+                                         :tool-uses [{:tool-use/id "call-1"
+                                                      :tool-use/name "clojure_eval"
+                                                      :tool-use/input {:code "(spit \"/out/a\" 1)"}}]})
+                              (vswap! chat-agent/*run-activity* assoc :acted? true)
+                              :continue)
+                        2 (do (chat-context/add-message!
+                               chat-ctx {:role :assistant :content "(spit \"/out/a\" 2)"})
+                              :continue)
+                        (do (vswap! chat-agent/*run-activity* assoc :silent? true)
+                            :complete)))]
+        (let [handle (binding [v2/*world* (:ctx room)]
+                       (program/hire! room team :booker {:task "book"}))
+              result (binding [v2/*world* (:ctx room)] @handle)]
+          (is (= :completed (:run/status result)))
+          (is (= "" (:run/value result)))
+          (is (= [true true true] @bound) "every step of the Run sees its activity")))
+      (finally
+        (d/close-room! room)))))
+
+(deftest llm-clojure-eval-can-recursively-hire-from-its-active-sci-world
+  (let [room (test-room :program-llm-recursive-sci-hire)
+        team (roster/make-agent
+              (roster/make-roster {:id :recursive-team})
+              {:id :orchestrator
+               :tools #{:clojure_eval}
+               :model-policy {:provider :test :model "stub"}
+               :program {:kind :llm :max-model-steps 2 :auto-compact? false}})
+        calls (atom 0)]
+    (try
+      (with-redefs [providers/ensure-initialized! (constantly nil)
+                    chat-agent/messages->api-format (fn [messages _ _] messages)
+                    model-chat/chat
+                    (fn [_ _]
+                      (if (= 1 (swap! calls inc))
+                        {:content ""
+                         :tool-calls
+                         [{:id "recursive-hire"
+                           :name "clojure_eval"
+                           :input
+                           {:code
+                            (str
+                             "(require '[dvergr.agent :as agent] "
+                             "         '[org.replikativ.spindel.spin.cps :refer [spin]] "
+                             "         '[org.replikativ.spindel.effects.await :refer [await]]) "
+                             "(let [team (-> (agent/roster) "
+                             "               (agent/make-agent {:id :child "
+                             "                                  :program {:kind :scripted :reply :ok}})) "
+                             "      child (agent/hire! team :child {:task :work})] "
+                             "  @(spin (-> (await (agent/result-spin child)) :run/value)))")}}]
+                         :usage {:input-tokens 0 :output-tokens 0}
+                         :stop-reason :tool-use}
+                        {:content "done"
+                         :tool-calls nil
+                         :usage {:input-tokens 0 :output-tokens 0}
+                         :stop-reason :end-turn}))]
+        (let [root (binding [v2/*world* (:ctx room)]
+                     (program/hire! room team :orchestrator {:task "delegate"}))
+              result (binding [v2/*world* (:ctx room)] @root)
+              children (remove #(= (program/run-id root) (:run/id %))
+                               (run/runs room))]
+          (is (= :completed (:run/status result)))
+          (is (= 1 (count children)))
+          (is (= :child (:run/actor (first children))))
+          (is (= (program/run-id root) (:run/parent (first children))))
+          (is (= :completed (:run/status (first children))))
+          (is (= :merged (:run/settlement-status (first children))))))
+      (finally
+        (d/close-room! room)))))
+
+(deftest parallel-llm-hires-have-independent-chat-contexts
+  (let [room (test-room :program-llm-isolation)
+        team (roster/make-agent
+              (roster/make-roster)
+              {:id :particle
+               :model-policy {:provider :test :model "stub"}
+               :program {:kind :llm :max-model-steps 1}})
+        seen (atom [])]
+    (try
+      (with-redefs [providers/ensure-initialized! (constantly nil)
+                    chat-agent/run-agent-turn!
+                    (fn [chat-ctx _]
+                      (let [task (->> (chat-context/get-messages chat-ctx)
+                                      (filter #(= :user (:message/role %)))
+                                      last :message/content)]
+                        (swap! seen conj [(:chat-id chat-ctx) task])
+                        (chat-context/add-message!
+                         chat-ctx {:role :assistant :content task})
+                        :complete))]
+        (binding [v2/*world* (:ctx room)]
+          (let [a (program/hire! room team :particle {:task :a})
+                b (program/hire! room team :particle {:task :b})]
+            (is (= #{":a" ":b"}
+                   (set (map :run/value [@a @b]))))
+            (is (= 2 (count (set (map first @seen))))
+                "each particle gets a fresh ChatContext"))))
+      (finally
+        (d/close-room! room)))))
+
+(deftest hire-limits-can-only-restrict-an-llm-agent-policy
+  (let [room (test-room :program-restrictive-limits)
+        team (roster/make-agent
+              (roster/make-roster)
+              {:id :particle
+               :model-policy {:provider :test :model "stub"}
+               :program {:kind :llm :max-model-steps 4
+                         :budget-dollars 2.0}})
+        calls (atom 0)]
+    (try
+      (with-redefs [providers/ensure-initialized! (constantly nil)
+                    chat-agent/run-agent-turn!
+                    (fn [_ _]
+                      (swap! calls inc)
+                      :continue)]
+        (let [handle (binding [v2/*world* (:ctx room)]
+                       (program/hire!
+                        room team :particle
+                        {:task :bounded
+                         :limits {:max-model-steps 1
+                                  :budget-dollars 0.01}}))
+              result (binding [v2/*world* (:ctx room)] @handle)]
+          (is (= :failed (:run/status result)))
+          (is (= 1 @calls))
+          (is (= {:max-model-steps 1 :budget-dollars 0.01}
+                 (get-in result [:run/metrics :limits])))))
+      (finally
+        (d/close-room! room)))))
+
+(deftest delegation-tools-are-thin-run-interpreter-adapters
+  (let [room (test-room :program-tool-delegation)
+        parent-run (:run/id (run/start! room :orchestrator (random-uuid) nil))]
+    (try
+      (with-redefs [providers/ensure-initialized! (constantly nil)
+                    chat-agent/run-agent-turn!
+                    (fn [chat-ctx _]
+                      (chat-context/add-message!
+                       chat-ctx {:role :assistant :content "delegated evidence"})
+                      :complete)]
+        (doseq [[tool-name expected-settlement]
+                [["spawn_agent" :merged]
+                 ["propose_change" :review]]]
+          (let [result (binding [v2/*world* (:ctx room)]
+                         (tools/execute
+                          tool-name {:task "inspect" :profile "worker"}
+                          {:principal dvergr.principal/local-principal :room room
+                           :execution-ctx (:ctx room)
+                           :run-id parent-run
+                           :model-policy {:provider :test :model "stub"}}))
+                run-id (get-in result [:metadata :run-id])
+                durable (run/run room run-id)]
+            (is (= :success (:type result)) (pr-str result))
+            (is (uuid? run-id))
+            (is (= :agent-task (:run/kind durable)))
+            (is (= parent-run (:run/parent durable)))
+            (is (= "delegate" (namespace (:run/actor durable))))
+            (is (= :llm (:run/program-kind durable)))
+            (is (= expected-settlement (:run/settlement-status durable)))
+            ;; Assert the user-facing adapter as well as the durable projection.
+            (is (re-find #"delegated evidence" (:content result)))
+            (when (= :review expected-settlement)
+              (binding [v2/*world* (:ctx room)]
+                (d/discard (registry/lookup (:run/world durable))))))))
+      (finally
+        (run/await-family! room parent-run)
+        (run/finish! parent-run :completed)
+        (d/close-room! room)))))
+
+(deftest discarded-world-retains-the-parent-owned-model-trace
+  (let [[room conn] (datahike-test-room :program-trace-control-plane)
+        team (roster/make-agent
+              (roster/make-roster)
+              {:id :audited
+               :model-policy {:provider :test :model "stub"}
+               :program {:kind :llm :max-model-steps 1}})]
+    (try
+      (with-redefs [providers/ensure-initialized! (constantly nil)
+                    chat-agent/run-agent-turn!
+                    (fn [chat-ctx _]
+                      (chat-context/add-message!
+                       chat-ctx {:role :assistant :content "audited result"})
+                      :complete)]
+        (let [handle (binding [v2/*world* (:ctx room)]
+                       (program/hire! room team :audited
+                                      {:task "inspect" :settlement :discard}))
+              result (binding [v2/*world* (:ctx room)] @handle)
+              durable (program/observe room handle)
+              roles (dh/q '[:find [?role ...]
+                            :in $ ?chat-id
+                            :where
+                            [?chat :chat/id ?chat-id]
+                            [?message :message/chat ?chat]
+                            [?message :message/role ?role]]
+                          @conn (:run/chat-id durable))]
+          (is (= :discarded (:run/settlement-status result)))
+          (is (= #{:system :user :assistant} (set roles))
+              "discard drops work effects, not the model/tool audit trace")))
+      (finally
+        (d/close-room! room)
+        (dh/release conn)))))
+
+(deftest llm-program-settles-at-budget-boundary
+  (let [room (test-room :program-llm-budget)
+        team (roster/make-agent
+              (roster/make-roster)
+              {:id :bounded
+               :model-policy {:provider :test :model "stub"}
+               :program {:kind :llm :budget-dollars 0.01}})]
+    (try
+      (with-redefs [providers/ensure-initialized! (constantly nil)
+                    chat-agent/run-agent-turn! (fn [_ _] :continue)
+                    chat-context/budget-exceeded? (constantly true)]
+        (let [handle (binding [v2/*world* (:ctx room)]
+                       (program/hire! room team :bounded {:task "bounded"}))
+              result (binding [v2/*world* (:ctx room)] @handle)]
+          (is (= {:run/id (program/run-id handle)
+                  :run/status :waiting
+                  :run/reason :budget-exhausted
+                  :run/settlement-status :review
+                  :run/settlement-reason :execution-waiting}
+                 (dissoc result :run/world :run/metrics)))
+          (is (= 1 (get-in result [:run/metrics :model-steps])))
+          (is (uuid? (get-in result [:run/metrics :prompt-id])))
+          (is (= :waiting (:run/status (program/observe room handle))))
+          (is (empty? (filter #(= (program/run-id handle)
+                                  (get-in % [:metadata :run-id]))
+                              (d/messages room {:limit 10}))))
+          (binding [v2/*world* (:ctx room)]
+            (d/discard (registry/lookup (:run/world result))))))
+      (finally
+        (d/close-room! room)))))
+
+(deftest llm-worker-enforces-dispatch-authority-and-returns-only-unused-units
+  (doseq [complete? [true false]]
+    (let [[room conn] (resource-test-room (keyword (str "dispatch-worker-" (random-uuid))))
+          called (atom 0)
+          team (roster/make-agent (roster/make-roster)
+                                  {:id :worker :model-policy {:provider :test :model "stub"}
+                                   :program {:kind :llm :max-model-steps 4}})]
+      (try
+        (resource/install-unit! room {:symbol resource/model-dispatches
+                                      :name "Dispatch admission" :precision 0})
+        (resource/mint! room {:id (random-uuid) :resources {resource/model-dispatches 3M}})
+        (with-redefs [providers/ensure-initialized! (constantly nil)
+                      chat-agent/run-agent-turn!
+                      (fn [chat-ctx _]
+                        (binding [gateway/*request-fn* (fn [_] (swap! called inc) {:status 200})]
+                          (gateway/request! {:url "https://model.test/responses"
+                                             :credentials (gateway/static-credentials
+                                                           :test {} #{"https://model.test"})}))
+                        (if complete?
+                          (do (chat-context/add-message! chat-ctx {:role :assistant :content "done"})
+                              :complete)
+                          :continue))]
+          (let [handle (binding [v2/*world* (:ctx room)]
+                         (program/hire! room team :worker
+                                        {:task "bounded" :settlement :discard
+                                         :resources {resource/model-dispatches 2M}}))
+                finished (promise)]
+            (binding [v2/*world* (:ctx room)]
+              (let [owned (program/owned-result handle)]
+                (future (deliver finished (try (v2/value owned) (catch Throwable t t))))))
+            (let [result (deref finished 30000 ::timeout)]
+              (is (= (if complete? :completed :failed) (:run/status result)))
+              (is (= (if complete? 1 2) @called))
+              (is (= {resource/model-dispatches (if complete? 2M 1M)} (resource/balance room)))
+              (is (= {} (resource/run-balance room (program/run-id handle))))
+              (is (= :discarded (:run/settlement-status result))))))
+        (finally (close-resource-test-room! room conn))))))
+
+(deftest unresolved-dispatch-ack-keeps-the-original-run-before-return-and-world-settlement
+  (let [[room conn] (resource-test-room (keyword (str "held-dispatch-" (random-uuid))))
+        st (:store room) fail? (atom true) owner (promise) finished (promise) entered (atom 0)
+        team (roster/make-agent (roster/make-roster)
+                                {:id :candidate :model-policy {:provider :test :model "stub"}
+                                 :program {:kind :llm :max-model-steps 1}})
+        wrapped (reify room-store/PRoomStore
+                  (-load-run [_ room-id run-id] (room-store/-load-run st room-id run-id))
+                  room-store/PResourceStore
+                  (-open-resource-wallet! [_ spec] (room-store/-open-resource-wallet! st spec))
+                  (-install-resource-unit! [_ spec] (room-store/-install-resource-unit! st spec))
+                  (-allocate-resource-wallet! [_ wallet transfer] (room-store/-allocate-resource-wallet! st wallet transfer))
+                  (-resource-balance [_ account] (room-store/-resource-balance st account))
+                  (-resource-receipt [_ id] (room-store/-resource-receipt st id))
+                  (-transfer-resources! [_ command]
+                    (let [value (room-store/-transfer-resources! st command)]
+                      (when (and @fail? (= :consume (:kind command))
+                                 (contains? (:resources command) resource/model-dispatches))
+                        (throw (java.io.IOException. "Admission committed; acknowledgement unavailable")))
+                      value)))
+        protocol {:run (fn [{:keys [model-scope]}]
+                         (deliver owner (:dispatch-owner model-scope))
+                         (binding [gateway/*request-fn* (fn [_] (swap! entered inc) {:status 200})]
+                           (gateway/request! {:url "https://model.test/responses"
+                                              :credentials (gateway/static-credentials :test {} #{"https://model.test"})})))}]
+    (try
+      (resource/install-unit! room {:symbol resource/model-dispatches :name "Admission" :precision 0})
+      (resource/mint! room {:id (random-uuid) :resources {resource/model-dispatches 2M}})
+      (with-redefs-fn {(ns-resolve 'dvergr.resource 'resource-store!) (constantly wrapped)}
+        (fn []
+          (let [handle (binding [v2/*world* (:ctx room)]
+                         (program/hire-prepared-in! room room team :candidate
+                                                    {:task "pending accounting" :settlement :discard
+                                                     :resources {resource/model-dispatches 2M}} nil protocol))
+                id (program/run-id handle)
+                dispatch-owner (deref owner 10000 nil)]
+            (binding [v2/*world* (:ctx room)]
+              (let [owned (program/owned-result handle)]
+                (future (deliver finished (try (v2/value owned) (catch Throwable t t))))))
+            (is (some? dispatch-owner))
+            (is (wait-until #(and dispatch-owner (:sealed? @dispatch-owner)) 10000))
+            (is (= ::pending (deref finished 20 ::pending)))
+            (is (= :pending (:reservation-reconciliation (run/observe-settlement room id))))
+            ;; the Run's work has joined (5d: its task; the supervisor's
+            ;; `:workers-quiesced?` is gone) while the return waits
+            (is (true? (some-> (run/task id) (v2/await-joined 1000 false))))
+            (is (nil? (room-store/-resource-receipt st (resource/return-id id))))
+            (is (seq (filter #(= id (:run/id %)) (run/active-runs (:id room)))))
+            (is (= :open (:run/settlement-status (run/run room id))))
+            (is (zero? @entered))
+            (reset! fail? false)
+            (let [result (deref finished 10000 ::timeout)]
+              (is (= :failed (:run/status result)))
+              (is (= :discarded (:run/settlement-status result))))
+            (is (= {resource/model-dispatches 1M} (resource/balance room)))
+            (is (= {} (resource/run-balance room id)))
+            (is (= :unknown (:reservation-reconciliation (run/observe-settlement room id))))
+            (is (empty? (run/active-runs (:id room)))))))
+      (finally
+        (reset! fail? false)
+        (when (realized? owner) (deref finished 10000 nil))
+        (close-resource-test-room! room conn)))))
+
+(deftest llm-program-cancellation-aborts-the-live-turn
+  (let [room (test-room :program-llm-cancel)
+        team (roster/make-agent
+              (roster/make-roster)
+              {:id :worker
+               :model-policy {:provider :test :model "stub"}
+               :program {:kind :llm}})
+        started (promise)]
+    (try
+      (with-redefs [providers/ensure-initialized! (constantly nil)
+                    chat-agent/run-agent-turn!
+                    (fn [_ {:keys [cancel?]}]
+                      (deliver started true)
+                      (loop []
+                        (if (cancel?)
+                          :cancelled
+                          (do (Thread/sleep 5) (recur)))))]
+        (binding [v2/*world* (:ctx room)]
+          (let [handle (program/hire! room team :worker {:task "stop"})]
+            (is (= true (deref started 10000 ::timeout)))
+            (is (true? (program/cancel! handle)))
+            (is (= :cancelled (:run/status (deref handle 2000 ::timeout))))
+            (is (= :cancelled (:run/status (program/observe room handle)))))))
+      (finally
+        (d/close-room! room)))))
+
+(deftest structured-llm-cancellation-retains-collected-metrics
+  (let [room (test-room :program-llm-structured-cancel)
+        team (roster/make-agent
+              (roster/make-roster)
+              {:id :worker
+               :model-policy {:provider :test :model "stub"}
+               :program {:kind :llm}})
+        calls (atom 0)
+        entered-second (promise)]
+    (try
+      (with-redefs [providers/ensure-initialized! (constantly nil)
+                    chat-agent/run-agent-turn!
+                    (fn [_ {:keys [cancel?]}]
+                      (if (= 1 (swap! calls inc))
+                        :continue
+                        (do
+                          (deliver entered-second true)
+                          (loop []
+                            (if (cancel?)
+                              :cancelled
+                              (do (Thread/sleep 5) (recur)))))))]
+        (binding [v2/*world* (:ctx room)]
+          (let [handle (program/hire! room team :worker {:task "stop structurally"})]
+            (is (= true (deref entered-second 10000 ::timeout)))
+            (is (= :winner
+                   @(v2/task (v2/await-any [(v2/task :winner)
+                                            (program/owned-result handle)]))))
+            (let [result (deref handle 2000 ::timeout)]
+              (is (= :cancelled (:run/status result)))
+              (is (= {:provider :test
+                      :model "stub"
+                      :usage {:used 0 :by-type {}
+                              :unreported-types #{:input-tokens :output-tokens}}}
+                     (dissoc (:run/metrics result)
+                             :prompt-id :inputs-id :model-steps)))
+              (is (<= 1 (get-in result [:run/metrics :model-steps]) 2)
+                  "cancellation may win before or after the worker acknowledges step two")
+              (is (uuid? (get-in result [:run/metrics :prompt-id])))))))
+      (finally
+        (d/close-room! room)))))
+
+(deftest llm-cleanup-failure-retains-collected-metrics
+  (let [room (test-room :program-llm-cleanup-failure)
+        team (roster/make-agent
+              (roster/make-roster)
+              {:id :worker
+               :model-policy {:provider :test :model "stub"}
+               :program {:kind :llm :max-model-steps 1}})]
+    (try
+      (with-redefs [providers/ensure-initialized! (constantly nil)
+                    chat-agent/run-agent-turn!
+                    (fn [chat-ctx _]
+                      (chat-context/add-message!
+                       chat-ctx {:role :assistant :content "done"})
+                      :complete)
+                    chat-context/close-chat!
+                    (fn [_] (throw (ex-info "cleanup exploded" {})))]
+        (binding [v2/*world* (:ctx room)]
+          (let [result @(program/hire! room team :worker {:task "clean up"})]
+            (is (= :failed (:run/status result)))
+            (is (= "cleanup exploded" (:run/error result)))
+            (is (= 1 (get-in result [:run/metrics :model-steps])))
+            (is (uuid? (get-in result [:run/metrics :prompt-id]))))))
+      (finally
+        (d/close-room! room)))))
+
+(deftest llm-program-uses-one-normalized-tool-contract
+  (let [room (test-room :program-llm-tools)
+        team (-> (roster/make-roster)
+                 (roster/make-agent
+                  {:id :with-tool
+                   :tools #{:clojure_eval}
+                   :model-policy {:provider :test :model "stub"}
+                   :program {:kind :llm :max-model-steps 1 :auto-compact? false}})
+                 (roster/make-agent
+                  {:id :without-tools
+                   :model-policy {:provider :test :model "stub"}
+                   :program {:kind :llm :max-model-steps 1 :auto-compact? false}}))
+        advertised (atom [])]
+    (try
+      (with-redefs [providers/ensure-initialized! (constantly nil)
+                    chat-agent/messages->api-format (fn [messages _ _] messages)
+                    model-chat/chat
+                    (fn [_ {:keys [tools]}]
+                      (swap! advertised conj tools)
+                      {:content "done"
+                       :tool-calls nil
+                       :usage {:input-tokens 0 :output-tokens 0}
+                       :stop-reason :end-turn})]
+        (binding [v2/*world* (:ctx room)]
+          (is (= "done" (:run/value
+                         @(program/hire! room team :with-tool {:task "one"}))))
+          (is (= "done" (:run/value
+                         @(program/hire! room team :without-tools {:task "two"})))))
+        (is (= ["clojure_eval"] (mapv :name (first @advertised))))
+        (is (empty? (second @advertised))
+            "omitting AgentDef tools advertises none rather than the global registry"))
+      (finally
+        (d/close-room! room)))))
+
+(deftest llm-runtime-initialization-does-not-block-the-room-executor
+  (let [room (test-room :program-llm-init-worker)
+        team (roster/make-agent
+              (roster/make-roster)
+              {:id :worker
+               :model-policy {:provider :test :model "stub"}
+               :program {:kind :llm :max-model-steps 1}})
+        entered (promise)
+        release (promise)
+        original-new-working-ctx turn/new-working-ctx]
+    (try
+      (with-redefs [providers/ensure-initialized! (constantly nil)
+                    turn/new-working-ctx
+                    (fn [opts]
+                      (deliver entered true)
+                      @release
+                      (original-new-working-ctx opts))
+                    chat-agent/run-agent-turn!
+                    (fn [chat-ctx _]
+                      (chat-context/add-message!
+                       chat-ctx {:role :assistant :content "ready"})
+                      :complete)]
+        (binding [v2/*world* (:ctx room)]
+          (let [handle (program/hire! room team :worker {:task "initialize"})]
+            (is (= true (deref entered 10000 ::timeout)))
+            (let [unrelated (future
+                              (binding [v2/*world* (:ctx room)]
+                                @(v2/task :responsive)))]
+              (is (= :responsive (deref unrelated 1000 ::timeout))
+                  "an unrelated Spin drains while context/schema/SCI setup blocks"))
+            (deliver release true)
+            (is (= "ready" (:run/value (deref handle 10000 ::timeout)))))))
+      (finally
+        (deliver release true)
+        (d/close-room! room)))))
+
+(deftest cancellation-before-worker-registration-is-sticky
+  (let [room (test-room :program-llm-cancel-before-init)
+        team (roster/make-agent
+              (roster/make-roster)
+              {:id :worker
+               :model-policy {:provider :test :model "stub"}
+               :program {:kind :llm :max-model-steps 1}})
+        entered-post (promise)
+        release-post (promise)
+        init-calls (atom 0)
+        original-post d/post!]
+    (try
+      (with-redefs [d/post! (fn [target message]
+                              (deliver entered-post true)
+                              @release-post
+                              (original-post target message))
+                    turn/new-working-ctx
+                    (fn [_]
+                      (swap! init-calls inc)
+                      (throw (ex-info "cancelled init must not run" {})))]
+        (let [hiring (future
+                       (binding [v2/*world* (:ctx room)]
+                         (program/hire! room team :worker {:task "stop"})))
+              _ (is (= true (deref entered-post 5000 ::timeout)))
+              run-id (:run/id (first (run/active-runs (:id room))))
+              closing (future (d/close-room! room))]
+          (is (wait-until #(run/cancel-requested? run-id) 5000))
+          (deliver release-post true)
+          ;; 5d (as teardown-cannot-miss-a-hire…): the close releases the
+          ;; room's world before it waits for admitted Runs, so the hire
+          ;; blocked in its trigger post may fail and end its own Run
+          ;; (:failed), or return a handle of a cancelled Run, by timing
+          (is (not= ::timeout (try (deref hiring 2000 ::timeout)
+                                   (catch java.util.concurrent.ExecutionException _ :failed))))
+          (is (nil? (deref closing 3000 ::timeout)))
+          (is (zero? @init-calls) "the cancelled Run never initialized its working context")
+          (is (#{:failed :cancelled} (:run/status (run/run room run-id))))))
+      (finally
+        (deliver release-post true)
+        (d/close-room! room)))))
+
+(deftest cancellation-between-model-steps-does-not-start-another-step
+  (let [room (test-room :program-llm-cancel-between-steps)
+        team (roster/make-agent
+              (roster/make-roster)
+              {:id :worker
+               :model-policy {:provider :test :model "stub"}
+               :program {:kind :llm :max-model-steps 4}})
+        between (promise)
+        release (promise)
+        calls (atom 0)]
+    (try
+      (with-redefs [providers/ensure-initialized! (constantly nil)
+                    chat-agent/run-agent-turn! (fn [_ _]
+                                                 (swap! calls inc)
+                                                 :continue)
+                    turn/post-turn-activity! (fn [& _]
+                                               (deliver between true)
+                                               @release)]
+        (binding [v2/*world* (:ctx room)]
+          (let [handle (program/hire! room team :worker {:task "observe"})]
+            (is (= true (deref between 10000 ::timeout)))
+            (is (true? (program/cancel! handle)))
+            (deliver release true)
+            (is (= :cancelled (:run/status (deref handle 3000 ::timeout))))
+            (is (= 1 @calls)))))
+      (finally
+        (deliver release true)
+        (d/close-room! room)))))
+
+(deftest room-close-waits-for-native-worker-termination
+  (let [room (test-room :program-llm-drain)
+        team (roster/make-agent
+              (roster/make-roster)
+              {:id :worker
+               :model-policy {:provider :test :model "stub"}
+               :program {:kind :llm}})
+        started (promise)
+        release (promise)]
+    (try
+      (with-redefs [providers/ensure-initialized! (constantly nil)
+                    chat-agent/run-agent-turn!
+                    (fn [_ _]
+                      (deliver started true)
+                      ;; Deliberately ignore Future.cancel's interrupt. The Run
+                      ;; must remain live until native work really terminates.
+                      (loop []
+                        (if (realized? release)
+                          :cancelled
+                          (do
+                            (try
+                              (Thread/sleep 10)
+                              (catch InterruptedException _ nil))
+                            (recur)))))]
+        (binding [v2/*world* (:ctx room)]
+          (let [handle (program/hire! room team :worker {:task "drain"})]
+            (is (= true (deref started 10000 ::timeout)))
+            (let [closing (future (d/close-room! room))]
+              (is (wait-until #(run/cancel-requested? (program/run-id handle)) 1000))
+              (Thread/sleep 50)
+              (is (false? (realized? closing))
+                  "Room substrate stays open while the interrupted worker is live")
+              (is (some #(= (program/run-id handle) (:run/id %))
+                        (run/active-runs (:id room))))
+              (deliver release true)
+              (is (nil? (deref closing 3000 ::timeout)))
+              (is (= :cancelled
+                     (:run/status (program/observe room handle))))))))
+      (finally
+        (deliver release true)
+        (d/close-room! room)))))
+
+(deftest a-paid-run-hires-a-model-child-only-when-its-grant-funds-it
+  ;; doc/design/runs-as-worlds.md, Budgets as a tree: funded children
+  (let [[room conn] (resource-test-room :program-funded-child)
+        team (-> (roster/make-roster {:id :funded-team})
+                 (roster/make-agent {:id :parent :program {:kind :scripted :reply :unused}})
+                 (roster/make-agent {:id :child
+                                     :model-policy {:provider :codex-subscription
+                                                    :model "codex-subscription-sol"}
+                                     :program {:kind :llm :max-model-steps 2 :auto-compact? false}}))
+        parent-runtime (promise)
+        release-parent (promise)
+        seen (atom nil)
+        status-key (keyword "dvergr.agent.program" "status")
+        value-key (keyword "dvergr.agent.program" "value")
+        execute @#'program/execute-program
+        execute-program
+        (fn [control-room work-room run-id chat-id agent task trigger supervisor]
+          (if (= :parent (:agent/id agent))
+            (v2/task
+             (deliver parent-runtime [supervisor work-room])
+             (v2/sleep 100)
+             (host/blocking (deref release-parent 10000 nil))
+             {status-key :completed value-key :parent-done})
+            (execute control-room work-room run-id chat-id agent task trigger supervisor)))
+        funded {resource/microdollars 400000M resource/model-dispatches 4M}]
+    (try
+      (resource/install-unit! room {:symbol resource/model-dispatches
+                                    :name "Native model dispatch admission" :precision 0})
+      (resource/mint! room {:id (random-uuid) :resources {resource/microdollars 1000000M
+                                                          resource/model-dispatches 10M}})
+      (with-redefs-fn
+        {#'program/execute-program execute-program
+         #'providers/ensure-initialized! (constantly nil)
+         #'chat-agent/run-agent-turn!
+         (fn [chat-ctx _opts]
+           (reset! seen {:model-scope? (some? resource/*model-scope*)
+                         :spend-wallet? (some? resource/*spend-wallet*)})
+           (chat-context/add-message! chat-ctx {:role :assistant :content "child answer"})
+           :complete)}
+        (fn []
+          (binding [v2/*world* (:ctx room)]
+            (let [parent (program/hire! room team :parent
+                                        {:task :coordinate
+                                         :resources {resource/microdollars 1000000M
+                                                     resource/model-dispatches 10M}})
+                  parent-id (program/run-id parent)
+                  [supervisor parent-work] (deref parent-runtime 5000 [::timeout nil])
+                  ceiling (#'program/child-program-authority parent-id supervisor)
+                  sci-ctx (sandbox/fork-for-session (:ctx parent-work))
+                  hire (fn [resources]
+                         (binding [v2/*world* (:ctx parent-work)]
+                           (sandbox/eval-code
+                            sci-ctx
+                            (str "(require '[dvergr.agent :as agent]) "
+                                 "(let [team (-> (agent/roster) "
+                                 "               (agent/make-agent " (pr-str {:id :child
+                                                                              :model-policy {:provider :codex-subscription
+                                                                                             :model "codex-subscription-sol"}
+                                                                              :program {:kind :llm :max-model-steps 2
+                                                                                        :auto-compact? false}})
+                                 "))"
+                                 "      h (agent/hire! team :child (cond-> {:task \"answer\"} "
+                                 (pr-str (some? resources)) " (assoc :resources " (pr-str resources) ")))] "
+                                 "  (agent/run-id h))")
+                            :timeout-ms 15000)))]
+              (is (not= ::timeout supervisor))
+              (agent-ns/add-programming-ns! sci-ctx (:id parent-work) (:ctx parent-work) ceiling)
+              (testing "an unfunded model child is refused"
+                (let [r (hire nil)]
+                  (is (not (:success r)))
+                  (is (re-find #"delegation ceiling" (pr-str (:error r))))))
+              (testing "money without admissions does not fund provider calls"
+                (is (not (:success (hire {resource/microdollars 400000M}))))
+                (is (= {resource/microdollars 1000000M resource/model-dispatches 10M}
+                       (resource/run-balance room parent-id))))
+              (testing "a funded model child runs on its own wallet, split from the parent's"
+                (let [r (hire funded)
+                      child-id (:value r)]
+                  (is (:success r) (pr-str (:error r)))
+                  (is (uuid? child-id))
+                  (is (wait-until #(= :completed (:run/status (run/run room child-id))) 10000))
+                  (is (= {:model-scope? true :spend-wallet? true} @seen)
+                      "its model calls are admitted and paid from its own grant")
+                  (is (wait-until #(= {resource/microdollars 1000000M resource/model-dispatches 10M}
+                                      (resource/run-balance room parent-id))
+                                  5000)
+                      "what the child did not spend returns to the parent")))
+              (deliver release-parent true)
+              (is (= :parent-done (:run/value (deref parent 10000 ::timeout))))))))
+      (finally
+        (deliver release-parent true)
+        (deliver parent-runtime [::closed nil])
+        (close-resource-test-room! room conn)))))
+
+(deftest the-delegate-tool-admits-a-model-child-only-when-funded
+  (let [enforce! #'tools/enforce-delegation-authority!
+        ceiling (#'program/child-program-authority (random-uuid) nil)
+        funded {resource/microdollars 500000M resource/model-dispatches 64M}]
+    (is (nil? (enforce! ceiling :llm funded)))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"delegation authority"
+                          (enforce! ceiling :llm nil)))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"delegation authority"
+                          (enforce! ceiling :llm {resource/model-dispatches 64M})))
+    (testing "a ceiling without funded kinds still refuses model children"
+      (is (thrown? clojure.lang.ExceptionInfo
+                   (enforce! {:program-kinds #{:echo :scripted} :provider-effects? false}
+                             :llm funded))))
+    (is (nil? (enforce! ceiling :scripted nil)))))
+
+(deftest a-funded-model-child-pays-its-provider-calls-from-its-grant
+  ;; through the real model path: the gateway's egress is the only fake
+  (let [[room conn] (resource-test-room :program-funded-egress)
+        model "gpt-5.6-luna"
+        child {:id :child
+               :model-policy {:provider :openai :model model}
+               :program {:kind :llm :max-model-steps 2 :auto-compact? false}}
+        team (-> (roster/make-roster {:id :egress-team})
+                 (roster/make-agent {:id :parent :program {:kind :scripted :reply :unused}})
+                 (roster/make-agent child))
+        parent-runtime (promise)
+        release-parent (promise)
+        egress (atom 0)
+        sse (str "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"child answer\"}}]}\n\n"
+                 "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+                 "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":10}}\n\n"
+                 "data: [DONE]\n\n")
+        cost (:microdollars (spend/of-usage model {:input-tokens 100 :output-tokens 10}))
+        status-key (keyword "dvergr.agent.program" "status")
+        value-key (keyword "dvergr.agent.program" "value")
+        execute @#'program/execute-program
+        execute-program
+        (fn [control-room work-room run-id chat-id agent task trigger supervisor]
+          (if (= :parent (:agent/id agent))
+            (v2/task
+             (deliver parent-runtime [supervisor work-room])
+             (v2/sleep 100)
+             (host/blocking (deref release-parent 20000 nil))
+             {status-key :completed value-key :parent-done})
+            (execute control-room work-room run-id chat-id agent task trigger supervisor)))]
+    (try
+      (resource/install-unit! room {:symbol resource/model-dispatches
+                                    :name "Native model dispatch admission" :precision 0})
+      (resource/mint! room {:id (random-uuid) :resources {resource/microdollars 1000000M
+                                                          resource/model-dispatches 10M}})
+      (with-redefs-fn
+        {#'program/execute-program execute-program
+         #'providers/ensure-initialized! (constantly nil)
+         #'providers/get-provider! (constantly (openai/create {:api-key "test"
+                                                               :base-url "https://model.test"}))
+         #'gateway/*request-fn* (fn [_]
+                                  (swap! egress inc)
+                                  {:status 200 :body (java.io.ByteArrayInputStream.
+                                                      (.getBytes sse "UTF-8"))})}
+        (fn []
+          (binding [v2/*world* (:ctx room)]
+            (let [parent (program/hire! room team :parent
+                                        {:task :coordinate
+                                         :resources {resource/microdollars 1000000M
+                                                     resource/model-dispatches 10M}})
+                  parent-id (program/run-id parent)
+                  [supervisor parent-work] (deref parent-runtime 5000 [::timeout nil])
+                  sci-ctx (sandbox/fork-for-session (:ctx parent-work))
+                  hire (fn [resources]
+                         (binding [v2/*world* (:ctx parent-work)]
+                           (:value
+                            (sandbox/eval-code
+                             sci-ctx
+                             (str "(require '[dvergr.agent :as agent]) "
+                                  "(agent/run-id (agent/hire! (agent/make-agent (agent/roster) "
+                                  (pr-str child) ") :child {:task \"answer\" :resources "
+                                  (pr-str resources) "}))")
+                             :timeout-ms 15000))))
+                  ended? (fn [id] (contains? #{:completed :failed :cancelled}
+                                             (:run/status (run/run room id))))]
+              (is (not= ::timeout supervisor))
+              (agent-ns/add-programming-ns! sci-ctx (:id parent-work) (:ctx parent-work)
+                                            (#'program/child-program-authority parent-id supervisor))
+              (testing "a grant that cannot cover a call's bound sends nothing"
+                (let [id (hire {resource/microdollars 1000M resource/model-dispatches 2M})]
+                  (is (uuid? id))
+                  (is (wait-until #(ended? id) 15000))
+                  (is (zero? @egress) "refused before egress")
+                  (is (wait-until #(= {resource/microdollars 1000000M resource/model-dispatches 10M}
+                                      (resource/run-balance room parent-id))
+                                  5000)
+                      "the whole grant, admissions included, returns")))
+              (testing "a funded child pays its call from its grant and returns the rest"
+                (let [id (hire {resource/microdollars 400000M resource/model-dispatches 2M})]
+                  (is (wait-until #(ended? id) 15000))
+                  (is (= :completed (:run/status (run/run room id))))
+                  (is (= 1 @egress))
+                  (is (wait-until #(= {resource/microdollars (- 1000000M (bigdec cost))
+                                       resource/model-dispatches 9M}
+                                      (resource/run-balance room parent-id))
+                                  5000)
+                      "the parent is left with its grant less the call's cost and admission")))
+              (deliver release-parent true)
+              (is (= :parent-done (:run/value (deref parent 10000 ::timeout))))))))
+      (finally
+        (deliver release-parent true)
+        (deliver parent-runtime [::closed nil])
+        (close-resource-test-room! room conn)))))
+
+
+(deftest a-sandbox-reads-spend-of-its-own-subtree-only
+  (let [[room conn] (resource-test-room :budget-sandbox)
+        [r a b] (repeatedly 3 random-uuid)
+        md #(hash-map resource/microdollars %)
+        sum-in (fn [ceiling code]
+                 (let [sci-ctx (sandbox/fork-for-session (:ctx room))]
+                   (agent-ns/add-programming-ns! sci-ctx (:id room) (:ctx room) ceiling)
+                   (binding [v2/*world* (:ctx room)]
+                     (sandbox/eval-code sci-ctx (str "(require '[dvergr.agent :as agent]) " code)))))]
+    (try
+      (resource/mint! room {:id (random-uuid) :resources (md 100M)})
+      (ledger-runs! room [{:id r} {:id a :parent r :role :candidate} {:id b :parent r :role :judge}])
+      (resource/allocate-run! room r nil (md 100M))
+      (resource/allocate-run! room a r (md 40M))
+      (resource/allocate-run! room b r (md 40M))
+      (resource/consume! room r {:id (random-uuid) :resources (md 5M)})
+      (resource/consume! room a {:id (random-uuid) :resources (md 7M)})
+      (resource/consume! room b {:id (random-uuid) :resources (md 9M)})
+      (is (= {:unassigned (md 5M) :candidate (md 7M) :judge (md 9M)}
+             (:value (sum-in {:parent-run r} "(agent/spend-by-role)")))
+          "the current Run and its descendants")
+      (is (= {:candidate (md 7M)} (:value (sum-in {:parent-run a} "(agent/spend-by-role)")))
+          "a child sees neither its parent nor its sibling")
+      (is (not (:success (sum-in {:parent-run a} (str "(agent/spend-by-role #uuid \"" r "\")"))))
+          "no other subtree can be named")
+      (is (not (:success (sum-in nil "(agent/spend-by-role)")))
+          "without a current Run there is no subtree")
+      (finally
+        (doseq [id [a b r]] (run/finish! id :completed))
+        (close-resource-test-room! room conn)))))
+
+
