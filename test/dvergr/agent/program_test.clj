@@ -2597,3 +2597,43 @@
         (close-resource-test-room! room conn)))))
 
 
+
+(deftest a-run-its-program-ended-waits-for-its-children-a-stopped-one-cancels-them
+  ;; R6 as the supervisor had it: a program that ended (here: its own
+  ;; :failed, or :waiting) leaves its children to finish; a program that
+  ;; threw cancels them before the Run waits for its family
+  (doseq [[ending expected] [[:failed :completed] [:waiting :completed] [:throws :cancelled]]]
+    (testing (str "program " ending)
+      (let [room (test-room (keyword (str "family-" (name ending) "-" (random-uuid))))
+            team (-> (roster/make-roster {:id :family-team})
+                     (roster/make-agent {:id :parent :program {:kind :scripted :reply :unused}})
+                     (roster/make-agent {:id :child :program {:kind :scripted :delay-ms 300 :reply :done}}))
+            status-key (keyword "dvergr.agent.program" "status")
+            value-key (keyword "dvergr.agent.program" "value")
+            reason-key (keyword "dvergr.agent.program" "reason")
+            child-id (promise)
+            execute @#'program/execute-program
+            execute-program
+            (fn [control-room work-room run-id chat-id agent task trigger rc]
+              (if (= :parent (:agent/id agent))
+                (v2/task
+                 (host/blocking
+                  (deliver child-id
+                           (program/run-id
+                            (binding [v2/*world* (:ctx work-room)]
+                              (#'program/own-child!
+                               rc #(program/hire-in! control-room work-room team :child
+                                                     {:task :work :parent-run run-id}))))))
+                 (case ending
+                   :throws (throw (ex-info "the program failed" {}))
+                   {status-key ending value-key nil reason-key :ended}))
+                (execute control-room work-room run-id chat-id agent task trigger rc)))]
+        (try
+          (with-redefs-fn {#'program/execute-program execute-program}
+            (fn []
+              (binding [v2/*world* (:ctx room)]
+                (let [parent (program/hire! room team :parent {:task :coordinate})]
+                  (deref parent 10000 ::timeout)
+                  (is (= expected (:run/status (run/run room (deref child-id 1000 nil))))
+                      "the child's end")))))
+          (finally (d/close-room! room)))))))

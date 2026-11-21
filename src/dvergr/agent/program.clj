@@ -1325,9 +1325,11 @@
        (rethrow-cancelled t)
        (if (run-cancelled-error? t)
          {:result {:run/id id :run/status :cancelled}
-          :finish-opts {:reason :cancel-requested}}
+          :finish-opts {:reason :cancel-requested}
+          ::stopped true}
          {:result {:run/id id :run/status :failed :run/error (ex-message t)}
-          :finish-opts {:reason (execution-failure-reason t) :error t}})))))
+          :finish-opts {:reason (execution-failure-reason t) :error t}
+          ::stopped true})))))
 
 (defn- remaining-ms [deadline-nanos]
   ;; Ceiling avoids expiring a still-positive sub-millisecond remainder.
@@ -1364,10 +1366,12 @@
                (let [error (ex-info "Run deadline expired during world setup"
                                     {:type ::world-setup-cancelled :run/id (:run-id rc)})]
                  {:result {:run/id (:run-id rc) :run/status :failed :run/error (ex-message error)}
-                  :finish-opts {:reason :world-setup-cancelled :error error}})
+                  :finish-opts {:reason :world-setup-cancelled :error error}
+                  ::stopped true})
                :else
                {:result {:run/id (:run-id rc) :run/status :cancelled}
-                :finish-opts {:reason :deadline}}))
+                :finish-opts {:reason :deadline}
+                ::stopped true}))
      nil)))
 
 (defn- finish-run!
@@ -1377,11 +1381,14 @@
   [{:keys [control-room run-world id parent-run rc allocation-state completion outcome
            phase prepare-world! grantor]}]
   (try
-    ;; a Run that ended without completing (failed, cancelled, deadline)
-    ;; cancels the children it still owns before it waits for them (R6):
-    ;; a completed one waits for them as they are
-    (when-not (= :completed (get-in @outcome [:result :run/status]))
-      (run/cancel-family! control-room id))
+    ;; a Run its program did not end (an exception, a cancel, its
+    ;; deadline; also a task cancelled before it recorded an outcome)
+    ;; cancels the children it still owns before it waits for them (R6),
+    ;; as the supervisor did; a program that ended (completed, :waiting,
+    ;; or its own :failed) waits for them as they are
+    (let [o @outcome]
+      (when (or (nil? o) (::stopped o))
+        (run/cancel-family! control-room id)))
     (run/await-family! control-room id)
     (let [cleanup-error (run-cleanups! rc)]
       (resource/reconcile-dispatch-owner! (:dispatch-owner rc))
