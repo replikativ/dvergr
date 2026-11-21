@@ -24,7 +24,8 @@
             [sci.core :as sci]
             [taoensso.telemere :as tel]))
 
-;; key -> {world-key [interpreter world]}
+;; key -> {world-key [interpreter world withdraw]}; withdraw removes the
+;; world-completion release (`register!`)
 (defonce ^:private registry (atom {}))
 
 (defn key-of
@@ -56,7 +57,8 @@
         [old _] (swap-vals! registry (fn [m]
                                        (let [m (update m key dissoc wk)]
                                          (if (empty? (get m key)) (dissoc m key) m))))]
-    (when-let [[interpreter] (get-in old [key wk])]
+    (when-let [[interpreter _ withdraw] (get-in old [key wk])]
+      (when withdraw (withdraw))
       (sci/retire! interpreter)
       interpreter)))
 
@@ -71,14 +73,19 @@
                         (when-not (identical? other interpreter)
                           (throw (ex-info "This world already has an interpreter of this lineage"
                                           {:type ::registered}))))
-                      (assoc-in m [key wk] [interpreter w])))
-    (v2/on-complete w (fn []
-                        (try
-                          (when (identical? interpreter (own key w)) (release! key w))
-                          (catch Throwable t
-                            (tel/log! {:level :warn :id ::release-on-complete-failed
-                                       :data {:error (ex-message t)}}
-                                      "An interpreter could not be retired with its world")))))
+                      (assoc-in m [key wk] [interpreter w nil])))
+    (let [withdraw (v2/on-complete w (fn []
+                                       (try
+                                         (when (identical? interpreter (own key w)) (release! key w))
+                                         (catch Throwable t
+                                           (tel/log! {:level :warn :id ::release-on-complete-failed
+                                                      :data {:error (ex-message t)}}
+                                                     "An interpreter could not be retired with its world")))))]
+      ;; kept with the entry, so an explicit release withdraws it (unless the
+      ;; world completed meanwhile and released it already)
+      (swap! registry (fn [m] (if (identical? interpreter (first (get-in m [key wk])))
+                                (assoc-in m [key wk 2] withdraw)
+                                m))))
     interpreter))
 
 (defn- registered? [key interpreter]
