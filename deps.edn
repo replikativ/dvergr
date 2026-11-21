@@ -31,7 +31,10 @@
         ;; replikativ.7 adds fork-local lazy realization, explicit retirement,
         ;; failed-fork cleanup recovery, and retirement-safe native imports.
         ;; Published SCI sources verified against the reviewed SCI#5 fix.
-        org.replikativ/sci         {:mvn/version "0.15.59-replikativ.8"}
+        ;; replikativ.9: forks and retire never wait for an evaluation (a fork
+        ;; may be taken from inside one), read-only host namespaces; what
+        ;; spindel's v2.sci needs (port step 6).
+        org.replikativ/sci         {:mvn/version "0.15.59-replikativ.9"}
 
         ;; Dvergr uses the async sequence/CPS namespaces directly; keep this a
         ;; direct dependency instead of relying on Spindel's implementation deps.
@@ -114,9 +117,10 @@
         ;; migration/spindel-v2: engine v2 (`org.replikativ.spindel.v2.*`) from
         ;; the engine-v2 branch, pinned by git sha; foerster's port branch pins
         ;; the same sha, so both move together. a2b3b24: engine-v2 with the
-        ;; v2.yggdrasil layer (PR #305, used from port step 5b).
+        ;; v2.yggdrasil layer (PR #305, used from port step 5b). da4a7139:
+        ;; engine-v2 with v2.sci (SCI bodies on engine v2, PR #336, step 6).
         org.replikativ/spindel     {:git/url "https://github.com/replikativ/spindel"
-                                    :git/sha "a1e7b887fdcaff1fe7c537dc0bf80972aac78622"}
+                                    :git/sha "da4a7139f8454b01fc9cdf67631cdd72618bb43c"}
         ;; probabilistic inference in forkable worlds, split out of spindel:
         ;; the sandbox's infer/ and dist/ namespaces (foerster.core, .dist).
         ;; 0.1.45: savepoint inference throughout, resample-move, tempering,
