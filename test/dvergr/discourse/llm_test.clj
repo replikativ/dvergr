@@ -360,7 +360,7 @@
               "a new run does not replay historical tool activity")
           (is (= (:thread-root-id reply) (:thread-root-id activity))
               "tool activity projects into the trigger's dedicated thread")
-          (is (empty? (run/active-runs :run-correlated))))
+          (is (empty? (run/active-runs (:id r)))))
         (finally
           (d/close-room! r))))))
 
@@ -393,7 +393,7 @@
         ;; namespaces. Leave enough wall-clock headroom for contended CI hosts;
         ;; the cancellation assertions below still test the semantic deadline.
         (is (= true (deref first-started wait-ms ::timeout)))
-        (let [run-id (:run/id (first (run/active-runs :run-cancel-reuse)))]
+        (let [run-id (:run/id (first (run/active-runs (:id r))))]
           (is (uuid? run-id))
           (is (run/cancel-run! run-id))
           (is (await-condition
@@ -405,7 +405,7 @@
                  (:run/status (run/run r (get-in reply [:metadata :run-id])))))
           (is (= #{:cancelled :completed}
                  (set (map :run/status (run/runs r)))))
-          (is (empty? (run/active-runs :run-cancel-reuse))))
+          (is (empty? (run/active-runs (:id r)))))
         (finally
           (d/close-room! r))))))
 
@@ -459,7 +459,7 @@
           (is (= :reply-emission-failed (:run/reason failed)))
           (is (empty? (filter #(= (:run/id failed) (get-in % [:metadata :run-id]))
                               (d/messages r {:limit 20}))))
-          (is (empty? (run/active-runs :run-output-failure))))
+          (is (empty? (run/active-runs (:id r)))))
         (finally
           (d/close-room! r))))))
 
@@ -483,7 +483,7 @@
           (is (= :silent (:run/reason completed)))
           (is (empty? (filter #(= :worker (:from %)) (d/messages r {:limit 20})))
               "a silent reply is not posted")
-          (is (empty? (run/active-runs :run-silent-reply))))
+          (is (empty? (run/active-runs (:id r)))))
         (is (nil? (d/close-room! r)) "teardown finds no live Run to wait for")
         (finally
           (d/close-room! r))))))
@@ -507,7 +507,7 @@
         (d/post! r (d/message :alice :worker "go"))
         (is (await-condition #(= :completed (:run/status (first (run/runs r)))) wait-ms))
         (is (= :withheld (:run/reason (first (run/runs r)))))
-        (is (empty? (run/active-runs :run-withheld-reply)))
+        (is (empty? (run/active-runs (:id r))))
         (finally
           (d/close-room! r))))))
 
@@ -528,7 +528,7 @@
         (is (await-condition #(= :cancelled (:run/status (first (run/runs r)))) wait-ms))
         (is (= :participant-left (:run/reason (first (run/runs r))))
             (str (:run/error (first (run/runs r)))))
-        (is (empty? (run/active-runs :run-leave-mid-turn)))
+        (is (empty? (run/active-runs (:id r))))
         (is (nil? (d/close-room! r)))
         (finally
           (d/close-room! r))))))
@@ -541,8 +541,11 @@
           gate (promise)
           turn-fn (fn [_chat-ctx _opts]
                     (deliver entered true)
-                    ;; a call that does not poll :cancel?
-                    (deref gate 10000 nil)
+                    ;; a call that does not poll :cancel? and ignores the
+                    ;; interrupt cancelling the turn's task sends it (K1)
+                    (loop []
+                      (when (= ::waiting (try (deref gate 10000 nil) (catch InterruptedException _ ::waiting)))
+                        (recur)))
                     :complete)]
       (binding [v2/*world* (:ctx r)]
         (d/join r (llm/llm-agent {:id :worker
@@ -553,12 +556,12 @@
         (is (= true (deref entered wait-ms ::timeout)))
         (d/leave r :worker)
         (Thread/sleep 100)
-        (is (= [:cancelling] (mapv :run/status (run/active-runs :run-leave-in-flight)))
+        (is (= [:cancelling] (mapv :run/status (run/active-runs (:id r))))
             "the Run is cancelled but its call still runs")
         (deliver gate true)
         (is (await-condition #(= :cancelled (:run/status (first (run/runs r)))) wait-ms))
         (is (= :participant-left (:run/reason (first (run/runs r)))))
-        (is (empty? (run/active-runs :run-leave-in-flight)))
+        (is (empty? (run/active-runs (:id r))))
         (finally
           (deliver gate true)
           (d/close-room! r))))))
@@ -599,7 +602,7 @@
         (d/post! r (d/message :alice :worker "anything?"))
         (is (await-condition #(= :completed (:run/status (first (run/runs r)))) wait-ms))
         (is (= :silent (:run/reason (first (run/runs r)))))
-        (is (empty? (run/active-runs :run-silent-retry)))
+        (is (empty? (run/active-runs (:id r))))
         (finally
           (d/close-room! r))))))
 
