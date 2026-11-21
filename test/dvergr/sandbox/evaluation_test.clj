@@ -1,0 +1,149 @@
+(ns dvergr.sandbox.evaluation-test
+  "`clojure_eval`'s evaluation on engine v2 (port step 6b, K4): inline host
+   work of the caller's task, in the room's world, with a deadline and a
+   cancellation that stop the work it awaits."
+  (:require [clojure.test :refer [deftest is testing]]
+            [dvergr.agent.process :as proc]
+            [dvergr.chat.context :as cc]
+            [dvergr.runtime.ctx :as rctx]
+            [dvergr.sandbox :as sandbox]
+            [dvergr.tools :as tools]
+            [org.replikativ.spindel.v2.core :as v2]
+            [sci.core :as sci]))
+
+(def ^:private prelude
+  "(require '[org.replikativ.spindel.v2.core :refer [task await sleep]]
+            '[org.replikativ.spindel.spin.cps :refer [spin]]) ")
+
+(defn- ev [interpreter code & opts]
+  (apply sandbox/eval-code interpreter (str prelude code) opts))
+
+(defmacro with-interpreter [[w i] & body]
+  `(let [~w (rctx/world)
+         ~i (sandbox/fork-for-session ~w)]
+     (try ~@body
+          (finally (v2/release-world! ~w)))))
+
+(defn- outcome [h]
+  (try [:value (v2/value h 2000 ::timeout)]
+       (catch clojure.lang.ExceptionInfo e
+         (if (v2/cancelled? e) [:cancelled] [:failed (ex-message e)]))))
+
+(deftest code-acts-in-the-interpreters-world
+  (with-interpreter [w i]
+    (is (= {:value 3 :success true} (select-keys (ev i "@(spin (+ 1 2))") [:value :success]))
+        "old `spin` is a one-shot task (D8)")
+    (is (= 5 (:value (ev i "@(task (await (task 5)))"))))
+    (let [h (:value (ev i "(task (sleep 5) :background)"))]
+      (is (= [:value :background] (outcome h)) "a task the code starts runs in the room's world"))))
+
+(deftest a-deadline-stops-the-task-the-code-awaits
+  (with-interpreter [w i]
+    (let [r (ev i "(def unwound (atom false))
+                   (def t (task (try (sleep 60000) (finally (reset! unwound true)))))
+                   @t" :timeout-ms 300)
+          h (:value (ev i "t"))]
+      (is (= "TimeoutException" (get-in r [:error :type])) (pr-str r))
+      (is (true? (:partial? r)))
+      (is (= [:cancelled] (outcome h)) "the awaited task was cancelled")
+      (is (true? (:value (ev i "@unwound"))) "and unwound"))))
+
+(deftest a-cancel-stops-the-task-the-code-awaits
+  (with-interpreter [w i]
+    (let [cancel? (atom false)
+          f (future (ev i "(def t (task (sleep 60000))) @t" :cancel? #(deref cancel?)))]
+      (Thread/sleep 200)
+      (reset! cancel? true)
+      (let [r (deref f 5000 ::stuck)]
+        (is (= "CancellationException" (get-in r [:error :type])) (pr-str r))
+        (is (= [:cancelled] (outcome (:value (ev i "t")))))))))
+
+(deftest an-interrupted-evaluation-stays-interrupted-and-cancels-what-it-awaits
+  ;; the caller's task was cancelled (its offload interrupted): the
+  ;; evaluation ends with the interruption, also when the code catches it
+  (with-interpreter [w i]
+    (let [started (promise)
+          thread (promise)
+          _ (sci/intern i (sci/create-ns 'user nil) 'started #(deliver started true))
+          f (future (deliver thread (Thread/currentThread))
+                    (try (ev i "(defn g [] 1)
+                                (def t (task (sleep 60000)))
+                                (try (do (started) @t) (catch Exception _ :swallowed))
+                                (loop [] (g) (recur))")
+                         (catch InterruptedException _ :interrupted)))]
+      (is (true? (deref started 5000 false)))
+      (Thread/sleep 50)
+      (.interrupt ^Thread @thread)
+      (is (= :interrupted (deref f 5000 ::stuck)))
+      (is (= [:cancelled] (outcome (:value (ev i "t"))))))))
+
+(deftest a-detached-task-outlives-the-evaluation
+  (with-interpreter [w i]
+    (let [r (ev i "(def bg (task (sleep 200) :done)) :returned" :timeout-ms 5000)]
+      (is (= :returned (:value r)))
+      (is (= [:value :done] (outcome (:value (ev i "bg"))))))))
+
+(deftest a-deadline-stops-a-loop-and-a-blocking-host-call
+  (with-interpreter [w i]
+    (sci/add-namespace! i 'host {'block (fn [] (Thread/sleep 60000))})
+    (let [t0 (System/nanoTime)
+          r (ev i "(defn f [] 1) (loop [] (f) (recur))" :timeout-ms 200)]
+      (is (= "TimeoutException" (get-in r [:error :type])) (pr-str r))
+      (is (< (- (System/nanoTime) t0) 5e9)))
+    (let [t0 (System/nanoTime)
+          r (ev i "(host/block)" :timeout-ms 200)]
+      (is (= "TimeoutException" (get-in r [:error :type])) (pr-str r))
+      (is (< (- (System/nanoTime) t0) 5e9) "the owned timer interrupted the host call")
+      (is (not (.isInterrupted (Thread/currentThread))) "its interrupt does not leak to the caller"))))
+
+(deftest evaluation-is-refused-inside-a-body
+  (with-interpreter [w i]
+    (let [t (binding [v2/*world* w] (v2/task (sandbox/eval-code i "1")))]
+      (is (re-find #"host work" (second (outcome t)))))))
+
+(deftest result-maps-keep-their-shape
+  (let [interpreter (sandbox/create-base-ctx)]
+    (doseq [options [[] [:timeout-ms 30000]]]
+      (is (= {:value 42 :stdout "" :stderr "" :success true}
+             (dissoc (apply sandbox/eval-code interpreter "(+ 20 22)" options) :meter)))
+      (is (= {:value "42" :stdout "" :stderr "" :success true}
+             (dissoc (apply sandbox/eval-code interpreter "(+ 20 22)" (concat options [:realize? true])) :meter))))))
+
+(deftest output-and-the-printed-value-are-bounded
+  (let [r (sandbox/eval-code (sandbox/create-base-ctx) "(println \"abcdefghijklmnop\") (range 20)"
+                             :realize? true :output-limit 8 :timeout-ms 30000)]
+    (is (:success r))
+    (is (= "abcdefgh" (:stdout r)))
+    (is (:stdout-truncated? r))
+    (is (:value-truncated? r))
+    (is (= "(0 1 2 3" (:value r)))))
+
+(deftest a-timed-deref-does-not-cancel-detached-work
+  (with-interpreter [w i]
+    (let [r (ev i "(def t (task (sleep 60000))) (deref t 10 :later)" :timeout-ms 30000)
+          h (:value (ev i "t"))]
+      (is (= :later (:value r)) (pr-str r))
+      (is (= ::pending (v2/value h 100 ::pending)) "the task still runs"))))
+
+(deftest clojure-eval-is-a-process-an-abort-directive-stops
+  (let [w (rctx/world)
+        c (cc/create-chat-context {:execution-context w :db-conn nil})
+        i (cc/sci-context-in c w)
+        started (promise)
+        _ (sci/intern i (sci/create-ns 'user nil) 'started #(deliver started true))
+        f (future ((:execute (tools/get-tool "clojure_eval"))
+                   {:code (str prelude "(def t (task (sleep 60000))) (started) @t")}
+                   {:sci-ctx i :chat-ctx c :isolation :sci :execution-ctx w}))]
+    (try
+      (is (true? (deref started 5000 false)))
+      (let [running #(first (filter (comp #{:running} :status) (proc/list-processes c)))]
+        (is (some? (running)))
+        (let [pid (:id (running))]
+          (is (= :delivered (proc/directive! c pid {:type :abort :reason "enough"})))
+          (let [r (deref f 5000 ::stuck)]
+            (is (= :error (:type r)) (pr-str r))
+            (is (re-find #"cancelled" (:content r)))
+            (is (= [:cancelled] (outcome (:value (ev i "t")))) "the awaited task stopped with it"))))
+      (finally
+        (cc/close-chat! c)
+        (v2/release-world! w)))))

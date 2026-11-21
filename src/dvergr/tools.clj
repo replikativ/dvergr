@@ -1156,49 +1156,33 @@
                (= :native isolation)
                (native-eval code eval-ns)
 
-                ;; SCI + chat-ctx: register the eval as a deliberable
-                ;; process. The agent / user can issue
+                ;; SCI + chat-ctx: the eval is a tracked process. The agent /
+                ;; user can issue
                 ;;   (directive! cctx pid {:type :abort})
-                ;; and the existing sandbox cancel-poller catches it.
-                ;; (`:grace-ms` only bounds `proc/checkpoint!`, which this
-                ;; body does not call.)
+                ;; and the evaluation polls it. It runs inline: the host work
+                ;; of the turn's task (K4).
                (and sci-ctx chat-ctx)
-               (let [result-p (promise)
-                     desc     (str "clojure_eval: "
+               (let [desc     (str "clojure_eval: "
                                    (let [c (clojure.string/trim code)]
                                      (if (> (count c) 50)
                                        (str (subs c 0 50) "…")
-                                       c)))]
-                 (proc/->process chat-ctx
-                                 {:description desc
-                                  :grace-ms 30000
-                                  :on-complete #(deliver result-p {:ok %})
-                                  :on-abort    #(deliver result-p {:aborted %})}
-                                 (fn []
-                                   (let [p proc/*current-process*
-                                         proc-aborted?
-                                         (fn []
-                                           (or (and cancel? (cancel?))
-                                               (try
-                                                 (binding [rtc/*execution-context*
-                                                           (:spindel-ctx chat-ctx)]
-                                                   (= :aborted @(:status-signal p)))
-                                                 (catch Throwable _ false))))]
-                                     (sandbox/eval-code sci-ctx code
-                                                        :timeout-ms @eval-timeout-ms
-                                                        :cancel? proc-aborted?
-                                                        :execution-context execution-ctx))))
-                  ;; Block on process completion / abort.
-                 (let [{:keys [ok aborted]} @result-p]
+                                       c)))
+                     p (proc/register! chat-ctx {:description desc :grace-ms 30000})
+                     proc-aborted? (fn []
+                                     (or (and cancel? (cancel?))
+                                         (try (proc/aborted? p) (catch Throwable _ false))))
+                     ok (try (sandbox/eval-code sci-ctx code
+                                                :timeout-ms @eval-timeout-ms
+                                                :cancel? proc-aborted?
+                                                :execution-context execution-ctx)
+                             (finally
+                               (try (when-not (proc/aborted? p) (proc/complete! p))
+                                    (catch Throwable _ nil))))]
+                 (do
                    ;; the eval's CPU and wall time: a recorded resource
                    (when-let [meter (:meter ok)]
                      (effects/note! (constantly {:sink (:receipts chat-ctx)}) :eval/run meter))
                    (cond
-                     aborted
-                     {:type :error :error "cancelled"
-                      :content (str "Evaluation cancelled: " aborted)
-                      :metadata {:cancelled? true}}
-
                      (:success ok)
                      {:type :success
                       :content (str "=> " (pr-str (:value ok))

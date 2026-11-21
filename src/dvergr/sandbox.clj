@@ -16,7 +16,6 @@
             [datahike.api :as dh]
             [org.replikativ.spindel.engine.core :as rtc]
             [org.replikativ.spindel.v2.core :as v2]
-            [org.replikativ.spindel.spin.core :as spin-core]
             [org.replikativ.spindel.yggdrasil :as ygg]
             [org.replikativ.spindel.core :as sync]
             [dvergr.sci.clojure-test :as sci-test]
@@ -35,7 +34,6 @@
             [dvergr.authority :as authority]
             [dvergr.effects :as effects]
             [dvergr.runtime.ctx :as runtime-ctx]
-            [dvergr.runtime.invocation :as invocation]
             [dvergr.runtime.allocation :as allocation]
             [dvergr.runtime.bounded-output :as output]
             [dvergr.system.db :as sdb])
@@ -134,68 +132,79 @@
               split toString equals hashCode]
             (repeat true))}})
 
-(def ^:dynamic ^:private *awaited*
-  "The spins an evaluation blocked on with `deref` (an atom), or nil outside
-   an owned evaluation worker."
-  nil)
-
-(def ^:dynamic ^:private *evaluation-aborted?* nil)
-
-(defn- cancel-pending-spin! [world task]
-  (when world
-    (binding [rtc/*execution-context* world]
-      ;; Refuse already-cached nodes; this is not a cancellation/completion CAS.
-      (when-not (rtc/spin-current-result (spin-core/spin-id task))
-        (try (spin-core/cancel-spin! task) (catch Throwable _ nil))))))
-
-(defn- interrupted-cause? [error]
+(defn- interrupted-cause?
+  "Whether `error` comes from an interruption of its thread: an
+   InterruptedException in its causes, or the resource limits' interrupt
+   check (which clears the thread's flag)."
+  [error]
   (loop [cause error remaining 8]
     (when (and cause (pos? remaining))
       (or (instance? InterruptedException cause)
+          (= :thread-interrupt (:cause (ex-data cause)))
           (recur (.getCause ^Throwable cause) (dec remaining))))))
 
-(defn- waiting-on
-  "Call `f`, with `x` in `*awaited*` while `f` blocks on it: a deref that
-   returns (a cached spin, a timed deref that gave up) leaves no trace, one
-   that is interrupted stays recorded."
-  [x f]
-  (if (and *awaited* (instance? org.replikativ.spindel.spin.core.Spin x))
-    (let [entry (Object.) world rtc/*execution-context*
-          cancel-pending #(cancel-pending-spin! world x)]
-      (swap! *awaited* assoc entry x)
-      (try
-        (let [v (f)]
-          (when (and *evaluation-aborted?* (*evaluation-aborted?*))
-            (cancel-pending))
-          (swap! *awaited* dissoc entry)
-          v)
-        (catch Throwable error
-          ;; Cancel before SCI can catch the interrupt and continue. The
-          ;; supported Spin promise wait is interruptible. Cancellation can
-          ;; run user finally code, so it belongs on this still-owned worker,
-          ;; never on the deadline thread or under a retirement monitor.
-          (when (or (interrupted-cause? error)
-                    (.isInterrupted (Thread/currentThread))
-                    (and *evaluation-aborted?* (*evaluation-aborted?*)))
-            (cancel-pending))
-          (throw error))))
-    (f)))
+;; The stop of the evaluation running on this thread: `(stop)` throws when
+;; the evaluation must stop (deadline, cancel predicate, an interruption seen
+;; before), `(stop kind)` records why. A ThreadLocal, not a dynamic var: B10
+;; conveys dynamic bindings into the tasks an evaluation starts, and detached
+;; work must not inherit the evaluation's deadline.
+(def ^:private ^ThreadLocal evaluation-stop (ThreadLocal.))
+
+(defn- check-stop!
+  "Throw when the evaluation on this thread must stop. Only its own code:
+   a body's slice the engine runs on this thread (a world turn processed
+   inline by a host call of the evaluation, a task's finalizer when it
+   cancels one) belongs to that task, not to the evaluation."
+  []
+  (when-not (v2/active-run)
+    (when-let [stop (.get evaluation-stop)] (stop))))
+
+(defn- interrupted!
+  "The evaluation on this thread saw an interruption: it stays stopped, also
+   when its code catches the exception and goes on."
+  []
+  (when-not (v2/active-run)
+    (when-let [stop (.get evaluation-stop)] (stop :interrupted))))
+
+(def ^:private wait-slice-ms 50)
+
+(defn- host-wait
+  "Wait on this host thread for v2 handle `h` (`v2/value`), in slices that
+   re-check the evaluation's stop. With `timeout-ms`, returns `timeout-val`
+   when it passes. When the evaluation stops (deadline, cancel) or the
+   thread is interrupted, a task `h` names is cancelled before this throws:
+   the work an evaluation awaited stops with it."
+  [h timeout-ms timeout-val]
+  (when (v2/active-run)
+    (throw (ex-info "A blocking deref inside a body (B7): use await" {:type ::deref-in-body})))
+  (let [p (promise)
+        unawait (v2/value-async h (fn [v err?] (deliver p [v err?])))
+        until (when timeout-ms (+ (System/nanoTime) (* 1000000 (long timeout-ms))))]
+    (try
+      (loop []
+        (check-stop!)
+        (let [left (if until (quot (- until (System/nanoTime)) 1000000) wait-slice-ms)
+              r (if (pos? left) (deref p (min left wait-slice-ms) ::pending) ::timeout)]
+          (cond
+            (identical? ::timeout r) (do (unawait) timeout-val)
+            (identical? ::pending r) (recur)
+            :else (let [[v err?] r] (if err? (throw v) v)))))
+      (catch Throwable t
+        (when (instance? InterruptedException t) (interrupted!))
+        (when-not (realized? p)
+          (unawait)
+          (try (v2/cancel-task! h) (catch Throwable _ nil)))
+        (throw t)))))
 
 (defn- sandbox-deref
-  "`clojure.core/deref` for the sandbox: a Spin it is blocked on when the
-   evaluation times out or is cancelled is cancelled too, so the computation
-   it was waiting for stops with the evaluation, not only its thread."
-  ([x] (waiting-on x #(deref x)))
-  ([x timeout-ms timeout-val] (waiting-on x #(deref x timeout-ms timeout-val))))
-
-(defn- cancel-awaited!
-  "Cancel the spins an interrupted evaluation was waiting for, in its world:
-   their computations (an inference's chains, say) stop with them."
-  [awaited execution-ctx]
-  (when execution-ctx
-    (binding [rtc/*execution-context* execution-ctx]
-      (doseq [s (vals @awaited)]
-        (cancel-pending-spin! execution-ctx s)))))
+  "`clojure.core/deref` for the sandbox. A v2 handle (`@(task …)`, a
+   deferred, a signal) is a host wait (`v2/value`); a task it waits for is
+   cancelled when the evaluation stops or is interrupted, so the computation
+   stops with the evaluation, not only its thread. Inside a body a blocking
+   deref is refused (B7: use `await`)."
+  ([x] (if (v2/handle? x) (host-wait x nil nil) (deref x)))
+  ([x timeout-ms timeout-val]
+   (if (v2/handle? x) (host-wait x timeout-ms timeout-val) (deref x timeout-ms timeout-val))))
 
 (defn- regex-result-snapshot
   "Snapshot matches from one finite input; never export a native Matcher cursor."
@@ -243,7 +252,7 @@
 
 (defn call-with-allocation-scope
   "Run direct SCI work in a fresh HOST allocation scope on its actual thread.
-   eval-code/start-evaluation! already provide this, including realization.
+   eval-code already provides this, including realization.
    Raw SCI embedders should use this around each top-level evaluation."
   [f]
   (allocation/call-with-scope f))
@@ -258,7 +267,15 @@
    Options: :max-bytes (default 4 GiB). Custom callbacks and explicit nil in
    create-base-ctx retain their existing behavior."
   [& {:keys [max-bytes] :or {max-bytes (* 4 1024 1024 1024)}}]
-  (allocation/interrupt-policy max-bytes))
+  (let [limits (allocation/interrupt-policy max-bytes)]
+    (fn []
+      (try (limits)
+           (catch clojure.lang.ExceptionInfo e
+             ;; it cleared the thread's flag: the evaluation stays stopped
+             (when (= :thread-interrupt (:cause (ex-data e))) (interrupted!))
+             (throw e)))
+      ;; the deadline/cancellation of the evaluation on this thread
+      (check-stop!))))
 
 ;; ---------------------------------------------------------------------------
 ;; IO Audit Log + Policies
@@ -454,149 +471,110 @@
            :data (when (instance? clojure.lang.ExceptionInfo error) (ex-data error))
            :stacktrace (when (instance? Exception error) (sci/stacktrace error))}})
 
-(defn start-evaluation!
-  "Start HOST-owned SCI evaluation with separate result and physical exit.
-   :with-interpreter is a trusted synchronous fn of [evaluate! control]. It
-   acquires the ORIGINAL application/actual Room lifetime and interpreter gate,
-   rechecks authority, then calls evaluate! with that interpreter at most once
-   on this actual worker. It retains ownership until evaluation and cleanup end.
+(defn- stop-result
+  "The result of an evaluation stopped by `kind` (:timeout or :cancelled)."
+  [kind timeout-ms entered?]
+  {:success false :partial? entered?
+   :error {:type (case kind :timeout "TimeoutException" "CancellationException")
+           :message (case kind :timeout (str "Timed out after " timeout-ms "ms") "Evaluation was cancelled")
+           :data {:cause kind :timeout-ms timeout-ms}}})
 
-   control contains HOST-only check!/entered?/aborted?/reason/cancel!/cancel-awaited!
-   callbacks, never sandbox or transport values. A timed-out result can arrive
-   before physical exit; retain/quarantine the interpreter until its real exit.
-   Only work this invocation actually awaited is cancellation-tracked. Arbitrary
-   detached computation is not an implicitly joined task tree.
-
-   Options: timeout-ms (includes queue/admission), cancel?, realize?, bounded
-   output-limit (default64K), execution-context, with-interpreter, trusted executor.
-   Saving/reading source never invokes this entrypoint."
-  [code {:keys [with-interpreter timeout-ms cancel? realize? output-limit execution-context executor]
-         :or {output-limit 65536} :as options}]
-  (when-not (and (string? code) (fn? with-interpreter)
-                 (every? #{:with-interpreter :timeout-ms :cancel? :realize? :output-limit :execution-context :executor}
-                         (keys options)))
-    (throw (ex-info "Invalid owned SCI evaluation" {:type ::invalid-evaluation})))
-  (let [stdout (output/create output-limit) stderr (output/create output-limit)
-        cancelled-result
-        (fn [{:keys [kind body-entered?]}]
-          (captured-output
-           stdout stderr
-           {:success false :partial? body-entered?
-            :error {:type (case kind :timeout "TimeoutException" :rejected "RejectedExecutionException"
-                                "CancellationException")
-                    :message (case kind :timeout (str "Timed out after " timeout-ms "ms")
-                                   :rejected "Evaluation dispatch was refused" "Evaluation was cancelled")
-                    :data {:cause kind :timeout-ms timeout-ms}}}))
-        native
-        (invocation/start!
-         (fn [native]
-           (when (v2/active-run)
-             (throw (ex-info "SCI evaluation requires a native worker" {:type ::engine-thread})))
-           (let [thread (Thread/currentThread) forwarding (volatile! :open)
-                 awaited (atom {}) eval-context (atom nil)
-                 current! (fn []
-                            (when-not (and (identical? thread (Thread/currentThread))
-                                           (not= :closed @forwarding))
-                              (throw (ex-info "Evaluation callback is no longer owned"
-                                              {:type ::stale-evaluation-callback}))))
-                 cancel-awaited (fn [] (current!) (cancel-awaited! awaited @eval-context))
-                 control {:check! #(do (current!) (invocation/check! native))
-                          :aborted? #(invocation/aborted? native)
-                          :reason #(invocation/reason native)
-                          :entered? #(invocation/body-entered? native)
-                          :cancel! #(invocation/cancel! native %)
-                          :cancel-awaited! cancel-awaited}
-                 evaluate
-                 (fn [sci-ctx]
-                   (current!)
-                   (when-not (= :open @forwarding)
-                     (throw (ex-info "Evaluation callback already entered" {:type ::duplicate-evaluation})))
-                   (invocation/check! native)
-                   (vreset! forwarding :entered)
-                   (let [body (fn []
-                                (reset! eval-context rtc/*execution-context*)
-                                (binding [*awaited* awaited
-                                          *evaluation-aborted?* #(invocation/aborted? native)]
-                                  (try
-                                    (let [result (invocation/with-deadline!
-                                                   native
-                                                   #(captured-output
-                                                     stdout stderr
-                                                     (metered (fn []
-                                                                (try (eval-value! sci-ctx code (:writer stdout) (:writer stderr)
-                                                                                  realize? output-limit)
-                                                                     (catch Throwable error (evaluation-error error)))))))]
-                                        ;; The owning wrapper sees the same
-                                        ;; classified stop receipt as the caller.
-                                      (if (invocation/aborted? native)
-                                        (:result (invocation/result-now native)) result))
-                                    (catch Throwable error
-                                      (if (invocation/aborted? native)
-                                        (:result (invocation/result-now native))
-                                        (captured-output stdout stderr (evaluation-error error))))
-                                    (finally
-                                      (when (invocation/aborted? native) (cancel-awaited))))))]
-                     (try
-                       (if execution-context
-                         (binding [rtc/*execution-context* execution-context] (body))
-                         (body))
-                       (finally (vreset! forwarding :completed)))))]
-             (try
-               (let [result (with-interpreter evaluate control)]
-                 (when (and (= :open @forwarding) (not (invocation/aborted? native)))
-                   (throw (ex-info "Owned evaluation never selected an interpreter"
-                                   {:type ::evaluation-not-entered})))
-                 (when-not (and (map? result) (boolean? (:success result)))
-                   (throw (ex-info "Owned evaluation wrapper returned no result map"
-                                   {:type ::invalid-evaluation-result})))
-                 result)
-               (finally (vreset! forwarding :closed)))))
-         {:timeout-ms timeout-ms :cancel? cancel? :cancel-result cancelled-result :executor executor})]
-    {:id (:id native) ::invocation native}))
-
-(defn await-evaluation!
-  "One caller receipt. worker-finished? is physical acknowledgement as observed
-   at delivery, not a claim that every asynchronous effect has been joined."
-  [handle]
-  (let [result (invocation/await! (::invocation handle))]
-    (assoc result :invocation-id (:id handle)
-           :worker-finished? (invocation/finished? (::invocation handle))
-           :evaluation-entered? (invocation/body-entered? (::invocation handle)))))
-
-(defn cancel-evaluation! [handle]
-  (invocation/cancel! (::invocation handle))
-  handle)
-
-(defn join-evaluation! [handle timeout-ms]
-  (invocation/join! (::invocation handle) timeout-ms))
-
-(defn evaluation-finished? [handle]
-  (invocation/finished? (::invocation handle)))
+(defn- deadline-timer!
+  "An owned timer, a task of world `w` sleeping until `deadline`
+   (System/nanoTime): when it ends, `(expire! timed-out?)` stops the
+   evaluation (and interrupts its thread) unless it is over; `timed-out?` is
+   false when the timer was cancelled before (its world released). Returns the
+   task; cancel it when the evaluation ends."
+  [w deadline expire!]
+  (let [slept (volatile! false)
+        t (binding [v2/*world* w]
+            (v2/task (v2/sleep (inc (quot (- deadline (System/nanoTime)) 1000000)))
+                     (vreset! slept true)))]
+    (v2/on-joined t #(expire! @slept))
+    t))
 
 (defn eval-code
-  "Evaluate in the selected SCI/Spindel world. A timed or cancellable call has a
-   bounded result fence, which is NOT physical worker completion. Consumers that
-   own native Room/application resources use start-evaluation! and retain those
-   owners through actual worker exit. Untimed calls remain synchronous.
+  "Evaluate `code` in interpreter `sci-ctx`, inline on the calling thread:
+   the host work of the caller's task (K4), so cancelling that task interrupts
+   it and the task joins once the evaluation has exited. Refused inside a
+   body (B7).
 
-   Options: timeout-ms, cancel?, realize?, execution-context. Captured output is
-   bounded while written; truncation flags accompany captured text. realize?
-   prints the value INSIDE the interpreter scope, using current print limits."
-  [sci-ctx code & {:keys [timeout-ms cancel? realize? execution-context]}]
-  (if (or timeout-ms cancel?)
-    (let [handle (start-evaluation! code {:timeout-ms timeout-ms :cancel? cancel? :realize? realize?
-                                          :execution-context execution-context
-                                          :with-interpreter (fn [evaluate _] (evaluate sci-ctx))})]
-      ;; Preserve the legacy result-map facade without implying native ownership.
-      (invocation/await! (::invocation handle)))
-    (let [stdout (output/create) stderr (output/create)
-          body #(captured-output stdout stderr
-                                 (metered (fn []
-                                            (try (eval-value! sci-ctx code (:writer stdout) (:writer stderr) realize? 65536)
-                                                 (catch Throwable error (evaluation-error error))))))]
-      (if execution-context
-        (binding [rtc/*execution-context* execution-context] (body))
-        (body)))))
+   `v2/*world*` is bound to `:execution-context`, else the world the
+   interpreter is registered in, so a `(task …)` the code starts runs there.
+
+   Options: `:timeout-ms` (a deadline: interpreted fn entries and sandbox
+   derefs check it, and an owned timer task interrupts a blocking host call),
+   `:cancel?` (polled at the same points), `:realize?` (print the value
+   inside the interpreter, bounded), `:output-limit` (captured output bound,
+   default 64K). A deadline or cancel cancels the v2 task a sandbox deref is
+   waiting for. The result is returned once the code has stopped; a stopped
+   evaluation answers a TimeoutException/CancellationException map with
+   `:partial?` and the output captured so far."
+  [sci-ctx code & {:keys [timeout-ms cancel? realize? execution-context output-limit]
+                   :or {output-limit 65536}}]
+  (when (v2/active-run)
+    (throw (ex-info "SCI evaluation is host work: it cannot run inside a body"
+                    {:type ::engine-thread})))
+  (let [world (or execution-context (interpreters/world-of sci-ctx))
+        stdout (output/create output-limit) stderr (output/create output-limit)
+        thread (Thread/currentThread)
+        deadline (when timeout-ms (+ (System/nanoTime) (* 1000000 (long timeout-ms))))
+        state (Object.)
+        reason (volatile! nil)          ; :timeout | :cancelled | :interrupted, the first
+        running? (volatile! true)
+        stop! (fn [kind] (locking state
+                           (when @running?
+                             (when-not @reason (vreset! reason kind))
+                             true)))
+        polled (volatile! (System/nanoTime))
+        stop (fn
+               ([kind] (stop! kind))
+               ([]
+               (let [now (System/nanoTime)]
+                 (cond
+                   (and deadline (not (pos? (- deadline now)))) (stop! :timeout)
+                   ;; the predicate reads world state: at most every 50 ms
+                   (and cancel? (> (- now @polled) 50000000))
+                   (do (vreset! polled now) (when (cancel?) (stop! :cancelled)))))
+               (when @reason
+                 (throw (ex-info "Evaluation stopped" {:type ::stopped :cause @reason})))))
+        timer-interrupted? (volatile! false)
+        ;; the timer ended (its deadline, or the world released): stop the
+        ;; evaluation and interrupt a blocking host call, unless it is over
+        expire! (fn [timed-out?]
+                  (locking state
+                    (when (and @running? (nil? @reason))
+                      (vreset! reason (if timed-out? :timeout :cancelled))
+                      (vreset! timer-interrupted? true)
+                      (.interrupt thread))))
+        stopped-result #(captured-output stdout stderr (stop-result @reason timeout-ms %))]
+    (if (and cancel? (cancel?))
+      (do (stop! :cancelled) (stopped-result false))
+      (let [timer (when (and deadline world) (deadline-timer! world deadline expire!))
+            prev (.get evaluation-stop)]
+        (.set evaluation-stop stop)
+        (try
+          (let [result (captured-output
+                        stdout stderr
+                        (metered (fn []
+                                   (try (binding [v2/*world* world]
+                                          (eval-value! sci-ctx code (:writer stdout) (:writer stderr)
+                                                       realize? output-limit))
+                                        (catch Throwable error
+                                          (when (interrupted-cause? error) (stop! :interrupted))
+                                          (if @reason {:success false} (evaluation-error error)))))))]
+            (case @reason
+              nil result
+              ;; the caller's task was cancelled: its interruption stays one
+              :interrupted (do (.interrupt thread)
+                               (throw (InterruptedException. "Evaluation interrupted")))
+              (stopped-result true)))
+          (finally
+            (.set evaluation-stop prev)
+            (locking state (vreset! running? false))
+            (when timer (try (v2/cancel-task! timer) (catch Throwable _ nil)))
+            ;; the timer's interrupt is not the caller's
+            (when @timer-interrupted? (Thread/interrupted))))))))
 
 (defn eval-forms
   "Evaluate multiple forms sequentially in the same context.
