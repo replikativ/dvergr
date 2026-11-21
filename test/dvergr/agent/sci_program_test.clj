@@ -14,7 +14,8 @@
             [dvergr.room.registry :as registry]
             [dvergr.room.store.memory :as memory]
             [dvergr.sandbox :as sandbox]
-            [org.replikativ.spindel.engine.core :as ec]))
+            [dvergr.runtime.ctx :as rctx]
+            [org.replikativ.spindel.v2.core :as v2]))
 
 (defn definition [body]
   {:kind :sci :source (str "(ns example.program)\n" body)
@@ -101,9 +102,9 @@
                (program/run-inputs agent nil {:delegation-policy (assoc policy :program-kinds #{:sci})}))))))
 
 (deftest a-real-sci-run-needs-no-model-and-records-its-inputs
-  (let [room (discourse/make-room {:id :sci-value-test :store (memory/make)})]
+  (let [room (discourse/make-room {:id :sci-value-test :ctx (rctx/world) :store (memory/make)})]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
+      (binding [v2/*world* (:ctx room)]
         (registry/register! room)
         (doseq [value [nil false :dvergr.agent.program/sci-timeout {:answer 42}]]
           (let [result @(program/hire! room
@@ -115,7 +116,7 @@
       (finally (discourse/close-room! room)))))
 
 (deftest sci-programs-hire-sci-children-under-the-same-scope
-  (let [room (discourse/make-room {:id :sci-recursive-test :store (memory/make)})
+  (let [room (discourse/make-room {:id :sci-recursive-test :ctx (rctx/world) :store (memory/make)})
         child (definition "(defn main [task n] {:child task :n n})")
         parent (definition
                  (str "(require '[dvergr.agent :as agent])\n"
@@ -124,7 +125,7 @@
                       ") handle (agent/hire! team :child {:task task :role :worker :settlement :discard})"
                       " result @(agent/result-spin handle)] (:run/value result)))"))]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
+      (binding [v2/*world* (:ctx room)]
         (registry/register! room)
         (let [h (program/hire-in! room room (team parent) :coordinator {:task :work :settlement :discard}
                                   {:delegation-policy policy})
@@ -139,9 +140,9 @@
       (finally (discourse/close-room! room)))))
 
 (deftest program-kind-refusal-precedes-world-or-wallet-admission
-  (let [room (discourse/make-room {:id :sci-refusal-test :store (memory/make)})]
+  (let [room (discourse/make-room {:id :sci-refusal-test :ctx (rctx/world) :store (memory/make)})]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
+      (binding [v2/*world* (:ctx room)]
         (with-redefs [world/open! (fn [& _] (throw (ex-info "unexpected world admission" {})))]
           (is (thrown-with-msg? clojure.lang.ExceptionInfo #"exceeds"
                                 (program/hire-in! room room
@@ -170,7 +171,7 @@
                         result @(agent/run-experiment! team exp {:resources {\"microUSD\" 20M \"model-dispatch\" 1M}})]
                     {:status (:status result) :entries (count (get-in result [:scorecard :scorecard/entries])) :job (:job result)}))")]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
+      (binding [v2/*world* (:ctx room)]
         (registry/register! room)
         (resource/install-unit! room {:symbol "model-dispatch" :name "Dispatches" :precision 0})
         (resource/mint! room {:id (random-uuid) :resources resources})
@@ -188,10 +189,10 @@
       (finally (#'fixtures/close-resource-test-room! room conn)))))
 
 (deftest source-and-files-are-private-to-each-work-world
-  (let [room (discourse/make-room {:id :sci-private-world-test :store (memory/make)})
+  (let [room (discourse/make-room {:id :sci-private-world-test :ctx (rctx/world) :store (memory/make)})
         code (definition "(def private-counter (atom 0)) (defn main [task] (spit \"/out/value.edn\" (pr-str task)) {:count (swap! private-counter inc) :file (slurp \"/out/value.edn\")})")]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
+      (binding [v2/*world* (:ctx room)]
         (registry/register! room)
         (workspace/ensure-workspace! room)
         (workspace/seed! room {"/out/value.edn" "trunk"})
@@ -203,19 +204,23 @@
       (finally (discourse/close-room! room)))))
 
 (deftest a-caught-timeout-cannot-be-published-as-success
-  (let [room (discourse/make-room {:id :sci-timeout-test :store (memory/make)})
+  (let [room (discourse/make-room {:id :sci-timeout-test :ctx (rctx/world) :store (memory/make)})
         code (assoc (definition "(defn main [_] (try (loop [] (recur)) (catch Throwable _ :caught)))")
                     :timeout-ms 500)]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
+      (binding [v2/*world* (:ctx room)]
         (registry/register! room)
-        (let [result @(program/hire! room (team code) :coordinator {:task nil :settlement :discard})]
-          (is (= :failed (:run/status result)))
+        (let [handle (program/hire! room (team code) :coordinator {:task nil :settlement :discard})
+              result @handle]
+          ;; 5d: the program's timeout is the Run's one deadline; a Run its
+          ;; deadline stopped ends :cancelled, reason :deadline
+          (is (= :cancelled (:run/status result)))
+          (is (= :deadline (:run/reason (program/observe room handle))))
           (is (not= :caught (:run/value result)))))
       (finally (discourse/close-room! room)))))
 
 (deftest fatal-source-failure-cancels-its-owned-child-before-settlement
-  (let [room (discourse/make-room {:id :sci-failed-parent-test :store (memory/make)})
+  (let [room (discourse/make-room {:id :sci-failed-parent-test :ctx (rctx/world) :store (memory/make)})
         code (definition
                "(require '[dvergr.agent :as agent])
                 (defn main [_]
@@ -224,7 +229,7 @@
                     (agent/hire! team :slow {:task :pending :settlement :discard})
                     (throw (ex-info \"source failed\" {}))))")]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
+      (binding [v2/*world* (:ctx room)]
         (registry/register! room)
         (let [h (program/hire-in! room room (team code) :coordinator {:task nil :settlement :discard}
                                   {:delegation-policy policy})
@@ -240,7 +245,7 @@
         entered (promise) release (promise)
         resources {"microUSD" 100M "model-dispatch" 2M}]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
+      (binding [v2/*world* (:ctx room)]
         (registry/register! room)
         (resource/install-unit! room {:symbol "model-dispatch" :name "Dispatches" :precision 0})
         (resource/mint! room {:id (random-uuid) :resources resources})

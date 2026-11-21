@@ -1377,6 +1377,11 @@
   [{:keys [control-room run-world id parent-run rc allocation-state completion outcome
            phase prepare-world! grantor]}]
   (try
+    ;; a Run that ended without completing (failed, cancelled, deadline)
+    ;; cancels the children it still owns before it waits for them (R6):
+    ;; a completed one waits for them as they are
+    (when-not (= :completed (get-in @outcome [:result :run/status]))
+      (run/cancel-family! control-room id))
     (run/await-family! control-room id)
     (let [cleanup-error (run-cleanups! rc)]
       (resource/reconcile-dispatch-owner! (:dispatch-owner rc))
