@@ -160,11 +160,12 @@
     (when-let [stop (.get evaluation-stop)] (stop))))
 
 (defn- interrupted!
-  "The evaluation on this thread saw an interruption: it stays stopped, also
-   when its code catches the exception and goes on."
-  []
+  "The evaluation on this thread saw an interruption (`t`, the exception that
+   reports it): it stays stopped, also when its code catches the exception
+   and goes on."
+  [t]
   (when-not (v2/active-run)
-    (when-let [stop (.get evaluation-stop)] (stop :interrupted))))
+    (when-let [stop (.get evaluation-stop)] (stop :interrupted t))))
 
 (def ^:private wait-slice-ms 50)
 
@@ -190,7 +191,7 @@
             (identical? ::pending r) (recur)
             :else (let [[v err?] r] (if err? (throw v) v)))))
       (catch Throwable t
-        (when (instance? InterruptedException t) (interrupted!))
+        (when (instance? InterruptedException t) (interrupted! t))
         (when-not (realized? p)
           (unawait)
           (try (v2/cancel-task! h) (catch Throwable _ nil)))
@@ -272,7 +273,7 @@
       (try (limits)
            (catch clojure.lang.ExceptionInfo e
              ;; it cleared the thread's flag: the evaluation stays stopped
-             (when (= :thread-interrupt (:cause (ex-data e))) (interrupted!))
+             (when (= :thread-interrupt (:cause (ex-data e))) (interrupted! e))
              (throw e)))
       ;; the deadline/cancellation of the evaluation on this thread
       (check-stop!))))
@@ -504,13 +505,16 @@
 
    Options: `:timeout-ms` (a deadline: interpreted fn entries and sandbox
    derefs check it, and an owned timer task interrupts a blocking host call),
-   `:cancel?` (polled at the same points), `:realize?` (print the value
+   `:cancel?` (polled at the same points), `:caller-cancelled?` (whether the
+   caller's task was cancelled: an interruption pending when the evaluation
+   ends that merged with the deadline timer's is the caller's when it says
+   so), `:realize?` (print the value
    inside the interpreter, bounded), `:output-limit` (captured output bound,
    default 64K). A deadline or cancel cancels the v2 task a sandbox deref is
    waiting for. The result is returned once the code has stopped; a stopped
    evaluation answers a TimeoutException/CancellationException map with
    `:partial?` and the output captured so far."
-  [sci-ctx code & {:keys [timeout-ms cancel? realize? execution-context output-limit]
+  [sci-ctx code & {:keys [timeout-ms cancel? caller-cancelled? realize? execution-context output-limit]
                    :or {output-limit 65536}}]
   (when (v2/active-run)
     (throw (ex-info "SCI evaluation is host work: it cannot run inside a body"
@@ -527,8 +531,17 @@
                              (when-not @reason (vreset! reason kind))
                              true)))
         polled (volatile! (System/nanoTime))
+        ;; the interruptions the evaluation observed (each consumed the
+        ;; thread's flag once), by the exception that reported it
+        observed (java.util.Collections/newSetFromMap (java.util.IdentityHashMap.))
+        observe! (fn [t]
+                   (when-not (loop [c t n 8]
+                               (when (and c (pos? n))
+                                 (or (.contains observed c) (recur (.getCause ^Throwable c) (dec n)))))
+                     (.add observed t))
+                   (stop! :interrupted))
         stop (fn
-               ([kind] (stop! kind))
+               ([kind t] (when (= :interrupted kind) (observe! t)))
                ([]
                (let [now (System/nanoTime)]
                  (cond
@@ -561,7 +574,7 @@
                                           (eval-value! sci-ctx code (:writer stdout) (:writer stderr)
                                                        realize? output-limit))
                                         (catch Throwable error
-                                          (when (interrupted-cause? error) (stop! :interrupted))
+                                          (when (interrupted-cause? error) (observe! error))
                                           (if @reason {:success false} (evaluation-error error)))))))]
             (case @reason
               nil result
@@ -572,9 +585,23 @@
           (finally
             (.set evaluation-stop prev)
             (locking state (vreset! running? false))
-            (when timer (try (v2/cancel-task! timer) (catch Throwable _ nil)))
-            ;; the timer's interrupt is not the caller's
-            (when @timer-interrupted? (Thread/interrupted))))))))
+            ;; the host calls below run with the interrupt status cleared;
+            ;; it is restored unless only the timer set it. The timer
+            ;; interrupts once: with it, a pending flag after an observed
+            ;; interruption, or a second observed one, is the caller's (an
+            ;; interruption arriving before the timer's was observed merges
+            ;; with it and is taken as the timer's)
+            (let [pending? (Thread/interrupted)
+                  n (.size observed)]
+              (when timer (try (v2/cancel-task! timer) (catch Throwable _ nil)))
+              (when (or (= :interrupted @reason)
+                        (if @timer-interrupted?
+                          (or (> n 1) (and pending? (pos? n))
+                              ;; merged with the timer's: the caller knows
+                              (and pending? caller-cancelled?
+                                   (try (caller-cancelled?) (catch Throwable _ false))))
+                          pending?))
+                (.interrupt thread)))))))))
 
 (defn eval-forms
   "Evaluate multiple forms sequentially in the same context.

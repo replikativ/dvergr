@@ -147,3 +147,51 @@
       (finally
         (cc/close-chat! c)
         (v2/release-world! w)))))
+
+(deftest clojure-eval-keeps-its-callers-interruption
+  ;; the tool's caller (a turn's host work) is interrupted when its task is
+  ;; cancelled: the tool call ends with that interruption, not a tool result
+  (let [w (rctx/world)
+        c (cc/create-chat-context {:execution-context w :db-conn nil})
+        i (cc/sci-context-in c w)
+        started (promise)
+        thread (promise)
+        _ (sci/intern i (sci/create-ns 'user nil) 'started #(deliver started true))
+        f (future (deliver thread (Thread/currentThread))
+                  (let [r (try (tools/execute "clojure_eval" {:code "(defn g [] 1) (started) (loop [] (g) (recur))"}
+                                              {:sci-ctx i :chat-ctx c :isolation :sci :execution-ctx w :actor :probe})
+                               (catch InterruptedException _ ::interrupted))]
+                    [r (Thread/interrupted)]))]
+    (try
+      (is (true? (deref started 10000 false)))
+      (.interrupt ^Thread @thread)
+      (is (= [::interrupted true] (deref f 10000 ::stuck)))
+      (finally
+        (cc/close-chat! c)
+        (v2/release-world! w)))))
+
+(deftest only-the-deadline-timers-interrupt-is-cleared
+  ;; a blocking host call that ignores interrupts outlives the deadline; the
+  ;; caller's task is cancelled meanwhile: its interruption stays
+  (with-interpreter [w i]
+    (let [release (promise)
+          thread (promise)
+          timer-fired (promise)
+          _ (sci/add-namespace! i 'host {'block (fn []
+                                                  (loop []
+                                                    (when (.isInterrupted (Thread/currentThread))
+                                                      (deliver timer-fired true))
+                                                    (when-not (realized? release) (recur))))})
+          cancelled (atom false)
+          f (future (deliver thread (Thread/currentThread))
+                    (let [r (try (ev i "(host/block)" :timeout-ms 200 :caller-cancelled? #(deref cancelled))
+                                 (catch InterruptedException _ ::interrupted))]
+                      [(if (map? r) (get-in r [:error :type]) r) (Thread/interrupted)]))]
+      (is (true? (deref timer-fired 5000 false)) "the timer interrupted the host call")
+      (reset! cancelled true)
+      (.interrupt ^Thread @thread)                ; the caller's task is cancelled
+      (Thread/sleep 50)
+      (deliver release true)
+      (let [[r flag] (deref f 5000 ::stuck)]
+        (is (contains? #{"TimeoutException" ::interrupted} r))
+        (is (true? flag) "the caller's interruption is not cleared with the timer's")))))

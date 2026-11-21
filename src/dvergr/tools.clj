@@ -749,6 +749,14 @@
     {:decision :denied :sources #{:principal-authorizer}
      :reason (str "Tool call " tool-name " runs for nobody: its context names no :principal or :actor")}))
 
+(defn- preserving-interrupt
+  "`(f)` with this thread's interrupt status cleared, so host reads in it do
+   not consume it, and restored afterwards."
+  [f]
+  (let [interrupted? (Thread/interrupted)]
+    (try (f)
+         (finally (when interrupted? (.interrupt (Thread/currentThread)))))))
+
 (defn execute
   "Execute a tool by name with given input and context.
 
@@ -821,6 +829,9 @@
                                  (throw e))))]
                 (assoc (compaction/truncate-tool-result result)
                        :authorization decision)))
+            ;; the caller's task was cancelled (its host work interrupted):
+            ;; that is not a tool result
+            (catch InterruptedException e (throw e))
             (catch Exception e
               {:type :error
                :error (.getMessage e)
@@ -1170,14 +1181,19 @@
                      p (proc/register! chat-ctx {:description desc :grace-ms 30000})
                      proc-aborted? (fn []
                                      (or (and cancel? (cancel?))
-                                         (try (proc/aborted? p) (catch Throwable _ false))))
+                                         (try (preserving-interrupt #(proc/aborted? p))
+                                              (catch Throwable _ false))))
                      ok (try (sandbox/eval-code sci-ctx code
                                                 :timeout-ms @eval-timeout-ms
                                                 :cancel? proc-aborted?
+                                                :caller-cancelled? cancel?
                                                 :execution-context execution-ctx)
                              (finally
-                               (try (when-not (proc/aborted? p) (proc/complete! p))
-                                    (catch Throwable _ nil))))]
+                               ;; the evaluation may end with its caller's
+                               ;; interruption set: it must reach the caller
+                               (preserving-interrupt
+                                #(try (when-not (proc/aborted? p) (proc/complete! p))
+                                      (catch Throwable _ nil)))))]
                  (do
                    ;; the eval's CPU and wall time: a recorded resource
                    (when-let [meter (:meter ok)]
