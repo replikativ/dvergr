@@ -3,6 +3,7 @@
    §11, architecture audit §7): what a finished Room, Run, search or job put
    there leaves with it."
   (:require [clojure.test :refer [deftest is]]
+            [datahike.api]
             [dvergr.agent.roster :as roster]
             [dvergr.agent.run :as run]
             [dvergr.agent.search :as search]
@@ -18,6 +19,7 @@
             [dvergr.runtime.ctx :as rctx]
             [dvergr.sandbox :as sandbox]
             [dvergr.sandbox.ns.data :as data-ns]
+            [dvergr.substrate.datahike :as sdh]
             [dvergr.substrate.store-ids :as store-ids]
             [dvergr.test-support :as ts]
             [org.replikativ.spindel.v2.core :as v2])
@@ -178,3 +180,26 @@
   ;; entry would never clear
   (let [env (dropped-foerster-interpreter)]
     (is (rs/collected? env) "sandbox.ns.data/foerster-sessions keeps a dropped interpreter")))
+
+;; ---------------------------------------------------------------------------
+;; Datahike connections
+
+(def ^:dynamic *bound* nil)
+
+(defn- connected-while-bound
+  "Connect a fresh store while `*bound*` holds an object, as host work of a
+   Run does with its world: a weak reference to that object, and the conn."
+  []
+  (let [cfg {:store {:backend :memory :id (random-uuid)} :schema-flexibility :read}
+        held (Object.)]
+    (datahike.api/create-database cfg)
+    [(WeakReference. held) (binding [*bound* held] (sdh/connect cfg))]))
+
+(deftest a-connection-keeps-no-binding-of-who-opened-it
+  ;; a Datahike connection's writer is a `go` loop: it kept the bindings of
+  ;; the code that connected first (a Run's world, through spindel's op
+  ;; control) for as long as the connection was open
+  (let [[held conn] (connected-while-bound)]
+    (try
+      (is (rs/collected? held) "a Datahike connection's writer keeps the bindings it was opened under")
+      (finally (datahike.api/release conn)))))

@@ -22,6 +22,7 @@
             [clojure.string :as str]
             [datahike.api :as d]
             [dvergr.chat.schema :as cschema]
+            [dvergr.runtime.threads :as threads]
             [dvergr.substrate.paths :as paths]
             [dvergr.substrate.store-ids :as store-ids])
   (:import [java.nio.charset StandardCharsets]
@@ -162,7 +163,9 @@
   (or @conn-atom
       (let [c (cfg)]
         (when-not (d/database-exists? c) (d/create-database c))
-        (let [conn (try (d/connect c)
+        ;; without the caller's bindings: the writer of this process-wide
+        ;; connection would keep them (`threads/call-unbound`)
+        (let [conn (try (threads/call-unbound #(d/connect c))
                         (catch clojure.lang.ExceptionInfo e
                           (throw (store-ids/identity-mismatch-hint (get-in c [:store :path]) e))))]
           (d/transact conn (vec (concat schema actor-schema assignment-schema

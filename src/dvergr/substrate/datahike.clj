@@ -12,6 +12,7 @@
   (:require [datahike.api :as d]
             [yggdrasil.adapters.datahike :as dh-adapter]
             [dvergr.chat.schema :as cschema]
+            [dvergr.runtime.threads :as threads]
             [dvergr.substrate.systems :as systems]
             [dvergr.substrate.store-ids :as store-ids]))
 
@@ -49,9 +50,11 @@
 (defn connect
   "`d/connect` for a dvergr store: a store that refuses the id recorded beside
    it gets that explained, and a derived id it refused dropped
-   (`store-ids/identity-mismatch-hint`)."
+   (`store-ids/identity-mismatch-hint`). Connects without the caller's
+   bindings: the connection (cached by store id) outlives the caller, and
+   its writer would keep them (`threads/call-unbound`)."
   [cfg]
-  (try (d/connect cfg)
+  (try (threads/call-unbound #(d/connect cfg))
        (catch clojure.lang.ExceptionInfo e
          (throw (if-let [path (get-in cfg [:store :path])]
                   (store-ids/identity-mismatch-hint path e)
