@@ -156,3 +156,16 @@
       (finally
         ((requiring-resolve 'dvergr.agent.world/settle!) run-world :failed)
         (d/close-room! parent)))))
+
+(deftest code-captured-while-an-evaluation-runs-resolves-to-its-interpreter
+  ;; SCI binds an `assoc`ed context map while it evaluates; a body created
+  ;; then (an inference model a particle runs in a fresh world) captured it
+  (let [w (rctx/world)
+        fresh (rctx/world)
+        p (interpreters/register! (sandbox/create-interpreter) w)
+        k (interpreters/key-of p)]
+    (try
+      (is (identical? p (interpreters/resolve k fresh (assoc p :bindings {}))))
+      (is (nil? (interpreters/resolve k fresh (sci/fork p))) "a fork is another interpreter")
+      (finally
+        (doseq [x [fresh w]] (v2/release-world! x))))))

@@ -88,8 +88,13 @@
                                 m))))
     interpreter))
 
-(defn- registered? [key interpreter]
-  (some #(identical? interpreter (first %)) (vals (get @registry key))))
+(defn- registered
+  "The registered interpreter `interpreter` is, or derives from: SCI binds
+   an `assoc`ed context map while it evaluates, which keeps the
+   interpreter's `:env` (a fork has its own)."
+  [key interpreter]
+  (some (fn [[i]] (when (identical? (:env i) (:env interpreter)) i))
+        (vals (get @registry key))))
 
 (defn resolve
   "The interpreter code of `key` captured in `captured` runs in, in world `w`:
@@ -111,7 +116,7 @@
     (cond
       (= ::refused found) nil
       found found
-      (and captured (registered? key captured)) captured)))
+      captured (registered key captured))))
 
 (defn resolver
   "The v2.sci resolver of the interpreters of `key`."
