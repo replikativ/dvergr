@@ -11,6 +11,7 @@
             [sci.ctx-store :as sci-ctx-store]
             [org.replikativ.spindel.v2.sci :as v2sci]
             [org.replikativ.spindel.v2.host :as vhost]
+            [taoensso.telemere :as tel]
             [dvergr.sandbox.interpreters :as interpreters]
             [sci.impl.utils :refer [clojure-core-ns]]
             [clojure.string :as str]
@@ -362,6 +363,24 @@
 ;; Spindel SCI Context (Full FRP)
 ;; ---------------------------------------------------------------------------
 
+(def ^:dynamic *slice-budget-ms*
+  "The hard elapsed-time budget of one adapter activation of an agent task's
+   SCI code (v2.sci `:slice-budget-ms`, spec Z#80), read when an interpreter
+   is created. It bounds how long effect-free SCI code holds its world: an
+   activation past it is aborted, its finalizers may be skipped, and its run
+   fails with `::v2sci/budget-exceeded`. 10 s: legitimate interpreted loops
+   of 20–30 M iterations took over 1 s in the probes, so 10 s leaves about
+   10× headroom, and it stays well below the evaluation timeout. Long
+   compute belongs in `offload` or in loops with effects."
+  10000)
+
+(defn- slice-abandoned!
+  "v2.sci `:on-abandon`: an activation was hard-aborted past its budget."
+  [{:keys [run-id regions budget-ms]}]
+  (tel/log! {:level :warn :id ::slice-abandoned
+             :data {:run-id run-id :regions-abandoned regions :budget-ms budget-ms}}
+            "An agent task's SCI code ran past its slice budget and was aborted; finalizers of its open regions were skipped"))
+
 (defn create-interpreter
   "A fresh agent interpreter: a forkable SCI context (`:runtime-mode
    :forkable`) with dvergr's base classes, core shims, denials, the workspace
@@ -372,8 +391,8 @@
    `org.replikativ.spindel.effects.await/await`, D8). Its resolver is the
    registry's (`dvergr.sandbox.interpreters`): code resumes in the
    interpreter registered for the world it runs in. Interop stays gated by the
-   class allowlist (no `:allow :all`). Not registered: see
-   `register-interpreter!`."
+   class allowlist (no `:allow :all`). Agent task code has a hard slice
+   budget (`*slice-budget-ms*`). Not registered: see `register-interpreter!`."
   []
   (let [ctx (sci/init {:runtime-mode :forkable
                        :classes base-classes
@@ -382,7 +401,9 @@
                        :namespaces {'clojure.core (core-extras)}
                        :features #{:clj}
                        :interrupt-fn (make-resource-limits)})
-        ctx (v2sci/install! ctx {:old-names :task})]
+        ctx (v2sci/install! ctx {:old-names :task
+                                 :slice-budget-ms *slice-budget-ms*
+                                 :on-abandon slice-abandoned!})]
     (v2sci/set-resolver! ctx (interpreters/resolver (interpreters/key-of ctx)))
     (sci/merge-opts ctx {:namespaces {'clojure.test (sci-test/ctx-aware-test-namespace ctx)}})
     ctx))

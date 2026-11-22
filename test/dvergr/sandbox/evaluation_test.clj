@@ -265,3 +265,24 @@
     (let [r (deref f 10000 ::stuck)]
       (is (= "CancellationException" (get-in r [:error :type])) (pr-str r))
       (is (= :released (get-in r [:error :data :cause]))))))
+
+;; ---------------------------------------------------------------------------
+;; The hard slice budget (spec Z#80): an effect-free SCI task loop no longer
+;; wedges its world
+
+(deftest an-effect-free-task-loop-fails-its-budget-and-the-world-completes
+  (binding [sandbox/*slice-budget-ms* 500]
+    (let [w (rctx/world)
+          i (sandbox/fork-for-session w)
+          t0 (System/nanoTime)
+          r (ev i "(defn g [] 1) (def t (task (loop [] (g) (recur)))) (loop [] (g) (recur))" :timeout-ms 300)
+          ms (quot (- (System/nanoTime) t0) 1000000)
+          t (:value (ev i "t"))]
+      (is (= "TimeoutException" (get-in r [:error :type])) (pr-str r))
+      (is (< ms 3000) "the evaluation returned at its deadline")
+      (is (= {:type :org.replikativ.spindel.v2.sci/budget-exceeded :hard true}
+             (try (v2/value t 10000 ::timeout) nil
+                  (catch clojure.lang.ExceptionInfo e (select-keys (ex-data e) [:type :hard]))))
+          "the looping task failed with the budget error")
+      (v2/release-world! w)
+      (is (not= ::timeout (v2/await-complete w 10000 ::timeout)) "the world completes"))))
