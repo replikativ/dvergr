@@ -9,11 +9,14 @@
             [dvergr.agent.workflow :as workflow]
             [dvergr.agent.world :as world]
             [dvergr.discourse :as d]
+            [dvergr.discourse.commands :as commands]
             [dvergr.ops :as ops]
+            [dvergr.principal :as principal]
             [dvergr.resource :as resource]
             [dvergr.retention-support :as rs]
             [dvergr.room.store.memory :as memory]
             [dvergr.runtime.ctx :as rctx]
+            [dvergr.substrate.store-ids :as store-ids]
             [dvergr.test-support :as ts])
   (:import [java.lang.ref WeakReference]))
 
@@ -115,3 +118,38 @@
     (is (= cap (count (:order @@#'ops/job-plans))))
     (is (nil? (#'ops/job-plan (first ids))) "the oldest plan left")
     (is (= {:experiment (last ids) :cells 1} (#'ops/job-plan (last ids))) "the latest stays")))
+
+;; ---------------------------------------------------------------------------
+;; Settings of a room
+
+(deftest a-rooms-mode-and-model-overrides-leave-with-it
+  ;; discourse.commands kept /plan and /model settings of every room ever
+  ;; touched
+  (let [room (d/make-room {:id (keyword (str "retention-mode-" (random-uuid)))
+                           :ctx (rctx/world) :store (memory/make)})
+        other [(keyword (str "retention-other-" (random-uuid))) :agent]]
+    (try
+      (is (:handled? (commands/execute! "/plan" {:principal principal/local-principal :room room})))
+      (is (= :plan (commands/room-mode (:id room))))
+      (swap! commands/model-overrides assoc [(:id room) :agent] "m" other "m")
+      (is (nil? (d/close-room! room)))
+      (is (not (contains? @commands/room-modes (:id room))) "discourse.commands/room-modes keeps the closed room")
+      (is (not (contains? @commands/model-overrides [(:id room) :agent]))
+          "discourse.commands/model-overrides keeps the closed room")
+      (is (= "m" (get @commands/model-overrides other)) "another room's override stays")
+      (finally (swap! commands/model-overrides dissoc other)))))
+
+;; ---------------------------------------------------------------------------
+;; Store ids
+
+(deftest a-forgotten-store-id-leaves-the-durable-set
+  (let [dir (java.nio.file.Files/createTempDirectory "retention-store-ids-" (make-array java.nio.file.attribute.FileAttribute 0))
+        path (str (.resolve dir "store"))
+        durable #(count (filter (fn [[f _]] (= (str (store-ids/id-file path)) f)) @@#'store-ids/durable))]
+    (try
+      (is (uuid? (store-ids/store-id path (fn [_] (random-uuid)))))
+      (is (= 1 (durable)))
+      (store-ids/forget! path)
+      (is (zero? (durable)) "substrate.store-ids/durable keeps a deleted store's id file")
+      (finally
+        (doseq [f (reverse (file-seq (.toFile dir)))] (.delete ^java.io.File f))))))
