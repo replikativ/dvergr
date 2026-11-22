@@ -17,6 +17,7 @@
             [dvergr.retention-support :as rs]
             [dvergr.room.store.memory :as memory]
             [dvergr.runtime.ctx :as rctx]
+            [dvergr.runtime.room-scope :as room-scope]
             [dvergr.sandbox :as sandbox]
             [dvergr.sandbox.ns.data :as data-ns]
             [dvergr.substrate.datahike :as sdh]
@@ -203,3 +204,23 @@
     (try
       (is (rs/collected? held) "a Datahike connection's writer keeps the bindings it was opened under")
       (finally (datahike.api/release conn)))))
+
+;; ---------------------------------------------------------------------------
+;; A room's runtime owner
+
+(defn- spawned-in-the-room [room n]
+  (vec (for [_ (range n)]
+         (let [h (room-scope/spawn! (:ctx room) @(:runtime room) #(v2/task (Object.)))]
+           (is (true? (v2/await-joined h 5000 false)))
+           (WeakReference. h)))))
+
+(deftest a-rooms-owner-keeps-no-task-it-spawned
+  ;; the owner's join subscription of each spawn kept its reply, and through
+  ;; it the spawned task's handle (a Run's, with its world), until spindel
+  ;; pruned the withdrawn subscriptions (every 16)
+  (let [room (d/make-room {:id (keyword (str "retention-owner-" (random-uuid)))
+                           :ctx (rctx/world) :store (memory/make)})]
+    (try
+      (let [refs (spawned-in-the-room room 8)]
+        (is (every? rs/collected? refs) "the room's runtime owner keeps the handles of tasks it spawned"))
+      (finally (d/close-room! room)))))
