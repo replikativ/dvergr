@@ -742,7 +742,7 @@
                    "(dvergr.codec/base64-encode s)  (dvergr.codec/url-encode s)  (dvergr.codec/strip-tags html)"]
    "dvergr.room" ["YOUR room: *kb*/*room* conns, databases, fork!/merge!, post to other rooms, + queries"
                   "(dvergr.room/kb-search \"datahike\")  (dvergr.room/post! \"research\" {:content \"found a lead\"})"]
-   "dvergr.mail" ["YOUR room's attached mailbox conn (`*inbox*`, fork-aware; nil if none). Read helpers are seed source."
+   "dvergr.mail" ["YOUR room's attached mailbox: `(dvergr.mail/inbox)` is its conn (fork-aware; nil when none is attached); `*inbox*` is the same live handle (a deref fails while none is attached). Read helpers are seed source."
                   "(require '[dvergr.mail.inbox]) (dvergr.mail.inbox/recent :limit 10)"]
    "dvergr.intake" ["read-only world sources as require-able SOURCE (dvergr/intake/*.clj — read/extend): hn github sec stock rss arxiv wikidata …"
                     "(require '[dvergr.intake.hn]) (dvergr.intake.hn/search-stories \"clojure\")"]
