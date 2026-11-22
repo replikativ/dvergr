@@ -64,13 +64,11 @@
 (defn- search-tables []
   {:merged-worlds @@#'search/merged-worlds
    :search-locks @@#'search/search-locks
-   :search-members @@#'search/search-members
    :search-reservations @@#'run/search-reservations})
 
 (deftest a-finished-search-leaves-the-search-tables
-  ;; agent.search kept every merged world, a lock and the member set of
-  ;; every search id, and agent.run every member's reservation, for the life
-  ;; of the process
+  ;; agent.search kept every merged world and a lock of every search id,
+  ;; and agent.run every member's reservation, for the life of the process
   (let [room (d/make-room {:id (keyword (str "retention-search-" (random-uuid)))
                            :ctx (rctx/world) :store (memory/make)})]
     (try
@@ -80,11 +78,10 @@
                                             :weigh (fn [_] (let [w (first @weights)] (swap! weights subvec 1) w))})
               worlds (set (map :world (:search/members outcome)))
               run-ids (set (map :run/id (:search/members outcome)))
-              {:keys [merged-worlds search-locks search-members search-reservations]} (search-tables)]
+              {:keys [merged-worlds search-locks search-reservations]} (search-tables)]
           (is (some? (:search/selected outcome)) "one member merged")
           (is (empty? (filter worlds merged-worlds)) "agent.search/merged-worlds keeps a merged world")
           (is (not (contains? search-locks (:search/id outcome))) "agent.search/search-locks keeps the search's lock")
-          (is (not (contains? search-members (:search/id outcome))) "agent.search/search-members keeps the finished search")
           (is (empty? (filter run-ids (keys search-reservations))) "agent.run/search-reservations keeps the members")))
       (finally (ts/close-registered-rooms!)))))
 

@@ -165,7 +165,8 @@
 
 (defn- run-tables
   "The sizes of the process-global Run, search, job, receipt and token
-   tables."
+   tables. agent.search/search-members is not one: a search id names one
+   set of members for the process's life (ids only)."
   []
   {"agent.run/active" (count (run/active-runs))
    "agent.run/search-reservations" (count @@#'run/search-reservations)
@@ -173,7 +174,6 @@
    "agent.run/void-successors" (count @@#'run/void-successors)
    "agent.search/merged-worlds" (count @@#'search/merged-worlds)
    "agent.search/search-locks" (count @@#'search/search-locks)
-   "agent.search/search-members" (count @@#'search/search-members)
    "agent.evaluation/held-cleanups" (count @@#'evaluation/held-cleanups)
    "agent.observation/issued-receipts" (count @@#'observation/issued-receipts)
    "principal/run-tokens" (count @@#'principal/run-tokens)

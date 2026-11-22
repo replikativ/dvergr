@@ -281,9 +281,10 @@
 
 (defonce ^:private search-members
   ;; search id -> the Runs of its members, in this process: a search id names
-  ;; one set of members, so another set under it is refused. Kept until the
-  ;; search returns: then every member's record carries the manifest, which
-  ;; refuses another set from there on; a failed one keeps it for its retry
+  ;; one set of members, so another set under it is refused, also once the
+  ;; search is over: a disjoint set leaves no member record to compare with.
+  ;; Kept for the process's life (ids only); bounding it needs a durable
+  ;; index of search ids
   (atom {}))
 
 (defn- call-with-search-lock
@@ -404,8 +405,6 @@
                                  (dissoc :search/manifest)
                                  (assoc :run/id (run-id-of member) :world (:world member))))
                            members)]
-            ;; every member's record has the manifest now
-            (swap! search-members dissoc search-id)
             {:search/id search-id
              :search/policy policy
              :search/selected (some #(when (= :merged (:search/outcome %)) (:run/id %)) rows)
