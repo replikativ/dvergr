@@ -10,7 +10,6 @@
   (:require [dvergr.discourse :as d]
             [dvergr.resource :as resource]
             [dvergr.rooms.forks :as forks]
-            [dvergr.runtime.ctx :as rctx]
             [kontor.resource :as kontor]
             [org.replikativ.spindel.v2.core :as v2]
             [taoensso.telemere :as tel]))
@@ -43,13 +42,12 @@
          ;; conversation: nested agents enter only through explicit
          ;; hire/tool effects, so no participant is cloned. Its stores start
          ;; at the host's selected `checkpoints` ({sid origin}) when given.
-         work (fork! parent (cond-> {:isolation :ctx :clone-participants? false}
+         ;; an SCI boundary with no ancestor entries from birth (port step
+         ;; 6d slice 1, Q-6c-1): the Run gets an interpreter of its own
+         work (fork! parent (cond-> {:isolation :ctx :clone-participants? false
+                                     :plan :empty :birth {:dvergr/run-id run-id}}
                               (seq checkpoints)
-                              (assoc :fork-opts {:bases (update-vals checkpoints #(hash-map :checkpoint %))})))
-         ;; agent code of the parent's interpreter does not run here: a copy
-         ;; of a parent task inherited by the fork fails at its next slice
-         ;; (port step 6c, Q-6c-1); the Run gets an interpreter of its own
-         _ (rctx/mark-sci-boundary! (:ctx work))]
+                              (assoc :fork-opts {:bases (update-vals checkpoints #(hash-map :checkpoint %))})))]
      ;; the world knows its Run: a resource authority spends from its wallet
      (resource/register-ledger-room! record-room)
      ;; A Run owns its payer; never inherit a funded ancestor world's wallet

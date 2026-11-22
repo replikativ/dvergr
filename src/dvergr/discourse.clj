@@ -36,6 +36,7 @@
             [org.replikativ.spindel.v2.yggdrasil :as vygg]
             [dvergr.runtime.bus :as bus]
             [dvergr.runtime.ctx :as rctx]
+            [dvergr.sandbox.interpreters :as interpreters]
             [dvergr.runtime.host :as host]
             [dvergr.substrate.geschichte :as geschichte]
             [dvergr.runtime.peer-bus :as peer-bus]
@@ -1975,6 +1976,34 @@
           (fork-ctx! parent child id))
         (join child (fac (:ctx child)))))))
 
+(def ^:dynamic *after-fork-copies*
+  "Test seam (port step 6d slice 1): called with the parent room between the
+   fork's copy item and its world fork, to pin the interim window."
+  nil)
+
+(defn- host-call-uninterruptibly
+  "`(f)` in a host item of world `w`, waiting for it without giving it up: an
+   interrupt during the wait is re-asserted after the item's outcome (the
+   item may already be running; its result must not lose its owner). A
+   submission that throws otherwise leaves the item unstarted or marks it
+   abandoned, so it does nothing."
+  [w f]
+  (let [p (promise)
+        state (java.util.concurrent.atomic.AtomicReference. :pending)
+        g (fn []
+            (when (.compareAndSet state :pending :running)
+              (deliver p (try [:ok (f)] (catch Throwable t [:error t])))))
+        interrupted? (volatile! false)]
+    (try (v2/host-call! w g)
+         (catch InterruptedException _ (vreset! interrupted? true))
+         (catch Throwable t
+           (when (.compareAndSet state :pending :abandoned) (throw t))))
+    (let [r (loop []
+              (let [r (try (deref p) (catch InterruptedException _ (vreset! interrupted? true) ::again))]
+                (if (= ::again r) (recur) r)))]
+      (when @interrupted? (.interrupt (Thread/currentThread)))
+      (if (= :ok (first r)) (second r) (throw (second r))))))
+
 (defn- ctx-fork-room!
   "A `:ctx` fork of `room` (spec F1, note §3.1):
    1. admission under the parent's lock, released before the child's
@@ -1991,34 +2020,51 @@
       SCI ones: step 6);
    8. registered with its topology edge, then `:dvergr/fork-created`.
    A failure before publication discards the fork."
-  [room {:keys [clone-participants? fork-opts] :or {clone-participants? true}}]
+  [room {:keys [clone-participants? fork-opts plan birth] :or {clone-participants? true}}]
   (host/refuse-in-body! "fork-room" {:room-id (:id room)})
+  (when (v2/cw)
+    (throw (ex-info "A Room fork is constructed off every world's gate" {:type ::gate-held})))
   (let [short-uuid (subs (str (random-uuid)) 0 8)
         new-slug (str (:slug room) "/fork-" short-uuid)
         new-id (rstore/slug->room-id new-slug)
         room* (volatile! nil)
         published? (volatile! false)
+        ;; port step 6d slice 1. The child's token, minted now: its SCI batch
+        ;; (heap copies, share pointers) is registered under it in a host item
+        ;; of the parent BEFORE the world fork, and the fork's `:init-state`
+        ;; gives the child that token and its boundary from its first slice,
+        ;; so inherited code never runs on the parent's heap. Interim until
+        ;; the layer's affine plan (slice 2) puts both cuts in one item: parent
+        ;; slices between the copy item and the world fork are in the child's
+        ;; world state but not in its heap (the heap is behind the world).
+        token (random-uuid)
+        sci-plan (with-room-lock room
+                   (ensure-room-work-admitted! room :fork-room)
+                   (preparation/assert-quiescent! room)
+                   ((requiring-resolve 'dvergr.agent.room-context/fork-plan)
+                    room (cond (= :empty plan) :empty clone-participants? :copy :else :share-only)))
+        _ (host-call-uninterruptibly (:ctx room) #(interpreters/fork-batch! (:ctx room) sci-plan token))
+        _ (when *after-fork-copies* (*after-fork-copies* room))
         [fork parent-log]
-        (with-room-lock room
-          (ensure-room-work-admitted! room :fork-room)
-          (preparation/assert-quiescent! room)
-          [(systems/fork! (:ctx room)
-                       (cond-> {:meta {:room-id new-id :parent-id (:id room)
-                                       :origin-slug (or (:origin-slug @(:meta room)) (:slug room))}
-                                :journal forks/journal!
-                                :on-discard (fn [payload]
-                                              (when-let [r @room*] (fork-discarded! r @published? payload)))}
-                         (:bases fork-opts) (assoc :bases (:bases fork-opts))))
-           (log room)])
-        child (rctx/stamp-fork! (:world fork))]
+        (try
+          (with-room-lock room
+            (ensure-room-work-admitted! room :fork-room)
+            (preparation/assert-quiescent! room)
+            [(systems/fork! (:ctx room)
+                            (cond-> {:meta {:room-id new-id :parent-id (:id room)
+                                            :origin-slug (or (:origin-slug @(:meta room)) (:slug room))}
+                                     :journal forks/journal!
+                                     :on-discard (fn [payload]
+                                                   (when-let [r @room*] (fork-discarded! r @published? payload)))
+                                     :init-state (rctx/birth-init token birth)}
+                              (:bases fork-opts) (assoc :bases (:bases fork-opts))))
+             (log room)])
+          (catch Throwable t
+            (interpreters/drop-batch! token)
+            (throw t)))
+        child (rctx/stamp-born! (:world fork))]
+    (interpreters/attach-batch! token child)
     (try
-      ;; the SCI participants' heaps fork with the world (port step 6d, D6 (a)),
-      ;; as close to the world fork as construction allows: D9 window, see
-      ;; `room-context/fork-interpreters!`
-      ;; (only for a conversational fork: a Run world gets interpreters of
-      ;; its own and is an SCI boundary, Q-6c-1)
-      (when clone-participants?
-        ((requiring-resolve 'dvergr.agent.room-context/fork-interpreters!) room child))
       (let [conv-id (conversation-id room)
             origin-slug (or (:origin-slug @(:meta room)) (:slug room))
             ;; the fork's messages persist under the conversation of the fork

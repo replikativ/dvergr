@@ -50,12 +50,48 @@
   [w]
   (stamp! w))
 
-(defn world-token
-  "The token of `w` when dvergr made it, else nil. What a world owns (a
-   wallet, a grant) names this token; a fork has another one, so it never owns
-   what it inherited."
+(def ^:private birth-path [:dvergr/birth])
+
+(defn birth-init
+  "The `:init-state` of a managed fork (port step 6d slice 1; engine
+   `(f state {:world-id id})`): appends token `t` to the lineage, makes it an
+   SCI boundary (the child's own entries, copies and share pointers decide;
+   a missing key refuses), records the birth identity `{:token t :world-id
+   id}` and merges `extra` (e.g. a Run's id). Pure."
+  ([t] (birth-init t nil))
+  ([t extra]
+   (fn [state {:keys [world-id]}]
+     (-> state
+         (update-in lineage-path (fnil conj []) t)
+         (update :dvergr/sci-boundaries (fnil conj #{}) t)
+         (assoc-in birth-path {:token t :world-id world-id})
+         (merge extra)))))
+
+(defn- birth-token
+  "The token `w` was born with, when `w` is exactly that world (its engine id
+   is the birth's): a raw descendant copies the record but not the id."
   [w]
-  (when w (peek (.get lineages w))))
+  (let [b (v2/get-in-world w birth-path)]
+    (when (and b (= (:world-id b) (v2/world-id w))) (:token b))))
+
+(defn stamp-born!
+  "Record the token `w` was born with (`birth-init`) as its dvergr token,
+   without appending another. Returns `w`."
+  [w]
+  (when-not (birth-token w)
+    (throw (ex-info "Not a world born from a managed fork" {:type ::not-born})))
+  (.put lineages w (v2/get-in-world w lineage-path))
+  w)
+
+(defn world-token
+  "The token of `w` when dvergr made it, else nil: its host stamp, or for a
+   managed fork before the stamp its exact birth token. What a world owns (a
+   wallet, a grant) names this token; a fork has another one, so it never
+   owns what it inherited."
+  [w]
+  (when w
+    (or (peek (.get lineages w))
+        (birth-token w))))
 
 (defn- lineage
   "`w`'s lineage: dvergr's record for the worlds it made, else `w`'s state
