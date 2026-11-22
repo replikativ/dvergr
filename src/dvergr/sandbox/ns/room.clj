@@ -23,7 +23,6 @@
             [dvergr.sandbox.ns.datahike :as ns-datahike]
             [dvergr.runtime.ctx :as runtime-ctx]
             [clojure.string :as str]
-            [org.replikativ.spindel.engine.core :as ec]
             [dvergr.sandbox.ns.doc :as doc]
             [dvergr.effects :as effects]
             [sci.core :as sci]))

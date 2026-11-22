@@ -37,15 +37,16 @@
             [org.replikativ.spindel.yggdrasil :as ygg]
             [dvergr.sandbox :as sandbox]
             [dvergr.sandbox.deps :as deps]
-            [org.replikativ.spindel.engine.core :as rtc]
-            [org.replikativ.spindel.engine.context :as ctx]
+            [dvergr.runtime.ctx :as rctx]
+            [dvergr.substrate.systems :as systems]
+            [org.replikativ.spindel.v2.core :as v2]
             [dvergr.sandbox.ns.io :as io]))
 
 (defn- with-sandbox
   "Build a production-faithful sandbox and run `(f sci-ctx ec)`, tearing the
    context down after. `setup-agent-namespaces!` wires the full agent surface."
   [f]
-  (let [ec      (ctx/create-execution-context)
+  (let [ec      (rctx/world)
         sci-ctx (sandbox/fork-for-session ec)]
     (try
       (sandbox/setup-agent-namespaces! sci-ctx ec)
@@ -59,7 +60,7 @@
    `{:ok value}` or `{:err message}`. The binding is load-bearing — see the ns
    docstring."
   [sci-ctx ec code]
-  (binding [rtc/*execution-context* ec]
+  (binding [v2/*world* ec]
     (let [r (sandbox/eval-code sci-ctx code)]
       (if (:success r)
         {:ok (:value r)}
@@ -82,7 +83,7 @@
       (sdb/reset-conn!)
       (with-sandbox
         (fn [sci-ctx ec]
-          (let [room (binding [rtc/*execution-context* ec]
+          (let [room (binding [v2/*world* ec]
                        (d/make-room {:id :escape-room :ctx ec :store (mem/make)}))
                 created (str "escape-created-" (random-uuid))]
             (try
@@ -118,20 +119,20 @@
                   (is (= (:id room) (get-in r [:ok :merge! :id])))
                   (is (get-in r [:ok :create! :room :id]))
                   (testing "root: the :daemon room, else the discourse root"
-                    (binding [rtc/*execution-context* ec]
-                      (rtc/swap-state! [:dvergr/discourse-root] (constantly room)))
+                    (rreg/set-discourse-root! room)
                     (let [r (eval-in sci-ctx ec "(dvergr.room/root)")]
                       (is (= :escape-room (get-in r [:ok :id])) (pr-str r))
                       (is (plain? (:ok r))))
-                    (let [daemon (binding [rtc/*execution-context* ec]
+                    (let [daemon (binding [v2/*world* ec]
                                    (d/make-room {:id :daemon :ctx ec :store (mem/make)}))]
                       (try
                         (let [r (eval-in sci-ctx ec "(dvergr.room/root)")]
                           (is (= :daemon (get-in r [:ok :id])) (pr-str r))
                           (is (plain? (:ok r))))
-                        (finally (d/close-room! daemon {:close-context? false})))))))
+                        (finally (d/close-room! daemon {:close-context? false})
+                                 (rreg/set-discourse-root! nil)))))))
               (finally
-                (binding [rtc/*execution-context* ec]
+                (binding [v2/*world* ec]
                   (some-> (rreg/lookup (rstore/slug->room-id created)) d/close-room!))
                 ;; with-sandbox owns this exact shared root's final release.
                 (d/close-room! room {:close-context? false}))))))
@@ -279,13 +280,13 @@
    corpus's stated contract, untested. `add-bash-ns!` needs only `:spindel-ctx`
    off the chat-ctx for session/host creation, so a stub suffices."
   [f]
-  (let [ec      (ctx/create-execution-context)
+  (let [ec      (rctx/world)
         sci-ctx (sandbox/fork-for-session ec)]
     (try
       (sandbox/setup-agent-namespaces! sci-ctx ec)
       (io/add-bash-ns! sci-ctx {:spindel-ctx ec})
       (f sci-ctx ec)
-      (finally (ctx/stop-context! ec)))))
+      (finally (v2/release-world! ec)))))
 
 (deftest muschel-shell-still-works-while-the-mirror-stays-denied
   ;; THE CAPABILITY HALF. `babashka.process` was added to the hard denylist to
@@ -373,7 +374,7 @@
    approved each request. Nothing auto-approves by default, and an unapproved
    request would park waiting for a human."
   [ec]
-  (binding [rtc/*execution-context* ec]
+  (binding [v2/*world* ec]
     (deps/install-policy! (fn [_ _] :approve))))
 
 (deftest add-libs-cannot-open-host-eval-or-raw-http
@@ -441,13 +442,13 @@
         (is (:err (eval-in sci ec "(clojure.lang.Namespace/find 'clojure.core)"))))
       (testing "the host's thread bindings cannot be read"
         (is (:err (eval-in sci ec "(clojure.lang.Var/getThreadBindings)"))))
-      (testing "the current world is a name, not the host's context"
-        (let [r (eval-in sci ec "(str (type (org.replikativ.spindel.engine.core/current-execution-context)))")]
-          (is (= "class org.replikativ.spindel.sci.macro.CurrentWorld" (:ok r)) (pr-str r)))
-        (is (not (instance? org.replikativ.spindel.engine.context.ExecutionContext
-                            (:ok (eval-in sci ec "org.replikativ.spindel.engine.core/*execution-context*"))))))
-      (testing "spins still run in the bound world"
-        (let [r (eval-in sci ec "(require '[org.replikativ.spindel.spin.cps :refer [spin]]) @(spin (+ 1 2))")]
+      (testing "no world object is reachable from SCI code (engine v2)"
+        (doseq [code ["org.replikativ.spindel.engine.core/*execution-context*"
+                      "(org.replikativ.spindel.v2.core/current-world)"
+                      "org.replikativ.spindel.v2.core/*world*"]]
+          (is (:err (eval-in sci ec code)) code)))
+      (testing "tasks still run in the bound world"
+        (let [r (eval-in sci ec "(require '[org.replikativ.spindel.v2.core :refer [task]]) @(task (+ 1 2))")]
           (is (= 3 (:ok r)) (pr-str r)))))))
 
 (deftest database-handles-stay-with-the-host
@@ -464,10 +465,10 @@
         other (dh/connect other-cfg)
         _ (dh/transact other [{:title "other mailbox"}])
         mailbox (atom kb)
-        ec (ctx/create-execution-context)
+        ec (rctx/world)
         sci-ctx (sandbox/fork-for-session ec)]
     (try
-      (with-redefs [ygg/system (fn [nm] (when (= "mail" nm) {:conn @mailbox}))
+      (with-redefs [systems/system (fn [_ nm] (when (= "mail" nm) {:conn @mailbox}))
                     skills/load-all (fn [& _] {"probe" {:name "probe" :body "b" :provides [:probe] :storage {:fs :host-fs}}})]
         (sandbox/setup-agent-namespaces! sci-ctx ec :kb-conn kb)
         (let [ev #(eval-in sci-ctx ec (str "(require '[datahike.api :as d]) " %))]
@@ -687,7 +688,7 @@
             (is (= {:ok [nil]}
                    (ev "(mapv :storage (dvergr.skills/find :probe))"))))))
       (finally
-        (ctx/stop-context! ec)
+        (v2/release-world! ec)
         (dh/release kb)
         (dh/release other)))))
 
@@ -703,7 +704,7 @@
         _ (dh/transact kb [{:db/id -1 :title "kid"}])
         kid (ffirst (dh/q '[:find ?e :where [?e :title "kid"]] @kb))
         _ (dh/transact kb [{:title "parent" :child kid :f (fn [] :host)}])
-        ec (ctx/create-execution-context)
+        ec (rctx/world)
         sci-ctx (sandbox/fork-for-session ec)]
     (try
       (sandbox/setup-agent-namespaces! sci-ctx ec :kb-conn kb)
@@ -745,7 +746,7 @@
         (testing "the mirrored API takes an entity back"
           (is (= {:ok "class dvergr.sandbox.ns.datahike.SandboxDb"}
                  (ev "(str (type (d/entity-db e)))")))))
-      (finally (ctx/stop-context! ec)))))
+      (finally (v2/release-world! ec)))))
 
 (deftest numeric-arrays-are-data
   ;; Datahike stores float and double arrays (:db.type/float-array,
@@ -754,7 +755,7 @@
   (let [cfg {:store {:backend :memory :id (random-uuid)} :schema-flexibility :read}
         _ (dh/create-database cfg)
         kb (dh/connect cfg)
-        ec (ctx/create-execution-context)
+        ec (rctx/world)
         sci-ctx (sandbox/fork-for-session ec)]
     (try
       (sandbox/setup-agent-namespaces! sci-ctx ec :kb-conn kb)
@@ -764,7 +765,7 @@
                                                                  :da (double-array [3.0 4.5]) :ba (byte-array [7 8])}])
                                   (let [r (first (d/q '[:find ?f ?d ?b :where [?e :fa ?f] [?e :da ?d] [?e :ba ?b]] @dvergr.room/*kb*))]
                                     (mapv vec r))")))
-      (finally (ctx/stop-context! ec)))))
+      (finally (v2/release-world! ec)))))
 
 (deftest query-inputs-callables-see-handles-at-any-depth
   ;; Defence in depth behind the source rule: whatever Datahike hands a

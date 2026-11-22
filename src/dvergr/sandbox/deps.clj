@@ -40,9 +40,7 @@
             [dvergr.sandbox.workspace :as workspace]
             [muschel.fs :as mfs]
             [dvergr.runtime.peer-bus :as peer-bus]
-            [org.replikativ.spindel.core :as sp]
-            [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.spin.sync :as sync]
+            [org.replikativ.spindel.v2.core :as v2]
             [taoensso.telemere :as tel]))
 
 ;; ============================================================================
@@ -68,16 +66,27 @@
 ;; Policy installation
 ;; ============================================================================
 
+;; Policy state lives in the current world's state (forked, merged and
+;; discarded with it): the world the evaluation binds, or a body's.
+(defn- get-state [k]
+  (when-let [w (v2/current-world)] (v2/get-in-world w k)))
+
+(defn- swap-state! [k f]
+  (let [w (or (v2/current-world)
+              (throw (ex-info "No world bound: the sandbox's dependency policy lives in a world's state"
+                              {:type ::no-world})))]
+    (v2/update-in-world! w k f)))
+
 (defn install-policy!
   "Install a custom policy fn `(fn [coord ctx])` for the current ctx.
    Defaults to `default-policy` (ask a human) if never installed."
   [policy-fn]
-  (ec/swap-state! POLICY-KEY (constantly policy-fn)))
+  (swap-state! POLICY-KEY (constantly policy-fn)))
 
 (defn current-policy
   "The currently installed policy fn, or `default-policy` if none."
   []
-  (or (ec/get-state POLICY-KEY) default-policy))
+  (or (get-state POLICY-KEY) default-policy))
 
 ;; ============================================================================
 ;; Pending requests (for human / manager escalation)
@@ -87,24 +96,22 @@
   "Return the map {request-id → {:coord :requested-at :deferred}} of
    approval requests waiting on a human decision."
   []
-  (or (ec/get-state PENDING-KEY) {}))
+  (or (get-state PENDING-KEY) {}))
 
 (defn- record-pending! [req]
-  (ec/swap-state! PENDING-KEY (fn [m] (assoc (or m {}) (:id req) req))))
+  (swap-state! PENDING-KEY (fn [m] (assoc (or m {}) (:id req) req))))
 
 (defn- remove-pending! [id]
-  (ec/swap-state! PENDING-KEY (fn [m] (dissoc (or m {}) id))))
+  (swap-state! PENDING-KEY (fn [m] (dissoc (or m {}) id))))
 
 (defn decide!
   "Resolve a pending approval request. `decision` is `:approve` or
    `{:deny <reason-string>}`. Returns the decision or nil if no such
    request is pending."
   [request-id decision]
-  (let [{:keys [deferred ctx]} (get (pending-requests) request-id)]
+  (let [{:keys [deferred]} (get (pending-requests) request-id)]
     (when deferred
-      ;; sync/deliver! is the safe cross-thread delivery primitive.
-      (binding [ec/*execution-context* (or ctx ec/*execution-context*)]
-        (sync/deliver! deferred decision))
+      (v2/deliver! deferred decision)
       (remove-pending! request-id)
       decision)))
 
@@ -123,51 +130,29 @@
 ;; ============================================================================
 
 (defn- await-on-thread
-  "Block the calling thread until spindel Deferred `d` is delivered;
-   return its value. Bridges spindel's spin-async world (where
-   reading a Deferred uses `(await d)` inside a spin) into a regular
-   blocking thread (the agent's tool-execution thread).
-
-   Mechanism: spawn a future whose body is a spin that awaits the
-   deferred and delivers to a plain Clojure promise; the calling
-   thread derefs the promise. Identical pattern to
-   dvergr.discourse.generation/future-handle, inlined here so the
-   bookkeeping fn stays self-contained and we don't pull discourse
-   into the sandbox.deps dependency graph."
-  [ctx d]
-  (let [p (promise)]
-    ;; host executor, until approvals are v2 deferreds of the tool's task
-    ;; (step 6)
-    (host/submit!
-     (fn []
-       (try
-         (binding [ec/*execution-context* ctx]
-           (sp/spawn!
-            (sp/spin
-             (deliver p (sp/await d)))))
-         (catch Throwable t
-           (deliver p {:deny (str "Bridge error: " (.getMessage t))})))))
-    @p))
+  "Block the calling thread (a top-level evaluation: host work) until the v2
+   deferred `d` is delivered; return its value. The evaluation's deadline
+   and cancellation interrupt the wait."
+  [d]
+  (v2/value d))
 
 (defn- ask-human
   "Park the decision on a fresh spindel Deferred, log it, surface it
    on the peer-bus, and block until someone calls `decide!`. Returns
    the decision map (:approve | {:deny reason}).
 
-   Using a spindel Deferred (not a Clojure promise) keeps the state
-   fork-safe via ec-state and lets spin code observe / compose with
-   the request if needed. We bridge to a thread-blocking read via
-   `await-on-thread`."
+   A v2 deferred of the current world (not a Clojure promise) keeps the
+   request with the world and lets task code observe / compose with it.
+   Host only: it waits."
   [coord policy-ctx]
-  (let [ctx        (ec/current-execution-context)
-        request-id (str (random-uuid))
-        d          (sync/create-deferred ctx)
+  (host/refuse-in-body! "add-libs approval" {})
+  (let [request-id (str (random-uuid))
+        d          (v2/deferred (v2/current-world))
         req        {:id           request-id
                     :coord        coord
                     :spec         (:spec policy-ctx)
                     :requested-at (java.util.Date.)
-                    :deferred     d
-                    :ctx          ctx}]
+                    :deferred     d}]
     (record-pending! req)
     (tel/log! {:id :sandbox.deps/approval-requested
                :data {:request-id request-id :coord coord}}
@@ -178,7 +163,7 @@
                        :coord     coord
                        :spec      (:spec policy-ctx)})
       (catch Throwable _))
-    (await-on-thread ctx d)))
+    (await-on-thread d)))
 
 (defn check-coord!
   "Run `coord` through the installed policy. Returns the final
@@ -342,7 +327,7 @@
   "Override the default mirror allowlist with regex patterns. The hard denylist
    still applies on top — a caller cannot widen the boundary past it."
   [patterns]
-  (ec/swap-state! NS-ALLOWLIST-KEY (constantly (vec patterns))))
+  (swap-state! NS-ALLOWLIST-KEY (constantly (vec patterns))))
 
 (defn- matches-any? [patterns s]
   (boolean
@@ -365,7 +350,7 @@
   (let [grants (if (map? grants)
                  (update-keys grants symbol)
                  (into {} (map (fn [n] [(symbol n) (current-prefixes (symbol n))])) grants))]
-    (ec/swap-state! NS-PROVENANCE-KEY #(merge-with into (or % {}) grants))
+    (swap-state! NS-PROVENANCE-KEY #(merge-with into (or % {}) grants))
     (set (keys grants))))
 
 (defn lib-paths
@@ -570,12 +555,12 @@
 
 (defn- policy-state
   "Read a policy key, falling back to `default` when no execution context is
-   bound. `ec/get-state` resolves through the ambient context and THROWS without
-   one — a security predicate must not depend on that, so an unreadable policy
+   bound. Reading it without a world gives nil, and an unreadable policy must
+   not throw — a security predicate must not depend on that, so an unreadable policy
    degrades to the built-in default (which denies) rather than to an exception
    the caller might mistake for a load failure."
   [k default]
-  (or (try (ec/get-state k) (catch Throwable _ nil))
+  (or (try (get-state k) (catch Throwable _ nil))
       default))
 
 (defn namespace-mirrorable?

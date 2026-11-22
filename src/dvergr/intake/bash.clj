@@ -55,8 +55,6 @@
             [muschel.host.builtin :as hb]
             [muschel.host.jvm :as host.jvm]
             [muschel.session :as msession]
-            [muschel.session.spindel :as ms]
-            [org.replikativ.spindel.engine.core :as ec]
             [org.replikativ.spindel.v2.core :as v2]
             [taoensso.telemere :as tel]))
 
@@ -432,6 +430,40 @@
                       :data {:error (.getMessage t)}})
            nil))))
 
+;; A muschel session on engine v2: its env and job table live in world state
+;; under `path` of the world `world-of` selects at each use, so a fork of
+;; that world has its own copy (cd/export in a fork stay there). muschel's
+;; own SpindelSession is built on the old engine.
+(deftype WorldSession [world-of path listeners]
+  msession/Session
+  (-env [_] (v2/get-in-world (world-of) (conj path :env)))
+  (-swap-env! [_ f]
+    (let [w (world-of)
+          old (v2/get-in-world w (conj path :env))
+          new (get-in (v2/update-in-world! w (conj path :env) f) (conj path :env))]
+      (doseq [l (vals @listeners)] (try (l old new) (catch Throwable _ nil)))
+      new))
+  (-fork [this] this)
+  (-jobs [_] (or (v2/get-in-world (world-of) (conj path :jobs)) []))
+  (-track-job! [_ job]
+    (v2/update-in-world! (world-of) (conj path :jobs) (fnil conj []) job)
+    job)
+  (-purge-exited! [_]
+    (let [w (world-of)
+          before (count (v2/get-in-world w (conj path :jobs)))
+          after (count (get-in (v2/update-in-world! w (conj path :jobs)
+                                                    (fn [js] (vec (remove #(some? (msession/job-exit %)) js))))
+                               (conj path :jobs)))]
+      (- before after)))
+  (-on-env-change [_ f]
+    (let [k (gensym "listener-")]
+      (swap! listeners assoc k f)
+      (fn [] (swap! listeners dissoc k)))))
+
+(defn- world-session [world-of path initial-env]
+  (v2/update-in-world! (world-of) (conj path :env) #(or % initial-env))
+  (WorldSession. world-of path (atom {})))
+
 (defn get-or-create-session!
   "Return the chat-ctx's muschel session for the **current** workspace
    (which depends on whether the surrounding execution context has
@@ -445,19 +477,19 @@
 
    Stored under `[:dvergr/bash-session WORKSPACE-ID]`."
   [chat-ctx]
-  (let [world ((requiring-resolve
-                'dvergr.chat.context/selected-execution-context) chat-ctx)]
-    (binding [ec/*execution-context* world]
+  (let [world-of #((requiring-resolve
+                     'dvergr.chat.context/selected-execution-context) chat-ctx)
+        world (world-of)]
+    (binding [v2/*world* world]
       (let [ws (default-workspace)
             key (if (map? ws) (:id ws) ws)
             path (session-path key)]
-        (or (ec/get-state path)
-          ;; cwd is the SANDBOX root "/" (= the worktree via make-host's
-          ;; :mount-at "/"); `ws` (the real path) stays only as the cache key.
-            (let [s (ms/spindel-session-using world
-                                              (make-sandboxed-env {:cwd "/"}))]
-              (ec/swap-state! path (fn [existing] (or existing s)))
-              (ec/get-state path)))))))
+        (or (v2/get-in-world world (conj path :session))
+            ;; cwd is the SANDBOX root "/" (= the worktree via make-host's
+            ;; :mount-at "/"); `ws` (the real path) stays only as the cache key.
+            (let [s (world-session world-of (conj path :state) (make-sandboxed-env {:cwd "/"}))]
+              (get-in (v2/update-in-world! world (conj path :session) #(or % s))
+                      (conj path :session))))))))
 
 (defn- jail-config
   "The daemon's `:shell {:jail {...}}`, when set and bubblewrap is present,
@@ -477,17 +509,16 @@
   [chat-ctx]
   (let [world ((requiring-resolve
                 'dvergr.chat.context/selected-execution-context) chat-ctx)]
-    (binding [ec/*execution-context* world]
+    (binding [v2/*world* world]
       (let [ws (default-workspace)
             key (if (map? ws) (:id ws) ws)
             path (host-path key)]
-        (or (ec/get-state path)
+        (or (v2/get-in-world world path)
             (let [jail (jail-config key)
                   h (make-host (cond-> {:workspace ws
                                         :mounts (resolve-mounts chat-ctx)}
                                  jail (assoc :jail jail)))]
-              (ec/swap-state! path (fn [existing] (or existing h)))
-              (ec/get-state path)))))))
+              (get-in (v2/update-in-world! world path #(or % h)) path)))))))
 
 ;; ============================================================================
 ;; Public API
@@ -641,10 +672,7 @@
           ;; time (make-sandboxed-env), so the snapshot is already
           ;; secret-free. Pass it as the explicit starting env so
           ;; one-shot library use stays well-defined.
-          env0 (binding [ec/*execution-context*
-                         ((requiring-resolve
-                           'dvergr.chat.context/selected-execution-context) chat-ctx)]
-                 (msession/-env sess))
+          env0 (msession/-env sess)
           interrupt-fn (mbudget/combine (process-abort-interrupt-fn process))
           [out-sink out-bytes out-total] (bounded-sink (* 4 max-out))
           [err-sink err-bytes err-total] (bounded-sink (* 4 max-out))

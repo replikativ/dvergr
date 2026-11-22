@@ -16,10 +16,8 @@
             [sci.impl.utils :refer [clojure-core-ns]]
             [clojure.string :as str]
             [datahike.api :as dh]
-            [org.replikativ.spindel.engine.core :as rtc]
             [org.replikativ.spindel.v2.core :as v2]
             [org.replikativ.spindel.yggdrasil :as ygg]
-            [org.replikativ.spindel.core :as sync]
             [dvergr.sci.clojure-test :as sci-test]
             [dvergr.sandbox.ns.intake :as ns-intake]
             [dvergr.sandbox.ns.codec :as ns-codec]
@@ -1168,7 +1166,7 @@
         cwd        (or base-path
                        (when workspace "/")
                        ((requiring-resolve 'dvergr.substrate.git/safe-workspace-root)))]
-    (binding [rtc/*execution-context* spindel-ctx]
+    (binding [v2/*world* spindel-ctx]
       ;; The agent's DATA lives in ITS room (fork-aware) — `*room*` = the room's own
       ;; datahike (messages store), `*kb*` = its knowledge base — never system-db.
       ;; system-db (`sys-conn`) backs ONLY the global registry surface: the narrow
@@ -1295,7 +1293,7 @@
    Failed scratch cleanup remains owned and prevents interpreter removal."
   [ctx capability-id]
   (when capability-id
-    (binding [rtc/*execution-context* ctx]
+    (binding [v2/*world* ctx]
       (when (binding-of ctx capability-id)
         (let [resolver (runtime-ctx/sandbox-binding-resolver ctx capability-id)
               swap! (fn [f & args]

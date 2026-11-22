@@ -21,7 +21,6 @@
             [geschichte.content]
             [geschichte.repo]
             [muschel.fs :as mfs]
-            [org.replikativ.spindel.engine.core :as rtc]
             [org.replikativ.spindel.v2.core :as v2])
   (:import [java.util.concurrent TimeUnit]))
 
@@ -2142,17 +2141,9 @@ Note: changes take effect on the next agent restart or reload."
                        estimate-chat-cost (ns-resolve acc-ns 'estimate-chat-cost)
                        MICRODOLLARS-PER-DOLLAR (ns-resolve acc-ns 'MICRODOLLARS-PER-DOLLAR)
 
-                        ;; Lazy require runtime for context binding
-                       _ (require 'org.replikativ.spindel.engine.core)
-                       rtc-ns (find-ns 'org.replikativ.spindel.engine.core)
-                       exec-ctx-var (ns-resolve rtc-ns '*execution-context*)
-
-                        ;; Get budget from chat context - need spindel context for signal read
-                       budget-signal (:budget-signal chat-ctx)
-                       spindel-ctx (:spindel-ctx chat-ctx)
-                       {:keys [total used by-type]} (if (and budget-signal spindel-ctx)
-                                                      (with-bindings {exec-ctx-var spindel-ctx}
-                                                        @budget-signal)
+                       ;; the chat context's budget, read where it is selected
+                       {:keys [total used by-type]} (if (:budget-signal chat-ctx)
+                                                      ((requiring-resolve 'dvergr.chat.context/get-budget) chat-ctx)
                                                       {:total 0 :used 0 :by-type {}})
                        status (budget-status total used)]
 

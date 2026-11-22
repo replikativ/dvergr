@@ -33,8 +33,8 @@
             [dvergr.effects :as effects]
             [dvergr.system.rooms :as srooms]
             [dvergr.runtime.ctx :as runtime-ctx]
+            [org.replikativ.spindel.v2.core :as v2]
             [clojure.string :as str]
-            [org.replikativ.spindel.engine.core :as ec]
             [sci.fork :as sci-fork]
             [sci.core :as sci]))
 
@@ -786,7 +786,7 @@
                                (:room-id (binding-resolver)))
                              room-id)
         in-ctx    (fn [f]
-                    (binding [ec/*execution-context* (selected-ctx)] (f)))
+                    (binding [v2/*world* (selected-ctx)] (f)))
         managed-connection #(room-database current-room-id selected-ctx %)
         no-room   (fn [op] (throw (ex-info (str op " needs a room — this sandbox isn't attached to one "
                                                 "(only :mem databases are available here).") {})))
