@@ -159,7 +159,9 @@
 
 (defonce ^:private merged-worlds
   ;; worlds whose substrate this process saw merged into their parent: the
-  ;; evidence a retry reconciles from when the writes after the merge failed
+  ;; evidence a retry reconciles from when the writes after the merge failed.
+  ;; Once a member's record says `:merged` the record is the evidence and the
+  ;; world leaves (`select!`): only merges whose record failed stay
   (atom #{}))
 
 (defn- confirmed-merged?
@@ -272,16 +274,35 @@
       (and (= :review status) fork (reviewable? fork) (not (forks/deferred? fork))) :review
       :else nil)))
 
-(defonce ^:private search-locks (atom {}))
+(defonce ^:private search-locks
+  ;; search id -> {:lock monitor :holders n}: present while a `select!` of
+  ;; the search holds or waits for it
+  (atom {}))
 
 (defonce ^:private search-members
   ;; search id -> the Runs of its members, in this process: a search id names
-  ;; one set of members, so another set under it is refused
+  ;; one set of members, so another set under it is refused. Kept until the
+  ;; search returns: then every member's record carries the manifest, which
+  ;; refuses another set from there on; a failed one keeps it for its retry
   (atom {}))
 
-(defn- search-lock [search-id]
-  (or (get @search-locks search-id)
-      (get (swap! search-locks #(if (contains? % search-id) % (assoc % search-id (Object.)))) search-id)))
+(defn- call-with-search-lock
+  "Call `f` holding the lock of `search-id`: selection is serialized per
+   search, and the lock leaves with its last holder."
+  [search-id f]
+  (let [lock (get-in (swap! search-locks update search-id
+                            #(if % (update % :holders inc) {:lock (Object.) :holders 1}))
+                     [search-id :lock])]
+    (try
+      (locking lock (f))
+      (finally
+        (swap! search-locks (fn [m]
+                              (if (= 1 (get-in m [search-id :holders]))
+                                (dissoc m search-id)
+                                (update-in m [search-id :holders] dec))))))))
+
+(defmacro ^:private with-search-lock [search-id & body]
+  `(call-with-search-lock ~search-id (fn [] ~@body)))
 
 (defn select!
   "Join the `members` of one search (the rows of `workflow/attempt!` with
@@ -306,7 +327,7 @@
   [room members {:keys [policy weigh search-id] :or {policy :automatic} :as opts}]
   (validate-options! opts)
   (let [search-id (or search-id (random-uuid))]
-    (locking (search-lock search-id)
+    (with-search-lock search-id
       (binding [v2/*world* (:ctx room)]
         (let [run-ids (mapv run-id-of members)
               _ (let [known (get (swap! search-members update search-id #(or % (set run-ids))) search-id)]
@@ -343,7 +364,10 @@
                               :search/weight (nth weights i) :search/decision (nth decisions i)})
               record! (fn [i outcome]
                         (run/record-search! room (nth run-ids i)
-                                            (merge (intent i) (select-keys outcome [:search/outcome :search/status :search/error]))))]
+                                            (merge (intent i) (select-keys outcome [:search/outcome :search/status :search/error])))
+                        ;; the record is the evidence of its merge now
+                        (when (= :merged (:search/outcome outcome))
+                          (swap! merged-worlds disj (:world (nth members i)))))]
           ;; members settled but not recorded, or incomplete merges completed since
           (doseq [i (range (count members))
                   :let [p (nth prior i)]
@@ -380,6 +404,8 @@
                                  (dissoc :search/manifest)
                                  (assoc :run/id (run-id-of member) :world (:world member))))
                            members)]
+            ;; every member's record has the manifest now
+            (swap! search-members dissoc search-id)
             {:search/id search-id
              :search/policy policy
              :search/selected (some #(when (= :merged (:search/outcome %)) (:run/id %)) rows)

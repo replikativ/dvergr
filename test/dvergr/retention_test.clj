@@ -3,12 +3,17 @@
    §11, architecture audit §7): what a finished Room, Run, search or job put
    there leaves with it."
   (:require [clojure.test :refer [deftest is]]
+            [dvergr.agent.roster :as roster]
+            [dvergr.agent.run :as run]
+            [dvergr.agent.search :as search]
+            [dvergr.agent.workflow :as workflow]
             [dvergr.agent.world :as world]
             [dvergr.discourse :as d]
             [dvergr.resource :as resource]
             [dvergr.retention-support :as rs]
             [dvergr.room.store.memory :as memory]
-            [dvergr.runtime.ctx :as rctx])
+            [dvergr.runtime.ctx :as rctx]
+            [dvergr.test-support :as ts])
   (:import [java.lang.ref WeakReference]))
 
 (defn- closed-room-with-a-finished-run
@@ -35,3 +40,56 @@
         (str "the closed room's world is retained; tables holding it: "
              (some-> (.get ^WeakReference world) rs/world-retainers)
              ", tables holding its room: " (some-> (.get ^WeakReference room) rs/room-retainers)))))
+
+;; ---------------------------------------------------------------------------
+;; Searches
+
+(defn- echo-candidates [{:keys [models]}]
+  (let [ids (mapv #(keyword "workflow" (str "echo-" %)) (range (max 1 (count models))))]
+    {:team (reduce #(roster/make-agent %1 {:id %2 :prompt "Echo" :tools #{} :program {:kind :echo}})
+                   (roster/make-roster {:id :retention/search}) ids)
+     :ids ids}))
+
+(defn- search-tables []
+  {:merged-worlds @@#'search/merged-worlds
+   :search-locks @@#'search/search-locks
+   :search-members @@#'search/search-members
+   :search-reservations @@#'run/search-reservations})
+
+(deftest a-finished-search-leaves-the-search-tables
+  ;; agent.search kept every merged world, a lock and the member set of
+  ;; every search id, and agent.run every member's reservation, for the life
+  ;; of the process
+  (let [room (d/make-room {:id (keyword (str "retention-search-" (random-uuid)))
+                           :ctx (rctx/world) :store (memory/make)})]
+    (try
+      (with-redefs [workflow/candidates echo-candidates]
+        (let [weights (atom [-2.0 -0.1 -1.0])
+              outcome (search/search! room {:task "tidy the notes" :attempts 3 :models ["m"]
+                                            :weigh (fn [_] (let [w (first @weights)] (swap! weights subvec 1) w))})
+              worlds (set (map :world (:search/members outcome)))
+              run-ids (set (map :run/id (:search/members outcome)))
+              {:keys [merged-worlds search-locks search-members search-reservations]} (search-tables)]
+          (is (some? (:search/selected outcome)) "one member merged")
+          (is (empty? (filter worlds merged-worlds)) "agent.search/merged-worlds keeps a merged world")
+          (is (not (contains? search-locks (:search/id outcome))) "agent.search/search-locks keeps the search's lock")
+          (is (not (contains? search-members (:search/id outcome))) "agent.search/search-members keeps the finished search")
+          (is (empty? (filter run-ids (keys search-reservations))) "agent.run/search-reservations keeps the members")))
+      (finally (ts/close-registered-rooms!)))))
+
+(defn- with-search-lock [id f]
+  ((requiring-resolve 'dvergr.agent.search/call-with-search-lock) id f))
+
+(deftest a-search-lock-is-shared-while-held-and-leaves-with-its-last-holder
+  (let [id (random-uuid)
+        inside (promise)
+        release (promise)
+        first-holder (future (with-search-lock id (fn [] (deliver inside true) @release :first)))
+        _ (deref inside 5000 nil)
+        second-holder (future (with-search-lock id (fn [] :second)))]
+    (Thread/sleep 100)
+    (is (= 2 (get-in (:search-locks (search-tables)) [id :holders])) "a waiter shares the held lock")
+    (is (not (realized? second-holder)) "selection of one search is serialized")
+    (deliver release true)
+    (is (= [:first :second] [(deref first-holder 5000 nil) (deref second-holder 5000 nil)]))
+    (is (not (contains? (:search-locks (search-tables)) id)))))
