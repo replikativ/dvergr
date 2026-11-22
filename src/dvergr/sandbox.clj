@@ -801,10 +801,10 @@
                        "(dvergr.scheduler/create {:agent-id :var :schedule {:every :hour :n 4} :code \"(require 'my.ns)(my.ns/run!)\" :description \"…\"})  (dvergr.scheduler/list)  (dvergr.scheduler/cancel id)"]
    "dvergr.tasks"    ["the shared task ledger — list/accept/complete work items"
                       "(dvergr.tasks/list)   (dvergr.tasks/complete! id \"what was done\")"]
-   "dvergr.agent"    ["program specialized agents as immutable rosters; define content-addressed verified environments as portable data; exact programs are {:kind :echo :delay-ms n}, {:kind :scripted :delay-ms n :reply value}, or {:kind :llm ...}; hire! starts a durable Run with an explicit result Spin"
-                      "join with result-spin; for a first-result race that really cancels losing Runs: (require '[org.replikativ.spindel.spin.cps :refer [spin]] '[org.replikativ.spindel.effects.await :refer [await]]) (let [team (-> (dvergr.agent/roster) (dvergr.agent/make-agent {:id :fast :program {:kind :scripted :delay-ms 10 :reply :fast}}) (dvergr.agent/make-agent {:id :slow :program {:kind :scripted :delay-ms 5000 :reply :slow}})) a (dvergr.agent/hire! team :fast {:task :solve}) b (dvergr.agent/hire! team :slow {:task :solve})] @(spin (-> (await (spindel.comb/race (dvergr.agent/owned-result-spin a) (dvergr.agent/owned-result-spin b))) :run/value)))"]
+   "dvergr.agent"    ["program specialized agents as immutable rosters; define content-addressed verified environments as portable data; exact programs are {:kind :echo :delay-ms n}, {:kind :scripted :delay-ms n :reply value}, or {:kind :llm ...}; hire! starts a durable Run (at the top level, not inside a task) and returns a handle: @(agent/result h) waits for its result"
+                      "a first-result race that cancels the losing Runs: (require '[dvergr.agent :as agent]) (let [team (-> (agent/roster) (agent/make-agent {:id :fast :program {:kind :scripted :delay-ms 10 :reply :fast}}) (agent/make-agent {:id :slow :program {:kind :scripted :delay-ms 5000 :reply :slow}})) a (agent/hire! team :fast {:task :solve}) b (agent/hire! team :slow {:task :solve})] (:run/value @(agent/race-runs a b)))"]
    "spindel.work"    ["structured higher-order FRP admission: latest, serial, busy, and bounded parallel; each accepted value becomes owned work"
-                      "(require '[org.replikativ.spindel.spin.cps :refer [spin]] '[org.replikativ.spindel.effects.await :refer [await]]) (let [c (spindel.work/latest (fn [x] (spindel.work/task x)))] (spindel.work/submit! c :first) (spindel.work/submit! c :newest) (spindel.work/close! c) @(spin (await (spindel.work/completion c))))"]
+                      "(require '[org.replikativ.spindel.v2.core :refer [task]]) (let [c (spindel.work/latest (fn [x] (task x)))] (spindel.work/submit! c :first) (spindel.work/submit! c :newest) (spindel.work/close! c) @(spindel.work/completion c) (spindel.work/snapshot c))"]
    "dvergr.agents"   ["directory of agents (read-only): who exists / is online"
                       "(dvergr.agents/list)   (dvergr.agents/online? :var)"]
    "dvergr.actors"   ["durable participant identities — register/retire agents or humans and assign skills"
@@ -1025,17 +1025,21 @@
        "`toURL` is unavailable; fetching uses the HTTP capability.\n\n"
        "**Reactive agent programs.** `dvergr.agent` provides immutable rosters "
        "and Run-backed execution; `agent/environment` creates a content-addressed "
-       "task/verifier/policy definition without starting an attempt. Use the exact Spindel namespaces: "
-       "`(require '[dvergr.agent :as agent] "
-       "'[org.replikativ.spindel.spin.cps :refer [spin]] "
-       "'[org.replikativ.spindel.effects.await :refer [await]])`. "
+       "task/verifier/policy definition without starting an attempt. Tasks and "
+       "spins come from `(require '[org.replikativ.spindel.v2.core :refer [task spin await]])`: "
+       "`task` is one-shot work (it starts at once and runs to its end), `spin` a "
+       "cached computation of a value (it may re-run or not run at all: keep side "
+       "effects in tasks). At the top level `@t` waits; inside a body use `await`. "
        "`agent/roster`, `agent/make-agent`, and `agent/revise-agent` return new "
-       "values; only `agent/hire!` starts an effect. Compose `(agent/result-spin "
-       "handle)` with `await`, parallel Spins, or `race`; inspect exact signatures "
-       "with `(sandbox/doc 'dvergr.agent)`. For ongoing event sources, use "
-       "`spindel.work/latest`, `serial`, `busy`, or bounded `parallel`; their "
-       "`task` bodies use the same `await` algebra. Inspect `(sandbox/doc "
-       "'spindel.work)`.\n\n"
+       "values (`(require '[dvergr.agent :as agent])`); `agent/hire!` starts a Run (at the top level: starting work, model "
+       "calls, HTTP and shell commands refuse inside a body). `@(agent/result h)` waits "
+       "for a Run; `(agent/race-runs a b)` takes the first and cancels the others; "
+       "inspect exact signatures with `(sandbox/doc 'dvergr.agent)`. `future` runs "
+       "its body as owned work that stops with your world. For ongoing event sources, use "
+       "`spindel.work/latest`, `serial`, `busy`, or bounded `parallel`; their work "
+       "fns return a `task`. Inspect `(sandbox/doc "
+       "'spindel.work)`. Agent task code that runs more than 10 s between effects is aborted: "
+       "long computation belongs in `offload` or a loop with effects.\n\n"
        "**Your databases.** Your room owns its data — NOT a shared global DB. "
        "`dvergr.room/*kb*` is your knowledge base, `dvergr.room/*room*` your room's "
        "messages store (read-only: post with `dvergr.room/post!`); query them with ordinary datahike, e.g. "

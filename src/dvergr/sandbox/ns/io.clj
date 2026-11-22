@@ -1112,7 +1112,9 @@
         ;; Host-only, namespace-local substitution. Never consult a global
         ;; transport Var: concurrent live and simulated interpreters coexist.
         ;; A fixture does no DNS, secret substitution or network fallback.
+        ;; a request blocks on the network: a host operation (Q-6c-6)
         do-request (fn [opts]
+                     (host/refuse-in-body! "babashka.http-client" {})
                      (let [limit (http-response-mode opts)
                            method (or (:method opts) :get)]
                        (effects/perform!
@@ -1147,15 +1149,13 @@
                                                          response))))
                                    (perform-request opts)))))))]
     (sci/add-namespace! sci-ctx 'babashka.http-client
-                        (update-vals
-                         {'request do-request
+                        {'request do-request
                          'get     (fn [url & [opts]] (do-request (merge {:url url :method :get} opts)))
                          'post    (fn [url & [opts]] (do-request (merge {:url url :method :post} opts)))
                          'put     (fn [url & [opts]] (do-request (merge {:url url :method :put} opts)))
                          'patch   (fn [url & [opts]] (do-request (merge {:url url :method :patch} opts)))
                          'head    (fn [url & [opts]] (do-request (merge {:url url :method :head} opts)))
-                         'delete  (fn [url & [opts]] (do-request (merge {:url url :method :delete} opts)))}
-                         #(host/host-only "babashka.http-client" %)))))
+                         'delete  (fn [url & [opts]] (do-request (merge {:url url :method :delete} opts)))})))
 
 (defn add-media-ns!
   "Expose document + vision processing to SCI, bound to a chat-ctx:

@@ -832,7 +832,7 @@
           'run-id          [:=> [:cat RunHandle] :uuid]
           'result          [:=> [:cat RunHandle] :any]
           'owned-result    [:=> [:cat RunHandle] :any]
-          'race-runs       [:=> [:* :any] :any]
+          'race-runs       [:=> [:cat [:* :any]] :any]
           'result-spin     [:=> [:cat RunHandle] :any]
           'owned-result-spin [:=> [:cat RunHandle] :any]})))))
 

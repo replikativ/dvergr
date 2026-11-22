@@ -52,20 +52,20 @@ compose the same Run-producing or provider-free programs with `spindel.work`:
 
 ```clojure
 (require '[spindel.work :as work]
-         '[org.replikativ.spindel.spin.cps :refer [spin]]
-         '[org.replikativ.spindel.effects.await :refer [await]])
+         '[org.replikativ.spindel.v2.core :refer [task await]])
 
 (def revisions
   (work/latest
    (fn [request]
-     (work/task
-       ;; This body may await Spins, hire agents, query the room, or update
-       ;; fork-local state. Every accepted request gets fresh Spin identity.
+     (task
+       ;; This body may await tasks, query the room, or update fork-local
+       ;; state; starting a Run (`hire!`) is a top-level operation. Every
+       ;; accepted request runs as its own task, a child of the controller.
        (solve request)))))
 
 (work/submit! revisions message-id request)
 (work/close! revisions)
-@(spin (await (work/completion revisions)))
+@(work/completion revisions)
 ```
 
 Choose policy from semantics rather than from an LLM loop shape:
@@ -103,8 +103,7 @@ Inside a room-bound agent sandbox:
 
 ```clojure
 (require '[dvergr.agent :as agent]
-         '[org.replikativ.spindel.spin.cps :refer [spin]]
-         '[org.replikativ.spindel.effects.await :refer [await]])
+         '[org.replikativ.spindel.v2.core :refer [task await]])
 
 (let [team (-> (agent/roster {:id :investigation})
                (agent/make-agent
@@ -117,15 +116,16 @@ Inside a room-bound agent sandbox:
                  :program {:kind :echo}}))
       analyst (agent/hire! team :analyst {:task "inspect the claim"})
       reviewer (agent/hire! team :reviewer {:task {:claim 42}})]
-  @(spin
-     {:evidence (-> (await (agent/result-spin analyst)) :run/value)
-      :review   (-> (await (agent/result-spin reviewer)) :run/value)}))
+  @(task
+     {:evidence (-> (await (agent/result analyst)) :run/value)
+      :review   (-> (await (agent/result reviewer)) :run/value)}))
 ```
 
 `roster`, `make-agent`, and `revise-agent` have no bang because they are pure:
 each returns a new value and leaves its input unchanged. `hire!` has a bang
 because it admits a durable `:agent-task` Run, posts the precise trigger, and
-starts its Spin in the current Room. Admission is synchronous and
+starts its task in the current Room. It is a top-level operation: inside a
+task or spin body it refuses (so do model calls, HTTP and shell commands). Admission is synchronous and
 durability-first: once `hire!` returns, `observe` and `cancel!` can address the
 Run without a startup race. If trigger persistence or spawning fails, the
 already-admitted Run is durably failed.
@@ -138,10 +138,13 @@ child from returning resources into an already-settled parent wallet. Long-lived
 ambient work will require an explicit detached/service operation with its own
 durable owner and resource grant; dropping a handle is not detachment.
 
-Use `await` on `(agent/result-spin handle)` inside `spin`. This is a passive
-observer: several branches may await one Run, and cancelling one observation
-does not cancel the shared work. Use `(agent/owned-result-spin handle)` for a
-race arm whose loss should cancel the hired Run. The opaque handle does not
+Use `await` on `(agent/result handle)` inside a task (or `@` at the top level).
+This is a passive observer: several branches may await one Run, and cancelling
+one observation does not cancel the shared work. `(agent/owned-result handle)`
+owns the Run: when it ends without the result, the Run is cancelled.
+`(agent/race-runs a b …)` returns the first result and cancels the other Runs
+(`spindel.comb/race` never cancels a task passed in). `task` is one-shot work;
+`spin` is a cached computation that may re-run, so keep side effects in tasks. The opaque handle does not
 pretend to implement Spindel's graph protocol; the explicit distinction keeps
 ownership and dependency tracking visible in the owning fork. Dereference is
 available at a REPL or test boundary, but workflow code should stay
@@ -151,8 +154,9 @@ The handle supports:
 
 ```clojure
 (agent/run-id handle)        ; durable UUID
-(agent/result-spin handle)   ; passive observer Spin; safe to share
-(agent/owned-result-spin handle) ; owning race arm; losing cancels the Run
+(agent/result handle)        ; passive result deferred; safe to share
+(agent/owned-result handle)  ; owning task; ending without the result cancels the Run
+(agent/race-runs a b)        ; first result; the other Runs are cancelled
 (agent/observe handle)       ; durable Run projection
 (agent/cancel! handle)       ; targeted cooperative cancellation
 ```
@@ -175,7 +179,7 @@ ordinary immutable program data:
               :timeout-ms 10000}}))
 
 (def work (agent/hire! team :driver {:task {:claim 42} :settlement :discard}))
-@(agent/result-spin work)
+@(agent/result work)
 ```
 
 The entrypoint receives the task followed by the optional argument vector's
@@ -229,7 +233,7 @@ the same Run boundary:
                        :max-model-steps 32
                        :budget-dollars 0.50}})
       work (agent/hire! team :analyst {:task "Test the strongest contrary case"})]
-  @(spin (await (agent/result-spin work))))
+  @(agent/result work))
 ```
 
 Every hire opens a cheap isolated Run world. The orchestration graph, trigger,
@@ -291,7 +295,7 @@ authority:
                          {:task "Inspect the evidence"
                           :resources {"microUSD" 250000}})]
   {:remaining (agent/balance)
-   :result (await (agent/result-spin child))})
+   :result (await (agent/result child))})
 ```
 
 Coordinates are extensible strings; `"microUSD"` is merely the first installed
@@ -413,7 +417,7 @@ Room, or supplies a Run UUID to inspect exactly that subtree.
 
 ```clojure
 (let [child (agent/hire! team :analyst {:task :renewal-risk})
-      _     (await (agent/result-spin child))
+      _     (await (agent/result child))
       view  (agent/inspect)]
   {:actors   (mapv :run/actor (:observation/runs view))
    :frontier (:observation/frontier view)
@@ -795,9 +799,12 @@ execution contexts and exposes only portable results, weights, statistics, and
 world descriptors. `infer/predict` likewise receives values rather than native
 contexts. For example:
 
+A model is a function of no arguments returning a task (each particle calls it
+in its own world; `sample`/`observe` need a task body):
+
 ```clojure
-(spin
-  (let [posterior (await (infer/smc-infer (scenario-model) 64 {:world-policy :fork}))]
+(task
+  (let [posterior (await (infer/smc-infer scenario-model 64 {:world-policy :fork}))]
     {:values  (infer/values posterior)
      :weights (infer/log-weights posterior)
      :ess     (infer/ess posterior)
