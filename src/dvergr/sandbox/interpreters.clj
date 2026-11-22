@@ -43,6 +43,12 @@
   (when (and key w)
     (first (get-in @registry [key (world-key w)]))))
 
+(defn in-world
+  "The interpreters registered for exactly world `w` (any lineage)."
+  [w]
+  (let [wk (world-key w)]
+    (vec (keep #(first (get % wk)) (vals @registry)))))
+
 (defn world-of
   "The world `interpreter` is registered in, else nil."
   [interpreter]

@@ -1962,17 +1962,18 @@
 
 (defn- clone-participants!
   "Join `child` with a clone of each of `parent`'s participants that has a
-   factory. A participant with an SCI working context is not cloned into a
-   `:ctx` fork until port step 6 forks interpreters (`sci?`)."
+   factory. In a `:ctx` fork (`sci?`) a participant with an SCI working
+   context gets its working context projected into the child first
+   (`room-context/fork-ctx!`), onto the interpreter forked for it at the
+   fork's construction (`room-context/fork-interpreters!`)."
   [parent child sci?]
-  (let [working? (when sci? (requiring-resolve 'dvergr.agent.room-context/working-context?))]
+  (let [working? (when sci? (requiring-resolve 'dvergr.agent.room-context/working-context?))
+        fork-ctx! (when sci? (requiring-resolve 'dvergr.agent.room-context/fork-ctx!))]
     (doseq [[id p] @(:participants parent)]
       (when-let [fac (:factory p)]
-        (if (and working? (working? parent id))
-          (tel/log! {:level :info :id ::sci-participant-not-cloned
-                     :data {:room (:id child) :participant id}}
-                    "A participant with an SCI working context is not cloned into a :ctx fork (port step 6)")
-          (join child (fac (:ctx child))))))))
+        (when (and working? (working? parent id))
+          (fork-ctx! parent child id))
+        (join child (fac (:ctx child)))))))
 
 (defn- ctx-fork-room!
   "A `:ctx` fork of `room` (spec F1, note §3.1):
@@ -2011,6 +2012,13 @@
            (log room)])
         child (rctx/stamp-fork! (:world fork))]
     (try
+      ;; the SCI participants' heaps fork with the world (port step 6d, D6 (a)),
+      ;; as close to the world fork as construction allows: D9 window, see
+      ;; `room-context/fork-interpreters!`
+      ;; (only for a conversational fork: a Run world gets interpreters of
+      ;; its own and is an SCI boundary, Q-6c-1)
+      (when clone-participants?
+        ((requiring-resolve 'dvergr.agent.room-context/fork-interpreters!) room child))
       (let [conv-id (conversation-id room)
             origin-slug (or (:origin-slug @(:meta room)) (:slug room))
             ;; the fork's messages persist under the conversation of the fork

@@ -42,10 +42,31 @@
 
 (defn working-context?
   "Whether `agent-id` has an SCI working context in `room`: an SCI
-   participant, which a `:ctx` fork does not clone until port step 6 forks
-   interpreters."
+   participant, which a `:ctx` fork projects (`fork-ctx!`) into the
+   interpreter `fork-interpreters!` forked for it."
   [room agent-id]
   (contains? @room-agent-ctxs [(:id room) agent-id]))
+
+(defn fork-interpreters!
+  "The `:ctx` fork step for SCI participants (port step 6d, D6 (a)): for
+   each working context of `parent-room`, register an `sci/fork` of its
+   interpreter for `child-world`, so the child's agent code (and the parent
+   tasks the child inherited, R4) runs against a heap of its own that starts
+   as the parent's and then diverges (R1). The child's interpreters retire
+   with the child world (discard and merge release it); the parent's stay
+   (D-6d-3). Returns the forked agent ids.
+
+   D9 (accepted for 6d): the world forked first (`systems/fork!`); between
+   that and this copy, a parent task's SCI slice can still write the heap,
+   so the child's heap can be ahead of its world (never behind). The engine
+   fork hook (`:on-fork`) would run this copy inside the fork item."
+  [parent-room child-world]
+  (vec (for [[[room-id agent-id] {:keys [chat-ctx]}] @room-agent-ctxs
+             :when (= room-id (:id parent-room))
+             :let [interpreter (chat-ctx/sci-context-in chat-ctx (:ctx parent-room))]
+             :when interpreter]
+         (do (interpreters/register! (sci/fork interpreter) child-world)
+             agent-id))))
 
 (defn room-system-id
   "The system-db room UUID for `room`, or — for a FORK — its nearest provisioned
@@ -608,8 +629,8 @@
                                 {:type ::incomplete-projection :room-id (:id child-room)
                                  :agent-id agent-id})))
               (:chat-ctx entry))
-            ;; the child world's own interpreter: none until port step 6d
-            ;; forks interpreters at `:ctx` fork construction
+            ;; the child world's own interpreter (`fork-interpreters!` at
+            ;; `:ctx` fork construction)
             (when (chat-ctx/sci-context-in chat-ctx (:ctx child-room))
               (let [room-uuid (binding [v2/*world* (:ctx child-room)]
                                 (room-system-id child-room))

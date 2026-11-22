@@ -2,7 +2,6 @@
   "Tests for dvergr.discourse.llm — the LLM-backed participant constructor.
    Uses a mock run-turn-fn to simulate LLM responses; no real API calls."
   (:require [clojure.test :refer [deftest is testing]]
-            [org.replikativ.spindel.engine.core :as ec]
             [org.replikativ.spindel.v2.core :as v2]
             [dvergr.discourse :as d]
             [dvergr.discourse.attention :as attention]
@@ -21,7 +20,7 @@
             [dvergr.room.store :as store]
             [dvergr.room.store.memory :as memory]
             [datahike.api :as dh]
-            [org.replikativ.spindel.engine.component :as component]))
+            [dvergr.sandbox.interpreters :as interpreters]))
 
 ;; ============================================================================
 ;; Mock turn-fn — scripts the LLM responses
@@ -157,14 +156,12 @@
                    {:id :researcher
                     :spec {:provider :mock :model "mock"}
                     :run-turn-fn (make-mock-turn-fn (atom []))})))
-        (is (empty? (binding [v2/*world* (:ctx parent)]
-                      (component/registered)))
+        (is (empty? (interpreters/in-world (:ctx parent)))
             "a joined room participant does not eagerly allocate a room-less fallback")
         (let [working (room-context/ensure-ctx!
                        parent :researcher {:budget-dollars 1.0})
               parent-sci (cc/sci-context-in working (:ctx parent))]
-          (is (= 1 (count (binding [v2/*world* (:ctx parent)]
-                            (component/registered)))))
+          (is (= 1 (count (interpreters/in-world (:ctx parent)))))
           (is (= [:parent]
                  (:value (sandbox/eval-code
                           parent-sci
@@ -196,8 +193,7 @@
               (is (identical? (:ctx fork) (:spindel-ctx child-working)))
               (is (not (identical? (:db-conn working) (:db-conn child-working)))
                   "child persistence never retains the raw parent connection")
-              (is (= 1 (count (binding [v2/*world* (:ctx fork)]
-                                (component/registered))))
+              (is (= 1 (count (interpreters/in-world (:ctx fork))))
                   "the participant factory did not allocate a second interpreter")
               (is (= (:id parent)
                      (:value (sandbox/eval-code
@@ -293,10 +289,10 @@
                 (room-context/drop-ctx! (:id fork) :researcher)
                 (is (not (dh/database-exists? physical-config))
                     "dropping a world deletes its process-global scratch database"))
-              (is (thrown-with-msg?
-                   clojure.lang.ExceptionInfo
-                   #"not available"
-                   (cc/sci-context-in child-working (:ctx fork)))))))
+              ;; the child's interpreter is released with its working context
+              ;; (engine v2: the registry has no entry, no exception)
+              (is (nil? (cc/sci-context-in child-working (:ctx fork))))
+              (is (some? (cc/sci-context-in working (:ctx parent))) "the parent's stays"))))
         (finally
           (when-let [fork @fork*]
             (d/discard fork))
@@ -1447,7 +1443,7 @@
         calls (atom [])
         turn-fn (fn [chat-ctx opts]
                   (swap! calls conj
-                         {:ctx ec/*execution-context*
+                         {:ctx (v2/current-world)
                           :provider (:provider opts)
                           :model (:model opts)
                           :model-policy (get-in opts [:tool-ctx :model-policy])})
