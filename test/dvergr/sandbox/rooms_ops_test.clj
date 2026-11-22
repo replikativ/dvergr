@@ -3,7 +3,6 @@
    step 6c): `dvergr.room/fork!` policy until 6d, `dvergr.mail` resolution."
   (:require [clojure.test :refer [deftest is testing]]
             [datahike.api :as dh]
-            [dvergr.agent.room-context]
             [dvergr.discourse :as d]
             [dvergr.room.store.memory :as memory]
             [dvergr.runtime.ctx :as rctx]
@@ -42,15 +41,8 @@
                                      "@(task (dvergr.room/fork! " (pr-str (:id parent)) " {:isolation :none}))"))))))
       (finally (d/close-room! parent)))))
 
-(deftest an-isolated-fork-of-a-room-with-sci-participants-waits-for-6d
-  (let [parent (room "rooms-ops-sci")
-        i (sandbox-of parent)]
-    (try
-      (with-redefs [dvergr.agent.room-context/working-context? (fn [_ _] true)]
-        (swap! (:participants parent) assoc :agent {:id :agent})
-        (is (re-find #"port step 6d" (str (ev i (str "(dvergr.room/fork! " (pr-str (:id parent)) ")")))))
-        (swap! (:participants parent) dissoc :agent))
-      (finally (d/close-room! parent)))))
+;; (6c refused an isolated fork of a room with SCI participants until 6d:
+;; dvergr.agent.ctx-fork-sci-test covers the fork now)
 
 (deftest the-mailbox-resolves-where-the-sandbox-acts
   (let [parent (room "rooms-ops-mail")

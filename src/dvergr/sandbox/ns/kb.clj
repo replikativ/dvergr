@@ -284,25 +284,17 @@
         ;; the documented fork→work→merge!/discard! loop needs. `fork-room`'s
         ;; own default (`:none`, shared ctx) is for message-only probes; an
         ;; agent can still ask for it explicitly — explicit opts win.
-        ;; A `:ctx` fork with a participant that has an SCI working context
-        ;; comes with port step 6d (its interpreter is not forked yet: the
-        ;; participant would be missing from the fork): refused until then.
-        sci-participants? (fn [room]
-                            (let [working? (requiring-resolve 'dvergr.agent.room-context/working-context?)]
-                              (some #(working? room %) (keys @(:participants room)))))
         fork-fn     (fn fork-fn
                       ([ref] (fork-fn ref {}))
                       ([ref opts]
                        (host/refuse-in-body! "dvergr.room/fork!" {})
                        (binding [v2/*world* (selected-ctx)]
                          (when-let [room (resolve-room ref)]
-                           (let [opts (merge {:isolation :ctx} opts)]
-                             (when (and (= :ctx (:isolation opts)) (sci-participants? room))
-                               (throw (ex-info (str "An isolated (:ctx) fork of a room with SCI participants "
-                                                    "is not available yet (port step 6d); fork with {:isolation :none}")
-                                               {:type ::forks-with-sci-in-6d :room-id (:id room)})))
-                             (binding [v2/*world* (:ctx room)]
-                               (view (fork-room* room opts))))))))
+                           ;; an isolated fork forks the SCI participants'
+                           ;; heaps too (port step 6d), also when the agent
+                           ;; forks its own room from its evaluation
+                           (binding [v2/*world* (:ctx room)]
+                             (view (fork-room* room (merge {:isolation :ctx} opts))))))))
         merge-fn    (fn [parent-ref fork-ref]
                       (host/refuse-in-body! "dvergr.room/merge!" {})
                       (let [[parent fork] (binding [v2/*world* (selected-ctx)]
