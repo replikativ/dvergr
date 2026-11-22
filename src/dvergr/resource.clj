@@ -228,39 +228,64 @@
   (nth wallet-locks (mod (hash wallet) (count wallet-locks))))
 
 (defonce ^:private ledger-rooms
-  ;; room id -> the control Room whose ledger holds the wallets a ledger
-  ;; authority opened: a world records only its Room's id, since a Room
-  ;; (store, connection) cannot live in forked state. An entry lives while
-  ;; its Room is registered (`drop-ledger-room!`): a Room leaves the
-  ;; registry only after its close joined its world and Runs and its end
-  ;; settled its forks (their wallets returned), so nothing it funded spends
-  ;; or returns afterwards. Holding it longer kept every closed Room — its
-  ;; world, bus log and stores, and so every weak-keyed table of that world
-  ;; — reachable for the life of the process.
+  ;; room id -> {:room :forks}: the control Room whose ledger holds the
+  ;; wallets a ledger authority opened (a world records only its Room's id,
+  ;; since a Room (store, connection) cannot live in forked state), and the
+  ;; forks granted a wallet from it whose remainder has not returned yet.
+  ;; An entry lives while its Room is registered or one of those wallets is
+  ;; open: the layer discards a closed room's forks when its world ends,
+  ;; after the room left the registry, and their wallets return to this
+  ;; ledger then. Runs spend from it only while admitted, and a room's close
+  ;; joins them before it unregisters. Holding an entry longer kept every
+  ;; closed Room — its world, bus log and stores, and so every weak-keyed
+  ;; table of that world — reachable for the life of the process.
   (atom {}))
 
 (defn ledger-room
   "The control Room registered for ledger room id `room-id`
-   (`register-ledger-room!`), or nil once that Room left the registry."
+   (`register-ledger-room!`), or nil once that Room left the registry and
+   every wallet granted from it returned."
   [room-id]
-  (get @ledger-rooms room-id))
+  (:room (get @ledger-rooms room-id)))
+
+(defn- retired? [{:keys [room forks]}]
+  (and (empty? forks) (not (identical? room (rreg/lookup (:id room))))))
 
 (defn register-ledger-room!
   "Make `room`'s ledger reachable from the wallets of worlds its authority
-   funds (`dvergr.resource.authority/authority` calls it), until `room`
-   leaves the room registry."
+   funds (`dvergr.resource.authority/authority` calls it), while `room` is
+   registered."
   [room]
-  (swap! ledger-rooms assoc (:id room) room)
+  (swap! ledger-rooms update (:id room) #(assoc % :room room :forks (:forks % #{})))
   room)
+
+(defn grant-from-ledger-room!
+  "`register-ledger-room!`, and keep `room`'s ledger reachable until the
+   wallet of fork `fork-id`, granted from it, has returned
+   (`wallet-returned!`): also after `room` left the registry."
+  [room fork-id]
+  (swap! ledger-rooms update (:id room) #(-> % (assoc :room room) (update :forks (fnil conj #{}) fork-id)))
+  room)
+
+(defn wallet-returned!
+  "The wallet of fork `fork-id`, granted from ledger room `room-id`, has
+   returned: the ledger stays reachable for it no longer."
+  [room-id fork-id]
+  (swap! ledger-rooms (fn [m]
+                        (if-let [e (get m room-id)]
+                          (let [e (update e :forks disj fork-id)]
+                            (if (retired? e) (dissoc m room-id) (assoc m room-id e)))
+                          m)))
+  nil)
 
 (defn- drop-ledger-room!
   "The registry dropped room `room-id`: its ledger entry goes too, unless it
-   is the incarnation registered under the id since."
+   is the incarnation registered under the id since or a wallet granted from
+   it has not returned."
   [room-id]
   (swap! ledger-rooms (fn [m]
-                        (let [r (get m room-id)]
-                          (cond-> m
-                            (and r (not (identical? r (rreg/lookup room-id)))) (dissoc room-id))))))
+                        (let [e (get m room-id)]
+                          (cond-> m (and e (retired? e)) (dissoc room-id))))))
 
 (rreg/add-unregister-hook! ::ledger-rooms drop-ledger-room!)
 
@@ -294,7 +319,7 @@
                   (contains? #{:pending :refused} (:funding state)))
           (throw (ex-info "World has no owned spending authority"
                           {:type ::unfunded-world :world-id (some-> w v2/world-id)})))
-        (let [room (or (get @ledger-rooms (:room-id state))
+        (let [room (or (ledger-room (:room-id state))
                        (when (= (:room-id state) (get-in bound [:room :id])) (:room bound)))]
           (when-not room
             (throw (ex-info "World's resource ledger is unavailable"

@@ -105,7 +105,7 @@
         account (kontor/account-ref wid)
         wallet {:kind :world :fork-id fork-id :world-id (v2/world-id child) :room-id (:id ledger-room)
                 :wallet wid :account account :from source}]
-    (resource/register-ledger-room! ledger-room)
+    (resource/grant-from-ledger-room! ledger-room fork-id)
     (sdb/write-fork-row! fork-id {:wallet (assoc wallet :funding :pending)})
     (store/-open-resource-wallet! (ledger-store ledger-room)
                                   {:id wid :purpose :world :name (str "fork " fork-id)})
@@ -127,11 +127,13 @@
     (let [room (or (rreg/lookup room-id) (resource/ledger-room room-id)
                    (throw (ex-info "The fork's ledger Room is not registered"
                                    {:type ::no-ledger :room-id room-id :fork/id fork-id})))]
-      (when-let [left (remaining room account)]
-        (store/-transfer-resources! (ledger-store room)
-                                    {:id (return-transfer-id fork-id) :kind :return
-                                     :source account :destination from :resources left
-                                     :effective-date (java.util.Date.)})
+      (let [left (remaining room account)]
+        (when left
+          (store/-transfer-resources! (ledger-store room)
+                                      {:id (return-transfer-id fork-id) :kind :return
+                                       :source account :destination from :resources left
+                                       :effective-date (java.util.Date.)}))
+        (resource/wallet-returned! room-id fork-id)
         left))))
 
 ;; ---------------------------------------------------------------------------
