@@ -9,6 +9,7 @@
             [dvergr.agent.workflow :as workflow]
             [dvergr.agent.world :as world]
             [dvergr.discourse :as d]
+            [dvergr.ops :as ops]
             [dvergr.resource :as resource]
             [dvergr.retention-support :as rs]
             [dvergr.room.store.memory :as memory]
@@ -93,3 +94,24 @@
     (deliver release true)
     (is (= [:first :second] [(deref first-holder 5000 nil) (deref second-holder 5000 nil)]))
     (is (not (contains? (:search-locks (search-tables)) id)))))
+
+;; ---------------------------------------------------------------------------
+;; Wallet locks and benchmark plans
+
+(deftest wallet-locks-do-not-grow-with-wallets
+  ;; resource/wallet-locks made a monitor for every wallet ever charged
+  (let [wallet (random-uuid)
+        lock (#'resource/wallet-lock wallet)]
+    (dotimes [_ 1000] (#'resource/wallet-lock (random-uuid)))
+    (is (identical? lock (#'resource/wallet-lock wallet)) "one wallet, one lock")
+    (is (= 256 (count @#'resource/wallet-locks)) "resource/wallet-locks grows with the wallets charged")))
+
+(deftest benchmark-plans-are-kept-for-the-latest-jobs
+  ;; ops/job-experiments and job-cells kept every benchmark job's plan
+  (let [cap @#'ops/job-plan-cap
+        ids (repeatedly (+ cap 10) random-uuid)]
+    (doseq [id ids] (#'ops/remember-job-plan! id {:experiment id :cells 1}))
+    (is (= cap (count (:plans @@#'ops/job-plans))) "ops/job-plans grows with the jobs started")
+    (is (= cap (count (:order @@#'ops/job-plans))))
+    (is (nil? (#'ops/job-plan (first ids))) "the oldest plan left")
+    (is (= {:experiment (last ids) :cells 1} (#'ops/job-plan (last ids))) "the latest stays")))
