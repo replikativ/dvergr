@@ -217,15 +217,15 @@
   [room run-id]
   (get (run-balance room run-id) microdollars 0M))
 
-(defonce ^:private wallet-locks
-  ;; wallet uuid -> monitor: a capped debit reads what is left and then
-  ;; transfers, so charges to one wallet (parallel observations sharing the
-  ;; Room's or a parent's) are serialized within the process
-  (atom {}))
+(def ^:private wallet-locks
+  ;; a capped debit reads what is left and then transfers, so charges to one
+  ;; wallet (parallel observations sharing the Room's or a parent's) are
+  ;; serialized within the process: by a lock striped by wallet, a fixed
+  ;; set with nothing to reclaim (no charge takes a second wallet's lock)
+  (vec (repeatedly 256 #(Object.))))
 
 (defn- wallet-lock [wallet]
-  (or (get @wallet-locks wallet)
-      (get (swap! wallet-locks #(if (contains? % wallet) % (assoc % wallet (Object.)))) wallet)))
+  (nth wallet-locks (mod (hash wallet) (count wallet-locks))))
 
 (defonce ^:private ledger-rooms
   ;; room id -> the control Room whose ledger holds the wallets a ledger
