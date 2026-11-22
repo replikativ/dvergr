@@ -20,10 +20,9 @@
             [dvergr.sandbox.ns.room :as room-ns]
             [dvergr.system.db :as sdb]
             [dvergr.system.rooms :as srooms]
-            [org.replikativ.spindel.core :as sp]
-            [org.replikativ.spindel.engine.context :as context]
-            [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.work :as native-work]))
+            [dvergr.runtime.ctx :as rctx]
+            [org.replikativ.spindel.v2.core :as v2]
+            [sci.core :as sci]))
 
 (defn- wait-until [pred timeout-ms]
   (let [deadline (+ (System/nanoTime) (* timeout-ms 1000000))]
@@ -34,7 +33,7 @@
         :else false))))
 
 (deftest immutable-rosters-launch-composable-room-runs-from-sci
-  (let [room    (d/make-room {:id :sci-agent-programming
+  (let [room    (d/make-room {:id :sci-agent-programming :ctx (rctx/world)
                               :store (memory/make)})
         sci-ctx (sandbox/fork-for-session (:ctx room))]
     (try
@@ -52,7 +51,7 @@
           (is (re-find #"result-spin" guide))
           (is (re-find #"owned-result-spin" guide))
           (is (re-find #"content-addressed EnvironmentDef" guide))
-          (is (re-find #"comb/race" guide))
+          (is (re-find #"race-runs" guide))
           (is (re-find #"await" guide)))
         (let [result
               (sandbox/eval-code
@@ -87,14 +86,14 @@
                              [:value :experiment-ref :experiment/content-id])))
           (is (= 2 (get-in result [:value :repetitions]))))
         (let [guide (sandbox/ns-doc-md sci-ctx 'spindel.comb)]
-          (is (re-find #"cancel losing branches" guide))
-          (is (re-find #"owned-result-spin" guide)))
+          (is (re-find #"never cancels a task passed in" guide))
+          (is (re-find #"race-runs" guide)))
         (let [guide (sandbox/ns-doc-md sci-ctx 'spindel.work)]
-          (is (re-find #"switch-to-latest" guide))
+          (is (re-find #"(?i)switch-to-latest" guide))
           (is (re-find #"parallel" guide))
           (is (re-find #"completion" guide))))
       (let [result
-            (binding [ec/*execution-context* (:ctx room)]
+            (binding [v2/*world* (:ctx room)]
               (sandbox/eval-code
                sci-ctx
                (str
@@ -131,7 +130,7 @@
         (d/close-room! room)))))
 
 (deftest sci-can-author-particles-and-an-independent-verifier
-  (let [room      (d/make-room {:id :sci-self-programming-eval
+  (let [room      (d/make-room {:id :sci-self-programming-eval :ctx (rctx/world)
                                 :store (memory/make)})
         sci-ctx   (sandbox/fork-for-session (:ctx room))
         parent-id (:run/id (run/start! room :orchestrator (random-uuid) nil))]
@@ -142,7 +141,7 @@
         :parent-run parent-id})
       (data-ns/add-spindel-extras-ns! sci-ctx (:ctx room))
       (let [result
-            (binding [ec/*execution-context* (:ctx room)]
+            (binding [v2/*world* (:ctx room)]
               (sandbox/eval-code
                sci-ctx
                (str
@@ -195,7 +194,7 @@
         (d/close-room! room)))))
 
 (deftest room-sci-programs-serial-work-without-an-llm
-  (let [room    (d/make-room {:id :sci-structured-work
+  (let [room    (d/make-room {:id :sci-structured-work :ctx (rctx/world)
                               :store (memory/make)})
         sci-ctx (sandbox/fork-for-session (:ctx room))]
     (try
@@ -203,7 +202,7 @@
                                       {:room-id (:id room)
                                        :room-incarnation (:incarnation room)})
       (let [result
-            (binding [ec/*execution-context* (:ctx room)]
+            (binding [v2/*world* (:ctx room)]
               (sandbox/eval-code
                sci-ctx
                (str
@@ -234,25 +233,28 @@
         (d/close-room! room)))))
 
 (deftest fork-discard-cancels-and-joins-room-owned-sci-work
-  (let [parent  (d/make-room {:id :sci-work-parent
+  (let [parent  (d/make-room {:id :sci-work-parent :ctx (rctx/world)
                               :store (memory/make)})
-        fork    (binding [ec/*execution-context* (:ctx parent)]
+        fork    (binding [v2/*world* (:ctx parent)]
                   (d/fork-room parent {:isolation :ctx}))
-        sci-ctx (sandbox/fork-for-session (:ctx fork))]
+        sci-ctx (sandbox/fork-for-session (:ctx fork))
+        cleanup (promise)]
     (try
       (data-ns/add-spindel-extras-ns! sci-ctx (:ctx fork)
                                       {:room-id (:id fork)
                                        :room-incarnation (:incarnation fork)})
+      ;; the interpreter retires with the discarded fork: the finally reports
+      ;; to the host
+      (sci/intern sci-ctx (sci/create-ns 'user nil) 'cleaned! #(deliver cleanup true))
       (let [created
-            (binding [ec/*execution-context* (:ctx fork)]
+            (binding [v2/*world* (:ctx fork)]
               (sandbox/eval-code
                sci-ctx
                (str
                 "(require '[spindel.work :as work] "
                 "         '[sync :as sync] "
                 "         '[org.replikativ.spindel.effects.await :refer [await]]) "
-                "(let [cleanup (atom false) "
-                "      started (sync/deferred) "
+                "(let [started (sync/deferred) "
                 "      never (sync/deferred) "
                 "      c (work/serial "
                 "         (fn [_] "
@@ -260,22 +262,22 @@
                 "             (try "
                 "               (sync/deliver! started true) "
                 "               (await never) "
-                "               (finally (reset! cleanup true))))))] "
+                "               (finally (cleaned!))))))] "
                 "  (work/submit! c :job) "
-                "  {:cleanup cleanup :started started :controller c})")))]
+                "  {:started started :controller c})")))]
         (is (:success created) (pr-str (:error created)))
-        (let [{:keys [cleanup started controller]} (:value created)]
-          (binding [ec/*execution-context* (:ctx fork)]
-            (is (true? @(sp/spin (sp/await started)))))
+        (let [{:keys [started controller]} (:value created)]
+          (binding [v2/*world* (:ctx fork)]
+            (is (true? (v2/value started 5000 nil))))
           (d/discard fork)
-          (is (true? @cleanup) "task finally runs before the fork substrate is discarded")
-          (binding [ec/*execution-context* (:ctx fork)]
+          (is (true? (deref cleanup 0 false)) "task finally runs before the fork substrate is discarded")
+          (binding [v2/*world* (:ctx fork)]
             (is (true? (:terminal? (sandbox-work/snapshot controller)))))))
       (finally
         (d/close-room! parent)))))
 
 (deftest room-sci-work-admission-enforces-resource-ceilings
-  (let [room    (d/make-room {:id :sci-work-ceilings
+  (let [room    (d/make-room {:id :sci-work-ceilings :ctx (rctx/world)
                               :store (memory/make)})
         sci-ctx (sandbox/fork-for-session (:ctx room))]
     (try
@@ -289,7 +291,7 @@
                   :ingress-capacity 4
                   :event-taps 1}})
       (let [result
-            (binding [ec/*execution-context* (:ctx room)]
+            (binding [v2/*world* (:ctx room)]
               (sandbox/eval-code
                sci-ctx
                (str
@@ -299,61 +301,55 @@
                 "           :not-rejected "
                 "           (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))) "
                 "      c (work/serial (fn [x] (work/task x))) "
-                "      tap (work/events c) "
-                "      second-tap "
+                "      taps "
                 "      (try (work/events c) :not-rejected "
                 "           (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))) "
                 "      second-controller "
                 "      (try (work/serial (fn [x] (work/task x))) :not-rejected "
                 "           (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))] "
-                "  (work/untap! c tap) "
                 "  (work/close! c) "
-                "  {:too-wide too-wide :second-tap second-tap "
+                "  {:too-wide too-wide :taps taps "
                 "   :second-controller second-controller})")))]
         (is (:success result) (pr-str (:error result)))
-        (is (every? #(= :dvergr.sandbox.work/ceiling-exceeded %)
-                    (vals (:value result)))))
+        ;; event taps are not ported to engine v2 (W3)
+        (is (= {:too-wide :dvergr.sandbox.work/ceiling-exceeded
+                :taps :dvergr.sandbox.work/not-ported
+                :second-controller :dvergr.sandbox.work/ceiling-exceeded}
+               (:value result))))
       (finally
         (d/close-room! room)))))
 
 (deftest room-work-registration-preserves-ownership-and-rejects-stale-incarnations
-  (let [room (d/make-room {:id :sci-work-incarnation
+  (let [room (d/make-room {:id :sci-work-incarnation :ctx (rctx/world)
                            :store (memory/make)})
-        other-ctx (context/create-execution-context)
-        other-room (d/make-room {:id :sci-work-incarnation
-                                 :ctx other-ctx
-                                 :store (memory/make)})
         controller (sandbox-work/create!
                     (:id room) (:incarnation room) (:ctx room) {:controllers 1}
-                    :serial {} (fn [value] (sp/spin value)))]
+                    :serial {} (fn [value] value))]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
+      (binding [v2/*world* (:ctx room)]
         (room-registry/register! room))
       (is (thrown-with-msg?
            clojure.lang.ExceptionInfo #"controller limit"
            (sandbox-work/create! (:id room) (:incarnation room) (:ctx room) {:controllers 1}
-                                 :serial {} (fn [value] (sp/spin value))))
+                                 :serial {} (fn [value] value)))
           "an idempotent registry refresh does not forget live controllers")
       (is (thrown-with-msg?
            clojure.lang.ExceptionInfo #"another live incarnation"
-           (binding [ec/*execution-context* (:ctx room)]
+           (binding [v2/*world* (:ctx room)]
              (room-registry/register! (assoc room :incarnation (random-uuid))))))
       (is (identical? room
-                      (binding [ec/*execution-context* (:ctx room)]
+                      (binding [v2/*world* (:ctx room)]
                         (room-registry/lookup (:id room))))
           "a rejected replacement leaves the registered Room untouched")
-      (is (identical? other-room
-                      (binding [ec/*execution-context* other-ctx]
-                        (room-registry/lookup (:id other-room))))
-          "equal Room ids in independent root registries do not share lifecycle state")
+      ;; (equal Room ids in independent root registries: the registry is
+      ;; one process registry on engine v2, so there are none)
       (finally
-        (binding [ec/*execution-context* (:ctx room)]
+        (binding [v2/*world* (:ctx room)]
           (sandbox-work/close! controller))
-        (d/close-room! room)
-        (d/close-room! other-room)))))
+        (d/close-room! room)))))
 
 (deftest registry-reservation-does-not-hold-global-lock-while-draining
-  (let [room (d/make-room {:id :registry-drain-target
+  (let [room (d/make-room {:id :registry-drain-target :ctx (rctx/world)
                            :store (memory/make)})
         entered (promise)
         release (promise)]
@@ -364,7 +360,7 @@
          (deliver entered true)
          @release)))
     (let [unregister (future
-                       (binding [ec/*execution-context* (:ctx room)]
+                       (binding [v2/*world* (:ctx room)]
                          (room-registry/unregister! (:id room))))]
       (is (= true (deref entered 2000 ::timeout)))
       (let [other-future
@@ -383,11 +379,11 @@
               (d/close-room! other))))))))
 
 (deftest sci-room-deletion-uses-lifecycle-aware-supervisor-path
-  (let [parent (d/make-room {:id :sci-delete-parent
+  (let [parent (d/make-room {:id :sci-delete-parent :ctx (rctx/world)
                              :store (memory/make)})
-        child (binding [ec/*execution-context* (:ctx parent)]
+        child (binding [v2/*world* (:ctx parent)]
                 (d/fork-room parent {:isolation :ctx}))
-        shared-child (binding [ec/*execution-context* (:ctx parent)]
+        shared-child (binding [v2/*world* (:ctx parent)]
                        (d/fork-room parent {:isolation :none}))
         deleted (atom nil)]
     (try
@@ -410,25 +406,22 @@
         (d/close-room! parent)))))
 
 (deftest room-work-teardown-broadcasts-before-joining
-  (let [room (d/make-room {:id :sci-work-broadcast
+  (let [room (d/make-room {:id :sci-work-broadcast :ctx (rctx/world)
                            :store (memory/make)})
         controllers (vec
                      (repeatedly
                       2
                       #(sandbox-work/create!
                         (:id room) (:incarnation room) (:ctx room) nil :serial {}
-                        (fn [value] (sp/spin value)))))
+                        (fn [value] value))))
         cancellations (atom 0)]
     (try
       (is (thrown-with-msg?
            clojure.lang.ExceptionInfo #"failed waiting"
-           (with-redefs [native-work/cancel!
+           (with-redefs [sandbox-work/cancel!
                          (fn [_]
                            (when (= 1 (swap! cancellations inc))
-                             (throw (ex-info "broken cancel" {}))))
-                         native-work/completion
-                         (fn [_]
-                           (fn [success _failure] (success true)))]
+                             (throw (ex-info "broken cancel" {}))))]
              (sandbox-work/close-room-work! room))))
       (is (= 2 @cancellations)
           "one cancellation failure does not prevent sibling broadcast")
@@ -440,7 +433,7 @@
 
 (deftest room-purge-quiesces-sci-work-before-its-stores-go
   (let [order (atom [])
-        room (d/make-room {:id :sci-work-purge-order
+        room (d/make-room {:id :sci-work-purge-order :ctx (rctx/world)
                            :store (memory/make)})
         close-room! d/close-room!]
     ;; a purge of an archived room that something revived
@@ -463,14 +456,14 @@
         "the stores go only after the runtime quiescence fence")))
 
 (deftest room-sci-race-cancels-and-settles-its-owned-loser
-  (let [room (d/make-room {:id :sci-agent-owned-race
+  (let [room (d/make-room {:id :sci-agent-owned-race :ctx (rctx/world)
                            :store (memory/make)})
         sci-ctx (sandbox/fork-for-session (:ctx room))]
     (try
       (agent-ns/add-programming-ns! sci-ctx (:id room) (:ctx room) nil)
       (data-ns/add-spindel-extras-ns! sci-ctx (:ctx room))
       (let [result
-            (binding [ec/*execution-context* (:ctx room)]
+            (binding [v2/*world* (:ctx room)]
               (sandbox/eval-code
                sci-ctx
                (str
@@ -483,9 +476,7 @@
                 "               (agent/make-agent {:id :slow :program {:kind :scripted :delay-ms 5000 :reply :slow}})) "
                 "      a (agent/hire! team :fast {:task :solve}) "
                 "      b (agent/hire! team :slow {:task :solve})] "
-                "  @(spin (-> (await (comb/race (agent/owned-result-spin a) "
-                "                                (agent/owned-result-spin b))) "
-                "             :run/value)))")
+                "  (:run/value @(agent/race-runs a b)))")
                :timeout-ms 15000))]
         (is (not= "TimeoutException" (get-in result [:error :type]))
             (pr-str (:error result)))
@@ -499,23 +490,17 @@
         (d/close-room! room)))))
 
 (deftest nested-run-sci-race-cancels-and-settles-its-owned-loser
-  (let [room (d/make-room {:id :nested-sci-agent-owned-race
+  (let [room (d/make-room {:id :nested-sci-agent-owned-race :ctx (rctx/world)
                            :store (memory/make)})
         parent-id (random-uuid)
         trigger (d/message :repl :_runs "coordinate" nil {:role :user})
         run-world (world/open! room parent-id :discard)
         work-room (:work run-world)
-        supervisor (binding [ec/*execution-context* (:ctx room)]
-                     @(sp/spin
-                       (assoc (#'program/make-supervisor (:ctx room) (:ctx work-room))
-                              :run-id parent-id :control-room room)))
         ceiling {:program-kinds #{:echo :scripted}
-                 :parent-run parent-id
-                 :own-child! (fn [admit!]
-                               (#'program/with-owned-child! supervisor admit!))}
+                 :parent-run parent-id}
         sci-ctx (sandbox/fork-for-session (:ctx work-room))]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
+      (binding [v2/*world* (:ctx room)]
         (run/start! room :orchestrator trigger nil
                     {:id parent-id :kind :workflow})
         (d/post! room trigger))
@@ -524,7 +509,7 @@
                                       {:room-id (:id work-room)
                                        :room-incarnation (:incarnation work-room)})
       (let [result
-            (binding [ec/*execution-context* (:ctx work-room)]
+            (binding [v2/*world* (:ctx work-room)]
               (sandbox/eval-code
                sci-ctx
                (str
@@ -537,9 +522,7 @@
                 "               (agent/make-agent {:id :slow :program {:kind :scripted :delay-ms 5000 :reply :slow}})) "
                 "      a (agent/hire! team :fast {:task :solve}) "
                 "      b (agent/hire! team :slow {:task :solve})] "
-                "  @(spin (-> (await (comb/race (agent/owned-result-spin a) "
-                "                                (agent/owned-result-spin b))) "
-                "             :run/value)))")
+                "  (:run/value @(agent/race-runs a b)))")
                :timeout-ms 15000))]
         (is (not= "TimeoutException" (get-in result [:error :type]))
             (pr-str (:error result)))
@@ -563,29 +546,17 @@
           (is (= :cancelled (get-in by-actor [:slow :run/status])))
           (is (= :merged (get-in by-actor [:fast :run/settlement-status])))
           (is (= :discarded (get-in by-actor [:slow :run/settlement-status])))
-          (binding [ec/*execution-context* (:ctx room)]
+          (binding [v2/*world* (:ctx room)]
             (is (nil? (room-registry/lookup
                        (get-in by-actor [:fast :run/world]))))
             (is (nil? (room-registry/lookup
                        (get-in by-actor [:slow :run/world])))))))
       (finally
         (try
-          (binding [ec/*execution-context* (:ctx room)]
-            (#'program/cancel-supervisor! supervisor)
-            ;; This test owns the private supervisor directly rather than via
-            ;; execution-spin, so it must acknowledge that its orchestration
-            ;; body is terminal before cleanup/quiescence becomes eligible.
-            (#'program/mark-cleanup-safe! supervisor)
-            (#'program/seal-supervisor! supervisor)
-            (let [waiter (future (#'program/await-supervisor! supervisor))]
-              (when (= ::cleanup-timeout
-                       (deref waiter 15000 ::cleanup-timeout))
-                (future-cancel waiter)
-                (throw (ex-info "Nested agent supervisor did not quiesce"
-                                {:type ::cleanup-timeout})))))
+          nil
           (finally
             (try
-              (binding [ec/*execution-context* (:ctx room)]
+              (binding [v2/*world* (:ctx room)]
                 (when (some #(= parent-id (:run/id %))
                             (run/active-runs (:id room)))
                   (run/finish! parent-id :cancelled)))
@@ -594,7 +565,7 @@
                 (d/close-room! room)))))))))
 
 (deftest roomless-sci-can-build-rosters-but-cannot-launch-effects
-  (let [ctx     (context/create-execution-context)
+  (let [ctx     (rctx/world)
         sci-ctx (sandbox/fork-for-session ctx)]
     (try
       (agent-ns/add-programming-ns! sci-ctx nil ctx nil)
@@ -616,10 +587,10 @@
         (is (false? (:success effect)))
         (is (re-find #"room-scoped" (get-in effect [:error :message]))))
       (finally
-        (context/stop-context! ctx)))))
+        (v2/release-world! ctx)))))
 
 (deftest delegation-ceiling-allows-pure-children-but-rejects-paid-children
-  (let [room    (d/make-room {:id :sci-agent-delegation-ceiling
+  (let [room    (d/make-room {:id :sci-agent-delegation-ceiling :ctx (rctx/world)
                               :store (memory/make)})
         sci-ctx (sandbox/fork-for-session (:ctx room))]
     (try
@@ -634,14 +605,14 @@
                     "              (agent/make-agent {:id :pure :program {:kind :echo}}) "
                     "              (agent/make-agent {:id :paid :program {:kind :llm} "
                     "                                 :model-policy {:provider :test :model \"stub\"}}))) ")
-            pure (binding [ec/*execution-context* (:ctx room)]
+            pure (binding [v2/*world* (:ctx room)]
                    (sandbox/eval-code
                     sci-ctx
                     (str prefix
-                         "@(spin (-> (await (agent/result-spin "
-                         "                    (agent/hire! team :pure {:task :ok}))) "
-                         "            :run/value))")))
-            paid (binding [ec/*execution-context* (:ctx room)]
+                         ;; hire! starts work: at the top level (Q-6c-6)
+                         "(let [h (agent/hire! team :pure {:task :ok})] "
+                         "  (-> @(agent/result h) :run/value))")))
+            paid (binding [v2/*world* (:ctx room)]
                    (sandbox/eval-code
                     sci-ctx
                     (str prefix
@@ -655,7 +626,7 @@
         (d/close-room! room)))))
 
 (deftest ambient-parent-run-is-the-default-structural-parent
-  (let [room      (d/make-room {:id :sci-agent-ambient-parent
+  (let [room      (d/make-room {:id :sci-agent-ambient-parent :ctx (rctx/world)
                                 :store (memory/make)})
         sci-ctx   (sandbox/fork-for-session (:ctx room))
         parent-id (:run/id (run/start! room :parent (random-uuid) nil))]
@@ -665,7 +636,7 @@
        {:program-kinds #{:echo :scripted}
         :parent-run parent-id})
       (let [result
-            (binding [ec/*execution-context* (:ctx room)]
+            (binding [v2/*world* (:ctx room)]
               (sandbox/eval-code
                sci-ctx
                (str
@@ -688,7 +659,7 @@
         (d/close-room! room)))))
 
 (deftest nested-sci-harness-inspects-only-its-run-tree
-  (let [room       (d/make-room {:id :sci-agent-scoped-inspection
+  (let [room       (d/make-room {:id :sci-agent-scoped-inspection :ctx (rctx/world)
                                  :store (memory/make)})
         sci-ctx    (sandbox/fork-for-session (:ctx room))
         parent-id  (:run/id (run/start! room :orchestrator (random-uuid) nil))
@@ -699,7 +670,7 @@
        {:program-kinds #{:echo :scripted}
         :parent-run parent-id})
       (let [result
-            (binding [ec/*execution-context* (:ctx room)]
+            (binding [v2/*world* (:ctx room)]
               (sandbox/eval-code
                sci-ctx
                (str
@@ -736,13 +707,13 @@
         (d/close-room! room)))))
 
 (deftest sci-inspection-without-an-ambient-run-fails-closed
-  (let [room (d/make-room {:id :sci-agent-unscoped-inspection
+  (let [room (d/make-room {:id :sci-agent-unscoped-inspection :ctx (rctx/world)
                            :store (memory/make)})
         sci-ctx (sandbox/fork-for-session (:ctx room))]
     (try
       (agent-ns/add-programming-ns!
        sci-ctx (:id room) (:ctx room) {:program-kinds #{:echo}})
-      (let [result (binding [ec/*execution-context* (:ctx room)]
+      (let [result (binding [v2/*world* (:ctx room)]
                      (sandbox/eval-code
                       sci-ctx
                       "(require '[dvergr.agent :as agent]) (agent/inspect)"))]
@@ -753,7 +724,7 @@
         (d/close-room! room)))))
 
 (deftest sandbox-cannot-redirect-structural-parent-authority
-  (let [room      (d/make-room {:id :sci-agent-parent-authority
+  (let [room      (d/make-room {:id :sci-agent-parent-authority :ctx (rctx/world)
                                 :store (memory/make)})
         sci-ctx   (sandbox/fork-for-session (:ctx room))
         parent-id (random-uuid)]
@@ -763,7 +734,7 @@
        {:program-kinds #{:echo :scripted}
         :parent-run parent-id})
       (let [result
-            (binding [ec/*execution-context* (:ctx room)]
+            (binding [v2/*world* (:ctx room)]
               (sandbox/eval-code
                sci-ctx
                (str
@@ -782,7 +753,7 @@
         (d/close-room! room)))))
 
 (deftest sandbox-balance-projects-only-the-current-resource-wallet
-  (let [room      (d/make-room {:id :sci-agent-balance
+  (let [room      (d/make-room {:id :sci-agent-balance :ctx (rctx/world)
                                 :store (memory/make)})
         sci-ctx   (sandbox/fork-for-session (:ctx room))
         parent-id (random-uuid)]
@@ -798,7 +769,7 @@
          sci-ctx (:id room) (:ctx room)
          {:program-kinds #{:echo}
           :parent-run parent-id})
-        (let [result (binding [ec/*execution-context* (:ctx room)]
+        (let [result (binding [v2/*world* (:ctx room)]
                        (sandbox/eval-code
                         sci-ctx
                         "(require '[dvergr.agent :as agent]) (agent/balance)"))]
@@ -808,7 +779,7 @@
         (d/close-room! room)))))
 
 (deftest legacy-room-hire-is-not-an-alternate-delegation-path
-  (let [room    (d/make-room {:id :sci-legacy-hire-ceiling
+  (let [room    (d/make-room {:id :sci-legacy-hire-ceiling :ctx (rctx/world)
                               :store (memory/make)})
         sci-ctx (sandbox/fork-for-session (:ctx room))]
     (try
@@ -816,7 +787,7 @@
        sci-ctx nil nil (:id room) (:ctx room)
        {:program-kinds #{:echo :scripted}})
       (let [result
-            (binding [ec/*execution-context* (:ctx room)]
+            (binding [v2/*world* (:ctx room)]
               (sandbox/eval-code
                sci-ctx
                "(require '[dvergr.room :as room]) (room/hire :sci-legacy-hire-ceiling {:goal :forbidden})"))]
@@ -829,7 +800,7 @@
         (d/close-room! room)))))
 
 (deftest nested-sci-cannot-bypass-authority-through-cheap-llm-calls
-  (let [ctx     (context/create-execution-context)
+  (let [ctx     (rctx/world)
         sci-ctx (sandbox/fork-for-session ctx)]
     (try
       (kb-ns/add-llm-ns! sci-ctx {:provider-effects? false})
@@ -840,7 +811,7 @@
           (is (re-find #"provider effects.*delegation ceiling"
                        (get-in result [:error :message])))))
       (finally
-        (context/stop-context! ctx)))))
+        (v2/release-world! ctx)))))
 
 (def ^:private nested-experiment-code
   (str
@@ -865,21 +836,21 @@
   ;; certified with the room's records. Scoring is the host's (the workflow
   ;; completion check); nothing here calls a model.
   (require 'dvergr.agent.workflow)
-  (let [room      (d/make-room {:id :sci-nested-experiment :store (memory/make)})
+  (let [room      (d/make-room {:id :sci-nested-experiment :ctx (rctx/world) :store (memory/make)})
         sci-ctx   (sandbox/fork-for-session (:ctx room))
         parent-id (:run/id (run/start! room :outer (random-uuid) nil))]
     (try
-      (binding [ec/*execution-context* (:ctx room)] (room-registry/register! room))
+      (binding [v2/*world* (:ctx room)] (room-registry/register! room))
       (agent-ns/add-programming-ns!
        sci-ctx (:id room) (:ctx room)
        {:program-kinds #{:echo :scripted}
         :parent-run parent-id})
-      (binding [ec/*execution-context* (:ctx room)]
+      (binding [v2/*world* (:ctx room)]
         (is (:success (sandbox/eval-code sci-ctx nested-experiment-code)))
         (let [result (sandbox/eval-code
                       sci-ctx
                       (str "(let [[team exp] (nested-experiment :echo {:id :workflow/completion :version 1})] "
-                           "  @(spin (await (agent/run-experiment! team exp))))"))
+                           "  @(agent/run-experiment! team exp))"))
               value (:value result)]
           (is (:success result) (pr-str (:error result)))
           (is (= :completed (:status value)) (pr-str value))
@@ -910,12 +881,12 @@
         (d/close-room! room)))))
 
 (deftest sci-splits-a-grant-and-hires-children-by-role
-  (let [room    (d/make-room {:id :sci-agent-roles :store (memory/make)})
+  (let [room    (d/make-room {:id :sci-agent-roles :ctx (rctx/world) :store (memory/make)})
         sci-ctx (sandbox/fork-for-session (:ctx room))]
     (try
       (agent-ns/add-programming-ns! sci-ctx (:id room) (:ctx room) nil)
       (let [result
-            (binding [ec/*execution-context* (:ctx room)]
+            (binding [v2/*world* (:ctx room)]
               (sandbox/eval-code
                sci-ctx
                (str "(require '[dvergr.agent :as agent]) "
@@ -929,7 +900,7 @@
         (is (wait-until #(= :judge (:run/role (run/run room (get-in result [:value :run])))) 5000)
             "the role reaches the durable Run"))
       (testing "a role must be a keyword"
-        (is (not (:success (binding [ec/*execution-context* (:ctx room)]
+        (is (not (:success (binding [v2/*world* (:ctx room)]
                              (sandbox/eval-code
                               sci-ctx
                               (str "(require '[dvergr.agent :as agent]) "
