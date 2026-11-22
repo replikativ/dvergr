@@ -99,7 +99,10 @@
   (true? (v2/await-joined task timeout-ms false)))
 
 (defn joined?
-  "Whether `owner` and everything it ran are joined (a snapshot)."
+  "Whether `owner` and everything it ran are joined (a snapshot, for tests
+   and diagnostics). On a thread in `v2/without-inline-turns` it can answer
+   false for a joined owner (its join registration is queued); lifecycle code
+   uses `close!`'s bounded result instead."
   [{:keys [task]}]
   (true? (v2/await-joined task 0 false)))
 

@@ -1284,11 +1284,12 @@
   nil)
 
 (defn- open-obligations
-  "What `room` still runs (a snapshot): its world or owner when not joined,
-   host operations that have not exited, admitted Runs still live. Empty when
-   everything is joined."
-  [room admitted-runs]
-  (let [scope-open? (cond (:scope room) (not (room-scope/joined? (:scope room)))
+  "What `room` still runs: its world or owner when not joined (`scope-joined?`,
+   the result of the owner's bounded close; a zero-timeout join snapshot races
+   its own registration on a no-inline thread), host operations that have not
+   exited, admitted Runs still live. Empty when everything is joined."
+  [room admitted-runs scope-joined?]
+  (let [scope-open? (cond (:scope room) (not scope-joined?)
                           (world-owner? room) (not (v2/complete? (:ctx room)))
                           :else false)
         leases (preparation/open-leases room)
@@ -1307,10 +1308,10 @@
    and Runs are joined against the same deadline. Returns nil when all is
    joined, else what is still open."
   [room admitted-runs deadline-ns]
-  (let [remaining #(max 0 (quot (- deadline-ns (System/nanoTime)) 1000000))]
-    (cond
-      (:scope room) (room-scope/close! (:scope room) (remaining))
-      (world-owner? room) (v2/await-complete (:ctx room) (remaining) false))
+  (let [remaining #(max 0 (quot (- deadline-ns (System/nanoTime)) 1000000))
+        scope-joined? (cond
+                        (:scope room) (room-scope/close! (:scope room) (remaining))
+                        (world-owner? room) (v2/await-complete (:ctx room) (remaining) false))]
     (preparation/join-room! room (remaining))
     ;; the admitted Runs end once their work joined (R9): wait on the Run
     ;; lifecycle for the last of them, not a poll
@@ -1323,7 +1324,7 @@
                        (deliver ended true))))
         (try (deref ended (remaining) nil)
              (finally (agent-run/unwatch-runs! key)))))
-    (not-empty (open-obligations room admitted-runs))))
+    (not-empty (open-obligations room admitted-runs scope-joined?))))
 
 (defn close-room!
   "Close `room`: everything it ran stops and is joined, then it leaves the
@@ -1881,12 +1882,14 @@
                           :data {:room (:id fork) :run run-id :error (ex-message t)}}))))
       (leave-all! fork)
       (preparation/cancel-room! fork)
-      (when owner (room-scope/close! owner (remaining)))
-      (preparation/join-room! fork (remaining))
-      (let [live (into #{} (map :run/id) (agent-run/active-runs (:id fork)))
+      (let [;; the bounded close's own result: a zero-timeout join snapshot
+            ;; races its registration on a no-inline thread
+            owner-joined? (if owner (room-scope/close! owner (remaining)) true)
+            _ (preparation/join-room! fork (remaining))
+            live (into #{} (map :run/id) (agent-run/active-runs (:id fork)))
             runs (set/intersection (set admitted) live)
             open (cond-> {}
-                   (and owner (not (room-scope/joined? owner))) (assoc :world :runtime-running)
+                   (not owner-joined?) (assoc :world :runtime-running)
                    (seq (preparation/open-leases fork))
                    (assoc :host-operations (mapv #(select-keys % [:id :kind :agent-id])
                                                  (preparation/open-leases fork)))
