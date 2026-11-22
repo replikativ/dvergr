@@ -2,7 +2,11 @@
   (:require [clojure.test :refer [deftest is testing]]
             [dvergr.sandbox :as sandbox]
             [dvergr.runtime.ctx :as rctx]
-            [dvergr.sandbox.interpreters :as interpreters]
+            [dvergr.agent.room-context :as room-context]
+            [dvergr.chat.context :as cc]
+            [dvergr.discourse :as d]
+            [dvergr.discourse.llm :as llm]
+            [dvergr.room.store.memory :as memory]
             [org.replikativ.spindel.v2.core :as v2]
             [sci.core :as sci]))
 
@@ -29,28 +33,34 @@
     (try
       (testing "ordinary session uses the same class surface"
         (check-uri (sandbox/fork-for-session runtime) runtime))
-      (let [ref (sandbox/register-interpreter! runtime)
-            interpreter (sandbox/sci-context-in runtime ref)]
-        (sandbox/setup-agent-namespaces! interpreter runtime)
-        (check-uri interpreter runtime)
-        (is (:success (sandbox/eval-code
-                       interpreter
-                       "(def location (atom (java.net.URI. \"https://example.org/blog/\")))"
-                       :execution-context runtime)))
-        (let [child (rctx/fork-world! runtime)]
-          (try
-            (let [child-sci (interpreters/register! (sci/fork interpreter) child)]
-              (check-uri child-sci child)
-              (is (= "https://example.org/blog/feed.xml"
-                     (:value (sandbox/eval-code
-                              child-sci
-                              "(swap! location #(.resolve % \"feed.xml\")) (str @location)"
-                              :execution-context child))))
-              (is (= "https://example.org/blog/"
-                     (:value (sandbox/eval-code interpreter "(str @location)"
-                                                :execution-context runtime)))))
-            (finally (v2/release-world! child)))))
-      (finally (v2/release-world! runtime)))))
+      (finally (v2/release-world! runtime))))
+  (testing "an agent's working context, and its :ctx fork (the real fork path)"
+    (let [room (d/make-room {:id (keyword (str "uri-room-" (random-uuid))) :ctx (rctx/world)
+                             :store (memory/make)})]
+      (try
+        (binding [v2/*world* (:ctx room)]
+          (d/join room (llm/llm-agent {:id :agent :spec {:provider :mock :model "mock"}
+                                       :run-turn-fn (fn [_ _] :complete)})))
+        (let [working (room-context/ensure-ctx! room :agent {:budget-dollars 1.0})
+              interpreter (cc/sci-context-in working (:ctx room))]
+          (check-uri interpreter (:ctx room))
+          (is (:success (sandbox/eval-code
+                         interpreter
+                         "(def location (atom (java.net.URI. \"https://example.org/blog/\")))"
+                         :execution-context (:ctx room))))
+          (let [fork (d/fork-room room {:isolation :ctx})
+                child-sci (cc/sci-context-in (room-context/lookup (:id fork) :agent) (:ctx fork))]
+            (check-uri child-sci (:ctx fork))
+            (is (= "https://example.org/blog/feed.xml"
+                   (:value (sandbox/eval-code
+                            child-sci
+                            "(swap! location #(.resolve % \"feed.xml\")) (str @location)"
+                            :execution-context (:ctx fork)))))
+            (is (= "https://example.org/blog/"
+                   (:value (sandbox/eval-code interpreter "(str @location)"
+                                              :execution-context (:ctx room)))))
+            (d/discard fork)))
+        (finally (d/close-room! room))))))
 
 (deftest uri-does-not-enable-url-or-jvm-authority
   (let [runtime (rctx/world)
