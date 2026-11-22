@@ -123,9 +123,11 @@
         ;; v2.yggdrasil layer (PR #305, used from port step 5b). da4a7139:
         ;; engine-v2 with v2.sci (SCI bodies on engine v2, PR #336, step 6).
         ;; 807677e: opt-in per-thread no-inline dispatch (Z#79) and v2.sci's
-        ;; hard slice budget (Z#80), PR #340.
+        ;; hard slice budget (Z#80), PR #340. 664d54d: no re-entry inside a
+        ;; running finally clause (T11, Z#81, PR #341) and its formal theorems
+        ;; (PR #342).
         org.replikativ/spindel     {:git/url "https://github.com/replikativ/spindel"
-                                    :git/sha "807677edc34aac679a68f7d65eace006043a9805"}
+                                    :git/sha "664d54d728b944949aeac8fcbed571edc5e8625e"}
         ;; probabilistic inference in forkable worlds, split out of spindel:
         ;; the sandbox's infer/ and dist/ namespaces (foerster.core, .dist).
         ;; 0.1.45: savepoint inference throughout, resample-move, tempering,
