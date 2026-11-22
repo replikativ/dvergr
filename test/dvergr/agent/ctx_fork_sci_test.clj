@@ -84,3 +84,46 @@
         (is (some? (.get sessions (:env parent-i))))
         (is (some? (.get sessions (:env child-i))) "the child interpreter has a job session of its own")
         (d/discard fork)))))
+
+(deftest a-refused-merge-restarts-the-fork-and-keeps-its-heap
+  ;; R2: F5 stops the fork's runtime for the merge, the precheck refuses, the
+  ;; runtime restarts; the heap is the world's and the working context's
+  (with-agent :fork-f5 {}
+    (fn [r _working _parent-i]
+      (let [fork (d/fork-room r {:isolation :ctx})
+            child-i #(cc/sci-context-in (room-context/lookup (:id fork) :agent) (:ctx fork))]
+        (ev (child-i) (:ctx fork) "(def mine :child-def)")
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"refused for the test"
+                              (d/merge-room r fork {:precheck #(throw (ex-info "refused for the test" {}))})))
+        (is (= :child-def (ev (child-i) (:ctx fork) "mine")))
+        (d/discard fork)))))
+
+(deftest an-inherited-background-task-runs-against-the-child-heap
+  ;; R4: a parent task the fork inherited resumes in the child's interpreter
+  (with-agent :fork-r4 {}
+    (fn [r _working parent-i]
+      (ev parent-i (:ctx r) "(require '[org.replikativ.spindel.v2.core :refer [task sleep]])
+                             (def ticks (atom 0)) (def bg (task (loop [] (sleep 20) (swap! ticks inc) (recur)))) :ok")
+      (Thread/sleep 200)
+      (let [fork (d/fork-room r {:isolation :ctx})
+            child-i (cc/sci-context-in (room-context/lookup (:id fork) :agent) (:ctx fork))]
+        (v2/cancel-task! (ev parent-i (:ctx r) "bg"))
+        (Thread/sleep 200)
+        (let [p1 (ev parent-i (:ctx r) "@ticks") c1 (ev child-i (:ctx fork) "@ticks")]
+          (Thread/sleep 300)
+          (is (= p1 (ev parent-i (:ctx r) "@ticks")) "the parent's task stopped: its heap stays")
+          (is (< c1 (ev child-i (:ctx fork) "@ticks")) "the child's copy ticks in the child heap"))
+        (d/discard fork)))))
+
+(deftest the-mailbox-in-a-fork-is-the-forks
+  (with-agent :fork-mail {}
+    (fn [r _working parent-i]
+      ((requiring-resolve 'dvergr.test-support/register-datahike!) (:ctx r) "mail" :mail)
+      (sandbox/setup-agent-namespaces! parent-i (:ctx r) :room-id (:id r))
+      (let [fork (d/fork-room r {:isolation :ctx})
+            child-i (cc/sci-context-in (room-context/lookup (:id fork) :agent) (:ctx fork))
+            q "(count (datahike.api/q '[:find ?t :where [_ :datum/text ?t]] @(dvergr.mail/inbox)))"]
+        (ev child-i (:ctx fork) "(datahike.api/transact (dvergr.mail/inbox) [{:datum/text \"in-fork\"}])")
+        (is (= 1 (ev child-i (:ctx fork) q)) "the fork's mailbox has the write")
+        (is (= 0 (ev parent-i (:ctx r) q)) "the parent's does not")
+        (d/discard fork)))))
