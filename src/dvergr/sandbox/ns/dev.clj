@@ -2,7 +2,8 @@
   "SCI injectors — the agent dev kit: clojure.repl, clojure.repl.deps (gated
    add-libs via dvergr.sandbox.deps, inline-required), and hiccup HTML. Split out
    of dvergr.sandbox (Phase 4 decomposition)."
-  (:require [dvergr.substrate.load :as load]
+  (:require [dvergr.runtime.host :as host]
+            [dvergr.substrate.load :as load]
             [dvergr.effects :as effects]
             [clojure.string :as str]
             [sci.core :as sci]
@@ -337,14 +338,18 @@
     (sci/merge-opts sci-ctx {:load-fn (make-load-fn* sci-ctx)})
     (sci/add-namespace! sci-ctx 'clojure.repl.deps
                         {'add-libs  (fn [libs]
+                                      ;; Maven fetch + classpath change: host only (Q-6c-6)
+                                      (host/refuse-in-body! "clojure.repl.deps/add-libs" {})
                                       (effects/perform! effects {:effect :deps/add
                                                                  :resource {:libs (mapv str (keys libs))}}
                                                         #(add-libs! sci-ctx libs)))
                          'sync-deps (fn
-                                      ([] (effects/perform! effects {:effect :deps/add
+                                      ([] (host/refuse-in-body! "clojure.repl.deps/sync-deps" {})
+                                          (effects/perform! effects {:effect :deps/add
                                                                      :resource {:libs ["deps.edn"]}}
                                                             #(sync-deps! sci-ctx)))
-                                      ([_kvs] (effects/perform! effects {:effect :deps/add
+                                      ([_kvs] (host/refuse-in-body! "clojure.repl.deps/sync-deps" {})
+                                              (effects/perform! effects {:effect :deps/add
                                                                          :resource {:libs ["deps.edn"]}}
                                                                 #(sync-deps! sci-ctx))))})))
 

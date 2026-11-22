@@ -811,6 +811,8 @@
   (let [effects (workspace-boundary effects (or workspace-resolver (when workspace (constantly workspace))))
         run!      (if (or workspace workspace-resolver)
                     (fn [& args]
+                      ;; a git subprocess (and its hooks): a host operation (Q-6c-6)
+                      (host/refuse-in-body! "git" {})
                       (let [workspace (if workspace-resolver
                                         (workspace-resolver)
                                         workspace)

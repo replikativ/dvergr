@@ -196,6 +196,8 @@
         create-fn   (fn [{:keys [title slug type telegram-chat-id agents
                                  agent-ids parent-id]
                           :as _opts}]
+                      ;; room lifecycle (stores, registry): a host operation
+                      (host/refuse-in-body! "dvergr.room/create!" {})
                       (let [world (selected-ctx)]
                         (binding [v2/*world* world]
                           (let [aset (set (or agents agent-ids))]
@@ -239,6 +241,7 @@
                         (when-let [room (resolve-room ref)]
                           (mapv view (rreg-children* (:id room))))))
         set-parent-fn (fn [child-ref parent-ref]
+                        (host/refuse-in-body! "dvergr.room/set-parent!" {})
                         (let [c (resolve-room child-ref)
                               p (resolve-room parent-ref)]
                           (if (and c p)
@@ -254,6 +257,7 @@
                         (leave-agent!* room agent-id)
                         {:left agent-id :room (:id room)}))
         delete-fn   (fn [ref]
+                      (host/refuse-in-body! "dvergr.room/delete!" {})
                       (binding [v2/*world* (selected-ctx)]
                         (if-let [room (resolve-room ref)]
                           (do
