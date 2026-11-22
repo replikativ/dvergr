@@ -10,6 +10,7 @@
             [sci.core :as sci]
             [sci.ctx-store :as sci-ctx-store]
             [org.replikativ.spindel.v2.sci :as v2sci]
+            [org.replikativ.spindel.v2.host :as vhost]
             [dvergr.sandbox.interpreters :as interpreters]
             [sci.impl.utils :refer [clojure-core-ns]]
             [clojure.string :as str]
@@ -479,25 +480,27 @@
            :stacktrace (when (instance? Exception error) (sci/stacktrace error))}})
 
 (defn- stop-result
-  "The result of an evaluation stopped by `kind` (:timeout or :cancelled)."
+  "The result of an evaluation stopped by `kind` (:timeout, :cancelled or
+   :released, its world released)."
   [kind timeout-ms entered?]
   {:success false :partial? entered?
    :error {:type (case kind :timeout "TimeoutException" "CancellationException")
-           :message (case kind :timeout (str "Timed out after " timeout-ms "ms") "Evaluation was cancelled")
+           :message (case kind
+                      :timeout (str "Timed out after " timeout-ms "ms")
+                      :released "Evaluation was cancelled: its world was released"
+                      "Evaluation was cancelled")
            :data {:cause kind :timeout-ms timeout-ms}}})
 
-(defn- deadline-timer!
-  "An owned timer, a task of world `w` sleeping until `deadline`
-   (System/nanoTime): when it ends, `(expire! timed-out?)` stops the
-   evaluation (and interrupts its thread) unless it is over; `timed-out?` is
-   false when the timer was cancelled before (its world released). Returns the
-   task; cancel it when the evaluation ends."
-  [w deadline expire!]
-  (let [slept (volatile! false)
-        t (binding [v2/*world* w]
-            (v2/task (v2/sleep (inc (quot (- deadline (System/nanoTime)) 1000000)))
-                     (vreset! slept true)))]
-    (v2/on-joined t #(expire! @slept))
+(defn- release-watcher!
+  "A task of world `w` that waits forever: it joins only when cancelled, by
+   the world's release or by `stop-watching!` at the evaluation's end. Its
+   join calls `(on-join)`, which acts only while the evaluation runs. Under
+   `v2/without-inline-turns` both creations are queued; the watcher still
+   observes a release committed after them."
+  [w on-join]
+  (let [never (binding [v2/*world* w] (v2/deferred))
+        t (binding [v2/*world* w] (v2/task (v2/await never)))]
+    (v2/on-joined t on-join)
     t))
 
 (declare eval-code*)
@@ -568,19 +571,34 @@
                    (do (vreset! polled now) (when (cancel?) (stop! :cancelled)))))
                (when @reason
                  (throw (ex-info "Evaluation stopped" {:type ::stopped :cause @reason})))))
-        timer-interrupted? (volatile! false)
-        ;; the timer ended (its deadline, or the world released): stop the
-        ;; evaluation and interrupt a blocking host call, unless it is over
-        expire! (fn [timed-out?]
+        ;; sticky states, each recorded before its own interrupt: the host
+        ;; deadline timer's, the release watcher's; `sent` counts the
+        ;; interrupts this evaluation sent its own thread (interrupts coalesce,
+        ;; so the caller's interruption is told from ours by counting)
+        timed-out? (volatile! false)
+        released? (volatile! false)
+        sent (volatile! 0)
+        ;; stop the evaluation and interrupt a blocking host call, unless it
+        ;; is over: the deadline (a host timer, off the world: it fires also
+        ;; while the world is busy) or the world's release
+        expire! (fn [kind]
                   (locking state
-                    (when (and @running? (nil? @reason))
-                      (vreset! reason (if timed-out? :timeout :cancelled))
-                      (vreset! timer-interrupted? true)
-                      (.interrupt thread))))
+                    (when @running?
+                      (case kind :timeout (vreset! timed-out? true) :released (vreset! released? true))
+                      (when (nil? @reason)
+                        (vreset! reason kind)
+                        (vswap! sent inc)
+                        (.interrupt thread)))))
         stopped-result #(captured-output stdout stderr (stop-result @reason timeout-ms %))]
     (if (and cancel? (cancel?))
       (do (stop! :cancelled) (stopped-result false))
-      (let [timer (when (and deadline world) (deadline-timer! world deadline expire!))
+      (let [timer (when deadline
+                    (vhost/schedule! (max 0 (inc (quot (- deadline (System/nanoTime)) 1000000)))
+                                     #(expire! :timeout)))
+            watcher (when world
+                      (try (release-watcher! world (fn [] (expire! :released)))
+                           (catch clojure.lang.ExceptionInfo e
+                             (if (:spindel/released (ex-data e)) (do (expire! :released) nil) (throw e)))))
             prev (.get evaluation-stop)]
         (.set evaluation-stop stop)
         (try
@@ -603,18 +621,19 @@
             (.set evaluation-stop prev)
             (locking state (vreset! running? false))
             ;; the host calls below run with the interrupt status cleared;
-            ;; it is restored unless only the timer set it. The timer
-            ;; interrupts once: with it, a pending flag after an observed
-            ;; interruption, or a second observed one, is the caller's (an
-            ;; interruption arriving before the timer's was observed merges
-            ;; with it and is taken as the timer's)
+            ;; it is restored unless only our own interrupts set it. Each of
+            ;; ours is observed at most once: beyond them, an observed or a
+            ;; still pending interruption is the caller's (one arriving before
+            ;; ours were observed merges with them; `caller-cancelled?` tells)
             (let [pending? (Thread/interrupted)
-                  n (.size observed)]
-              (when timer (try (v2/cancel-task! timer) (catch Throwable _ nil)))
+                  n (.size observed)
+                  k (long @sent)]
+              (when timer (vhost/unschedule! timer))
+              ;; queued (no inline turns): its join finds the evaluation over
+              (when watcher (try (v2/cancel-task! watcher) (catch Throwable _ nil)))
               (when (or (= :interrupted @reason)
-                        (if @timer-interrupted?
-                          (or (> n 1) (and pending? (pos? n))
-                              ;; merged with the timer's: the caller knows
+                        (if (pos? k)
+                          (or (> n k) (and pending? (>= n k))
                               (and pending? caller-cancelled?
                                    (try (caller-cancelled?) (catch Throwable _ false))))
                           pending?))

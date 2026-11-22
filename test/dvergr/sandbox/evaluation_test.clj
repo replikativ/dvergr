@@ -238,3 +238,30 @@
             r (ev i "(release) (loop [] (g) (recur))" :timeout-ms 300)]
         (is (= "TimeoutException" (get-in r [:error :type])) (pr-str r))
         (is (= :bg-done (try (v2/value bg 30000 ::timeout) (catch Throwable t (ex-message t)))))))))
+
+;; ---------------------------------------------------------------------------
+;; The evaluation's deadline is a host timer (A2): it stops an evaluation
+;; that waits behind a world another slice holds
+
+(deftest the-deadline-stops-an-evaluation-waiting-behind-a-busy-world
+  (do
+    (with-interpreter [w i]
+      (sci/intern i (sci/create-ns 'user nil) 'hc #(v2/get-in-world w [:x]))
+      (let [t0 (System/nanoTime)
+            r (ev i "(defn g [] 1) (def t (task (loop [] (g) (recur)))) (hc) :after" :timeout-ms 300)
+            ms (quot (- (System/nanoTime) t0) 1000000)]
+        (is (= "TimeoutException" (get-in r [:error :type])) (pr-str r))
+        (is (< ms 3000) "returned at its deadline, not when the loop ended")
+        (v2/cancel-task! (:value (ev i "t")))))))
+
+(deftest a-released-world-stops-the-evaluation
+  (let [w (rctx/world)
+        i (sandbox/fork-for-session w)
+        started (promise)
+        _ (sci/intern i (sci/create-ns 'user nil) 'started #(deliver started true))
+        f (future (ev i "(defn g [] 1) (started) (loop [] (g) (recur))" :timeout-ms 30000))]
+    (is (true? (deref started 10000 false)))
+    (v2/release-world! w)
+    (let [r (deref f 10000 ::stuck)]
+      (is (= "CancellationException" (get-in r [:error :type])) (pr-str r))
+      (is (= :released (get-in r [:error :data :cause]))))))
