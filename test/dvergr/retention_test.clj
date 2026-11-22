@@ -22,6 +22,7 @@
             [dvergr.sandbox.ns.data :as data-ns]
             [dvergr.substrate.datahike :as sdh]
             [dvergr.substrate.store-ids :as store-ids]
+            [dvergr.system.db :as sdb]
             [dvergr.test-support :as ts]
             [org.replikativ.spindel.v2.core :as v2])
   (:import [java.lang.ref WeakReference]))
@@ -224,3 +225,12 @@
       (let [refs (spawned-in-the-room room 8)]
         (is (every? rs/collected? refs) "the room's runtime owner keeps the handles of tasks it spawned"))
       (finally (d/close-room! room)))))
+
+(deftest a-system-db-write-keeps-no-binding-of-its-caller
+  ;; a Datahike writer keeps the binding frame of the last transaction made
+  ;; through it until the next one: the process-wide system DB kept the last
+  ;; Run that wrote a fork row (its world and room) after its room closed
+  (let [held (let [held (Object.)]
+               (binding [*bound* held] (sdb/write-fork-row! (random-uuid) {:status :cleaned}))
+               (WeakReference. held))]
+    (is (rs/collected? held) "the system DB's writer keeps the bindings of its last write")))
