@@ -141,10 +141,12 @@
   data)
 
 (defn update-sandbox-binding!
-  "Update a capability binding in the selected world of `owner`."
+  "Update a capability binding in the selected world of `owner`. Returns the
+   updated binding (not the world's whole state)."
   [owner binding-id f & args]
-  (v2/update-in-world! (selected-world owner) (conj sandbox-bindings-path binding-id)
-                       #(apply f (or % {}) args)))
+  (let [path (conj sandbox-bindings-path binding-id)]
+    (get-in (v2/update-in-world! (selected-world owner) path #(apply f (or % {}) args))
+            path)))
 
 (defn sandbox-binding
   "Read `binding-id` in the selected world of `owner`."

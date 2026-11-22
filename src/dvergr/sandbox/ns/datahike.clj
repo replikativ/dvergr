@@ -677,7 +677,9 @@
           (fn [name expected f]
             (binding-swap!
              (fn [binding]
-               (when-not (identical? expected (get-in binding [:ephemeral-databases name]))
+               ;; by value: world state read in a fork is a copy (never
+               ;; identical? to what an earlier read returned)
+               (when-not (= expected (get-in binding [:ephemeral-databases name]))
                  (throw (ex-info "Scratch cleanup no longer owns its exact database"
                                  {:type ::stale-cleanup :name name})))
                (update binding :ephemeral-databases f))))]
