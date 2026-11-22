@@ -350,7 +350,8 @@
     ;; clojure.test is always available — agents write tests via clojure_eval
     ;; and run them with (clojure.test/run-tests) inside SCI, fully isolated.
     ;; Use ctx-aware-test-namespace so run-tests can find vars via the real SCI ctx.
-    (sci/merge-opts ctx {:namespaces {'clojure.test (sci-test/ctx-aware-test-namespace ctx)}})
+    (sci/merge-opts ctx {:namespaces {'clojure.test (sci-test/ctx-aware-test-namespace ctx)}
+                         :fork-fns sci-test/clojure-test-fork-fns})
     ctx))
 
 (def ^:private base-context
@@ -403,7 +404,8 @@
                                  :slice-budget-ms *slice-budget-ms*
                                  :on-abandon slice-abandoned!})]
     (v2sci/set-resolver! ctx (interpreters/resolver (interpreters/key-of ctx)))
-    (sci/merge-opts ctx {:namespaces {'clojure.test (sci-test/ctx-aware-test-namespace ctx)}})
+    (sci/merge-opts ctx {:namespaces {'clojure.test (sci-test/ctx-aware-test-namespace ctx)}
+                         :fork-fns sci-test/clojure-test-fork-fns})
     ctx))
 
 (defn register-interpreter!
@@ -447,7 +449,8 @@
      (let [forked (sci/fork @base-context)]
        ;; Re-bind high-level test runners to close over the forked ctx, not the base.
        ;; Without this, run-tests would look up vars in the base context and find none.
-       (sci/merge-opts forked {:namespaces {'clojure.test (sci-test/ctx-aware-test-namespace forked)}})
+       (sci/merge-opts forked {:namespaces {'clojure.test (sci-test/ctx-aware-test-namespace forked)}
+                            :fork-fns sci-test/clojure-test-fork-fns})
        forked))))
 
 ;; ---------------------------------------------------------------------------

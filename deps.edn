@@ -37,7 +37,9 @@
         ;; 0.15.60-replikativ.1: upstream 0.15.60 merged (ns introspection
         ;; under :deny, built-in multimethods need :unrestricted, known issues
         ;; in its CHANGELOG).
-        org.replikativ/sci         {:mvn/version "0.15.60-replikativ.1"}
+        ;; 0.15.60-replikativ.2: copy-time fork policy only from `:fork-fns`
+        ;; (never Var metadata); dvergr's clojure.test adapter migrated.
+        org.replikativ/sci         {:mvn/version "0.15.60-replikativ.2"}
 
         ;; Dvergr uses the async sequence/CPS namespaces directly; keep this a
         ;; direct dependency instead of relying on Spindel's implementation deps.
@@ -125,9 +127,10 @@
         ;; 807677e: opt-in per-thread no-inline dispatch (Z#79) and v2.sci's
         ;; hard slice budget (Z#80), PR #340. 664d54d: no re-entry inside a
         ;; running finally clause (T11, Z#81, PR #341) and its formal theorems
-        ;; (PR #342).
+        ;; (PR #342). 186f923: private `:init-state` for default-owner host
+        ;; forks, published after commit (PR #347, port step 6d stage 2).
         org.replikativ/spindel     {:git/url "https://github.com/replikativ/spindel"
-                                    :git/sha "664d54d728b944949aeac8fcbed571edc5e8625e"}
+                                    :git/sha "186f923d89dc27b78b48abbc6edad34a85ed7bbc"}
         ;; probabilistic inference in forkable worlds, split out of spindel:
         ;; the sandbox's infer/ and dist/ namespaces (foerster.core, .dist).
         ;; 0.1.45: savepoint inference throughout, resample-move, tempering,
