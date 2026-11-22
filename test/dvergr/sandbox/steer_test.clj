@@ -6,8 +6,8 @@
   (:require [clojure.test :refer [deftest is]]
             [dvergr.sandbox :as sandbox]
             [dvergr.sandbox.ns.data :as data-ns]
-            [org.replikativ.spindel.engine.context :as context]
-            [org.replikativ.spindel.engine.core :as ec]))
+            [dvergr.runtime.ctx :as rctx]
+            [org.replikativ.spindel.v2.core :as v2]))
 
 ;; five fair coin steps tilted by e^{λ·heads}: heads ~ Binomial(5, e^λ/(1+e^λ))
 (def ^:private lambda 0.8)
@@ -24,16 +24,15 @@
 (def ^:private tolerance 0.25)
 
 (deftest a-sandbox-program-steers-a-process
-  (let [root (context/create-execution-context)]
+  (let [root (rctx/world)]
     (try
-      (binding [ec/*execution-context* root]
+      (do
         (let [sci-ctx (sandbox/fork-for-session root)]
           (data-ns/add-inference-ns! sci-ctx)
           (let [result (sandbox/eval-code
                         sci-ctx
                         (str
-                         "(require '[org.replikativ.spindel.spin.cps :refer [spin]] "
-                         "         '[org.replikativ.spindel.effects.await :refer [await]] "
+                         "(require '[org.replikativ.spindel.v2.core :refer [task await]] "
                          "         '[infer]) "
                          "(let [lambda " lambda " "
                          "      model (infer/steer {:init 0 "
@@ -42,7 +41,7 @@
                          "                          :reward (fn [heads] (* lambda heads)) "
                          "                          :done? (fn [_] false) "
                          "                          :max-steps 5}) "
-                         "      posterior @(spin (await (infer/smc-infer model " particles " {:resampling :stratified})))] "
+                         "      posterior @(task (await (infer/smc-infer model " particles " {:resampling :stratified})))] "
                          "  {:values (infer/values posterior) :weights (infer/log-weights posterior)})")
                         :timeout-ms 120000)
                 {:keys [values weights]} (:value result)
@@ -54,4 +53,4 @@
             (is (every? #(<= 0 % 5) values))
             (is (< (Math/abs (- mean exact-mean)) tolerance) (str mean " vs " exact-mean)))))
       (finally
-        (context/stop-context! root)))))
+        (v2/release-world! root)))))

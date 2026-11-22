@@ -12,11 +12,7 @@
             [org.replikativ.spindel.v2.core :as v2]
             [org.replikativ.spindel.v2.combinators :as comb]
             [org.replikativ.spindel.incremental.interval :as iv]
-            [org.replikativ.spindel.engine.core :as rtc]
-            [org.replikativ.spindel.engine.protocols :as rtp]
-            [org.replikativ.spindel.effects.await :as sp-await]
-            [org.replikativ.spindel.spin.cps :as sp]
-            [org.replikativ.spindel.core :as sync]))
+            [org.replikativ.spindel.v2.sci :as v2sci]))
 
 (defn- portable-posterior
   "Project a native Spindel measure before it crosses into SCI. Execution
@@ -31,7 +27,7 @@
         posterior   {:posterior/values values
                      :posterior/log-weights log-weights
                      :posterior/weights
-                     (@(ns-resolve measure-ns 'normalize-log-weights) log-weights)
+                     ((requiring-resolve 'org.replikativ.foerster.weights/normalize-log-weights) log-weights)
                      :posterior/ess
                      (@(ns-resolve measure-ns 'effective-sample-size) measure)
                      :posterior/log-marginal
@@ -42,9 +38,10 @@
                       {:type ::non-portable-posterior})))
     posterior))
 
-(defn- posterior-spin [native-spin]
-  (sp/spin
-   (portable-posterior (sp-await/await native-spin))))
+(defn- posterior-spin
+  "A task of the portable posterior of foerster's inference task `native`."
+  [native]
+  (v2/task (portable-posterior (v2/await native))))
 
 (defn- posterior-query [posterior query-fn]
   (let [values  (mapv query-fn (:posterior/values posterior))
@@ -72,8 +69,7 @@
        :type :empirical})))
 
 (defn- posterior-predict [posterior pred-fn samples]
-  (let [measure-ns (find-ns 'org.replikativ.foerster.measure)
-        indices    (@(ns-resolve measure-ns 'systematic-resample)
+  (let [indices    ((requiring-resolve 'org.replikativ.foerster.weights/systematic-resample)
                     (:posterior/weights posterior) samples)
         values     (:posterior/values posterior)]
     (mapv #(pred-fn (nth values %)) indices)))
@@ -211,9 +207,10 @@
         amount (:grant-microdollars opts)]
     (if (nil? amount)
       opts
-      (let [authority (some-> rtc/*execution-context*
-                              (rtp/get-state [:savepoint/session])
-                              :scope deref :authority)]
+      (let [;; a Run world's savepoint-session ledger authority: savepoint
+            ;; sessions come to engine v2 with port step 7, until then no
+            ;; world has one
+            authority nil]
         (when-not (and (number? amount) (pos? amount))
           (throw (ex-info ":grant-microdollars is a positive number"
                           {:type ::invalid-grant :grant-microdollars amount})))
@@ -221,52 +218,40 @@
           (throw (ex-info "A grant funds particle worlds forked from this one: pass :world-policy :fork"
                           {:type ::grant-needs-fork :world-policy (:world-policy opts)})))
         (when-not authority
-          (throw (ex-info "This world has no budget to grant from (it is not a Run's world)"
+          (throw (ex-info "This world has no budget to grant from (it is not a Run's world; funding particles from a Run's budget comes with port step 7)"
                           {:type ::no-authority})))
         (-> opts
             (dissoc :grant-microdollars)
             (assoc :authority authority
                    :grant {resource/microdollars (bigdec amount)}))))))
 
-(defn- install-infer-effects!
-  "sample, observe, factor and deterministic in the sandbox's infer/, as
-   foerster.core re-exports them outside: a model needs one require besides
-   the distributions, `(require '[infer :refer [sample observe factor]])`.
-   They are named SCI vars (the CPS transform resolves a call to its var's
-   qualified name) with breakpoints dispatching to foerster's effects, like
-   their org.replikativ.foerster.effects names (`add-inference-ns!`)."
-  [sci-ctx]
-  (allocation/call-with-scope (fn [] (sci/eval-string* sci-ctx
-                                                       "(in-ns 'infer)
-     (defn sample [& _] (throw (ex-info \"sample called outside spin context\" {})))
-     (defn observe [& _] (throw (ex-info \"observe called outside spin context\" {})))
-     (defn factor [& _] (throw (ex-info \"factor called outside spin context\" {})))
-     (defn deterministic [& _] (throw (ex-info \"deterministic called outside spin context\" {})))
-     (in-ns 'is.simm.partial-cps.async)
-     (def breakpoints
-       (assoc breakpoints
-         'infer/sample        'is.simm.partial-cps.async/sample-bp
-         'infer/observe       'is.simm.partial-cps.async/observe-bp
-         'infer/factor        'is.simm.partial-cps.async/factor-bp
-         'infer/deterministic 'is.simm.partial-cps.async/deterministic-bp))
-     (in-ns 'user)"))))
+(def ^:private foerster-effects
+  "The foerster effects agent models call: SCI name -> the name foerster
+   registered it under (`v2/register-effect!`; foerster.core re-registers
+   the modelling primitives under its own names)."
+  (merge (into {} (for [n '[choose sample observe factor deterministic]]
+                    [(symbol "org.replikativ.foerster.effects" (name n))
+                     (symbol "org.replikativ.foerster.effects" (name n))]))
+         (into {} (for [n '[sample observe factor deterministic]]
+                    [(symbol "infer" (name n)) (symbol "org.replikativ.foerster.core" (name n))]))))
 
 (defn add-inference-ns!
   "Add probabilistic programming primitives to SCI context.
 
-   Extends the SCI spin macro's breakpoints to recognise choose/sample/observe
-   as CPS effects (same mechanism as await).  After calling this, agents can
-   write probabilistic models directly inside (spin ...) forms:
+   Makes choose/sample/observe/factor/deterministic effects of SCI bodies.
+   A model is a fn of no arguments returning a task (sample/observe need a
+   task body); each particle calls it in its own world:
 
-     (spin
-       (let [p (sample (dist/beta 1 1))]
-         (observe (dist/flip p) true)
-         p))
+     (defn my-model []
+       (task
+         (let [p (sample (dist/beta 1 1))]
+           (observe (dist/flip p) true)
+           p)))
 
    And run inference with:
 
-     (spin
-       (let [measure (await (infer/smc-infer (my-model) 100))]
+     (task
+       (let [measure (await (infer/smc-infer my-model 100))]
          (infer/values measure)))
 
    Inference runs in fresh worlds (`:world-policy :fresh`) unless asked
@@ -287,125 +272,22 @@
                and sample, observe, factor, deterministic as in foerster.core:
                (require '[infer :refer [sample observe factor]])
    - org.replikativ.foerster.effects/ — sample, observe, choose, factor
-     (`(factor w :barrier true)` resamples there), deterministic (as CPS
-     breakpoints)
+     (`(factor w :barrier true)` resamples there), deterministic
 
-   NOTE: must be called AFTER fork-for-session (needs the SCI spin/await context)."
+   The effects are foerster's registered v2 effects, exposed with
+   `v2.sci/expose-effect!` (port step 6c): bodies compiled after this see
+   them; `infer` and `org.replikativ.foerster.effects` become read-only to
+   SCI code (no `def`, `ns-unmap` or reload there), the host still adds to
+   them.
+
+   NOTE: needs an interpreter with v2.sci installed (`sandbox/create-interpreter`)."
   [sci-ctx]
   ;; Load JVM-side namespaces (auto-registers effects on load)
   (require '[org.replikativ.foerster.effects])
   (require '[org.replikativ.foerster.core :as infer*])
   (require '[org.replikativ.foerster.measure   :as measure*])
-  (require '[org.replikativ.spindel.engine.effects      :as eff*])
   (require '[org.replikativ.foerster.dist :as dist*])
-  (require '[org.replikativ.foerster.steer :as steer*])
-
-  ;; Inject dispatch-symbol-call as a native function accessible from SCI code.
-  ;; Also add it to the org.replikativ.spindel.engine.effects namespace for
-  ;; use in the generated CPS code (handler bodies reference it by qualified symbol).
-  (sci/add-namespace! sci-ctx 'org.replikativ.spindel.engine.effects
-                      {'dispatch-symbol-call @(resolve 'org.replikativ.spindel.engine.effects/dispatch-symbol-call)})
-
-  ;; Define sample/observe/choose as proper SCI vars using defn so that SCI's
-  ;; (resolve sym) returns a Var whose (meta v) has :name/:ns.
-  ;; ioc/var-name relies on (meta (resolve sym)) to get the fully-qualified symbol
-  ;; for breakpoint lookup — plain functions added via sci/add-namespace! lack
-  ;; this metadata and are invisible to the CPS transformer.
-  (allocation/call-with-scope (fn [] (sci/eval-string* sci-ctx
-                                                       "(ns org.replikativ.foerster.effects)
-     (defn choose [& _] (throw (ex-info \"choose called outside spin context\" {})))
-     (defn sample [& _] (throw (ex-info \"sample called outside spin context\" {})))
-     (defn observe [& _] (throw (ex-info \"observe called outside spin context\" {})))
-     (defn factor [& _] (throw (ex-info \"factor called outside spin context\" {})))
-     (defn deterministic [& _] (throw (ex-info \"deterministic called outside spin context\" {})))")))
-
-  ;; Extend pcps-async/breakpoints inside SCI so the spin macro CPS-transforms
-  ;; calls to sample/observe/choose (mirrors how spindel's await was wired in macro.clj).
-  ;;
-  ;; IMPORTANT: breakpoints values must be SYMBOLS pointing to named SCI vars, not
-  ;; function values. invert-impl calls (resolve <value-from-breakpoints>) expecting
-  ;; a symbol.  We define named handler fns (choose-bp, sample-bp, observe-bp) in
-  ;; the is.simm.partial-cps.async namespace and store their symbols.
-  (allocation/call-with-scope (fn [] (sci/eval-string* sci-ctx
-                                                       "(in-ns 'is.simm.partial-cps.async)
-
-     (defn choose-bp [_ r e]
-       (fn [args]
-         `(let [resolve# (fn [v#] (is.simm.partial-cps.async/invoke-continuation ~r v#))
-                reject#  (fn [err#] (is.simm.partial-cps.async/invoke-continuation ~e err#))
-                spin-id# org.replikativ.spindel.engine.core/*spin-id*]
-            (org.replikativ.spindel.engine.effects/dispatch-symbol-call
-              org.replikativ.spindel.engine.core/*execution-context*
-              'org.replikativ.foerster.effects/choose
-              [~@args]
-              spin-id#
-              \"infer\"
-              resolve#
-              reject#))))
-
-     (defn sample-bp [_ r e]
-       (fn [args]
-         `(let [resolve# (fn [v#] (is.simm.partial-cps.async/invoke-continuation ~r v#))
-                reject#  (fn [err#] (is.simm.partial-cps.async/invoke-continuation ~e err#))
-                spin-id# org.replikativ.spindel.engine.core/*spin-id*]
-            (org.replikativ.spindel.engine.effects/dispatch-symbol-call
-              org.replikativ.spindel.engine.core/*execution-context*
-              'org.replikativ.foerster.effects/sample
-              [~@args]
-              spin-id#
-              \"infer\"
-              resolve#
-              reject#))))
-
-     (defn observe-bp [_ r e]
-       (fn [args]
-         `(let [resolve# (fn [v#] (is.simm.partial-cps.async/invoke-continuation ~r v#))
-                reject#  (fn [err#] (is.simm.partial-cps.async/invoke-continuation ~e err#))
-                spin-id# org.replikativ.spindel.engine.core/*spin-id*]
-            (org.replikativ.spindel.engine.effects/dispatch-symbol-call
-              org.replikativ.spindel.engine.core/*execution-context*
-              'org.replikativ.foerster.effects/observe
-              [~@args]
-              spin-id#
-              \"infer\"
-              resolve#
-              reject#))))
-
-     (defn factor-bp [_ r e]
-       (fn [args]
-         `(let [resolve# (fn [v#] (is.simm.partial-cps.async/invoke-continuation ~r v#))
-                reject#  (fn [err#] (is.simm.partial-cps.async/invoke-continuation ~e err#))
-                spin-id# org.replikativ.spindel.engine.core/*spin-id*]
-            (org.replikativ.spindel.engine.effects/dispatch-symbol-call
-              org.replikativ.spindel.engine.core/*execution-context*
-              'org.replikativ.foerster.effects/factor
-              [~@args]
-              spin-id#
-              \"infer\"
-              resolve#
-              reject#))))
-
-     (defn deterministic-bp [_ r e]
-       (fn [args]
-         `(let [resolve# (fn [v#] (is.simm.partial-cps.async/invoke-continuation ~r v#))
-                reject#  (fn [err#] (is.simm.partial-cps.async/invoke-continuation ~e err#))
-                spin-id# org.replikativ.spindel.engine.core/*spin-id*]
-            (org.replikativ.spindel.engine.effects/dispatch-symbol-call
-              org.replikativ.spindel.engine.core/*execution-context*
-              'org.replikativ.foerster.effects/deterministic
-              [~@args]
-              spin-id#
-              \"infer\"
-              resolve#
-              reject#))))
-
-     (def breakpoints
-       (assoc breakpoints
-         'org.replikativ.foerster.effects/choose  'is.simm.partial-cps.async/choose-bp
-         'org.replikativ.foerster.effects/sample  'is.simm.partial-cps.async/sample-bp
-         'org.replikativ.foerster.effects/observe 'is.simm.partial-cps.async/observe-bp
-         'org.replikativ.foerster.effects/factor  'is.simm.partial-cps.async/factor-bp
-         'org.replikativ.foerster.effects/deterministic 'is.simm.partial-cps.async/deterministic-bp))")))
+  (require '[org.replikativ.foerster.inference.steer :as steer*])
 
   ;; Distribution constructors (foerster.dist: raster's names and
   ;; parameterizations; gamma's second parameter is the scale)
@@ -429,43 +311,51 @@
   (let [smc*        @(resolve 'org.replikativ.foerster.core/smc-infer)
         importance* @(resolve 'org.replikativ.foerster.core/importance-sampling)
         kernel*     @(resolve 'org.replikativ.foerster.core/kernel-infer)
-        steer*      @(resolve 'org.replikativ.foerster.steer/model)
+        steer*      @(resolve 'org.replikativ.foerster.inference.steer/model)
         world-opts  (fn [opts]
-                      (funded-world-opts (merge {:world-policy :fresh} (or opts {}))))]
+                      (funded-world-opts (merge {:world-policy :fresh} (or opts {}))))
+        ;; each particle calls the model in its own world (foerster on v2):
+        ;; a model is a fn of no arguments returning a task (its effects
+        ;; need a task body; a computation body refuses them)
+        model (fn [m]
+                (if (and (ifn? m) (not (v2/handle? m)))
+                  m
+                  (throw (ex-info "A model is a function of no arguments that returns a task, e.g. (infer/smc-infer (fn [] (task ...)) 100): each particle runs it in its own world"
+                                  {:type ::model-not-a-function}))))]
     (sci/add-namespace!
      sci-ctx 'infer
      (doc/with-docs
        {'smc-infer (fn
-                     ([model particles]
+                     ([m particles]
                       (posterior-spin
-                       (smc* model particles (world-opts nil))))
-                     ([model particles opts]
+                       (smc* (model m) particles (world-opts nil))))
+                     ([m particles opts]
                       (posterior-spin
-                       (smc* model particles (world-opts opts)))))
+                       (smc* (model m) particles (world-opts opts)))))
         'importance-sampling
         (fn
-          ([model particles]
+          ([m particles]
            (posterior-spin
-            (importance* model particles (world-opts nil))))
-          ([model particles opts]
+            (importance* (model m) particles (world-opts nil))))
+          ([m particles opts]
            (posterior-spin
-            (importance* model particles (world-opts opts)))))
+            (importance* (model m) particles (world-opts opts)))))
         'kernel-infer
         (fn
-          ([model kernel particles]
+          ([m kernel particles]
            (posterior-spin
-            (kernel* model kernel particles (world-opts nil))))
-          ([model kernel particles opts]
+            (kernel* (model m) kernel particles (world-opts nil))))
+          ([m kernel particles opts]
            (posterior-spin
-            (kernel* model kernel particles (world-opts opts)))))
-        'steer       (fn [opts] (steer* opts))
+            (kernel* (model m) kernel particles (world-opts opts)))))
+        'steer       (fn [opts] (fn [] (steer* opts)))
         'query       posterior-query
         'predict     posterior-predict
         'values      :posterior/values
         'log-weights :posterior/log-weights
         'ess         :posterior/ess
         'worlds      :posterior/worlds}
-       '{smc-infer [([model particles] [model particles opts]) "Run SMC, in fresh worlds by default; pass {:world-policy :fork} for a model that needs room state. With :grant-microdollars n (and :world-policy :fork) the particles split n microdollars of this Run's budget and pay their model calls from their share."]
+       '{smc-infer [([model particles] [model particles opts]) "Run SMC over `model`, a fn of no arguments returning a task (each particle calls it in its own world), in fresh worlds by default; pass {:world-policy :fork} for a model that needs room state. With :grant-microdollars n (and :world-policy :fork) the particles split n microdollars of this Run's budget and pay their model calls from their share."]
          importance-sampling [([model particles] [model particles opts]) "Run importance sampling with canonical particle worlds by default."]
          kernel-infer [([model kernel particles] [model kernel particles opts]) "Run a Spindel inference kernel with canonical particle worlds by default."]
          steer [([{:keys [init step value reward done? max-steps]}]) "A model that steers a process by SMC: `step` (state → next state, a spin or value; its randomness — a model call, a tool — is the proposal), `value` (state → log ψ, the reward to come: a verifier, judge or process reward), `reward` (final state → log potential), `done?`. Targets p(trajectory)·exp(reward); resamples at every step on the twist log ψ_t − log ψ_{t−1}. Run it with smc-infer, e.g. (infer/smc-infer (infer/steer {...}) 8 {:resampling :stratified})."]
@@ -475,7 +365,11 @@
          log-weights [([measure]) "Return posterior particle log weights."]
          ess [([measure]) "Return effective sample size."]
          worlds [([measure]) "Return portable canonical world descriptors retained in posterior projections; never live settlement handles."]})))
-  (install-infer-effects! sci-ctx))
+  ;; after the host entries: an exposed effect's namespace is read-only to
+  ;; SCI code, the host still adds to it
+  (doseq [[sci-sym registered] foerster-effects]
+    (v2sci/expose-effect! sci-ctx sci-sym registered))
+  sci-ctx)
 
 (defonce ^:private foerster-sessions
   ;; sci env → {:namespaces foerster.sandbox maps :jobs atom}: the job
@@ -502,8 +396,7 @@
    `:world-policy :fresh`, as the `infer/` runners do; Markov chains always
    run in fresh worlds."
   [sci-ctx execution-ctx]
-  (binding [rtc/*execution-context* execution-ctx]
-    (add-inference-ns! sci-ctx))
+  (add-inference-ns! sci-ctx)
   (let [namespaces @(requiring-resolve 'org.replikativ.foerster.sandbox/namespaces)
         docs @(requiring-resolve 'org.replikativ.foerster.sandbox/docs)
         nss (locking foerster-sessions
