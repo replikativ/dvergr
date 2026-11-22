@@ -110,8 +110,10 @@
          work-fns (fn [strategy]
                     (fn ([work-fn] (create-work strategy {} work-fn))
                       ([opts work-fn] (create-work strategy opts work-fn))))
-         task-var (allocation/call-with-scope
-                   #(sci/eval-string* sci-ctx "(var org.replikativ.spindel.v2.core/task)"))]
+         ;; v2 `task`, when the interpreter has the v2 body surface (v2.sci)
+         task-var (try (allocation/call-with-scope
+                        #(sci/eval-string* sci-ctx "(var org.replikativ.spindel.v2.core/task)"))
+                       (catch clojure.lang.ExceptionInfo _ nil))]
      (sci/add-namespace! sci-ctx 'sync
                          (doc/with-docs
                            {'deferred  (in-current v2/deferred)
@@ -164,13 +166,13 @@
                              swap!  [([s f & args]) "Apply f to the signal's value; returns whether it changed."]}))
      (sci/add-namespace! sci-ctx 'spindel.work
                          (doc/with-docs
-                           {'latest     (work-fns :latest)
+                           (cond->
+                            {'latest     (work-fns :latest)
                             'serial     (work-fns :serial)
                             'busy       (work-fns :busy)
                             'parallel   (work-fns :parallel)
                             'controller (fn ([work-fn] (create-work :serial {} work-fn))
                                           ([opts work-fn] (create-work (:strategy opts :serial) (dissoc opts :strategy) work-fn)))
-                            'task       task-var
                             'submit!    sandbox-work/submit!
                             'snapshot   sandbox-work/snapshot
                             'completion sandbox-work/completion
@@ -179,7 +181,8 @@
                             'events     sandbox-work/not-ported
                             'next-event sandbox-work/not-ported
                             'untap!     sandbox-work/not-ported}
-                           '{latest      [([work-fn] [opts work-fn]) "Switch-to-latest admission: a new value cancels the running item; the replacement starts once it has ended."]
+                             task-var (assoc 'task task-var))
+                           (cond-> '{latest      [([work-fn] [opts work-fn]) "Switch-to-latest admission: a new value cancels the running item; the replacement starts once it has ended."]
                              serial      [([work-fn] [opts work-fn]) "FIFO admission, one item at a time, bounded waiting :capacity."]
                              busy        [([work-fn] [opts work-fn]) "Exhaust admission: a value arriving while an item runs or waits is dropped."]
                              parallel    [([work-fn] [opts work-fn]) "FIFO admission with up to :concurrency items at a time."]
@@ -192,7 +195,8 @@
                              cancel!     [([controller]) "Stop admission, drop waiting values, cancel running items."]
                              events      [([controller]) "Not available on this engine (event taps); use completion and snapshot."]
                              next-event  [([source]) "Not available on this engine."]
-                             untap!      [([controller source]) "Not available on this engine."]})))))
+                             untap!      [([controller source]) "Not available on this engine."]}
+                             (not task-var) (dissoc 'task)))))))
 
 (defn- funded-world-opts
   "The inference options of a sandbox call. `:grant-microdollars` funds the
