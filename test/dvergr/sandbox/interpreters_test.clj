@@ -169,3 +169,26 @@
       (is (nil? (interpreters/resolve k fresh (sci/fork p))) "a fork is another interpreter")
       (finally
         (doseq [x [fresh w]] (v2/release-world! x))))))
+
+;; ---------------------------------------------------------------------------
+;; Q-6c-10 (port step 6c): a staged extension install publishes a fork of
+;; the world's interpreter in its place
+
+(deftest a-replacement-takes-the-worlds-place-and-retires-the-old-one
+  (let [w (rctx/world)
+        p (sandbox/fork-for-session w)
+        k (interpreters/key-of p)]
+    (try
+      (ev w p "(def kept 41)")
+      (let [staged (sci/fork p)]
+        (sci/eval-string* staged "(ns staged.extension) (def installed :yes)")
+        (is (identical? staged (interpreters/replace! p staged w)))
+        (is (identical? staged (interpreters/own k w)) "the world runs its agent code in the fork now")
+        (is (retired? p) "the old interpreter retires")
+        (is (= [41 :yes] (ev w staged "(require '[staged.extension]) [kept staged.extension/installed]"))
+            "the heap carried over, the extension is installed")
+        (is (thrown? clojure.lang.ExceptionInfo (interpreters/replace! p (sci/fork staged) w))
+            "a stale replacement is refused")
+        (v2/release-world! w)
+        (is (wait-until #(retired? staged)) "the replacement retires with its world"))
+      (finally (v2/release-world! w)))))

@@ -17,7 +17,9 @@
      sent to the model.
    - Dedup is by message `:id` through a synchronized set, so a trigger already
      present in the seed and its live admission cannot appear twice."
-  (:require [dvergr.actors :as actors]
+  (:require [dvergr.sandbox.interpreters :as interpreters]
+            [org.replikativ.spindel.v2.core :as v2]
+            [dvergr.actors :as actors]
             [sci.core :as sci]
             [dvergr.sandbox :as sandbox]
             [dvergr.discourse :as d]
@@ -32,7 +34,6 @@
             [dvergr.chat.accounting :as acct]
             [dvergr.system.db :as sdb]
             [dvergr.system.rooms :as srooms]
-            [org.replikativ.spindel.engine.core :as ec]
             [taoensso.telemere :as tel]))
 
 ;; [room-id agent-id] → {:chat-ctx ChatContext :seen java.util.Set
@@ -86,7 +87,7 @@
    durable record of the conversation (consistency contract point 1)."
   [chat-ctx msg]
   (let [entity (schema/create-message-entity (assoc msg :chat-id (:chat-id chat-ctx)))]
-    (binding [ec/*execution-context* (:spindel-ctx chat-ctx)]
+    (binding [v2/*world* (:spindel-ctx chat-ctx)]
       (swap! (:messages-signal chat-ctx) conj entity))))
 
 (defn- with-system-prompt!
@@ -153,9 +154,9 @@
        ;; the append wait for the fully seeded cache publication instead of
        ;; observing an absent/partial entry and dropping a durable attention fact.
        (locking room-meta
-         (binding [ec/*execution-context* (if room?
+         (binding [v2/*world* (if room?
                                             (:ctx room-or-id)
-                                            ec/*execution-context*)]
+                                            v2/*world*)]
            (when (or (not room?) (rreg/admitted-incarnation? room-or-id))
              (when-let [{:keys [chat-ctx seen]} (get @room-agent-ctxs k)]
                ;; `reasoning` (the agent's OWN prior <think> trace) rides along so
@@ -175,7 +176,7 @@
                        acct/MICRODOLLARS-PER-DOLLAR))]
     (reduce (fn [n [[rid _] {:keys [chat-ctx]}]]
               (if (and (= rid room-id) chat-ctx)
-                (do (binding [ec/*execution-context* (:spindel-ctx chat-ctx)]
+                (do (binding [v2/*world* (:spindel-ctx chat-ctx)]
                       (swap! (:budget-signal chat-ctx) assoc :total micro))
                     (inc n))
                 n))
@@ -346,7 +347,7 @@
    returned stage is usable only after `publish-staged!` accepts its exact
    captured cache entry. An unchanged sandbox reuses the existing interpreter."
   [room agent-id {:keys [system-prompt budget-dollars limit sandbox]} lease own-cleanup!]
-  (binding [ec/*execution-context* (:ctx room)]
+  (binding [v2/*world* (:ctx room)]
     (let [k [(:id room) agent-id]
           previous (preparation/with-current! lease #(current-entry! room agent-id))
           have (set (get-in previous [:chat-ctx :sandbox-extensions]))
@@ -428,10 +429,9 @@
     (throw (ex-info "Working context changed during preparation"
                     {:type ::stale-context-preparation})))
   (when expected-interpreter
-    ;; publishing a staged fork of the interpreter (`stage-ctx!` adding
-    ;; extensions) replaces the registered one: port step 6d
-    (throw (ex-info "Publishing a staged interpreter comes with port step 6d"
-                    {:type ::not-ported :step "6d"})))
+    ;; a staged fork of the interpreter (`stage-ctx!` added extensions)
+    ;; replaces the registered one; the old one retires
+    (interpreters/replace! expected-interpreter interpreter (:execution-ctx entry)))
   (when published? (reset! published? true))
   (swap! room-agent-ctxs assoc key entry)
   (when system-prompt
@@ -455,7 +455,7 @@
     ;; Room forking and unregister hold the same monitor. Cache reads belong
     ;; inside it too: a returned handle must remain live through this boundary.
     (d/with-room-lock room
-      (binding [ec/*execution-context* (:ctx room)]
+      (binding [v2/*world* (:ctx room)]
         (let [sandbox (if (= :participant sandbox)
                         ;; read here, not by the caller: a declaration read
                         ;; before waiting for the monitor may be stale
@@ -609,7 +609,7 @@
             ;; the child world's own interpreter: none until port step 6d
             ;; forks interpreters at `:ctx` fork construction
             (when (chat-ctx/sci-context-in chat-ctx (:ctx child-room))
-              (let [room-uuid (binding [ec/*execution-context* (:ctx child-room)]
+              (let [room-uuid (binding [v2/*world* (:ctx child-room)]
                                 (room-system-id child-room))
                     child-opts (assoc sandbox-opts
                                       :execution-ctx (:ctx child-room)
@@ -683,7 +683,7 @@
          room-id (if explicit-room (:id explicit-room) room-or-id)
          k [room-id agent-id]
          cached (get @room-agent-ctxs k)
-         execution-ctx (or (:ctx explicit-room) (:execution-ctx cached) ec/*execution-context*)
+         execution-ctx (or (:ctx explicit-room) (:execution-ctx cached) v2/*world*)
          room (or explicit-room
                   (when execution-ctx
                     (rreg/lookup room-id)))

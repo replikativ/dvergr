@@ -76,7 +76,9 @@
                       (assoc-in m [key wk] [interpreter w nil])))
     (let [withdraw (v2/on-complete w (fn []
                                        (try
-                                         (when (identical? interpreter (own key w)) (release! key w))
+                                         ;; whatever is registered then: a replacement
+                                         ;; (`replace!`) inherits this release
+                                         (when (own key w) (release! key w))
                                          (catch Throwable t
                                            (tel/log! {:level :warn :id ::release-on-complete-failed
                                                       :data {:error (ex-message t)}}
@@ -87,6 +89,29 @@
                                 (assoc-in m [key wk 2] withdraw)
                                 m))))
     interpreter))
+
+(defn replace!
+  "Replace `old`, registered for world `w`, by `new` (an `sci/fork` of it:
+   the same lineage) and retire `old`: the world's agent code runs in `new`
+   from now on, code parked in `old` resumes there (the resolver finds the
+   world's entry). For a staged extension install (`room-context/stage-ctx!`
+   forks the interpreter, installs into the fork, then publishes it).
+   Refused when `old` is no longer `w`'s interpreter. Returns `new`."
+  [old new w]
+  (let [key (key-of old)
+        wk (world-key w)]
+    (when-not (= key (key-of new))
+      (throw (ex-info "A replacement interpreter is a fork of the one it replaces"
+                      {:type ::other-lineage})))
+    (let [[before _] (swap-vals! registry (fn [m]
+                                            (if (identical? old (first (get-in m [key wk])))
+                                              (assoc-in m [key wk 0] new)
+                                              m)))]
+      (when-not (identical? old (first (get-in before [key wk])))
+        (throw (ex-info "The interpreter to replace is no longer this world's"
+                        {:type ::stale-interpreter})))
+      (sci/retire! old)
+      new)))
 
 (defn- registered
   "The registered interpreter `interpreter` is, or derives from: SCI binds
