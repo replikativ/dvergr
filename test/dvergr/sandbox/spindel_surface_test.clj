@@ -151,3 +151,19 @@
         (is (true? (:terminal? (sandbox-work/snapshot (:value r))))))
       (finally
         (d/close-room! room)))))
+
+;; review 6c (probes R-C, R-E): agent fns a combinator calls run in SCI
+;; bodies, under the slice budget (Z#80) and the interpreter resolver
+
+(deftest agent-fns-run-under-the-slice-budget
+  (binding [sandbox/*slice-budget-ms* 500]
+    (with-room [_ ev]
+      (testing "a looping work fn is aborted at its budget and fails its item"
+        (let [t0 (System/nanoTime)
+              r (ev "(let [c (work/serial (fn [_] (loop [n 0] (if (< n 3000000000) (recur (inc n)) n))))]
+                       (work/submit! c 1) (work/close! c) @(work/completion c)
+                       (select-keys (work/snapshot c) [:work/completed :work/failed]))")]
+          (is (= {:work/completed 0 :work/failed 1} r) (pr-str r))
+          (is (< (quot (- (System/nanoTime) t0) 1000000) 5000) "not after the loop's natural end")))
+      (testing "absolve of a looping agent fn"
+        (is (re-find #"budget" (str (ev "@(comb/absolve (task (fn [] (loop [n 0] (if (< n 3000000000) (recur (inc n)) n)))))"))))))))

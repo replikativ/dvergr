@@ -80,6 +80,23 @@
   [f]
   (fn [& args] (apply f (v2/current-world) args)))
 
+(def ^:private sci-helpers
+  "Agent fns a host combinator would call outside the v2.sci adapter (no
+   slice budget, no interpreter selection or SCI boundary, Z#80), compiled
+   in the interpreter instead: a `spindel.work` item (calls the work fn in an
+   SCI task), `absolve` and `throttle` (call an agent fn in an SCI spin)."
+  "[(fn [handle? f v]
+      (org.replikativ.spindel.v2.core/task
+        (let [x (f v)] (if (handle? x) (org.replikativ.spindel.v2.core/await x) x))))
+    (fn [h]
+      (org.replikativ.spindel.v2.core/spin ((org.replikativ.spindel.v2.core/await h))))
+    (fn [handle? source ms merge-fn]
+      (if (handle? source)
+        (org.replikativ.spindel.v2.core/spin (org.replikativ.spindel.v2.core/sleep ms)
+                                             (merge-fn nil (org.replikativ.spindel.v2.core/await source)))
+        (org.replikativ.spindel.v2.core/spin (org.replikativ.spindel.v2.core/sleep ms)
+                                             (merge-fn nil source))))]")
+
 (defn add-spindel-extras-ns!
   "Expose engine v2 coordination primitives to SCI (port step 6c):
 
@@ -98,7 +115,16 @@
   ([sci-ctx spindel-ctx]
    (add-spindel-extras-ns! sci-ctx spindel-ctx {}))
   ([sci-ctx spindel-ctx {:keys [room-id room-incarnation ceiling world-binding]}]
-   (let [create-work (fn [strategy opts work-fn]
+   (let [;; v2 `task`, when the interpreter has the v2 body surface (v2.sci)
+         task-var (try (allocation/call-with-scope
+                        #(sci/eval-string* sci-ctx "(var org.replikativ.spindel.v2.core/task)"))
+                       (catch clojure.lang.ExceptionInfo _ nil))
+         [run-item absolve* throttle*] (when task-var
+                                         (allocation/call-with-scope #(sci/eval-string* sci-ctx sci-helpers)))
+         ;; the work fn runs in an SCI task (budget, boundary), not in the
+         ;; controller's host item task
+         in-sci (fn [work-fn] (if run-item (fn [v] (run-item v2/handle? work-fn v)) work-fn))
+         create-work (fn [strategy opts work-fn]
                        ;; starts work in the room: a host operation (Q-6c-6)
                        (host/refuse-in-body! (str "spindel.work/" (name strategy)) {})
                        (let [binding (when world-binding (world-binding))]
@@ -106,14 +132,10 @@
                           (or (:room-runtime-id binding) room-id)
                           (or (:room-incarnation binding) room-incarnation)
                           (runtime-ctx/selected-world spindel-ctx)
-                          ceiling strategy opts work-fn)))
+                          ceiling strategy opts (in-sci work-fn))))
          work-fns (fn [strategy]
                     (fn ([work-fn] (create-work strategy {} work-fn))
-                      ([opts work-fn] (create-work strategy opts work-fn))))
-         ;; v2 `task`, when the interpreter has the v2 body surface (v2.sci)
-         task-var (try (allocation/call-with-scope
-                        #(sci/eval-string* sci-ctx "(var org.replikativ.spindel.v2.core/task)"))
-                       (catch clojure.lang.ExceptionInfo _ nil))]
+                      ([opts work-fn] (create-work strategy opts work-fn))))]
      (sci/add-namespace! sci-ctx 'sync
                          (doc/with-docs
                            {'deferred  (in-current v2/deferred)
@@ -143,9 +165,11 @@
                             'timeout  comb/timeout
                             'sleep    comb/sleep
                             'attempt  comb/attempt
-                            'absolve  comb/absolve
+                            'absolve  (if absolve* (fn [h] (absolve* h)) comb/absolve)
                             'debounce comb/debounce
-                            'throttle comb/throttle}
+                            'throttle (if throttle*
+                                        (fn [source max-hz merge-fn] (throttle* v2/handle? source (/ 1000 max-hz) merge-fn))
+                                        comb/throttle)}
                            '{parallel [([& hs]) "A computation of the vector of the values of hs, failing on the first error."]
                              race     [([& hs]) "A task of the first completion of hs (errors included). It never cancels a task passed in; a losing computation only loses demand. To race hired Runs with cancellation use dvergr.agent/race-runs."]
                              timeout  [([h ms fallback]) "A task of h's value, or fallback after ms. Like race, it does not cancel a task passed in."]
