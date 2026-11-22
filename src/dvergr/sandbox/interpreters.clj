@@ -1,32 +1,49 @@
 (ns dvergr.sandbox.interpreters
   "Which SCI interpreter a world runs an agent's code in (port step 6b,
-   option A).
+   option A; 6d slice 1: fork batches, capture leases, per-key policy).
 
    An interpreter's key is its SCI lineage (`:sci.impl/lineage`), shared by
    the interpreter and its `sci/fork`s; every interpreter dvergr makes is a
    fresh `sci/init`, so a key names one working context's heap. The registry
-   maps a key to at most one interpreter per world (the world's dvergr token,
-   or the world itself when dvergr did not stamp it). It is host state: an
+   maps a key to at most one entry per world (the world's dvergr token, or
+   the world itself when dvergr did not stamp it). It is host state: an
    entry is owned by its world and by the working context holding the key,
    never by a task (R2, F9), so restarting a room's runtime keeps it.
 
-   `own` is the exact lookup host management uses. `resolve` is the lookup of
-   the v2.sci resolver (`resolver`): the world's own interpreter, else the
-   nearest ancestor's along the lineage tokens (an unmanaged fork reads
-   through, D7), else, for a world in no lineage of the key, the interpreter
-   the code was captured in while it is registered.
+   An entry is a heap (`:interp`, with a revision) or, in a managed fork, a
+   share pointer to an origin entry. Its `:policy` decides what a managed
+   fork's birth does with it: `:copy` (working contexts: the fork gets an
+   `sci/fork` of it), `:share` (opted in: the fork gets a pointer) or
+   `:private` (the fork gets nothing; inherited code of the key refuses).
 
-   `release!` retires and removes an entry; `register!` also releases it when
-   its world completes, so no entry outlives its world."
+   `own` is the exact lookup host management uses. `resolve` is the lookup of
+   the v2.sci resolver (`resolver`): the world's own entry; else the lineage
+   tokens newest first up to the nearest SCI boundary (a managed fork's own
+   token: there a missing key refuses; through other tokens an unmanaged
+   fork reads through, D7); else, after a lineage with no boundary, the
+   registered interpreter the code was captured in.
+
+   The registry is one atom: selection, capture leases and batch
+   registration are pure updates (no monitor, no wait), so a fork's copy
+   item can use them under the parent's gate. Retirement (`sci/retire!`)
+   never runs there: a released or replaced heap leaves the resolver's view
+   at once and is retired off-gate once no capture lease holds it, by one
+   worker claim per heap. A world's completion signals its cleanup owner
+   (`set-cleanup-owner!`), which cleans extensions and scratch before it
+   releases the world's entries."
   (:refer-clojure :exclude [resolve])
   (:require [dvergr.runtime.ctx :as runtime-ctx]
             [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.v2.host :as vhost]
             [sci.core :as sci]
             [taoensso.telemere :as tel]))
 
-;; key -> {world-key [interpreter world withdraw]}; withdraw removes the
-;; world-completion release (`register!`)
-(defonce ^:private registry (atom {}))
+;; {:entries {key {wk entry}}  entry: {:interp i | :share {:origin wk :gen g}
+;;                                     :world w :rev n :policy p :share-gen g
+;;                                     :leases #{lease-id} :revoked? bool}
+;;  :worlds  {wk withdraw}       ; the completion subscription per world
+;;  :retire  {id {:interp i :leases #{…} :claimed? bool :error e}}}
+(defonce ^:private registry (atom {:entries {} :worlds {} :retire {}}))
 
 (defn key-of
   "The registry key of `interpreter`: its SCI lineage."
@@ -37,117 +54,345 @@
 (defn- world-key [w]
   (or (runtime-ctx/world-token w) w))
 
+(defn- entry-of [m key w]
+  (let [es (get-in m [:entries key])]
+    (or (get es w) (get es (world-key w)))))
+
+(defn- slot-of
+  "The key under which `w`'s entry of `key` is stored."
+  [m key w]
+  (if (get-in m [:entries key w]) w (world-key w)))
+
 (defn own
-  "The interpreter registered for `key` in exactly world `w`, else nil."
+  "The interpreter registered for `key` in exactly world `w` (its own heap,
+   not a share pointer), else nil."
   [key w]
   (when (and key w)
-    (first (get-in @registry [key (world-key w)]))))
+    (:interp (entry-of @registry key w))))
+
+(defn entry-rev
+  "The revision of `w`'s own heap of `key`, else nil."
+  [key w]
+  (when-let [e (entry-of @registry key w)] (when (:interp e) (:rev e))))
 
 (defn in-world
   "The interpreters registered for exactly world `w` (any lineage)."
   [w]
   (let [wk (world-key w)]
-    (vec (keep #(first (get % wk)) (vals @registry)))))
+    (vec (keep (fn [es] (:interp (or (get es w) (get es wk)))) (vals (:entries @registry))))))
 
 (defn world-of
   "The world `interpreter` is registered in, else nil."
   [interpreter]
   (when-let [key (:sci.impl/lineage interpreter)]
-    (some (fn [[i w]] (when (identical? i interpreter) w)) (vals (get @registry key)))))
+    (some (fn [e] (when (identical? (:interp e) interpreter) (:world e)))
+          (vals (get-in @registry [:entries key])))))
 
-(defn release!
-  "Retire and remove the interpreter registered for `key` in `w`, if any.
-   Returns it."
-  [key w]
-  (let [wk (world-key w)
-        [old _] (swap-vals! registry (fn [m]
-                                       (let [m (update m key dissoc wk)]
-                                         (if (empty? (get m key)) (dissoc m key) m))))]
-    (when-let [[interpreter _ withdraw] (get-in old [key wk])]
-      (when withdraw (withdraw))
-      (sci/retire! interpreter)
-      interpreter)))
+;; ---------------------------------------------------------------------------
+;; Retirement: off-gate, one claim per heap, after its capture leases drain
+
+(defn- enqueue-retirement [m e]
+  (if-let [i (:interp e)]
+    (assoc-in m [:retire (random-uuid)] {:interp i :leases (or (:leases e) #{}) :claimed? false})
+    m))
+
+(defn drain-retirements!
+  "Retire every queued heap no capture lease holds, each claimed by exactly
+   one caller. A failure stays queued (`:error`) for the next drain. Never
+   call it under a world's gate."
+  []
+  (doseq [[id {:keys [leases claimed?]}] (:retire @registry)
+          :when (and (empty? leases) (not claimed?))]
+    (let [claimable? #(let [r (get-in % [:retire id])]
+                        (and r (empty? (:leases r)) (not (:claimed? r))))
+          [old _] (swap-vals! registry #(if (claimable? %) (assoc-in % [:retire id :claimed?] true) %))]
+      (when (claimable? old)
+        (try (sci/retire! (get-in old [:retire id :interp]))
+             (swap! registry update :retire dissoc id)
+             (catch Throwable t
+               (tel/log! {:level :warn :id ::retire-failed :data {:error (ex-message t)}}
+                         "An interpreter could not be retired; kept for retry")
+               (swap! registry update-in [:retire id] assoc :claimed? false :error t)))))))
+
+(defn- retire-soon!
+  "Drain retirements now when off every gate, else from a host timer."
+  []
+  (if (v2/cw)
+    (vhost/schedule! 0 drain-retirements!)
+    (drain-retirements!)))
+
+;; ---------------------------------------------------------------------------
+;; World completion → the cleanup owner
+
+(declare release-world-entries!)
+
+(defonce ^:private cleanup-owner
+  ;; (fn [w]) run off-gate when a registered world completes; the default
+  ;; releases its entries, a room context first cleans what it installed
+  (atom (fn [w] (release-world-entries! w))))
+
+(defn set-cleanup-owner!
+  "Install the owner a world's completion signals; it must end by calling
+   `release-world-entries!`."
+  [f]
+  (reset! cleanup-owner f))
+
+(defn- watch-world!
+  "Subscribe `w`'s completion once: it signals the cleanup owner off-gate."
+  [w]
+  (let [wk (world-key w)]
+    (when-not (get-in @registry [:worlds wk])
+      (let [withdraw (v2/on-complete
+                      w (fn []
+                          (vhost/schedule!
+                           0 #(try (@cleanup-owner w)
+                                   (catch Throwable t
+                                     (tel/log! {:level :warn :id ::world-cleanup-failed
+                                                :data {:error (ex-message t)}}
+                                               "A world's interpreter cleanup failed"))))))]
+        (swap! registry (fn [m] (if (get-in m [:worlds wk]) m (assoc-in m [:worlds wk] withdraw))))))))
+
+;; ---------------------------------------------------------------------------
+;; Registration, release, replacement
 
 (defn register!
   "Register `interpreter` for world `w` (an interpreter is registered in one
-   world). It is released when `w` completes. Returns `interpreter`."
-  [interpreter w]
-  (let [key (key-of interpreter)
-        wk (world-key w)]
-    (swap! registry (fn [m]
-                      (when-let [[other] (get-in m [key wk])]
-                        (when-not (identical? other interpreter)
-                          (throw (ex-info "This world already has an interpreter of this lineage"
-                                          {:type ::registered}))))
-                      (assoc-in m [key wk] [interpreter w nil])))
-    (let [withdraw (v2/on-complete w (fn []
-                                       (try
-                                         ;; whatever is registered then: a replacement
-                                         ;; (`replace!`) inherits this release
-                                         (when (own key w) (release! key w))
-                                         (catch Throwable t
-                                           (tel/log! {:level :warn :id ::release-on-complete-failed
-                                                      :data {:error (ex-message t)}}
-                                                     "An interpreter could not be retired with its world")))))]
-      ;; kept with the entry, so an explicit release withdraws it (unless the
-      ;; world completed meanwhile and released it already)
-      (swap! registry (fn [m] (if (identical? interpreter (first (get-in m [key wk])))
-                                (assoc-in m [key wk 2] withdraw)
-                                m))))
-    interpreter))
+   world), with `:policy` (`:private` by default; working contexts `:copy`;
+   `:share` needs a world dvergr stamped). Its world's completion releases
+   it (through the cleanup owner). Returns `interpreter`."
+  ([interpreter w] (register! interpreter w {}))
+  ([interpreter w {:keys [policy] :or {policy :private}}]
+   (let [key (key-of interpreter)
+         wk (world-key w)]
+     (when (and (= :share policy) (nil? (runtime-ctx/world-token w)))
+       (throw (ex-info "A shared interpreter needs a world with a stable dvergr token"
+                       {:type ::share-needs-token})))
+     (swap! registry (fn [m]
+                       (when-let [other (get-in m [:entries key wk])]
+                         (when-not (identical? (:interp other) interpreter)
+                           (throw (ex-info "This world already has an interpreter of this lineage"
+                                           {:type ::registered}))))
+                       (assoc-in m [:entries key wk] {:interp interpreter :world w :rev 1 :policy policy
+                                                      :share-gen 0 :leases #{}})))
+     (watch-world! w)
+     interpreter)))
+
+(defn release!
+  "Remove `w`'s entry of `key`, if any: it leaves the resolver's view at
+   once; its heap retires once no capture lease holds it (off-gate).
+   Returns the released interpreter."
+  [key w]
+  (let [[old _] (swap-vals! registry
+                            (fn [m]
+                              (if-let [e (entry-of m key w)]
+                                (let [m (update-in m [:entries key] dissoc (slot-of m key w))
+                                      m (if (empty? (get-in m [:entries key])) (update m :entries dissoc key) m)]
+                                  (enqueue-retirement m e))
+                                m)))]
+    (retire-soon!)
+    (:interp (entry-of old key w))))
+
+(defn release-world-entries!
+  "Release every entry of world `w` (all lineages)."
+  [w]
+  (doseq [key (keys (:entries @registry))]
+    (release! key w))
+  (swap! registry update :worlds dissoc (world-key w) w))
 
 (defn replace!
   "Replace `old`, registered for world `w`, by `new` (an `sci/fork` of it:
-   the same lineage) and retire `old`: the world's agent code runs in `new`
-   from now on, code parked in `old` resumes there (the resolver finds the
-   world's entry). For a staged extension install (`room-context/stage-ctx!`
-   forks the interpreter, installs into the fork, then publishes it).
+   the same lineage) in one registry update: a new revision with the same
+   policy and share generation (share pointers follow it). `old` leaves the
+   resolver's view at once and retires once its capture leases drain.
    Refused when `old` is no longer `w`'s interpreter. Returns `new`."
   [old new w]
-  (let [key (key-of old)
-        wk (world-key w)]
+  (let [key (key-of old)]
     (when-not (= key (key-of new))
       (throw (ex-info "A replacement interpreter is a fork of the one it replaces"
                       {:type ::other-lineage})))
-    (let [[before _] (swap-vals! registry (fn [m]
-                                            (if (identical? old (first (get-in m [key wk])))
-                                              (assoc-in m [key wk 0] new)
-                                              m)))]
-      (when-not (identical? old (first (get-in before [key wk])))
-        (throw (ex-info "The interpreter to replace is no longer this world's"
-                        {:type ::stale-interpreter})))
-      (sci/retire! old)
-      new)))
+    (swap! registry (fn [m]
+                      (let [e (entry-of m key w)]
+                        (when-not (identical? old (:interp e))
+                          (throw (ex-info "The interpreter to replace is no longer this world's"
+                                          {:type ::stale-interpreter})))
+                        (-> m
+                            (assoc-in [:entries key (slot-of m key w)]
+                                      (assoc e :interp new :rev (inc (:rev e)) :leases #{}))
+                            (enqueue-retirement e)))))
+    (retire-soon!)
+    new))
+
+(defn revoke-share!
+  "Revoke the share of `w`'s entry of `key`: every pointer to it refuses
+   from now on (terminal), also after a later re-registration (generation)."
+  [key w]
+  (swap! registry (fn [m]
+                    (if (entry-of m key w)
+                      (update-in m [:entries key (slot-of m key w)]
+                                 #(-> % (assoc :revoked? true) (update :share-gen inc)))
+                      m)))
+  nil)
+
+;; ---------------------------------------------------------------------------
+;; Managed fork batches (6d slice 1)
+
+(defn share-plan
+  "The share pointers a managed fork of world `w` inherits: for each key `w`
+   selects through a `:share` entry (its own, or a pointer it holds), the
+   origin and generation."
+  [w]
+  (let [m @registry]
+    (vec (for [[key es] (:entries m)
+               :let [e (or (get es w) (get es (world-key w)))]
+               :when e
+               :let [ptr (cond
+                           (:share e) (:share e)
+                           (and (= :share (:policy e)) (not (:revoked? e)))
+                           {:origin (world-key w) :gen (:share-gen e)})]
+               :when ptr]
+           [key ptr]))))
+
+(defn select-and-lease!
+  "One pure update: for each pinned `[key rev]`, `w`'s own heap of `key` at
+   exactly that revision gets capture lease `lease-id`. Returns
+   `[[key interp] …]`; throws `::selection-changed` when a pin no longer
+   holds. Safe under `w`'s gate (no wait)."
+  [w lease-id pins]
+  (let [picked (volatile! nil)]
+    (swap! registry (fn [m]
+                      (vreset! picked [])
+                      (reduce (fn [m [key rev]]
+                                (let [e (entry-of m key w)]
+                                  (when-not (and (:interp e) (= rev (:rev e)))
+                                    (throw (ex-info "A pinned interpreter changed before the fork's copy"
+                                                    {:type ::selection-changed :key key})))
+                                  (vswap! picked conj [key (:interp e)])
+                                  (update-in m [:entries key (slot-of m key w) :leases] (fnil conj #{}) lease-id)))
+                              m pins)))
+    @picked))
+
+(defn release-lease!
+  "Remove capture lease `lease-id` wherever it is (entries and the retire
+   queue); retirement it unblocks runs off-gate."
+  [lease-id]
+  (swap! registry (fn [m]
+                    (-> m
+                        (update :entries (fn [es] (into {} (for [[k ws] es]
+                                                             [k (into {} (for [[wk e] ws]
+                                                                           [wk (update e :leases disj lease-id)]))]))))
+                        (update :retire (fn [rq] (into {} (for [[id r] rq] [id (update r :leases disj lease-id)])))))))
+  (retire-soon!))
+
+(defn register-batch!
+  "Register a managed fork's birth entries under its token `t`, before the
+   fork exists (the child's first slice resolves them by its birth
+   identity): `copies` `[[key interp]]` (`:copy` heaps) and `shares`
+   `[[key ptr]]`."
+  [t copies shares]
+  (swap! registry
+         (fn [m]
+           (as-> m m
+             (reduce (fn [m [key i]]
+                       (assoc-in m [:entries key t] {:interp i :world nil :rev 1 :policy :copy
+                                                     :share-gen 0 :leases #{}}))
+                     m copies)
+             (reduce (fn [m [key ptr]]
+                       (assoc-in m [:entries key t] {:share ptr :world nil :rev 1 :policy :share
+                                                     :share-gen 0 :leases #{}}))
+                     m shares))))
+  t)
+
+(defn attach-batch!
+  "The fork's world `w` exists (its token is `t`): record it on the batch's
+   entries and subscribe its completion."
+  [t w]
+  (swap! registry update :entries
+         (fn [es] (into {} (for [[k ws] es]
+                             [k (if-let [e (get ws t)] (assoc ws t (assoc e :world w)) ws)]))))
+  (watch-world! w))
+
+(defn drop-batch!
+  "Release a batch whose fork never came to exist (or failed before its
+   world was attached)."
+  [t]
+  (swap! registry (fn [m]
+                    (reduce (fn [m key]
+                              (if-let [e (get-in m [:entries key t])]
+                                (-> m (update-in [:entries key] dissoc t) (enqueue-retirement e))
+                                m))
+                            m (keys (:entries m)))))
+  (retire-soon!))
+
+(defn fork-batch!
+  "The copy step of a managed fork, run in a host item of `parent` (under its
+   gate; port step 6d slice 1): refuse a released parent (T21) before the
+   first capture; select and lease the pinned heaps (`:copy`), `sci/fork`
+   each, register the batch under `t` with the `:share` pointers; release the
+   lease in `finally` (retirement happens off-gate). Returns `t`."
+  [parent {:keys [pins shares]} t]
+  ;; no public T21 predicate at this engine pin: the engine's own check,
+  ;; valid under the parent's gate, which this item holds
+  (when (@#'v2/host-released? parent)
+    (throw (ex-info "The parent world was released before the fork's copy"
+                    {:type ::parent-released :spindel/released true})))
+  (let [lease-id (random-uuid)
+        copies (volatile! [])]
+    (try
+      (doseq [[key src] (select-and-lease! parent lease-id pins)]
+        (vswap! copies conj [key (sci/fork src)]))
+      (register-batch! t @copies shares)
+      (catch Throwable e
+        ;; copies that will never be registered retire off-gate
+        (swap! registry (fn [m] (reduce (fn [m [_ i]] (enqueue-retirement m {:interp i})) m @copies)))
+        (throw e))
+      (finally (release-lease! lease-id)))))
+
+;; ---------------------------------------------------------------------------
+;; Resolution
 
 (defn- registered
   "The registered interpreter `interpreter` is, or derives from: SCI binds
    an `assoc`ed context map while it evaluates, which keeps the
    interpreter's `:env` (a fork has its own)."
-  [key interpreter]
-  (some (fn [[i]] (when (identical? (:env i) (:env interpreter)) i))
-        (vals (get @registry key))))
+  [m key interpreter]
+  (some (fn [e] (when-let [i (:interp e)] (when (identical? (:env i) (:env interpreter)) i)))
+        (vals (get-in m [:entries key]))))
+
+(defn- follow
+  "The heap entry `e` selects: itself, or its share pointer's live origin at
+   the pointer's generation; ::refused otherwise."
+  [m key e]
+  (if-let [{:keys [origin gen]} (:share e)]
+    (let [o (get-in m [:entries key origin])]
+      (if (and o (:interp o) (not (:revoked? o)) (= gen (:share-gen o)))
+        (:interp o)
+        ::refused))
+    (:interp e)))
 
 (defn resolve
-  "The interpreter code of `key` captured in `captured` runs in, in world `w`:
-   `w`'s own, else the nearest ancestor's (lineage tokens, newest first) up
-   to the nearest SCI boundary (`runtime-ctx/mark-sci-boundary!`: a Run or
-   attempt world, where code of an ancestor's interpreter is refused), else
-   `captured` while it is registered (a world outside the lineage, e.g. a
-   fresh inference world); nil refuses."
+  "The interpreter code of `key` captured in `captured` runs in, in world
+   `w`: `w`'s own entry; else the lineage tokens newest first, up to the
+   nearest SCI boundary (a managed fork's token, a Run's: a missing key
+   refuses there; a share pointer is followed, a revoked or stale one
+   refuses); else, after a lineage with no boundary, the registered
+   interpreter `captured` derives from (fresh inference worlds, stamped
+   fresh roots). nil refuses."
   [key w captured]
-  (let [entries (get @registry key)
-        tokens (runtime-ctx/lineage-tokens w)
-        found (or (first (get entries w))
-                  (let [boundaries (if (seq tokens) (runtime-ctx/sci-boundaries w) #{})]
-                    (loop [ts (rseq (vec tokens))]
-                      (when-let [t (first ts)]
-                        (if-let [e (get entries t)]
-                          (first e)
-                          (if (contains? boundaries t) ::refused (recur (next ts))))))))]
+  (let [m @registry
+        own-e (entry-of m key w)
+        found (if own-e
+                (follow m key own-e)
+                (let [tokens (runtime-ctx/lineage-tokens w)
+                      boundaries (if (seq tokens) (runtime-ctx/sci-boundaries w) #{})]
+                  (loop [ts (rseq (vec tokens))]
+                    (when-let [t (first ts)]
+                      (if-let [e (get-in m [:entries key t])]
+                        (follow m key e)
+                        (if (contains? boundaries t) ::refused (recur (next ts))))))))]
     (cond
       (= ::refused found) nil
       found found
-      captured (registered key captured))))
+      captured (registered m key captured))))
 
 (defn resolver
   "The v2.sci resolver of the interpreters of `key`."

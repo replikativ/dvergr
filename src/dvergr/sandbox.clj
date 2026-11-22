@@ -409,10 +409,11 @@
     ctx))
 
 (defn register-interpreter!
-  "A fresh interpreter (`create-interpreter`) registered for world `w`.
-   Returns its registry key, the stable ref a ChatContext keeps."
+  "A fresh interpreter (`create-interpreter`) registered for world `w` as a
+   working context's heap (`:copy`: a managed fork copies it). Returns its
+   registry key, the stable ref a ChatContext keeps."
   [w]
-  (interpreters/key-of (interpreters/register! (create-interpreter) w)))
+  (interpreters/key-of (interpreters/register! (create-interpreter) w {:policy :copy})))
 
 (defn sci-context-in
   "The interpreter of key `ref` registered for exactly world `w`, else nil."
@@ -441,11 +442,16 @@
    - clojure.test run-tests/test-ns enumerate vars in THIS forked ctx
 
    With a world, returns a fresh agent interpreter (`create-interpreter`)
-   registered for it (engine v2 bodies; retired when the world completes)."
+   registered for it (engine v2 bodies; retired when the world completes).
+   It is private to that world: a managed fork (a `:ctx` Room fork, a Run)
+   refuses its code, unless `{:share-into-forks? true}` (the world needs a
+   dvergr token) lets managed descendants share it (port step 6d)."
   ([] (fork-for-session nil))
-  ([world]
+  ([world] (fork-for-session world {}))
+  ([world {:keys [share-into-forks?]}]
    (if world
-     (interpreters/register! (create-interpreter) world)
+     (interpreters/register! (create-interpreter) world
+                             {:policy (if share-into-forks? :share :private)})
      (let [forked (sci/fork @base-context)]
        ;; Re-bind high-level test runners to close over the forked ctx, not the base.
        ;; Without this, run-tests would look up vars in the base context and find none.

@@ -192,3 +192,33 @@
         (v2/release-world! w)
         (is (wait-until #(retired? staged)) "the replacement retires with its world"))
       (finally (v2/release-world! w)))))
+
+;; ---------------------------------------------------------------------------
+;; 6d slice 1: capture leases and off-gate, single-claim retirement
+
+(deftest a-capture-lease-holds-a-heap-through-replacement
+  (let [w (rctx/world)
+        p (interpreters/register! (sandbox/create-interpreter) w {:policy :copy})
+        k (interpreters/key-of p)
+        retired? (fn [i] (try (sci/eval-string* i "1") false (catch Throwable _ true)))]
+    (try
+      (let [lease (random-uuid)]
+        (is (= [[k p]] (interpreters/select-and-lease! w lease [[k 1]])))
+        (interpreters/replace! p (sci/fork p) w)
+        (is (not (retired? p)) "a leased heap is not retired by its replacement")
+        (is (thrown? clojure.lang.ExceptionInfo (interpreters/select-and-lease! w (random-uuid) [[k 1]]))
+            "a pin of the replaced revision no longer holds")
+        (interpreters/release-lease! lease)
+        (is (retired? p) "retired once the lease is released"))
+      (testing "one claim per queued heap"
+        (let [calls (atom 0)
+              i (interpreters/register! (sandbox/create-interpreter) (rctx/world))
+              ki (interpreters/key-of i)]
+          (with-redefs [sci/retire! (fn [_] (swap! calls inc))]
+            (interpreters/select-and-lease! (interpreters/world-of i) :hold [[ki 1]])
+            (interpreters/release! ki (interpreters/world-of i))
+            (interpreters/release-lease! :hold)
+            (dorun (pcalls interpreters/drain-retirements! interpreters/drain-retirements!)))
+          (is (= 1 @calls))))
+      (finally (v2/release-world! w)))))
+

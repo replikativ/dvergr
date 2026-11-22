@@ -18,6 +18,7 @@
    - Dedup is by message `:id` through a synchronized set, so a trigger already
      present in the seed and its live admission cannot appear twice."
   (:require [dvergr.sandbox.interpreters :as interpreters]
+            [dvergr.runtime.ctx :as rctx]
             [org.replikativ.spindel.v2.core :as v2]
             [dvergr.actors :as actors]
             [sci.core :as sci]
@@ -47,26 +48,41 @@
   [room agent-id]
   (contains? @room-agent-ctxs [(:id room) agent-id]))
 
-(defn fork-interpreters!
-  "The `:ctx` fork step for SCI participants (port step 6d, D6 (a)): for
-   each working context of `parent-room`, register an `sci/fork` of its
-   interpreter for `child-world`, so the child's agent code (and the parent
-   tasks the child inherited, R4) runs against a heap of its own that starts
-   as the parent's and then diverges (R1). The child's interpreters retire
-   with the child world (discard and merge release it); the parent's stay
-   (D-6d-3). Returns the forked agent ids.
+(defn fork-plan
+  "The interpreter plan of a managed fork of `parent-room` (port step 6d
+   slice 1), taken under the parent's room lock: `mode` `:copy` pins each
+   working context's heap (its lineage key and exact revision) for an
+   `sci/fork` in the copy item and passes opted-in shares; `:share-only`
+   passes shares only (a conversational fork without participant cloning);
+   `:empty` passes nothing (Run and attempt worlds: an SCI boundary with no
+   ancestor entries)."
+  [parent-room mode]
+  (let [w (:ctx parent-room)]
+    (case mode
+      :empty {:pins [] :shares []}
+      {:pins (if (= :copy mode)
+               (vec (for [[[room-id _] {:keys [chat-ctx]}] @room-agent-ctxs
+                          :when (= room-id (:id parent-room))
+                          :let [key (:sci-component chat-ctx)
+                                rev (when key (interpreters/entry-rev key w))]
+                          :when rev]
+                      [key rev]))
+               [])
+       :shares (interpreters/share-plan w)})))
 
-   D9 (accepted for 6d): the world forked first (`systems/fork!`); between
-   that and this copy, a parent task's SCI slice can still write the heap,
-   so the child's heap can be ahead of its world (never behind). The engine
-   fork hook (`:on-fork`) would run this copy inside the fork item."
+(defn fork-interpreters!
+  "The fork step for a child world that already exists (tests and direct
+   callers; `ctx-fork-room!` copies in a parent item before the fork): copy
+   `parent-room`'s working-context heaps for `child-world` (stamped by
+   dvergr). D9: the copy follows the world fork, so parent slices between
+   the two are in the child's world but not its heap."
   [parent-room child-world]
-  (vec (for [[[room-id agent-id] {:keys [chat-ctx]}] @room-agent-ctxs
-             :when (= room-id (:id parent-room))
-             :let [interpreter (chat-ctx/sci-context-in chat-ctx (:ctx parent-room))]
-             :when interpreter]
-         (do (interpreters/register! (sci/fork interpreter) child-world)
-             agent-id))))
+  (let [t (or (rctx/world-token child-world)
+              (throw (ex-info "The child world needs a dvergr token" {:type ::unstamped-child})))]
+    (v2/host-call! (:ctx parent-room)
+                   #(interpreters/fork-batch! (:ctx parent-room) (fork-plan parent-room :copy) t))
+    (interpreters/attach-batch! t child-world)
+    child-world))
 
 (defn room-system-id
   "The system-db room UUID for `room`, or — for a FORK — its nearest provisioned
@@ -784,3 +800,17 @@
 ;; transaction prevents stale scheduler/MCP callers from recreating a component
 ;; after a post-unregister key snapshot.
 (rreg/add-pre-unregister-hook! ::close-room-contexts close-room-contexts!)
+
+;; A world's completion signals this owner (port step 6d slice 1): the
+;; working contexts realized in that world clean their extensions and
+;; scratch first, then its interpreter entries are released (retired
+;; off-gate once no capture lease holds them).
+(interpreters/set-cleanup-owner!
+ (fn [w]
+   (doseq [[_ {:keys [chat-ctx execution-ctx]}] @room-agent-ctxs
+           :when (identical? w execution-ctx)]
+     (try (chat-ctx/release-sci-in! chat-ctx w)
+          (catch Throwable t
+            (tel/log! {:level :warn :id ::completion-cleanup-failed :data {:error (ex-message t)}}
+                      "A completed world's working-context cleanup failed"))))
+   (interpreters/release-world-entries! w)))
