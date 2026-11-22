@@ -431,7 +431,9 @@
   (when expected-interpreter
     ;; a staged fork of the interpreter (`stage-ctx!` added extensions)
     ;; replaces the registered one; the old one retires
-    (interpreters/replace! expected-interpreter interpreter (:execution-ctx entry)))
+    (interpreters/replace! expected-interpreter interpreter (:execution-ctx entry))
+    ;; its background inference jobs move with it (cancelled on its release)
+    ((requiring-resolve 'dvergr.sandbox.ns.data/adopt-foerster-session!) expected-interpreter interpreter))
   (when published? (reset! published? true))
   (swap! room-agent-ctxs assoc key entry)
   (when system-prompt

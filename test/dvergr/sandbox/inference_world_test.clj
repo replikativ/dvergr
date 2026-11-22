@@ -6,6 +6,7 @@
             [dvergr.runtime.ctx :as rctx]
             [dvergr.sandbox :as sandbox]
             [dvergr.sandbox.ns.data :as data-ns]
+            [org.replikativ.foerster.sandbox]
             [org.replikativ.spindel.v2.core :as v2]
             [sci.core :as sci]))
 
@@ -161,3 +162,23 @@
             "the host entries stay"))
       (finally
         (v2/release-world! root)))))
+
+(deftest background-jobs-follow-an-interpreter-replacement
+  ;; review 6c: after a staged extension install replaced the interpreter
+  ;; (`interpreters/replace!`), its release still cancels the background
+  ;; jobs started before, and those started through inherited namespaces
+  (let [root (rctx/world)]
+    (try
+      (let [old (sandbox/fork-for-session root)
+            _ (data-ns/install-foerster! old root)
+            sessions @#'dvergr.sandbox.ns.data/foerster-sessions
+            jobs (:jobs (.get sessions (:env old)))
+            _ (.add jobs :job-before)
+            new (sci/fork old)
+            cancelled (atom #{})]
+        (data-ns/adopt-foerster-session! old new)
+        (.add jobs :job-through-inherited-namespaces)
+        (with-redefs [org.replikativ.foerster.sandbox/cancel-job! #(swap! cancelled conj %)]
+          (data-ns/release-foerster! new))
+        (is (= #{:job-before :job-through-inherited-namespaces} @cancelled)))
+      (finally (v2/release-world! root)))))

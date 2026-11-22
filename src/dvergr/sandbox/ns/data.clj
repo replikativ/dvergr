@@ -449,12 +449,32 @@
                           (doc/with-docs ns-map (apply dissoc (get docs ns-sym) dvergr-infer))))
     sci-ctx))
 
+(defn adopt-foerster-session!
+  "`new`, an `sci/fork` of `old`, took `old`'s place (`interpreters/replace!`,
+   a staged extension install): the background jobs `old` started — and
+   those `new` starts through the namespaces it inherited, whose job set is
+   `old`'s — are `new`'s to cancel on its release."
+  [old new]
+  (locking foerster-sessions
+    (when-let [session (.get foerster-sessions (:env old))]
+      (.remove foerster-sessions (:env old))
+      (if-let [mine (.get foerster-sessions (:env new))]
+        (let [^java.util.Set jobs (:jobs mine)]
+          (.addAll jobs (locking (:jobs session) (vec (:jobs session))))
+          ;; the inherited namespaces keep adding to `old`'s set
+          (.put foerster-sessions (:env new)
+                (assoc mine :also (conj (vec (:also mine)) (:jobs session)))))
+        (.put foerster-sessions (:env new) session))))
+  nil)
+
 (defn release-foerster!
   "Cancel the background inference jobs `sci-ctx` started (its release)."
   [sci-ctx]
-  (when-let [{:keys [jobs]} (locking foerster-sessions
+  (when-let [{:keys [jobs also]} (locking foerster-sessions
                               (let [s (.get foerster-sessions (:env sci-ctx))]
                                 (.remove foerster-sessions (:env sci-ctx))
                                 s))]
     (let [cancel-job! @(requiring-resolve 'org.replikativ.foerster.sandbox/cancel-job!)]
-      (doseq [job (locking jobs (vec jobs))] (try (cancel-job! job) (catch Throwable _ nil))))))
+      (doseq [js (cons jobs also)
+              job (locking js (vec js))]
+        (try (cancel-job! job) (catch Throwable _ nil))))))
