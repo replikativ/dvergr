@@ -23,7 +23,8 @@
    (`close-room-work!` cancels and joins them before a fork's quiescence is
    sealed; `recover-room-work!` reopens admission after a failed teardown)."
   (:require [org.replikativ.spindel.v2.core :as v2]
-            [dvergr.room.registry :as room-registry]))
+            [dvergr.room.registry :as room-registry]
+            [dvergr.runtime.ctx :as runtime-ctx]))
 
 (def default-ceiling
   {:controllers 16
@@ -315,6 +316,23 @@
     (swap! (.-state n) assoc ::closing true)
     (v2/post! (.-ingress n) [:cancel])
     nil))
+
+(defn acting!
+  "Refuse operation `op` on `controller` unless the calling code acts in the
+   controller's own room world: a fork of it (a `:ctx` fork, a Run world, a
+   `:world-policy :fork` particle) must not drive the room's work, and a fresh
+   inference world is refused like any capability
+   (`runtime-ctx/selected-world`). Returns `controller`."
+  [controller op]
+  (let [^Controller c (if (instance? Controller controller)
+                        controller
+                        (throw (ex-info "Expected a spindel.work controller" {:type ::invalid-controller})))
+        owner (.-owner-context c)]
+    (when-not (identical? owner (runtime-ctx/selected-world owner))
+      (throw (ex-info (str "spindel.work/" op ": a controller belongs to its room's world; "
+                           "a fork of that world cannot drive it")
+                      {:type ::foreign-world :op op})))
+    c))
 
 (defn not-ported
   "Event taps (`events`, `next-event`, `untap!`) are not ported to engine v2

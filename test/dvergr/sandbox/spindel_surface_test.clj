@@ -8,6 +8,7 @@
             [dvergr.sandbox :as sandbox]
             [dvergr.sandbox.ns.data :as data-ns]
             [dvergr.sandbox.work :as sandbox-work]
+            [org.replikativ.spindel.v2.core :as v2]
             [sci.core :as sci]))
 
 (def ^:private prelude
@@ -167,3 +168,32 @@
           (is (< (quot (- (System/nanoTime) t0) 1000000) 5000) "not after the loop's natural end")))
       (testing "absolve of a looping agent fn"
         (is (re-find #"budget" (str (ev "@(comb/absolve (task (fn [] (loop [n 0] (if (< n 3000000000) (recur (inc n)) n)))))"))))))))
+
+;; review 6c (probe R-D): a controller acts only from its room's world
+
+(deftest a-controller-acts-only-from-its-room-world
+  (let [room (d/make-room {:id (keyword (str "spindel-surface-owner-" (random-uuid))) :ctx (rctx/world)
+                           :store (memory/make)})
+        i (sandbox/fork-for-session (:ctx room))
+        seen (atom [])
+        ev (fn [code & opts] (apply sandbox/eval-code i (str prelude "(require '[infer] '[dist]) " code) opts))]
+    (try
+      (data-ns/add-spindel-extras-ns! i (:ctx room) {:room-id (:id room) :room-incarnation (:incarnation room)})
+      (data-ns/add-inference-ns! i)
+      (sci/intern i (sci/create-ns 'user nil) 'saw! #(swap! seen conj %))
+      (is (:success (ev "(def c (work/serial (fn [v] (saw! v)))) :ok")))
+      (testing "a speculative particle cannot start room work"
+        (ev "(count (infer/values @(infer/smc-infer (fn [] (task (work/submit! c :from-particle) (infer/sample (dist/normal 0 1)))) 4)))"
+            :timeout-ms 20000)
+        (Thread/sleep 300)
+        (is (= [] @seen)))
+      (testing "a fork of the room's world cannot drive its controller"
+        (let [fork (rctx/fork-world! (:ctx room))]
+          (try
+            (is (re-find #"cannot drive it"
+                         (str (get-in (ev "(work/submit! c :from-fork)" :execution-context fork) [:error :message]))))
+            (finally (v2/release-world! fork)))))
+      (testing "its own world can"
+        (is (:success (ev "(work/submit! c :own) (work/close! c) @(work/completion c) :ok")))
+        (is (= [:own] @seen)))
+      (finally (d/close-room! room)))))

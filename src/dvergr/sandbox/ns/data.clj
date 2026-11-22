@@ -197,11 +197,12 @@
                             'parallel   (work-fns :parallel)
                             'controller (fn ([work-fn] (create-work :serial {} work-fn))
                                           ([opts work-fn] (create-work (:strategy opts :serial) (dissoc opts :strategy) work-fn)))
-                            'submit!    sandbox-work/submit!
+                            'submit!    (fn ([c v] (sandbox-work/submit! (sandbox-work/acting! c "submit!") v))
+                                          ([c id v] (sandbox-work/submit! (sandbox-work/acting! c "submit!") id v)))
                             'snapshot   sandbox-work/snapshot
                             'completion sandbox-work/completion
-                            'close!     sandbox-work/close!
-                            'cancel!    sandbox-work/cancel!
+                            'close!     (fn [c] (sandbox-work/close! (sandbox-work/acting! c "close!")))
+                            'cancel!    (fn [c] (sandbox-work/cancel! (sandbox-work/acting! c "cancel!")))
                             'events     sandbox-work/not-ported
                             'next-event sandbox-work/not-ported
                             'untap!     sandbox-work/not-ported}
