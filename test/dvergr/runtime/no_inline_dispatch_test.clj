@@ -29,3 +29,25 @@
       (is (nil? (v2/no-inline (d/close-room! fork))) "joined, not stuck")
       (finally (d/close-room! parent)))))
 
+(deftest an-interrupted-spawn-request-leaves-no-unowned-task
+  ;; a no-inline caller waits for the owner to run its request; interrupted
+  ;; there, its task must not run on unowned
+  (let [room (d/room (keyword (str "no-inline-spawn-" (random-uuid))) (rctx/world))
+        created (promise)
+        outcome (promise)]
+    (try
+      (.interrupt (Thread/currentThread))
+      (is (thrown? InterruptedException
+                   (v2/no-inline
+                    (d/spawn-in! room #(let [t (v2/task (v2/sleep 60000) :ran)]
+                                         (deliver created t)
+                                         t)))))
+      (Thread/interrupted)
+      (let [t (deref created 5000 nil)]
+        (is (some? t) "the owner ran the request")
+        (deliver outcome (try (v2/value t 5000 ::timeout)
+                              (catch clojure.lang.ExceptionInfo e (if (v2/cancelled? e) ::cancelled e))))
+        (is (= ::cancelled @outcome) "and cancelled the task nobody holds"))
+      (finally
+        (Thread/interrupted)
+        (d/close-room! room)))))

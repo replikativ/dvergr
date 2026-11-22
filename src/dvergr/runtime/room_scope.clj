@@ -55,9 +55,14 @@
                (v2/task-with
                 {:fork-local true}
                 (loop [p pos]
-                  (when-let [[{:keys [f reply]} nx] (v2/await p)]
+                  (when-let [[{:keys [f reply claim]} nx] (v2/await p)]
                     ;; `f` creates its task here: a child of this run's scope
-                    (deliver reply (try [(f) nil] (catch Throwable t [nil t])))
+                    (let [r (try [(f) nil] (catch Throwable t [nil t]))]
+                      (if (.compareAndSet ^java.util.concurrent.atomic.AtomicReference claim :pending :replied)
+                        (deliver reply r)
+                        ;; its caller stopped waiting (interrupted): nobody
+                        ;; holds the task, so it does not run (no unowned work)
+                        (when-let [h (first r)] (v2/cancel-task! h))))
                     (recur nx)))))]
     (->Owner w task control)))
 
@@ -68,11 +73,21 @@
    racing the owner's end nor a later one waits."
   [{:keys [control task]} f]
   (let [reply (promise)
+        ;; :pending until the owner replies or the caller gives up waiting
+        claim (java.util.concurrent.atomic.AtomicReference. :pending)
         withdraw (v2/on-joined task #(deliver reply [nil (ex-info "The room's owner is closed"
                                                                   {:type ::closed})]))]
     (try
-      (v2/append! control {:f f :reply reply})
-      (let [[h t] @reply]
+      (v2/append! control {:f f :reply reply :claim claim})
+      (let [[h t] (try @reply
+                       (catch InterruptedException e
+                         ;; interrupted while waiting (a no-inline caller waits
+                         ;; for the owner's drainer): an abandoned request's
+                         ;; task is cancelled, by the owner when it has not
+                         ;; replied yet, else here
+                         (when-not (.compareAndSet claim :pending :abandoned)
+                           (when-let [h (first (deref reply 1000 nil))] (v2/cancel-task! h)))
+                         (throw e)))]
         (when t (throw t))
         h)
       (finally (withdraw)))))
