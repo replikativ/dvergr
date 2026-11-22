@@ -195,3 +195,46 @@
       (let [[r flag] (deref f 5000 ::stuck)]
         (is (contains? #{"TimeoutException" ::interrupted} r))
         (is (true? flag) "the caller's interruption is not cleared with the timer's")))))
+
+;; ---------------------------------------------------------------------------
+;; Evaluation threads run no foreign slices (D, spec Z#79) and own their
+;; thread state (S); review 6b probes 2 and 5
+
+(deftest an-interrupt-of-an-evaluation-never-lands-in-a-detached-tasks-slice
+  (with-interpreter [w i]
+    (let [d (binding [v2/*world* w] (v2/deferred))
+          user (sci/create-ns 'user nil)
+          bg-started (promise)
+          thread (promise)]
+      (sci/intern i user 'd d)
+      (sci/intern i user 'bg-started #(deliver bg-started (Thread/currentThread)))
+      (sci/intern i user 'release #(v2/deliver! d 1))
+      (let [bg (:value (ev i "(defn g [] 1)
+                              (def bg (task (await d) (bg-started)
+                                            (loop [n 0] (g) (if (< n 2000000) (recur (inc n)) :bg-done))))
+                              bg"))
+            f (future (deliver thread (Thread/currentThread))
+                      (try (let [r (ev i "(release) (loop [n 0] (g) (if (< n 50000000) (recur (inc n)) :eval-finished))"
+                                       :timeout-ms 30000)]
+                             [:returned (:value r)])
+                           (catch InterruptedException _ :interrupted)))]
+        (is (some? (deref bg-started 10000 nil)))
+        (is (not (identical? @bg-started @thread)) "the detached task's slice ran off the evaluating thread")
+        (.interrupt ^Thread @thread)
+        (is (= :interrupted (deref f 20000 ::stuck)) "the evaluation saw its interruption")
+        (is (= [:value :bg-done] (try [:value (v2/value bg 20000 ::timeout)]
+                                      (catch Throwable t [:failed (ex-message t)])))
+            "the detached task was not failed by it")))))
+
+(deftest a-later-evaluations-deadline-neither-kills-nor-charges-a-detached-task
+  (with-interpreter [w i]
+    (let [d (binding [v2/*world* w] (v2/deferred))
+          user (sci/create-ns 'user nil)]
+      (sci/intern i user 'd d)
+      (sci/intern i user 'release #(v2/deliver! d 1))
+      (let [bg (:value (ev i "(defn g [] 1)
+                              (def bg (task (await d) (loop [n 0] (g) (if (< n 3000000) (recur (inc n)) :bg-done))))
+                              bg"))
+            r (ev i "(release) (loop [] (g) (recur))" :timeout-ms 300)]
+        (is (= "TimeoutException" (get-in r [:error :type])) (pr-str r))
+        (is (= :bg-done (try (v2/value bg 30000 ::timeout) (catch Throwable t (ex-message t)))))))))

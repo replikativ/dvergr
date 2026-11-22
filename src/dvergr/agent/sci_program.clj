@@ -5,7 +5,8 @@
             [dvergr.sandbox :as sandbox]
             [dvergr.runtime.allocation :as allocation]
             [sci.core :as sci]
-            [sci.ctx-store :as ctx-store])
+            [sci.ctx-store :as ctx-store]
+            [org.replikativ.spindel.v2.core :as v2])
   (:import [java.io Writer]
            [java.nio.charset StandardCharsets]))
 
@@ -102,12 +103,19 @@
   "Run in the caller's supervised worker and fork-local SCI interpreter.
    check-run! is sticky host cancellation/deadline authority, not SCI input."
   [interpreter {:keys [source entrypoint args] :as program} task check-run!]
+  ;; no inline turns (spec H2, Z#79): no other task's slice runs on the
+  ;; program's thread
+  (v2/no-inline
   (allocation/call-with-scope
    (fn []
      (validate! program)
      (let [failure (atom nil)
            memory-check! (sandbox/make-resource-limits)
-           check! #(do (when-let [e @failure] (throw e)) (check-run!) (memory-check!))
+           ;; the program's own code only: inside a run's slice (one of its
+           ;; tasks) only the slice budget applies (`make-resource-limits`)
+           check! #(if (v2/active-run)
+                     (memory-check!)
+                     (do (when-let [e @failure] (throw e)) (check-run!) (memory-check!)))
            out (diagnostic-writer failure)
            err (diagnostic-writer failure)
            interpreter (sci/merge-opts interpreter {:interrupt-fn check!})
@@ -125,4 +133,4 @@
            (let [value (sci/eval-form interpreter invocation)
                  value (portable-value! value true check!)]
              (check!)
-             {:value value :stdout ((:text out)) :stderr ((:text err))})))))))
+             {:value value :stdout ((:text out)) :stderr ((:text err))}))))))))

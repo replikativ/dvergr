@@ -377,9 +377,10 @@
 
 (defn aborted?
   "True if a manager has aborted the process. Work-owners poll this
-   at safe points."
-  [process]
-  (= :aborted @(:status-signal process)))
+   at safe points. With `timeout-ms`, a read the world does not answer in
+   time counts as not aborted."
+  ([process] (= :aborted @(:status-signal process)))
+  ([process timeout-ms] (= :aborted (v2/value (:status-signal process) timeout-ms ::unknown))))
 
 (defn ->process
   "Wrap a spin body as a Process registered on chat-ctx. Starts the

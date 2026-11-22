@@ -1178,22 +1178,27 @@
                                      (if (> (count c) 50)
                                        (str (subs c 0 50) "…")
                                        c)))
-                     p (proc/register! chat-ctx {:description desc :grace-ms 30000})
-                     proc-aborted? (fn []
-                                     (or (and cancel? (cancel?))
-                                         (try (preserving-interrupt #(proc/aborted? p))
-                                              (catch Throwable _ false))))
-                     ok (try (sandbox/eval-code sci-ctx code
-                                                :timeout-ms @eval-timeout-ms
-                                                :cancel? proc-aborted?
-                                                :caller-cancelled? cancel?
-                                                :execution-context execution-ctx)
-                             (finally
-                               ;; the evaluation may end with its caller's
-                               ;; interruption set: it must reach the caller
-                               (preserving-interrupt
-                                #(try (when-not (proc/aborted? p) (proc/complete! p))
-                                      (catch Throwable _ nil)))))]
+                     ;; the process's whole lifecycle runs no inline turns
+                     ;; (spec H2, Z#79) and never waits unboundedly on the
+                     ;; world: registration and completion are queued writes,
+                     ;; status reads are bounded
+                     [p ok] (v2/no-inline
+                             (let [p (proc/register! chat-ctx {:description desc :grace-ms 30000})
+                                   proc-aborted? (fn []
+                                                   (or (and cancel? (cancel?))
+                                                       (try (preserving-interrupt #(proc/aborted? p 50))
+                                                            (catch Throwable _ false))))]
+                               [p (try (sandbox/eval-code sci-ctx code
+                                                          :timeout-ms @eval-timeout-ms
+                                                          :cancel? proc-aborted?
+                                                          :caller-cancelled? cancel?
+                                                          :execution-context execution-ctx)
+                                       (finally
+                                         ;; the evaluation may end with its caller's
+                                         ;; interruption set: it must reach the caller
+                                         (preserving-interrupt
+                                          #(try (when-not (proc/aborted? p 50) (proc/complete! p))
+                                                (catch Throwable _ nil)))))]))]
                  (do
                    ;; the eval's CPU and wall time: a recorded resource
                    (when-let [meter (:meter ok)]

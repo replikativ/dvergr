@@ -270,13 +270,19 @@
   [& {:keys [max-bytes] :or {max-bytes (* 4 1024 1024 1024)}}]
   (let [limits (allocation/interrupt-policy max-bytes)]
     (fn []
-      (try (limits)
-           (catch clojure.lang.ExceptionInfo e
-             ;; it cleared the thread's flag: the evaluation stays stopped
-             (when (= :thread-interrupt (:cause (ex-data e))) (interrupted! e))
-             (throw e)))
-      ;; the deadline/cancellation of the evaluation on this thread
-      (check-stop!))))
+      (if (v2/active-run)
+        ;; a run's slice, maybe another task's running inline on this
+        ;; thread: the thread's state (its interrupt flag, allocation scope,
+        ;; the evaluation's stop) is not its; only the slice budget applies
+        (v2sci/check-budget!)
+        (do
+          (try (limits)
+               (catch clojure.lang.ExceptionInfo e
+                 ;; it cleared the thread's flag: the evaluation stays stopped
+                 (when (= :thread-interrupt (:cause (ex-data e))) (interrupted! e))
+                 (throw e)))
+          ;; the deadline/cancellation of the evaluation on this thread
+          (check-stop!))))))
 
 ;; ---------------------------------------------------------------------------
 ;; IO Audit Log + Policies
@@ -494,6 +500,8 @@
     (v2/on-joined t #(expire! @slept))
     t))
 
+(declare eval-code*)
+
 (defn eval-code
   "Evaluate `code` in interpreter `sci-ctx`, inline on the calling thread:
    the host work of the caller's task (K4), so cancelling that task interrupts
@@ -513,12 +521,21 @@
    default 64K). A deadline or cancel cancels the v2 task a sandbox deref is
    waiting for. The result is returned once the code has stopped; a stopped
    evaluation answers a TimeoutException/CancellationException map with
-   `:partial?` and the output captured so far."
-  [sci-ctx code & {:keys [timeout-ms cancel? caller-cancelled? realize? execution-context output-limit]
-                   :or {output-limit 65536}}]
+   `:partial?` and the output captured so far.
+
+   The evaluation runs no inline turns (`v2/without-inline-turns`, spec H2,
+   Z#79): its host operations are handed to their world's drainer, so no
+   other task's slice runs on its thread with its interrupt, allocation scope
+   or stop."
+  [sci-ctx code & opts]
   (when (v2/active-run)
     (throw (ex-info "SCI evaluation is host work: it cannot run inside a body"
                     {:type ::engine-thread})))
+  (v2/without-inline-turns #(apply eval-code* sci-ctx code opts)))
+
+(defn- eval-code*
+  [sci-ctx code & {:keys [timeout-ms cancel? caller-cancelled? realize? execution-context output-limit]
+                   :or {output-limit 65536}}]
   (let [world (or execution-context (interpreters/world-of sci-ctx))
         stdout (output/create output-limit) stderr (output/create output-limit)
         thread (Thread/currentThread)
