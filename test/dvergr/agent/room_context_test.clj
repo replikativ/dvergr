@@ -15,15 +15,15 @@
             [dvergr.chat.context :as cctx]
             [dvergr.chat.schema :as schema]
             [datahike.api :as dh]
-            [org.replikativ.spindel.engine.component :as component]
-            [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.engine.context :as ctx]))
+            [dvergr.runtime.ctx :as rctx]
+            [dvergr.sandbox.interpreters :as interpreters]
+            [org.replikativ.spindel.v2.core :as v2]))
 
 (defn- ledger-count [conn]
   (or (dh/q '[:find (count ?e) . :where [?e :ledger/id _]] @conn) 0))
 
 (defn- roles+contents [chat-ctx]
-  (binding [ec/*execution-context* (:spindel-ctx chat-ctx)]
+  (binding [v2/*world* (:spindel-ctx chat-ctx)]
     (mapv (juxt :message/role :message/content) (cctx/get-messages chat-ctx))))
 
 (defn- non-system-contents [chat-ctx]
@@ -32,8 +32,8 @@
        (map second)))
 
 (deftest ensure-ctx-caches-and-seeds-from-store
-  (let [c (ctx/create-execution-context)]
-    (binding [ec/*execution-context* c]
+  (let [c (rctx/world)]
+    (binding [v2/*world* c]
       (let [room (d/make-room {:id :rc-seed :ctx c :store (mem/make)})]
         (d/post! room (d/message :alice :var "earlier message" nil {:role :user}))
         (Thread/sleep 150)
@@ -47,7 +47,7 @@
 
 (deftest concurrent-first-context-creation-is-singleton
   (testing "one Room fence covers component allocation and cache publication"
-    (let [c (ctx/create-execution-context)
+    (let [c (rctx/world)
           room (d/make-room {:id :rc-concurrent-first :ctx c :store (mem/make)})
           original turn/new-working-ctx
           constructor-entered (promise)
@@ -75,15 +75,14 @@
                 (is (not= ::timeout first-ctx))
                 (is (identical? first-ctx second-ctx))
                 (is (= 1 @calls))
-                (is (= 1 (count (binding [ec/*execution-context* c]
-                                  (component/registered)))))))))
+                (is (= 1 (count (interpreters/in-world c))))))))
         (finally
           (deliver release-constructor true)
           (rc/drop-ctx! :rc-concurrent-first :var)
-          (ctx/close-context! c))))))
+          (v2/release-world! c))))))
 
 (deftest failed-hydration-is-unpublished-and-retryable
-  (let [c (ctx/create-execution-context)
+  (let [c (rctx/world)
         room (d/make-room {:id :rc-hydration-retry :ctx c :store (mem/make)})
         original d/messages
         original-constructor turn/new-working-ctx
@@ -105,8 +104,7 @@
                                               {:budget-dollars 1.0
                                                :system-prompt "must not leak"})))
         (is (nil? (rc/lookup (:id room) :var)))
-        (is (empty? (binding [ec/*execution-context* c]
-                      (component/registered))))
+        (is (empty? (interpreters/in-world c)))
         (is (zero? @constructor-calls)
             "fallible durable hydration precedes all ChatContext signals")
         (let [retried (rc/ensure-ctx! room :var
@@ -114,13 +112,12 @@
                                        :system-prompt "must not leak"})]
           (is (some? retried))
           (is (= 1 @constructor-calls))
-          (is (= 1 (count (binding [ec/*execution-context* c]
-                            (component/registered)))))))
+          (is (= 1 (count (interpreters/in-world c))))))
       (finally
         (d/close-room! room)))))
 
 (deftest inbound-admission-waits-for-context-publication
-  (let [c (ctx/create-execution-context)
+  (let [c (rctx/world)
         room (d/make-room {:id :rc-admission-during-hydration
                            :ctx c :store (mem/make)})
         original d/messages
@@ -150,7 +147,7 @@
         (d/close-room! room)))))
 
 (deftest working-context-construction-releases-on-rebind-failure
-  (let [c (ctx/create-execution-context)]
+  (let [c (rctx/world)]
     (try
       (with-redefs [sandbox/setup-agent-namespaces!
                     (fn [& _]
@@ -159,13 +156,12 @@
                               #"injected namespace failure"
                               (turn/new-working-ctx
                                {:execution-ctx c :title "failing"})))
-        (is (empty? (binding [ec/*execution-context* c]
-                      (component/registered)))))
+        (is (empty? (interpreters/in-world c))))
       (finally
-        (ctx/close-context! c)))))
+        (v2/release-world! c)))))
 
 (deftest unregister-fences-context-creation-and-stale-access
-  (let [c (ctx/create-execution-context)
+  (let [c (rctx/world)
         room (d/make-room {:id :rc-unregister-race :ctx c :store (mem/make)})
         original turn/new-working-ctx
         constructor-entered (promise)
@@ -181,46 +177,43 @@
           (is (true? (deref constructor-entered 3000 ::timeout)))
           (let [unregister-result
                 (future
-                  (binding [ec/*execution-context* c]
+                  (binding [v2/*world* c]
                     (registry/unregister! (:id room))))]
             (deliver release-constructor true)
             (is (not= ::timeout (deref ensure-result 10000 ::timeout)))
             (is (nil? (deref unregister-result 10000 ::timeout)))
-            (is (nil? (binding [ec/*execution-context* c]
+            (is (nil? (binding [v2/*world* c]
                         (registry/lookup (:id room)))))
             (is (nil? (rc/lookup (:id room) :var)))
-            (is (empty? (binding [ec/*execution-context* c]
-                          (component/registered))))
+            (is (empty? (interpreters/in-world c)))
             (is (thrown-with-msg? clojure.lang.ExceptionInfo
                                   #"closed Room incarnation"
                                   (rc/ensure-ctx! room :var
                                                   {:budget-dollars 1.0}))))))
       (finally
         (deliver release-constructor true)
-        (ctx/close-context! c)))))
+        (v2/release-world! c)))))
 
 (deftest resource-cleanup-failure-retains-component-for-retry
-  (let [c (ctx/create-execution-context)
+  (let [c (rctx/world)
         working (turn/new-working-ctx {:execution-ctx c :title "cleanup"})]
     (try
-      (is (= 1 (count (binding [ec/*execution-context* c]
-                        (component/registered)))))
+      (is (= 1 (count (interpreters/in-world c))))
       (with-redefs [sandbox/release-agent-resources!
                     (fn [& _] (throw (java.io.IOException. "injected cleanup failure")))]
         (is (thrown-with-msg? java.io.IOException
                               #"injected cleanup failure"
                               (cctx/release-sci-in! working c))))
-      (is (= 1 (count (binding [ec/*execution-context* c]
-                        (component/registered)))))
+      (is (= 1 (count (interpreters/in-world c))))
       (cctx/release-sci-in! working c)
-      (is (empty? (binding [ec/*execution-context* c] (component/registered))))
+      (is (empty? (interpreters/in-world c)))
       (finally
         (cctx/release-sci-in! working c)
-        (ctx/close-context! c)))))
+        (v2/release-world! c)))))
 
 (deftest room-observation-does-not-bypass-attention
-  (let [c (ctx/create-execution-context)]
-    (binding [ec/*execution-context* c]
+  (let [c (rctx/world)]
+    (binding [v2/*world* c]
       (let [room (d/make-room {:id :rc-no-eager-fold :ctx c :store (mem/make)})
             cc   (rc/ensure-ctx! room :var {:budget-dollars 1.0})]
         (try
@@ -236,8 +229,8 @@
           (finally (rc/drop-ctx! :rc-no-eager-fold :var)))))))
 
 (deftest append-inbound-dedups-by-id
-  (let [c (ctx/create-execution-context)]
-    (binding [ec/*execution-context* c]
+  (let [c (rctx/world)]
+    (binding [v2/*world* c]
       (let [room (d/make-room {:id :rc-dedup :ctx c :store (mem/make)})
             cc   (rc/ensure-ctx! room :var {:budget-dollars 1.0})
             id   (random-uuid)]
@@ -250,7 +243,7 @@
           (finally (rc/drop-ctx! :rc-dedup :var)))))))
 
 (deftest forked-working-context-owns-child-persistence
-  (let [parent-ctx (ctx/create-execution-context)
+  (let [parent-ctx (rctx/world)
         child-ctx* (atom nil)
         parent-conn (schema/create-chat-db!
                      {:store {:backend :memory :id (random-uuid)}})
@@ -261,8 +254,10 @@
                              :store (store-dh/make parent-conn)})]
     (try
       (let [working (rc/ensure-ctx! parent :var {:budget-dollars 1.0})]
-        (let [child-ctx (ctx/fork-context parent-ctx :mode :frozen)
+        (let [child-ctx (rctx/fork-world! parent-ctx)
               _ (reset! child-ctx* child-ctx)
+              ;; the fork step `:ctx` fork construction runs (port step 6d)
+              _ (rc/fork-interpreters! parent child-ctx)
               child (d/make-room {:id :rc-db-child
                                   :ctx child-ctx
                                   :store (store-dh/make child-conn)})]
@@ -283,14 +278,14 @@
         (dh/release child-conn)
         (dh/release parent-conn)
         (when-let [child-ctx @child-ctx*]
-          (ctx/close-context! child-ctx))
-        (ctx/close-context! parent-ctx)))))
+          (v2/release-world! child-ctx))
+        (v2/release-world! parent-ctx)))))
 
 (deftest durable-attention-rebuilds-provider-projection
   (testing "Run triggers and :include decisions enter provider input while
             durable :remember facts remain outside it"
-    (let [c (ctx/create-execution-context)]
-      (binding [ec/*execution-context* c]
+    (let [c (rctx/world)]
+      (binding [v2/*world* c]
         (let [room (d/make-room {:id :rc-cons :ctx c :store (mem/make)})
               trigger (d/message :alice :var "trigger" nil {:role :user})
               remembered (d/message :bob :var "remember only" nil {:role :user})]
@@ -323,8 +318,8 @@
 
 (deftest legacy-runs-materialize-a-provider-baseline
   (testing "pre-attention rooms keep non-trigger history even when Runs exist"
-    (let [c (ctx/create-execution-context)]
-      (binding [ec/*execution-context* c]
+    (let [c (rctx/world)]
+      (binding [v2/*world* c]
         (let [room (d/make-room {:id :rc-legacy-cutover :ctx c :store (mem/make)})
               trigger (d/message :alice :var "old trigger" nil {:role :user})
               context (d/message :bob :var "old supporting context" nil {:role :user})
@@ -369,8 +364,8 @@
 
 (deftest baseline-marker-lookup-is-not-history-bounded
   (testing "an aged migration marker cannot retroactively admit ignored speech"
-    (let [c (ctx/create-execution-context)]
-      (binding [ec/*execution-context* c]
+    (let [c (rctx/world)]
+      (binding [v2/*world* c]
         (let [room-id :rc-aged-baseline-marker
               room (d/make-room {:id room-id :ctx c :store (mem/make)})
               original (d/message :alice :var "legacy baseline" nil {:role :user})
