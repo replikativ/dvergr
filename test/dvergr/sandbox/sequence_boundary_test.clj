@@ -3,19 +3,19 @@
             [datahike.api :as d]
             [dvergr.sandbox :as sandbox]
             [dvergr.sandbox.ns.datahike :as database]
-            [org.replikativ.spindel.engine.context :as context]
-            [org.replikativ.spindel.engine.core :as ec]
+            [dvergr.runtime.ctx :as rctx]
+            [org.replikativ.spindel.v2.core :as v2]
             [sci.core :as sci]
             [sci.fork :as fork]))
 
 (defn- with-interpreter [f]
-  (let [runtime (context/create-execution-context)
+  (let [runtime (rctx/world)
         interpreter (sandbox/fork-for-session runtime)]
     (try
-      (binding [ec/*execution-context* runtime] (f runtime interpreter))
+      (binding [v2/*world* runtime] (f runtime interpreter))
       (finally
         (sci/retire! interpreter)
-        (context/close-context! runtime)))))
+        (v2/release-world! runtime)))))
 
 (deftest regex-results-are-immutable-sequences-across-forks
   (with-interpreter

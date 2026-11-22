@@ -1,7 +1,10 @@
 (ns dvergr.sandbox.uri-test
   (:require [clojure.test :refer [deftest is testing]]
             [dvergr.sandbox :as sandbox]
-            [org.replikativ.spindel.engine.context :as ctx]))
+            [dvergr.runtime.ctx :as rctx]
+            [dvergr.sandbox.interpreters :as interpreters]
+            [org.replikativ.spindel.v2.core :as v2]
+            [sci.core :as sci]))
 
 (def references
   [["feed.xml" "https://example.org/blog/feed.xml"]
@@ -22,11 +25,11 @@
       (is (= expected (:value r))))))
 
 (deftest uri-in-session-and-managed-world
-  (let [runtime (ctx/create-execution-context)]
+  (let [runtime (rctx/world)]
     (try
       (testing "ordinary session uses the same class surface"
         (check-uri (sandbox/fork-for-session runtime) runtime))
-      (let [ref (sandbox/create-spindel-sci-world! runtime)
+      (let [ref (sandbox/register-interpreter! runtime)
             interpreter (sandbox/sci-context-in runtime ref)]
         (sandbox/setup-agent-namespaces! interpreter runtime)
         (check-uri interpreter runtime)
@@ -34,9 +37,9 @@
                        interpreter
                        "(def location (atom (java.net.URI. \"https://example.org/blog/\")))"
                        :execution-context runtime)))
-        (let [child (ctx/fork-context runtime)]
+        (let [child (rctx/fork-world! runtime)]
           (try
-            (let [child-sci (sandbox/sci-context-in child ref)]
+            (let [child-sci (interpreters/register! (sci/fork interpreter) child)]
               (check-uri child-sci child)
               (is (= "https://example.org/blog/feed.xml"
                      (:value (sandbox/eval-code
@@ -46,12 +49,12 @@
               (is (= "https://example.org/blog/"
                      (:value (sandbox/eval-code interpreter "(str @location)"
                                                 :execution-context runtime)))))
-            (finally (ctx/close-context! child)))))
-      (finally (ctx/close-context! runtime)))))
+            (finally (v2/release-world! child)))))
+      (finally (v2/release-world! runtime)))))
 
 (deftest uri-does-not-enable-url-or-jvm-authority
-  (let [runtime (ctx/create-execution-context)
-        ref (sandbox/create-spindel-sci-world! runtime)
+  (let [runtime (rctx/world)
+        ref (sandbox/register-interpreter! runtime)
         interpreter (sandbox/sci-context-in runtime ref)]
     (try
       (sandbox/setup-agent-namespaces! interpreter runtime)
@@ -63,4 +66,4 @@
                     "(Class/forName \"java.lang.System\")"]]
         (is (false? (:success (sandbox/eval-code interpreter form
                                                  :execution-context runtime))) form))
-      (finally (ctx/close-context! runtime)))))
+      (finally (v2/release-world! runtime)))))
