@@ -9,7 +9,7 @@
             [datahike.api :as dh]
             [dvergr.effects :as effects]
             [dvergr.runtime.ctx :as runtime-ctx]
-            [org.replikativ.spindel.engine.core :as rtc]
+            [dvergr.runtime.host :as host]
             [org.replikativ.spindel.v2.core :as v2]
             [dvergr.sandbox.ns.doc :as doc]))
 
@@ -175,7 +175,7 @@
                                 source-room))
         ;; Helpers
         resolve-room    (fn [ref]
-                          (binding [rtc/*execution-context* (selected-ctx)]
+                          (binding [v2/*world* (selected-ctx)]
                             (cond
                               (and (map? ref) (:id ref))
                               (rreg-lookup* (:id ref))            ; canonical Room only
@@ -197,7 +197,7 @@
                                  agent-ids parent-id]
                           :as _opts}]
                       (let [world (selected-ctx)]
-                        (binding [rtc/*execution-context* world]
+                        (binding [v2/*world* world]
                           (let [aset (set (or agents agent-ids))]
                             (create-room!*
                              (cond-> {:title title
@@ -210,7 +210,7 @@
                             {:slug slug :title (or title slug) :agents aset
                              :room (view (rreg-lookup* (slug->id* slug)))}))))
         list-fn     (fn [& {:keys [where]}]
-                      (binding [rtc/*execution-context* (selected-ctx)]
+                      (binding [v2/*world* (selected-ctx)]
                         ;; the caller's predicate sees views too
                         (cond->> (mapv view (rreg-list*))
                           where (filterv where))))
@@ -225,7 +225,7 @@
                                              (str/join ", " claimed))
                                         {:refused (vec claimed)})))
                       (if-let [room (resolve-room ref)]
-                        (binding [rtc/*execution-context* (:ctx room)]
+                        (binding [v2/*world* (:ctx room)]
                           (post* room (msg* (or (when acting-agent (acting-agent)) :sandbox)
                                             nil content nil {}))
                           {:posted-to (:id room) :content content})
@@ -235,7 +235,7 @@
                         (messages* room (cond-> {} limit (assoc :limit limit)
                                                 since (assoc :since since)))))
         children-fn (fn [ref]
-                      (binding [rtc/*execution-context* (selected-ctx)]
+                      (binding [v2/*world* (selected-ctx)]
                         (when-let [room (resolve-room ref)]
                           (mapv view (rreg-children* (:id room))))))
         set-parent-fn (fn [child-ref parent-ref]
@@ -254,7 +254,7 @@
                         (leave-agent!* room agent-id)
                         {:left agent-id :room (:id room)}))
         delete-fn   (fn [ref]
-                      (binding [rtc/*execution-context* (selected-ctx)]
+                      (binding [v2/*world* (selected-ctx)]
                         (if-let [room (resolve-room ref)]
                           (do
                             ;; An SCI evaluation cannot synchronously join its
@@ -280,20 +280,33 @@
         ;; the documented fork→work→merge!/discard! loop needs. `fork-room`'s
         ;; own default (`:none`, shared ctx) is for message-only probes; an
         ;; agent can still ask for it explicitly — explicit opts win.
+        ;; A `:ctx` fork with a participant that has an SCI working context
+        ;; comes with port step 6d (its interpreter is not forked yet: the
+        ;; participant would be missing from the fork): refused until then.
+        sci-participants? (fn [room]
+                            (let [working? (requiring-resolve 'dvergr.agent.room-context/working-context?)]
+                              (some #(working? room %) (keys @(:participants room)))))
         fork-fn     (fn fork-fn
                       ([ref] (fork-fn ref {}))
                       ([ref opts]
-                       (binding [rtc/*execution-context* (selected-ctx)]
+                       (host/refuse-in-body! "dvergr.room/fork!" {})
+                       (binding [v2/*world* (selected-ctx)]
                          (when-let [room (resolve-room ref)]
-                           (binding [rtc/*execution-context* (:ctx room)]
-                             (view (fork-room* room (merge {:isolation :ctx} opts))))))))
+                           (let [opts (merge {:isolation :ctx} opts)]
+                             (when (and (= :ctx (:isolation opts)) (sci-participants? room))
+                               (throw (ex-info (str "An isolated (:ctx) fork of a room with SCI participants "
+                                                    "is not available yet (port step 6d); fork with {:isolation :none}")
+                                               {:type ::forks-with-sci-in-6d :room-id (:id room)})))
+                             (binding [v2/*world* (:ctx room)]
+                               (view (fork-room* room opts))))))))
         merge-fn    (fn [parent-ref fork-ref]
-                      (let [[parent fork] (binding [rtc/*execution-context* (selected-ctx)]
+                      (host/refuse-in-body! "dvergr.room/merge!" {})
+                      (let [[parent fork] (binding [v2/*world* (selected-ctx)]
                                             [(resolve-room parent-ref) (resolve-room fork-ref)])]
                         (cond
                           (nil? parent) {:error (str "Room not found: " parent-ref)}
                           (nil? fork)   {:error (str "Room not found: " fork-ref)}
-                          :else (let [result (try (binding [rtc/*execution-context* (:ctx fork)]
+                          :else (let [result (try (binding [v2/*world* (:ctx fork)]
                                                     (merge-room* parent fork))
                                                   (catch clojure.lang.ExceptionInfo e
                                                     ;; a discard holds or settled the fork
@@ -304,11 +317,12 @@
                                     (view result)
                                     result)))))
         discard-fn  (fn [fork-ref]
-                      (if-let [fork (binding [rtc/*execution-context* (selected-ctx)]
+                      (host/refuse-in-body! "dvergr.room/discard!" {})
+                      (if-let [fork (binding [v2/*world* (selected-ctx)]
                                       (resolve-room fork-ref))]
                         (let [snapshot (view fork)]
                           (let [{:keys [outcome settlement in-progress?]}
-                                (binding [rtc/*execution-context* (:ctx fork)]
+                                (binding [v2/*world* (:ctx fork)]
                                   (discard-outcome* fork))]
                             ;; a merge holds or settled the fork: this
                             ;; discard did nothing
@@ -320,20 +334,20 @@
                         {:error (str "Room not found: " fork-ref)}))
         ;; Merge review — the per-system diff + tier the agent reads to decide.
         diff-fn     (fn [fork-ref]
-                      (binding [rtc/*execution-context* (selected-ctx)]
+                      (binding [v2/*world* (selected-ctx)]
                         (some-> (resolve-room fork-ref) fork-diff*)))
         review-fn   (fn [fork-ref]
-                      (binding [rtc/*execution-context* (selected-ctx)]
+                      (binding [v2/*world* (selected-ctx)]
                         (some-> (resolve-room fork-ref) fork-review*)))
         forks-fn    (fn []
-                      (binding [rtc/*execution-context* (selected-ctx)]
+                      (binding [v2/*world* (selected-ctx)]
                         (mapv view (rreg-list* :where #(some? (:forked-from @(:meta %)))))))
         participants-fn (fn [ref]
-                          (when-let [room (binding [rtc/*execution-context* (selected-ctx)]
+                          (when-let [room (binding [v2/*world* (selected-ctx)]
                                             (resolve-room ref))]
                             (vec (keys @(:participants room)))))
         root-fn     (fn []
-                      (binding [rtc/*execution-context* (selected-ctx)]
+                      (binding [v2/*world* (selected-ctx)]
                         (view (or (rreg-lookup* :daemon)
                                   ((requiring-resolve 'dvergr.room.registry/discourse-root))))))]
     (doc/with-docs

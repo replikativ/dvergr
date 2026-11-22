@@ -1194,7 +1194,7 @@
                                              :incarnation room-incarnation}})
         ;; dvergr.mail/*inbox* — the room's attached mailbox conn (fork-aware),
         ;; nil when no mailbox attached. Read helpers are seed source (dvergr/mail/).
-        (ns-mail/add-mail-ns! sci-ctx)
+        (ns-mail/add-mail-ns! sci-ctx spindel-ctx)
         (ns-agent/add-actors-ns! sci-ctx sys-conn binding-resolver boundary)
         (ns-agent/add-skills-ns! sci-ctx sys-conn boundary)
         (ns-agent/add-tasks-ns! sci-ctx sys-conn binding-resolver boundary)))
