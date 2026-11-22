@@ -235,3 +235,11 @@
   (when (v2/active-run)
     (throw (ex-info (str operation " is a host operation: it cannot run inside a body")
                     (merge {:type ::requires-host :operation operation} data)))))
+
+(defn host-only
+  "`f`, refusing (`refuse-in-body!`) when called inside a body: for sandbox
+   capabilities that block on outside I/O (a model call, an HTTP request, a
+   process), which would hold the world for their duration (port step 6c,
+   Q-6c-6). Keeps `f`'s metadata."
+  [operation f]
+  (with-meta (fn [& args] (refuse-in-body! operation {}) (apply f args)) (meta f)))

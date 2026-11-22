@@ -51,8 +51,8 @@
                                 content (or opts {})))]
     (sci/add-namespace! sci-ctx 'llm
                         (doc/with-docs
-                          {'call      call-fn
-                           'summarize summarize-fn}
+                          {'call      (host/host-only "llm/call" call-fn)
+                           'summarize (host/host-only "llm/summarize" summarize-fn)}
                           '{call      [([system-prompt content] [system-prompt content opts]) "One-shot call to a CHEAP model — for mechanical language work (extract, classify, rewrite) inside a larger job, not for reasoning you should do yourself. `opts` takes :max-tokens. Available only when this sandbox has provider-effect authority."
                                        [:=> [:cat :string [:maybe :string]
                                              [:? [:map [:max-tokens {:optional true} :int]

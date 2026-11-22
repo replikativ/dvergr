@@ -3,7 +3,8 @@
    audited), proc (capability-gated), git (worktree-scoped), env, http
    (domain-policy gated), bash (muschel), process (monitoring). Includes the
    path/domain safety policies. Split out of dvergr.sandbox (Phase 4)."
-  (:require [dvergr.substrate.load :as load]
+  (:require [dvergr.runtime.host :as host]
+            [dvergr.substrate.load :as load]
             [sci.core :as sci]
             [clojure.string :as str]
             [jsonista.core :as j]
@@ -1146,13 +1147,15 @@
                                                          response))))
                                    (perform-request opts)))))))]
     (sci/add-namespace! sci-ctx 'babashka.http-client
-                        {'request do-request
+                        (update-vals
+                         {'request do-request
                          'get     (fn [url & [opts]] (do-request (merge {:url url :method :get} opts)))
                          'post    (fn [url & [opts]] (do-request (merge {:url url :method :post} opts)))
                          'put     (fn [url & [opts]] (do-request (merge {:url url :method :put} opts)))
                          'patch   (fn [url & [opts]] (do-request (merge {:url url :method :patch} opts)))
                          'head    (fn [url & [opts]] (do-request (merge {:url url :method :head} opts)))
-                         'delete  (fn [url & [opts]] (do-request (merge {:url url :method :delete} opts)))})))
+                         'delete  (fn [url & [opts]] (do-request (merge {:url url :method :delete} opts)))}
+                         #(host/host-only "babashka.http-client" %)))))
 
 (defn add-media-ns!
   "Expose document + vision processing to SCI, bound to a chat-ctx:
@@ -1206,9 +1209,9 @@
         extract-data (fn [path opts]
                        (charged #((requiring-resolve 'dvergr.media.vision/extract)
                                   (read-bytes path) (guess-mime path) opts)))]
-    (sci/add-namespace! sci-ctx 'doc {'extract-text extract})
-    (sci/add-namespace! sci-ctx 'vision {'describe describe
-                                         'extract extract-data})))
+    (sci/add-namespace! sci-ctx 'doc {'extract-text (host/host-only "doc/extract-text" extract)})
+    (sci/add-namespace! sci-ctx 'vision {'describe (host/host-only "vision/describe" describe)
+                                         'extract (host/host-only "vision/extract" extract-data)})))
 
 (defn add-bash-ns!
   "Expose intake.bash (muschel-backed shell) to SCI, bound to a chat-ctx.
@@ -1247,13 +1250,15 @@
                        (let [args (if (map? (first args)) (rest args) args)] ; ignore an opts map
                          (->result (run (str/join " " (map str args))))))]
     (sci/add-namespace! sci-ctx 'babashka.process
-                        {'shell shell 'sh shell})
+                        {'shell (host/host-only "babashka.process/shell" shell)
+                         'sh (host/host-only "babashka.process/sh" shell)})
     ;; muschel-specific introspection (not part of babashka.process). The
     ;; canonical shell surface for RUNNING commands is `babashka.process/shell`
     ;; (its real name — what the stdlib + prompt primitives table teach);
     ;; `dvergr.shell` adds the dvergr-only introspection (check/builtins/allowlist).
     (sci/add-namespace! sci-ctx 'dvergr.shell
-                        {'run run 'check check-fn 'builtins builtins-fn 'allowlist allowlist-fn})))
+                        {'run (host/host-only "dvergr.shell/run" run)
+                         'check check-fn 'builtins builtins-fn 'allowlist allowlist-fn})))
 
 (defn add-process-ns!
   "Expose the deliberable-process surface to SCI.
