@@ -246,9 +246,14 @@
 (deftest the-deadline-stops-an-evaluation-waiting-behind-a-busy-world
   (do
     (with-interpreter [w i]
-      (sci/intern i (sci/create-ns 'user nil) 'hc #(v2/get-in-world w [:x]))
+      (let [started (promise)]
+        (sci/intern i (sci/create-ns 'user nil) 'hc #(v2/get-in-world w [:x]))
+        (sci/intern i (sci/create-ns 'user nil) 'started #(deliver started true))
+        ;; the host call is queued behind the loop only once the loop runs
+        (sci/intern i (sci/create-ns 'user nil) 'wait-started #(deref started 5000 nil)))
       (let [t0 (System/nanoTime)
-            r (ev i "(defn g [] 1) (def t (task (loop [] (g) (recur)))) (hc) :after" :timeout-ms 300)
+            r (ev i "(defn g [] 1) (def t (task (started) (loop [] (g) (recur)))) (wait-started) (hc) :after"
+                  :timeout-ms 1000)
             ms (quot (- (System/nanoTime) t0) 1000000)]
         (is (= "TimeoutException" (get-in r [:error :type])) (pr-str r))
         (is (< ms 3000) "returned at its deadline, not when the loop ended")
