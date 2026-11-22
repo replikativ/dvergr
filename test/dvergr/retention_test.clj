@@ -16,8 +16,11 @@
             [dvergr.retention-support :as rs]
             [dvergr.room.store.memory :as memory]
             [dvergr.runtime.ctx :as rctx]
+            [dvergr.sandbox :as sandbox]
+            [dvergr.sandbox.ns.data :as data-ns]
             [dvergr.substrate.store-ids :as store-ids]
-            [dvergr.test-support :as ts])
+            [dvergr.test-support :as ts]
+            [org.replikativ.spindel.v2.core :as v2])
   (:import [java.lang.ref WeakReference]))
 
 (defn- closed-room-with-a-finished-run
@@ -153,3 +156,25 @@
       (is (zero? (durable)) "substrate.store-ids/durable keeps a deleted store's id file")
       (finally
         (doseq [f (reverse (file-seq (.toFile dir)))] (.delete ^java.io.File f))))))
+
+;; ---------------------------------------------------------------------------
+;; foerster sessions
+
+(defn- dropped-foerster-interpreter
+  "An interpreter with foerster's sandbox installed, dropped without its
+   release (a lost interpreter): a weak reference to its env."
+  []
+  (let [root (rctx/world)
+        interpreter (sandbox/create-interpreter)]
+    (try
+      (data-ns/install-foerster! interpreter root)
+      (is (some? (.get ^java.util.Map @#'data-ns/foerster-sessions (:env interpreter))))
+      (WeakReference. (:env interpreter))
+      (finally (v2/release-world! root)))))
+
+(deftest a-dropped-interpreters-foerster-session-is-collected
+  ;; foerster-sessions is weakly keyed by the interpreter's env: its value
+  ;; (foerster's namespaces, the job set) must not reach the env, or the
+  ;; entry would never clear
+  (let [env (dropped-foerster-interpreter)]
+    (is (rs/collected? env) "sandbox.ns.data/foerster-sessions keeps a dropped interpreter")))
