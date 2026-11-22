@@ -6,6 +6,7 @@
    settle this authority: a child receives resources only through one governed
    Kontor transfer from its parent wallet."
   (:require [dvergr.model.registry :as registry]
+            [dvergr.room.registry :as rreg]
             [dvergr.room.store :as store]
             [kontor.resource.identity :as kontor]
             [org.replikativ.spindel.v2.core :as v2])
@@ -229,22 +230,39 @@
 (defonce ^:private ledger-rooms
   ;; room id -> the control Room whose ledger holds the wallets a ledger
   ;; authority opened: a world records only its Room's id, since a Room
-  ;; (store, connection) cannot live in forked state
+  ;; (store, connection) cannot live in forked state. An entry lives while
+  ;; its Room is registered (`drop-ledger-room!`): a Room leaves the
+  ;; registry only after its close joined its world and Runs and its end
+  ;; settled its forks (their wallets returned), so nothing it funded spends
+  ;; or returns afterwards. Holding it longer kept every closed Room — its
+  ;; world, bus log and stores, and so every weak-keyed table of that world
+  ;; — reachable for the life of the process.
   (atom {}))
 
 (defn ledger-room
   "The control Room registered for ledger room id `room-id`
-   (`register-ledger-room!`), or nil: what returns a wallet after its Room
-   left the registry (a closing parent's forks)."
+   (`register-ledger-room!`), or nil once that Room left the registry."
   [room-id]
   (get @ledger-rooms room-id))
 
 (defn register-ledger-room!
   "Make `room`'s ledger reachable from the wallets of worlds its authority
-   funds (`dvergr.resource.authority/authority` calls it)."
+   funds (`dvergr.resource.authority/authority` calls it), until `room`
+   leaves the room registry."
   [room]
   (swap! ledger-rooms assoc (:id room) room)
   room)
+
+(defn- drop-ledger-room!
+  "The registry dropped room `room-id`: its ledger entry goes too, unless it
+   is the incarnation registered under the id since."
+  [room-id]
+  (swap! ledger-rooms (fn [m]
+                        (let [r (get m room-id)]
+                          (cond-> m
+                            (and r (not (identical? r (rreg/lookup room-id)))) (dissoc room-id))))))
+
+(rreg/add-unregister-hook! ::ledger-rooms drop-ledger-room!)
 
 (defn- charging-world
   "The world a charge made now is made in: the running body's, else the
