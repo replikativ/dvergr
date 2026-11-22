@@ -207,41 +207,6 @@
   ([x timeout-ms timeout-val]
    (if (v2/handle? x) (host-wait x timeout-ms timeout-val) (deref x timeout-ms timeout-val))))
 
-(deftype EngineFuture [task outcome]
-  ;; `future` in agent SCI (port step 6c, Q-6c-2): an owned task offloading
-  ;; the body; `outcome` (a promise) is delivered [value error?] when it ends
-  clojure.lang.IDeref
-  (deref [_] (host-wait task nil nil))
-  clojure.lang.IBlockingDeref
-  (deref [_ ms v] (host-wait task ms v))
-  clojure.lang.IPending
-  (isRealized [_] (realized? outcome))
-  java.util.concurrent.Future
-  (get [_] (host-wait task nil nil))
-  (get [_ t unit] (let [r (host-wait task (.toMillis ^java.util.concurrent.TimeUnit unit t) ::timeout)]
-                    (if (identical? ::timeout r) (throw (java.util.concurrent.TimeoutException.)) r)))
-  (isDone [_] (realized? outcome))
-  (isCancelled [_] (let [[v err?] (deref outcome 0 nil)]
-                     (boolean (and err? (or (= ::cancelled v) (v2/cancelled? v))))))
-  (cancel [_ _] (if (realized? outcome) false (do (v2/cancel-task! task) true))))
-
-(defn- engine-future-call
-  "`future-call` for agent SCI: `f` runs as an `offload` of a task, owned by
-   the world the evaluation binds (top level: released with it, a Run's
-   world's close stops it) or by the calling run (in a body: cancelled with
-   it). Deref is a host wait (refused in a body: await the task);
-   `future-cancel` cancels the task (interrupting `f`). Inherited by later
-   forks of the world like any of its tasks (an inherited offload fails
-   there, ::forked)."
-  [f]
-  (let [outcome (promise)
-        ;; the task reports its own outcome (also from a body, where a host
-        ;; wait edge is not available)
-        task (v2/task (try (let [v (v2/offload f)] (deliver outcome [v false]) v)
-                           (catch Throwable t (deliver outcome [t true]) (throw t))
-                           (finally (deliver outcome [::cancelled true]))))]
-    (EngineFuture. task outcome)))
-
 (defn- regex-result-snapshot
   "Snapshot matches from one finite input; never export a native Matcher cursor."
   [pattern text]
@@ -278,16 +243,6 @@
    ;; add-tap/remove-tap are withheld: the tap set is JVM-global, so a sandbox
    ;; fn registered there would see every other sandbox's (and the host's) taps.
    'Throwable->map (sci/copy-var Throwable->map clojure-core-ns)
-   'future-call    (sci/new-var 'future-call engine-future-call
-                                (assoc (select-keys (meta #'clojure.core/future-call) [:doc :arglists])
-                                       :ns clojure-core-ns))
-   'future         (sci/new-macro-var 'future (fn [_form _env & body] `(clojure.core/future-call (fn [] ~@body)))
-                                      (assoc (select-keys (meta #'clojure.core/future) [:doc :arglists])
-                                             :ns clojure-core-ns))
-   'future-cancel  (sci/copy-var future-cancel clojure-core-ns)
-   'future-done?   (sci/copy-var future-done? clojure-core-ns)
-   'future-cancelled? (sci/copy-var future-cancelled? clojure-core-ns)
-   'future?        (sci/copy-var future? clojure-core-ns)
    'deref          (sci/new-var 'deref sandbox-deref
                                 (assoc (select-keys (meta #'clojure.core/deref) [:doc :arglists])
                                        :ns clojure-core-ns))})
