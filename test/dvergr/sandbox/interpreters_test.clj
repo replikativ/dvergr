@@ -11,7 +11,7 @@
             [sci.core :as sci]))
 
 (def ^:private prelude
-  "(require '[org.replikativ.spindel.v2.core :refer [task await]]) ")
+  "(require '[org.replikativ.spindel.v2.core :refer [task await sleep]]) ")
 
 (defn- ev [w interpreter source]
   (v2sci/eval-string w interpreter (str prelude source)))
@@ -109,4 +109,50 @@
       (is (retired? p))
       (finally
         (when-not (d/room-closed? fork) (d/discard fork))
+        (d/close-room! parent)))))
+
+;; ---------------------------------------------------------------------------
+;; Q-6c-1 (port step 6c): a Run or attempt world is an SCI boundary
+
+(deftest an-sci-boundary-stops-the-read-through
+  (let [w (rctx/world)
+        run-world (rctx/mark-sci-boundary! (rctx/fork-world! w))
+        particle (v2/fork! run-world)
+        p (interpreters/register! (sandbox/create-interpreter) w)
+        r (interpreters/register! (sandbox/create-interpreter) run-world)
+        k (interpreters/key-of p)]
+    (try
+      (is (nil? (interpreters/resolve k run-world p)) "the parent's code is refused in the boundary world")
+      (is (nil? (interpreters/resolve k particle p)) "and in its unmanaged forks")
+      (is (identical? r (interpreters/resolve (interpreters/key-of r) particle r))
+          "the boundary world's own code reads through to its particles")
+      (finally
+        (doseq [x [particle run-world w]] (v2/release-world! x))))))
+
+(deftest a-top-level-task-inherited-by-a-boundary-world-leaves-the-parent-heap-alone
+  ;; probe P1 (port step 6c): without the boundary the copy ticked into the
+  ;; parent's heap from the fork
+  (let [w (rctx/world)
+        p (sandbox/fork-for-session w)]
+    (try
+      (ev w p "(def hits (atom [])) (def t (task (loop [n 0] (sleep 50) (swap! hits conj n) (recur (inc n)))))")
+      (is (wait-until #(seq (ev w p "@hits"))))
+      (let [run-world (rctx/mark-sci-boundary! (rctx/fork-world! w))]
+        (try
+          (Thread/sleep 600)
+          (let [hs (ev w p "@hits")]
+            (is (seq hs))
+            (is (= (count hs) (count (distinct hs))) "no tick ran twice: the copy did not write the parent's heap"))
+          (finally (v2/release-world! run-world))))
+      (finally (v2/release-world! w)))))
+
+(deftest a-run-world-is-an-sci-boundary
+  (let [parent (d/make-room {:id (keyword (str "boundary-" (random-uuid))) :ctx (rctx/world)
+                             :store ((requiring-resolve 'dvergr.room.store.memory/make))})
+        run-world ((requiring-resolve 'dvergr.agent.world/open!) parent (random-uuid) :discard)
+        w (:ctx (:work run-world))]
+    (try
+      (is (contains? (rctx/sci-boundaries w) (rctx/world-token w)))
+      (finally
+        ((requiring-resolve 'dvergr.agent.world/settle!) run-world :failed)
         (d/close-room! parent)))))

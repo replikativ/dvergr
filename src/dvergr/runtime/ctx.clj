@@ -69,6 +69,26 @@
   [w]
   (lineage w))
 
+(def ^:private sci-boundaries-path [:dvergr/sci-boundaries])
+
+(defn mark-sci-boundary!
+  "Mark `w` (a world dvergr made) as an SCI boundary: agent code of an
+   ancestor's interpreter does not run in `w` or its forks (port step 6c,
+   Q-6c-1). A Run or attempt world, which gets an interpreter of its own:
+   copies of the parent's agent tasks that `w` inherited fail at their next
+   slice instead of acting on the parent's heap. Returns `w`."
+  [w]
+  (let [token (or (world-token w)
+                  (throw (ex-info "Only a world dvergr made can be an SCI boundary"
+                                  {:type ::unmanaged-world})))]
+    (v2/swap-world! w update-in sci-boundaries-path (fnil conj #{}) token)
+    w))
+
+(defn sci-boundaries
+  "The tokens of `w`'s lineage marked as SCI boundaries."
+  [w]
+  (or (v2/get-in-world w sci-boundaries-path) #{}))
+
 (defn descendant-world?
   "True when `candidate` is `ancestor` or one of its forks."
   [candidate ancestor]

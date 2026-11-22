@@ -93,14 +93,25 @@
 
 (defn resolve
   "The interpreter code of `key` captured in `captured` runs in, in world `w`:
-   `w`'s own, else the nearest ancestor's (lineage tokens, newest first), else
+   `w`'s own, else the nearest ancestor's (lineage tokens, newest first) up
+   to the nearest SCI boundary (`runtime-ctx/mark-sci-boundary!`: a Run or
+   attempt world, where code of an ancestor's interpreter is refused), else
    `captured` while it is registered (a world outside the lineage, e.g. a
    fresh inference world); nil refuses."
   [key w captured]
-  (let [entries (get @registry key)]
-    (or (first (get entries w))
-        (some #(first (get entries %)) (rseq (vec (runtime-ctx/lineage-tokens w))))
-        (when (and captured (registered? key captured)) captured))))
+  (let [entries (get @registry key)
+        tokens (runtime-ctx/lineage-tokens w)
+        found (or (first (get entries w))
+                  (let [boundaries (if (seq tokens) (runtime-ctx/sci-boundaries w) #{})]
+                    (loop [ts (rseq (vec tokens))]
+                      (when-let [t (first ts)]
+                        (if-let [e (get entries t)]
+                          (first e)
+                          (if (contains? boundaries t) ::refused (recur (next ts))))))))]
+    (cond
+      (= ::refused found) nil
+      found found
+      (and captured (registered? key captured)) captured)))
 
 (defn resolver
   "The v2.sci resolver of the interpreters of `key`."
