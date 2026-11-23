@@ -122,9 +122,16 @@
 ;;   finish, a fork world's completion);
 ;; - `:funding`, while the call that funds it may still commit;
 ;; - `:child`, on the wallet a child refunds to, until the child is sealed;
-;; - `:dispatch`, on a dispatch record's payer, until the record settles.
+;; - `:dispatch`, on a dispatch record's payer, until the record settles;
+;; - `:admission`, on the payer of an admission no dispatch record covers;
+;; - `:scope`, on the effective payer of a host charge scope
+;;   (`with-spend-scope`), while it runs;
+;; - `:debit`, on the payer of one charge or consume for usage already
+;;   incurred, while its command is submitted (a replay of a committed one
+;;   takes none).
 ;;
-;; New liability is leased only while the wallet is `:open`. A close request
+;; New liability is leased only while the wallet is `:open`; a debit also
+;; while it is `:closing` (it adds none, it only delays the seal). A close request
 ;; moves it to `:closing`; the release of its last lease (in the same swap)
 ;; to `:sealing`, where its ledger's close worker, the only one that seals,
 ;; finds it. Nothing waits on itself, and the Room root is never leased or
@@ -192,23 +199,32 @@
       (signal-sealing! old new)))
   nil)
 
+(defn- lease-states
+  "The states in which a lease of `kind` is granted."
+  [kind]
+  (if (= :debit kind) #{:open :closing} #{:open}))
+
 (defn- acquire-in
-  "`m` with lease `handle` on `wallet`, when it is `:open`."
+  "`m` with lease `handle` on `wallet`, when its state grants `kind`."
   [m wallet handle kind subject]
-  (if (= :open (get-in m [wallet :state]))
+  (if (contains? (lease-states kind) (get-in m [wallet :state]))
     (assoc-in m [wallet :leases handle] {:kind kind :subject subject})
     m))
 
 (defn acquire-lease!
   "A lease of `kind` on `subject` for `wallet`: its handle, or nil when
    `wallet` has no entry in this process (the Room root). Liability is leased
-   only while the wallet is `:open`; otherwise throws `::wallet-closing`."
+   only while the wallet is `:open`, otherwise `::wallet-closing` is thrown;
+   a `:debit` also while it is `:closing`, otherwise `::wallet-sealed`."
   [wallet kind subject]
   (let [handle (Object.)
         [old new] (swap-vals! wallet-leases acquire-in wallet handle kind subject)]
     (cond
       (get-in new [wallet :leases handle]) handle
       (nil? (get old wallet)) nil
+      (= :debit kind) (throw (ex-info "The wallet is sealing: it takes no charge any more"
+                                      {:type ::wallet-sealed :wallet wallet :lease kind
+                                       :state (get-in old [wallet :state])}))
       :else (throw (ex-info "The wallet is closing: it takes no new liability"
                             {:type ::wallet-closing :wallet wallet :lease kind
                              :state (get-in old [wallet :state])})))))
@@ -351,7 +367,9 @@
    lease held), and release the lease once its outcome is known: it returned,
    or the ledger refused it. Any other failure (an interrupt, an I/O error)
    keeps the lease and hands the command to a resolver that replays it until
-   the ledger answers. Returns or throws as `submit!` did."
+   the ledger answers. Returns or throws as `submit!` did. The same holds for
+   any lease held around one exact, replayable ledger command (a debit, an
+   admission)."
   [wallet funding submit!]
   (let [outcome (try (submit!) (catch Throwable t t))]
     (if (and (instance? Throwable outcome) (not (refusal? outcome)))
@@ -404,6 +422,37 @@
    the Room has no sealing ledger)."
   [room wallet]
   (some-> (sealing-store room) (store/-wallet-seal wallet)))
+
+(defn- root? [room wallet] (= wallet (room-wallet-id (:id room))))
+
+(defn- sealed-refusal
+  "The refusal of `what` (a charge, an admission) against sealed `wallet`,
+   logged: the provider usage it stood for stays in the usage records."
+  [what wallet subject]
+  (tel/log! {:level :warn :id ::charge-after-seal :data {:wallet wallet :what what :subject subject}}
+            "A charge or admission against a sealed wallet is refused")
+  (ex-info "The wallet is sealed: nothing is charged to it any more"
+           {:type ::wallet-sealed :wallet wallet :what what}))
+
+(defn- lease-command!
+  "Lease `kind` on `payer`'s wallet around `submit!`, one exact ledger
+   command `id` (`fund!` releases it once its outcome is known). A command
+   with a receipt replays without a lease (it moves nothing new). A wallet
+   without custody here takes no lease: the Room root, or one already
+   sealed, which refuses it (`::wallet-sealed`, logged)."
+  [kind {:keys [room wallet]} id submit!]
+  (if (and id (store/-resource-receipt (resource-store! room) id))
+    (submit!)
+    (let [handle (try (acquire-lease! wallet kind id)
+                      (catch clojure.lang.ExceptionInfo e
+                        (if (= ::wallet-sealed (:type (ex-data e)))
+                          (throw (sealed-refusal kind wallet id))
+                          (throw e))))]
+      (when (and (nil? handle) (not (root? room wallet)) (wallet-seal room wallet))
+        (throw (sealed-refusal kind wallet id)))
+      (if handle
+        (fund! wallet handle submit!)
+        (submit!)))))
 
 (defn await-closed!
   "Wait up to `timeout-ms` for `wallet`'s seal: `{:state :sealed :seal s}`,
@@ -605,16 +654,23 @@
   "Consume resources from one Run into the global sink. A stable UUID `:id` is
    required so a retried effect cannot charge twice."
   [room run-id {:keys [id resources effective-date posted-at actor]}]
-  (store/-transfer-resources!
-   (resource-store! room)
-   (cond-> {:id id
-            :kind :consume
-            :source (kontor/account-ref (run-wallet-id run-id))
-            :destination kontor/sink-account
-            :resources resources}
-     effective-date (assoc :effective-date effective-date)
-     posted-at (assoc :posted-at posted-at)
-     actor (assoc :actor actor))))
+  (lease-command!
+   :debit {:room room :wallet (run-wallet-id run-id)} id
+   #(store/-transfer-resources!
+     (resource-store! room)
+     (cond-> {:id id
+              :kind :consume
+              :source (kontor/account-ref (run-wallet-id run-id))
+              :destination kontor/sink-account
+              :resources resources}
+       effective-date (assoc :effective-date effective-date)
+       posted-at (assoc :posted-at posted-at)
+       actor (assoc :actor actor)))))
+
+(defn cli-admission-id
+  "The one admission debit of single-use Run `run-id`."
+  [run-id]
+  (stable-id [:dvergr/cli-admission run-id]))
 
 (defn model-scope
   "Resolve opt-in dispatch authority from the original durable Run allocation,
@@ -764,6 +820,27 @@
             :world {:room room :wallet (:wallet state)}
             (throw (ex-info "Unknown world funding state" {:type ::invalid-world-wallet})))))
       bound)))
+
+(declare monetary-payer)
+
+(defn call-with-spend-scope
+  "Run `(f)` with `*spend-wallet*` bound to `spending`, under a `:scope`
+   lease on the payer its charges go to (the effective one: a funded world's
+   own wallet before the binding's): taken before `f` runs, so a payer that is
+   closing refuses the scope before any provider call (`::wallet-closing`),
+   and held until `f` returns, so the payer is not sealed under it."
+  [spending f]
+  (binding [*spend-wallet* spending]
+    (let [;; a payer that cannot pay at all refuses the charges themselves
+          {:keys [wallet]} (try (monetary-payer) (catch clojure.lang.ExceptionInfo _ nil))
+          handle (when wallet (acquire-lease! wallet :scope (:scope spending)))]
+      (try (f) (finally (release-lease! wallet handle))))))
+
+(defmacro with-spend-scope
+  "`call-with-spend-scope` over `body`: a host charge scope (an Attempt's
+   observation and its judge) made outside its payer's own world."
+  [spending & body]
+  `(call-with-spend-scope ~spending (fn [] ~@body)))
 
 (defn- monetary-payer []
   (when-let [{:keys [room run-id] :as payer} (current-payer)]
@@ -994,6 +1071,15 @@
         (doseq [[w h] leases] (release-lease! w h))
         (throw t)))))
 
+(defn- refuse-root-payer!
+  "A governed dispatch or admission whose actual payer is its ledger's Room
+   root is refused before any effect: the root never closes, so nothing would
+   fence what it pays for."
+  [{:keys [room wallet] :as payer}]
+  (when (and payer room (root? room wallet))
+    (throw (ex-info "A governed model dispatch is not paid by the Room's root wallet"
+                    {:type ::room-root-payer :room-id (:id room)}))))
+
 (defn- admission-payer
   "Who pays a dispatch's admission (`admit-model-dispatch!`)."
   []
@@ -1039,6 +1125,7 @@
           (throw (ex-info "A funded model dispatch must be made by a model call that settles it"
                           {:type ::unsettled-dispatch}))))
       (let [payers [(admission-payer) payer]]
+        (doseq [p payers] (refuse-root-payer! p))
         (if (and payer (pos? amount))
           (reserve! payer amount payers)
           (when *dispatches*
@@ -1321,8 +1408,9 @@
   [cost]
   (when (pos? cost)
     (when-let [{:keys [payer id]} (world-charge)]
-      (locking (wallet-lock (:wallet payer))
-        (debit-capped! payer id cost)))))
+      (lease-command! :debit payer id
+                      #(locking (wallet-lock (:wallet payer))
+                         (debit-capped! payer id cost))))))
 
 (defn spend-exhausted?
   "Is the wallet that would pay a charge made now spent? nil when no wallet
@@ -1364,8 +1452,17 @@
     (let [payer (or (current-payer) {:room room :wallet (run-wallet-id run-id)})
           command {:id (UUID/randomUUID) :kind :consume
                    :source (kontor/account-ref (:wallet payer)) :destination kontor/sink-account
-                   :resources {model-dispatches 1M}}]
-      (if-let [record (current-dispatch)]
+                   :resources {model-dispatches 1M}}
+          record (current-dispatch)]
+      (refuse-root-payer! payer)
+      (if (and record (some #(= (:wallet payer) (first %)) (:leases record)))
+        ;; the record's lease on this payer covers the admission
         (do (update-dispatch! (:id record) assoc :admission-command command :admission-payer payer)
             (submit-dispatch-command! (:id record) :admission-command payer))
-        (store/-transfer-resources! (resource-store! (:room payer)) command)))))
+        ;; an egress no record leases: an admission lease of its own, only
+        ;; while the payer is open; a sealed payer refuses it
+        (lease-command! :admission payer nil
+                        (if record
+                          #(do (update-dispatch! (:id record) assoc :admission-command command :admission-payer payer)
+                               (submit-dispatch-command! (:id record) :admission-command payer))
+                          #(store/-transfer-resources! (resource-store! (:room payer)) command)))))))

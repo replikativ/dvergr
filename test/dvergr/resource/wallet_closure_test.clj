@@ -592,3 +592,142 @@
         (is (nil? (resource/closure-state held)) "the next boot closes what was left")
         (is (nil? (room-store/-wallet-seal (:store room) held))))
       (finally (close! room conn)))))
+
+;; ---------------------------------------------------------------------------
+;; Debits, scopes and admissions (C4)
+
+(defn- with-paused-consume
+  "Run `f` with the first microdollar consume paused: `entered` is
+   delivered when it reaches the store, and it commits once `go` is."
+  [room entered go f]
+  (let [st (:store room)
+        first? (atom true)
+        wrapped (reify
+                  room-store/PRoomStore
+                  (-load-run [_ room-id run-id] (room-store/-load-run st room-id run-id))
+                  room-store/PResourceStore
+                  (-open-resource-wallet! [_ spec] (room-store/-open-resource-wallet! st spec))
+                  (-install-resource-unit! [_ spec] (room-store/-install-resource-unit! st spec))
+                  (-allocate-resource-wallet! [_ wallet transfer] (room-store/-allocate-resource-wallet! st wallet transfer))
+                  (-resource-balance [_ account] (room-store/-resource-balance st account))
+                  (-resource-receipt [_ id] (room-store/-resource-receipt st id))
+                  (-transfer-resources! [_ command]
+                    (when (and (= :consume (:kind command)) (contains? (:resources command) usd)
+                               (compare-and-set! first? true false))
+                      (deliver entered true)
+                      (deref go 10000 nil))
+                    (room-store/-transfer-resources! st command)))]
+    (with-redefs-fn {(ns-resolve 'dvergr.resource 'resource-store!) (constantly wrapped)} f)))
+
+(deftest a-charge-in-flight-holds-the-seal
+  (let [[room conn] (ledger-room {usd 1000M})]
+    (try
+      (let [w (start-run! room {usd 1000M})
+            holder (resource/acquire-lease! w :dispatch :holder)
+            entered (promise) go (promise)]
+        (resource/close-wallet! room w)
+        (with-paused-consume room entered go
+          (fn []
+            (let [charge (future (binding [resource/*spend-wallet*
+                                           (resource/spending (resource/spend-wallet room w) [:test :late])]
+                                   (resource/charge-spend! 300M)))]
+              (is (deref entered 10000 false) "a charge for usage already incurred is taken while closing")
+              (resource/release-lease! w holder)
+              (is (= :closing (resource/closure-state w)) "its debit lease holds the seal")
+              (deliver go true)
+              (is (= 300M (:charged (deref charge 10000 nil)))))))
+        (is (sealed? room w))
+        (is (= {usd 300M} (consumed room)))
+        (is (= {usd 700M} (resource/balance room))))
+      (finally (close! room conn)))))
+
+(deftest a-charge-after-the-seal-is-refused
+  (let [[room conn] (ledger-room {usd 1000M})]
+    (try
+      (let [w (start-run! room {usd 1000M})
+            spending #(resource/spending (resource/spend-wallet room w) [:test %])
+            consumed-id (random-uuid)]
+        (resource/consume! room w {:id consumed-id :resources {usd 100M}})
+        (testing "while it seals"
+          (with-seal-faults
+            1000000
+            (fn [_ failed]
+              (resource/close-wallet! room w)
+              (is (deref failed 10000 false))
+              (is (= :sealing (resource/closure-state w)))
+              (is (= ::resource/wallet-sealed
+                     (error-type #(binding [resource/*spend-wallet* (spending :sealing)]
+                                    (resource/charge-spend! 50M))))))))
+        (is (sealed? room w))
+        (testing "once it is sealed"
+          (let [n (transfers room)]
+            (is (= ::resource/wallet-sealed
+                   (error-type #(binding [resource/*spend-wallet* (spending :sealed)]
+                                  (resource/charge-spend! 50M)))))
+            (is (= ::resource/wallet-sealed
+                   (error-type #(resource/consume! room w {:id (random-uuid) :resources {usd 1M}}))))
+            (is (= n (transfers room)) "nothing was posted")))
+        (testing "a replay of a debit committed before the seal is a duplicate"
+          (is (= :duplicate (:status (resource/consume! room w {:id consumed-id :resources {usd 100M}})))))
+        (is (= {usd 900M} (resource/balance room))))
+      (finally (close! room conn)))))
+
+(deftest a-spend-scope-leases-its-payer
+  (let [[room conn] (ledger-room {usd 1000M})]
+    (try
+      (let [w (start-run! room {usd 1000M})
+            spending #(resource/spending (resource/spend-wallet room w) [:observe %])]
+        (testing "an open scope holds the payer's seal"
+          (resource/with-spend-scope (spending 1)
+            (resource/charge-spend! 100M)
+            (resource/close-wallet! room w)
+            (is (= :closing (resource/closure-state w))))
+          (is (sealed? room w)))
+        (testing "a scope on a payer that is closing is refused before it runs"
+          (let [v (start-run! room {usd 500M})
+                holder (resource/acquire-lease! v :dispatch :holder)
+                ran (atom false)]
+            (resource/close-wallet! room v)
+            (is (= ::resource/wallet-closing
+                   (error-type #(resource/with-spend-scope (resource/spending (resource/spend-wallet room v) [:o])
+                                  (reset! ran true)))))
+            (is (false? @ran))
+            (resource/release-lease! v holder)
+            (is (sealed? room v))))
+        (is (= {usd 900M} (resource/balance room))))
+      (finally (close! room conn)))))
+
+(deftest a-room-root-pays-no-governed-dispatch
+  (let [[room conn] (ledger-room {usd 100000M dispatch 2M})]
+    (try
+      (let [entered (atom 0)
+            n (transfers room)]
+        (binding [resource/*spend-wallet* (resource/spending (resource/room-spend-wallet room) [:root])
+                  resource/*model-scope* {:room room}
+                  resource/*dispatches* (atom [])
+                  resource/*dispatch-bound* 5000M
+                  gateway/*request-fn* (fn [_] (swap! entered inc) {:status 200})]
+          (is (= ::resource/room-root-payer (error-type #(gateway/request! request))))
+          (is (= ::resource/room-root-payer (error-type #(resource/admit-model-dispatch!)))))
+        (is (zero? @entered))
+        (is (= n (transfers room)) "refused before any effect"))
+      (finally (close! room conn)))))
+
+(deftest an-admission-without-a-record-is-leased
+  (let [[room conn] (ledger-room {usd 1000M dispatch 4M})]
+    (try
+      (let [w (start-run! room {dispatch 3M})]
+        (with-run-scope room w
+          (resource/admit-model-dispatch!)
+          (is (= {dispatch 2M} (resource/run-balance room w)) "an open payer admits")
+          (let [holder (resource/acquire-lease! w :dispatch :holder)]
+            (resource/close-wallet! room w)
+            (is (= ::resource/wallet-closing (error-type #(resource/admit-model-dispatch!)))
+                "a closing payer admits no new egress")
+            (resource/release-lease! w holder))
+          (is (sealed? room w))
+          (is (= ::resource/wallet-sealed (error-type #(resource/admit-model-dispatch!)))
+              "a sealed payer refuses it"))
+        (is (= {dispatch 1M} (consumed room)))
+        (is (= {usd 1000M dispatch 3M} (resource/balance room))))
+      (finally (close! room conn)))))

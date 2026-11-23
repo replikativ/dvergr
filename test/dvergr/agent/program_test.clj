@@ -1604,6 +1604,10 @@
           (is (every? #(= :text (:execution-mode %)) @calls))
           (is (= 2 (get-in result [:run/metrics :model-steps])))
           (is (= 0M (get (resource/run-balance room (program/run-id handle)) resource/cli-run-admissions 0M)))
+          (is (= {resource/cli-run-admissions 1M}
+                 (:resources (room-store/-resource-receipt (:store room)
+                                                           (resource/cli-admission-id (program/run-id handle)))))
+              "the admission debit has the Run's one stable id")
           ;; resume! comes with port step 7, which restores the
           ;; `::program/resume-denied` expectation of a single-use Run
           (is (= ::program/not-ported

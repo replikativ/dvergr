@@ -573,7 +573,9 @@
   (let [;; the observation's model calls (a judge's), in their own charge
         ;; scope: observing this Run again does not charge them twice
         judging (resource/spending (observation-payer room durable) [:observe run-id])
-        evidence (binding [resource/*spend-wallet* judging]
+        ;; a scope lease on the payer: a payer that is closing refuses the
+        ;; observation before any provider call
+        evidence (resource/with-spend-scope judging
                    ((:observe evaluator)
                     {:room room
                      :agent agent

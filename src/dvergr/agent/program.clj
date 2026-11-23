@@ -631,11 +631,14 @@
     (when-not (= expected (claude-code/execution-policy))
       (throw (ex-info "Admitted Claude Code policy changed" {:type ::provider-policy-drift}))))
   (when (get-in agent [:agent/program :single-use?])
-    ;; Each physical entry needs a fresh debit. The Run owns exactly ONE
-    ;; conserved admission, so concurrent/replayed initialization cannot both
-    ;; pass Kontor's atomic validation.
-    (resource/consume! control-room run-id
-                       {:id (random-uuid) :resources {resource/cli-run-admissions 1M}}))
+    ;; The Run owns exactly ONE conserved admission, under one stable id per
+    ;; Run, so a lost acknowledgement replays as the same debit. A second
+    ;; physical entry finds that debit made (a duplicate) and is refused, as
+    ;; Kontor refuses a second debit of the one admission.
+    (when (= :duplicate (:status (resource/consume! control-room run-id
+                                                    {:id (resource/cli-admission-id run-id)
+                                                     :resources {resource/cli-run-admissions 1M}})))
+      (throw (ex-info "A single-use Run is entered once" {:type ::single-use-entered :run/id run-id}))))
   (let [{:keys [chat-ctx owned-db?]}
         (new-program-context control-room work-room run-id agent budget-dollars chat-id rc)
         _ (when owned-db?
