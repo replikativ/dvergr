@@ -130,6 +130,7 @@
         (open! st {:id w :purpose :hold})                      ; purpose conflict
         (open! st {:id w :purpose :world :owner [:run/id r]})  ; owner conflict
         (open! st {:id w :purpose :world :owner [:run/id (random-uuid)]})  ; owner unknown
+        (open! st {:id (random-uuid) :purpose :world :owner [:run/id (random-uuid)]})  ; new wallet, owner unknown
         (open! st {:id (random-uuid) :purpose :bogus})
         (open! st {:id (random-uuid) :purpose :run})           ; a :run wallet names its Run
         (open! st {:id (random-uuid) :purpose :run :owner [:run/id r]})
@@ -138,7 +139,8 @@
         (open! st {:id kontor/source-id :purpose :room})))))
 
 (defn allocations
-  "Run allocation: a committed first grant, its exact replay and a replay with another vector,
+  "Run allocation: a committed grant, its exact replay and a replay with another vector, replays
+  whose wallet is missing or has another purpose or owner,
   a terminal Run, a short parent, a wallet that exists without its grant (with another name: refused;
   identical to the one the allocation asserts: Datahike re-asserts it as a no-op and the grant
   commits), a request without an effective date, an owner that is not a Run."
@@ -156,6 +158,16 @@
         (attempt #(resource/allocate-run! room running nil {usd 5M dispatch 1M}))
         (attempt #(resource/allocate-run! room running nil {usd 5M dispatch 1M}))
         (attempt #(resource/allocate-run! room running nil {usd 6M dispatch 1M}))  ; same id, another vector
+        ;; the replay path's wallet checks (allocate-run!'s transfer, another wallet spec)
+        (let [rs (#'resource/resource-store! room)
+              xfer {:id (resource/allocation-id running) :kind :grant :source (root room)
+                    :destination (ref running) :resources {usd 5M dispatch 1M}
+                    :effective-date (:run/started-at (dh/pull @conn [:run/started-at] [:run/id running]))}
+              wallet {:id running :purpose :run :owner [:run/id running] :name (str "Run " running)}]
+          (attempt #(store/-allocate-resource-wallet! rs wallet xfer))                          ; exact: duplicate
+          (attempt #(store/-allocate-resource-wallet! rs (assoc wallet :id (random-uuid)) xfer)) ; wallet missing
+          (attempt #(store/-allocate-resource-wallet! rs (assoc wallet :purpose :world) xfer))   ; purpose conflict
+          (attempt #(store/-allocate-resource-wallet! rs (assoc wallet :owner [:run/id ended]) xfer)))  ; owner conflict
         (dh/transact conn [{:run/id ended :run/status :completed}])
         (attempt #(resource/allocate-run! room ended nil {usd 1M}))
         (attempt #(resource/allocate-run! room short nil {usd 100M}))
