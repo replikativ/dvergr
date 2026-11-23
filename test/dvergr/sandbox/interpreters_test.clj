@@ -213,7 +213,8 @@
       (finally (v2/release-world! w)))))
 
 ;; ---------------------------------------------------------------------------
-;; 6d slice 1 review: a world's key never waits; revisions never repeat
+;; 6d slice 1 review: a world's key never waits; revisions never repeat;
+;; cleanup runs on the host executor
 
 (deftest a-tokenless-worlds-key-never-waits-for-it
   (let [other (rctx/world)
@@ -278,3 +279,27 @@
         (is (empty? (interpreters/share-plan c)) "and is not inherited")
         (finally
           (v2/release-world! c) (v2/release-world! p))))))
+
+(deftest cleanup-runs-on-the-host-executor
+  (let [w (rctx/world)
+        i (interpreters/register! (sandbox/create-interpreter) w)
+        k (interpreters/key-of i)
+        retired-on (promise)
+        cleaned-on (promise)
+        retire! sci/retire!
+        owner @@#'interpreters/cleanup-owner]
+    (interpreters/set-cleanup-owner! (fn [x] (when (identical? x w) (deliver cleaned-on (.getName (Thread/currentThread))))
+                                       (owner x)))
+    (try
+      (with-redefs [sci/retire! (fn [x] (when (identical? x i) (deliver retired-on (.getName (Thread/currentThread))))
+                                  (retire! x))]
+        ;; released inside a world item: the retirement is deferred off-gate
+        (v2/host-call! w #(interpreters/release! k w))
+        (is (re-find #"^dvergr-host-" (str (deref retired-on 5000 ::timeout)))))
+      (interpreters/register! (sandbox/create-interpreter) w)
+      (v2/release-world! w)
+      (is (re-find #"^dvergr-host-" (str (deref cleaned-on 5000 ::timeout)))
+          "a world's completion cleanup is host work, not the engine timer's")
+      (finally
+        (interpreters/set-cleanup-owner! owner)
+        (v2/release-world! w)))))

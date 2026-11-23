@@ -30,15 +30,16 @@
    at once and is retired off-gate once no capture lease holds it, by one
    worker claim per heap. A world's completion signals its cleanup owner
    (`set-cleanup-owner!`), which cleans extensions and scratch before it
-   releases the world's entries.
+   releases the world's entries. Both run on the host executor, never on the
+   engine's timer thread (which fires every sleep, timeout and deadline).
 
    Revisions and share generations come from one registry clock: they never
    repeat, also across a release and a re-registration of the same key, so a
    pinned revision or a share pointer can never name a later heap."
   (:refer-clojure :exclude [resolve])
   (:require [dvergr.runtime.ctx :as runtime-ctx]
+            [dvergr.runtime.host :as host]
             [org.replikativ.spindel.v2.core :as v2]
-            [org.replikativ.spindel.v2.host :as vhost]
             [sci.core :as sci]
             [taoensso.telemere :as tel]))
 
@@ -125,10 +126,10 @@
                (swap! registry update-in [:retire id] assoc :claimed? false :error t)))))))
 
 (defn- retire-soon!
-  "Drain retirements now when off every gate, else from a host timer."
+  "Drain retirements now when off every gate, else on the host executor."
   []
   (if (v2/cw)
-    (vhost/schedule! 0 drain-retirements!)
+    (host/settle! drain-retirements!)
     (drain-retirements!)))
 
 ;; ---------------------------------------------------------------------------
@@ -154,8 +155,8 @@
     (when-not (get-in @registry [:worlds wk])
       (let [withdraw (v2/on-complete
                       w (fn []
-                          (vhost/schedule!
-                           0 #(try (@cleanup-owner w)
+                          (host/settle!
+                           #(try (@cleanup-owner w)
                                    (catch Throwable t
                                      (tel/log! {:level :warn :id ::world-cleanup-failed
                                                 :data {:error (ex-message t)}}
