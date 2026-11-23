@@ -6,20 +6,24 @@
   are exact decimals and become coefficients at the trace's scale s (the most fraction digits
   of any amount in the fixture), so 1.0M and 1.00M are one coefficient and nothing is rounded;
   a request's non-positive amount becomes 0. Dates are epoch milliseconds; a request's date is
-  present only if the caller supplied it. A transfer's clock `now` is the instant Datahike stamped
-  on its commit (`:at`), recorded independently of the receipt; an allocation has no clock.
+  present only if the caller supplied it. An allocation has no clock. A transfer's clock `now` is
+  Kontor's reading as the receipt records it, admitted only after the window check below.
 
   Per event: the outcome class must be the model's, and Kontor's own status must have agreed
-  with what the writer committed (`:status-mismatch`); after a commit, every account's balance
-  in every commodity of the trace must be the model's (the source's is -minted), the model's
-  account set must be the ledger's, and `read-view` must have agreed with Kontor's balance on
-  the same database value; after a unit commit, the unit's definition must be the model's. A
-  receipt's dates: a date the request supplied (or, for an allocation, its effective date as the
-  posted date) must equal the model's exactly; a date Kontor generated is its clock read during
-  the call, so it must lie between the call's start and the commit instant (the model's `now`),
-  and the two generated dates of one transfer must be the same reading. After every event the
-  model ledger is also checked against the invariant's executable parts (non-vacuity of
-  `led-reach-inv`): conservation per commodity and the receipt-replay identity per account."
+  with what the writer committed (`:status-mismatch`). A store call that committed nothing must
+  have left every resource fact of the store as it was (`:unchanged`). After a commit:
+  - every account's balance in every commodity of the trace must be the model's (the source's
+    is -minted), and the model's account set must be the ledger's;
+  - the wallet row the commit wrote (kind, purpose, owner, name) must be the model's;
+  - the receipt the commit wrote (kind, source, destination, vector, actor, dates) must be the
+    model's. A date Kontor generated is its clock read during the call: it must lie between the
+    call's start and the commit's transaction instant, and a transfer's two generated dates must
+    be one reading. That reading is then the model's `now`, so every date compares exactly;
+  - a unit's definition must be the one the commit left;
+  - `read-view` must have agreed with Kontor's balance on the same database value.
+  After every event the model ledger is also run through the invariant's executable parts
+  (conservation per commodity, the receipt-replay identity per account): a consistency check of
+  the compiled definitions, which cannot fail while `led-reach-inv` is proved."
   (:require [clojure.edn :as edn]
             [clojure.java.io :as io]
             [dvergr.formal.ledger.state :as s]
@@ -61,31 +65,66 @@
 (defn- wallet [w]
   (s/->LedWallet (:id w) (get purposes (:purpose w) (if (:purpose w) 7 0)) (or (:owner w) 0) (or (:name w) 0)))
 
-(defn- command [s {:keys [op] :as e}]
-  (case op
-    :unit [3 (:unit e) (:def e)]
-    :open [1 (wallet (:wallet e))]
-    ;; the writer's clock: the commit's transaction instant (unused unless the transfer commits)
-    :xfer [0 (xfer s (:xfer e)) (or (:at e) 0)]
-    :alloc [2 (wallet (:wallet e)) (xfer s (:xfer e))]))
-
 (defn- generated?
   "Kontor generated date `k` of this transfer's receipt: a transfer through the store that
   omitted it (`transfer!` fills it from its clock; the allocation path has none)."
   [e k]
   (and (= :store (:via e)) (= :xfer (:op e)) (not (contains? (:xfer e) k))))
 
-(defn- rcpt-diffs [e r]
-  (let [rec (:rcpt e) mod {:eff (:eff r) :posted (:posted r)}]
+(defn- clock
+  "The transfer's clock: Kontor's reading as its receipt records it (checked by `window-diffs`);
+  unused unless the transfer commits."
+  [e]
+  (cond (and (:rcpt e) (generated? e :eff)) (:eff (:rcpt e))
+        (and (:rcpt e) (generated? e :posted)) (:posted (:rcpt e))
+        :else 0))
+
+(defn- command [s {:keys [op] :as e}]
+  (case op
+    :unit [3 (:unit e) (:def e)]
+    :open [1 (wallet (:wallet e))]
+    :xfer [0 (xfer s (:xfer e)) (clock e)]
+    :alloc [2 (wallet (:wallet e)) (xfer s (:xfer e))]))
+
+(defn- window-diffs
+  "Kontor's generated dates, independently of the model: read during the call (between its start
+  and the commit's transaction instant), both from one reading."
+  [e]
+  (let [rec (:rcpt e)]
     (concat
      (for [k [:eff :posted]
-           :let [m (get mod k) d (get rec k)]
-           :when (if (generated? e k)
-                   (not (and (= m (:at e)) (integer? d) (<= (:called e) d (:at e))))
-                   (not= m d))]
-       {:rcpt {:date k :ledger d :model m :window (when (generated? e k) [(:called e) (:at e)])}})
+           :let [d (get rec k)]
+           :when (and (generated? e k) (not (and (integer? d) (<= (:called e) d (:at e)))))]
+       {:rcpt {:date k :ledger d :window [(:called e) (:at e)]}})
      (when (and (generated? e :eff) (generated? e :posted) (not= (:eff rec) (:posted rec)))
        [{:rcpt {:one-clock rec}}]))))
+
+(defn- rcpt-diffs
+  "The receipt the commit wrote against the model's receipt r."
+  [s e r]
+  (let [rec (:rcpt e) x (:x r)
+        ledger {:kind (get kinds (:kind rec) 4) :src (:src rec) :dst (:dst rec)
+                :vec (into {} (for [[c a] (:vec rec)] [c (coef s a)])) :actor (or (:actor rec) 0)
+                :eff (:eff rec) :posted (:posted rec)}
+        model {:kind (:kind x) :src (:src x) :dst (:dst x)
+               :vec (into {} (for [h (:coords x)] [(:com h) (biginteger (:amt h))])) :actor (:actor x)
+               :eff (:eff r) :posted (:posted r)}]
+    (concat (window-diffs e)
+            (for [k [:kind :src :dst :vec :actor :eff :posted]
+                  :when (not= (get ledger k) (get model k))]
+              {:rcpt {k {:ledger (get ledger k) :model (get model k)}}}))))
+
+(def ^:private acct-kinds {:source 0 :sink 1 :wallet 2})
+
+(defn- acct-diffs
+  "The wallet row the commit wrote against the model's account with that id."
+  [l e]
+  (let [w (:acct e)
+        m (first (filter #(= (:id w) (:id %)) (:accts l)))
+        ledger {:kind (get acct-kinds (:kind w) 3) :purpose (get purposes (:purpose w) 0)
+                :owner (or (:owner w) 0) :name (:name w)}
+        model (when m {:kind (:kind m) :purpose (:purpose m) :owner (:owner m) :name (:name m)})]
+    (when (not= ledger model) [{:acct {:id (:id w) :ledger ledger :model model}}])))
 
 (defn- env [[tag id run? terminal?]]
   (case tag :born [0 (s/->LedEnt id run? terminal?)] :ends [1 id]))
@@ -142,6 +181,8 @@
                   d (concat
                      (when (not= res (:result e)) [{:result {:ledger (:result e) :model res}}])
                      (when (:status-mismatch e) [{:status-mismatch true}])
+                     (when (and (= :store (:via e)) (not= :committed (:result e)) (not (true? (:unchanged e))))
+                       [{:stray-write (:result e)}])
                      (when (= :committed (:result e))
                        (concat
                         (bal-diffs s coms l' e)
@@ -149,7 +190,8 @@
                         ;; the definition the commit left in the database (not the request's)
                         (when (and (= :unit (:op e)) (not= ((:udef l') (:unit e)) (:def (:installed e))))
                           [{:unit {:ledger (:installed e) :model ((:udef l') (:unit e))}}])
-                        (when (:rcpt e) (rcpt-diffs e (first (:rcpts l')))))))]
+                        (when (:acct e) (acct-diffs l' e))
+                        (when (:rcpt e) (rcpt-diffs s e (first (:rcpts l')))))))]
               (recur l' more (inc i) (inc n)
                      (into diffs (map #(merge {:event i :op (:op e)} %)) (concat d (inv-diffs coms l')))))
             (recur l more (inc i) n (bad {:unknown-event e}))))))))

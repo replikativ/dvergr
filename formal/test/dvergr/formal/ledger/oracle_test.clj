@@ -45,6 +45,15 @@
       (is (has? #(and (= :alloc (:op %)) (= :conflict (:result %)))))
       (is (has? #(and (= :alloc (:op %)) (= :refused-shape (:result %)) (not (contains? (:xfer %) :eff)))))
       (is (opened-before? (fixture "neg-allocations"))))
+    (testing "the allocation replay's wallet checks: missing, another purpose, another owner"
+      (let [as (filter #(= :alloc (:op %)) (:events (fixture "neg-allocations")))]
+        (is (some #(= :refused-route (:result %)) as))
+        (is (some #(and (= :conflict (:result %)) (= :world (:purpose (:wallet %)))) as))
+        (is (some #(and (= :conflict (:result %)) (not= (:id (:wallet %)) (:owner (:wallet %)))) as))))
+    (testing "a new wallet whose owner is unknown"
+      (let [os (filter #(= :open (:op %)) (:events (fixture "neg-accounts")))
+            opened (set (keep #(when (= :committed (:result %)) (:id (:wallet %))) os))]
+        (is (some #(and (= :refused-unknown (:result %)) (not (opened (:id (:wallet %))))) os))))
     (testing "a unit redefined while unused, refused once used"
       (let [us (filter #(and (= :unit (:op %)) (= :store (:via %))) (:events (fixture "units")))]
         (is (some #(and (= :committed (:result %)) (= 2 (:precision %))) us))
@@ -68,7 +77,18 @@
       (is (seq (:diffs (o/replay (assoc-in fx [:events gen :rcpt :posted] (inc (:at e)))))))
       (is (seq (:diffs (o/replay (update-in fx [:events gen :rcpt :posted] dec))))))
     (testing "Kontor's status disagreeing with the writer"
-      (is (seq (:diffs (o/replay (assoc-in fx [:events gen :status-mismatch] true)))))))
+      (is (seq (:diffs (o/replay (assoc-in fx [:events gen :status-mismatch] true))))))
+    (testing "the receipt's kind and actor as the commit wrote them"
+      (is (seq (:diffs (o/replay (assoc-in fx [:events gen :rcpt :kind] :grant)))))
+      (is (seq (:diffs (o/replay (update-in fx [:events gen :rcpt :actor] (fnil inc 0)))))))
+    (testing "a call that committed nothing but changed the store"
+      (let [j (first-index fx #(and (= :store (:via %)) (= :duplicate (:result %))))]
+        (is (seq (:diffs (o/replay (assoc-in fx [:events j :unchanged] false))))))))
+  (let [fx (fixture "neg-accounts")
+        i (first-index fx #(and (= :store (:via %)) (= :open (:op %)) (= :committed (:result %))))]
+    (testing "the wallet row as the commit wrote it"
+      (is (seq (:diffs (o/replay (assoc-in fx [:events i :acct :owner] 99)))))
+      (is (seq (:diffs (o/replay (update-in fx [:events i :acct :name] inc)))))))
   (let [fx (fixture "neg-allocations")
         i (first-index fx #(and (= :alloc (:op %)) (= :committed (:result %))))]
     (testing "an allocation's posted date is its effective date"

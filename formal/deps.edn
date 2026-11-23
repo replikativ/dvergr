@@ -4,7 +4,7 @@
  :aliases
  {;; check against a local ansatz checkout instead of the release
   :ansatz-local {:override-deps {org.replikativ/ansatz {:local/root "../../ansatz"}}}
-  :test {:extra-paths ["test"]
+  :test {:extra-paths ["test" "gen"]
          :extra-deps {io.github.cognitect-labs/test-runner {:git/tag "v0.5.1" :git/sha "dfb30dd"}}
          :jvm-opts ["-Xmx1g" "-Xss16m"]
          :main-opts ["-m" "cognitect.test-runner"]}
