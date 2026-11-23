@@ -2062,8 +2062,17 @@
           (catch Throwable t
             (interpreters/drop-batch! token)
             (throw t)))
-        child (rctx/stamp-born! (:world fork))]
-    (interpreters/attach-batch! token child)
+        ;; the stamp reads the child's state in a host item of the child (it
+        ;; throws when the child was released meanwhile): a failure here, or
+        ;; in the attach, drops the unattached batch and discards the fork
+        child (try (let [child (rctx/stamp-born! (:world fork))]
+                     (interpreters/attach-batch! token child)
+                     child)
+                   (catch Throwable t
+                     (interpreters/drop-batch! token)
+                     (try (vygg/discard! fork {})
+                          (catch Throwable cleanup-error (.addSuppressed t cleanup-error)))
+                     (throw t)))]
     (try
       (let [conv-id (conversation-id room)
             origin-slug (or (:origin-slug @(:meta room)) (:slug room))

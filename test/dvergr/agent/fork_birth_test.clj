@@ -35,6 +35,9 @@
                              :execution-context w :timeout-ms 30000)]
     (if (:success x) (:value x) [:error (get-in x [:error :message])])))
 
+(defn- entries-of [key]
+  (get-in @@#'interpreters/registry [:entries key]))
+
 (defn- child-interp [fork]
   (cc/sci-context-in (room-context/lookup (:id fork) :agent) (:ctx fork)))
 
@@ -84,15 +87,31 @@
             "no read-through to the parent once the child's own entry is gone")
         (d/discard fork)))))
 
-(deftest probe-c-a-failed-construction-leaves-no-entry
+(deftest probe-c-a-failed-world-fork-leaves-no-entry
   (with-agent :birth-c
     (fn [r parent-i]
       (let [key (interpreters/key-of parent-i)
-            before (count (get-in @@#'interpreters/registry [:entries key]))]
+            before (count (entries-of key))]
         (with-redefs [dvergr.substrate.systems/fork! (fn [& _] (throw (ex-info "injected" {})))]
           (is (thrown-with-msg? clojure.lang.ExceptionInfo #"injected" (d/fork-room r {:isolation :ctx}))))
-        (is (= before (count (get-in @@#'interpreters/registry [:entries key])))
+        (is (= before (count (entries-of key)))
             "the batch registered before the failed world fork is dropped")))))
+
+(deftest probe-c-a-failed-stamp-or-attach-leaves-no-entry-and-no-fork
+  (with-agent :birth-c-stamp
+    (fn [r parent-i]
+      (let [key (interpreters/key-of parent-i)
+            before (count (entries-of key))]
+        (doseq [[label v] [[:stamp #'rctx/stamp-born!] [:attach #'interpreters/attach-batch!]]]
+          (testing label
+            (let [born (atom nil)]
+              (with-redefs-fn {v (fn [& args] (reset! born (last args)) (throw (ex-info "injected" {})))}
+                #(is (thrown-with-msg? clojure.lang.ExceptionInfo #"injected" (d/fork-room r {:isolation :ctx}))))
+              (is (= before (count (entries-of key))) "the unattached batch is dropped")
+              (is (not-any? #(nil? (:world %)) (vals (entries-of key))))
+              (is (some? @born))
+              (is (not= ::timeout (v2/await-complete @born 5000 ::timeout)) "the fork is discarded"))))))))
+
 
 (deftest the-birth-token-is-exact
   (with-agent :birth-token
