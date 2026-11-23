@@ -581,12 +581,14 @@
     (doseq [{:keys [^Thread thread]} (concat workers resolvers)]
       (.join thread (long timeout-ms)))))
 
+(declare recovered-ledgers)
+
 (defn stop-closes!
   "Shutdown, before the ledger stores are released: wait until `deadline-ms`
    for every wallet already closing to seal, then stop the close workers and
    funding resolvers (so none touches a released store) and forget what is
    left: an unsealed wallet in the ledger is the durable obligation, which
-   boot closes. Returns the wallets left unsealed."
+   the next start's recovery closes. Returns the wallets left unsealed."
   [deadline-ms]
   (let [until (+ (System/currentTimeMillis) deadline-ms)]
     (loop []
@@ -595,11 +597,54 @@
         (Thread/sleep 25)
         (recur))))
   (stop-threads! 10000)
+  ;; a start after this is a cold start again: its ledgers recover first
+  (reset! recovered-ledgers #{})
   (let [[old _] (reset-vals! wallet-leases {})]
     (when (seq old)
       (tel/log! {:level :warn :id ::closes-left-to-boot :data {:wallets (vec (keys old))}}
-                "Wallets not sealed at shutdown: the next boot closes them"))
+                "Wallets not sealed at shutdown: the next start's recovery closes them"))
     (vec (keys old))))
+
+(defonce ^:private recovered-ledgers (atom #{}))
+(defonce ^:private ledger-locks (atom {}))
+
+(defn- ledger-lock [ledger]
+  (or (get @ledger-locks ledger)
+      (get (swap! ledger-locks #(if (contains? % ledger) % (assoc % ledger (Object.)))) ledger)))
+
+(defn ensure-ledger-recovered!
+  "The cold-start recovery barrier of durable Room `room`'s ledger
+   (`dvergr.resource.seal/recover!`), once per ledger per process, before
+   the Room admits work: what a crash or an earlier process left is
+   forfeited, consumed or sealed (design v4 §7). Serialized per ledger:
+   concurrent first admissions wait for the one recovery. Wallets in custody
+   here are live and left alone. A failure is logged with the plan and the
+   error and thrown; the ledger is not marked recovered, so the next
+   admission tries again. Never call it for a fork room (its store is a
+   branch of its durable room's); a Room without a sealing ledger has
+   nothing to recover."
+  [room]
+  (when-let [s (sealing-store room)]
+    (let [ledger (store/-ledger-id s)]
+      (when-not (contains? @recovered-ledgers ledger)
+        (locking (ledger-lock ledger)
+          (when-not (contains? @recovered-ledgers ledger)
+            (let [plan (atom nil)
+                  summary (try
+                            (store/-recover-ledger! s {:skip? #(contains? @wallet-leases %)
+                                                       :default-root (room-wallet-id (:id room))
+                                                       :log-plan! #(reset! plan %)})
+                            (catch Throwable t
+                              (tel/log! {:level :error :id ::ledger-recovery-failed
+                                         :data {:room-id (:id room) :ledger ledger :plan @plan
+                                                :error (ex-message t)}}
+                                        "Ledger recovery failed: the Room is not admitted")
+                              (throw (ex-info "Ledger recovery failed" {:type ::recovery-failed
+                                                                         :room-id (:id room)} t))))]
+              (tel/log! {:level :info :id ::ledger-recovered
+                         :data (assoc summary :room-id (:id room) :ledger ledger)}
+                        "Ledger recovered")
+              (swap! recovered-ledgers conj ledger))))))))
 
 (defn ^:no-doc reset-process-state!
   "Forget every wallet's closure custody in this process, as a restart does:
@@ -609,6 +654,7 @@
   []
   (stop-threads! 10000)
   (reset! wallet-leases {})
+  (reset! recovered-ledgers #{})
   nil)
 
 (defn allocate-run!

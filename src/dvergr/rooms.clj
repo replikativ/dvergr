@@ -292,6 +292,24 @@
                    {:ok? true})))))
      (catch Throwable t {:ok? false :error (.getMessage t)}))))
 
+(defn recover-ledgers!
+  "Boot, after `srooms/hydrate-rooms!` and before `hydrate-registry!`: the
+   cold-start recovery barrier (`dvergr.resource/ensure-ledger-recovered!`)
+   of every hydrated Room's ledger, so every one completes before any Room
+   admits work again. A Room whose recovery fails is logged here; its
+   construction in `hydrate-registry!` tries again and, failing, leaves it
+   unloaded. Returns the slugs whose ledgers recovered."
+  []
+  (reduce
+   (fn [done {:room/keys [slug]}]
+     (if-let [store (some-> (sdb/room-by-slug slug) :room/id srooms/room-ctx-for (room-store slug))]
+       (try ((requiring-resolve 'dvergr.resource/ensure-ledger-recovered!)
+             {:id (rstore/slug->room-id slug) :store store})
+            (conj done slug)
+            (catch Throwable _ done))
+       done))
+   [] (sdb/all-rooms)))
+
 (defn hydrate-registry!
   "For each room in the system-db registry (RF5 S4), build a discourse.Room
    backed by its OWN per-room messages store and register it. Idempotent —
@@ -336,19 +354,25 @@
                             :data {:slug slug :error (some-> error ex-message)
                                    :room-ctx? (some? room-ctx)}}
                            "Room not loaded: its context or messages store is unavailable")
-                 (do
-                   (let [room (d/make-room {:id        id
-                                            :slug      slug
-                                            :title     (or name slug)
-                                            :parent-id (some-> parent-slug rstore/slug->room-id)
-                                            :ctx       room-ctx
-                                            :store     store
-                                            :meta      (cond-> {:chat-id (srooms/msgs-chat-id slug)}
-                                                         type             (assoc :type type)
-                                                         (seq agent-ids)  (assoc :agent-ids (set agent-ids))
-                                                         telegram-chat-id (assoc :telegram-chat-id telegram-chat-id))})
-                      ;; A Run the previous daemon left running has no owner
-                      ;; now; mark it before the room admits new work.
+                 (if-let [room (try
+                                 (d/make-room {:id        id
+                                               :slug      slug
+                                               :title     (or name slug)
+                                               :parent-id (some-> parent-slug rstore/slug->room-id)
+                                               :ctx       room-ctx
+                                               :store     store
+                                               :meta      (cond-> {:chat-id (srooms/msgs-chat-id slug)}
+                                                            type             (assoc :type type)
+                                                            (seq agent-ids)  (assoc :agent-ids (set agent-ids))
+                                                            telegram-chat-id (assoc :telegram-chat-id telegram-chat-id))})
+                                 (catch Throwable t
+                                   ;; its ledger did not recover: not admitted
+                                   (tel/log! {:level :error :id :rooms/not-loaded
+                                              :data {:slug slug :error (ex-message t)}}
+                                             "Room not loaded: its ledger did not recover")
+                                   nil))]
+                   (let [;; A Run the previous daemon left running has no owner
+                         ;; now; mark it before the room admits new work.
                          _ (try (some-> (srooms/msgs-conn-for-slug room-ctx slug)
                                         (chat-schema/close-orphaned-tool-calls!))
                                 (catch Throwable t
@@ -364,7 +388,8 @@
                      (when (seq orphans)
                        (tel/log! {:level :info :id :rooms/orphaned-runs
                                   :data {:slug slug :runs (count orphans)}}
-                                 "Failed Runs the previous process left running")))))))))
+                                 "Failed Runs the previous process left running")))
+                   nil))))))
        (tel/log! {:id :rooms/registry-hydrated :data {:count (count rooms)}}
                  "Hydrated room registry")))))
 

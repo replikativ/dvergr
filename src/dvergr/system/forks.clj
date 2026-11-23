@@ -226,14 +226,6 @@
       (when-let [h (systems w sid)]
         [h (get (metas w) sid)]))))
 
-(defn- wallet-unsealed?
-  "Does terminal fork row `row` name a wallet its ledger has not sealed (a
-   crash between the fork's settlement and the seal)?"
-  [row]
-  (let [fork-id (:fork/id row)]
-    (when-let [room (row-ledger-room fork-id)]
-      (nil? (resource/wallet-seal room (wallet-id fork-id))))))
-
 (defn cleanup-fork-rows!
   "Boot, before `gc-orphan-fork-branches!`: settle every fork row a crash or
    a daemon stop left non-terminal. Forks do not survive a restart and no
@@ -242,57 +234,31 @@
    was interrupted (which stores landed); the listed Datahike branches are
    deleted in the durable room's stores (`resolve-system`, `(fn [origin-slug
    sid])` → `[handle meta]` in the room's world, default `room-system`), the
-   listed child-only stores deleted, and the wallet's close asked for. Every
-   close is asked for first, then all are awaited against one deadline, so a
-   parent never waits for a child not asked yet. A row becomes `:cleaned`
-   once its wallet sealed; one whose cleanup fails, or whose wallet does not
-   seal in time, stays for the next boot. A terminal row whose wallet the
-   ledger has not sealed is closed too (until the ledger recovery barrier
-   takes this over). Returns the cleaned fork ids."
+   listed child-only stores deleted; the row becomes `:cleaned`. Its wallet
+   is the ledger's: its cold-start recovery sealed it before the Room was
+   admitted (`dvergr.resource/ensure-ledger-recovered!`). A row whose cleanup
+   fails stays for the next boot. Returns the cleaned fork ids."
   [{:keys [report! resolve-system] :or {resolve-system room-system}}]
-  (let [fail! (fn [fork-id t]
-                (tel/log! {:level :warn :id ::fork-row-cleanup-failed
-                           :data {:fork/id fork-id :error (ex-message t)}}
-                          "A fork row's boot cleanup failed: it stays for the next boot"))
-        asked (reduce
-               (fn [asked {:keys [status operation done locators parent-room origin-slug] :as row}]
-                 (let [fork-id (:fork/id row)]
-                   (try
-                     (when (and report! (contains? #{:settling :incomplete} status))
-                       (report! parent-room {:fork/id fork-id :status status :operation operation
-                                             :landed (vec (sort-by str done))}))
-                     (doseq [[sid {:keys [branch child-only meta]}] locators]
-                       (cond
-                         child-only (child-only-cleanup {:sid sid :meta meta})
-                         branch
-                         (when-let [[sys meta] (resolve-system origin-slug sid)]
-                           (when (contains? datahike-types (:type meta))
-                             (delete-branch! sys branch)))))
-                     (return! fork-id)
-                     (conj asked fork-id)
-                     (catch Throwable t (fail! fork-id t) asked))))
-               []
-               (sdb/open-fork-rows))
-        terminal (reduce (fn [asked row]
-                           (try (if (wallet-unsealed? row)
-                                  (do (return! (:fork/id row)) (conj asked (:fork/id row)))
-                                  asked)
-                                (catch Throwable t (fail! (:fork/id row) t) asked)))
-                         [] (sdb/wallet-fork-rows))
-        until (+ (System/currentTimeMillis) 30000)
-        sealed? (fn [fork-id]
-                  (try
-                    (let [{:keys [state]} (await-closed! fork-id (max 0 (- until (System/currentTimeMillis))))]
-                      (or (not= :pending state)
-                          (do (fail! fork-id (ex-info "The fork's wallet did not seal"
-                                                      {:type ::wallet-unsealed :fork/id fork-id}))
-                              false)))
-                    (catch Throwable t (fail! fork-id t) false)))]
-    (doseq [fork-id terminal] (sealed? fork-id))
-    (reduce (fn [cleaned fork-id]
-              (if (sealed? fork-id)
-                (try (sdb/write-fork-row! fork-id {:status :cleaned})
-                     (conj cleaned fork-id)
-                     (catch Throwable t (fail! fork-id t) cleaned))
-                cleaned))
-            [] asked)))
+  (reduce
+   (fn [cleaned {:keys [status operation done locators parent-room origin-slug] :as row}]
+     (let [fork-id (:fork/id row)]
+       (try
+         (when (and report! (contains? #{:settling :incomplete} status))
+           (report! parent-room {:fork/id fork-id :status status :operation operation
+                                 :landed (vec (sort-by str done))}))
+         (doseq [[sid {:keys [branch child-only meta]}] locators]
+           (cond
+             child-only (child-only-cleanup {:sid sid :meta meta})
+             branch
+             (when-let [[sys meta] (resolve-system origin-slug sid)]
+               (when (contains? datahike-types (:type meta))
+                 (delete-branch! sys branch)))))
+         (sdb/write-fork-row! fork-id {:status :cleaned})
+         (conj cleaned fork-id)
+         (catch Throwable t
+           (tel/log! {:level :warn :id ::fork-row-cleanup-failed
+                      :data {:fork/id fork-id :error (ex-message t)}}
+                     "A fork row's boot cleanup failed: it stays for the next boot")
+           cleaned))))
+   []
+   (sdb/open-fork-rows)))

@@ -194,8 +194,10 @@
       (sdb/write-fork-row! fork-id {:status :settling :operation :merge
                                     :locators {"room-kb-ledger" {:base {:snapshot "x"} :branch :overlay-crashed}}})
       (is (= 6M (room-usd room)))
-      ;; the crash: nothing of the fork is left in the process
+      ;; the crash: nothing of the fork is left in the process; the next
+      ;; boot's ledger recovery seals its wallet
       (resource/reset-process-state!)
+      (resource/ensure-ledger-recovered! room)
       (let [cleaned (forks/cleanup-fork-rows!
                      {:report! (fn [room-id report] (swap! reports conj [room-id report]))
                       :resolve-system (fn [slug sid]
@@ -303,11 +305,11 @@
           "no settlement record of the lineage remains")
       (finally (kontor-governance/ungovern! (:conn ledger))))))
 
-(deftest boot-asks-for-every-close-before-it-waits
+(deftest boot-recovery-seals-what-a-crash-left-leaves-first
   ;; a crash left two fork rows, a parent fork's and its child fork's whose
   ;; wallet refunds into the parent's; and a terminal row whose wallet was
-  ;; never sealed: boot closes all three without a parent waiting on a child
-  ;; nobody asked to close
+  ;; never sealed: the ledger's recovery seals all three, the child before
+  ;; its parent, and boot cleanup settles the rows
   (let [{:keys [room] :as ledger} (ledger-room 10)
         [p c t] (repeatedly 3 random-uuid)
         worlds (atom [])
@@ -323,11 +325,11 @@
         (sdb/write-fork-row! t {:status :discarded})
         (is (= 4M (room-usd room)))
         (resource/reset-process-state!)
-        (let [started (System/currentTimeMillis)
-              cleaned (forks/cleanup-fork-rows! {})]
-          (is (= #{p c} (set (filter #{p c t} cleaned))))
-          (is (< (- (System/currentTimeMillis) started) 20000) "no close waited out a deadline"))
+        (resource/ensure-ledger-recovered! room)
         (is (= 10M (room-usd room)) "all three wallets returned")
+        (is (every? #(some? (resource/wallet-seal room (forks/wallet-id %))) [p c t]))
+        (let [cleaned (forks/cleanup-fork-rows! {})]
+          (is (= #{p c} (set (filter #{p c t} cleaned)))))
         (is (= :discarded (:status (sdb/fork-row t))) "the terminal row stays as it was")
         (is (some? (resource/wallet-seal room (forks/wallet-id t)))))
       (finally

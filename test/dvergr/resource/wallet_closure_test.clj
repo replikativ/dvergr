@@ -13,11 +13,13 @@
             [dvergr.model.gateway :as gateway]
             [dvergr.resource :as resource]
             [dvergr.resource.ledger :as ledger]
+            [dvergr.resource.seal :as seal]
             [dvergr.room.store :as room-store]
             [dvergr.room.store.governance :as governance]
             [dvergr.room.store.datahike :as datahike-store]
             [dvergr.runtime.ctx :as rctx]
             [kontor.governance :as kontor-governance]
+            [kontor.resource]
             [kontor.resource.identity :as kontor])
   (:import [java.io IOException]))
 
@@ -730,4 +732,99 @@
               "a sealed payer refuses it"))
         (is (= {dispatch 1M} (consumed room)))
         (is (= {usd 1000M dispatch 3M} (resource/balance room))))
+      (finally (close! room conn)))))
+
+;; ---------------------------------------------------------------------------
+;; The cold-start recovery barrier (C5)
+
+(defn- without-seal-guard
+  "Run `f` with the seal predicate off, to build what an earlier dvergr left
+   (pooled holds, wallets without refund-to)."
+  [conn f]
+  (governance/compose! conn :dvergr.resource.ledger/seal identity)
+  (try (f) (finally (ledger/govern! conn))))
+
+(deftest a-cold-start-recovers-the-ledger-leaves-first
+  (let [[room conn] (ledger-room {usd 100000M dispatch 4M})]
+    (try
+      (let [root (resource/room-wallet-id (:id room))
+            parent (start-run! room {usd 10000M dispatch 2M})
+            child (start-run! room {usd 4000M dispatch 1M} parent)
+            historical (random-uuid)
+            plan (atom nil)]
+        ;; the child's dispatch reserved 2000 when the process died
+        (with-run-scope room child
+          (binding [gateway/*request-fn* (constantly {:status 200})
+                    resource/*dispatches* (atom [])
+                    resource/*dispatch-bound* 2000M]
+            (gateway/request! request)))
+        ;; what an earlier dvergr left: a pooled hold on the root, a wallet
+        ;; without refund-to
+        (without-seal-guard conn
+          #(do (ledger/open-account! conn {:id (seal/legacy-hold-id root) :purpose :hold})
+               (kontor.resource/transfer! conn {:id (random-uuid) :kind :grant :source (kontor/account-ref root)
+                                       :destination (kontor/account-ref (seal/legacy-hold-id root))
+                                       :resources {usd 300M}})
+               (ledger/open-account! conn {:id historical :purpose :world})
+               (kontor.resource/transfer! conn {:id (random-uuid) :kind :grant :source (kontor/account-ref root)
+                                       :destination (kontor/account-ref historical)
+                                       :resources {usd 700M}})))
+        ;; the restart: no custody of anything; a new Run of this process is live
+        (resource/reset-process-state!)
+        (let [live (start-run! room {usd 1000M})]
+          (with-redefs-fn {#'seal/recover! (let [recover seal/recover!]
+                                             (fn [c opts]
+                                               (recover c (assoc opts :log-plan! #(reset! plan %)))))}
+            #(resource/ensure-ledger-recovered! room))
+          (is (= {:reservations-forfeited 1 :forfeited {usd 2000M}
+                  :root-holds-consumed 1 :consumed {usd 300M}
+                  :wallets-sealed 3 :returned {usd 8700M dispatch 1M}
+                  :wallets-skipped 1}
+                 @plan)
+              "the plan, logged before anything was written (returns as sampled then)")
+          (is (every? #(some? (room-store/-wallet-seal (:store room) %)) [parent child historical]))
+          (is (= root (:refund-to (room-store/-wallet-seal (:store room) historical)))
+              "a historical wallet refunds to its Room root")
+          (is (= :open (resource/closure-state live)) "the live Run is left alone")
+          (is (nil? (room-store/-wallet-seal (:store room) live)))
+          (is (= {usd 1000M} (resource/run-balance room live)))
+          (is (= #{[:run live]} (set (keys (stranded room))))
+              "nothing but the live Run (and the root) keeps a balance")
+          (testing "it runs once per ledger per process"
+            (let [n (transfers room)]
+              (resource/ensure-ledger-recovered! room)
+              (is (= n (transfers room)))))
+          (is (= {usd (- 100000M 2000M 300M 1000M) dispatch 3M} (resource/balance room))
+              "the root got back all but the forfeit, the hold, the live grant and one admission")))
+      (finally (close! room conn)))))
+
+(deftest a-ledger-recovers-once-even-when-first-admissions-race
+  (let [[room conn] (ledger-room {usd 1000M})]
+    (try
+      (resource/reset-process-state!)
+      (let [calls (atom 0) entered (promise) go (promise) fail? (atom true)
+            recover seal/recover!]
+        (with-redefs-fn {#'seal/recover! (fn [c opts]
+                                           (swap! calls inc)
+                                           (deliver entered true)
+                                           (deref go 10000 nil)
+                                           (if (compare-and-set! fail? true false)
+                                             (throw (IOException. "store unavailable"))
+                                             (recover c opts)))}
+          (fn []
+            (testing "a failed recovery is not marked done: the next admission tries again"
+              (let [a (future (error-type #(resource/ensure-ledger-recovered! room)))]
+                (is (deref entered 10000 false))
+                (deliver go true)
+                (is (= ::resource/recovery-failed (deref a 10000 nil)))
+                (is (= 1 @calls))))
+            (testing "concurrent first admissions wait for the one recovery"
+              (let [[a b] (repeatedly 2 #(future (resource/ensure-ledger-recovered! room) :ok))]
+                (is (= [:ok :ok] [(deref a 10000 nil) (deref b 10000 nil)]))
+                (is (= 2 @calls) "one more recovery, not two")))
+            (resource/ensure-ledger-recovered! room)
+            (is (= 2 @calls) "done once: not again"))))
+      (testing "never on a fork's branch"
+        (is (= ::seal/fork-branch
+               (error-type #(seal/recover! (atom {:config {:branch :fork-1}}) {:skip? (constantly false)})))))
       (finally (close! room conn)))))

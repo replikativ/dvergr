@@ -1,7 +1,12 @@
 (ns dvergr.orchestration.daemon-lifecycle-test
   "Standalone daemon lifecycle contracts. Never nested inside a live daemon fixture."
   (:require [clojure.test :refer [deftest is testing use-fixtures]]
+            [dvergr.agent.run :as agent-run]
             [dvergr.orchestration.daemon :as daemon]
+            [dvergr.resource :as resource]
+            [dvergr.room.store :as rstore]
+            [dvergr.rooms :as droom]
+            [dvergr.substrate.home-lock :as home-lock]
             [dvergr.system.db :as sdb]
             [dvergr.system.rooms :as rooms]
             [dvergr.room.registry :as registry]
@@ -134,3 +139,41 @@
         (is (contains? (into #{} (map :id) (daemon/list-agents d)) :var)
             "var autostarts from its definition file even with no :agents config")
         (finally (daemon/stop! d))))))
+
+
+(deftest a-start-recovers-every-ledger-before-any-room-admits
+  ;; the home lock is the process's from start to stop, and a restart in the
+  ;; same process takes it again; at the restart every hydrated Room's ledger
+  ;; recovers before any of those Rooms admits work
+  (let [db-path (tmp-db-path)
+        id (rstore/slug->room-id "ledgered")]
+    (let [d (daemon/start! {:db-path db-path})]
+      (try
+        (is (home-lock/held?) "the start holds the home")
+        (droom/create-room! {:slug "ledgered" :parent-id false})
+        (finally (daemon/stop! d))))
+    (is (not (home-lock/held?)) "the stop releases it")
+    (let [events (atom [])
+          ensure resource/ensure-ledger-recovered!
+          admit agent-run/open-room-admission!]
+      (with-redefs [resource/ensure-ledger-recovered! (fn [room]
+                                                       (ensure room)
+                                                       ;; its first completion (later calls find it done)
+                                                       (swap! events #(cond-> %
+                                                                        (not (some #{[:recovered (:id room)]} %))
+                                                                        (conj [:recovered (:id room)]))))
+                    agent-run/open-room-admission! (fn [room-id ctx]
+                                                     (swap! events conj [:admitted room-id])
+                                                     (admit room-id ctx))]
+        (let [d (daemon/start! {:db-path db-path})]
+          (try
+            (is (home-lock/held?) "the restart takes the home again")
+            (let [es @events
+                  recovered (set (keep (fn [[k r]] (when (= :recovered k) r)) es))
+                  index (fn [pred] (first (keep-indexed (fn [i e] (when (pred e) i)) es)))
+                  last-recovered (apply max (keep-indexed (fn [i [k]] (when (= :recovered k) i)) es))
+                  first-admitted (index (fn [[k r]] (and (= :admitted k) (contains? recovered r))))]
+              (is (contains? recovered id) "the Room's ledger recovered")
+              (is (and first-admitted (< last-recovered first-admitted))
+                  "every hydrated ledger recovered before any of its Rooms admitted work"))
+            (finally (daemon/stop! d))))))))

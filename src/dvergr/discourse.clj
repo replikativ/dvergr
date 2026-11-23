@@ -388,6 +388,11 @@
   [{:keys [id slug title parent-id ctx store meta]}]
   (assert id ":id is required")
   (assert ctx ":ctx (the room's world) is required")
+  ;; the ledger's cold-start recovery, once per ledger per process, before
+  ;; anything of the Room starts or admits work: a failure throws, and the
+  ;; Room is not built (the next attempt recovers again)
+  (when store
+    ((requiring-resolve 'dvergr.resource/ensure-ledger-recovered!) {:id id :store store}))
   (let [slug  (or slug (name id))
         title (or title slug)
         ;; Durability-first (durable-cursor bus): the bus persists each

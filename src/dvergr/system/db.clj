@@ -757,16 +757,6 @@
     (when-let [e (d/q '[:find ?e . :in $ ?id :where [?e :fork-row/id ?id]] db id)]
       (fork-row-out (d/pull db '[*] e)))))
 
-(defn wallet-fork-rows
-  "The terminal fork rows that name a wallet: boot closes those whose wallet
-   the ledger has not sealed (`dvergr.system.forks/cleanup-fork-rows!`)."
-  []
-  (let [db @(get-conn)]
-    (->> (d/q '[:find [?e ...] :where [?e :fork-row/wallet _]] db)
-         (map #(d/pull db '[*] %))
-         (filter #(contains? fork-row-terminal (:fork-row/status %)))
-         (mapv fork-row-out))))
-
 (defn open-fork-rows
   "The fork rows that did not reach a terminal status (`fork-row-terminal`):
    what boot cleanup has to settle after a crash or a stop."

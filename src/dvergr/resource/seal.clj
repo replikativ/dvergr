@@ -218,6 +218,145 @@
             (throw error)))))))
 
 ;; ---------------------------------------------------------------------------
+;; Cold-start recovery (design v4 §7): what a crash or an earlier process left
+
+(defn- positive [v] (into {} (filter (comp pos? val)) v))
+
+(defn- vector-of
+  "`account`'s positive balance by commodity symbol, or {} (also absent)."
+  [db id]
+  (if-let [eid (account-eid db id)]
+    (into {} (comp (filter (comp pos? val))
+                   (map (fn [[c n]] [(:kontor.commodity/symbol (d/entity db c)) n])))
+          (balance db eid))
+    {}))
+
+(defn- room-root-of
+  "The Room root a historical `wallet` (no refund-to) was funded from,
+   following funding grants upward, else `default-root`."
+  [db wallet default-root]
+  (loop [frontier #{wallet} seen #{}]
+    (if (empty? frontier)
+      default-root
+      (let [sources (set (d/q '[:find [?sid ...] :in $ [?w ...]
+                                :where
+                                [?wa :kontor.resource-account/id ?w]
+                                [?t :kontor.resource-transfer/destination ?wa]
+                                [?t :kontor.resource-transfer/kind :grant]
+                                [?t :kontor.resource-transfer/source ?s]
+                                [?s :kontor.resource-account/id ?sid]]
+                              db (vec frontier)))]
+        (if-let [root (first (filter #(= :room (purpose db (account-eid db %))) sources))]
+          root
+          (recur (remove (into seen frontier) sources) (into seen frontier)))))))
+
+(defn recovery-plan
+  "What `recover!` would do to ledger `db`: `:forfeit` [[reservation
+   vector]], `:root-holds` [[root vector]], `:seal` [[wallet destination
+   returned-vector]] leaves first, and `:skipped` wallets (in custody here,
+   or above one that is). Pure: one db value."
+  [db {:keys [skip? default-root]}]
+  (let [accts (d/q '[:find ?id ?p :where
+                     [?a :kontor.resource-account/id ?id]
+                     [?a :dvergr.resource-account/purpose ?p]] db)
+        by-p (reduce (fn [m [id p]] (update m p (fnil conj []) id)) {} accts)
+        refund (fn [w] (uuid-of db (refund-eid db (account-eid db w))))
+        forfeit (vec (for [r (:reservation by-p)
+                           :let [payer (refund r)]
+                           :when (not (and payer (skip? payer)))
+                           :let [v (vector-of db r)]
+                           :when (seq v)]
+                       [r v]))
+        root-holds (vec (for [root (:room by-p)
+                              :let [v (vector-of db (legacy-hold-id root))]
+                              :when (seq v)]
+                          [root v]))
+        open (into #{} (comp (mapcat #(get by-p %))
+                             (remove #(sealed? db (account-eid db %))))
+                   closable)
+        children (reduce (fn [m w] (if-let [p (refund w)] (update m p (fnil conj #{}) w) m)) {} open)
+        ;; a wallet above custody (its child is live here) waits for it
+        blocked (loop [blocked (into #{} (filter skip?) open)]
+                  (let [more (into blocked (comp (filter #(some blocked (get children %)))) open)]
+                    (if (= more blocked) blocked (recur more))))
+        order (loop [done [] left (remove blocked open)]
+                (if (empty? left)
+                  done
+                  (let [sealed (set done)
+                        ready (filter #(every? sealed (get children %)) left)]
+                    (if (empty? ready)
+                      (into done left)   ; a cycle cannot be: refund edges follow funding
+                      (recur (into done (sort-by str ready)) (remove (set ready) left))))))]
+    {:forfeit forfeit
+     :root-holds root-holds
+     :seal (mapv (fn [w] [w (or (refund w) (room-root-of db w default-root)) (vector-of db w)]) order)
+     :skipped (vec blocked)}))
+
+(defn plan-summary
+  "Counts and totals of a recovery `plan`, for the log."
+  [{:keys [forfeit root-holds seal skipped]}]
+  (let [total #(apply merge-with + {} (map second %))]
+    {:reservations-forfeited (count forfeit) :forfeited (total forfeit)
+     :root-holds-consumed (count root-holds) :consumed (total root-holds)
+     :wallets-sealed (count seal) :returned (apply merge-with + {} (map #(nth % 2) seal))
+     :wallets-skipped (count skipped)}))
+
+(defn recover!
+  "The cold-start recovery of ledger `conn` (never a fork's branch): consume
+   each dead reservation's remaining balance (a crash forfeits it) and each
+   Room root's leftover pooled hold, under stable ids, then seal every
+   unsealed closable wallet, leaves first, zero ones in batched transactions,
+   a historical one (no refund-to) refunding to the Room root it was funded
+   from (`default-root` when none is found). `skip?` names wallets in custody
+   here (live): they, and the wallets above them, are left alone, and it is
+   asked again right before each step, since custody can begin meanwhile on
+   a shared ledger. `log-plan!` gets the plan before anything is written.
+   Returns the plan's summary."
+  [conn {:keys [skip? default-root log-plan!] :or {log-plan! (fn [_])}}]
+  (when-not (= :db (get-in @conn [:config :branch] :db))
+    (throw (ex-info "Ledger recovery never runs on a fork's branch"
+                    {:type ::fork-branch :branch (get-in @conn [:config :branch])})))
+  (let [plan (recovery-plan @conn {:skip? skip? :default-root default-root})
+        skip-now? (fn [w] (skip? w))]
+    (log-plan! (plan-summary plan))
+    (doseq [[r v] (:forfeit plan)
+            :let [payer (uuid-of @conn (refund-eid @conn (account-eid @conn r)))]
+            :when (not (and payer (skip-now? payer)))]
+      (kontor/transfer! conn {:id (sweep-id r) :kind :consume :source (kontor/account-ref r)
+                              :destination kontor/sink-account :resources v}))
+    (doseq [[root v] (:root-holds plan)]
+      (kontor/transfer! conn {:id (stable-id [:dvergr/root-hold-sweep root]) :kind :consume
+                              :source (kontor/account-ref (legacy-hold-id root))
+                              :destination kontor/sink-account :resources v}))
+    ;; leaves first: a wallet is sealed after every wallet refunding to it;
+    ;; the zero ones (nothing to move) go in batches
+    (loop [[w & more :as ws] (:seal plan) batch []]
+      (let [flush! (fn [] (when (seq batch)
+                            (gate/transact-with-validation
+                             conn (mapv (fn [[w dest]]
+                                          (cond-> {:dvergr.wallet-seal/id (seal-id w)
+                                                   :dvergr.wallet-seal/wallet (kontor/account-ref w)
+                                                   :dvergr.wallet-seal/exit :recovery}
+                                            dest (assoc :dvergr.wallet-seal/refund-to (kontor/account-ref dest))))
+                                        batch))))]
+        (if (empty? ws)
+          (flush!)
+          (let [[w dest] w
+                db @conn
+                s (sample db w)
+                zero? (and (empty? (:balance s)) (every? empty? (vals (:reservations s)))
+                           (empty? (:hold s)))
+                children-in-batch? (some (set (map first batch)) (:children-open s))]
+            (cond
+              (or (skip-now? w) (:seal s)) (recur more batch)
+              ;; a child sealing in this batch: commit the batch first
+              (and zero? (not children-in-batch?) (< (count batch) 100)) (recur more (conj batch [w dest]))
+              :else (do (flush!)
+                        (seal! conn {:wallet w :exit :recovery :destination dest})
+                        (recur more [])))))))
+    (plan-summary plan)))
+
+;; ---------------------------------------------------------------------------
 ;; The writer-side predicate
 
 (def ^:private purge-ops

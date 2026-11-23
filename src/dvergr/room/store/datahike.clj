@@ -1900,7 +1900,8 @@
   store/PWalletSeal
   (-seal-wallet! [{:keys [conn]} spec] (wallet-seal/seal! conn spec))
   (-wallet-seal [{:keys [conn]} wallet] (wallet-seal/wallet-seal @conn wallet))
-  (-ledger-id [{:keys [conn]}] (get-in @conn [:config :store :id])))
+  (-ledger-id [{:keys [conn]}] (get-in @conn [:config :store :id]))
+  (-recover-ledger! [{:keys [conn]} opts] (wallet-seal/recover! conn opts)))
 
 (extend-protocol store/PFactFeed
   DatahikeStore

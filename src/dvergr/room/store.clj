@@ -166,7 +166,10 @@
   (-wallet-seal [this wallet]
     "The seal of wallet uuid `wallet`, or nil.")
   (-ledger-id [this]
-    "The identity of the ledger this store holds (one close worker each)."))
+    "The identity of the ledger this store holds (one close worker each).")
+  (-recover-ledger! [this opts]
+    "The cold-start recovery of this ledger (`dvergr.resource.seal/recover!`,
+     opts `:skip? :default-root :log-plan!`): its plan's summary."))
 
 (defprotocol PResourceReadView
   "Optional immutable, eager resource-ledger snapshot for attribution.

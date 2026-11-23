@@ -836,6 +836,9 @@
         ;; restart must rebuild them. hydrate-registry! then builds each Room ON
         ;; its room-ctx, so this MUST run before it.
       (srooms/hydrate-rooms!)
+      ;; every hydrated Room's ledger recovers (once per ledger per process)
+      ;; before any Room admits work again (design v4 §7)
+      (rooms/recover-ledgers!)
       (rooms/hydrate-registry!)
       (rooms-tree/refresh!)
       (doseq [room (dvergr.room.registry/list-rooms :where #(some? (:store %)))]
@@ -843,7 +846,8 @@
 
         ;; F6a: fork rows a crash or a stop left non-terminal: report
         ;; interrupted settlements to their parent rooms, delete exactly their
-        ;; branches and stores, return their wallets. Before the orphan GC.
+        ;; branches and stores (their wallets the ledger recovery sealed).
+        ;; Before the orphan GC.
       (try
         (let [cleaned (forks/cleanup-fork-rows! {:report! report-interrupted-fork!})]
           (when (seq cleaned)
