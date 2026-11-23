@@ -159,5 +159,15 @@ zero-remainder `return!` becomes visible (it reads and writes nothing).
 - Recorded: hold-strand, late-release (w1), 10 reservation_test cases, authority_test 234/280,
   budget_test 67, zero remainder (w3, `zero-remainder`). Not recorded: overlapping returns (w2:
   return-all is one step in the model); the grant re-run conflict (w4) is 0a's fork-route fixture.
-- Added on request: `target.clj` / `target_theorems.clj`, the fix (design v4) as a TARGET beside
-  the baseline, theorems (a)-(g) kernel-checked.
+- Also recorded: refused-reserve (Kontor's insufficient refusal of a reservation, the recorder
+  taking it as an acknowledged answer). Not recorded from §3: reservation_test 291, 472, 553, 637
+  and authority_test 140, so no charge failure and no `model/chat.clj` path is recorded. The
+  conditional-progress measure (§2) was not built.
+- `sys-final-stable` is a frame (T empty stays empty under a posting fence); the persistence of
+  "no inbound blocker" under creation-fenced steps is not proved. `led-subtree-bound` bounds
+  consumption by everything that entered T.
+- Added on request: `target.clj` and `target_theorems.clj` / `target_invariants.clj` /
+  `target_seal.clj`, the fix (design v4) as a TARGET beside the baseline, kernel-checked:
+  theorems (a)-(g), and after review G1 (leases change only with a committed step; an unsettled
+  record keeps its dispatch lease, an invariant), G2 (refund edges written once, ranked), G3 (a
+  seal's own legs), T3 (an empty sweep at a normal close under the reservation premise).

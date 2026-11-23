@@ -99,11 +99,13 @@ sink. The replay identity covers the source too, which the design note's sketch 
   resource.clj:303-331); the creation fence after a final return (`sys-fenced`, stage 2/3, B2);
   progress: the store eventually acknowledges and the reconcilers' retry loops keep running
   (resource.clj:506-535, 834-839), fair scheduling; fresh UUIDs for dispatch, reservation and
-  admission ids; one process per wallet lock (resource.clj:220-228); a reservation wallet is
-  touched only by its record's commands (`sys-resv-not-empty` shows why it is needed); the
-  closure acknowledgement in the system DB (a zero-remainder return writes no receipt); provider
-  cost outside B3. A charge's two transfers use one clock reading in the model (the code reads
-  twice); its receipts' dates are not compared.
+  admission ids; one process per wallet lock (resource.clj:220-228); reservation emptiness
+  (T3): a settled record's plan sums to its reserve, as `settlement-plan` makes it (the model's
+  `plan` does not constrain amounts), and only its record's commands touch its reservation wallet
+  (`sys-resv-not-empty` shows the second is needed; `led-resv-premise` states both, as a balance equation
+  for the second); the closure acknowledgement in the system DB (a zero-remainder return writes
+  no receipt); provider cost outside B3. A charge's two transfers use one clock reading in the
+  model (the code reads twice); the draw's receipt dates are not compared.
 - **The recorder's redefinitions of dvergr.resource's private dispatch functions** (and of the
   two return functions) are test-only, as the store wrapper is.
 - **Return-all is one step in the model.** The code samples the wallet, then transfers; two
@@ -120,8 +122,9 @@ accounting opened for a payer; and the wallets whose return ran. Every ledger wr
 `led-step` (a command lists the 0a commands it runs), so all of 0a holds of a 0b state
 (`sys-led`). Commands: `call`, `reserve`, `admit`, `plan`, `submit` (acknowledged, lost after the
 store, or failed before it), `settle`, `exit`, `seal`, `charge` (the hold first: one read,
-`(min cost has)`, no retry; then the wallet at its balance at that step; `gaveup` is the eighth
-retry), `return-all` (`forks/return!`, `reconcile-return!`: the positive part or nothing; it
+`(min cost has)`, no retry; then the wallet at its balance at that step; `gaveup`: the charge
+threw after its draw, at the eighth retry or earlier when the wallet's balance did not shrink, as
+on a store failure or a conflict), `return-all` (`forks/return!`, `reconcile-return!`: the positive part or nothing; it
 checks no blockers, as the code checks none).
 
 | Name | In plain words |
@@ -131,52 +134,86 @@ checks no blockers, as the code checks none).
 | `sys-frozen` | A slot's command never changes once frozen; a retry resends it. |
 | `sys-exit-keeps` | An exit drops a call only when every record of the call is settled. |
 | `sys-charge-hold-first` | A committed fresh charge took `(min cost has)` from the hold, then `(if gaveup 0 (min (cost - drawn) wallet))` from the wallet, nothing else from either. |
-| `led-subtree-flow` | B3, for any account set T without the source: what T holds plus what left it equals what entered it, per commodity (`led-subtree-bound`: with one grant as the only credit from outside, T consumed at most that grant). |
-| `sys-final-stable` | Decision 7, safety: from a final state (w's return ran, no blocker, T empty), a segment that posts no credit into T from outside it leaves T empty (`sys-fenced`); `sys-submit-fenced`: with no inbound blocker, resubmitting a frozen command is fenced already. |
+| `led-subtree-flow` | B3, for any account set T without the source: what T holds plus what left it equals what entered it, per commodity (`led-subtree-bound`: T consumed at most what entered it, however many receipts brought it). |
+| `sys-final-stable` | A frame: from a state where T is empty, a segment that posts no credit into T from outside it (`sys-fenced`, a fence on postings, not on creation) leaves T empty. Of a final state (w's return ran, no blocker, T empty) it uses only that T is empty. `sys-submit-fenced`: in one state with no inbound blocker, resubmitting a frozen command is fenced. That no inbound blocker persists, so that only new creations need fencing, is not proved. |
 | `sys-late-resv`, `-inbound`, `-nested`, `-hold` | Each blocker is live: a computed trace from the installation reaches it, `return-all` runs, and afterwards w is credited (resv, inbound, nested) or the hold keeps value (hold). |
-| `sys-resv-not-empty` | A settled record whose slots are all acknowledged can still leave its reservation non-empty if another command touched that wallet: the reservation's emptiness needs the premise that only its record's commands touch it. |
+| `sys-resv-not-empty` | A settled record whose slots are all acknowledged can still leave its reservation non-empty if another command touched that wallet: reservation emptiness needs the premise that only its record's commands touch it. A plan whose amounts do not sum to the reserve does the same, so it needs that premise too (T3). |
 
 **Findings** (recorded from real code, `hold-strand`, `late-release`): a hold is never disposed,
 what charges did not draw stays (700 of 1200 in the fixture); a fork's return is not fenced, a
 release its owner's reconciler retries later lands in the returned fork wallet (3800 + 1200
 stranded of 6000).
 
+Baseline limit (review B4): `admit` is refused after the owner's seal; the code
+(`admit-model-dispatch!`) checks neither the seal nor the call, and an active call can admit
+after its owner was sealed. No theorem depends on it; the model under-approximates there.
+
 ## Stage 0b target: the fix (design v4)
 
 `dvergr.formal.ledger.target` models the fix for the two findings beside the baseline (which is
-unchanged, findings included), following `.internal/research/ledger-hold-return-fix-v4.md`; the
+unchanged, findings included; theorems in `target_theorems`, `target_invariants`, `target_seal`), following `.internal/research/ledger-hold-return-fix-v4.md`; the
 source cites its sections, simplifications (S1, S3–S5) and decision items. A `Tgt` is a `Sys` plus
 the process-local lease table and wallet phases (open, closing, sealing) and, in the ledger, the
-seals and the refund edges (`refund-to`; a reservation's is its payer). Settlement consumes
-`min(bound, cost)` at once (S1): the target has no hold, plans hold nothing, charges draw on no
-hold. New liability is granted only to an open, non-root payer; a debit also while closing; the
-last lease of a closing wallet makes it sealing. A seal is one transaction once the wallet is
-sealing, has no lease, its children are sealed and its destination is not: each positive member
-reservation is consumed, the wallet returns its positive part, every member then reads zero and
-the seal is written; a refused transaction commits nothing and the wallet stays sealing (no
-stuck state, S5). Every ledger write passes the writer-side seal predicate (no posting into a
-sealed member, no account under one, no refund edge into a sealed wallet). A settlement the store
-refuses for good keeps its dispatch lease (item 3), so its wallet stays closing (blocked, decision
-7) until a reboot, whose recovery seals every unsealed wallet without a live lease, leaves first,
-forfeiting each reservation's remainder.
+seals and the refund edges (`refund-to`; a reservation's is its payer).
+
+- Settlement consumes `min(bound, cost)` at once (S1): the target has no hold, plans hold
+  nothing, charges draw on no hold. `return-all` is gone (a close replaces it, §6).
+- Leases change only with a committed step: a committed reservation takes a dispatch lease on its
+  payer, a committed settlement releases it. A caller releases only its owner or funding lease; a
+  child lease ends with the child's seal. New liability goes only to an open payer with a refund
+  edge (not a Room root); a debit also while closing. A plain ledger credit into a closable wallet
+  needs its funding lease. The last lease of a closing wallet makes it sealing.
+- `fund` writes a refund edge with a new account, once: the wallet is not yet an account, in no
+  edge, and not its own destination, which must be open and unsealed (§4 rule 3).
+- A seal is one transaction once the wallet is sealing, has no lease, its children are sealed and
+  its destination is not: each positive member reservation is consumed, the wallet returns its
+  positive part, every member then reads zero and the seal is written. A refused transaction
+  commits nothing and the wallet stays sealing (no stuck state, S5). Every ledger write passes the
+  writer-side seal predicate (no posting into a sealed member, no account under one, no refund
+  edge into a sealed wallet).
+- A settlement the store refuses for good is never settled, so it keeps its dispatch lease (item
+  3) and its wallet stays closing (blocked, decision 7) until a crash clears the records;
+  recovery then seals the wallet, forfeiting its reservations' remainder.
 
 | Name | In plain words |
 |---|---|
 | `tgt-led` | Every reachable target ledger is a reachable 0a ledger. |
 | `tgt-sealed-untouched` | (a) Whatever a step does, a sealed member's balance is unchanged and it stays sealed (the seal predicate plus the writer-side check). |
 | `tgt-seal-no-lease` | (b) A seal commits only with no lease on the wallet. |
-| `tgt-seal-flow` | (c) B3 at the seal, inside = 0: per installed unit, everything that entered the members from outside has left them, returned or consumed. |
+| `tgt-seal-flow` | (c) B3 at the seal, inside = 0: per installed unit, everything that entered the members from outside has left them. `tgt-seal-legs`: the seal's own transfers are consumes into the sink or the wallet's return to its refund destination. That every earlier transfer out of the members was a return or a consume is not claimed (a grant to a child leaves them too). |
 | `tgt-seal-replay` | (d) A seal of a sealed wallet is a duplicate and changes nothing (the seal id is unique-value). |
 | `tgt-fund-sealed`, `tgt-child-blocks` | (f) A refund edge into a sealed wallet is refused; a child's refund lease blocks its parent's seal. |
-| `tgt-recover-seals` | (g) After a crash, a wallet with no live lease, no seal, its children sealed and its destination open is sealed by recovery and one seal whose transaction commits; leaves first, so every wallet in turn. |
+| `tgt-recover-seals` | (g) A wallet with no live lease, no seal, its children sealed and its destination open is sealed by `recover` and one seal whose transaction commits (one wallet; the theorem needs no crash before it). |
+| `tgt-unsettled-leased` | G1: in every reachable state, a record that is not settled holds its dispatch lease on its payer; `tgt-unsettled-blocks`: so the payer's seal cannot commit. |
+| `tgt-edges-ranked`, `led-edge-rank` | G2: the refund edges of every reachable state are fresh; along an edge the depth drops by one, so they have no cycle. |
+| `tgt-sweep-noop` | T3: a committed seal at a normal close (each member reservation's record, paid by the wallet, still on record) sweeps nothing, under the reservation premise. |
+| `tgt-g1-refused-settle` | On the late-release trace, a settle the caller layer refuses keeps the lease: the seal is refused, the wallet is blocked, the reservation keeps its 50 and the frozen release still commits. Before the fix (commit 8376de2e, `tgt-g1-hole`) the seal committed and consumed the 50. |
 | `tgt-traces` | (e, f, g) Computed traces: hold-strand and late-release end with the wallet sealed and it, its reservation and the nested wallet at zero; late-release's seal waits on the dispatch lease (the wallet is blocked); a settlement refused for good blocks it until a reboot, after which it is sealed and empty; a nested parent's seal waits on its child; after the seal a refund edge or a grant into the wallet is refused. |
 
 Target premises: one writer per home (I5, the home lock); one close worker per ledger; progress
 (the store eventually commits a seal whose predicate holds: `tgt-recover-seals` takes the commit
-as a premise). Not modelled: Run publication after the seal, or with `:pending` after a timeout
-(item 10); pricing (§9); the legacy pooled and root holds (historical); first-boot logging and
-archived ledgers. A historical wallet without a refund edge returns to the source in the model,
-which the ledger refuses; v4 sends it to the Room root (S4).
+as a premise); fresh ids (a seal's legs use fixed ids, `led-leg-id` and `led-ret-id`, that no
+other command takes).
+
+Known limits (review G4–G8 and others), with no proof:
+- I6 "paid once" and S1's capped excess debit (`[:dvergr/settle-excess id]`) are not modelled: a
+  target charge can still charge usage a settlement paid.
+- The boot barrier is not modelled: `recover` needs no crash, fresh steps may interleave with it,
+  an empty Room root can be recovered and sealed (v4 never seals a root), and its sweep covers
+  the sealed wallet's reservations only, not every reservation.
+- Recovery and sealing are shown per wallet: that recovery seals every wallet, leaves first, and
+  that a closing wallet whose leases all end reaches a committing seal (I1, closing to sealed)
+  are not proved.
+- A record's dispatch lease is on its money payer only; v4 leases each distinct payer wallet of
+  the record (an admission paid elsewhere).
+- The target has no oracle: nothing from `fix/ledger-hold-and-return` is replayed through
+  `tgt-step`; its evidence is the theorems and traces written from the design.
+- A replayed `allocate-run!` skips `open-wallet!` and takes no leases; the implementation handles
+  that path, the model does not describe it.
+- Not modelled: Run publication after the seal, or with `:pending` after a timeout (item 10);
+  pricing (§9); the legacy pooled and root holds (historical); first-boot logging and archived
+  ledgers. A historical wallet without a refund edge returns to the source in the model, which
+  the ledger refuses; v4 sends it to the Room root (S4).
 
 ## How to run
 
@@ -191,7 +228,12 @@ clojure -M:repl        # nREPL with the test path
 `test/dvergr/formal/ledger/oracle/*.edn` are recorded fixtures; `oracle_test` replays each through
 the compiled `led-step` and compares, per event, the outcome class, that Kontor's status agreed
 with what the writer committed, and that a store call which committed nothing left every resource
-fact of the store as it was. After each commit it compares every account's balance in every
+fact of the store as it was. A dispatch-accounting event is replayed as one caller-layer step at
+its last store call; each store call inside it gets the same per-call checks (status, unchanged
+store unless another commit landed while it ran, `read-view`, and the receipt against the model's
+receipt of that id: kind, source, destination, vector, actor and dates, except a charge's draw,
+whose clock reading the model shares with its debit), and the balances after its last commit are
+compared. After each commit it compares every account's balance in every
 commodity, the account set, the wallet row the commit wrote (kind, purpose, owner, name), the
 receipt it wrote (kind, source, destination, vector, actor and dates; see the trust boundary for
 the clock), a unit's definition as the commit left it, and that dvergr's `read-view` agreed with
@@ -214,19 +256,30 @@ tests that call Kontor on a connection) are reconstructed from their transaction
 become trace-local Nats (an actor through the entity Kontor resolves it to); amounts stay exact
 decimals; dates stay epoch milliseconds.
 
-`gen/dvergr/formal/ledger/scenarios.clj` regenerates every fixture (16): six dvergr tests
-(`ledger_test.clj:81`, `reservation_test.clj:93` and `:118`, `fork_lifecycle_test.clj:68`, `:97`
-as a transfer prefix in four ledgers, `:202`) and seven written scenarios: vectors, receipts,
-accounts, allocations (overdraft of one coordinate in a two-commodity vector, zero, negative and
-empty vectors, duplicate coordinates, topology, unknown commodities, exact and different replays,
-purpose and owner conflicts, a new wallet with an unknown owner, an allocation's exact replay and
-replays with another vector, a missing wallet, another purpose and another owner, a terminal Run,
-an existing wallet with another name and one identical to the allocation's, an allocation without
-a date),
-units (the same, another and a used unit's definition), actors (an audited transfer, its replay
-under another spelling of the actor, without it and with another actor) and the fork route
-(`dvergr.system.forks`' own store accessor: a fork wallet's grant and return, each replayed
-exactly and with another payload). From the dvergr root:
+`gen/dvergr/formal/ledger/scenarios.clj` regenerates every fixture (33): 19 dvergr tests
+(`ledger_test.clj:81`; `reservation_test.clj:93`, `:118`, `:140`, `:176`, `:201`, `:248`,
+`:267`, `:365`, `:391`, `:402`, `:502`, `:514`; `fork_lifecycle_test.clj:68`, `:97` as a transfer
+prefix in four ledgers, `:202`; `authority_test.clj:234`, `:280`; `budget_test.clj:67`) and 11
+written scenarios: vectors, receipts, accounts, allocations (overdraft of one coordinate in a
+two-commodity vector, zero, negative and empty vectors, duplicate coordinates, topology, unknown
+commodities, exact and different replays, purpose and owner conflicts, a new wallet with an
+unknown owner, an allocation's exact replay and replays with another vector, a missing wallet,
+another purpose and another owner, a terminal Run, an existing wallet with another name and one
+identical to the allocation's, an allocation without a date), units (the same, another and a used
+unit's definition), actors (an audited transfer, its replay under another spelling of the actor,
+without it and with another actor), the fork route (`dvergr.system.forks`' own store accessor: a
+fork wallet's grant and return, each replayed exactly and with another payload), and the Stage 0b
+cases hold-strand, late-release, zero-remainder and refused-reserve (Kontor refuses a reservation
+for insufficient balance; the recorder takes that refusal as an acknowledged answer).
+
+Not recorded, from the Stage 0b plan: `reservation_test.clj:291`, `:472`, `:553`, `:637` and
+`authority_test.clj:140`. So no charge failure is recorded (every `:charge` has `:gaveup false`;
+`:637`'s first case, a failed draw before the store, has no outcome in the model's charge and
+would need `has = 0, gaveup = true`), and no fixture goes through `model/chat.clj` (`:553`): the
+streaming path's double settlement is representable but untested. The plan's conditional-progress
+measure was not built either.
+
+From the dvergr root:
 
 ```bash
 clojure -Sdeps '{:aliases {:rec {:extra-paths ["formal/gen"]
