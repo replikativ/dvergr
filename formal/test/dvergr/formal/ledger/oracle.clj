@@ -44,7 +44,8 @@
 
 (defn- request-amount [s a] (let [c (coef s a)] (if (pos? c) c 0)))
 
-(defn- opt [m k] (when (contains? m k) [(get m k)]))
+;; an (Option Nat) as the compiled model takes it: none is nil, some x is x (ansatz >= 0.2.654)
+(defn- opt [m k] (get m k))
 
 (defn- xfer [s x]
   (s/->LedXfer (:id x) (get kinds (:kind x) 4) (:src x) (:dst x)

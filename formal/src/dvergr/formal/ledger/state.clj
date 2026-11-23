@@ -68,27 +68,27 @@
 
 ;; the amount at commodity c (the sum of c's coordinates; with distinct commodities, c's amount)
 (a/defn led-amount [v :- (List LedCoord), c :- Nat] Nat
-  (match v [nil 0]
-         [(cons h t) (+ (if (Nat.beq (:com h) c) (:amt h) 0) (led-amount t c))]))
+  (match v nil 0
+         (cons h t) (+ (if (Nat.beq (:com h) c) (:amt h) 0) (led-amount t c))))
 
 (a/defn led-has-com [v :- (List LedCoord), c :- Nat] Bool
-  (match v [nil false] [(cons h t) (Bool.or (Nat.beq (:com h) c) (led-has-com t c))]))
+  (match v nil false (cons h t) (Bool.or (Nat.beq (:com h) c) (led-has-com t c))))
 
 ;; no commodity twice
 (a/defn led-distinct [v :- (List LedCoord)] Bool
-  (match v [nil true] [(cons h t) (Bool.and (Bool.not (led-has-com t (:com h))) (led-distinct t))]))
+  (match v nil true (cons h t) (Bool.and (Bool.not (led-has-com t (:com h))) (led-distinct t))))
 
 (a/defn led-positive [v :- (List LedCoord)] Bool
-  (match v [nil true] [(cons h t) (Bool.and (Nat.blt 0 (:amt h)) (led-positive t))]))
+  (match v nil true (cons h t) (Bool.and (Nat.blt 0 (:amt h)) (led-positive t))))
 
 (a/defn led-len [v :- (List LedCoord)] Nat
-  (match v [nil 0] [(cons h t) (+ (led-len t) 1)]))
+  (match v nil 0 (cons h t) (+ (led-len t) 1)))
 
 ;; v is contained in w: each coordinate of v is w's amount at its commodity
 (a/defn led-within [v :- (List LedCoord), w :- (List LedCoord)] Bool
-  (match v [nil true]
-         [(cons h t) (Bool.and (Bool.and (led-has-com w (:com h)) (Nat.beq (led-amount w (:com h)) (:amt h)))
-                               (led-within t w))]))
+  (match v nil true
+         (cons h t) (Bool.and (Bool.and (led-has-com w (:com h)) (Nat.beq (led-amount w (:com h)) (:amt h)))
+                              (led-within t w))))
 
 ;; equal as maps commodity -> amount (both distinct): Kontor compares `(into {} coordinates)`
 (a/defn led-same-vec [v :- (List LedCoord), w :- (List LedCoord)] Bool
@@ -98,48 +98,48 @@
 ;; Tables
 
 (a/defn led-nat-mem [x :- Nat, xs :- (List Nat)] Bool
-  (match xs [nil false] [(cons h t) (Bool.or (Nat.beq h x) (led-nat-mem x t))]))
+  (match xs nil false (cons h t) (Bool.or (Nat.beq h x) (led-nat-mem x t))))
 
 (a/defn led-nat-nodup [xs :- (List Nat)] Bool
-  (match xs [nil true] [(cons h t) (Bool.and (Bool.not (led-nat-mem h t)) (led-nat-nodup t))]))
+  (match xs nil true (cons h t) (Bool.and (Bool.not (led-nat-mem h t)) (led-nat-nodup t))))
 
 (a/defn led-find-acct [as :- (List LedAcct), x :- Nat] (Option LedAcct)
-  (match as [nil (Option.none LedAcct)]
-         [(cons h t) (if (Nat.beq (:id h) x) (Option.some LedAcct h) (led-find-acct t x))]))
+  (match as nil (Option.none LedAcct)
+         (cons h t) (if (Nat.beq (:id h) x) (Option.some LedAcct h) (led-find-acct t x))))
 
 (a/defn led-acct-ids [as :- (List LedAcct)] (List Nat)
-  (match as [nil (List.nil Nat)] [(cons h t) (List.cons Nat (:id h) (led-acct-ids t))]))
+  (match as nil (List.nil Nat) (cons h t) (List.cons Nat (:id h) (led-acct-ids t))))
 
 (a/defn led-find-rcpt [rs :- (List LedRcpt), x :- Nat] (Option LedRcpt)
-  (match rs [nil (Option.none LedRcpt)]
-         [(cons h t) (if (Nat.beq (:id (:x h)) x) (Option.some LedRcpt h) (led-find-rcpt t x))]))
+  (match rs nil (Option.none LedRcpt)
+         (cons h t) (if (Nat.beq (:id (:x h)) x) (Option.some LedRcpt h) (led-find-rcpt t x))))
 
 (a/defn led-rcpt-ids [rs :- (List LedRcpt)] (List Nat)
-  (match rs [nil (List.nil Nat)] [(cons h t) (List.cons Nat (:id (:x h)) (led-rcpt-ids t))]))
+  (match rs nil (List.nil Nat) (cons h t) (List.cons Nat (:id (:x h)) (led-rcpt-ids t))))
 
 (a/defn led-find-ent [es :- (List LedEnt), x :- Nat] (Option LedEnt)
-  (match es [nil (Option.none LedEnt)]
-         [(cons h t) (if (Nat.beq (:id h) x) (Option.some LedEnt h) (led-find-ent t x))]))
+  (match es nil (Option.none LedEnt)
+         (cons h t) (if (Nat.beq (:id h) x) (Option.some LedEnt h) (led-find-ent t x))))
 
 ;; account kind, 3 for a missing account
 (a/defn led-kind-of [l :- Led, x :- Nat] Nat
-  (match (led-find-acct (:accts l) x) [none 3] [(some r) (:kind r)]))
+  (match (led-find-acct (:accts l) x) none 3 (some r) (:kind r)))
 
 (a/defn led-has-acct [l :- Led, x :- Nat] Bool
-  (match (led-find-acct (:accts l) x) [none false] [(some r) true]))
+  (match (led-find-acct (:accts l) x) none false (some r) true))
 
 (a/defn led-ent-exists [l :- Led, x :- Nat] Bool
-  (match (led-find-ent (:ents l) x) [none false] [(some e) true]))
+  (match (led-find-ent (:ents l) x) none false (some e) true))
 
 (a/defn led-ent-run [l :- Led, x :- Nat] Bool
-  (match (led-find-ent (:ents l) x) [none false] [(some e) (:run e)]))
+  (match (led-find-ent (:ents l) x) none false (some e) (:run e)))
 
 (a/defn led-ent-terminal [l :- Led, x :- Nat] Bool
-  (match (led-find-ent (:ents l) x) [none false] [(some e) (:terminal e)]))
+  (match (led-find-ent (:ents l) x) none false (some e) (:terminal e)))
 
 ;; every commodity of v is installed
 (a/defn led-units-ok [l :- Led, v :- (List LedCoord)] Bool
-  (match v [nil true] [(cons h t) (Bool.and (led-nat-mem (:com h) (:units l)) (led-units-ok l t))]))
+  (match v nil true (cons h t) (Bool.and (led-nat-mem (:com h) (:units l)) (led-units-ok l t))))
 
 ;; ---------------------------------------------------------------------------
 ;; Updates

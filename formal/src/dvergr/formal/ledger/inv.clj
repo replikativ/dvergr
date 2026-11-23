@@ -23,18 +23,18 @@
 ;; Sums
 
 (a/defn led-sum [f :- (=> Nat Nat), as :- (List LedAcct)] Nat
-  (match as [nil 0] [(cons h t) (+ (f (:id h)) (led-sum f t))]))
+  (match as nil 0 (cons h t) (+ (f (:id h)) (led-sum f t))))
 
 ;; what all accounts hold of commodity k
 (a/defn led-held [l :- Led, k :- Nat] Nat (led-sum (fn [y :- Nat] ((:bal l) y k)) (:accts l)))
 
 ;; per account and commodity: what the receipts credited to it / debited from it
 (a/defn led-credits [rs :- (List LedRcpt), y :- Nat, k :- Nat] Nat
-  (match rs [nil 0]
-         [(cons r t) (+ (led-cr (:dst (:x r)) y (led-amount (:coords (:x r)) k)) (led-credits t y k))]))
+  (match rs nil 0
+         (cons r t) (+ (led-cr (:dst (:x r)) y (led-amount (:coords (:x r)) k)) (led-credits t y k))))
 (a/defn led-debits [rs :- (List LedRcpt), y :- Nat, k :- Nat] Nat
-  (match rs [nil 0]
-         [(cons r t) (+ (led-cr (:src (:x r)) y (led-amount (:coords (:x r)) k)) (led-debits t y k))]))
+  (match rs nil 0
+         (cons r t) (+ (led-cr (:src (:x r)) y (led-amount (:coords (:x r)) k)) (led-debits t y k))))
 
 ;; the source's term: what it minted
 (a/defn led-src-term [y :- Nat, m :- Nat] Nat (if (Nat.beq y led-source) m 0))

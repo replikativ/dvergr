@@ -618,10 +618,10 @@
 (a/defn led-row-ok [a :- LedAcct] Bool
   (if (Nat.blt led-sink (:id a)) (Nat.beq (:kind a) led-wallet-kind) (Bool.not (Nat.beq (:kind a) led-wallet-kind))))
 (a/defn led-rows-ok [as :- (List LedAcct)] Bool
-  (match as [nil true] [(cons h t) (Bool.and (led-row-ok h) (led-rows-ok t))]))
+  (match as nil true (cons h t) (Bool.and (led-row-ok h) (led-rows-ok t))))
 
 (a/defn led-wsum [f :- (=> Nat Nat), as :- (List LedAcct)] Nat
-  (match as [nil 0] [(cons h t) (+ (if (Nat.beq (:kind h) led-wallet-kind) (f (:id h)) 0) (led-wsum f t))]))
+  (match as nil 0 (cons h t) (+ (if (Nat.beq (:kind h) led-wallet-kind) (f (:id h)) 0) (led-wsum f t))))
 
 ;; what the wallets hold of commodity k
 (a/defn led-wallets [l :- Led, k :- Nat] Nat (led-wsum (fn [y :- Nat] ((:bal l) y k)) (:accts l)))
@@ -747,7 +747,8 @@
 
 (a/theorem led-inv2-init [] (led-inv2 led-init)
   (simp [led-inv2 led-init led-rows-ok led-row-ok led-kind-of led-find-acct led-source led-sink
-         led-source-kind led-sink-kind led-wallet-kind]))
+         led-source-kind led-sink-kind led-wallet-kind])
+  (decide))
 
 (a/theorem led-reach-inv2 [l :- Led] (=> (LReach l) (led-inv2 l))
   (intro hr)
