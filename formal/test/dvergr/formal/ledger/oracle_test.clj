@@ -8,7 +8,7 @@
 
 (deftest fixtures-replay
   (let [fs (o/fixtures dir)]
-    (is (= 16 (count fs)) "every committed fixture is replayed")
+    (is (= 18 (count fs)) "every committed fixture is replayed")
     (doseq [f fs
             :let [fx (o/read-fixture f) r (o/replay fx)]]
       (testing (.getName f)
