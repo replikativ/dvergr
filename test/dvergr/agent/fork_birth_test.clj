@@ -68,9 +68,10 @@
         (v2/cancel-task! (ev parent-i (:ctx r) "bg"))))))
 
 (deftest probe-a-prime-a-slice-in-flight-at-the-fork
-  ;; the resumption of a parent task is in flight at the world fork: an item
-  ;; holds the parent's gate while the deliver and then the fork's item queue
-  ;; behind it, so the child inherits the task runnable. Its copy resumes as
+  ;; the resumption of a parent task is in flight at the world fork: the
+  ;; deliver and the engine fork run in one host item of the parent (a fork
+  ;; from inside its item runs in that item, between slices), so the child
+  ;; inherits the task runnable, with no timing involved. Its copy resumes as
   ;; the child's first slice: on the child's heap, where the world already
   ;; knows its birth token (a slice before the stamp would record nil)
   (with-agent :birth-a-prime
@@ -81,21 +82,14 @@
         (sci/intern parent-i (sci/create-ns 'user nil) 'here #(rctx/world-token (v2/current-world)))
         (ev parent-i w "(def marks (atom #{})) (def bg (task (await gate) (swap! marks conj (here)))) :ok")
         (let [engine-fork! v2/fork!
-              fork (with-redefs [v2/fork!
-                                 (fn [parent & args]
-                                   ;; right before the engine fork: an item
-                                   ;; holds the parent's gate, the deliver
-                                   ;; queues behind it, the fork's item next
-                                   (let [entered (promise) release (promise)]
-                                     (future (v2/host-call! parent #(do (deliver entered true) (deref release 10000 nil))))
-                                     (deref entered 5000 nil)
-                                     (v2/send-world! parent #(v2/deliver! gate :go))
-                                     (future (Thread/sleep 50) (deliver release true))
-                                     (apply engine-fork! parent args)))]
+              fork (with-redefs [v2/fork! (fn [parent & args]
+                                            (v2/host-call! parent #(do (v2/deliver! gate :go)
+                                                                       (apply engine-fork! parent args))))]
                      (d/fork-room r {:isolation :ctx}))
               t (rctx/world-token (:ctx fork))]
           (is (wait-until #(contains? (ev (child-interp fork) (:ctx fork) "@marks") t))
               "the inherited resumption ran in the child, on its heap, with its birth token")
+          (is (wait-until #(contains? (ev parent-i w "@marks") (rctx/world-token w))) "the parent's own slice ran")
           (is (= #{(rctx/world-token w)} (ev parent-i w "@marks")) "the parent's heap has only its own slice")
           (d/discard fork))))))
 
