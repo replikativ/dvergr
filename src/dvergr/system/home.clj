@@ -11,6 +11,7 @@
    fork the room."
   (:require [clojure.edn :as edn]
             [clojure.java.io :as io]
+            [dvergr.substrate.home-lock :as home-lock]
             [dvergr.substrate.paths :as paths]
             [taoensso.telemere :as tel]))
 
@@ -34,9 +35,12 @@
 (defn claim!
   "Check that the current home is this home's only copy and record where it
    lives. Returns `:created`, `:same` or `:moved`; throws when the home is a
-   copy of one that still exists at its recorded path. Call before any of the
-   home's stores is opened."
+   copy of one that still exists at its recorded path, or when another
+   process holds the home (its exclusive lock, `dvergr.substrate.home-lock`,
+   which this takes for the process). Call before any of the home's stores is
+   opened."
   []
+  (home-lock/hold!)
   (let [here (.getCanonicalPath (io/file (paths/home)))
         {:home/keys [id path] :as m} (read-home here)]
     (cond

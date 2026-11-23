@@ -23,6 +23,7 @@
             [datahike.api :as d]
             [dvergr.chat.schema :as cschema]
             [dvergr.runtime.threads :as threads]
+            [dvergr.substrate.home-lock :as home-lock]
             [dvergr.substrate.paths :as paths]
             [dvergr.substrate.store-ids :as store-ids])
   (:import [java.nio.charset StandardCharsets]
@@ -171,6 +172,8 @@
   []
   (or @conn-atom
       (let [c (cfg)]
+        ;; the home's single writer: this process, or the open is refused
+        (home-lock/hold!)
         (when-not (d/database-exists? c) (d/create-database c))
         ;; without the caller's bindings: the writer of this process-wide
         ;; connection would keep them (`threads/call-unbound`)

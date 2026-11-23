@@ -13,6 +13,7 @@
             [yggdrasil.adapters.datahike :as dh-adapter]
             [dvergr.chat.schema :as cschema]
             [dvergr.runtime.threads :as threads]
+            [dvergr.substrate.home-lock :as home-lock]
             [dvergr.substrate.systems :as systems]
             [dvergr.substrate.store-ids :as store-ids]))
 
@@ -54,6 +55,10 @@
    bindings: the connection (cached by store id) outlives the caller, and
    its writer would keep them (`threads/call-unbound`)."
   [cfg]
+  ;; a store on disk is the home's: its single writer is this process, or
+  ;; the open is refused (a memory store belongs to no home)
+  (when (= :file (get-in cfg [:store :backend]))
+    (home-lock/hold!))
   (try (threads/call-unbound #(d/connect cfg))
        (catch clojure.lang.ExceptionInfo e
          (throw (if-let [path (get-in cfg [:store :path])]

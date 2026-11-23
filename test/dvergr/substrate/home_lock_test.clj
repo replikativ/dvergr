@@ -1,0 +1,58 @@
+(ns dvergr.substrate.home-lock-test
+  "One writer per home: the first writable open takes the home's exclusive
+   lock, and a second claimant is refused with the holder's pid."
+  (:require [clojure.test :refer [deftest is testing]]
+            [dvergr.substrate.home-lock :as home-lock]
+            [dvergr.substrate.paths :as paths]
+            [dvergr.system.db :as sdb])
+  (:import [java.nio ByteBuffer]
+           [java.nio.channels FileChannel]
+           [java.nio.charset StandardCharsets]
+           [java.nio.file OpenOption StandardOpenOption]))
+
+(defn- with-home [f]
+  (let [previous (paths/home)
+        home (str (System/getProperty "java.io.tmpdir") "/dvergr-home-lock-" (random-uuid))]
+    (paths/set-home! home)
+    (sdb/reset-conn!)
+    (try (f home)
+         (finally
+           (home-lock/release!)
+           (sdb/reset-conn!)
+           (paths/set-home! previous)))))
+
+(defn- other-holder!
+  "Lock `home` as another process would, recording pid `pid`. Only a second
+   FileChannel of this JVM: a second process is not started here (one JVM
+   at a time on this machine); the JVM refuses an overlapping lock the same
+   way the OS refuses another process's."
+  [home pid]
+  (let [ch (FileChannel/open (.toPath (home-lock/lock-file home))
+                             (into-array OpenOption [StandardOpenOption/CREATE StandardOpenOption/WRITE]))
+        lk (.tryLock ch)]
+    (.write ch (ByteBuffer/wrap (.getBytes (str pid) StandardCharsets/UTF_8)) 0)
+    [ch lk]))
+
+(deftest a-second-claimant-is-refused-with-the-holders-pid
+  (with-home
+    (fn [home]
+      (let [[ch lk] (other-holder! (.getCanonicalPath (java.io.File. (paths/home))) 4242)]
+        (try
+          (let [e (try (home-lock/hold!) nil (catch clojure.lang.ExceptionInfo e e))]
+            (is (= ::home-lock/home-locked (:type (ex-data e))))
+            (is (= "4242" (:pid (ex-data e))))
+            (is (re-find #"process 4242" (ex-message e))))
+          (testing "a writable open is refused the same way"
+            (is (= ::home-lock/home-locked
+                   (:type (ex-data (try (sdb/get-conn) nil (catch clojure.lang.ExceptionInfo e e)))))))
+          (is (not (home-lock/held?)))
+          (finally (.release lk) (.close ch))))
+      (testing "once free, the first writable open takes it, for the process"
+        (sdb/get-conn)
+        (is (home-lock/held?))
+        (is (= (str (.pid (java.lang.ProcessHandle/current)))
+               (clojure.string/trim (slurp (home-lock/lock-file (.getCanonicalPath (java.io.File. home)))))))
+        (home-lock/hold!)
+        (is (home-lock/held?) "taking it again is idempotent")
+        (home-lock/release!)
+        (is (not (home-lock/held?)))))))

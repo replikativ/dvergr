@@ -22,6 +22,7 @@
      (list-agents d)
      (stop! d)"
   (:require [dvergr.substrate.config :as config]
+            [dvergr.substrate.home-lock :as home-lock]
             [dvergr.substrate.paths :as paths]
             [dvergr.principal :as principal]
             [dvergr.discourse :as d]
@@ -1170,6 +1171,8 @@
          (control/stop! (:control daemon))
          (reset! (:status daemon) :stopped)
          (reset! current-daemon nil)
+         ;; the home is free for a later start (also in this process)
+         (home-lock/release!)
          (tel/log! {:id :daemon/stopped} "Daemon stopped")
          :stopped))))
 
@@ -1192,6 +1195,7 @@
          (reset! starting-room nil)
          (control/stop! (control/current))
          (reset! current-daemon nil)
+         (home-lock/release!)
          :aborted))))
 
 ;; ============================================================================
