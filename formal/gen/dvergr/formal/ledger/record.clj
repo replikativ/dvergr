@@ -329,7 +329,7 @@
   [raw]
   (distinct (keep (fn [e] (when (or (#{:call} (:ev e)) (and (= :tx (:ev e)) (seq (:items e)))) (:store e))) raw)))
 
-(def pins {:dvergr "34b12bcc" :kontor "0.1.40" :datahike "0.8.1910"})
+(def pins {:dvergr "ecedd3c2" :kontor "0.1.40" :datahike "0.8.1910"})
 
 (defn fixture [scenario source raw sk]
   {:format 1

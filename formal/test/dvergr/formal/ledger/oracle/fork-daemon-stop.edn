@@ -1,7 +1,7 @@
 ;; Recorded by dvergr.formal.ledger.record (formal/gen); do not edit by hand.
 {:format 1,
  :model "dvergr.formal.ledger (Stage 0a)",
- :pins {:dvergr "34b12bcc", :kontor "0.1.40", :datahike "0.8.1910"},
+ :pins {:dvergr "ecedd3c2", :kontor "0.1.40", :datahike "0.8.1910"},
  :scenario "fork-daemon-stop",
  :source
  "test/dvergr/system/fork_lifecycle_test.clj:202 a-daemon-stop-returns-fork-wallets-and-leaves-forks-to-boot",
@@ -87,7 +87,7 @@
     :vec [[0 1M]],
     :actor nil,
     :eff 4},
-   :rcpt {:eff 4, :posted 5},
+   :rcpt {:eff 4, :posted 4},
    :tx 8,
    :bal {0 {0 -10M}, 1 {}, 3 {0 7M}, 5 {0 2M}, 7 {0 1M}},
    :view-ok true}
@@ -101,8 +101,8 @@
     :dst 5,
     :vec [[0 1M]],
     :actor nil,
-    :eff 6},
-   :rcpt {:eff 6, :posted 7},
+    :eff 5},
+   :rcpt {:eff 5, :posted 6},
    :tx 9,
    :bal {0 {0 -10M}, 1 {}, 3 {0 7M}, 5 {0 3M}, 7 {}},
    :view-ok true}
@@ -116,8 +116,8 @@
     :dst 3,
     :vec [[0 3M]],
     :actor nil,
-    :eff 8},
-   :rcpt {:eff 8, :posted 8},
+    :eff 7},
+   :rcpt {:eff 7, :posted 7},
    :tx 10,
    :bal {0 {0 -10M}, 1 {}, 3 {0 10M}, 5 {}, 7 {}},
    :view-ok true}]}
