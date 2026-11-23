@@ -319,6 +319,12 @@
   (simp only [led-inv led-held led-kind-of led-add-unit])
   (exact hi))
 
+(a/theorem led-inv-set-udef [l :- Led, d :- (=> Nat Nat)] (=> (led-inv l) (led-inv (led-set-udef l d)))
+  (intro hi)
+  (simp only [led-inv led-held led-kind-of] at hi)
+  (simp only [led-inv led-held led-kind-of led-set-udef])
+  (exact hi))
+
 (a/theorem led-inv-set-ents [l :- Led, es :- (List LedEnt)] (=> (led-inv l) (led-inv (led-set-ents l es)))
   (intro hi)
   (simp only [led-inv led-held led-kind-of] at hi)
@@ -361,7 +367,7 @@
           (cases hb (led-run-bad l w))
           (case true (simp only [hb]) (exact hl))
           (case false (simp only [hb]) (exact (led-inv-add-acct l (led-wallet-acct w) hl hf)))))))
-  (case (alloc w x now)
+  (case (alloc w x)
     (simp only [led-step led-alloc])
     (cases hr (led-find-rcpt (:rcpts l) (:id x)))
     (case (some r)
@@ -379,22 +385,34 @@
           (case true (simp only [hd]) (exact hl)))))
     (case none
       (simp only [hr])
-      (cases hs (Bool.and (led-purpose-ok (:purpose w)) (led-shape-ok x)))
+      (cases hs (Bool.and (led-purpose-ok (:purpose w)) (Bool.and (led-shape-ok x) (led-has-eff x))))
       (case false (simp only [hs]) (exact hl))
       (case true
         (simp only [hs])
         (cases ha (led-has-acct l (:id w)))
-        (case true (simp only [ha]) (exact hl))
         (case false
           (simp only [ha])
-          (exact (led-inv-commit l (led-add-acct l (led-wallet-acct w)) x now _ hl
+          (exact (led-inv-commit l (led-add-acct l (led-wallet-acct w)) x _ _ hl
                                  (led-inv-add-acct l (led-wallet-acct w) hl (led-has-acct-none l (:id w) ha))
-                                 hr))))))
-  (case (unit u)
+                                 hr)))
+        (case true
+          (simp only [ha])
+          (cases hm (led-alloc-match l w))
+          (case false (simp only [hm]) (exact hl))
+          (case true (simp only [hm]) (exact (led-inv-commit l l x _ _ hl hl hr)))))))
+  (case (unit u d)
     (simp only [led-step led-unit])
     (cases hm (led-nat-mem u (:units l)))
-    (case true (simp only [hm]) (exact hl))
-    (case false (simp only [hm]) (exact (led-inv-add-unit l u hl)))))
+    (case true
+      (simp only [hm])
+      (cases hq (Nat.beq ((:udef l) u) d))
+      (case true (simp only [hq]) (exact hl))
+      (case false
+        (simp only [hq])
+        (cases hu (led-com-used (:rcpts l) u))
+        (case true (simp only [hu]) (exact hl))
+        (case false (simp only [hu]) (exact (led-inv-set-udef _ _ hl)))))
+    (case false (simp only [hm]) (exact (led-inv-set-udef _ _ (led-inv-add-unit l u hl))))))
 
 (a/theorem led-inv-env [l :- Led, e :- LedEnv] (=> (led-inv l) (led-inv (led-env-step l e)))
   (intro hl)

@@ -5,13 +5,19 @@
   Encoding (state.clj): ids and commodities are already trace-local Nats in the fixture; amounts
   are exact decimals and become coefficients at the trace's scale s (the most fraction digits
   of any amount in the fixture), so 1.0M and 1.00M are one coefficient and nothing is rounded;
-  a request's non-positive amount becomes 0. A request's date is present only if the caller
-  supplied it; the writer's clock `now` is the receipt's generated date.
+  a request's non-positive amount becomes 0. Dates are epoch milliseconds; a request's date is
+  present only if the caller supplied it. A transfer's clock `now` is the instant Datahike stamped
+  on its commit (`:at`), recorded independently of the receipt; an allocation has no clock.
 
-  Per event: the outcome class must be the model's; after a commit, every account's balance in
-  every commodity of the trace must be the model's (the source's is -minted), the model's
+  Per event: the outcome class must be the model's, and Kontor's own status must have agreed
+  with what the writer committed (`:status-mismatch`); after a commit, every account's balance
+  in every commodity of the trace must be the model's (the source's is -minted), the model's
   account set must be the ledger's, and `read-view` must have agreed with Kontor's balance on
-  the same database value. A receipt's dates must be the model's receipt's. After every event the
+  the same database value; after a unit commit, the unit's definition must be the model's. A
+  receipt's dates: a date the request supplied (or, for an allocation, its effective date as the
+  posted date) must equal the model's exactly; a date Kontor generated is its clock read during
+  the call, so it must lie between the call's start and the commit instant (the model's `now`),
+  and the two generated dates of one transfer must be the same reading. After every event the
   model ledger is also checked against the invariant's executable parts (non-vacuity of
   `led-reach-inv`): conservation per commodity and the receipt-replay identity per account."
   (:require [clojure.edn :as edn]
@@ -52,21 +58,34 @@
                (mapv (fn [[c a]] (s/->LedCoord c (request-amount s a))) (:vec x))
                (or (:actor x) 0) (opt x :eff) (opt x :posted)))
 
-(defn- wallet [w] (s/->LedWallet (:id w) (get purposes (:purpose w) (if (:purpose w) 7 0)) (or (:owner w) 0)))
-
-(defn- now
-  "The writer's clock for a committed transfer: the receipt's date the request omitted."
-  [{:keys [xfer rcpt]}]
-  (cond (not (contains? xfer :eff)) (:eff rcpt)
-        (not (contains? xfer :posted)) (:posted rcpt)
-        :else 0))
+(defn- wallet [w]
+  (s/->LedWallet (:id w) (get purposes (:purpose w) (if (:purpose w) 7 0)) (or (:owner w) 0) (or (:name w) 0)))
 
 (defn- command [s {:keys [op] :as e}]
   (case op
-    :unit [3 (:unit e)]
+    :unit [3 (:unit e) (:def e)]
     :open [1 (wallet (:wallet e))]
-    :xfer [0 (xfer s (:xfer e)) (or (now e) 0)]
-    :alloc [2 (wallet (:wallet e)) (xfer s (:xfer e)) (or (now e) 0)]))
+    ;; the writer's clock: the commit's transaction instant (unused unless the transfer commits)
+    :xfer [0 (xfer s (:xfer e)) (or (:at e) 0)]
+    :alloc [2 (wallet (:wallet e)) (xfer s (:xfer e))]))
+
+(defn- generated?
+  "Kontor generated date `k` of this transfer's receipt: a transfer through the store that
+  omitted it (`transfer!` fills it from its clock; the allocation path has none)."
+  [e k]
+  (and (= :store (:via e)) (= :xfer (:op e)) (not (contains? (:xfer e) k))))
+
+(defn- rcpt-diffs [e r]
+  (let [rec (:rcpt e) mod {:eff (:eff r) :posted (:posted r)}]
+    (concat
+     (for [k [:eff :posted]
+           :let [m (get mod k) d (get rec k)]
+           :when (if (generated? e k)
+                   (not (and (= m (:at e)) (integer? d) (<= (:called e) d (:at e))))
+                   (not= m d))]
+       {:rcpt {:date k :ledger d :model m :window (when (generated? e k) [(:called e) (:at e)])}})
+     (when (and (generated? e :eff) (generated? e :posted) (not= (:eff rec) (:posted rec)))
+       [{:rcpt {:one-clock rec}}]))))
 
 (defn- env [[tag id run? terminal?]]
   (case tag :born [0 (s/->LedEnt id run? terminal?)] :ends [1 id]))
@@ -122,14 +141,15 @@
                   res (nth results (:res o))
                   d (concat
                      (when (not= res (:result e)) [{:result {:ledger (:result e) :model res}}])
+                     (when (:status-mismatch e) [{:status-mismatch true}])
                      (when (= :committed (:result e))
                        (concat
                         (bal-diffs s coms l' e)
                         (when-not (#{true} (:view-ok e)) [{:view-ok (:view-ok e)}])
-                        (when (:rcpt e)
-                          (let [r (first (:rcpts l'))]
-                            (when (not= [(:eff r) (:posted r)] [(:eff (:rcpt e)) (:posted (:rcpt e))])
-                              [{:rcpt {:ledger (:rcpt e) :model [(:eff r) (:posted r)]}}]))))))]
+                        ;; the definition the commit left in the database (not the request's)
+                        (when (and (= :unit (:op e)) (not= ((:udef l') (:unit e)) (:def (:installed e))))
+                          [{:unit {:ledger (:installed e) :model ((:udef l') (:unit e))}}])
+                        (when (:rcpt e) (rcpt-diffs e (first (:rcpts l')))))))]
               (recur l' more (inc i) (inc n)
                      (into diffs (map #(merge {:event i :op (:op e)} %)) (concat d (inv-diffs coms l')))))
             (recur l more (inc i) n (bad {:unknown-event e}))))))))

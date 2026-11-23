@@ -18,11 +18,17 @@
   alloc (dvergr `-allocate-resource-wallet!`: open a Run's wallet and grant into it, together)
     a receipt with the transfer's id exists -> the wallet must exist (route) and re-open as a
       duplicate, then the transfer replays as above.
-    otherwise -> shape (purpose and transfer), the wallet must not exist yet, then the transfer
-      checks on the ledger with the new wallet, then the transaction guard: the owner is a
-      Run, the transfer is a grant into the wallet, the Run is not terminal; commodities; a
-      :run wallet names its Run.
-  unit (Kontor `install-unit!`): idempotent.
+    otherwise -> shape (purpose, transfer, and an effective date: this path builds the transfer
+      with Kontor's pure `transfer-tx-data`, which has no clock; posted-at defaults to the
+      effective date). A wallet that exists must be the one the allocation asserts (kind,
+      purpose, name, and owner if one is named): Datahike re-asserts it as a no-op; any
+      other is immutable history (exists). Then the transfer checks on the ledger with the
+      wallet, then the transaction guard: the owner is a Run, the transfer is a grant into the
+      wallet, the Run is not terminal; commodities; a new :run wallet names its Run (dvergr's
+      purpose guard sees only the datoms a transaction adds).
+  unit (Kontor `install-unit!`, an upsert of the unit's definition): the same definition is a
+    duplicate (a no-op), another one is written while no receipt uses the unit, else refused
+    (immutable history).
 
   A refusal or replay returns the ledger it was given (by construction, and `led-atomic`)."
   (:require [ansatz.core :as a]
@@ -33,8 +39,8 @@
 (a/inductive LedCmd []
   (xfer [x LedXfer] [now Nat])          ; `now`: the writer's clock, for dates the request omits
   (open [w LedWallet])
-  (alloc [w LedWallet] [x LedXfer] [now Nat])
-  (unit [c Nat]))
+  (alloc [w LedWallet] [x LedXfer])     ; no clock: the request's own dates
+  (unit [c Nat] [d Nat]))               ; `d`: the unit's definition (name and precision)
 
 ;; the environment: entities appear (a chat, a Run) and Runs end
 (a/inductive LedEnv []
@@ -88,6 +94,8 @@
 
 (a/defn led-or [o :- (Option Nat), d :- Nat] Nat (match o none d (some v) v))
 
+(a/defn led-has-eff [x :- LedXfer] Bool (match (:eff x) none false (some d) true))
+
 (a/defn led-rcpt-of [x :- LedXfer, now :- Nat] LedRcpt
   (LedRcpt.mk x (led-or (:eff x) now) (led-or (:posted x) now)))
 
@@ -124,7 +132,18 @@
 ;; ---------------------------------------------------------------------------
 ;; Wallets
 
-(a/defn led-wallet-acct [w :- LedWallet] LedAcct (LedAcct.mk (:id w) led-wallet-kind (:purpose w) (:owner w)))
+(a/defn led-wallet-acct [w :- LedWallet] LedAcct
+  (LedAcct.mk (:id w) led-wallet-kind (:purpose w) (:owner w) (:name w)))
+
+;; an existing account is the wallet an allocation asserts: Kontor's gate finds no Kontor fact
+;; (and no purpose) that would change, so Datahike re-asserts it as a no-op
+(a/defn led-acct-same [a :- LedAcct, w :- LedWallet] Bool
+  (Bool.and (Bool.and (Nat.beq (:kind a) led-wallet-kind) (Nat.beq (:purpose a) (:purpose w)))
+            (Bool.and (Nat.beq (:name a) (:name w))
+                      (Bool.or (Nat.beq (:owner w) 0) (Nat.beq (:owner a) (:owner w))))))
+
+(a/defn led-alloc-match [l :- Led, w :- LedWallet] Bool
+  (match (led-find-acct (:accts l) (:id w)) none false (some a) (led-acct-same a w)))
 
 ;; a :run wallet must be owned by the Run whose id it has (dvergr's purpose guard)
 (a/defn led-run-bad [l :- Led, w :- LedWallet] Bool
@@ -152,19 +171,22 @@
                (LedOut.mk (led-add-acct l (led-wallet-acct w)) led-committed))))
     (LedOut.mk l led-refused-shape)))
 
-;; the allocation's checks after posting: dvergr's transaction guard, then the commodities and
-;; the purpose guard (0 = pass)
+;; the allocation's checks after posting: dvergr's transaction guard, then the commodities (0 = pass)
 (a/defn led-alloc-guard [l :- Led, w :- LedWallet, x :- LedXfer] Nat
   (if (Bool.and (led-ent-run l (:owner w))
                 (Bool.and (Nat.beq (:kind x) led-grant) (Nat.beq (:dst x) (:id w))))
     (if (led-ent-terminal l (:owner w))
       led-refused-terminal
-      (if (led-units-ok l (:coords x))
-        (if (led-run-bad l w) led-refused-shape 0)
-        led-refused-unknown))
+      (if (led-units-ok l (:coords x)) 0 led-refused-unknown))
     led-refused-run))
 
-(a/defn led-alloc [l :- Led, w :- LedWallet, x :- LedXfer, now :- Nat] LedOut
+;; ... then, for a wallet the transaction adds, dvergr's purpose guard
+(a/defn led-alloc-g [l :- Led, w :- LedWallet, x :- LedXfer, fresh :- Bool] Nat
+  (if (Nat.beq (led-alloc-guard l w x) 0)
+    (if (Bool.and fresh (led-run-bad l w)) led-refused-shape 0)
+    (led-alloc-guard l w x)))
+
+(a/defn led-alloc [l :- Led, w :- LedWallet, x :- LedXfer] LedOut
   (match (led-find-rcpt (:rcpts l) (:id x))
     (some r) (if (led-purpose-ok (:purpose w))
                (match (led-find-acct (:accts l) (:id w))
@@ -173,10 +195,12 @@
                             (LedOut.mk l (led-replay l x r))
                             (LedOut.mk l (led-reopen l w a))))
                (LedOut.mk l led-refused-shape))
-    none (if (Bool.and (led-purpose-ok (:purpose w)) (led-shape-ok x))
+    none (if (Bool.and (led-purpose-ok (:purpose w)) (Bool.and (led-shape-ok x) (led-has-eff x)))
            (if (led-has-acct l (:id w))
-             (LedOut.mk l led-refused-exists)
-             (led-commit l (led-add-acct l (led-wallet-acct w)) x now (led-alloc-guard l w x)))
+             (if (led-alloc-match l w)
+               (led-commit l l x (led-or (:eff x) 0) (led-alloc-g l w x false))
+               (LedOut.mk l led-refused-exists))
+             (led-commit l (led-add-acct l (led-wallet-acct w)) x (led-or (:eff x) 0) (led-alloc-g l w x true)))
            (LedOut.mk l led-refused-shape))))
 
 (a/defn led-xfer [l :- Led, x :- LedXfer, now :- Nat] LedOut
@@ -186,8 +210,18 @@
            (led-commit l l x now (if (led-units-ok l (:coords x)) 0 led-refused-unknown))
            (LedOut.mk l led-refused-shape))))
 
-(a/defn led-unit [l :- Led, c :- Nat] LedOut
-  (if (led-nat-mem c (:units l)) (LedOut.mk l led-duplicate) (LedOut.mk (led-add-unit l c) led-committed)))
+;; some receipt moved commodity c (Kontor protects a commodity its postings use)
+(a/defn led-com-used [rs :- (List LedRcpt), c :- Nat] Bool
+  (match rs nil false (cons r t) (Bool.or (led-has-com (:coords (:x r)) c) (led-com-used t c))))
+
+(a/defn led-unit [l :- Led, c :- Nat, d :- Nat] LedOut
+  (if (led-nat-mem c (:units l))
+    (if (Nat.beq ((:udef l) c) d)
+      (LedOut.mk l led-duplicate)
+      (if (led-com-used (:rcpts l) c)
+        (LedOut.mk l led-refused-exists)
+        (LedOut.mk (led-set-udef l (led-upd1 (:udef l) c d)) led-committed)))
+    (LedOut.mk (led-set-udef (led-add-unit l c) (led-upd1 (:udef l) c d)) led-committed)))
 
 ;; ---------------------------------------------------------------------------
 ;; The step
@@ -196,19 +230,20 @@
   (match c
     (xfer x now) (led-xfer l x now)
     (open w) (led-open l w)
-    (alloc w x now) (led-alloc l w x now)
-    (unit u) (led-unit l u)))
+    (alloc w x) (led-alloc l w x)
+    (unit u d) (led-unit l u d)))
 
 ;; the transfer a command carries
 (a/defn led-cmd-xfer [c :- LedCmd] (Option LedXfer)
   (match c
     (xfer x now) (Option.some LedXfer x)
     (open w) (Option.none LedXfer)
-    (alloc w x now) (Option.some LedXfer x)
-    (unit u) (Option.none LedXfer)))
+    (alloc w x) (Option.some LedXfer x)
+    (unit u d) (Option.none LedXfer)))
 
+;; the clock a command's receipt dates come from (an allocation's: its effective date)
 (a/defn led-cmd-now [c :- LedCmd] Nat
-  (match c (xfer x now) now (open w) 0 (alloc w x now) now (unit u) 0))
+  (match c (xfer x now) now (open w) 0 (alloc w x) (led-or (:eff x) 0) (unit u d) 0))
 
 (a/defn led-end-run [r :- Nat, e :- LedEnt] LedEnt
   (if (Nat.beq (:id e) r) (LedEnt.mk (:id e) (:run e) true) e))

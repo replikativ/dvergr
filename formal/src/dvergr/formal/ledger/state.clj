@@ -9,7 +9,9 @@
   - Amounts are natural coefficients at one decimal scale per trace (a coefficient c at scale s
     is c * 10^-s); a request's non-positive amount is encoded 0, which every check treats as
     Kontor treats any non-positive amount.
-  - A commodity is a Nat (an installed unit symbol); a vector is a list of coordinates.
+  - A commodity is a Nat (an installed unit symbol); a vector is a list of coordinates. A unit's
+    definition (its name and precision) is a trace-local Nat, as is a wallet's name (0: none).
+  - Dates are Nats (epoch milliseconds in the fixtures).
   - Balances are a function account -> commodity -> coefficient, never negative: the source
     account is not debited; what it issued is `minted` (Kontor's source balance is -minted).
 
@@ -39,7 +41,7 @@
   led-refused-route 4         ; source or destination missing or of the wrong kind for the transfer kind
   led-refused-insufficient 5  ; a wallet coordinate would go below zero
   led-refused-unknown 6       ; a referenced commodity, account or owner does not exist
-  led-refused-exists 7        ; a Run allocation's wallet exists without its grant
+  led-refused-exists 7        ; immutable history: an allocation's wallet exists and differs, or a used unit is redefined
   led-refused-run 8           ; a Run allocation that is not a grant from a Run's owner into its wallet
   led-refused-terminal 9)     ; a first grant to a terminal Run
 
@@ -53,15 +55,16 @@
   (eff (Option Nat)) (posted (Option Nat)))
 ;; a receipt: the request with its dates filled in by the writer's clock
 (a/structure LedRcpt [] (x LedXfer) (eff Nat) (posted Nat))
-(a/structure LedAcct [] (id Nat) (kind Nat) (purpose Nat) (owner Nat))
+(a/structure LedAcct [] (id Nat) (kind Nat) (purpose Nat) (owner Nat) (name Nat))
 ;; an entity that can own a wallet (a chat or a Run), outside the ledger
 (a/structure LedEnt [] (id Nat) (run Bool) (terminal Bool))
 ;; a wallet request (dvergr's `open-account!` spec)
-(a/structure LedWallet [] (id Nat) (purpose Nat) (owner Nat))
+(a/structure LedWallet [] (id Nat) (purpose Nat) (owner Nat) (name Nat))
 
+;; `udef`: each installed unit's definition (its name and precision)
 (a/structure Led []
   (accts (List LedAcct)) (bal (=> Nat Nat Nat)) (minted (=> Nat Nat))
-  (rcpts (List LedRcpt)) (units (List Nat)) (ents (List LedEnt)))
+  (rcpts (List LedRcpt)) (units (List Nat)) (ents (List LedEnt)) (udef (=> Nat Nat)))
 
 ;; ---------------------------------------------------------------------------
 ;; Vectors
@@ -151,17 +154,19 @@
   (fn [k :- Nat] (if (Nat.beq c k) v (f k))))
 
 (a/defn led-set-bal [l :- Led, b :- (=> Nat Nat Nat)] Led
-  (Led.mk (:accts l) b (:minted l) (:rcpts l) (:units l) (:ents l)))
+  (Led.mk (:accts l) b (:minted l) (:rcpts l) (:units l) (:ents l) (:udef l)))
 (a/defn led-set-minted [l :- Led, m :- (=> Nat Nat)] Led
-  (Led.mk (:accts l) (:bal l) m (:rcpts l) (:units l) (:ents l)))
+  (Led.mk (:accts l) (:bal l) m (:rcpts l) (:units l) (:ents l) (:udef l)))
 (a/defn led-add-acct [l :- Led, r :- LedAcct] Led
-  (Led.mk (List.cons LedAcct r (:accts l)) (:bal l) (:minted l) (:rcpts l) (:units l) (:ents l)))
+  (Led.mk (List.cons LedAcct r (:accts l)) (:bal l) (:minted l) (:rcpts l) (:units l) (:ents l) (:udef l)))
 (a/defn led-add-rcpt [l :- Led, r :- LedRcpt] Led
-  (Led.mk (:accts l) (:bal l) (:minted l) (List.cons LedRcpt r (:rcpts l)) (:units l) (:ents l)))
+  (Led.mk (:accts l) (:bal l) (:minted l) (List.cons LedRcpt r (:rcpts l)) (:units l) (:ents l) (:udef l)))
 (a/defn led-add-unit [l :- Led, c :- Nat] Led
-  (Led.mk (:accts l) (:bal l) (:minted l) (:rcpts l) (List.cons Nat c (:units l)) (:ents l)))
+  (Led.mk (:accts l) (:bal l) (:minted l) (:rcpts l) (List.cons Nat c (:units l)) (:ents l) (:udef l)))
 (a/defn led-set-ents [l :- Led, es :- (List LedEnt)] Led
-  (Led.mk (:accts l) (:bal l) (:minted l) (:rcpts l) (:units l) es))
+  (Led.mk (:accts l) (:bal l) (:minted l) (:rcpts l) (:units l) es (:udef l)))
+(a/defn led-set-udef [l :- Led, d :- (=> Nat Nat)] Led
+  (Led.mk (:accts l) (:bal l) (:minted l) (:rcpts l) (:units l) (:ents l) d))
 
 ;; ---------------------------------------------------------------------------
 ;; The initial ledger: Kontor's installation (source and sink, no units, nothing posted)
@@ -170,6 +175,6 @@
 (a/defn led-zero1 [] (=> Nat Nat) (fn [k :- Nat] 0))
 
 (a/defn led-init [] Led
-  (Led.mk (List.cons LedAcct (LedAcct.mk led-source led-source-kind 0 0)
-                     (List.cons LedAcct (LedAcct.mk led-sink led-sink-kind 0 0) (List.nil LedAcct)))
-          led-zero2 led-zero1 (List.nil LedRcpt) (List.nil Nat) (List.nil LedEnt)))
+  (Led.mk (List.cons LedAcct (LedAcct.mk led-source led-source-kind 0 0 0)
+                     (List.cons LedAcct (LedAcct.mk led-sink led-sink-kind 0 0 0) (List.nil LedAcct)))
+          led-zero2 led-zero1 (List.nil LedRcpt) (List.nil Nat) (List.nil LedEnt) led-zero1))
