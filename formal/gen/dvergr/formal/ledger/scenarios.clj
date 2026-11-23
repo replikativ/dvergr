@@ -352,7 +352,33 @@
    ["fork-budgets" "test/dvergr/system/fork_lifecycle_test.clj:97 budgets-are-conserved-over-fork-merge-discard-and-stop (transfer prefix only)"
     'dvergr.system.fork-lifecycle-test/budgets-are-conserved-over-fork-merge-discard-and-stop]
    ["fork-daemon-stop" "test/dvergr/system/fork_lifecycle_test.clj:202 a-daemon-stop-returns-fork-wallets-and-leaves-forks-to-boot"
-    'dvergr.system.fork-lifecycle-test/a-daemon-stop-returns-fork-wallets-and-leaves-forks-to-boot]])
+    'dvergr.system.fork-lifecycle-test/a-daemon-stop-returns-fork-wallets-and-leaves-forks-to-boot]
+   ["rt-owner-unwind" "test/dvergr/model/reservation_test.clj:140 original-owner-retains-a-call-after-unwind-and-seals-admission"
+    'dvergr.model.reservation-test/original-owner-retains-a-call-after-unwind-and-seals-admission]
+   ["rt-admission-ack-loss" "test/dvergr/model/reservation_test.clj:176 admission-only-ack-loss-retains-identity-without-ever-entering-http"
+    'dvergr.model.reservation-test/admission-only-ack-loss-retains-identity-without-ever-entering-http]
+   ["rt-refusal-refund" "test/dvergr/model/reservation_test.clj:201 refusal-refund-failure-closes-the-untransferred-response"
+    'dvergr.model.reservation-test/refusal-refund-failure-closes-the-untransferred-response]
+   ["rt-nested-calls" "test/dvergr/model/reservation_test.clj:248 nested-model-calls-have-independent-settlement-plans"
+    'dvergr.model.reservation-test/nested-model-calls-have-independent-settlement-plans]
+   ["rt-refused-settlement" "test/dvergr/model/reservation_test.clj:267 a-refused-settlement-command-remains-an-outstanding-obligation"
+    'dvergr.model.reservation-test/a-refused-settlement-command-remains-an-outstanding-obligation]
+   ["rt-answer-hold-draw" "test/dvergr/model/reservation_test.clj:365 the-answer-settles-its-reservation-and-the-charge-draws-on-it"
+    'dvergr.model.reservation-test/the-answer-settles-its-reservation-and-the-charge-draws-on-it]
+   ["rt-ambiguous" "test/dvergr/model/reservation_test.clj:391 an-ambiguous-dispatch-keeps-its-reservation"
+    'dvergr.model.reservation-test/an-ambiguous-dispatch-keeps-its-reservation]
+   ["rt-refused-dispatch" "test/dvergr/model/reservation_test.clj:402 a-refused-dispatch-returns-its-reservation-at-once"
+    'dvergr.model.reservation-test/a-refused-dispatch-returns-its-reservation-at-once]
+   ["rt-draw-every-hold" "test/dvergr/model/reservation_test.clj:502 a-charge-draws-on-every-hold-before-the-wallet"
+    'dvergr.model.reservation-test/a-charge-draws-on-every-hold-before-the-wallet]
+   ["rt-replayed-charge" "test/dvergr/model/reservation_test.clj:514 a-replayed-wallet-charge-does-not-draw-a-later-hold"
+    'dvergr.model.reservation-test/a-replayed-wallet-charge-does-not-draw-a-later-hold]
+   ["at-charge-scope" "test/dvergr/resource/authority_test.clj:234 a-charge-scope-debits-each-charge-once"
+    'dvergr.resource.authority-test/a-charge-scope-debits-each-charge-once]
+   ["at-charge-race" "test/dvergr/resource/authority_test.clj:280 a-charge-takes-what-another-writer-left"
+    'dvergr.resource.authority-test/a-charge-takes-what-another-writer-left]
+   ["bt-reservations-holds" "test/dvergr/agent/budget_test.clj:67 actual-reservations-holds-and-charges-count-once"
+    'dvergr.agent.budget-test/actual-reservations-holds-and-charges-count-once]])
 
 (def written
   [["neg-vectors" "formal/gen scenarios/vectors" vectors]
