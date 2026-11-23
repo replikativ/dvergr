@@ -30,7 +30,11 @@
    at once and is retired off-gate once no capture lease holds it, by one
    worker claim per heap. A world's completion signals its cleanup owner
    (`set-cleanup-owner!`), which cleans extensions and scratch before it
-   releases the world's entries."
+   releases the world's entries.
+
+   Revisions and share generations come from one registry clock: they never
+   repeat, also across a release and a re-registration of the same key, so a
+   pinned revision or a share pointer can never name a later heap."
   (:refer-clojure :exclude [resolve])
   (:require [dvergr.runtime.ctx :as runtime-ctx]
             [org.replikativ.spindel.v2.core :as v2]
@@ -42,8 +46,14 @@
 ;;                                     :world w :rev n :policy p :share-gen g
 ;;                                     :leases #{lease-id} :revoked? bool}
 ;;  :worlds  {wk withdraw}       ; the completion subscription per world
-;;  :retire  {id {:interp i :leases #{…} :claimed? bool :error e}}}
-(defonce ^:private registry (atom {:entries {} :worlds {} :retire {}}))
+;;  :retire  {id {:interp i :leases #{…} :claimed? bool :error e}}
+;;  :clock   n}                   ; the last revision / share generation issued
+(defonce ^:private registry (atom {:entries {} :worlds {} :retire {} :clock 0}))
+
+(defn- tick
+  "`m` with its clock advanced; the new value is `(:clock m')`."
+  [m]
+  (update m :clock (fnil inc 0)))
 
 (defn key-of
   "The registry key of `interpreter`: its SCI lineage."
@@ -172,8 +182,9 @@
                          (when-not (identical? (:interp other) interpreter)
                            (throw (ex-info "This world already has an interpreter of this lineage"
                                            {:type ::registered}))))
-                       (assoc-in m [:entries key wk] {:interp interpreter :world w :rev 1 :policy policy
-                                                      :share-gen 0 :leases #{}})))
+                       (let [m (tick m) n (:clock m)]
+                         (assoc-in m [:entries key wk] {:interp interpreter :world w :rev n :policy policy
+                                                        :share-gen n :leases #{}}))))
      (watch-world! w)
      interpreter)))
 
@@ -215,40 +226,46 @@
                         (when-not (identical? old (:interp e))
                           (throw (ex-info "The interpreter to replace is no longer this world's"
                                           {:type ::stale-interpreter})))
-                        (-> m
-                            (assoc-in [:entries key (slot-of m key w)]
-                                      (assoc e :interp new :rev (inc (:rev e)) :leases #{}))
-                            (enqueue-retirement e)))))
+                        (let [m (tick m)]
+                          (-> m
+                              (assoc-in [:entries key (slot-of m key w)]
+                                        (assoc e :interp new :rev (:clock m) :leases #{}))
+                              (enqueue-retirement e))))))
     (retire-soon!)
     new))
 
 (defn revoke-share!
   "Revoke the share of `w`'s entry of `key`: every pointer to it refuses
-   from now on (terminal), also after a later re-registration (generation)."
+   from now on (terminal), also after a later re-registration (a fresh
+   generation). A revoked pointer `w` holds refuses in `w` and is not
+   inherited."
   [key w]
   (swap! registry (fn [m]
                     (if (entry-of m key w)
-                      (update-in m [:entries key (slot-of m key w)]
-                                 #(-> % (assoc :revoked? true) (update :share-gen inc)))
+                      (let [m (tick m)]
+                        (update-in m [:entries key (slot-of m key w)]
+                                   assoc :revoked? true :share-gen (:clock m)))
                       m)))
   nil)
 
 ;; ---------------------------------------------------------------------------
 ;; Managed fork batches (6d slice 1)
 
+(declare follow)
+
 (defn share-plan
   "The share pointers a managed fork of world `w` inherits: for each key `w`
-   selects through a `:share` entry (its own, or a pointer it holds), the
-   origin and generation."
+   selects through a live `:share` entry (its own, or a pointer it holds that
+   still follows), the origin and generation. A revoked or stale pointer is
+   not inherited."
   [w]
   (let [m @registry]
     (vec (for [[key es] (:entries m)
                :let [e (or (get es w) (get es (world-key w)))]
-               :when e
+               :when (and e (not (:revoked? e)))
                :let [ptr (cond
-                           (:share e) (:share e)
-                           (and (= :share (:policy e)) (not (:revoked? e)))
-                           {:origin (world-key w) :gen (:share-gen e)})]
+                           (:share e) (when-not (= ::refused (follow m key e)) (:share e))
+                           (= :share (:policy e)) {:origin (world-key w) :gen (:share-gen e)})]
                :when ptr]
            [key ptr]))))
 
@@ -293,12 +310,14 @@
          (fn [m]
            (as-> m m
              (reduce (fn [m [key i]]
-                       (assoc-in m [:entries key t] {:interp i :world nil :rev 1 :policy :copy
-                                                     :share-gen 0 :leases #{}}))
+                       (let [m (tick m) n (:clock m)]
+                         (assoc-in m [:entries key t] {:interp i :world nil :rev n :policy :copy
+                                                       :share-gen n :leases #{}})))
                      m copies)
              (reduce (fn [m [key ptr]]
-                       (assoc-in m [:entries key t] {:share ptr :world nil :rev 1 :policy :share
-                                                     :share-gen 0 :leases #{}}))
+                       (let [m (tick m) n (:clock m)]
+                         (assoc-in m [:entries key t] {:share ptr :world nil :rev n :policy :share
+                                                       :share-gen n :leases #{}})))
                      m shares))))
   t)
 
@@ -360,11 +379,11 @@
 
 (defn- follow
   "The heap entry `e` selects: itself, or its share pointer's live origin at
-   the pointer's generation; ::refused otherwise."
+   the pointer's generation; ::refused otherwise (also a revoked pointer)."
   [m key e]
   (if-let [{:keys [origin gen]} (:share e)]
     (let [o (get-in m [:entries key origin])]
-      (if (and o (:interp o) (not (:revoked? o)) (= gen (:share-gen o)))
+      (if (and (not (:revoked? e)) o (:interp o) (not (:revoked? o)) (= gen (:share-gen o)))
         (:interp o)
         ::refused))
     (:interp e)))

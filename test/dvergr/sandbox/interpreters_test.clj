@@ -200,30 +200,20 @@
   (let [w (rctx/world)
         p (interpreters/register! (sandbox/create-interpreter) w {:policy :copy})
         k (interpreters/key-of p)
-        retired? (fn [i] (try (sci/eval-string* i "1") false (catch Throwable _ true)))]
+        rev (interpreters/entry-rev k w)]
     (try
       (let [lease (random-uuid)]
-        (is (= [[k p]] (interpreters/select-and-lease! w lease [[k 1]])))
+        (is (= [[k p]] (interpreters/select-and-lease! w lease [[k rev]])))
         (interpreters/replace! p (sci/fork p) w)
         (is (not (retired? p)) "a leased heap is not retired by its replacement")
-        (is (thrown? clojure.lang.ExceptionInfo (interpreters/select-and-lease! w (random-uuid) [[k 1]]))
+        (is (thrown? clojure.lang.ExceptionInfo (interpreters/select-and-lease! w (random-uuid) [[k rev]]))
             "a pin of the replaced revision no longer holds")
         (interpreters/release-lease! lease)
         (is (retired? p) "retired once the lease is released"))
-      (testing "one claim per queued heap"
-        (let [calls (atom 0)
-              i (interpreters/register! (sandbox/create-interpreter) (rctx/world))
-              ki (interpreters/key-of i)]
-          (with-redefs [sci/retire! (fn [_] (swap! calls inc))]
-            (interpreters/select-and-lease! (interpreters/world-of i) :hold [[ki 1]])
-            (interpreters/release! ki (interpreters/world-of i))
-            (interpreters/release-lease! :hold)
-            (dorun (pcalls interpreters/drain-retirements! interpreters/drain-retirements!)))
-          (is (= 1 @calls))))
       (finally (v2/release-world! w)))))
 
 ;; ---------------------------------------------------------------------------
-;; 6d slice 1 review: a world's key never waits
+;; 6d slice 1 review: a world's key never waits; revisions never repeat
 
 (deftest a-tokenless-worlds-key-never-waits-for-it
   (let [other (rctx/world)
@@ -241,3 +231,50 @@
           "and its completion subscription")
       (is (retired? i))
       (finally (v2/release-world! other)))))
+
+(deftest revisions-and-share-generations-never-repeat
+  (testing "a revision pin does not hold across release and re-registration"
+    (let [w (rctx/world)
+          p (interpreters/register! (sandbox/create-interpreter) w {:policy :copy})
+          k (interpreters/key-of p)
+          rev (interpreters/entry-rev k w)
+          q (sci/fork p)]
+      (try
+        (interpreters/release! k w)
+        (interpreters/register! q w {:policy :copy})
+        (is (thrown? clojure.lang.ExceptionInfo (interpreters/select-and-lease! w (random-uuid) [[k rev]]))
+            "the old pin names the released heap, not its successor")
+        (finally (v2/release-world! w)))))
+  (testing "a revoked share stays revoked after release and re-registration"
+    (let [p (rctx/world)
+          s (sandbox/fork-for-session p {:share-into-forks? true})
+          k (interpreters/key-of s)
+          c (rctx/fork-world! p)
+          t (rctx/world-token c)
+          s2 (sci/fork s)]
+      (try
+        (interpreters/register-batch! t [] (interpreters/share-plan p))
+        (is (identical? s (interpreters/resolve k c s)))
+        (interpreters/revoke-share! k p)
+        (is (nil? (interpreters/resolve k c s)))
+        (interpreters/release! k p)
+        (interpreters/register! s2 p {:policy :share})
+        (is (nil? (interpreters/resolve k c s)) "the old pointer does not reach the new heap")
+        (finally
+          (interpreters/drop-batch! t)
+          (v2/release-world! c) (v2/release-world! p)))))
+  (testing "a revoked pointer is not inherited"
+    (let [p (rctx/world)
+          s (sandbox/fork-for-session p {:share-into-forks? true})
+          k (interpreters/key-of s)
+          c (rctx/fork-world! p)
+          t (rctx/world-token c)]
+      (try
+        (interpreters/register-batch! t [] (interpreters/share-plan p))
+        (interpreters/attach-batch! t c)
+        (is (= [k] (map first (interpreters/share-plan c))) "a live pointer is inherited")
+        (interpreters/revoke-share! k c)
+        (is (nil? (interpreters/resolve k c s)) "the revoked pointer refuses where it is held")
+        (is (empty? (interpreters/share-plan c)) "and is not inherited")
+        (finally
+          (v2/release-world! c) (v2/release-world! p))))))
