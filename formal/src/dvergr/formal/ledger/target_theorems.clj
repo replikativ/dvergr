@@ -496,3 +496,21 @@
   (exact (And.intro (tgt-run-reach tgt-tr-hold tgt-init tgt-init-reach)
            (And.intro rfl (And.intro rfl (And.intro rfl (And.intro rfl (And.intro rfl (And.intro rfl
              (And.intro rfl (And.intro rfl (And.intro rfl (And.intro rfl rfl)))))))))))))
+
+;; ---------------------------------------------------------------------------
+;; Review G1: a settle the caller layer refuses, on the late-release trace (the release is frozen,
+;; not submitted)
+
+(deftl tgt-g1-tail (TgtCmd.base (SysCmd.settle 1)))
+(a/defn tgt-pre-g1 [] (List TgtCmd) (tgt-app tgt-pre-late tgt-g1-tail))
+(a/defn tgt-g1-after [] Tgt (:tgt (tgt-step (tgt-run tgt-init tgt-pre-g1) tgt-seal3)))
+
+;; Confirmation of the hole: the refused settle still drops the dispatch lease, the seal commits,
+;; it consumes the reservation's 50 to the sink, and the frozen release is then refused
+(a/theorem tgt-g1-hole []
+  (And (= (:res (tgt-step (tgt-run tgt-init tgt-pre-late) (TgtCmd.base (SysCmd.settle 1)))) led-refused-caller)
+  (And (= (:res (tgt-step (tgt-run tgt-init tgt-pre-g1) tgt-seal3)) led-committed)
+  (And (= ((:bal (:led (:sys tgt-g1-after))) 4 0) 0)
+  (And (= ((:bal (:led (:sys tgt-g1-after))) led-sink 0) 50)
+       (= (:res (tgt-step tgt-g1-after (TgtCmd.base (SysCmd.submit 1 led-slot-release 6 led-ack-yes)))) led-refused-sealed)))))
+  (exact (And.intro rfl (And.intro rfl (And.intro rfl (And.intro rfl rfl))))))

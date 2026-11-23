@@ -13,7 +13,7 @@
 
 (def theorems '[led-subtree-flow led-subtree-bound sys-led sys-exit-keeps sys-retained sys-final-stable sys-submit-fenced sys-late-resv sys-late-inbound sys-late-nested sys-late-hold sys-frozen sys-charge-hold-first sys-resv-not-empty
                 tgt-led tgt-sealed-untouched tgt-seal-no-lease tgt-seal-flow tgt-seal-replay tgt-fund-sealed
-                tgt-child-blocks tgt-recover-seals tgt-traces])
+                tgt-child-blocks tgt-recover-seals tgt-traces tgt-g1-hole])
 
 (deftest headline-constants
   (doseq [t theorems]
