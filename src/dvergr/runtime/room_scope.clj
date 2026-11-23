@@ -81,7 +81,7 @@
         ;; (a Run's, with its world) alive
         reply* (volatile! reply)
         withdraw (v2/on-joined task #(some-> @reply* (deliver [nil (ex-info "The room's owner is closed"
-                                                                             {:type ::closed})])))]
+                                                                            {:type ::closed})])))]
     (try
       (v2/append! control {:f f :reply reply :claim claim})
       (let [[h t] (try @reply
