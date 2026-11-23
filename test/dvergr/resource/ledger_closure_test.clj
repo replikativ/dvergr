@@ -202,12 +202,17 @@
   (let [[room conn] (ledger-room {usd 10000M dispatch 2M})]
     (try
       (let [parent (d/fork-room room {:isolation :ctx})
-            entered (promise) go (promise)
-            grant forks/grant!]
+            entered (promise) go (promise) hooked (promise)
+            grant forks/grant!
+            settled forks/settled!]
         (with-redefs-fn {#'forks/grant! (fn [ledger fork-id parent-world child resources]
                                           (deliver entered [fork-id child])
                                           (deref go 10000 nil)
-                                          (grant ledger fork-id parent-world child resources))}
+                                          (grant ledger fork-id parent-world child resources))
+                         #'forks/settled! (fn [operation fork-id & more]
+                                            (let [r (apply settled operation fork-id more)]
+                                              (deliver hooked fork-id)
+                                              r))}
           (fn []
             (let [built (future (try (d/fork-room parent {:isolation :ctx :fork-opts {:grant {usd 3000M}}})
                                      (catch Throwable t t)))
@@ -215,6 +220,8 @@
                   discarded (future (try (d/discard parent) :discarded (catch Throwable t t)))]
               (is (true? (v2/await-complete child 10000 false))
                   "the fork's world completed before its wallet's custody began")
+              (is (= fork-id (deref hooked 10000 nil))
+                  "its settlement hook ran before the grant, and found no wallet to close")
               (deliver go true)
               (deref built 10000 nil)
               (deref discarded 10000 nil)
