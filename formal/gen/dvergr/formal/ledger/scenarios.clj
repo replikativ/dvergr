@@ -334,6 +334,23 @@
             (kontor-governance/ungovern! conn)
             (d/close-room! room)))))))
 
+(defn zero-remainder
+  "A funded fork world spends its whole grant (a charge in the world), then is discarded:
+  `forks/return!` reads nothing and writes nothing, so no receipt shows the return ran (plan w3)."
+  []
+  (let [[room conn] ((requiring-resolve 'dvergr.resource.authority-test/ledger-room))
+        fork-room (requiring-resolve 'dvergr.discourse/fork-room)
+        discard (requiring-resolve 'dvergr.discourse/discard)
+        v2-world (requiring-resolve 'org.replikativ.spindel.v2.core/*world*)]
+    (try
+      (resource/mint! room {:id (random-uuid) :resources {usd 1000M}})
+      (let [child (fork-room room {:isolation :ctx :fork-opts {:grant {usd 300M}}})]
+        (with-bindings {v2-world (:ctx child)} (resource/charge-spend! 300M))
+        (discard child))
+      (finally
+        (kontor-governance/ungovern! conn)
+        (d/close-room! room)))))
+
 ;; ---------------------------------------------------------------------------
 ;; Generation
 
@@ -389,7 +406,8 @@
    ["actors" "formal/gen scenarios/actors" actors]
    ["fork-route" "formal/gen scenarios/fork-route" fork-route]
    ["hold-strand" "formal/gen scenarios/hold-strand (reservation_test helpers)" hold-strand]
-   ["late-release" "formal/gen scenarios/late-release (authority_test and reservation_test helpers)" late-release]])
+   ["late-release" "formal/gen scenarios/late-release (authority_test and reservation_test helpers)" late-release]
+   ["zero-remainder" "formal/gen scenarios/zero-remainder (authority_test helpers)" zero-remainder]])
 
 (defn- write-all! [dir name source raw]
   (let [sks (rec/stores raw)]
