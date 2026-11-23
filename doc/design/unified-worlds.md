@@ -36,8 +36,9 @@ states (and tests) hold for dvergr too.
    the remainder into an escrow account named by the savepoint id, `claim!` = move it into
    the claiming Run's wallet, once. Run worlds' savepoint sessions carry it
    (`program.clj`, `savepoint/open!` with `:authority`). As built, turn savepoints persist
-   without an escrow (`portable/persist`), and `resume!` grants the stopped Run's remainder
-   from its wallet to the new Run's (`:resources-from`); escrow is for a planned handoff
+   without an escrow (`portable/persist`), and `resume!` granted the stopped Run's remainder
+   from its wallet to the new Run's (`:resources-from`, removed since: a Run's wallet closes
+   with it, back to its grant source); escrow is for a planned handoff
    across a process boundary ([runs.md](../runs.md)).
 3. **Resume through the law (done, spindel 0.1.70):** `resume!` opens a Run world forked at
    the savepoint's snapshots (dvergr owns the handle and settles it), and
