@@ -5,6 +5,7 @@
             [ansatz.core :as a]
             [dvergr.formal.ledger.subtree]
             [dvergr.formal.ledger.sys-theorems]
+            [dvergr.formal.ledger.frozen]
             [dvergr.formal.ledger.final]
             [dvergr.formal.ledger.blocked]
             [dvergr.formal.ledger.charge]
