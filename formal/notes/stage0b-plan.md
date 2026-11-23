@@ -142,3 +142,21 @@ zero-remainder `return!` becomes visible (it reads and writes nothing).
 - Fresh UUIDs for dispatch, reservation and admission ids; one process per wallet lock.
 - The closure acknowledgement in the system DB (fork row), and provider cost outside B3.
 - Everything 0a assumes (one ledger per route, connection writes, the clock).
+
+## 6. As built (changes from this plan)
+
+- Slot, acknowledgement, phase and outcome codes are named constants (`sys.clj`); 0a is untouched
+  (0b's extra outcomes live in `sys.clj`).
+- B3 is stated for any account set T (`subtree.clj`); no `par*` is computed. `par` records only
+  the wallets dispatch accounting opens for a payer.
+- `sys-resv-zero` is not proved: it needs every command touching a reservation wallet to be its
+  record's. `sys-resv-not-empty` is the kernel-computed counter-trace; the property is a premise.
+- Decision 7: `sys-final` = return ran, no blocker, T empty. The fence (`sys-fenced`) is on the
+  transfers a segment posts; `sys-submit-fenced` shows existing frozen commands meet it when no
+  inbound blocker remains. Each blocker kind is shown live by a computed trace (`sys-late-*`); the
+  hold witness strands value rather than receiving a credit.
+- A charge's two transfers share one clock reading.
+- Recorded: hold-strand, late-release (w1), 10 reservation_test cases, authority_test 234/280,
+  budget_test 67. Not recorded: overlapping returns (w2), zero remainder (w3); the grant re-run
+  conflict (w4) is 0a's fork-route fixture.
+- Added on request: `target.clj`, the approved fix as a TARGET beside the baseline.

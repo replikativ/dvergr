@@ -1,11 +1,13 @@
-# Formal model of dvergr: Stage 0a, the conserved-resource ledger
+# Formal model of dvergr: Stage 0, the conserved-resource ledger
 
 A machine-checked model of the resource ledger dvergr keeps through Kontor 0.1.40 (one governed
 Datahike store per Room), written in [ansatz](https://github.com/replikativ/ansatz) (Lean 4's
 kernel and tactics in Clojure syntax). Loading a namespace checks its proofs in the kernel; there
 is no `sorry`, `admit` or axiom, and only Lean's `Init` is used. This directory is a separate
 Clojure project; dvergr's own build and tests do not see it. The design is
-`.internal/research/formal-model-design-final.md` (Stage 0); this is its first half (0a).
+`.internal/research/formal-model-design-final.md` (Stage 0). Stage 0a (below) is the ledger;
+Stage 0b (its own section, plan in `notes/stage0b-plan.md`) is dispatch accounting and returns
+above it.
 
 ## What is modelled
 
@@ -93,8 +95,79 @@ sink. The replay identity covers the source too, which the design note's sketch 
 - **The fork route's replays are hand-built.** The `fork-route` scenario sends `grant!`'s and
   `return!`'s calls with fixed dates through `forks/ledger-store`; the real functions stamp a fresh
   `(java.util.Date.)` per call, so re-running one is a conflict (the scenario records that too).
-- Out of scope (Stage 0b): reservation, hold and dispatch closure; the fork return's zero
-  remainder; late credits.
+- **Stage 0b premises** (`notes/stage0b-plan.md` §5): B1 payer authority (stage 2,
+  resource.clj:303-331); the creation fence after a final return (`sys-fenced`, stage 2/3, B2);
+  progress: the store eventually acknowledges and the reconcilers' retry loops keep running
+  (resource.clj:506-535, 834-839), fair scheduling; fresh UUIDs for dispatch, reservation and
+  admission ids; one process per wallet lock (resource.clj:220-228); a reservation wallet is
+  touched only by its record's commands (`sys-resv-not-empty` shows why it is needed); the
+  closure acknowledgement in the system DB (a zero-remainder return writes no receipt); provider
+  cost outside B3. A charge's two transfers use one clock reading in the model (the code reads
+  twice); its receipts' dates are not compared.
+- **The recorder's redefinitions of dvergr.resource's private dispatch functions** (and of the
+  two return functions) are test-only, as the store wrapper is.
+- **Target premises**: one writer per home, taken at boot before recovery or any admission (only
+  then may boot treat unclosed wallets as ownerless); P10's world join before the close (a charge
+  after it is not posted: spend under-counts, a finding; conservation is unaffected). Credits
+  into a sealed wallet need no premise: the seal guard refuses them.
+
+## Stage 0b: dispatch accounting, returns, attenuation (baseline)
+
+`dvergr.formal.ledger.sys` adds what dvergr keeps beside the ledger (resource.clj:384-797): the
+records of governed model calls, each holding its ledger commands frozen in slots (reserve,
+admission, hold, release, forfeit) with the caller's view of each (frozen, submitted,
+acknowledged, refused); the calls their owners hold; sealed owners; the wallets dispatch
+accounting opened for a payer; and the wallets whose return ran. Every ledger write is 0a's
+`led-step` (a command lists the 0a commands it runs), so all of 0a holds of a 0b state
+(`sys-led`). Commands: `call`, `reserve`, `admit`, `plan`, `submit` (acknowledged, lost after the
+store, or failed before it), `settle`, `exit`, `seal`, `charge` (the hold first: one read,
+`(min cost has)`, no retry; then the wallet at its balance at that step; `gaveup` is the eighth
+retry), `return-all` (`forks/return!`, `reconcile-return!`: the positive part or nothing; it
+checks no blockers, as the code checks none).
+
+| Name | In plain words |
+|---|---|
+| `sys-led` | Every reachable 0b state's ledger is a reachable 0a ledger. |
+| `sys-retained` | A record with a slot that is not final belongs to a call its owner still holds. |
+| `sys-frozen` | A slot's command never changes once frozen; a retry resends it. |
+| `sys-exit-keeps` | An exit drops a call only when every record of the call is settled. |
+| `sys-charge-hold-first` | A committed fresh charge took `(min cost has)` from the hold, then `(if gaveup 0 (min (cost - drawn) wallet))` from the wallet, nothing else from either. |
+| `led-subtree-flow` | B3, for any account set T without the source: what T holds plus what left it equals what entered it, per commodity (`led-subtree-bound`: with one grant as the only credit from outside, T consumed at most that grant). |
+| `sys-final-stable` | Decision 7, safety: from a final state (w's return ran, no blocker, T empty), a segment that posts no credit into T from outside it leaves T empty (`sys-fenced`); `sys-submit-fenced`: with no inbound blocker, resubmitting a frozen command is fenced already. |
+| `sys-late-resv`, `-inbound`, `-nested`, `-hold` | Each blocker is live: a computed trace from the installation reaches it, `return-all` runs, and afterwards w is credited (resv, inbound, nested) or the hold keeps value (hold). |
+| `sys-resv-not-empty` | A settled record whose slots are all acknowledged can still leave its reservation non-empty if another command touched that wallet: the reservation's emptiness needs the premise that only its record's commands touch it. |
+
+**Findings** (recorded from real code, `hold-strand`, `late-release`): a hold is never disposed,
+what charges did not draw stays (700 of 1200 in the fixture); a fork's return is not fenced, a
+release its owner's reconciler retries later lands in the returned fork wallet (3800 + 1200
+stranded of 6000).
+
+## Stage 0b target: the approved fix (`dvergr.formal.ledger.target`)
+
+TARGET, not baseline: the `close-wallet!` design (`.internal/research/ledger-hold-return-fix.md`,
+its review, and the user's decisions: one writer per home, the ledger as the seal authority, one
+priced-usage function, boot forfeiting each reservation's remainder). A `Tgt` is the baseline
+`Sys` plus the fence (wallets closing; process-local), the sealed wallets (recorded by the close's
+own ledger transaction) and the stuck ones. Every ledger write passes the seal guard: a transfer
+into a sealed wallet is refused. The base commands are the baseline's, except that a reservation
+or admission against a closing or sealed wallet is refused. `close` is one guarded ledger step,
+atomic with the seal: once no unsettled record pays the wallet, its hold's and reservations'
+remainders go to the sink, the wallet returns its positive part (stable ids, no dates), and all
+of them are sealed; a close of a sealed wallet writes nothing. `deadline` marks a close that
+cannot drain stuck, records kept; `crash` drops the process-local state (boot is fence + close).
+Not modelled: the frozen persisted close plan for adapters that cannot compose the transaction.
+With one priced-usage function the reported spend equals the consumption legs (a code-level
+decision; not modelled).
+
+| Name | In plain words |
+|---|---|
+| `tgt-led` | Every reachable target ledger is a reachable 0a ledger. |
+| `tgt-close-drained` | A close seals a wallet only once no unsettled record pays it. |
+| `tgt-stuck-custody` | A stuck close keeps every record. |
+| `tgt-sealed-no-credit` | Whatever a step does, a sealed wallet stays sealed and what it holds does not grow (the guard); `tgt-sealed-stays-empty`: a sealed wallet that held nothing holds nothing after any run. |
+| `tgt-closed-flow` | B3 at closure: with the subtree empty, everything that entered it has left it (in = out). |
+| `tgt-close-sealed-noop` | A close re-run on a sealed wallet writes nothing and changes nothing. |
+| `tgt-findings-clean` | hold-strand and late-release replayed under the target, and a crash through boot, end with the wallet sealed and nothing in it, its reservation or its hold; the close requested while the release is pending is refused until the record settles; after the seal a grant into the wallet is refused. |
 
 ## How to run
 
