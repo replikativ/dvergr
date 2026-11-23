@@ -2,7 +2,8 @@
   "Stage 0a: the commands of one ledger, its step function and its reachable states.
 
   The checks run in the order the implementation runs them (re-read for this model, and
-  confirmed by the recorded fixtures):
+  confirmed by the recorded fixtures, except one branch read from the code only: an allocation
+  onto an existing wallet that matches it, whose owner is a terminal Run or not a Run):
 
   transfer (Kontor `transfer!`, dvergr's `-transfer-resources!`)
     a receipt with the id exists -> replay: unknown commodity, duplicate coordinate, unknown

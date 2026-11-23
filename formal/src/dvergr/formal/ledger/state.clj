@@ -43,7 +43,7 @@
   led-refused-unknown 6       ; a referenced commodity, account or owner does not exist
   led-refused-exists 7        ; immutable history: an allocation's wallet exists and differs, or a used unit is redefined
   led-refused-run 8           ; a Run allocation that is not a grant from a Run's owner into its wallet
-  led-refused-terminal 9)     ; a first grant to a terminal Run
+  led-refused-terminal 9)     ; a Run allocation's grant to a terminal Run
 
 ;; ---------------------------------------------------------------------------
 ;; Rows

@@ -19,9 +19,10 @@
     led-open-dup       re-opening with the same purpose (and owner, if named) is a duplicate
     led-open-conflict  a different purpose, or a different named owner, is a conflict
     led-open-new       a committed opening adds exactly the new wallet
-    led-alloc-together a Run allocation commits its first grant with its wallet: the grant is new; the
-                       wallet is new too, or already the one the allocation asserts (no account changes)
-    led-alloc-live     ... only for a Run owner that is not terminal, as a grant into its wallet
+    led-alloc-together a committed Run allocation's grant has a new receipt id; its wallet is added
+                       with it, or already the one the allocation asserts (no account changes)
+    led-alloc-live     ... the allocation's grant goes into the wallet of a Run that is not terminal
+    led-alloc-replay-dup  right after a committed allocation, the same allocation is a duplicate
 
   The step-level theorems need no reachability: they hold for every ledger."
   (:require [ansatz.core :as a]
@@ -44,7 +45,8 @@
       (And (= g 0)
       (And (led-did l1 x now (:led (led-commit l l1 x now g)))
       (And (= (:accts (:led (led-commit l l1 x now g))) (:accts l1))
-           (= (:units (:led (led-commit l l1 x now g))) (:units l1)))))))
+      (And (= (:units (:led (led-commit l l1 x now g))) (:units l1))
+           (= (:ents (:led (led-commit l l1 x now g))) (:ents l1))))))))
   (intro hc)
   (cases hro (led-route-ok l1 x))
   (case false (simp [led-commit hro led-refused-route led-committed] at hc))
@@ -64,8 +66,9 @@
         (obtain [pb pm pf] := pid)
         (simp only [led-frame] at pf)
         (obtain [fa fr fu fe] := pf)
-        (simp only [led-commit hro hp hg led-did led-add-rcpt fr fa fu])
-        (exact (And.intro True.intro (And.intro g0 (And.intro (And.intro pb (And.intro pm True.intro)) (And.intro True.intro True.intro)))))))))
+        (simp only [led-commit hro hp hg led-did led-add-rcpt fr fa fu fe])
+        (exact (And.intro True.intro (And.intro g0 (And.intro (And.intro pb (And.intro pm True.intro))
+                 (And.intro True.intro (And.intro True.intro True.intro))))))))))
 
 (a/theorem led-commit-refused [l :- Led, l1 :- Led, x :- LedXfer, now :- Nat, g :- Nat]
   (=> (Not (= (:res (led-commit l l1 x now g)) led-committed)) (= (:led (led-commit l l1 x now g)) l))
@@ -122,7 +125,7 @@
       (case true
         (intro hc)
         (have ok := (led-commit-ok _ _ _ _ _ hc))
-        (obtain [o1 o2 o3 o4 o5] := ok)
+        (obtain [o1 o2 o3 o4 o5 o6] := ok)
         (exact (And.intro rfl (And.intro rfl (And.intro rfl (And.intro o1 (And.intro o3 (And.intro o4 o5)))))))))))
 
 (a/theorem led-alloc-g-zero [l :- Led, w :- LedWallet, x :- LedXfer, b :- Bool]
@@ -150,7 +153,8 @@
                     (= (:accts (:led (led-step l (LedCmd.alloc w x)))) (List.cons LedAcct (led-wallet-acct w) (:accts l))))
                (And (= (led-alloc-match l w) true)
                     (= (:accts (:led (led-step l (LedCmd.alloc w x)))) (:accts l))))
-           (= (:units (:led (led-step l (LedCmd.alloc w x)))) (:units l)))))))))))
+           (And (= (:units (:led (led-step l (LedCmd.alloc w x)))) (:units l))
+                (= (:ents (:led (led-step l (LedCmd.alloc w x)))) (:ents l))))))))))))
   (simp only [led-step led-alloc])
   (cases hr (led-find-rcpt (:rcpts l) (:id x)))
   (case (some r)
@@ -178,24 +182,24 @@
           (case false
             (intro hc)
             (have ok := (led-commit-ok _ _ _ _ _ hc))
-            (obtain [o1 o2 o3 o4 o5] := ok)
+            (obtain [o1 o2 o3 o4 o5 o6] := ok)
             (have g := (led-alloc-g-zero _ _ _ _ o2))
             (have rt := (Eq.trans (led-route-ok-eq _ _ x o4) o1))
             (simp only [led-did led-add-acct] at o3)
-            (simp only [led-add-acct] at o4 o5)
+            (simp only [led-add-acct] at o4 o5 o6)
             (exact (And.intro rfl (And.intro rfl (And.intro rfl (And.intro rfl (And.intro g (And.intro rt
-                     (And.intro o3 (And.intro (Or.inl (And.intro (led-has-acct-none _ _ ha) o4)) o5))))))))))
+                     (And.intro o3 (And.intro (Or.inl (And.intro (led-has-acct-none _ _ ha) o4)) (And.intro o5 o6)))))))))))
           (case true
             (cases hm (led-alloc-match l w))
             (case false (intro hc) (simp [led-committed led-refused-exists] at hc))
             (case true
               (intro hc)
               (have ok := (led-commit-ok _ _ _ _ _ hc))
-              (obtain [o1 o2 o3 o4 o5] := ok)
+              (obtain [o1 o2 o3 o4 o5 o6] := ok)
               (have g := (led-alloc-g-zero _ _ _ _ o2))
               (have rt := (Eq.trans (led-route-ok-eq _ _ x o4) o1))
               (exact (And.intro rfl (And.intro rfl (And.intro rfl (And.intro rfl (And.intro g (And.intro rt
-                       (And.intro o3 (And.intro (Or.inr (And.intro rfl o4)) o5))))))))))))))))
+                       (And.intro o3 (And.intro (Or.inr (And.intro rfl o4)) (And.intro o5 o6)))))))))))))))))
 
 
 (a/theorem led-guard-units [l :- Led, w :- LedWallet, x :- LedXfer]
@@ -259,7 +263,7 @@
     (have e := (Option.some.inj hx))
     (subst e)
     (have ok := (led-alloc-ok _ _ _ hc))
-    (obtain [o1 o2 o3 o4 o5 o6 o7 o8 o9] := ok)
+    (obtain [o1 o2 o3 o4 o5 o6 o7 o8 o9 o10] := ok)
     (have rk := (led-route-kinds _ _ o6))
     (obtain [ks kd kd0] := rk)
     (have hs := (led-kind-has _ _ ks))
@@ -619,11 +623,12 @@
         (case true (simp [hb led-committed led-refused-shape]))
         (case false (simp [hb]))))))
 
-;; Theorem (led-accounts, allocation): a Run allocation commits its first grant with its wallet.
-;; The grant is new, carries its effective date, and its receipt is added (dated by the request:
-;; this path has no clock). The wallet is added with it, or it already existed exactly as the
-;; allocation asserts it (Kontor commits that re-allocation; Datahike re-asserts the wallet as a
-;; no-op) and the accounts do not change.
+;; Theorem (led-accounts, allocation): a committed Run allocation's grant is a new receipt id, carries
+;; its effective date, and its receipt is added (dated by the request: this path has no clock). The
+;; wallet is added with it, or it already existed exactly as the allocation asserts it (Kontor
+;; commits that re-allocation; Datahike re-asserts the wallet as a no-op) and the accounts do not
+;; change. Such an existing wallet may already hold funds from plain grants: the allocation's grant
+;; need not be the wallet's first.
 (a/theorem led-alloc-together [l :- Led, w :- LedWallet, x :- LedXfer]
   (=> (= (:res (led-step l (LedCmd.alloc w x))) led-committed)
       (And (= (led-find-rcpt (:rcpts l) (:id x)) (Option.none LedRcpt))
@@ -635,13 +640,14 @@
                     (= (:accts (:led (led-step l (LedCmd.alloc w x)))) (:accts l))))))))
   (intro hc)
   (have ok := (led-alloc-ok _ _ _ hc))
-  (obtain [o1 o2 o3 o4 o5 o6 o7 o8 o9] := ok)
+  (obtain [o1 o2 o3 o4 o5 o6 o7 o8 o9 o10] := ok)
   (simp only [led-did] at o7)
   (obtain [p1 p2 p3] := o7)
   (exact (And.intro o1 (And.intro o4 (And.intro p3 o8)))))
 
-;; ... and never a first grant to a terminal Run: the owner is a Run, live, and the grant goes into
-;; its wallet
+;; ... and the allocation's grant goes to a live Run: the owner is a Run, not terminal, and the grant
+;; goes into the allocated wallet. (This constrains the allocation command only; a plain grant or
+;; return into a terminal Run's wallet is a transfer, which this does not cover.)
 (a/theorem led-alloc-live [l :- Led, w :- LedWallet, x :- LedXfer]
   (=> (= (:res (led-step l (LedCmd.alloc w x))) led-committed)
       (And (= (led-ent-run l (:owner w)) true)
@@ -649,7 +655,7 @@
       (And (= (:kind x) led-grant) (= (:dst x) (:id w))))))
   (intro hc)
   (have ok := (led-alloc-ok _ _ _ hc))
-  (obtain [o1 o2 o3 o4 o5 o6 o7 o8 o9] := ok)
+  (obtain [o1 o2 o3 o4 o5 o6 o7 o8 o9 o10] := ok)
   (simp only [led-alloc-guard] at o5)
   (cases h1 (Bool.and (led-ent-run l (:owner w)) (Bool.and (Nat.beq (:kind x) led-grant) (Nat.beq (:dst x) (:id w)))))
   (case false (simp [h1 led-refused-run] at o5))
@@ -660,6 +666,101 @@
     (case true (simp [r1 r2 r3 h2 led-refused-terminal] at o5))
     (case false
       (exact (And.intro r1 (And.intro rfl (And.intro (Nat.eq_of_beq_eq_true r2) (Nat.eq_of_beq_eq_true r3))))))))
+
+;; an allocation whose receipt exists, whose wallet re-opens as a duplicate and whose transfer
+;; replays as a duplicate, is a duplicate and writes nothing
+(a/theorem led-alloc-dup [l :- Led, w :- LedWallet, x :- LedXfer, r :- LedRcpt, a :- LedAcct]
+  (=> (= (led-find-rcpt (:rcpts l) (:id x)) (Option.some LedRcpt r))
+      (= (led-purpose-ok (:purpose w)) true)
+      (= (led-find-acct (:accts l) (:id w)) (Option.some LedAcct a))
+      (= (led-reopen l w a) led-duplicate)
+      (= (led-replay l x r) led-duplicate)
+      (= (led-step l (LedCmd.alloc w x)) (LedOut.mk l led-duplicate)))
+  (intros hr hp hf ho hy)
+  (simp only [led-step led-alloc hr hp hf ho hy Nat.beq_refl]))
+
+(a/theorem led-reopen-dup [l :- Led, w :- LedWallet, a :- LedAcct]
+  (=> (= (:purpose a) (:purpose w))
+      (Or (= (:owner w) 0) (And (= (led-ent-exists l (:owner w)) true) (= (:owner w) (:owner a))))
+      (= (led-reopen l w a) led-duplicate))
+  (intros he ho)
+  (simp only [led-reopen he Nat.beq_refl])
+  (cases ho)
+  (case (inl h0) (simp [h0]))
+  (case (inr h1)
+    (obtain [x1 x2] := h1)
+    (cases h0 (Nat.beq (:owner w) 0))
+    (all_goals (simp [h0 x1 x2]))))
+
+(a/theorem led-run-exists [l :- Led, y :- Nat]
+  (=> (= (led-ent-run l y) true) (= (led-ent-exists l y) true))
+  (intro h)
+  (cases hf (led-find-ent (:ents l) y))
+  (case none (simp [led-ent-run hf] at h))
+  (case (some e) (simp [led-ent-exists hf])))
+
+(a/theorem led-ent-exists-eq [l1 :- Led, l2 :- Led, y :- Nat]
+  (=> (= (:ents l1) (:ents l2)) (= (led-ent-exists l1 y) (led-ent-exists l2 y)))
+  (intro h)
+  (simp only [led-ent-exists h]))
+
+;; Theorem (led-receipt-once, allocation replay): on the ledger right after a committed allocation,
+;; the same allocation (allocate-run!'s retry) is a duplicate and writes nothing
+(a/theorem led-alloc-replay-dup [l :- Led, w :- LedWallet, x :- LedXfer]
+  (=> (= (:res (led-step l (LedCmd.alloc w x))) led-committed)
+      (= (led-step (:led (led-step l (LedCmd.alloc w x))) (LedCmd.alloc w x))
+         (LedOut.mk (:led (led-step l (LedCmd.alloc w x))) led-duplicate)))
+  (intro hc)
+  (have ok := (led-alloc-ok _ _ _ hc))
+  (obtain [o1 o2 o3 o4 o5 o6 o7 o8 o9 o10] := ok)
+  (have lv := (led-alloc-live _ _ _ hc))
+  (obtain [lv1 lv2 lv3 lv4] := lv)
+  (have hx (= (led-cmd-xfer (LedCmd.alloc w x)) (Option.some LedXfer x)))
+  (rfl)
+  (have d := (led-step-did _ _ _ hc hx))
+  (obtain [d1 d2 d3 d4 d5 d6] := d)
+  (simp only [led-did] at d1)
+  (obtain [di dm dr] := d1)
+  (have sf := (led-shape-facts _ d2))
+  (obtain [ne dist] := sf)
+  (have hr (= (led-find-rcpt (:rcpts (:led (led-step l (LedCmd.alloc w x)))) (:id x))
+              (Option.some LedRcpt (led-rcpt-of x (led-cmd-now (LedCmd.alloc w x))))))
+  (rw [dr]) (simp [led-find-rcpt led-rcpt-of])
+  (have ha (= (Bool.and (led-has-acct (:led (led-step l (LedCmd.alloc w x))) (:src x))
+                        (led-has-acct (:led (led-step l (LedCmd.alloc w x))) (:dst x))) true))
+  (simp [d5 d6])
+  (have rd (= (led-replay (:led (led-step l (LedCmd.alloc w x))) x (led-rcpt-of x (led-cmd-now (LedCmd.alloc w x))))
+              led-duplicate))
+  (simp only [led-replay d4 dist ha (led-same-self x (led-cmd-now (LedCmd.alloc w x)) dist)])
+  (have ex (= (led-ent-exists (:led (led-step l (LedCmd.alloc w x))) (:owner w)) true))
+  (rw [(led-ent-exists-eq _ _ (:owner w) o10)])
+  (exact (led-run-exists _ _ lv1))
+  (cases o8)
+  (case (inl hn)
+    (obtain [f a] := hn)
+    (have fa (= (led-find-acct (:accts (:led (led-step l (LedCmd.alloc w x)))) (:id w))
+                (Option.some LedAcct (led-wallet-acct w))))
+    (rw [a]) (simp [led-find-acct led-wallet-acct])
+    (have ro := (led-reopen-dup _ w (led-wallet-acct w) rfl (Or.inr (And.intro ex rfl))))
+    (exact (led-alloc-dup _ _ _ _ _ hr o2 fa ro rd)))
+  (case (inr hm)
+    (obtain [m a] := hm)
+    (cases hf (led-find-acct (:accts l) (:id w)))
+    (case none (simp [led-alloc-match hf] at m))
+    (case (some a0)
+      (have ms (= (led-acct-same a0 w) true))
+      (simp only [led-alloc-match hf] at m) (exact m)
+      (simp only [led-acct-same Bool.and_eq_true Bool.or_eq_true] at ms)
+      (obtain [[k1 p1] [n1 ow]] := ms)
+      (have fa (= (led-find-acct (:accts (:led (led-step l (LedCmd.alloc w x)))) (:id w)) (Option.some LedAcct a0)))
+      (rw [a]) (exact hf)
+      (have oo (Or (= (:owner w) 0)
+                   (And (= (led-ent-exists (:led (led-step l (LedCmd.alloc w x))) (:owner w)) true) (= (:owner w) (:owner a0)))))
+      (cases ow)
+      (case (inl h0) (exact (Or.inl (Nat.eq_of_beq_eq_true h0))))
+      (case (inr h1) (exact (Or.inr (And.intro ex (Eq.symm (Nat.eq_of_beq_eq_true h1))))))
+      (have ro := (led-reopen-dup _ w a0 (Nat.eq_of_beq_eq_true p1) oo))
+      (exact (led-alloc-dup _ _ _ _ _ hr o2 fa ro rd)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Conservation as wallets + sink
@@ -791,7 +892,7 @@
       (exact (led-inv2-add l (led-add-acct l (led-wallet-acct w)) w hi h2 f rfl)))
     (case (alloc w x)
       (have ok := (led-alloc-ok _ _ _ hc2))
-      (obtain [o1 o2 o3 o4 o5 o6 o7 o8 o9] := ok)
+      (obtain [o1 o2 o3 o4 o5 o6 o7 o8 o9 o10] := ok)
       (cases o8)
       (case (inl hn) (obtain [f a] := hn) (exact (led-inv2-add l _ w hi h2 f a)))
       (case (inr he) (obtain [m a] := he) (exact (led-inv2-accts _ _ a h2))))
