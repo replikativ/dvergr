@@ -145,10 +145,10 @@
 ;; Updates
 
 (a/defn led-upd2 [f :- (=> Nat Nat Nat), x :- Nat, c :- Nat, v :- Nat] (=> Nat Nat Nat)
-  (fn [y :- Nat] (fn [k :- Nat] (if (Bool.and (Nat.beq y x) (Nat.beq k c)) v (f y k)))))
+  (fn [y :- Nat] (fn [k :- Nat] (if (Bool.and (Nat.beq y x) (Nat.beq c k)) v (f y k)))))
 
 (a/defn led-upd1 [f :- (=> Nat Nat), c :- Nat, v :- Nat] (=> Nat Nat)
-  (fn [k :- Nat] (if (Nat.beq k c) v (f k))))
+  (fn [k :- Nat] (if (Nat.beq c k) v (f k))))
 
 (a/defn led-set-bal [l :- Led, b :- (=> Nat Nat Nat)] Led
   (Led.mk (:accts l) b (:minted l) (:rcpts l) (:units l) (:ents l)))
