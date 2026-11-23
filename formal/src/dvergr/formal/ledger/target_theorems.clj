@@ -1,5 +1,5 @@
 (ns dvergr.formal.ledger.target-theorems
-  "TARGET theorems (v3; target.clj). Each depends on the OPEN items target.clj names.
+  "TARGET theorems (v4; target.clj).
 
     tgt-led              every reachable target ledger is a reachable 0a ledger
     tgt-sealed-untouched (a) no posting into a sealed member: whatever a step does, a sealed member's
@@ -10,10 +10,11 @@
     tgt-seal-replay      (d) a seal replayed on a sealed wallet is a duplicate and changes nothing
     tgt-fund-sealed      (f) a refund edge into a sealed wallet is refused; tgt-child-blocks: a
                          child's refund lease blocks its parent's seal
-    tgt-recover-resolves (g) after a crash, a wallet with no live lease, its children sealed and
-                         its destination open, is sealed or stuck after recover and one seal attempt
-    tgt-traces           (e, f, g) hold-strand, late-release, the nested case and the crash path,
-                         replayed as target traces, strand nothing"
+    tgt-recover-seals    (g) after a crash, a wallet with no live lease, its children sealed and its
+                         destination open, is sealed by recover and a committing seal (leaves first)
+    tgt-traces           (e, f, g) hold-strand, late-release, the nested case, and a settlement
+                         refused for good (blocked until a reboot), replayed as target traces,
+                         strand nothing"
   (:require [ansatz.core :as a]
             [dvergr.formal.ledger.state :refer :all]
             [dvergr.formal.ledger.step :refer :all]
@@ -60,13 +61,14 @@
   (case (base b)
     (simp only [tgt-step tgt-base])
     (cases c1 (tgt-base-ok t b))
-    (case false (cases c3 (Nat.beq (led-charge-id b) 0)) (all_goals (exact h)))
+    (case false (exact h))
     (case true
       (cases c2 (led-cmds-clear (:seals t) (:cmds (sys-eff (:sys t) b))))
       (case false (exact h))
       (case true
         (have e := (tgt-base-leases-sys (tgt-with-sys t (:sys (sys-step (:sys t) b))) b))
         (obtain [e1 e2] := e)
+        (show (LReach (:led (:sys (tgt-base-leases (tgt-with-sys t (:sys (sys-step (:sys t) b))) b)))))
         (rw [e1])
         (exact (sys-step-reach-led (:sys t) b h)))))
   (case (fund w to)
@@ -76,17 +78,12 @@
   (case (release w k s)
     (simp only [tgt-step])
     (have e := (tgt-release-sys t w k s)) (obtain [e1 e2] := e) (rw [e1]) (exact h))
-  (case (give-up d)
-    (simp only [tgt-step tgt-give-up])
-    (have e := (tgt-release-sys (Tgt.mk (:sys t) (:leases t) (:phases t) (:seals t) (:edges t) (:late t) (List.cons Nat d (:stuck t)))
-                                (led-payer-of (:disps (:sys t)) d) led-lk-dispatch d))
-    (obtain [e1 e2] := e) (rw [e1]) (exact h))
   (case (close w)
     (simp only [tgt-step tgt-close])
     (cases c1 (Nat.beq (tgt-phase t w) led-ph-open))
     (case false (exact h))
     (case true
-      (have e := (tgt-settle-phase-sys (Tgt.mk (:sys t) (:leases t) (led-set-phase (:phases t) w led-ph-closing) (:seals t) (:edges t) (:late t) (:stuck t)) w))
+      (have e := (tgt-settle-phase-sys (Tgt.mk (:sys t) (:leases t) (led-set-phase (:phases t) w led-ph-closing) (:seals t) (:edges t)) w))
       (obtain [e1 e2] := e) (rw [e1]) (exact h)))
   (case (seal w now)
     (simp only [tgt-step tgt-seal])
@@ -103,7 +100,7 @@
           (have e := (tgt-release-sys (Tgt.mk (sys-set-led (:sys t) (led-exec (:led (:sys t)) (tgt-seal-cmds t w now)))
                                               (:leases t) (led-set-phase (:phases t) w led-ph-sealed)
                                               (List.cons LedSeal (LedSeal.mk w (tgt-members t w) (led-dest (:edges t) w)) (:seals t))
-                                              (:edges t) (:late t) (:stuck t))
+                                              (:edges t))
                                       (led-dest (:edges t) w) led-lk-child w))
           (obtain [e1 e2] := e) (rw [e1])
           (exact (led-run-reach (tgt-seal-cmds t w now) (:led (:sys t)) h))))))
@@ -150,7 +147,7 @@
       (have ok := (led-open-new _ _ hc2))
       (obtain [f e] := ok)
       (rw [e])
-      (simp only [led-add-acct]))
+      (try (simp only [led-add-acct])))
     (case (alloc w x)
       (simp only [led-cmd-clear led-xfer-clear Bool.and_eq_true] at hg)
       (obtain [g0 [g1 g2]] := hg)
@@ -191,13 +188,15 @@
   (case (base b)
     (simp only [tgt-step tgt-base])
     (cases c1 (tgt-base-ok t b))
-    (case false (cases c3 (Nat.beq (led-charge-id b) 0)) (all_goals (exact (And.intro rfl hy))))
+    (case false (exact (And.intro rfl hy)))
     (case true
       (cases c2 (led-cmds-clear (:seals t) (:cmds (sys-eff (:sys t) b))))
       (case false (exact (And.intro rfl hy)))
       (case true
         (have e := (tgt-base-leases-sys (tgt-with-sys t (:sys (sys-step (:sys t) b))) b))
         (obtain [e1 e2] := e)
+        (show (And (= ((:bal (:led (:sys (tgt-base-leases (tgt-with-sys t (:sys (sys-step (:sys t) b))) b)))) y k) ((:bal (:led (:sys t))) y k))
+                   (= (led-sealed-member (:seals (tgt-base-leases (tgt-with-sys t (:sys (sys-step (:sys t) b))) b)) y) true)))
         (rw [e1 e2])
         (exact (And.intro (led-exec-untouched (:cmds (sys-eff (:sys t) b)) (:seals t) y k (:led (:sys t)) c2 hy) hy)))))
   (case (fund w to)
@@ -207,17 +206,12 @@
   (case (release w k2 s)
     (simp only [tgt-step])
     (have e := (tgt-release-sys t w k2 s)) (obtain [e1 e2] := e) (rw [e1 e2]) (exact (And.intro rfl hy)))
-  (case (give-up d)
-    (simp only [tgt-step tgt-give-up])
-    (have e := (tgt-release-sys (Tgt.mk (:sys t) (:leases t) (:phases t) (:seals t) (:edges t) (:late t) (List.cons Nat d (:stuck t)))
-                                (led-payer-of (:disps (:sys t)) d) led-lk-dispatch d))
-    (obtain [e1 e2] := e) (rw [e1 e2]) (exact (And.intro rfl hy)))
   (case (close w)
     (simp only [tgt-step tgt-close])
     (cases c1 (Nat.beq (tgt-phase t w) led-ph-open))
     (case false (exact (And.intro rfl hy)))
     (case true
-      (have e := (tgt-settle-phase-sys (Tgt.mk (:sys t) (:leases t) (led-set-phase (:phases t) w led-ph-closing) (:seals t) (:edges t) (:late t) (:stuck t)) w))
+      (have e := (tgt-settle-phase-sys (Tgt.mk (:sys t) (:leases t) (led-set-phase (:phases t) w led-ph-closing) (:seals t) (:edges t)) w))
       (obtain [e1 e2] := e) (rw [e1 e2]) (exact (And.intro rfl hy))))
   (case (seal w now)
     (simp only [tgt-step tgt-seal])
@@ -237,7 +231,7 @@
           (have e := (tgt-release-sys (Tgt.mk (sys-set-led (:sys t) (led-exec (:led (:sys t)) (tgt-seal-cmds t w now)))
                                               (:leases t) (led-set-phase (:phases t) w led-ph-sealed)
                                               (List.cons LedSeal (LedSeal.mk w (tgt-members t w) (led-dest (:edges t) w)) (:seals t))
-                                              (:edges t) (:late t) (:stuck t))
+                                              (:edges t))
                                       (led-dest (:edges t) w) led-lk-child w))
           (obtain [e1 e2] := e) (rw [e1 e2])
           (exact (And.intro (led-exec-untouched (tgt-seal-cmds t w now) (:seals t) y k (:led (:sys t)) g1 hy)
@@ -351,7 +345,7 @@
     (case false (simp [c0 c1 led-refused-phase led-committed] at hc))
     (case true
       (cases c2 (tgt-seal-commits t w now))
-      (case false (simp [c0 c1 c2 led-stuck led-committed] at hc))
+      (case false (simp [c0 c1 c2 led-refused-sealed led-committed] at hc))
       (case true
         (have hc2 := c2)
         (simp only [tgt-seal-commits Bool.and_eq_true] at hc2)
@@ -362,24 +356,143 @@
                                  (led-all-zero-mem _ _ y k g3 ty hk)))))))))
 
 ;; ---------------------------------------------------------------------------
-;; (g) Recovery: a wallet with no live lease is sealed or stuck after one attempt
+;; (g) Recovery: boot seals a wallet with no live lease once its children are sealed
 
-(a/theorem tgt-recover-resolves [t :- Tgt, w :- Nat, now :- Nat]
+;; Theorem (target g): after a crash, a wallet with no live lease, no seal, its children sealed and
+;; its destination open, is sealed by recover and one seal attempt whose transaction commits (the
+;; progress premise: the store commits the seal); leaves first, so every wallet in turn
+(a/theorem tgt-recover-seals [t :- Tgt, w :- Nat, now :- Nat]
   (=> (= (led-has-lease (:leases t) w) false) (= (led-sealed-w (:seals t) w) false)
       (= (led-all-sealed (:seals t) (led-kids (:edges t) w)) true)
       (= (led-sealed-member (:seals t) (led-dest (:edges t) w)) false)
-      (Or (= (led-sealed-w (:seals (:tgt (tgt-step (:tgt (tgt-step t (TgtCmd.recover w))) (TgtCmd.seal w now)))) w) true)
-          (= (led-nat-mem w (:stuck (:tgt (tgt-step (:tgt (tgt-step t (TgtCmd.recover w))) (TgtCmd.seal w now))))) true)))
-  (intros hl hs hk hd)
+      (= (tgt-seal-commits (Tgt.mk (:sys t) (:leases t) (led-set-phase (:phases t) w led-ph-sealing) (:seals t) (:edges t)) w now) true)
+      (= (led-sealed-w (:seals (:tgt (tgt-step (:tgt (tgt-step t (TgtCmd.recover w))) (TgtCmd.seal w now)))) w) true))
+  (intros hl hs hk hd hc)
   (simp only [tgt-step tgt-recover hl hs Bool.not_false Bool.and_self])
   (simp only [tgt-seal hs])
-  (have rd (= (tgt-seal-ready (Tgt.mk (:sys t) (:leases t) (led-set-phase (:phases t) w led-ph-sealing) (:seals t) (:edges t) (:late t) (:stuck t)) w) true))
+  (have rd (= (tgt-seal-ready (Tgt.mk (:sys t) (:leases t) (led-set-phase (:phases t) w led-ph-sealing) (:seals t) (:edges t)) w) true))
   (simp [tgt-seal-ready tgt-phase led-set-phase led-phase-find hs hl hk hd])
-  (simp only [rd])
-  (cases c2 (tgt-seal-commits (Tgt.mk (:sys t) (:leases t) (led-set-phase (:phases t) w led-ph-sealing) (:seals t) (:edges t) (:late t) (:stuck t)) w now))
-  (case true
-    (left)
-    (simp only [tgt-sealed-state])
-    (rw [(And.right (tgt-release-sys _ _ _ _))])
-    (simp [led-sealed-w]))
-  (case false (right) (simp [led-nat-mem])))
+  (simp only [rd hc tgt-sealed-state])
+  (rw [(And.right (tgt-release-sys _ _ _ _))])
+  (simp [led-sealed-w]))
+
+;; ---------------------------------------------------------------------------
+;; (e, f, g) Traces (blocked.clj's accounts: 2 the Room's root, 3 the wallet w, 4 its reservation,
+;; 6 a nested wallet; commodity 0)
+
+(defmacro ^:private deftl
+  "An ansatz constant: the list of target commands `xs`."
+  [name & xs]
+  `(a/defn ~name [] (~'List ~'TgtCmd)
+     ~(reduce (fn [acc x] (list 'List.cons 'TgtCmd x acc)) '(List.nil TgtCmd) (reverse xs))))
+
+(a/defn tgt-app [xs :- (List TgtCmd), ys :- (List TgtCmd)] (List TgtCmd)
+  (match xs nil ys (cons h r) (List.cons TgtCmd h (tgt-app r ys))))
+
+;; a funded wallet 3 (60 of the Room's 100), refund-to the Room
+(deftl tgt-p0
+  (TgtCmd.base (SysCmd.led (LedCmd.unit 0 0)))
+  (TgtCmd.base (SysCmd.led (LedCmd.open (LedWallet.mk 2 led-room 0 1))))
+  (TgtCmd.base (SysCmd.led (LedCmd.xfer (led-xf 10 led-mint led-source 2 100) 1)))
+  (TgtCmd.fund 3 2)
+  (TgtCmd.base (SysCmd.led (LedCmd.open (LedWallet.mk 3 led-world 0 2))))
+  (TgtCmd.base (SysCmd.led (LedCmd.xfer (led-xf 11 led-grant 2 3 60) 1)))
+  (TgtCmd.release 3 led-lk-funding 0))
+;; a model call reserves 50 from wallet 3 into reservation 4
+(deftl tgt-d
+  (TgtCmd.base (SysCmd.call 1 1))
+  (TgtCmd.base (SysCmd.reserve led-disp1))
+  (TgtCmd.base (SysCmd.led (LedCmd.open (LedWallet.mk 4 led-reservation 0 3))))
+  (TgtCmd.base (SysCmd.submit 1 led-slot-reserve 2 led-ack-yes)))
+
+(a/defn tgt-seal3 [] TgtCmd (TgtCmd.seal 3 7))
+
+;; w, its reservation and the nested wallet hold nothing, and w is sealed
+(a/defn tgt-clean [t :- Tgt] Bool
+  (Bool.and (led-sealed-w (:seals t) 3)
+            (Bool.and (Nat.beq ((:bal (:led (:sys t))) 3 0) 0)
+                      (Bool.and (Nat.beq ((:bal (:led (:sys t))) 4 0) 0) (Nat.beq ((:bal (:led (:sys t))) 6 0) 0)))))
+
+;; hold-strand: settlement consumes the cost (30) and releases the rest (20); the Run's finish
+;; closes w; the seal returns it; nothing is held anywhere
+(a/defn tgt-ps-settle [] (List LedPend)
+  (List.cons LedPend (led-pend led-slot-forfeit (led-xf 14 led-consume 4 led-sink 30))
+    (List.cons LedPend (led-pend led-slot-release (led-xf 13 led-return 4 3 20)) (List.nil LedPend))))
+(deftl tgt-hold-tail
+  (TgtCmd.base (SysCmd.plan 1 5 tgt-ps-settle))
+  (TgtCmd.base (SysCmd.submit 1 led-slot-forfeit 3 led-ack-yes))
+  (TgtCmd.base (SysCmd.submit 1 led-slot-release 3 led-ack-yes))
+  (TgtCmd.base (SysCmd.settle 1))
+  (TgtCmd.base (SysCmd.exit 1 1))
+  (TgtCmd.release 3 led-lk-owner 0)
+  (TgtCmd.close 3)
+  tgt-seal3)
+(a/defn tgt-tr-hold [] (List TgtCmd) (tgt-app tgt-p0 (tgt-app tgt-d tgt-hold-tail)))
+
+;; late-release: the release is pending when the fork's world completes and its close is
+;; requested; the dispatch lease keeps w closing (the seal waits); the settlement releases it
+(deftl tgt-late-mid
+  (TgtCmd.base (SysCmd.plan 1 5 led-ps-release))
+  (TgtCmd.release 3 led-lk-owner 0)
+  (TgtCmd.close 3))
+(deftl tgt-late-tail
+  (TgtCmd.base (SysCmd.submit 1 led-slot-release 5 led-ack-yes))
+  (TgtCmd.base (SysCmd.settle 1))
+  (TgtCmd.base (SysCmd.exit 1 1))
+  tgt-seal3)
+(a/defn tgt-pre-late [] (List TgtCmd) (tgt-app tgt-p0 (tgt-app tgt-d tgt-late-mid)))
+(a/defn tgt-tr-late [] (List TgtCmd) (tgt-app tgt-pre-late tgt-late-tail))
+
+;; a settlement refused for good keeps its lease: w is blocked until a reboot, whose recovery
+;; forfeits the reservation's remainder and seals w
+(deftl tgt-refused-tail (TgtCmd.base (SysCmd.submit 1 led-slot-release 5 led-ack-none)))
+(deftl tgt-reboot-tail TgtCmd.crash (TgtCmd.recover 3) tgt-seal3)
+(a/defn tgt-pre-blocked [] (List TgtCmd) (tgt-app tgt-pre-late tgt-refused-tail))
+(a/defn tgt-tr-reboot [] (List TgtCmd) (tgt-app tgt-pre-blocked tgt-reboot-tail))
+
+;; nested: a child 6 funded from w holds a refund lease on w; w's seal waits until 6 is sealed;
+;; afterwards a refund edge or a grant into w is refused
+(deftl tgt-nested-mid
+  (TgtCmd.fund 6 3)
+  (TgtCmd.base (SysCmd.led (LedCmd.open (LedWallet.mk 6 led-world 0 3))))
+  (TgtCmd.base (SysCmd.led (LedCmd.xfer (led-xf 16 led-grant 3 6 20) 2)))
+  (TgtCmd.release 6 led-lk-funding 0)
+  (TgtCmd.release 3 led-lk-owner 0)
+  (TgtCmd.close 3))
+(deftl tgt-nested-tail
+  (TgtCmd.release 6 led-lk-owner 0)
+  (TgtCmd.close 6)
+  (TgtCmd.seal 6 7)
+  tgt-seal3)
+(a/defn tgt-pre-nested [] (List TgtCmd) (tgt-app tgt-p0 tgt-nested-mid))
+(a/defn tgt-tr-nested [] (List TgtCmd) (tgt-app tgt-pre-nested tgt-nested-tail))
+(a/defn tgt-late-grant [] TgtCmd (TgtCmd.base (SysCmd.led (LedCmd.xfer (led-xf 17 led-grant 2 3 5) 8))))
+
+(a/theorem tgt-init-reach [] (TgtReach tgt-init) (exact (TgtReach.init tgt-init rfl)))
+
+(a/theorem tgt-run-reach [cs :- (List TgtCmd)] (forall [t :- Tgt] (=> (TgtReach t) (TgtReach (tgt-run t cs))))
+  (induction cs)
+  (case nil (intros t h) (exact h))
+  (case (cons c r ih) (intros t h) (exact (ih _ (TgtReach.step t c h)))))
+
+;; Theorem (target e, f, g): replayed under the target, hold-strand, late-release, the nested
+;; case and a settlement refused for good (through a reboot) end with w sealed and nothing in w,
+;; its reservation or the nested wallet. Late-release's seal waits on the dispatch lease (refused
+;; while closing, w blocked); the nested parent's seal waits on its child; after the seal a
+;; refund edge or a grant into w is refused.
+(a/theorem tgt-traces []
+  (And (TgtReach (tgt-run tgt-init tgt-tr-hold))
+  (And (= (tgt-clean (tgt-run tgt-init tgt-tr-hold)) true)
+  (And (= (:res (tgt-step (tgt-run tgt-init tgt-pre-late) tgt-seal3)) led-refused-phase)
+  (And (= (tgt-blocked (tgt-run tgt-init tgt-pre-late) 3) true)
+  (And (= (tgt-clean (tgt-run tgt-init tgt-tr-late)) true)
+  (And (= (tgt-blocked (tgt-run tgt-init tgt-pre-blocked) 3) true)
+  (And (= (tgt-clean (tgt-run tgt-init tgt-tr-reboot)) true)
+  (And (= (:res (tgt-step (tgt-run tgt-init tgt-pre-nested) tgt-seal3)) led-refused-phase)
+  (And (= (tgt-clean (tgt-run tgt-init tgt-tr-nested)) true)
+  (And (= (led-sealed-w (:seals (tgt-run tgt-init tgt-tr-nested)) 6) true)
+  (And (= (:res (tgt-step (tgt-run tgt-init tgt-tr-nested) (TgtCmd.fund 7 3))) led-refused-sealed)
+       (= (:res (tgt-step (tgt-run tgt-init tgt-tr-nested) tgt-late-grant)) led-refused-sealed))))))))))))
+  (exact (And.intro (tgt-run-reach tgt-tr-hold tgt-init tgt-init-reach)
+           (And.intro rfl (And.intro rfl (And.intro rfl (And.intro rfl (And.intro rfl (And.intro rfl
+             (And.intro rfl (And.intro rfl (And.intro rfl (And.intro rfl rfl)))))))))))))
