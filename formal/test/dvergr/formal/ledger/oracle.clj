@@ -9,7 +9,8 @@
   present only if the caller supplied it. An allocation has no clock. A transfer's clock `now` is
   Kontor's reading as the receipt records it, admitted only after the window check below.
 
-  Per event: the outcome class must be the model's, and Kontor's own status must have agreed
+  Per event (and per store call inside a dispatch-accounting event, `nested-diffs`): the outcome
+  class must be the model's, and Kontor's own status must have agreed
   with what the writer committed (`:status-mismatch`). A store call that committed nothing must
   have left every resource fact of the store as it was (`:unchanged`). After a commit:
   - every account's balance in every commodity of the trace must be the model's (the source's
@@ -108,8 +109,9 @@
        [{:rcpt {:one-clock rec}}]))))
 
 (defn- rcpt-diffs
-  "The receipt the commit wrote against the model's receipt r."
-  [s e r]
+  "The receipt the commit wrote against the model's receipt r (on keys `ks`, all by default)."
+  ([s e r] (rcpt-diffs s e r [:kind :src :dst :vec :actor :eff :posted]))
+  ([s e r ks]
   (let [rec (:rcpt e) x (:x r)
         ledger {:kind (get kinds (:kind rec) 4) :src (:src rec) :dst (:dst rec)
                 :vec (into {} (for [[c a] (:vec rec)] [c (coef s a)])) :actor (or (:actor rec) 0)
@@ -118,9 +120,9 @@
                :vec (into {} (for [h (:coords x)] [(:com h) (biginteger (:amt h))])) :actor (:actor x)
                :eff (:eff r) :posted (:posted r)}]
     (concat (window-diffs e)
-            (for [k [:kind :src :dst :vec :actor :eff :posted]
+            (for [k ks
                   :when (not= (get ledger k) (get model k))]
-              {:rcpt {k {:ledger (get ledger k) :model (get model k)}}}))))
+              {:rcpt {k {:ledger (get ledger k) :model (get model k)}}})))))
 
 (def ^:private acct-kinds {:source 0 :sink 1 :wallet 2})
 
@@ -186,9 +188,42 @@
                (boolean (:gaveup e)) now]
       :return-all [10 (:w e) (:to e) (:rid e) (some-> (first (filter #(= :xfer (:op %)) nested)) :xfer :eff) now])))
 
+(defn- concurrent?
+  "Another commit landed while store call c ran (after its start, before its return): its store
+  can have changed for that reason alone."
+  [evs c]
+  (some #(and (:at %) (<= (:called c) (:at %))) (take (::ix c) evs)))
+
+(defn- nested-diffs
+  "0a's per-call checks for each store call inside a dispatch-accounting event: Kontor's status
+  agreed with the writer; a call that committed nothing left the store as it was (unless another
+  commit landed while it ran); a commit's receipt is the model's receipt of that id (kind, source,
+  destination, vector, actor; and its dates, except a charge's draw, whose clock reading the
+  model shares with the debit's) and `read-view` agreed with Kontor."
+  [s evs e nested l']
+  (let [last-commit (last (filter #(= :committed (:result %)) nested))]
+    (mapcat
+     (fn [n]
+       (let [tag (fn [d] (assoc d :call (::ix n)))]
+         (map tag
+              (concat
+               (when (:status-mismatch n) [{:status-mismatch true}])
+               (when (and (not= :committed (:result n)) (not (true? (:unchanged n))) (not (concurrent? evs n)))
+                 [{:stray-write (:result n)}])
+               (when (= :committed (:result n))
+                 (concat
+                  (when-not (#{true} (:view-ok n)) [{:view-ok (:view-ok n)}])
+                  (when (:rcpt n)
+                    (if-let [r (first (filter #(= (:id (:xfer n)) (:id (:x %))) (:rcpts l')))]
+                      (rcpt-diffs s n r (if (and (= :charge (:cmd e)) (not= n last-commit))
+                                          [:kind :src :dst :vec :actor]
+                                          [:kind :src :dst :vec :actor :eff :posted]))
+                      [{:rcpt {:id (:id (:xfer n)) :model :absent}}]))))))))
+     nested)))
+
 (defn- sys-diffs
   "The model's step for event e against what its store calls recorded."
-  [s coms e nested res l l']
+  [s coms evs e nested res l l']
   (let [stores (filter #(= :xfer (:op %)) nested)
         commits (filter #(= :committed (:result %)) nested)
         last-commit (last commits)]
@@ -214,7 +249,7 @@
      (when (not= (count commits) (- (count (:rcpts l')) (count (:rcpts l))))
        [{:sys {:commits (count commits) :model (- (count (:rcpts l')) (count (:rcpts l)))}}])
      (when last-commit (bal-diffs s coms l' last-commit))
-     (mapcat window-diffs (filter :rcpt commits)))))
+     (nested-diffs s evs e nested l'))))
 
 (defn- reorder
   "A dispatch-accounting event takes effect at its last store call: replay it there, after the
@@ -238,7 +273,8 @@
   replayed on their own: the event is, and they are checked against it."
   [fx]
   (let [s (scale fx) coms (commodities fx)
-        evs (reorder (:events fx))
+        orig (vec (map-indexed (fn [i e] (assoc e ::ix i)) (:events fx)))
+        evs (reorder orig)
         nested-of (group-by :in (filter :in evs))]
     (loop [y sys/sys-init, [e & more] evs, i 0, n 0, diffs []]
       (if (nil? e)
@@ -260,7 +296,7 @@
                   o (sys/sys-step y (sys-command s e nested))
                   y' (:sys o)
                   res (nth sys-results (:res o))
-                  d (sys-diffs s coms e nested res l (:led y'))]
+                  d (sys-diffs s coms orig e nested res l (:led y'))]
               (recur y' more (inc i) (inc n)
                      (into diffs (map #(merge {:event i :op :sys :cmd (:cmd e)} %)) (concat d (inv-diffs coms (:led y'))))))
             (#{:unit :open :xfer :alloc} (:op e))

@@ -509,7 +509,12 @@
                          :admit {:disp (ident [:disp (:disp e)]) :xfer (intent-xfer (:xfer e) nil)}
                          :plan {:disp (ident [:disp (:disp e)]) :hold (ident (:hold e)) :pends (mapv pend (:pends e))}
                          :submit {:disp (ident [:disp (:disp e)]) :slot (:slot e)
-                                  :ack (cond (nil? (:threw e)) :yes (:reached e) :lost :else :none)}
+                                  :ack (cond (nil? (:threw e)) :yes
+                                               ;; Kontor's insufficient-balance refusal is a definite answer:
+                                               ;; the code marks the slot refused (submit-dispatch-command!)
+                                               (and (:reached e) (= :refused-insufficient (:threw e))) :yes
+                                               (:reached e) :lost
+                                               :else :none)}
                          :settle {:disp (ident [:disp (:disp e)])}
                          :exit {:owner (ident [:owner (:owner e)]) :call (ident [:call (:call e)])}
                          :seal {:owner (ident [:owner (:owner e)])}

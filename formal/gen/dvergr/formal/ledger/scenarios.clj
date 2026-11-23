@@ -351,6 +351,24 @@
         (kontor-governance/ungovern! conn)
         (d/close-room! room)))))
 
+(defn refused-reserve
+  "A Run's model call whose bound (5000) exceeds its wallet (1000): Kontor refuses the
+  reservation for insufficient balance, the code marks the slot refused (a definite answer, not a
+  lost acknowledgement), and the record settles with no settlement command submitted."
+  []
+  (with-registry
+    #((rt 'with-funded-run)
+      2M 1000M
+      (fn [_room _run-id]
+        (let [request (rt 'request)
+              request-fn (requiring-resolve 'dvergr.model.gateway/*request-fn*)
+              request! (requiring-resolve 'dvergr.model.gateway/request!)]
+          (with-bindings {request-fn (fn [_] {:status 200})
+                          #'resource/*dispatches* (atom [])
+                          #'resource/*dispatch-bound* 5000M}
+            (attempt (fn [] (request! request)))
+            (attempt (fn [] (resource/settle-dispatches! 0M)))))))))
+
 ;; ---------------------------------------------------------------------------
 ;; Generation
 
@@ -407,7 +425,8 @@
    ["fork-route" "formal/gen scenarios/fork-route" fork-route]
    ["hold-strand" "formal/gen scenarios/hold-strand (reservation_test helpers)" hold-strand]
    ["late-release" "formal/gen scenarios/late-release (authority_test and reservation_test helpers)" late-release]
-   ["zero-remainder" "formal/gen scenarios/zero-remainder (authority_test helpers)" zero-remainder]])
+   ["zero-remainder" "formal/gen scenarios/zero-remainder (authority_test helpers)" zero-remainder]
+   ["refused-reserve" "formal/gen scenarios/refused-reserve (reservation_test helpers)" refused-reserve]])
 
 (defn- write-all! [dir name source raw]
   (let [sks (rec/stores raw)]
