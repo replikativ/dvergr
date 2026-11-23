@@ -20,6 +20,7 @@
             [dvergr.room.store :as store]
             [dvergr.scorecard.bounds :as read-bounds]
             [dvergr.resource.ledger :as resource-ledger]
+            [dvergr.resource.seal :as wallet-seal]
             [kontor.gate :as kontor-gate]
             [kontor.resource :as resource]
             [hasch.core :as hasch]
@@ -1894,7 +1895,12 @@
 
 (extend-type DatahikeStore
   store/PResourceReadView
-  (-resource-read-view [{:keys [conn]}] (resource-ledger/read-view conn)))
+  (-resource-read-view [{:keys [conn]}] (resource-ledger/read-view conn))
+
+  store/PWalletSeal
+  (-seal-wallet! [{:keys [conn]} spec] (wallet-seal/seal! conn spec))
+  (-wallet-seal [{:keys [conn]} wallet] (wallet-seal/wallet-seal @conn wallet))
+  (-ledger-id [{:keys [conn]}] (get-in @conn [:config :store :id])))
 
 (extend-protocol store/PFactFeed
   DatahikeStore

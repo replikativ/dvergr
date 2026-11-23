@@ -154,6 +154,20 @@
   (-resource-receipt [this transfer-id]
     "Return the durable transfer receipt, or nil."))
 
+(defprotocol PWalletSeal
+  "The ledger's wallet seal (`dvergr.resource.seal`): the authority on
+   whether a closable wallet ended. Implemented by a store whose ledger
+   carries the seal predicate."
+  (-seal-wallet! [this spec]
+    "Seal `{:wallet :exit :destination}`: `{:status :committed|:duplicate
+     :seal s}`, or `{:status :absent}` when the wallet's account never came
+     to exist. Throws while the seal cannot commit (a child still open, a
+     stale sample); the caller tries again.")
+  (-wallet-seal [this wallet]
+    "The seal of wallet uuid `wallet`, or nil.")
+  (-ledger-id [this]
+    "The identity of the ledger this store holds (one close worker each)."))
+
 (defprotocol PResourceReadView
   "Optional immutable, eager resource-ledger snapshot for attribution.
    Its :accounts (by UUID, with kind/purpose/run-id/balance) and :transfers

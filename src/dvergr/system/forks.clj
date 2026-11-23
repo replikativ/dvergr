@@ -114,8 +114,9 @@
    return what a crash left. Throws when the ledger refuses it (the caller
    discards the fresh fork)."
   [ledger-room fork-id parent-world child resources]
-  (let [source (or (:account (owned-wallet parent-world))
-                   (kontor/account-ref (resource/room-wallet-id (:id ledger-room))))
+  (let [source-id (or (:wallet (owned-wallet parent-world))
+                      (resource/room-wallet-id (:id ledger-room)))
+        source (kontor/account-ref source-id)
         wid (wallet-id fork-id)
         account (kontor/account-ref wid)
         wallet {:kind :world :fork-id fork-id :world-id (v2/world-id child) :room-id (:id ledger-room)
@@ -123,7 +124,8 @@
     (resource/grant-from-ledger-room! ledger-room fork-id)
     (sdb/write-fork-row! fork-id {:wallet (assoc wallet :funding :pending)})
     (store/-open-resource-wallet! (ledger-store ledger-room)
-                                  {:id wid :purpose :world :name (str "fork " fork-id)})
+                                  {:id wid :purpose :world :name (str "fork " fork-id)
+                                   :refund-to source-id})
     (store/-transfer-resources! (ledger-store ledger-room)
                                 {:id (grant-transfer-id fork-id) :kind :grant :source source
                                  :destination account :resources resources

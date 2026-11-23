@@ -138,7 +138,9 @@
                  {:id (run-wallet-id run-id)
                   :purpose :run
                   :owner [:run/id run-id]
-                  :name (str "Run " run-id)}
+                  :name (str "Run " run-id)
+                  ;; it refunds where its grant came from
+                  :refund-to parent-wallet}
                  transfer)})))
 
 (defn consume!
@@ -589,7 +591,8 @@
                                   :effective-date (java.util.Date.) :resources {microdollars amount}}}]
     (append-dispatch! record)
     (open-dispatch-wallet! room
-                           {:id reservation :purpose :reservation :name (str "dispatch " id)})
+                           {:id reservation :purpose :reservation :name (str "dispatch " id)
+                            :refund-to wallet})
     (submit-dispatch-command! id :reserve-command payer)
     (dispatch-record id)))
 
@@ -656,7 +659,8 @@
       (when (and reserve-command (not= :refused reserve-command-state))
         ;; Wallet creation may itself have lost its acknowledgement.
         (open-dispatch-wallet! (:room payer)
-                               {:id (:wallet r) :purpose :reservation :name (str "dispatch " id)})
+                               {:id (:wallet r) :purpose :reservation :name (str "dispatch " id)
+                                :refund-to (:wallet payer)})
         (submit-dispatch-command! id :reserve-command payer))
       (when (:admission-command r)
         (submit-dispatch-command! id :admission-command admission-payer))
