@@ -2045,34 +2045,37 @@
                     room (cond (= :empty plan) :empty clone-participants? :copy :else :share-only)))
         _ (host-call-uninterruptibly (:ctx room) #(interpreters/fork-batch! (:ctx room) sci-plan token))
         _ (when *after-fork-copies* (*after-fork-copies* room))
-        [fork parent-log]
+        ;; until the child is stamped and attached, any failure drops the
+        ;; batch and, once the world fork exists, discards it: the world fork
+        ;; and the parent's log under the room lock, then the stamp (it reads
+        ;; the child's state in a host item of the child and throws when the
+        ;; child was released meanwhile) and the attach
+        forked (volatile! nil)
+        [fork parent-log child]
         (try
-          (with-room-lock room
-            (ensure-room-work-admitted! room :fork-room)
-            (preparation/assert-quiescent! room)
-            [(systems/fork! (:ctx room)
-                            (cond-> {:meta {:room-id new-id :parent-id (:id room)
-                                            :origin-slug (or (:origin-slug @(:meta room)) (:slug room))}
-                                     :journal forks/journal!
-                                     :on-discard (fn [payload]
-                                                   (when-let [r @room*] (fork-discarded! r @published? payload)))
-                                     :init-state (rctx/birth-init token birth)}
-                              (:bases fork-opts) (assoc :bases (:bases fork-opts))))
-             (log room)])
+          (let [[fork parent-log]
+                (with-room-lock room
+                  (ensure-room-work-admitted! room :fork-room)
+                  (preparation/assert-quiescent! room)
+                  (let [fork (systems/fork! (:ctx room)
+                                            (cond-> {:meta {:room-id new-id :parent-id (:id room)
+                                                            :origin-slug (or (:origin-slug @(:meta room)) (:slug room))}
+                                                     :journal forks/journal!
+                                                     :on-discard (fn [payload]
+                                                                   (when-let [r @room*] (fork-discarded! r @published? payload)))
+                                                     :init-state (rctx/birth-init token birth)}
+                                              (:bases fork-opts) (assoc :bases (:bases fork-opts))))]
+                    (vreset! forked fork)
+                    [fork (log room)]))
+                child (rctx/stamp-born! (:world fork))]
+            (interpreters/attach-batch! token child)
+            [fork parent-log child])
           (catch Throwable t
             (interpreters/drop-batch! token)
-            (throw t)))
-        ;; the stamp reads the child's state in a host item of the child (it
-        ;; throws when the child was released meanwhile): a failure here, or
-        ;; in the attach, drops the unattached batch and discards the fork
-        child (try (let [child (rctx/stamp-born! (:world fork))]
-                     (interpreters/attach-batch! token child)
-                     child)
-                   (catch Throwable t
-                     (interpreters/drop-batch! token)
-                     (try (vygg/discard! fork {})
-                          (catch Throwable cleanup-error (.addSuppressed t cleanup-error)))
-                     (throw t)))]
+            (when-let [fork @forked]
+              (try (vygg/discard! fork {})
+                   (catch Throwable cleanup-error (.addSuppressed t cleanup-error))))
+            (throw t)))]
     (try
       (let [conv-id (conversation-id room)
             origin-slug (or (:origin-slug @(:meta room)) (:slug room))

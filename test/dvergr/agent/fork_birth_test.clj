@@ -134,6 +134,22 @@
               (is (some? @born))
               (is (not= ::timeout (v2/await-complete @born 5000 ::timeout)) "the fork is discarded"))))))))
 
+(deftest probe-c-a-failure-right-after-the-world-fork-discards-it
+  ;; the parent's log, read under the room lock after the world fork, throws
+  (with-agent :birth-c-log
+    (fn [r parent-i]
+      (let [key (interpreters/key-of parent-i)
+            before (count (entries-of key))
+            born (atom nil)
+            engine-fork! dvergr.substrate.systems/fork!
+            log d/log]
+        (with-redefs [dvergr.substrate.systems/fork! (fn [& args] (let [f (apply engine-fork! args)] (reset! born (:world f)) f))
+                      d/log (fn [room] (if (and @born (identical? room r)) (throw (ex-info "injected" {})) (log room)))]
+          (is (thrown-with-msg? clojure.lang.ExceptionInfo #"injected" (d/fork-room r {:isolation :ctx}))))
+        (is (= before (count (entries-of key))) "the batch is dropped")
+        (is (some? @born))
+        (is (not= ::timeout (v2/await-complete @born 5000 ::timeout)) "the fork is discarded")))))
+
 (deftest probe-c-a-construction-failure-after-attach-releases-the-batch-with-the-child
   (with-agent :birth-c-construct
     (fn [r parent-i]
