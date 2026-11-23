@@ -15,7 +15,7 @@
    :view-ok nil,
    :bal {0 {}, 1 {}},
    :kind :source,
-   :at 1795417665827}
+   :at 1795464201107}
   {:via :conn,
    :op :install,
    :account 1,
@@ -24,7 +24,7 @@
    :view-ok nil,
    :bal {0 {}, 1 {}},
    :kind :sink,
-   :at 1795417665827}
+   :at 1795464201107}
   {:unit 0,
    :via :conn,
    :name "Micro US dollars",
@@ -34,7 +34,7 @@
    :result :committed,
    :view-ok true,
    :bal {0 {}, 1 {}},
-   :at 1795417665892,
+   :at 1795464201163,
    :def 0,
    :installed {:name "Micro US dollars", :precision 0, :def 0}}
   {:acct {:id 3, :purpose :room, :owner 2, :name 1, :kind :wallet},
@@ -45,7 +45,7 @@
    :result :committed,
    :view-ok true,
    :bal {0 {}, 1 {}, 3 {}},
-   :at 1795417665920}
+   :at 1795464201194}
   {:unit 1,
    :via :store,
    :name "model-dispatch",
@@ -56,8 +56,8 @@
    :result :committed,
    :view-ok true,
    :bal {0 {}, 1 {}, 3 {}},
-   :at 1795417665990,
-   :called 1795417665989,
+   :at 1795464201273,
+   :called 1795464201271,
    :def 1,
    :installed {:name "model-dispatch", :precision 0, :def 1}}
   {:via :store,
@@ -68,16 +68,16 @@
     :dst 3,
     :vec [[0 100.25M] [1 4M]],
     :actor nil,
-    :eff 1795417666024,
-    :posted 1795417666024},
+    :eff 1795464201304,
+    :posted 1795464201304},
    :route :resource,
    :op :xfer,
    :tx 5,
    :result :committed,
    :view-ok true,
    :bal {0 {0 -100.25M, 1 -4M}, 1 {}, 3 {0 100.25M, 1 4M}},
-   :at 1795417666041,
-   :called 1795417666023,
+   :at 1795464201318,
+   :called 1795464201303,
    :xfer
    {:id 4,
     :kind :mint,
@@ -94,8 +94,8 @@
    :result :committed,
    :view-ok true,
    :bal {0 {0 -100.25M, 1 -4M}, 1 {}, 3 {0 100.25M, 1 4M}, 5 {}},
-   :at 1795417666098,
-   :called 1795417666097}
+   :at 1795464201413,
+   :called 1795464201411}
   {:via :store,
    :rcpt
    {:id 6,
@@ -104,8 +104,8 @@
     :dst 5,
     :vec [[0 10.5M] [1 1M]],
     :actor nil,
-    :eff 1795417666121,
-    :posted 1795417666121},
+    :eff 1795464201447,
+    :posted 1795464201447},
    :route :resource,
    :op :xfer,
    :tx 7,
@@ -116,8 +116,8 @@
     1 {},
     3 {0 89.75M, 1 3M},
     5 {0 10.5M, 1 1M}},
-   :at 1795417666123,
-   :called 1795417666120,
+   :at 1795464201448,
+   :called 1795464201446,
    :xfer
    {:id 6,
     :kind :grant,
@@ -129,7 +129,7 @@
    :route :resource,
    :op :xfer,
    :result :refused-insufficient,
-   :called 1795417666183,
+   :called 1795464201539,
    :unchanged true,
    :xfer
    {:id 7,
@@ -142,7 +142,7 @@
    :route :resource,
    :op :xfer,
    :result :refused-shape,
-   :called 1795417666196,
+   :called 1795464201558,
    :unchanged true,
    :xfer
    {:id 8, :kind :grant, :src 3, :dst 5, :vec [[0 0M]], :actor nil}}
@@ -150,7 +150,7 @@
    :route :resource,
    :op :xfer,
    :result :refused-shape,
-   :called 1795417666198,
+   :called 1795464201562,
    :unchanged true,
    :xfer
    {:id 9, :kind :grant, :src 3, :dst 5, :vec [[0 -1M]], :actor nil}}
@@ -158,14 +158,14 @@
    :route :resource,
    :op :xfer,
    :result :refused-shape,
-   :called 1795417666200,
+   :called 1795464201564,
    :unchanged true,
    :xfer {:id 10, :kind :grant, :src 3, :dst 5, :vec [], :actor nil}}
   {:via :store,
    :route :resource,
    :op :xfer,
    :result :refused-shape,
-   :called 1795417666202,
+   :called 1795464201566,
    :unchanged true,
    :xfer
    {:id 11,
@@ -178,7 +178,7 @@
    :route :resource,
    :op :xfer,
    :result :refused-shape,
-   :called 1795417666204,
+   :called 1795464201568,
    :unchanged true,
    :xfer
    {:id 12, :kind :grant, :src 5, :dst 5, :vec [[0 1M]], :actor nil}}
@@ -186,7 +186,7 @@
    :route :resource,
    :op :xfer,
    :result :refused-shape,
-   :called 1795417666206,
+   :called 1795464201570,
    :unchanged true,
    :xfer
    {:id 13, :kind :bogus, :src 5, :dst 3, :vec [[0 1M]], :actor nil}}
@@ -194,7 +194,7 @@
    :route :resource,
    :op :xfer,
    :result :refused-route,
-   :called 1795417666208,
+   :called 1795464201573,
    :unchanged true,
    :xfer
    {:id 14, :kind :mint, :src 5, :dst 3, :vec [[0 1M]], :actor nil}}
@@ -202,7 +202,7 @@
    :route :resource,
    :op :xfer,
    :result :refused-route,
-   :called 1795417666220,
+   :called 1795464201602,
    :unchanged true,
    :xfer
    {:id 15, :kind :grant, :src 5, :dst 16, :vec [[0 1M]], :actor nil}}
@@ -210,7 +210,7 @@
    :route :resource,
    :op :xfer,
    :result :refused-route,
-   :called 1795417666231,
+   :called 1795464201617,
    :unchanged true,
    :xfer
    {:id 17, :kind :consume, :src 5, :dst 3, :vec [[0 1M]], :actor nil}}
@@ -218,7 +218,7 @@
    :route :resource,
    :op :xfer,
    :result :refused-insufficient,
-   :called 1795417666241,
+   :called 1795464201630,
    :unchanged true,
    :xfer
    {:id 18, :kind :grant, :src 5, :dst 3, :vec [[2 1M]], :actor nil}}
@@ -226,7 +226,7 @@
    :route :resource,
    :op :xfer,
    :result :refused-unknown,
-   :called 1795417666255,
+   :called 1795464201662,
    :unchanged true,
    :xfer
    {:id 19, :kind :mint, :src 0, :dst 5, :vec [[2 1M]], :actor nil}}
@@ -238,8 +238,8 @@
     :dst 1,
     :vec [[0 0.125M]],
     :actor nil,
-    :eff 1795417666272,
-    :posted 1795417666272},
+    :eff 1795464201693,
+    :posted 1795464201693},
    :route :resource,
    :op :xfer,
    :tx 8,
@@ -250,8 +250,8 @@
     1 {0 0.125M},
     3 {0 89.75M, 1 3M},
     5 {0 10.375M, 1 1M}},
-   :at 1795417666274,
-   :called 1795417666271,
+   :at 1795464201695,
+   :called 1795464201692,
    :xfer
    {:id 20,
     :kind :consume,
@@ -267,8 +267,8 @@
     :dst 3,
     :vec [[0 10.375M] [1 1M]],
     :actor nil,
-    :eff 1795417666369,
-    :posted 1795417666369},
+    :eff 1795464201784,
+    :posted 1795464201784},
    :route :resource,
    :op :xfer,
    :tx 9,
@@ -276,8 +276,8 @@
    :view-ok true,
    :bal
    {0 {0 -100.25M, 1 -4M}, 1 {0 0.125M}, 3 {0 100.125M, 1 4M}, 5 {}},
-   :at 1795417666370,
-   :called 1795417666368,
+   :at 1795464201786,
+   :called 1795464201783,
    :xfer
    {:id 21,
     :kind :return,

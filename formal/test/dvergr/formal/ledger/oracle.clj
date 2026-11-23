@@ -217,20 +217,19 @@
      (mapcat window-diffs (filter :rcpt commits)))))
 
 (defn- reorder
-  "Writes another caller made while a dispatch-accounting event ran (between its start and its
-  last store call) happened before the event's final effect: replay them first."
+  "A dispatch-accounting event takes effect at its last store call: replay it there, after the
+  writes other callers (or concurrent events) made while it ran."
   [evs]
   (let [v (vec evs)
-        last-in (reduce (fn [m [i e]] (if (:in e) (assoc m (:in e) i) m)) {} (map-indexed vector v))]
-    (loop [i 0 out []]
-      (if (>= i (count v))
-        out
-        (let [e (v i) j (when (= :sys (:op e)) (last-in (:n e)))]
-          (if j
-            (let [span (subvec v (inc i) (inc j))
-                  own? #(or (:in %) (= :sys (:op %)))]
-              (recur (inc j) (-> out (into (remove own? span)) (conj e) (into (filter own? span)))))
-            (recur (inc i) (conj out e))))))))
+        last-in (reduce (fn [m [i e]] (if (:in e) (assoc m (:in e) i) m)) {} (map-indexed vector v))
+        moved (set (keep (fn [e] (when (and (= :sys (:op e)) (last-in (:n e))) (:n e))) v))
+        sys-of (into {} (keep (fn [e] (when (= :sys (:op e)) [(:n e) e]))) v)]
+    (vec (mapcat (fn [[i e]]
+                   (cond
+                     (and (= :sys (:op e)) (moved (:n e))) []
+                     (and (:in e) (= i (last-in (:in e)))) [e (sys-of (:in e))]
+                     :else [e]))
+                 (map-indexed vector v)))))
 
 (defn replay
   "Replay fixture `fx` through the caller layer's step (0a's ledger inside it); returns

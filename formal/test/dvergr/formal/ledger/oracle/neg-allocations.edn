@@ -15,7 +15,7 @@
    :view-ok nil,
    :bal {0 {}, 1 {}},
    :kind :source,
-   :at 1795417668975}
+   :at 1795464204642}
   {:via :conn,
    :op :install,
    :account 1,
@@ -24,7 +24,7 @@
    :view-ok nil,
    :bal {0 {}, 1 {}},
    :kind :sink,
-   :at 1795417668975}
+   :at 1795464204642}
   {:unit 0,
    :via :conn,
    :name "Micro US dollars",
@@ -34,7 +34,7 @@
    :result :committed,
    :view-ok true,
    :bal {0 {}, 1 {}},
-   :at 1795417669018,
+   :at 1795464204712,
    :def 0,
    :installed {:name "Micro US dollars", :precision 0, :def 0}}
   {:acct {:id 3, :purpose :room, :owner 2, :name 1, :kind :wallet},
@@ -45,7 +45,7 @@
    :result :committed,
    :view-ok true,
    :bal {0 {}, 1 {}, 3 {}},
-   :at 1795417669039}
+   :at 1795464204737}
   {:unit 1,
    :via :store,
    :name "model-dispatch",
@@ -56,8 +56,8 @@
    :result :committed,
    :view-ok true,
    :bal {0 {}, 1 {}, 3 {}},
-   :at 1795417669095,
-   :called 1795417669095,
+   :at 1795464204800,
+   :called 1795464204799,
    :def 1,
    :installed {:name "model-dispatch", :precision 0, :def 1}}
   {:via :store,
@@ -68,16 +68,16 @@
     :dst 3,
     :vec [[0 20M] [1 2M]],
     :actor nil,
-    :eff 1795417669113,
-    :posted 1795417669113},
+    :eff 1795464204829,
+    :posted 1795464204829},
    :route :resource,
    :op :xfer,
    :tx 5,
    :result :committed,
    :view-ok true,
    :bal {0 {0 -20M, 1 -2M}, 1 {}, 3 {0 20M, 1 2M}},
-   :at 1795417669125,
-   :called 1795417669112,
+   :at 1795464204845,
+   :called 1795464204828,
    :xfer
    {:id 4,
     :kind :mint,
@@ -101,16 +101,16 @@
     :dst 5,
     :vec [[0 5M] [1 1M]],
     :actor nil,
-    :eff 1795417669207,
-    :posted 1795417669207},
+    :eff 1795464204939,
+    :posted 1795464204939},
    :route :resource,
    :op :alloc,
    :tx 12,
    :result :committed,
    :view-ok true,
    :bal {0 {0 -20M, 1 -2M}, 1 {}, 3 {0 15M, 1 1M}, 5 {0 5M, 1 1M}},
-   :at 1795417669273,
-   :called 1795417669269,
+   :at 1795464205031,
+   :called 1795464205027,
    :xfer
    {:id 11,
     :kind :grant,
@@ -118,12 +118,12 @@
     :dst 5,
     :vec [[0 5M] [1 1M]],
     :actor nil,
-    :eff 1795417669207}}
+    :eff 1795464204939}}
   {:via :store,
    :route :resource,
    :op :alloc,
    :result :duplicate,
-   :called 1795417669344,
+   :called 1795464205140,
    :unchanged true,
    :xfer
    {:id 11,
@@ -132,13 +132,13 @@
     :dst 5,
     :vec [[0 5M] [1 1M]],
     :actor nil,
-    :eff 1795417669207},
+    :eff 1795464204939},
    :wallet {:id 5, :purpose :run, :owner 5, :name 2}}
   {:via :store,
    :route :resource,
    :op :alloc,
    :result :conflict,
-   :called 1795417669347,
+   :called 1795464205143,
    :unchanged true,
    :xfer
    {:id 11,
@@ -147,13 +147,13 @@
     :dst 5,
     :vec [[0 6M] [1 1M]],
     :actor nil,
-    :eff 1795417669207},
+    :eff 1795464204939},
    :wallet {:id 5, :purpose :run, :owner 5, :name 2}}
   {:via :store,
    :route :resource,
    :op :alloc,
    :result :duplicate,
-   :called 1795417669349,
+   :called 1795464205146,
    :unchanged true,
    :xfer
    {:id 11,
@@ -162,13 +162,13 @@
     :dst 5,
     :vec [[0 5M] [1 1M]],
     :actor nil,
-    :eff 1795417669207},
+    :eff 1795464204939},
    :wallet {:id 5, :purpose :run, :owner 5, :name 2}}
   {:via :store,
    :route :resource,
    :op :alloc,
    :result :refused-route,
-   :called 1795417669350,
+   :called 1795464205147,
    :unchanged true,
    :xfer
    {:id 11,
@@ -177,13 +177,13 @@
     :dst 5,
     :vec [[0 5M] [1 1M]],
     :actor nil,
-    :eff 1795417669207},
+    :eff 1795464204939},
    :wallet {:id 12, :purpose :run, :owner 5, :name 2}}
   {:via :store,
    :route :resource,
    :op :alloc,
    :result :conflict,
-   :called 1795417669350,
+   :called 1795464205148,
    :unchanged true,
    :xfer
    {:id 11,
@@ -192,13 +192,13 @@
     :dst 5,
     :vec [[0 5M] [1 1M]],
     :actor nil,
-    :eff 1795417669207},
+    :eff 1795464204939},
    :wallet {:id 5, :purpose :world, :owner 5, :name 2}}
   {:via :store,
    :route :resource,
    :op :alloc,
    :result :conflict,
-   :called 1795417669351,
+   :called 1795464205149,
    :unchanged true,
    :xfer
    {:id 11,
@@ -207,14 +207,14 @@
     :dst 5,
     :vec [[0 5M] [1 1M]],
     :actor nil,
-    :eff 1795417669207},
+    :eff 1795464204939},
    :wallet {:id 5, :purpose :run, :owner 6, :name 2}}
   {:op :env, :env [:ends 6]}
   {:via :store,
    :route :resource,
    :op :alloc,
    :result :refused-terminal,
-   :called 1795417669373,
+   :called 1795464205177,
    :unchanged true,
    :xfer
    {:id 13,
@@ -223,13 +223,13 @@
     :dst 6,
     :vec [[0 1M]],
     :actor nil,
-    :eff 1795417669216},
+    :eff 1795464204955},
    :wallet {:id 6, :purpose :run, :owner 6, :name 3}}
   {:via :store,
    :route :resource,
    :op :alloc,
    :result :refused-insufficient,
-   :called 1795417669391,
+   :called 1795464205197,
    :unchanged true,
    :xfer
    {:id 14,
@@ -238,7 +238,7 @@
     :dst 7,
     :vec [[0 100M]],
     :actor nil,
-    :eff 1795417669226},
+    :eff 1795464204969},
    :wallet {:id 7, :purpose :run, :owner 7, :name 4}}
   {:acct {:id 8, :purpose :run, :owner 8, :name 5, :kind :wallet},
    :wallet {:id 8, :purpose :run, :owner 8, :name 5},
@@ -250,13 +250,13 @@
    :view-ok true,
    :bal
    {0 {0 -20M, 1 -2M}, 1 {}, 3 {0 15M, 1 1M}, 5 {0 5M, 1 1M}, 8 {}},
-   :at 1795417669403,
-   :called 1795417669402}
+   :at 1795464205211,
+   :called 1795464205209}
   {:via :store,
    :route :resource,
    :op :alloc,
    :result :refused-exists,
-   :called 1795417669435,
+   :called 1795464205247,
    :unchanged true,
    :xfer
    {:id 15,
@@ -265,7 +265,7 @@
     :dst 8,
     :vec [[0 1M]],
     :actor nil,
-    :eff 1795417669236},
+    :eff 1795464204982},
    :wallet {:id 8, :purpose :run, :owner 8, :name 6}}
   {:acct {:id 9, :purpose :run, :owner 9, :name 7, :kind :wallet},
    :wallet {:id 9, :purpose :run, :owner 9, :name 7},
@@ -282,8 +282,8 @@
     5 {0 5M, 1 1M},
     8 {},
     9 {}},
-   :at 1795417669461,
-   :called 1795417669460}
+   :at 1795464205281,
+   :called 1795464205280}
   {:wallet {:id 9, :purpose :run, :owner 9, :name 7},
    :via :store,
    :rcpt
@@ -293,8 +293,8 @@
     :dst 9,
     :vec [[0 1M]],
     :actor nil,
-    :eff 1795417669247,
-    :posted 1795417669247},
+    :eff 1795464204996,
+    :posted 1795464204996},
    :route :resource,
    :op :alloc,
    :tx 16,
@@ -307,8 +307,8 @@
     5 {0 5M, 1 1M},
     8 {},
     9 {0 1M}},
-   :at 1795417669493,
-   :called 1795417669491,
+   :at 1795464205322,
+   :called 1795464205319,
    :xfer
    {:id 16,
     :kind :grant,
@@ -316,12 +316,12 @@
     :dst 9,
     :vec [[0 1M]],
     :actor nil,
-    :eff 1795417669247}}
+    :eff 1795464204996}}
   {:via :store,
    :route :resource,
    :op :alloc,
    :result :refused-shape,
-   :called 1795417669588,
+   :called 1795464205440,
    :unchanged true,
    :xfer
    {:id 17, :kind :grant, :src 3, :dst 10, :vec [[0 1M]], :actor nil},
@@ -330,7 +330,7 @@
    :route :resource,
    :op :alloc,
    :result :refused-run,
-   :called 1795417669590,
+   :called 1795464205442,
    :unchanged true,
    :xfer
    {:id 18,
@@ -339,5 +339,5 @@
     :dst 19,
     :vec [[0 1M]],
     :actor nil,
-    :eff 1795417669590},
+    :eff 1795464205442},
    :wallet {:id 19, :purpose :run, :owner 2, :name 9}}]}

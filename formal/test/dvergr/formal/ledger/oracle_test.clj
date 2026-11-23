@@ -8,7 +8,7 @@
 
 (deftest fixtures-replay
   (let [fs (o/fixtures dir)]
-    (is (= 18 (count fs)) "every committed fixture is replayed")
+    (is (= 31 (count fs)) "every committed fixture is replayed")
     (doseq [f fs
             :let [fx (o/read-fixture f) r (o/replay fx)]]
       (testing (.getName f)
@@ -97,3 +97,34 @@
         i (first-index fx #(and (= :unit (:op %)) (= :store (:via %)) (= :committed (:result %))))]
     (testing "the unit definition the commit left"
       (is (seq (:diffs (o/replay (update-in fx [:events i :installed :def] inc))))))))
+
+;; ---------------------------------------------------------------------------
+;; Stage 0b: the dispatch-accounting fixtures and the two findings
+
+(defn- sys-events [n] (filter #(= :sys (:op %)) (:events (fixture n))))
+
+(defn- final-bal
+  "Each account's balance after the fixture's last commit (the store's own record)."
+  [n]
+  (:bal (last (filter :bal (:events (fixture n))))))
+
+(deftest stage0b-cases-recorded
+  (let [evs (for [f (o/fixtures dir), e (:events (o/read-fixture f)) :when (= :sys (:op e))] e)
+        cmds (set (map :cmd evs))]
+    (testing "every caller-layer step occurs in some fixture"
+      (is (= #{:call :reserve :admit :plan :submit :settle :exit :seal :charge :return-all} cmds)))
+    (testing "a submission acknowledged, lost after the store, and failing before it"
+      (is (= #{:yes :lost :none} (set (keep :ack evs))))))
+  (testing "hold-strand: after the Run's return its hold still holds what the charge did not draw"
+    (let [sys (sys-events "hold-strand")
+          hold (:hold (first (filter #(= :plan (:cmd %)) sys)))]
+      (is (some #(= :return-all (:cmd %)) sys))
+      (is (pos? (get-in (final-bal "hold-strand") [hold 0] 0M)))))
+  (testing "late-release: a release lands in the fork wallet after the fork's return ran"
+    (let [evs (:events (fixture "late-release"))
+          ret (first (keep-indexed (fn [i e] (when (and (= :sys (:op e)) (= :return-all (:cmd e))) [i (:w e)])) evs))
+          [i w] ret]
+      (is ret)
+      (is (some #(and (= :committed (:result %)) (= w (get-in % [:xfer :dst])) (= :return (get-in % [:xfer :kind])))
+                (drop (inc i) evs)))
+      (is (pos? (get-in (final-bal "late-release") [w 0] 0M))))))
