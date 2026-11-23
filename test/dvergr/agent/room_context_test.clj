@@ -256,8 +256,12 @@
       (let [working (rc/ensure-ctx! parent :var {:budget-dollars 1.0})]
         (let [child-ctx (rctx/fork-world! parent-ctx)
               _ (reset! child-ctx* child-ctx)
-              ;; the fork step `:ctx` fork construction runs (port step 6d)
-              _ (rc/fork-interpreters! parent child-ctx)
+              ;; the working context's heap copied for the child, as a
+              ;; managed fork's birth does (`ctx-fork-room!`), here for a
+              ;; world the test forked itself
+              _ (let [t (rctx/world-token child-ctx)]
+                  (v2/host-call! parent-ctx #(interpreters/fork-batch! parent-ctx (rc/fork-plan parent :copy) t))
+                  (interpreters/attach-batch! t child-ctx))
               child (d/make-room {:id :rc-db-child
                                   :ctx child-ctx
                                   :store (store-dh/make child-conn)})]

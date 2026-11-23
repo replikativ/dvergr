@@ -18,7 +18,6 @@
    - Dedup is by message `:id` through a synchronized set, so a trigger already
      present in the seed and its live admission cannot appear twice."
   (:require [dvergr.sandbox.interpreters :as interpreters]
-            [dvergr.runtime.ctx :as rctx]
             [org.replikativ.spindel.v2.core :as v2]
             [dvergr.actors :as actors]
             [sci.core :as sci]
@@ -44,7 +43,8 @@
 (defn working-context?
   "Whether `agent-id` has an SCI working context in `room`: an SCI
    participant, which a `:ctx` fork projects (`fork-ctx!`) into the
-   interpreter `fork-interpreters!` forked for it."
+   interpreter forked for it at the fork's birth (`fork-plan`, copied by
+   `discourse/ctx-fork-room!`)."
   [room agent-id]
   (contains? @room-agent-ctxs [(:id room) agent-id]))
 
@@ -69,20 +69,6 @@
                       [key rev]))
                [])
        :shares (interpreters/share-plan w)})))
-
-(defn fork-interpreters!
-  "The fork step for a child world that already exists (tests and direct
-   callers; `ctx-fork-room!` copies in a parent item before the fork): copy
-   `parent-room`'s working-context heaps for `child-world` (stamped by
-   dvergr). D9: the copy follows the world fork, so parent slices between
-   the two are in the child's world but not its heap."
-  [parent-room child-world]
-  (let [t (or (rctx/world-token child-world)
-              (throw (ex-info "The child world needs a dvergr token" {:type ::unstamped-child})))]
-    (v2/host-call! (:ctx parent-room)
-                   #(interpreters/fork-batch! (:ctx parent-room) (fork-plan parent-room :copy) t))
-    (interpreters/attach-batch! t child-world)
-    child-world))
 
 (defn room-system-id
   "The system-db room UUID for `room`, or — for a FORK — its nearest provisioned
@@ -645,8 +631,8 @@
                                 {:type ::incomplete-projection :room-id (:id child-room)
                                  :agent-id agent-id})))
               (:chat-ctx entry))
-            ;; the child world's own interpreter (`fork-interpreters!` at
-            ;; `:ctx` fork construction)
+            ;; the child world's own interpreter (copied at the `:ctx`
+            ;; fork's birth, `discourse/ctx-fork-room!`)
             (when (chat-ctx/sci-context-in chat-ctx (:ctx child-room))
               (let [room-uuid (binding [v2/*world* (:ctx child-room)]
                                 (room-system-id child-room))

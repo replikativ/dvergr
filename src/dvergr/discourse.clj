@@ -1966,7 +1966,7 @@
    factory. In a `:ctx` fork (`sci?`) a participant with an SCI working
    context gets its working context projected into the child first
    (`room-context/fork-ctx!`), onto the interpreter forked for it at the
-   fork's construction (`room-context/fork-interpreters!`)."
+   fork's birth (`ctx-fork-room!`)."
   [parent child sci?]
   (let [working? (when sci? (requiring-resolve 'dvergr.agent.room-context/working-context?))
         fork-ctx! (when sci? (requiring-resolve 'dvergr.agent.room-context/fork-ctx!))]
