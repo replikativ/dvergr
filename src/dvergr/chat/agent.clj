@@ -342,28 +342,18 @@
           ;; recorded and counted, not charged again.
           _ (chat-ctx/mark-usage-incomplete! chat-ctx usage)
           settled? (boolean (:usage-settled response))
-          ;; cached input (inside :input-tokens, as Codex and Claude Code
-          ;; report it) is billed at its own rate, apart
-          cache-read (long (or (:cache-read-tokens usage) 0))
-          cache-write (long (or (:cache-creation-tokens usage) (:cache-write-tokens usage) 0))
-          ;; the part of the writes kept an hour, at its own rate
-          hour (min cache-write (long (or (:cache-write-1h-tokens usage) 0)))
-          _ (when (pos? cache-read)
-              (chat-ctx/account-tokens! chat-ctx :cache-read-tokens cache-read {:model model :prompt-tokens (:input-tokens usage) :settled? settled?}))
-          _ (when (pos? (- cache-write hour))
-              (chat-ctx/account-tokens! chat-ctx :cache-creation-tokens (- cache-write hour) {:model model :prompt-tokens (:input-tokens usage) :settled? settled?}))
-          _ (when (pos? hour)
-              (chat-ctx/account-tokens! chat-ctx :cache-write-1h-tokens hour {:model model :prompt-tokens (:input-tokens usage) :settled? settled?}))
-          input-result (when (:input-tokens usage)
-                         (chat-ctx/account-tokens! chat-ctx
-                                                   :input-tokens
-                                                   (max 0 (- (long (:input-tokens usage)) cache-read cache-write))
-                                                   {:model model :prompt-tokens (:input-tokens usage) :settled? settled?}))
-          output-result (when (:output-tokens usage)
-                          (chat-ctx/account-tokens! chat-ctx
-                                                    :output-tokens
-                                                    (:output-tokens usage)
-                                                    {:model model :prompt-tokens (:input-tokens usage) :settled? settled?}))
+          ;; the answer's one price (`dvergr.model.pricing`): carried from its
+          ;; settlement, else priced once here; cached input (inside
+          ;; :input-tokens) and the writes kept an hour at their own rates; an
+          ;; unpriced model's usage is recorded without a price
+          priced (or (:priced response)
+                     ((requiring-resolve 'dvergr.model.pricing/priced-usage) model usage))
+          results (chat-ctx/account-priced-usage!
+                   chat-ctx model priced
+                   {:settled? settled? :prompt-tokens (:input-tokens usage)
+                    :parts (cond-> [] (:input-tokens usage) (conj :input) (:output-tokens usage) (conj :output))})
+          input-result (:input results)
+          output-result (:output results)
 
           ;; Inject threshold warnings as system messages
           _ (doseq [result [input-result output-result]

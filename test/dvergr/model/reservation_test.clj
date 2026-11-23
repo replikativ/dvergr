@@ -606,6 +606,7 @@
             #(let [response (chat/chat [{:role "user" :content "hello"}] {:model model :max-tokens 100})]
                (is (= "hi" (:content response)))
                (is (true? (:usage-settled response)) "the answer says its settlement paid it")
+               (is (true? (:priced? (:priced response))) "and carries its one price")
                (is (< @seen 10000000M) "the bound was reserved before the dispatch left")
                (is (= (- 10000000M (bigdec (+ (* 100 input) (* 10 output))))
                       (left room run-id))

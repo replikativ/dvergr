@@ -45,27 +45,32 @@
       (cond-> {:text  (or (:content result) "")
                :usage (:usage result)
                :model (or (:model result) model)}
+        (:priced result) (assoc :priced (:priced result))
         (:usage-settled result) (assoc :usage-settled true)))
     (catch Exception e
       {:error (.getMessage e)})))
 
 (defn- account-llm-call! [chat-ctx result]
   (when (and chat-ctx (:usage result) (not (:error result)))
-    (let [{:keys [input-tokens output-tokens input output]} (:usage result)
-          opts {:model (:model result) :settled? (boolean (:usage-settled result))}
-          in  (or input-tokens input 0)
-          out (or output-tokens output 0)]
-      (when (pos? in)
-        (chat-ctx/account-tokens! chat-ctx :input-tokens in opts))
-      (when (pos? out)
-        (chat-ctx/account-tokens! chat-ctx :output-tokens out opts)))))
+    (let [{:keys [input-tokens output-tokens input output] :as usage} (:usage result)
+          usage (cond-> usage
+                  (and (nil? input-tokens) input) (assoc :input-tokens input)
+                  (and (nil? output-tokens) output) (assoc :output-tokens output))
+          model (:model result)
+          ;; its one price: carried from its settlement, else priced once
+          ;; here (cached input apart, the band of the whole request)
+          priced (or (:priced result)
+                     ((requiring-resolve 'dvergr.model.pricing/priced-usage) model usage))]
+      (chat-ctx/account-priced-usage! chat-ctx model priced
+                                      {:settled? (boolean (:usage-settled result))
+                                       :prompt-tokens (:input-tokens usage)}))))
 
 (defn account-response!
   "Charge a model response (its :usage, as model.chat returns it) to
    `chat-ctx`: the accounting every sandbox model call shares. A response its
    settlement paid (`:usage-settled`) is recorded, not charged again."
   [chat-ctx response]
-  (account-llm-call! chat-ctx (select-keys response [:usage :model :usage-settled])))
+  (account-llm-call! chat-ctx (select-keys response [:usage :model :usage-settled :priced])))
 
 (tools/register!
  {:name        "llm_call"

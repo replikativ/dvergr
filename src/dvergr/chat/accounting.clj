@@ -189,20 +189,23 @@
 
    Args:
      status      - Budget status map
-     by-resource - Map of resource-type -> microdollars used
+     by-cost     - Map of resource-type -> microdollars used
+     by-units    - Map of resource-type -> natural units (tokens), optional
 
    Returns: Formatted string"
-  [{:keys [total used remaining pct-used] :as status} by-resource]
+  ([status by-cost] (format-detailed-budget status by-cost nil))
+  ([{:keys [total used remaining pct-used] :as status} by-cost by-units]
   (let [fmt-dollars (fn [micros]
                       (format "$%.6f" (/ micros (double MICRODOLLARS-PER-DOLLAR))))
-        resource-lines (->> by-resource
+        resource-lines (->> by-cost
                             (sort-by val >)
                             (take 5)
                             (map (fn [[k v]]
-                                   (str "  " (name k) ": " (fmt-dollars v)))))]
+                                   (str "  " (name k) ": " (fmt-dollars v)
+                                        (when-let [n (get by-units k)] (str " (" n ")"))))))]
     (str (format-budget status)
          (when (seq resource-lines)
-           (str "\n\nTop Resources:\n" (str/join "\n" resource-lines))))))
+           (str "\n\nTop Resources:\n" (str/join "\n" resource-lines)))))))
 
 ;; ============================================================================
 ;; Cost Estimation (Pre-execution)
@@ -268,8 +271,14 @@
 
    Returns:
      {:ledger-id uuid :cost-microdollars N}"
-  [conn chat-id resource-type amount & {:keys [model provider tool metadata prompt-tokens]}]
-  (let [cost (calculate-cost resource-type amount {:model model :prompt-tokens prompt-tokens})
+  [conn chat-id resource-type amount & {:keys [model provider tool metadata prompt-tokens] :as opts}]
+  ;; `:cost`, a price the usage already has (nil: unpriced, recorded at 0
+  ;; and said so in its metadata); else priced here
+  (let [unpriced? (and (contains? opts :cost) (nil? (:cost opts)))
+        cost (if (contains? opts :cost)
+               (or (:cost opts) 0)
+               (calculate-cost resource-type amount {:model model :prompt-tokens prompt-tokens}))
+        metadata (cond-> metadata unpriced? (assoc :unpriced true))
         ledger-id (random-uuid)
         prior-used (or (d/q '[:find ?u .
                               :in $ ?cid

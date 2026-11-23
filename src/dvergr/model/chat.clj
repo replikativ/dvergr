@@ -394,10 +394,12 @@
               ;; that ended without it, or an unpriced answer, forfeits its
               ;; reservation, which then stands for its cost, so no usage is
               ;; left for the caller to charge
-              cost (when-let [usage (and (:usage-final? response) (:usage response))]
-                     (let [{:keys [microdollars priced?]}
-                           ((requiring-resolve 'dvergr.agent.spend/of-usage) model-id usage)]
-                       (when priced? microdollars)))]
+              ;; the answer's one price, carried on it (`:priced`) so no
+              ;; consumer prices the same usage again
+              priced (when-let [usage (and (:usage-final? response) (:usage response))]
+                       ((requiring-resolve 'dvergr.model.pricing/priced-usage) model-id usage))
+              response (cond-> response priced (assoc :priced priced))
+              cost (when (:priced? priced) (:microdollars priced))]
           (resource/settle-dispatches! cost)
           (cond
             (and reserved? (nil? cost)) (assoc response

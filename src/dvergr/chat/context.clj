@@ -160,9 +160,14 @@
      {:cost-microdollars N :threshold-crossed? bool :threshold-level kw}"
   [chat-ctx resource-type amount & {:keys [model provider tool settled?] :as opts}]
   ;; `opts` may carry :prompt-tokens, for the pricing band (`acct/calculate-cost`);
+  ;; `:cost`, the price the usage already has (`dvergr.model.pricing`, nil when
+  ;; its model is unpriced: then nothing is priced or charged for it, and the
+  ;; budget says it holds unpriced usage);
   ;; `:settled?` when the answer's settlement already paid it on the ledger
   ;; (`:usage-settled`): recorded and counted, not charged again
-  (let [cost (acct/calculate-cost resource-type amount opts)
+  (let [given? (contains? opts :cost)
+        unpriced? (and given? (nil? (:cost opts)))
+        cost (if given? (or (:cost opts) 0) (acct/calculate-cost resource-type amount opts))
         ;; Atomic threshold detection: the crossed threshold is computed INSIDE
         ;; the swap (pure) and read back from the resulting state — never via a
         ;; side-effected outer atom, since swap!'s fn may retry under contention
@@ -177,11 +182,13 @@
                        new-crossed (if threshold
                                      (conj (or crossed-thresholds #{}) (:pct threshold))
                                      crossed-thresholds)]
-                   (assoc budget :total total
-                          :used new-used
-                          :by-type (update by-type resource-type (fnil + 0) amount)
-                          :crossed-thresholds new-crossed
-                          ::just-crossed threshold))))
+                   (cond-> (assoc budget :total total
+                                  :used new-used
+                                  :by-type (update by-type resource-type (fnil + 0) amount)
+                                  :cost-by-type (update (:cost-by-type budget) resource-type (fnil + 0) cost)
+                                  :crossed-thresholds new-crossed
+                                  ::just-crossed threshold)
+                     unpriced? (assoc :unpriced? true)))))
         threshold-info (::just-crossed new-state)
         ;; model spend on the one ledger: a Run with a microdollar wallet pays
         ;; from it, and has no more budget when it is empty
@@ -199,15 +206,34 @@
     ;; ledger dimensions (e.g. the kontor commodity/settlement stamping)
     ;; only reached the simmis billing path, never the room-turn rows.
     (when-let [conn (:db-conn chat-ctx)]
-      (acct/record-usage! conn (:chat-id chat-ctx) resource-type amount
-                          :model model :provider provider :tool tool
-                          :prompt-tokens (:prompt-tokens opts)))
+      (apply acct/record-usage! conn (:chat-id chat-ctx) resource-type amount
+             :model model :provider provider :tool tool
+             :prompt-tokens (:prompt-tokens opts)
+             (when given? [:cost (:cost opts)])))
 
     ;; Return cost info
     (cond-> {:cost-microdollars cost}
       threshold-info (assoc :threshold-crossed? true
                             :threshold-level (:level threshold-info)
                             :threshold-message (:message threshold-info)))))
+
+(declare account-tokens!)
+
+(defn account-priced-usage!
+  "Account one answer's usage, priced once (`dvergr.model.pricing/priced-usage`,
+   carried on the response as `:priced`), part by part at the price each
+   carries: nothing is priced again here. `opts`: `:settled?` (its settlement
+   paid it), `:prompt-tokens`, `:parts` (which parts to account even at zero,
+   default those with tokens). Returns `{part result}`."
+  [chat-ctx model priced {:keys [settled? prompt-tokens parts]}]
+  (into {}
+        (for [part [:cache-read :cache-write :cache-write-1h :input :output]
+              :let [{:keys [tokens microdollars]} (get-in priced [:components part])]
+              :when (or (pos? (or tokens 0)) (contains? (set parts) part))]
+          [part (account-tokens! chat-ctx ((requiring-resolve 'dvergr.model.pricing/component-resource-types) part)
+                                 (or tokens 0)
+                                 {:model model :prompt-tokens prompt-tokens :settled? settled?
+                                  :cost (when (:priced? priced) microdollars)})])))
 
 (defn account-tokens!
   "Account token usage in the chat.
@@ -220,9 +246,10 @@
             answer's settlement paid it (`:usage-settled`)"
   ([chat-ctx type amount]
    (account-tokens! chat-ctx type amount {}))
-  ([chat-ctx type amount {:keys [model prompt-tokens settled?]}]
-   (account-usage! chat-ctx type amount :model model :prompt-tokens prompt-tokens
-                   :settled? settled?)))
+  ([chat-ctx type amount {:keys [model prompt-tokens settled?] :as opts}]
+   (apply account-usage! chat-ctx type amount :model model :prompt-tokens prompt-tokens
+          :settled? settled?
+          (when (contains? opts :cost) [:cost (:cost opts)]))))
 
 (defn mark-usage-incomplete!
   "Missing dimensions stay missing even if later steps report those tokens."

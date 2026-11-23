@@ -2142,9 +2142,9 @@ Note: changes take effect on the next agent restart or reload."
                        MICRODOLLARS-PER-DOLLAR (ns-resolve acc-ns 'MICRODOLLARS-PER-DOLLAR)
 
                        ;; the chat context's budget, read where it is selected
-                       {:keys [total used by-type]} (if (:budget-signal chat-ctx)
-                                                      ((requiring-resolve 'dvergr.chat.context/get-budget) chat-ctx)
-                                                      {:total 0 :used 0 :by-type {}})
+                       {:keys [total used by-type cost-by-type]} (if (:budget-signal chat-ctx)
+                                                                   ((requiring-resolve 'dvergr.chat.context/get-budget) chat-ctx)
+                                                                   {:total 0 :used 0 :by-type {}})
                        status (budget-status total used)]
 
                    (case (or operation "check")
@@ -2155,8 +2155,9 @@ Note: changes take effect on the next agent restart or reload."
 
                      "breakdown"
                      {:type :success
-                      :content (format-detailed-budget status by-type)
-                      :metadata {:status status :by-type by-type}}
+                      ;; dollars from what each resource cost, its count beside
+                      :content (format-detailed-budget status (or cost-by-type {}) by-type)
+                      :metadata {:status status :by-type by-type :cost-by-type cost-by-type}}
 
                      "estimate"
                      (if (and model input_tokens)

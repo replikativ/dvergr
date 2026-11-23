@@ -50,31 +50,11 @@
              token-keys))
 
 (defn- price
-  "Microdollars for `usage` under `model`, or nil when the model has no
-   registry price. Never invents a price: an unpriced Attempt says so.
-
-   `:input-tokens` counts every input token, cached ones included (as Codex
-   and Claude Code report it): the cached part is billed at the cache rates
-   (`:cache-read`; `:cache-write`, else the input rate), the rest at the
-   input rate. Billing cached input at the full rate overstated a Luna
-   attempt by about a fifth. `:cache-write-1h-tokens`, the part of the cache
-   writes kept an hour, is billed at `:cache-write-1h` (twice the input rate
-   when the registry has none)."
+  "Microdollars for `usage` under `model`, or nil when the model is unpriced:
+   the one price (`dvergr.model.pricing/priced-usage`; reasoning tokens are
+   a breakdown of output and never priced apart)."
   [model usage]
-  (when-let [pricing (and model (or (registry/long-context-pricing model (get usage :input-tokens))
-                                    (acct/get-model-pricing model)))]
-    (let [n #(long (or (get usage %) 0))
-          cache-read (n :cache-read-tokens)
-          cache-write (+ (n :cache-creation-tokens) (n :cache-write-tokens))
-          hour (min cache-write (n :cache-write-1h-tokens))
-          fresh (max 0 (- (n :input-tokens) cache-read cache-write))
-          at (fn [tokens rate] (Math/round (double (* tokens (double rate)))))]
-      (+ (at fresh (:input pricing 1))
-         (at cache-read (:cache-read pricing (:input pricing 1)))
-         (at (- cache-write hour) (:cache-write pricing (:input pricing 1)))
-         (at hour (:cache-write-1h pricing (* 2 (:input pricing 1))))
-         (at (n :output-tokens) (:output pricing 1))
-         (at (n :reasoning-output-tokens) (:output pricing 1))))))
+  (:microdollars ((requiring-resolve 'dvergr.model.pricing/priced-usage) model usage)))
 
 (defn- list-price-model
   "The model whose list price `model`'s tokens are worth: its `:list-price-of`
@@ -128,7 +108,7 @@
 (defn of-budget
   "The spend a chat budget already accounted (`:used` microdollars, `:by-type`
    natural units), attributed to `model`."
-  [model {:keys [used by-type unreported-types]}]
+  [model {:keys [used by-type unreported-types unpriced?]}]
   ;; a chat budget accounts uncached input under :input-tokens and cached
   ;; input apart (`dvergr.chat.agent`); a spend's input counts both
   ;; and the writes kept an hour apart from the other writes, a usage counts
@@ -140,7 +120,8 @@
         by-type (apply dissoc by-type unreported-types)
         tokens (tokens-of by-type)
         worth (when-not (seq unreported-types) (notional model by-type))
-        one (cond-> {:microdollars (long (or used 0)) :tokens tokens :priced? (not (seq unreported-types))}
+        one (cond-> {:microdollars (long (or used 0)) :tokens tokens
+                     :priced? (and (not (seq unreported-types)) (not unpriced?))}
               worth (assoc :notional-microdollars worth))]
     (assoc one :by-model (if model {model one} {}))))
 
