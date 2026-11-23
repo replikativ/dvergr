@@ -11,11 +11,14 @@
   Per event: the outcome class must be the model's; after a commit, every account's balance in
   every commodity of the trace must be the model's (the source's is -minted), the model's
   account set must be the ledger's, and `read-view` must have agreed with Kontor's balance on
-  the same database value. A receipt's dates must be the model's receipt's."
+  the same database value. A receipt's dates must be the model's receipt's. After every event the
+  model ledger is also checked against the invariant's executable parts (non-vacuity of
+  `led-reach-inv`): conservation per commodity and the receipt-replay identity per account."
   (:require [clojure.edn :as edn]
             [clojure.java.io :as io]
             [dvergr.formal.ledger.state :as s]
-            [dvergr.formal.ledger.step :as st]))
+            [dvergr.formal.ledger.step :as st]
+            [dvergr.formal.ledger.inv :as inv]))
 
 (def kinds {:mint 0 :grant 1 :consume 2 :return 3})
 (def purposes {:room 1 :run 2 :world 3 :escrow 4 :reservation 5 :hold 6})
@@ -85,6 +88,17 @@
            :when (not= rec mod)]
        {:account a :commodity c :ledger rec :model mod}))))
 
+(defn- inv-diffs
+  "The invariant's executable parts on model ledger l, over the trace's commodities."
+  [coms l]
+  (concat
+   (for [k coms :when (not= (inv/led-held l k) ((:minted l) k))]
+     {:invariant :conserved :commodity k})
+   (for [a (map :id (:accts l)) k coms
+         :when (not= (+ ((inv/led-credits (:rcpts l) a) k) ((inv/led-src-term a) ((:minted l) k)))
+                     (+ ((inv/led-debits (:rcpts l) a) k) (((:bal l) a) k)))]
+     {:invariant :replay :account a :commodity k})))
+
 (defn replay
   "Replay fixture `fx`; returns {:events n :compared n :scale s :diffs [...]}. A difference
   names the event index, its op and what differs."
@@ -115,7 +129,8 @@
                           (let [r (first (:rcpts l'))]
                             (when (not= [(:eff r) (:posted r)] [(:eff (:rcpt e)) (:posted (:rcpt e))])
                               [{:rcpt {:ledger (:rcpt e) :model [(:eff r) (:posted r)]}}]))))))]
-              (recur l' more (inc i) (inc n) (into diffs (map #(merge {:event i :op (:op e)} %)) d)))
+              (recur l' more (inc i) (inc n)
+                     (into diffs (map #(merge {:event i :op (:op e)} %)) (concat d (inv-diffs coms l')))))
             (recur l more (inc i) n (bad {:unknown-event e}))))))))
 
 (defn fixtures [dir]
