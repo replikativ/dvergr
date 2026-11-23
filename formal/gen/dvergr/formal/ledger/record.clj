@@ -13,14 +13,21 @@
     reaches it (`dvergr.resource/resource-store!`, `dvergr.system.forks/ledger-store`,
     `dvergr.resource.authority/store!`) return a delegating wrapper, as
     test/dvergr/model/reservation_test.clj's `with-transfer-fault` does. Per call it logs the
-    intent at entry and the outcome class at exit. That test's own wrapper is pointed at this
+    route (which accessor reached the store), the intent, the actor's entity and the instant at
+    entry, and the outcome class at exit. That test's own wrapper is pointed at this
     recorder, so the recorder sits between the fault and the store: it sees the store's real
     outcome, and the fault (a lost acknowledgement) happens outside it.
+
+  A call that commits nothing is classified by evidence, never by default: Kontor's status for a
+  transfer or allocation, and for an :open or :unit call the wallet's or commodity's facts before
+  and after (equal: a duplicate; else unexplained). Each commit carries Datahike's transaction
+  instant, the oracle's clock.
 
   `normalize` merges both into the fixture format (`write-fixtures!`): a call that committed sits
   at its commit's position; a direct write without a protocol call (Room installation, tests
   that call Kontor on a connection) is reconstructed from its transaction. Identities are
-  trace-local Nats (source 0, sink 1); amounts stay exact decimals."
+  trace-local Nats (source 0, sink 1), as are wallet names and unit definitions (name and
+  precision); amounts stay exact decimals; dates are epoch milliseconds."
   (:require [clojure.java.io :as io]
             [clojure.pprint :as pp]
             [clojure.string :as str]
@@ -28,6 +35,7 @@
             [datahike.api :as d]
             [dvergr.resource.ledger :as ledger]
             [dvergr.room.store :as store]
+            [kontor.actor :as actor]
             [kontor.money :as money]
             [kontor.resource :as kontor]))
 
@@ -70,11 +78,18 @@
   (let [added (filter :added tx-data)
         attrs (set (map :a added))
         conn (atom db-after)
-        units (for [dt added :when (= :kontor.commodity/symbol (:a dt))] [:unit (:v dt)])
+        ;; a commodity installed or redefined (Kontor's install-unit! upserts its name and precision)
+        units (for [e (distinct (for [dt added :when (#{:kontor.commodity/symbol :kontor.commodity/name
+                                                        :kontor.commodity/precision} (:a dt))]
+                                  (:e dt)))]
+                [:unit {:symbol (attr db-after :kontor.commodity/symbol e)
+                        :name (attr db-after :kontor.commodity/name e)
+                        :precision (attr db-after :kontor.commodity/precision e)}])
         accts (for [dt added :when (= :kontor.resource-account/id (:a dt))
                     :let [e (:e dt)]]
                 [:account {:id (:v dt) :kind (attr db-after :kontor.resource-account/kind e)
                            :purpose (attr db-after :dvergr.resource-account/purpose e)
+                           :name (attr db-after :kontor.account/name e)
                            :owner (owner-ref db-after (:db/id (attr db-after :kontor.resource-account/owner e)))}])
         xfers (for [dt added :when (= :kontor.resource-transfer/id (:a dt))]
                 [:xfer (dissoc (kontor/receipt conn (:v dt)) :transaction)])
@@ -90,14 +105,16 @@
                [(if (terminal (:v dt)) :ends :unends) rid]))]
     {:items (vec (concat units accts xfers))
      :env (vec env)
+     ;; the writer's clock: the instant Datahike stamped on this transaction
+     :at (some (fn [dt] (when (= :db/txInstant (:a dt)) (.getTime ^java.util.Date (:v dt)))) tx-data)
      :resource? (boolean (some #(resource-nss (namespace %)) (keep #(when (keyword? %) %) attrs)))}))
 
 (defn- on-tx [report]
   (try
-    (let [{:keys [items env resource?] :as r} (tx-items report)]
+    (let [{:keys [items env resource? at] :as r} (tx-items report)]
       (when (or (seq items) (seq env))
         (emit! (merge {:ev :tx :store (store-key (:db-after report))
-                       :tx (:max-tx (:db-after report))
+                       :tx (:max-tx (:db-after report)) :at at
                        :items items :env env}
                       (when resource? (balances (:db-after report)))))))
     (catch Throwable e (emit! {:ev :tx-error :error (ex-message e)}))))
@@ -129,16 +146,35 @@
 ;; ---------------------------------------------------------------------------
 ;; The protocol wrapper
 
-(defn- call! [st op intent f]
+(defn- snapshot
+  "What an :open or :unit call could change: the wallet's or the commodity's facts (nil if absent).
+  A call that commits nothing must leave it equal; only then is it a duplicate."
+  [db op intent]
+  (try (case op
+         :open (d/pull db '[*] [:kontor.resource-account/id (:id (:wallet intent))])
+         :unit (d/pull db '[*] [:kontor.commodity/symbol (:symbol (:unit intent))])
+         nil)
+       (catch Throwable _ nil)))
+
+(defn- actor-eid
+  "The entity a request's :actor names, as Kontor resolves it on replay (`requested-receipt`)."
+  [db x]
+  (when (some? (:actor x))
+    (or (actor/resolve-actor db (:actor x)) [:unresolved-actor (pr-str (:actor x))])))
+
+(defn- call! [st route op intent f]
   (let [n (swap! call-seq inc)
-        sk (store-key @(:conn st))
-        pre (when (= op :unit)
-              {:existed (boolean (d/q '[:find ?e . :in $ ?s :where [?e :kontor.commodity/symbol ?s]]
-                                      @(:conn st) (:symbol (:unit intent))))})]
-    (emit! (merge {:ev :call :n n :op op :store sk :intent intent} pre))
+        db @(:conn st)
+        sk (store-key db)
+        called (System/currentTimeMillis)
+        pre (snapshot db op intent)
+        actor (some->> (:xfer intent) (actor-eid db))]
+    (emit! (cond-> {:ev :call :n n :op op :route route :store sk :intent intent :called called}
+             actor (assoc :actor-eid actor)))
     (try
       (let [r (f)]
-        (emit! {:ev :ret :n n :status (if (map? r) (:status r) :ok)})
+        (emit! {:ev :ret :n n :status (if (map? r) (:status r) :ok)
+                :unchanged (= pre (snapshot @(:conn st) op intent))})
         r)
       (catch Throwable e
         (emit! {:ev :ret :n n :error (classify e)})
@@ -169,24 +205,26 @@
      ~@own))
 
 (defn recording
-  "A store that logs every PResourceStore call to `st` and delegates everything."
-  [st]
+  "A store that logs every PResourceStore call to `st` (tagged with the `route` that reached it)
+  and delegates everything."
+  [st route]
   (locking wrappers
-    (or (.get wrappers st)
-        (let [w (delegating-reify st
-                  store/PResourceStore
-                  (-open-resource-wallet! [_ spec] (call! st :open {:wallet spec} #(store/-open-resource-wallet! st spec)))
-                  (-install-resource-unit! [_ spec] (call! st :unit {:unit spec} #(store/-install-resource-unit! st spec)))
-                  (-allocate-resource-wallet! [_ wallet xfer]
-                    (call! st :alloc {:wallet wallet :xfer xfer} #(store/-allocate-resource-wallet! st wallet xfer)))
-                  (-resource-balance [_ account] (store/-resource-balance st account))
-                  (-transfer-resources! [_ spec] (call! st :xfer {:xfer spec} #(store/-transfer-resources! st spec)))
-                  (-resource-receipt [_ id] (store/-resource-receipt st id)))]
-          (.put wrappers st w)
-          w))))
+    (let [by-route (or (.get wrappers st) (let [m (atom {})] (.put wrappers st m) m))]
+      (or (get @by-route route)
+          (let [w (delegating-reify st
+                    store/PResourceStore
+                    (-open-resource-wallet! [_ spec] (call! st route :open {:wallet spec} #(store/-open-resource-wallet! st spec)))
+                    (-install-resource-unit! [_ spec] (call! st route :unit {:unit spec} #(store/-install-resource-unit! st spec)))
+                    (-allocate-resource-wallet! [_ wallet xfer]
+                      (call! st route :alloc {:wallet wallet :xfer xfer} #(store/-allocate-resource-wallet! st wallet xfer)))
+                    (-resource-balance [_ account] (store/-resource-balance st account))
+                    (-transfer-resources! [_ spec] (call! st route :xfer {:xfer spec} #(store/-transfer-resources! st spec)))
+                    (-resource-receipt [_ id] (store/-resource-receipt st id)))]
+            (swap! by-route assoc route w)
+            w)))))
 
-(defn- wrap-accessor [v]
-  (let [orig @v] [v (fn [& args] (recording (apply orig args)))]))
+(defn- wrap-accessor [[v route]]
+  (let [orig @v] [v (fn [& args] (recording (apply orig args) route))]))
 
 (defn with-recorder
   "Run `f` with the recorder installed (plus `extra` redefinitions); returns the raw log."
@@ -196,13 +234,13 @@
         fault (some-> (resolve 'dvergr.model.reservation-test/with-transfer-fault))
         redefs (into {#'d/connect (fn [& args] (listen! (apply connect args)))}
                      (map wrap-accessor)
-                     [#'dvergr.resource/resource-store!
-                      (requiring-resolve 'dvergr.system.forks/ledger-store)
-                      (requiring-resolve 'dvergr.resource.authority/store!)])
+                     [[#'dvergr.resource/resource-store! :resource]
+                      [(requiring-resolve 'dvergr.system.forks/ledger-store) :fork]
+                      [(requiring-resolve 'dvergr.resource.authority/store!) :authority]])
         redefs (cond-> redefs
                  ;; the test's own fault wrapper delegates to `(:store room)`: point it at the recorder
                  fault (assoc fault (let [orig @fault]
-                                      (fn [room flt g] (orig (assoc room :store (recording (:store room))) flt g)))))]
+                                      (fn [room flt g] (orig (assoc room :store (recording (:store room) :resource)) flt g)))))]
     (with-redefs-fn (merge redefs extra) f)
     @log))
 
@@ -249,19 +287,27 @@
   [raw sk]
   (let [ident (interner {kontor/source-id 0 kontor/sink-id 1})
         sym (interner {})
-        dates (interner {})
-        date #(when % (inc (dates %)))
-        intent-xfer (fn [x]
+        ;; wallet names and unit definitions: trace-local Nats (a name 0 is none)
+        nm (interner {::none 0})
+        udef (interner {})
+        ;; dates are epoch milliseconds
+        date #(when % (.getTime ^java.util.Date %))
+        actor-id (fn [eid] (cond (nil? eid) nil (vector? eid) eid :else (ident [:entity eid])))
+        intent-xfer (fn [x eid]
                       (cond-> {:id (ident (:id x)) :kind (:kind x)
                                :src (ident (canon-ref (:source x))) :dst (ident (canon-ref (:destination x)))
                                :vec (canon-vec (:resources x) sym)
-                               :actor (:actor x)}
+                               :actor (actor-id eid)}
                         (contains? x :effective-date) (assoc :eff (date (:effective-date x)))
                         (contains? x :posted-at) (assoc :posted (date (:posted-at x)))))
         rcpt-xfer (fn [r] {:id (ident (:id r)) :kind (:kind r) :src (ident (:source r)) :dst (ident (:destination r))
-                           :vec (canon-vec (:resources r) sym) :actor (:actor r)
+                           :vec (canon-vec (:resources r) sym) :actor (actor-id (:actor r))
                            :eff (date (:effective-date r)) :posted (date (:posted-at r))})
-        wallet (fn [w] {:id (ident (:id w)) :purpose (:purpose w) :owner (some-> (canon-owner (:owner w)) ident)})
+        ;; Kontor names a wallet `(or name (str id))`
+        wallet (fn [w] {:id (ident (:id w)) :purpose (:purpose w) :owner (some-> (canon-owner (:owner w)) ident)
+                        :name (nm (or (:name w) (str (:id w))))})
+        unit-def (fn [u] (let [n (or (:name u) (:symbol u)) p (long (:precision u 0))]
+                           {:unit (sym (:symbol u)) :name n :precision p :def (udef [n p])}))
         bal (fn [b] (into (sorted-map) (for [[a v] b] [(ident a) (into (sorted-map) (for [[c x] v] [(sym c) x]))])))
         env (fn [[tag id & more]] (into [tag (ident id)] more))
         mine? (fn [e] (= sk (:store e)))
@@ -275,25 +321,36 @@
                       :alloc #{[:xfer (:id (:xfer intent))] [:account (:id (:wallet intent))]}
                       :open #{[:account (:id (:wallet intent))]}
                       :unit #{[:unit (:symbol (:unit intent))]}))
-        item-key (fn [[tag x]] (case tag :xfer [:xfer (:id x)] :account [:account (:id x)] :unit [:unit x]))
+        item-key (fn [[tag x]] (case tag :xfer [:xfer (:id x)] :account [:account (:id x)] :unit [:unit (:symbol x)]))
         tx-no (atom -1)
         open-calls (atom {})
         committed (atom #{})
         out (atom [])
         call-event (fn [c r commit]
-                     (let [{:keys [op intent]} c
-                           result (cond commit :committed (:error r) (:error r)
-                                        (= :duplicate (:status r)) :duplicate
-                                        (#{:open :unit} op) :duplicate
-                                        :else [:unexplained-status (:status r)])
-                           rcpt (some (fn [[tag x]] (when (= :xfer tag) x)) (:items commit))]
-                       (cond-> {:via :store :op op :result result}
-                         (#{:xfer :alloc} op) (assoc :xfer (intent-xfer (:xfer intent)))
+                     (let [{:keys [op intent route called]} c
+                           result (cond commit :committed
+                                        (:error r) (:error r)
+                                        ;; Kontor's own word for a replay
+                                        (#{:xfer :alloc} op) (if (= :duplicate (:status r))
+                                                               :duplicate
+                                                               [:unexplained-status (:status r)])
+                                        ;; an :open or :unit without a commit: a duplicate only if it
+                                        ;; left the wallet's or commodity's facts as they were
+                                        (:unchanged r) :duplicate
+                                        :else [:unexplained-status (:status r) :changed])
+                           rcpt (some (fn [[tag x]] (when (= :xfer tag) x)) (:items commit))
+                           unit (some (fn [[tag x]] (when (= :unit tag) x)) (:items commit))]
+                       (cond-> {:via :store :route route :op op :result result :called called}
+                         (#{:xfer :alloc} op) (assoc :xfer (intent-xfer (:xfer intent) (:actor-eid c)))
                          (#{:open :alloc} op) (assoc :wallet (wallet (:wallet intent)))
-                         (= :unit op) (assoc :unit (sym (:symbol (:unit intent))))
+                         (= :unit op) (merge (unit-def (:unit intent)))
+                         unit (assoc :installed (dissoc (unit-def unit) :unit))
                          rcpt (assoc :rcpt {:eff (date (:effective-date rcpt)) :posted (date (:posted-at rcpt))})
-                         commit (assoc :tx (:tx-no commit) :bal (bal (:bal commit)) :view-ok (:view-ok commit))
-                         (and (= :ok (:status r)) (#{:xfer :alloc} op)) (assoc :status-mismatch true))))]
+                         commit (assoc :tx (:tx-no commit) :at (:at commit)
+                                       :bal (bal (:bal commit)) :view-ok (:view-ok commit))
+                         ;; Kontor's status must agree with what the writer saw
+                         (and (#{:xfer :alloc} op) (if commit (not= :committed (:status r)) (= :committed (:status r))))
+                         (assoc :status-mismatch true))))]
     (doseq [e raw]
       (case (:ev e)
         :call (swap! open-calls assoc (:n e) e)
@@ -315,13 +372,13 @@
                     (swap! out conj
                            (merge
                             (case tag
-                              :unit {:via :conn :op :unit :unit (sym x)}
+                              :unit (let [u (unit-def x)] (assoc u :via :conn :op :unit :installed (dissoc u :unit)))
                               :account (if (#{:source :sink} (:kind x))
                                          {:via :conn :op :install :account (ident (:id x)) :kind (:kind x)}
                                          {:via :conn :op :open :wallet (wallet x)})
                               :xfer (let [x' (rcpt-xfer x)]
                                       {:via :conn :op :xfer :xfer x' :rcpt (select-keys x' [:eff :posted])}))
-                            {:result :committed :tx (:tx-no e) :bal (bal (:bal e)) :view-ok (:view-ok e)}))))))))
+                            {:result :committed :tx (:tx-no e) :at (:at e) :bal (bal (:bal e)) :view-ok (:view-ok e)}))))))))
     @out))
 
 (defn stores
@@ -332,7 +389,7 @@
 (def pins {:dvergr "637a052a" :kontor "0.1.40" :datahike "0.8.1910"})
 
 (defn fixture [scenario source raw sk]
-  {:format 1
+  {:format 2
    :model "dvergr.formal.ledger (Stage 0a)"
    :pins pins
    :scenario scenario
