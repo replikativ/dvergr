@@ -38,6 +38,12 @@
   (kontor-governance/ungovern! conn)
   (d/close-room! room))
 
+(defn- sealed!
+  "Wait for `fork`'s wallet's seal: its ledger's close worker seals it once
+   the fork's world completed (design v4 §5)."
+  [fork]
+  (is (= :sealed (:state (forks/await-closed! (:id (d/fork-handle fork)) 10000)))))
+
 (defn- pending [what why]
   (test-support/skip! (str what ": " why)))
 
@@ -90,6 +96,7 @@
         (is (= 4M (usd room account)) "the child's discard cannot refund its parent's live grant")
         (is (= 6M (usd room room-wallet)))
         (d/discard funded)
+        (sealed! funded)
         (is (= 10M (usd room room-wallet))))
       (finally (close! room conn)))))
 
@@ -108,6 +115,7 @@
         (doseq [c copies] (v2/release-world! c))
         (is (= 3M (usd room (forks/world-wallet room (:ctx funded)))) "nothing was spent or split")
         (d/discard funded)
+        (sealed! funded)
         (is (= 10M (get (resource/balance room) resource/microdollars))))
       (finally (close! room conn)))))
 
@@ -129,9 +137,11 @@
             (is (= 2M (usd room child-wallet)))
             (is (= 1M (usd room (forks/world-wallet room (:ctx grandchild)))))
             (d/discard grandchild)
+            (sealed! grandchild)
             (is (= 3M (usd room child-wallet)) "it returns where it came from")))
         (testing "discarding returns what the world has left"
           (d/discard child)
+          (sealed! child)
           (is (= 10M (usd room room-wallet)))
           (is (= 0M (usd room child-wallet)))))
       (finally (close! room conn)))))
@@ -143,10 +153,13 @@
   (let [[room conn] (ledger-room)
         room-wallet (kontor/account-ref (resource/room-wallet-id (:id room)))
         transfer kontor/transfer!
+        grant forks/grant!
+        granted (atom nil)
         lost (atom 0)]
     (try
       (resource/mint! room {:id (random-uuid) :resources {resource/microdollars 10M}})
-      (with-redefs [kontor/transfer!
+      (with-redefs [forks/grant! (fn [r fork-id & args] (reset! granted fork-id) (apply grant r fork-id args))
+                    kontor/transfer!
                     (fn [st spec]
                       (let [r (transfer st spec)]
                         (when (and (= :grant (:kind spec)) (zero? @lost))
@@ -156,6 +169,7 @@
         (is (thrown-with-msg? Exception #"acknowledgement lost"
                               (d/fork-room room {:isolation :ctx :fork-opts {:grant {resource/microdollars 3M}}}))))
       (is (= 1 @lost))
+      (is (= :sealed (:state (forks/await-closed! @granted 10000))))
       (is (= 10M (usd room room-wallet)) "the committed grant came back with the discard")
       (is (empty? (d/unsettled-forks room)))
       (finally (close! room conn)))))
@@ -190,6 +204,7 @@
             (is (= 1M (usd room (forks/world-wallet room (:ctx other)))))
             (is (= 5M (usd room room-wallet)) "7M less the 2M granted")
             (d/discard other)
+            (sealed! other)
             (is (= 6M (usd room room-wallet)) "the 1M left came back")))
         (testing "outside a funded world the charge scope's payer pays, as before"
           (binding [resource/*spend-wallet* (resource/spending payer [:test :root])
@@ -197,6 +212,7 @@
             (resource/charge-spend! 1M))
           (is (= 5M (usd room room-wallet))))
         (d/merge-room room child)
+        (sealed! child)
         (is (= 5M (usd room room-wallet)) "conserved: 5M spent, the empty share returned nothing"))
       (finally (close! room conn)))))
 

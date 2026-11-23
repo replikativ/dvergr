@@ -85,7 +85,10 @@
                                :complete-only? true})))))
                   :before-finish
                   (fn [id _ _]
-                    (resource/reconcile-return! control-room id parent allocation))
+                    ;; the Job's wallet closes; its parent's edge keeps the
+                    ;; parent open until it is sealed
+                    (when (contains? #{:attempting :allocated :uncertain} @allocation)
+                      (resource/close-wallet! control-room (resource/run-wallet-id id))))
                   :settled
                   (fn [status value]
                     (when-let [settled! (:settled! host-options)]

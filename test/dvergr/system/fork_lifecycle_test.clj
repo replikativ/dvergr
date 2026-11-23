@@ -62,6 +62,13 @@
 
 (defn- row [fork] (sdb/fork-row (:id (d/fork-handle fork))))
 
+(defn- sealed!
+  "Wait for `fork`'s wallet's seal: its ledger's close worker seals it once
+   the fork's world completed (design v4 §5)."
+  [room fork]
+  (is (contains? #{:sealed :absent}
+                 (:state (resource/await-closed! room (forks/wallet-id (:id (d/fork-handle fork))) 10000)))))
+
 (defn- write-kb! [fork text]
   (dh/transact (:conn (systems/system (:ctx fork) "room-kb-ledger")) [{:datum/text text}]))
 
@@ -78,12 +85,14 @@
         (testing "the durable row names the wallet"
           (is (= :funded (get-in (row fork) [:wallet :funding]))))
         (d/merge-room room fork)
+        (sealed! room fork)
         (testing "the merge returns the remainder"
           (is (= 0M (wallet-usd room fork)))
           (is (= 10M (room-usd room)))
           (is (= :merged (:status (row fork))) "the row is terminal")))
       (let [fork (d/fork-room room {:isolation :ctx :fork-opts {:grant {usd 4M}}})]
         (d/discard fork)
+        (sealed! room fork)
         (is (= 10M (room-usd room)) "the discard returns it too")
         (is (= :discarded (:status (row fork)))))
       (testing "a grant the parent cannot afford discards the fresh fork"
@@ -110,15 +119,18 @@
             1 (when-let [f (first @live)]
                 (write-kb! f (str "work " (random-uuid)))
                 (d/merge-room room f)
+                (sealed! room f)
                 (swap! live (comp vec rest)))
             2 (when-let [f (last @live)]
                 (d/discard f)
+                (sealed! room f)
                 (swap! live pop))
             3 (when-let [f (first @live)]
-                ;; a stop returns the wallet of a fork it leaves to boot
+                ;; a stop asks for the close of a fork's wallet: it seals
+                ;; once the fork's world completed
                 (forks/return! (:id (d/fork-handle f)))))
           (is (= 100M (total)) (str "conserved (seed " seed ")")))
-        (doseq [f @live] (d/discard f))
+        (doseq [f @live] (d/discard f) (sealed! room f))
         (is (= 100M (room-usd room)))
         (finally (close-ledger! ledger))))))
 
@@ -182,6 +194,8 @@
       (sdb/write-fork-row! fork-id {:status :settling :operation :merge
                                     :locators {"room-kb-ledger" {:base {:snapshot "x"} :branch :overlay-crashed}}})
       (is (= 6M (room-usd room)))
+      ;; the crash: nothing of the fork is left in the process
+      (resource/reset-process-state!)
       (let [cleaned (forks/cleanup-fork-rows!
                      {:report! (fn [room-id report] (swap! reports conj [room-id report]))
                       :resolve-system (fn [slug sid]
@@ -278,6 +292,7 @@
       (is (every? #(= :discarded (d/fork-status %)) forks))
       (is (every? #(nil? (registry/lookup (:id %))) forks))
       (is (every? #(= :discarded (:status (row %))) forks) "every fork row is terminal")
+      (sealed! room live)
       (is (= 5M (room-usd room)) "the wallets returned")
       (let [deadline (+ (System/currentTimeMillis) 10000)
             held #(filter (fn [[_ e]] (contains? lineage (some-> @e :world (.get)))) @@#'vygg/holders)]

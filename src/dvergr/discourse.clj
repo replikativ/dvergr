@@ -1760,10 +1760,14 @@
           (if (= :stuck (:status r))
             (assoc-in acc [:stuck (:id fork)] (:open r))
             (do (try (forks/return! (:id (fork-handle fork)))
+                     (when (= :pending (:state (forks/await-closed! (:id (fork-handle fork)) deadline-ms)))
+                       (tel/log! {:level :warn :id ::fork-wallet-not-sealed
+                                  :data {:room (:id fork)}}
+                                 "A fork's wallet did not seal at stop; boot recovery seals it"))
                      (catch Throwable t
                        (tel/log! {:level :warn :id ::fork-wallet-not-returned
                                   :data {:room (:id fork) :error (ex-message t)}}
-                                 "A fork's wallet could not be returned at stop; boot cleanup returns it")))
+                                 "A fork's wallet could not be closed at stop; boot recovery seals it")))
                 ;; its record left the process (boot cleanup owns it now):
                 ;; the closed fork room leaves the registry with its daemon
                 (when (get abandoned (:id (root-of fork)))

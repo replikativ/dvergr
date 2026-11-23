@@ -4,11 +4,11 @@
    its dispatch owner's reconciliation), no wallet below the Room's root —
    the wallet itself, its hold, its dispatch reservations — keeps a balance.
 
-   Two ways it does not (formal ledger stage 0b, fixtures `hold-strand` and
+   Two ways it did not before ledger design v4 (formal ledger stage 0b, fixtures `hold-strand` and
    `late-release`):
 
    - a settled dispatch's hold keeps what the charges that followed did not
-     draw: nothing disposes of it (`resource/reconcile-return!` returns only
+     draw: nothing disposes of it (`resource/reconcile-return!` returned only
      the Run's wallet);
    - a fork's return samples its wallet once: a release its dispatch owner
      commits later lands in the returned wallet, and the return cannot be
@@ -172,11 +172,22 @@
             (is (= [:exited] (map :phase (vals (:calls @owner))))
                 "the owner keeps the unacknowledged release")
             (d/discard child)
+            (testing "the discarded fork's wallet waits for its owner's release"
+              (is (= :closing (resource/closure-state (forks/wallet-id fork-id))))
+              (is (= {:state :pending} (resource/await-closed! room (forks/wallet-id fork-id) 50))))
             (reset! fail? false)
             (resource/reconcile-dispatch-owner! owner)))
+        ;; the release of its last lease hands the wallet to its ledger's
+        ;; close worker (design v4 §5): the seal is asynchronous
+        (is (= :sealed (:state (resource/await-closed! room (forks/wallet-id fork-id) 10000))))
         (is (= :complete (:reservation-reconciliation (resource/dispatch-accounting-state owner))))
         (is (= {} (stranded room))
             "the fork's wallet, hold and reservation keep nothing once its owner reconciled")
+        (is (= 1200M (get (consumed room) usd)) "the settlement consumed the usage, nothing more")
+        (is (= {usd 8800M dispatch 1M} (resource/balance room))
+            "the fork's 4800 and its unused admission returned to the root")
         (testing "returning the fork's wallet again is idempotent"
-          (is (nil? (try (forks/return! fork-id) nil (catch Throwable t t))))))
+          (is (nil? (try (forks/return! fork-id) nil (catch Throwable t t))))
+          (is (= :sealed (:state (resource/await-closed! room (forks/wallet-id fork-id) 10000))))
+          (is (= {usd 8800M dispatch 1M} (resource/balance room)))))
       (finally (close! room conn)))))

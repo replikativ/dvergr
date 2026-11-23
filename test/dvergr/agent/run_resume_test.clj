@@ -134,7 +134,8 @@
         (let [first-run
               ;; a process that stopped mid-Run: failed, its wallet not returned
               (with-redefs [providers/ensure-initialized! (constantly nil)
-                            program/return-unused-resources! (fn [& _] nil)
+                            program/close-run-wallet! (fn [& _] nil)
+                            program/await-run-wallet! (fn [& _] nil)
                             chat-agent/run-agent-turn!
                             (fn [chat-ctx opts]
                               (if (zero? (:turn-number opts))
@@ -272,7 +273,8 @@
         (let [first-run
               ;; step 0 spends $0.25 from the wallet, then the process stops
               (with-redefs [providers/ensure-initialized! (constantly nil)
-                            program/return-unused-resources! (fn [& _] nil)
+                            program/close-run-wallet! (fn [& _] nil)
+                            program/await-run-wallet! (fn [& _] nil)
                             dvergr.chat.accounting/calculate-cost (fn [_type amount & _] amount)
                             chat-agent/run-agent-turn!
                             (fn [chat-ctx opts]

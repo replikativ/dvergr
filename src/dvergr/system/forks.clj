@@ -12,11 +12,13 @@
      status.
    - **Wallets (B1/B2).** A fork granted resources (`:grant`) gets a wallet
      of its own, keyed by its fork id and its world (`v2/world-id`), funded
-     from its parent's wallet in one ledger transfer `[fork-id :grant]`; the
-     remainder returns at merge, discard, daemon stop and boot cleanup in
-     one idempotent transfer `[fork-id :return]`. A fork without a grant
-     owns no wallet: an inherited one is its parent's and cannot be spent
-     there (`dvergr.resource`).
+     from its parent's wallet in one ledger transfer `[fork-id :grant]` and
+     refunding there. Merge, discard, daemon stop and boot cleanup ask for
+     its close (`resource/request-close!`); the ledger seals it, returning
+     what is left, once its world completed and its last writer (a dispatch
+     its owner still settles, a nested fork) is done (design v4 §5). A fork
+     without a grant owns no wallet: an inherited one is its parent's and
+     cannot be spent there (`dvergr.resource`).
    - **Grants of stores a fork creates (F8).** A data DB or book created in a
      fork is a child-only system whose registration carries its grant: the
      merge into a durable room commits it (`settled!`), the fork's discard
@@ -38,7 +40,6 @@
 
 (defn wallet-id "The wallet of fork `fork-id`." [fork-id] (stable-id :dvergr/fork-wallet fork-id))
 (defn grant-transfer-id "The grant into fork `fork-id`'s wallet." [fork-id] (stable-id fork-id :grant))
-(defn return-transfer-id "The return of fork `fork-id`'s remainder." [fork-id] (stable-id fork-id :return))
 
 ;; ---------------------------------------------------------------------------
 ;; Rows
@@ -102,17 +103,16 @@
       :else (throw (ex-info "World has no owned funding authority"
                             {:type ::unfunded-world :world-id (v2/world-id w)})))))
 
-(defn- remaining [room account]
-  (not-empty (into {} (filter (fn [[_ v]] (pos? v)))
-                   (store/-resource-balance (ledger-store room) account))))
-
 (defn grant!
   "Fund fork `fork-id` (world `child`, a fork of `parent-world`) with
    `resources` from the parent's wallet (the one it owns, else the ledger
-   Room's root wallet), in one ledger transfer `[fork-id :grant]`. The row
-   names the wallet before the transfer can commit, so boot cleanup can
-   return what a crash left. Throws when the ledger refuses it (the caller
-   discards the fresh fork)."
+   Room's root wallet), in one ledger transfer `[fork-id :grant]` without a
+   date, so a replay is a duplicate. The wallet's closure custody begins
+   first (`resource/open-wallet!`): its owner is the fork's world, released
+   when that world completes. The row names the wallet before the transfer
+   can commit, so boot cleanup can close what a crash left. Throws when the
+   ledger refuses it (the caller discards the fresh fork, whose settlement
+   closes the wallet)."
   [ledger-room fork-id parent-world child resources]
   (let [source-id (or (:wallet (owned-wallet parent-world))
                       (resource/room-wallet-id (:id ledger-room)))
@@ -121,37 +121,54 @@
         account (kontor/account-ref wid)
         wallet {:kind :world :fork-id fork-id :world-id (v2/world-id child) :room-id (:id ledger-room)
                 :wallet wid :account account :from source}]
-    (resource/grant-from-ledger-room! ledger-room fork-id)
-    (sdb/write-fork-row! fork-id {:wallet (assoc wallet :funding :pending)})
-    (store/-open-resource-wallet! (ledger-store ledger-room)
-                                  {:id wid :purpose :world :name (str "fork " fork-id)
-                                   :refund-to source-id})
-    (store/-transfer-resources! (ledger-store ledger-room)
-                                {:id (grant-transfer-id fork-id) :kind :grant :source source
-                                 :destination account :resources resources
-                                 :effective-date (java.util.Date.)})
+    (let [funding (resource/open-wallet! ledger-room wid source-id)]
+      ;; the fork's world is the wallet's owner: nothing it runs can charge
+      ;; the wallet once it completed
+      (v2/on-complete child #(resource/release-owner! wid))
+      (try
+        (sdb/write-fork-row! fork-id {:wallet (assoc wallet :funding :pending)})
+        (store/-open-resource-wallet! (ledger-store ledger-room)
+                                      {:id wid :purpose :world :name (str "fork " fork-id)
+                                       :refund-to source-id})
+        (store/-transfer-resources! (ledger-store ledger-room)
+                                    {:id (grant-transfer-id fork-id) :kind :grant :source source
+                                     :destination account :resources resources})
+        (finally (resource/release-lease! wid funding))))
     (v2/swap-world! child assoc :dvergr/wallet (assoc wallet :funding :funded))
     (sdb/write-fork-row! fork-id {:wallet (assoc wallet :funding :funded)})
     wallet))
 
-(defn return!
-  "Return what is left in fork `fork-id`'s wallet (named by its row) to where
-   it came from, in the one transfer `[fork-id :return]`. Idempotent; nil
-   when the fork has no wallet or nothing is left. A grant the row records
-   as pending is returned as far as it committed (a balance of nothing)."
+(defn- row-ledger-room
+  "The ledger Room fork `fork-id`'s row names for its wallet, or nil when it
+   has none."
   [fork-id]
-  (when-let [{:keys [account from room-id]} (:wallet (sdb/fork-row fork-id))]
-    (let [room (or (rreg/lookup room-id) (resource/ledger-room room-id)
-                   (throw (ex-info "The fork's ledger Room is not registered"
-                                   {:type ::no-ledger :room-id room-id :fork/id fork-id})))]
-      (let [left (remaining room account)]
-        (when left
-          (store/-transfer-resources! (ledger-store room)
-                                      {:id (return-transfer-id fork-id) :kind :return
-                                       :source account :destination from :resources left
-                                       :effective-date (java.util.Date.)}))
-        (resource/wallet-returned! room-id fork-id)
-        left))))
+  (when-let [{:keys [room-id]} (:wallet (sdb/fork-row fork-id))]
+    (or (rreg/lookup room-id) (resource/ledger-room room-id)
+        (throw (ex-info "The fork's ledger Room is not registered"
+                        {:type ::no-ledger :room-id room-id :fork/id fork-id})))))
+
+(defn return!
+  "Ask for the close of fork `fork-id`'s wallet (`resource/request-close!`):
+   the ledger seals it, returning what is left to where it came from, once
+   its world completed and its last writer is done. By wallet id, so a
+   settlement after the fork left the registry still closes it; a wallet of
+   an earlier process is found through the fork's row. Idempotent and never
+   waits; nil."
+  [fork-id]
+  (let [wid (wallet-id fork-id)]
+    (if (resource/closure-state wid)
+      (resource/request-close! wid)
+      (when-let [room (row-ledger-room fork-id)]
+        (resource/request-close! room wid))))
+  nil)
+
+(defn await-closed!
+  "Wait up to `timeout-ms` for fork `fork-id`'s wallet's seal
+   (`resource/await-closed!`); `{:state :absent}` when it has no wallet."
+  [fork-id timeout-ms]
+  (if-let [room (row-ledger-room fork-id)]
+    (resource/await-closed! room (wallet-id fork-id) timeout-ms)
+    {:state :absent}))
 
 ;; ---------------------------------------------------------------------------
 ;; Grants of child-only stores (F8)
@@ -169,7 +186,7 @@
    `:on-discard` payload): on a merge into a durable room (`into-fork?`
    false) the grants of the adopted child-only stores are committed (into a
    fork they stay pending, carried by the adopting registration); the
-   wallet's remainder returns either way."
+   wallet closes either way."
   [operation fork-id payload into-fork?]
   (when (and (= :merge operation) (not into-fork?))
     (when-let [grants (seq (keep :grant (vals (:adopted payload))))]
@@ -220,8 +237,9 @@
    deleted in the durable room's stores (`resolve-system`, `(fn [origin-slug
    sid])` → `[handle meta]` in the room's world, default
    `room-system`), the listed child-only stores deleted, the
-   wallet's remainder returned; the row becomes `:cleaned`. A row whose
-   cleanup fails stays for the next boot. Returns the cleaned fork ids."
+   wallet closed (sealed, its remainder returned); the row becomes
+   `:cleaned`. A row whose cleanup fails, or whose wallet does not seal in
+   time, stays for the next boot. Returns the cleaned fork ids."
   [{:keys [report! resolve-system] :or {resolve-system room-system}}]
   (reduce
    (fn [cleaned {:keys [status operation done locators parent-room origin-slug] :as row}]
@@ -237,7 +255,11 @@
              (when-let [[sys meta] (resolve-system origin-slug sid)]
                (when (contains? datahike-types (:type meta))
                  (delete-branch! sys branch)))))
-         (when-not (keep-wallet? row) (return! fork-id))
+         (when-not (keep-wallet? row)
+           (return! fork-id)
+           (let [{:keys [state]} (await-closed! fork-id 30000)]
+             (when (= :pending state)
+               (throw (ex-info "The fork's wallet did not seal" {:type ::wallet-unsealed :fork/id fork-id})))))
          (sdb/write-fork-row! fork-id {:status :cleaned})
          (conj cleaned fork-id)
          (catch Throwable t

@@ -1215,15 +1215,31 @@
      :finish-opts (cond-> {:settlement-status status}
                     reason (assoc :settlement-reason reason))}))
 
-(defn- return-unused-resources!
-  "Return a Run's remaining conserved vector after its work has joined.
+(defn- wallet-requested?
+  "Was a wallet asked for this Run (whether or not it came to exist)?"
+  [allocation-state]
+  (contains? #{:attempting :allocated :uncertain} @allocation-state))
 
-   The transfer id is stable, so a retry after an uncertain commit is
-   idempotent. A configured resource allocation is never silently abandoned:
-   transient store failures retain the live Run and retry behind the same
-   join as durable terminal persistence."
-  [room id parent-run allocation-state]
-  (resource/reconcile-return! room id parent-run allocation-state))
+(defn- close-run-wallet!
+  "The Run's work joined: its wallet closes (`resource/close-wallet!`). No
+   new liability from now; the ledger seals it, returning what is left to
+   its grant source, once its last writer is done. Never waits."
+  [room id allocation-state]
+  (when (wallet-requested? allocation-state)
+    (resource/close-wallet! room (resource/run-wallet-id id))))
+
+(defn- await-run-wallet!
+  "Wait for the Run's wallet's seal, at most `resource/*close-await-ms*`:
+   `:sealed`, `:absent` (its allocation never committed) or `:pending` (the
+   seal happens later, on its ledger's close worker or at boot)."
+  [room id allocation-state]
+  (when (wallet-requested? allocation-state)
+    (let [{:keys [state]} (resource/await-closed! room (resource/run-wallet-id id)
+                                                  resource/*close-await-ms*)]
+      (when (= :pending state)
+        (tel/log! {:level :warn :id ::run-wallet-unsealed :data {:run/id id}}
+                  "A Run's wallet was not sealed in time; the Run publishes without waiting longer"))
+      state)))
 
 (defn- execution-failure-reason [error]
   (loop [error error]
@@ -1376,10 +1392,12 @@
 
 (defn- finish-run!
   "Host, once the Run's task has joined (R9): the family's return, the
-   registered cleanups, dispatch reconciliation and resource return, the
-   world's settlement by its policy, then the durable end and the result."
-  [{:keys [control-room run-world id parent-run rc allocation-state completion outcome
-           phase prepare-world! grantor]}]
+   registered cleanups, dispatch reconciliation, the wallet's close request,
+   the world's settlement by its policy (which settles the forks it still
+   owns, so their wallets close first), the wallet's seal (or its await
+   deadline), then the durable end and the result."
+  [{:keys [control-room run-world id rc allocation-state completion outcome
+           phase prepare-world!]}]
   (try
     ;; a Run its program did not end (an exception, a cancel, its
     ;; deadline; also a task cancelled before it recorded an outcome)
@@ -1392,9 +1410,8 @@
     (run/await-family! control-room id)
     (let [cleanup-error (run-cleanups! rc)]
       (resource/reconcile-dispatch-owner! (:dispatch-owner rc))
+      (close-run-wallet! control-room id allocation-state)
       (let [o @outcome]
-        (return-unused-resources! control-room id (if (::unstarted o) grantor parent-run)
-                                  allocation-state)
         (let [metrics @(:metrics rc)
               stopped-reason (cond
                                (and prepare-world! (not= :candidate @phase)) :world-setup-cancelled
@@ -1408,7 +1425,9 @@
                 (:result o) [(:result o) (:finish-opts o)]
                 :else [{:run/id id :run/status :cancelled} {:reason stopped-reason}])
               result (cond-> result metrics (assoc :run/metrics metrics))
-              {:keys [result finish-opts]} (settlement-result run-world result)]
+              {:keys [result finish-opts]} (settlement-result run-world result)
+              closure (await-run-wallet! control-room id allocation-state)
+              result (cond-> result closure (assoc :run/wallet-closure closure))]
           (publish-result-and-release! id completion result
                                        (merge execution-opts finish-opts)))))
     (catch Throwable t
@@ -1470,8 +1489,7 @@
    {:keys [task from parent-run settlement resources limits role]
     :or {from :repl settlement :automatic}
     :as raw-opts}
-   prepare-world! & [protocol {preset-id :id resources-from :resources-from
-                               deadline-nanos :deadline-nanos :as host-options}]]
+   prepare-world! & [protocol {preset-id :id deadline-nanos :deadline-nanos :as host-options}]]
   (host/refuse-in-body! "program/hire!" {})
   (when-not (or (nil? deadline-nanos) (integer? deadline-nanos))
     (throw (ex-info "Run deadline must be an absolute monotonic timestamp"
@@ -1487,9 +1505,6 @@
         actor     (:agent/id agent)
         id        (or preset-id (random-uuid))
         chat-id   (run-chat-id id)
-        ;; where the Run's grant comes from, and goes back to if the Run is
-        ;; not admitted; what it leaves once it ran returns to its parent
-        grantor   (or resources-from parent-run)
         _ (when-not (contains? world/settlement-policies settlement)
             (throw (ex-info "Unknown Run settlement policy" {:type ::invalid-settlement-policy :policy settlement})))
         ;; the world that hired the Run: its handle's result is a source there
@@ -1580,7 +1595,7 @@
     (when-not prepare-world!
       (when (seq resources) (reset! allocation-state :attempting))
       (try
-        (resource/allocate-run! control-room id grantor resources)
+        (resource/allocate-run! control-room id parent-run resources)
         (when (seq resources) (reset! allocation-state :allocated))
         (catch Throwable t
           ;; The durable transfer may have committed even when its caller saw an
@@ -1588,7 +1603,8 @@
           ;; before publishing the failed Run; hire! retains its synchronous
           ;; admission-failure contract without leaking a committed grant.
           (when (seq resources) (reset! allocation-state :uncertain))
-          (return-unused-resources! control-room id grantor allocation-state)
+          (close-run-wallet! control-room id allocation-state)
+          (await-run-wallet! control-room id allocation-state)
           (let [{:keys [status reason]} (world/settle! run-world :failed)]
             (run/finish! id :failed {:reason :resource-allocation-failed
                                      :error t
@@ -1600,7 +1616,7 @@
           ctx {:control-room control-room :work-room work-room :run-world run-world
                :agent (cond-> agent protocol (assoc ::protocol protocol))
                :task task :trigger trigger :id id :chat-id chat-id
-               :parent-run parent-run :grantor grantor :resources resources :rc rc
+               :parent-run parent-run :resources resources :rc rc
                :allocation-state allocation-state :limits limits
                :prepare-world! prepare-world! :completion completion
                :outcome outcome :phase phase}

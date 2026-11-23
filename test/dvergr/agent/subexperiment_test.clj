@@ -138,7 +138,8 @@
       (finally
         ;; the child Job releases its lease after it published its result
         (run/await-family! control parent)
-        (resource/return! control parent nil (resource/run-balance control parent))
+        (resource/close-wallet! control parent)
+        (resource/await-closed! control parent 10000)
         (run/finish! parent :completed)
         (#'fixtures/close-resource-test-room! clean clean-conn)
         (#'fixtures/close-resource-test-room! control conn)))))

@@ -299,13 +299,13 @@
         (is (same-receipt? consume-a consume-b)
             "consume retry does not acquire a new timestamp")
         (is (= :duplicate (:status consume-b))))
-      (let [return-a (resource/return!
-                      room run-id nil {resource/microdollars 4M})
-            return-b (resource/return!
-                      room run-id nil {resource/microdollars 4M})]
-        (is (same-receipt? return-a return-b)
-            "return retry is one semantic transfer")
-        (is (= :duplicate (:status return-b))))
+      (let [close! #(do (resource/close-wallet! room run-id)
+                        (resource/await-closed! room run-id 10000))
+            close-a (close!)
+            close-b (close!)]
+        (is (= :sealed (:state close-a) (:state close-b))
+            "a close request again finds the one seal")
+        (is (= (:seal close-a) (:seal close-b))))
       (is (= {} (resource/run-balance room run-id)))
       (is (= {resource/microdollars 8M} (resource/balance room)))
       (run/finish! run-id :completed)
@@ -1540,7 +1540,8 @@
       (testing "a child returning while the subtree is read changes nothing"
         (with-redefs [run/runs (fn [& args]
                                  (when (compare-and-set! returned? false true)
-                                   (resource/return! room c r (md 60M)))
+                                   (resource/close-wallet! room c)
+                                   (resource/await-closed! room c 10000))
                                  (apply runs args))]
           (is (= {} (budget/spend-by-role room r))))
         (is @returned?))
@@ -1553,7 +1554,7 @@
         (doseq [id [c r]] (run/finish! id :completed))
         (close-resource-test-room! room conn)))))
 
-(deftest a-partial-return-is-not-spend
+(deftest a-return-is-not-spend
   (let [[room conn] (resource-test-room :budget-partial)
         [r c] (repeatedly 2 random-uuid)
         md #(hash-map resource/microdollars %)]
@@ -1562,10 +1563,11 @@
       (ledger-runs! room [{:id r} {:id c :parent r :role :judge}])
       (resource/allocate-run! room r nil (md 100M))
       (resource/allocate-run! room c r (md 80M))
-      (resource/return! room c r (md 60M))
-      (is (= {} (budget/spend-of room c)) "it returned 60 and still holds 20")
-      (is (= {} (budget/spend-of room r)))
       (resource/consume! room c {:id (random-uuid) :resources (md 5M)})
+      (resource/close-wallet! room c)
+      (is (= :sealed (:state (resource/await-closed! room c 10000))))
+      (is (= (md 5M) (budget/spend-of room c)) "it returned 75 and consumed 5")
+      (is (= {} (budget/spend-of room r)))
       (is (= {:judge (md 5M)} (budget/spend-by-role room r)))
       (finally
         (doseq [id [c r]] (run/finish! id :completed))
@@ -2069,7 +2071,7 @@
             ;; the Run's work has joined (5d: its task; the supervisor's
             ;; `:workers-quiesced?` is gone) while the return waits
             (is (true? (some-> (run/task id) (v2/await-joined 1000 false))))
-            (is (nil? (room-store/-resource-receipt st (resource/return-id id))))
+            (is (nil? (room-store/-wallet-seal st id)) "the wallet is not sealed while its admission is pending")
             (is (seq (filter #(= id (:run/id %)) (run/active-runs (:id room)))))
             (is (= :open (:run/settlement-status (run/run room id))))
             (is (zero? @entered))

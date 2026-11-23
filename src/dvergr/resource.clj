@@ -9,7 +9,8 @@
             [dvergr.room.registry :as rreg]
             [dvergr.room.store :as store]
             [kontor.resource.identity :as kontor]
-            [org.replikativ.spindel.v2.core :as v2])
+            [org.replikativ.spindel.v2.core :as v2]
+            [taoensso.telemere :as tel])
   (:import [java.nio.charset StandardCharsets]
            [java.util UUID]))
 
@@ -48,9 +49,6 @@
 
 (defn allocation-id [run-id]
   (stable-id (str "dvergr/resource/allocation|" run-id)))
-
-(defn return-id [run-id]
-  (stable-id (str "dvergr/resource/return|" run-id)))
 
 (defn- resource-store! [room]
   (let [resource-store (:store room)]
@@ -112,9 +110,323 @@
      posted-at (assoc :posted-at posted-at)
      actor (assoc :actor actor))))
 
+;; ---------------------------------------------------------------------------
+;; Wallet closure (design v4, `ledger-hold-return-fix-v4.md` §5)
+;;
+;; A closable wallet (a Run's, a granted fork's) is sealed by the ledger once
+;; its owner ended and nothing can move value into or out of it any more
+;; (`dvergr.resource.seal`). Within this process every piece of work that
+;; still can holds a lease on it, in one table:
+;;
+;; - `:owner`, from the wallet's opening until its owner ends (a Run's
+;;   finish, a fork world's completion);
+;; - `:funding`, while the call that funds it runs;
+;; - `:child`, on the wallet a child refunds to, until the child is sealed;
+;; - `:dispatch`, on a dispatch record's payer, until the record settles.
+;;
+;; New liability is leased only while the wallet is `:open`. A close request
+;; moves it to `:closing`; the release of its last lease (in the same swap)
+;; to `:sealing`, where its ledger's close worker, the only one that seals,
+;; finds it. Nothing waits on itself, and the Room root is never leased or
+;; sealed. A lease taken on a wallet without an entry (the root) is no lease.
+
+(defonce ^:private wallet-leases
+  ;; wallet uuid -> {:state :open|:closing|:sealing
+  ;;                 :leases {handle {:kind :subject}}
+  ;;                 :room ledger room, :ledger its id
+  ;;                 :refund-to uuid, :parent-lease [wallet handle]
+  ;;                 :destination where a historical wallet refunds
+  ;;                 :waiters [promise] :attempt {:running? :n :next-at}}
+  (atom {}))
+
+(def ^:dynamic *close-await-ms*
+  "How long a Run's finish waits for its wallet's seal before it publishes
+   with `:run/wallet-closure :pending` (the seal still happens)."
+  30000)
+
+(defn- seal-store
+  "The ledger store a seal is made on: the wallet's ledger Room's own."
+  [room]
+  (let [s (:store room)]
+    (when-not (satisfies? store/PWalletSeal s)
+      (throw (ex-info "Room has no ledger that seals wallets"
+                      {:type ::resource-store-unavailable :room-id (:id room)})))
+    s))
+
+(declare signal-close!)
+
+(defn- settle-entry
+  "`e` after a lease left it: a closing wallet without leases is sealing."
+  [e]
+  (if (and (= :closing (:state e)) (empty? (:leases e))) (assoc e :state :sealing) e))
+
+(defn- release-in [m wallet handle]
+  (if (get-in m [wallet :leases handle])
+    (update m wallet #(settle-entry (update % :leases dissoc handle)))
+    m))
+
+(defn- signal-sealing!
+  "Signal the close worker of every wallet that `old` → `new` moved to
+   `:sealing`."
+  [old new]
+  (doseq [[w e] new
+          :when (and (= :sealing (:state e)) (not= :sealing (get-in old [w :state])))]
+    (signal-close! (:ledger e))))
+
+(defn release-lease!
+  "Release lease `handle` on `wallet` (idempotent; nil is no lease)."
+  [wallet handle]
+  (when handle
+    (let [[old new] (swap-vals! wallet-leases release-in wallet handle)]
+      (signal-sealing! old new)))
+  nil)
+
+(defn acquire-lease!
+  "A lease of `kind` on `subject` for `wallet`: its handle, or nil when
+   `wallet` has no entry in this process (the Room root). Liability is leased
+   only while the wallet is `:open`; otherwise throws `::wallet-closing`."
+  [wallet kind subject]
+  (let [handle (Object.)
+        [old new] (swap-vals! wallet-leases
+                              (fn [m]
+                                (if (= :open (get-in m [wallet :state]))
+                                  (assoc-in m [wallet :leases handle] {:kind kind :subject subject})
+                                  m)))]
+    (cond
+      (nil? (get old wallet)) nil
+      (get-in new [wallet :leases handle]) handle
+      :else (throw (ex-info "The wallet is closing: it takes no new liability"
+                            {:type ::wallet-closing :wallet wallet :lease kind
+                             :state (get-in old [wallet :state])})))))
+
+(defn open-wallet!
+  "Begin the closure custody of closable wallet `wallet` of ledger Room
+   `room`, refunding to `refund-to` (its grant source), BEFORE the call that
+   funds it can commit: its `:owner` and `:funding` leases, and a `:child`
+   lease on `refund-to` (refused while that wallet is closing). Returns the
+   funding lease's handle (release it when the funding call returned)."
+  [room wallet refund-to]
+  (let [child (acquire-lease! refund-to :child wallet)
+        owner (Object.) funding (Object.)
+        ledger (store/-ledger-id (seal-store room))
+        [old _] (swap-vals! wallet-leases
+                            (fn [m]
+                              (if (contains? m wallet)
+                                m
+                                (assoc m wallet {:state :open :room room :ledger ledger
+                                                 :refund-to refund-to
+                                                 :parent-lease (when child [refund-to child])
+                                                 :leases {owner {:kind :owner} funding {:kind :funding}}}))))]
+    (when (contains? old wallet)
+      (release-lease! refund-to child)
+      (throw (ex-info "The wallet is open already" {:type ::wallet-open :wallet wallet})))
+    funding))
+
+(defn- resume-wallet!
+  "A replayed funding of closable wallet `wallet` (its receipt exists):
+   unless it is sealed, or this process holds its custody already, its
+   custody begins as `open-wallet!`'s does, without a funding call. So a
+   wallet whose funding is answered from its receipt is fenced like any
+   other: its dispatches and children take leases, and its owner's end
+   closes it."
+  [room wallet refund-to]
+  (when-not (or (contains? @wallet-leases wallet)
+                (store/-wallet-seal (seal-store room) wallet))
+    (try
+      (release-lease! wallet (open-wallet! room wallet refund-to))
+      (catch clojure.lang.ExceptionInfo e
+        ;; another caller began it meanwhile
+        (when-not (= ::wallet-open (:type (ex-data e))) (throw e))))))
+
+(defn- close-entry [e release-owner?]
+  (settle-entry
+   (cond-> e
+     release-owner? (update :leases #(into {} (remove (comp #{:owner} :kind val)) %))
+     (= :open (:state e)) (assoc :state :closing))))
+
+(defn release-owner!
+  "The owner of `wallet` ended (a fork world completed): its `:owner` lease
+   goes."
+  [wallet]
+  (let [[old new] (swap-vals! wallet-leases
+                              (fn [m]
+                                (if (contains? m wallet)
+                                  (update m wallet (fn [e] (settle-entry (update e :leases #(into {} (remove (comp #{:owner} :kind val)) %)))))
+                                  m)))]
+    (signal-sealing! old new))
+  nil)
+
+(defn- sealing-store
+  "`room`'s store when its ledger seals wallets, else nil (a Room without a
+   conserved-resource ledger has no closable wallet)."
+  [room]
+  (let [s (:store room)] (when (satisfies? store/PWalletSeal s) s)))
+
+(defn- request! [room wallet release-owner?]
+  (let [ledger (some-> room sealing-store store/-ledger-id)
+        [old new] (swap-vals! wallet-leases
+                              (fn [m]
+                                (cond
+                                  (contains? m wallet) (update m wallet close-entry release-owner?)
+                                  ;; no entry: a wallet whose owner ended before
+                                  ;; this process (a fork row of an earlier
+                                  ;; boot), or one sealed already: the worker
+                                  ;; seals it, or finds its seal
+                                  ledger (assoc m wallet {:state :sealing :room room
+                                                        :ledger ledger
+                                                        :destination (room-wallet-id (:id room))
+                                                        :leases {}})
+                                  :else m)))]
+    (signal-sealing! old new))
+  nil)
+
+(defn request-close!
+  "Ask for the close of `wallet`: no new liability from now; it is sealed
+   once its last lease is released (its owner's included). Never waits.
+   `room` (its ledger Room) is needed only when this process holds no entry
+   for it (an owner that ended before this boot). Idempotent."
+  ([wallet] (request! nil wallet false))
+  ([room wallet] (request! room wallet false)))
+
+(defn close-wallet!
+  "The owner of `wallet` ended: release its `:owner` lease and ask for its
+   close (`request-close!`). Never waits; `await-closed!` does."
+  [room wallet]
+  (request! room wallet true))
+
+(defn closure-state
+  "Where `wallet`'s closure is in this process: `:open`, `:closing`,
+   `:sealing`, or nil (no entry: not closable here, or sealed)."
+  [wallet]
+  (get-in @wallet-leases [wallet :state]))
+
+(defn- leased-room [wallet] (get-in @wallet-leases [wallet :room]))
+
+(defn await-closed!
+  "Wait up to `timeout-ms` for `wallet`'s seal: `{:state :sealed :seal s}`,
+   `{:state :absent}` (its account never came to exist), or `{:state
+   :pending}` (not in time, or, without an entry here, not closed). `room` is
+   its ledger Room."
+  [room wallet timeout-ms]
+  (let [p (promise)
+        [old _] (swap-vals! wallet-leases
+                            (fn [m] (if (contains? m wallet)
+                                      (update-in m [wallet :waiters] (fnil conj []) p)
+                                      m)))]
+    (cond
+      (contains? old wallet) (deref p timeout-ms {:state :pending})
+      (nil? (sealing-store room)) {:state :absent}
+      :else
+      (if-let [s (store/-wallet-seal (sealing-store room) wallet)]
+        {:state :sealed :seal s}
+        (if (try (balance room (kontor/account-ref wallet)) true
+                 (catch clojure.lang.ExceptionInfo e
+                   (if (= :kontor.resource/account-not-found (:type (ex-data e))) false (throw e))))
+          {:state :pending}
+          {:state :absent})))))
+
+;; The close worker: one host thread per ledger while it has wallets to seal.
+
+(defonce ^:private close-workers (atom {}))   ; ledger id -> {:thread :queue}
+(def ^:private close-worker-lock (Object.))
+
+(defn- closed!
+  "`wallet`'s seal committed (or was found, or its account never existed):
+   drop its entry, release its lease on its parent and deliver its waiters,
+   in one swap."
+  [wallet outcome]
+  (let [[old new] (swap-vals! wallet-leases
+                              (fn [m]
+                                (let [{:keys [parent-lease]} (get m wallet)
+                                      m (dissoc m wallet)]
+                                  (if-let [[parent handle] parent-lease]
+                                    (release-in m parent handle)
+                                    m))))
+        result (if (= :absent (:status outcome))
+                 {:state :absent}
+                 {:state :sealed :seal (:seal outcome)})]
+    (doseq [p (get-in old [wallet :waiters])] (deliver p result))
+    (signal-sealing! old new)))
+
+(defn- attempt-seal!
+  "One seal attempt of `wallet`, by its ledger's worker."
+  [wallet]
+  (let [[old new] (swap-vals! wallet-leases
+                              (fn [m]
+                                (if (and (= :sealing (get-in m [wallet :state]))
+                                         (not (get-in m [wallet :attempt :running?])))
+                                  (assoc-in m [wallet :attempt :running?] true)
+                                  m)))]
+    (when (and (get-in new [wallet :attempt :running?]) (not (get-in old [wallet :attempt :running?])))
+      (let [{:keys [room destination attempt]} (get new wallet)
+            outcome (try (store/-seal-wallet! (seal-store room)
+                                              {:wallet wallet :exit :close :destination destination})
+                         (catch Throwable t t))]
+        (if (instance? Throwable outcome)
+          (let [n (inc (:n attempt 0))]
+            (when (zero? (mod n 20))
+              (tel/log! {:level :warn :id ::seal-retrying
+                         :data {:wallet wallet :attempts n :error (ex-message outcome)}}
+                        "A wallet's seal keeps failing; it is retried"))
+            (swap! wallet-leases
+                   (fn [m] (if (contains? m wallet)
+                             (assoc-in m [wallet :attempt]
+                                       {:running? false :n n :last-error (ex-message outcome)
+                                        :next-at (+ (System/currentTimeMillis)
+                                                    (min 2000 (* 25 (bit-shift-left 1 (min n 7)))))})
+                             m))))
+          (closed! wallet outcome))))))
+
+(defn- due [ledger now]
+  (for [[w e] @wallet-leases
+        :when (and (= ledger (:ledger e)) (= :sealing (:state e))
+                   (not (get-in e [:attempt :running?]))
+                   (<= (get-in e [:attempt :next-at] 0) now))]
+    w))
+
+(defn- run-close-worker! [ledger ^java.util.concurrent.BlockingQueue queue]
+  (loop []
+    (let [ws (due ledger (System/currentTimeMillis))]
+      (if (seq ws)
+        (do (doseq [w ws]
+              (try (attempt-seal! w)
+                   (catch Throwable t
+                     (tel/log! {:level :error :id ::close-worker-failed :data {:wallet w :error (ex-message t)}}))))
+            (recur))
+        (let [exit? (locking close-worker-lock
+                      (when-not (some (fn [[_ e]] (and (= ledger (:ledger e)) (= :sealing (:state e))))
+                                      @wallet-leases)
+                        (swap! close-workers dissoc ledger)
+                        true))]
+          (when-not exit?
+            (.poll queue 25 java.util.concurrent.TimeUnit/MILLISECONDS)
+            (recur)))))))
+
+(defn- signal-close!
+  "Wake (or start) the close worker of `ledger`."
+  [ledger]
+  (locking close-worker-lock
+    (if-let [{:keys [^java.util.concurrent.BlockingQueue queue]} (get @close-workers ledger)]
+      (.offer queue true)
+      (let [queue (java.util.concurrent.LinkedBlockingQueue.)
+            thread (doto (Thread. ^Runnable #(run-close-worker! ledger queue)
+                                  (str "dvergr-close-worker-" ledger))
+                     (.setDaemon true))]
+        (swap! close-workers assoc ledger {:thread thread :queue queue})
+        (.start thread)))))
+
+(defn ^:no-doc reset-process-state!
+  "Forget every wallet's closure custody in this process, as a restart does:
+   for tests of the recovery after a crash."
+  []
+  (reset! wallet-leases {})
+  nil)
+
 (defn allocate-run!
   "Atomically create `run-id`'s wallet and split `resources` from its immediate
-   parent Run wallet, or from the Room root wallet for a top-level Run."
+   parent Run wallet, or from the Room root wallet for a top-level Run. The
+   wallet refunds there when it closes (`close-wallet!` at the Run's finish).
+   A replay of a committed allocation is answered from its receipt."
   [room run-id parent-run resources]
   (when (seq resources)
     (let [resource-store (resource-store! room)
@@ -133,15 +445,22 @@
                     :resources resources
                     :effective-date started-at}]
       {:wallet (kontor/account-ref (run-wallet-id run-id))
-       :receipt (store/-allocate-resource-wallet!
-                 resource-store
-                 {:id (run-wallet-id run-id)
-                  :purpose :run
-                  :owner [:run/id run-id]
-                  :name (str "Run " run-id)
-                  ;; it refunds where its grant came from
-                  :refund-to parent-wallet}
-                 transfer)})))
+       :receipt (let [wallet-spec {:id (run-wallet-id run-id)
+                                   :purpose :run
+                                   :owner [:run/id run-id]
+                                   :name (str "Run " run-id)
+                                   ;; it refunds where its grant came from
+                                   :refund-to parent-wallet}
+                      allocate! #(store/-allocate-resource-wallet! resource-store wallet-spec transfer)]
+                  (if (store/-resource-receipt resource-store (:id transfer))
+                    ;; replay first: a committed command takes no funding
+                    ;; lease, but its wallet is fenced as any other
+                    (let [receipt (allocate!)]
+                      (resume-wallet! room (run-wallet-id run-id) parent-wallet)
+                      receipt)
+                    (let [funding (open-wallet! room (run-wallet-id run-id) parent-wallet)]
+                      (try (allocate!)
+                           (finally (release-lease! (run-wallet-id run-id) funding))))))})))
 
 (defn consume!
   "Consume resources from one Run into the global sink. A stable UUID `:id` is
@@ -230,64 +549,38 @@
   (nth wallet-locks (mod (hash wallet) (count wallet-locks))))
 
 (defonce ^:private ledger-rooms
-  ;; room id -> {:room :forks}: the control Room whose ledger holds the
-  ;; wallets of Run worlds and granted forks (a world records only its Room's id,
-  ;; since a Room (store, connection) cannot live in forked state), and the
-  ;; forks granted a wallet from it whose remainder has not returned yet.
-  ;; An entry lives while its Room is registered or one of those wallets is
-  ;; open: the layer discards a closed room's forks when its world ends,
-  ;; after the room left the registry, and their wallets return to this
-  ;; ledger then. Runs spend from it only while admitted, and a room's close
-  ;; joins them before it unregisters. Holding an entry longer kept every
-  ;; closed Room — its world, bus log and stores, and so every weak-keyed
-  ;; table of that world — reachable for the life of the process.
+  ;; room id -> the control Room whose ledger holds the wallets of the Run
+  ;; worlds it records (a world records only its Room's id, since a Room
+  ;; (store, connection) cannot live in forked state), while it is
+  ;; registered: Runs spend from it only while admitted, and a room's close
+  ;; joins them before it unregisters. A granted fork's world finds its
+  ;; ledger through its wallet's closure entry instead (`open-wallet!`),
+  ;; which lives until the wallet is sealed. Holding an entry longer kept
+  ;; every closed Room — its world, bus log and stores, and so every
+  ;; weak-keyed table of that world — reachable for the life of the process.
   (atom {}))
 
 (defn ledger-room
   "The control Room registered for ledger room id `room-id`
-   (`register-ledger-room!`), or nil once that Room left the registry and
-   every wallet granted from it returned."
+   (`register-ledger-room!`), or nil once that Room left the registry."
   [room-id]
-  (:room (get @ledger-rooms room-id)))
-
-(defn- retired? [{:keys [room forks]}]
-  (and (empty? forks) (not (identical? room (rreg/lookup (:id room))))))
+  (get @ledger-rooms room-id))
 
 (defn register-ledger-room!
   "Make `room`'s ledger reachable from the wallets of the Run worlds it
    records (`dvergr.agent.world/open!` calls it), while `room` is
    registered."
   [room]
-  (swap! ledger-rooms update (:id room) #(assoc % :room room :forks (:forks % #{})))
+  (swap! ledger-rooms assoc (:id room) room)
   room)
-
-(defn grant-from-ledger-room!
-  "`register-ledger-room!`, and keep `room`'s ledger reachable until the
-   wallet of fork `fork-id`, granted from it, has returned
-   (`wallet-returned!`): also after `room` left the registry."
-  [room fork-id]
-  (swap! ledger-rooms update (:id room) #(-> % (assoc :room room) (update :forks (fnil conj #{}) fork-id)))
-  room)
-
-(defn wallet-returned!
-  "The wallet of fork `fork-id`, granted from ledger room `room-id`, has
-   returned: the ledger stays reachable for it no longer."
-  [room-id fork-id]
-  (swap! ledger-rooms (fn [m]
-                        (if-let [e (get m room-id)]
-                          (let [e (update e :forks disj fork-id)]
-                            (if (retired? e) (dissoc m room-id) (assoc m room-id e)))
-                          m)))
-  nil)
 
 (defn- drop-ledger-room!
   "The registry dropped room `room-id`: its ledger entry goes too, unless it
-   is the incarnation registered under the id since or a wallet granted from
-   it has not returned."
+   is the incarnation registered under the id since."
   [room-id]
   (swap! ledger-rooms (fn [m]
-                        (let [e (get m room-id)]
-                          (cond-> m (and e (retired? e)) (dissoc room-id))))))
+                        (let [r (get m room-id)]
+                          (cond-> m (and r (not (identical? r (rreg/lookup room-id)))) (dissoc room-id))))))
 
 (rreg/add-unregister-hook! ::ledger-rooms drop-ledger-room!)
 
@@ -322,6 +615,7 @@
           (throw (ex-info "World has no owned spending authority"
                           {:type ::unfunded-world :world-id (some-> w v2/world-id)})))
         (let [room (or (ledger-room (:room-id state))
+                       (leased-room (:wallet state))
                        (when (= (:room-id state) (get-in bound [:room :id])) (:room bound)))]
           (when-not room
             (throw (ex-info "World's resource ledger is unavailable"
@@ -496,38 +790,6 @@
                 (.setScale (bigdec (* 2 (+ (* in-tokens in-price) (* max-output output))))
                            0 java.math.RoundingMode/CEILING)))))))))
 
-(declare return!)
-
-(defn reconcile-return!
-  "Host cleanup boundary: AFTER physical quiescence, reconcile an uncertain
-   allocation and return its remaining balance. Store failures retain ownership
-   and retry with stable transfer identities. Never call from a drain."
-  [room run-id parent-run allocation-state]
-  (let [allocated?
-        (loop []
-          (case @allocation-state
-            (:not-requested :not-started) false
-            :allocated true
-            (:attempting :uncertain)
-            (let [outcome (try
-                            (if (satisfies? store/PResourceStore (:store room))
-                              (boolean (store/-resource-receipt (:store room) (allocation-id run-id)))
-                              false)
-                            (catch Throwable t t))]
-              (if (instance? Throwable outcome)
-                (do (Thread/sleep 25) (recur))
-                outcome))))]
-    (when allocated?
-      (loop []
-        (let [outcome (try
-                        (let [remaining (run-balance room run-id)]
-                          (when (seq remaining) (return! room run-id parent-run remaining)))
-                        :returned
-                        (catch Throwable t t))]
-          (when (instance? Throwable outcome)
-            (Thread/sleep 25)
-            (recur)))))))
-
 (defn funded-grant?
   "Does a child's grant `resources` fund provider calls: money to pay them
    and admissions to make them (doc/design/runs-as-worlds.md, Budgets as a
@@ -573,6 +835,33 @@
 
 (declare append-dispatch!)
 
+(defn- publish-dispatch!
+  "Publish dispatch `record`, after a `:dispatch` lease on each wallet that
+   pays it (`payers`): a wallet that is closing refuses it before any effect.
+   The record keeps its leases until it settles (`settle-record!`)."
+  [record payers]
+  (let [leases (reduce (fn [acquired w]
+                         (let [h (try (acquire-lease! w :dispatch (:id record))
+                                      (catch Throwable t
+                                        (doseq [[w h] acquired] (release-lease! w h))
+                                        (throw t)))]
+                           (cond-> acquired h (conj [w h]))))
+                       [] (distinct (keep :wallet payers)))
+        record (assoc record :leases leases)]
+    (try
+      (append-dispatch! record)
+      record
+      (catch Throwable t
+        (doseq [[w h] leases] (release-lease! w h))
+        (throw t)))))
+
+(defn- admission-payer
+  "Who pays a dispatch's admission (`admit-model-dispatch!`)."
+  []
+  (or (current-payer)
+      (when-let [{:keys [room run-id]} *model-scope*]
+        (when run-id {:room room :wallet (run-wallet-id run-id)}))))
+
 (defn- open-dispatch-wallet! [room spec]
   (try (store/-open-resource-wallet! (resource-store! room) spec)
        (catch Throwable error
@@ -581,7 +870,7 @@
 
 (defn- reserve!
   "Publish reservation identity BEFORE either wallet creation or transfer."
-  [{:keys [room wallet] :as payer} amount]
+  [{:keys [room wallet] :as payer} amount payers]
   (let [id (UUID/randomUUID)
         reservation (stable-id [:dvergr/reservation id])
         record {:id id :wallet reservation :amount amount :payer payer
@@ -589,7 +878,7 @@
                                   :source (kontor/account-ref wallet)
                                   :destination (kontor/account-ref reservation)
                                   :effective-date (java.util.Date.) :resources {microdollars amount}}}]
-    (append-dispatch! record)
+    (publish-dispatch! record payers)
     (open-dispatch-wallet! room
                            {:id reservation :purpose :reservation :name (str "dispatch " id)
                             :refund-to wallet})
@@ -610,12 +899,11 @@
         (when-not *dispatches*
           (throw (ex-info "A funded model dispatch must be made by a model call that settles it"
                           {:type ::unsettled-dispatch}))))
-      (if (and payer (pos? amount))
-        (reserve! payer amount)
-        (when *dispatches*
-          (let [record {:id (UUID/randomUUID) :amount 0M :payer payer}]
-            (append-dispatch! record)
-            record))))))
+      (let [payers [(admission-payer) payer]]
+        (if (and payer (pos? amount))
+          (reserve! payer amount payers)
+          (when *dispatches*
+            (publish-dispatch! {:id (UUID/randomUUID) :amount 0M :payer payer} payers)))))))
 
 (defn dispatch-entered!
   "The next native call may reach the provider. Recovery never enters HTTP."
@@ -679,7 +967,9 @@
               (catch Throwable error
                 (throw (ex-info "Model dispatch accounting requires reconciliation"
                                 {:type ::dispatch-accounting-failed :dispatch id :phase :excess} error)))))))
-      (update-dispatch! id assoc :settled? true))))
+      (update-dispatch! id assoc :settled? true)
+      ;; settled: its wallets may close
+      (doseq [[w h] (:leases r)] (release-lease! w h)))))
 
 (defn dispatch-status!
   "Record refusal evidence before its fallible refund. A lost refund ACK must
@@ -832,7 +1122,7 @@
                 (complete-dispatch-call! owner id ds)
                 (catch Throwable error (hold-dispatch-call! owner id ds error)))))))
       (when (seq (:calls @owner))
-        ;; Cleanup is externally supervised, like reconcile-return!. A store
+        ;; Cleanup is externally supervised, like a wallet's close. A store
         ;; failure or interrupt cannot silently abandon its owned obligations.
         (try (Thread/sleep 25) (catch InterruptedException _))
         (recur)))))
@@ -939,17 +1229,3 @@
         (do (update-dispatch! (:id record) assoc :admission-command command :admission-payer payer)
             (submit-dispatch-command! (:id record) :admission-command payer))
         (store/-transfer-resources! (resource-store! (:room payer)) command)))))
-
-(defn return!
-  "Return an explicit positive vector from a Run to its immediate parent/Room."
-  [room run-id parent-run resources]
-  (store/-transfer-resources!
-   (resource-store! room)
-   {:id (return-id run-id)
-    :kind :return
-    :source (kontor/account-ref (run-wallet-id run-id))
-    :destination (kontor/account-ref
-                  (if parent-run
-                    (run-wallet-id parent-run)
-                    (room-wallet-id (:id room))))
-    :resources resources}))

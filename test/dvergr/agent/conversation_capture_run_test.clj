@@ -127,7 +127,8 @@
   ;; oracle meaningful. This stub is NOT a native accounting/cleanup proof;
   ;; the fixture explicitly returns the actual balance below before teardown.
   (with-redefs [providers/ensure-initialized! (constantly nil)
-                program/return-unused-resources! (fn [& _] nil)
+                program/close-run-wallet! (fn [& _] nil)
+                program/await-run-wallet! (fn [& _] nil)
                 agent/run-agent-turn!
                 (fn [ctx opts]
                   (if (zero? (:turn-number opts))
@@ -177,6 +178,7 @@
                (let [remaining (into {} (filter (fn [[_ amount]] (pos? amount)))
                                      (resource/run-balance room id))]
                  (when (seq remaining)
-                   (resource/return! room id nil remaining))
+                   (resource/close-wallet! room id)
+                   (resource/await-closed! room id 10000))
                  (is (empty? (resource/run-balance room id))
                      "The deliberately retained fixture grant is returned before deleting its store"))))))))))
