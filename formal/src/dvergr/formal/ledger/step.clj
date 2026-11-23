@@ -207,6 +207,9 @@
     [(alloc w x now) (Option.some LedXfer x)]
     [(unit u) (Option.none LedXfer)]))
 
+(a/defn led-cmd-now [c :- LedCmd] Nat
+  (match c [(xfer x now) now] [(open w) 0] [(alloc w x now) now] [(unit u) 0]))
+
 (a/defn led-end-run [r :- Nat, e :- LedEnt] LedEnt
   (if (Nat.beq (:id e) r) (LedEnt.mk (:id e) (:run e) true) e))
 
