@@ -64,7 +64,7 @@
         (d/close-room! room)
         (dh/release conn)))))
 
-(deftest actual-reservations-holds-and-charges-count-once
+(deftest actual-reservations-settlements-and-charges-count-once
   (let [[room conn] (ledger-room)
         id (random-uuid)
         run-world (atom nil)]
@@ -85,9 +85,10 @@
           (is (= {resource/microdollars 30M} (budget/spend-of room id)))
           (resource/dispatch-status! 200)
           (resource/settle-dispatches! 7M)
-          (is (= {resource/microdollars 7M} (budget/spend-of room id)))
-          (resource/charge-spend! 7M)
-          (is (= {resource/microdollars 7M} (budget/spend-of room id))))
+          (is (= {resource/microdollars 7M} (budget/spend-of room id))
+              "the settlement consumed the answer's cost; its consumers do not charge it again")
+          (resource/charge-spend! 2M)
+          (is (= {resource/microdollars 9M} (budget/spend-of room id)) "a charge of its own adds once"))
         (world/settle! @run-world :failed)
         (run/finish! id :failed {:reason :test-cleanup}))
       (finally

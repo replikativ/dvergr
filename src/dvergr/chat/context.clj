@@ -158,8 +158,10 @@
 
    Returns:
      {:cost-microdollars N :threshold-crossed? bool :threshold-level kw}"
-  [chat-ctx resource-type amount & {:keys [model provider tool] :as opts}]
-  ;; `opts` may carry :prompt-tokens, for the pricing band (`acct/calculate-cost`)
+  [chat-ctx resource-type amount & {:keys [model provider tool settled?] :as opts}]
+  ;; `opts` may carry :prompt-tokens, for the pricing band (`acct/calculate-cost`);
+  ;; `:settled?` when the answer's settlement already paid it on the ledger
+  ;; (`:usage-settled`): recorded and counted, not charged again
   (let [cost (acct/calculate-cost resource-type amount opts)
         ;; Atomic threshold detection: the crossed threshold is computed INSIDE
         ;; the swap (pure) and read back from the resulting state — never via a
@@ -183,7 +185,9 @@
         threshold-info (::just-crossed new-state)
         ;; model spend on the one ledger: a Run with a microdollar wallet pays
         ;; from it, and has no more budget when it is empty
-        {:keys [exhausted?]} ((requiring-resolve 'dvergr.resource/charge-spend!) cost)
+        exhausted? (if settled?
+                     (and (pos? cost) ((requiring-resolve 'dvergr.resource/spend-exhausted?)))
+                     (:exhausted? ((requiring-resolve 'dvergr.resource/charge-spend!) cost)))
         _ (when exhausted?
             ;; the budget ends at what was used: `:used` stays the spend
             ;; (receipts and reports read it), the total comes down to it
@@ -212,11 +216,13 @@
      chat-ctx - ChatContext
      type - :input-tokens or :output-tokens
      amount - Token count
-     opts - {:model model-id} for cost calculation"
+     opts - {:model model-id} for cost calculation; `:settled?` when the
+            answer's settlement paid it (`:usage-settled`)"
   ([chat-ctx type amount]
    (account-tokens! chat-ctx type amount {}))
-  ([chat-ctx type amount {:keys [model prompt-tokens]}]
-   (account-usage! chat-ctx type amount :model model :prompt-tokens prompt-tokens)))
+  ([chat-ctx type amount {:keys [model prompt-tokens settled?]}]
+   (account-usage! chat-ctx type amount :model model :prompt-tokens prompt-tokens
+                   :settled? settled?)))
 
 (defn mark-usage-incomplete!
   "Missing dimensions stay missing even if later steps report those tokens."

@@ -95,7 +95,7 @@
   (with-funded-run
     4M 50000M
     (fn [room run-id]
-      (doseq [kind [:grant :return]]
+      (doseq [kind [:consume :return]]
         (binding [gateway/*request-fn* (constantly {:status 200})
                   resource/*dispatches* (atom [])
                   resource/*dispatch-bound* 5000M]
@@ -150,9 +150,9 @@
             (fn [commit! command]
               (swap! commands conj command)
               (let [result (commit!)]
-                (when (and @fail? (= :grant (:kind command))
-                           (= (resource/hold-wallet-id run-id) (second (:destination command))))
-                  (throw (IOException. "Hold committed; acknowledgement unavailable")))
+                (when (and @fail? (= :consume (:kind command))
+                           (contains? (:resources command) resource/microdollars))
+                  (throw (IOException. "Settlement committed; acknowledgement unavailable")))
                 result))
             (fn []
               (is (thrown? clojure.lang.ExceptionInfo
@@ -167,8 +167,7 @@
                 (is (= :done (deref a 5000 :timeout)))
                 (is (= :done (deref b 5000 :timeout))))
               (is (= :complete (:reservation-reconciliation (resource/dispatch-accounting-state owner))))
-              (is (= :not-established (:usage-consumption (resource/dispatch-accounting-state owner))))
-              (is (= 1 (count (:hold-transfers (resource/dispatch-accounting-state owner)))))
+              (is (= :settled (:usage-consumption (resource/dispatch-accounting-state owner))))
               (is (= 8800M (left room run-id)))
               (is (thrown? clojure.lang.ExceptionInfo (gateway/request! request)))
               (doseq [[_ attempts] (group-by :id @commands)] (is (apply = attempts))))))))))
@@ -222,8 +221,7 @@
               (is @closed?)
               (reset! fail? false)
               (resource/reconcile-dispatch-owner! owner)
-              (is (= 10000M (left room run-id)))
-              (is (empty? (:hold-transfers (resource/dispatch-accounting-state owner)))))))))))
+              (is (= 10000M (left room run-id))))))))))
 
 (deftest active-call-is-not-physical-return-and-sealed-scope-cannot-admit
   (let [owner (resource/make-dispatch-owner) entered (promise) release (promise)
@@ -261,7 +259,6 @@
                 (resource/settle-dispatches! 100M)))
             (resource/settle-dispatches! 1000M))
           (is (= 8900M (left room run-id)))
-          (is (= 2 (count (:hold-transfers (resource/dispatch-accounting-state owner)))))
           (is (= :complete (:reservation-reconciliation (resource/dispatch-accounting-state owner)))))))))
 
 (deftest a-refused-settlement-command-remains-an-outstanding-obligation
@@ -362,7 +359,14 @@
             (finally (deliver start true) (deliver release true)
                      (when @child (deref @child 5000 nil)))))))))
 
-(deftest the-answer-settles-its-reservation-and-the-charge-draws-on-it
+(defn- consumed
+  "Microdollars the Room's ledger consumed into its sink."
+  [room]
+  (reduce (fn [n {:keys [kind resources]}]
+            (if (= :consume kind) (+ n (get resources resource/microdollars 0M)) n))
+          0M (:transfers (store/-resource-read-view (:store room)))))
+
+(deftest the-answer-settles-its-reservation-by-consuming-its-cost
   (with-funded-run
     2M 1000000M
     (fn [room run-id]
@@ -373,20 +377,41 @@
         (is (= 995000M (left room run-id)) "the bound is reserved before the answer")
         (resource/settle-dispatches! 1200M)
         (is (= 998800M (left room run-id)) "the rest returns once the usage is known")
-        (testing "the charge that follows from the same usage debits nothing again"
-          (is (= 1200M (:charged (resource/charge-spend! 1200M))))
-          (is (= 998800M (left room run-id))))
+        (is (= 1200M (consumed room)) "the settlement consumed the usage's cost: nothing is held")
         (testing "settling again changes nothing"
           (resource/settle-dispatches! 1200M)
-          (is (= 998800M (left room run-id))))
-        (testing "the same charge replayed (its scope charged again) debits nothing"
-          (binding [resource/*spend-wallet* (resource/spending (resource/spend-wallet room run-id)
-                                                               [:test run-id])]
-            (is (= 1200M (:charged (resource/charge-spend! 1200M)))))
-          (is (= 998800M (left room run-id))))
-        (testing "a further charge, with nothing held, comes from the wallet"
+          (is (= 998800M (left room run-id)))
+          (is (= 1200M (consumed room))))
+        (testing "a further charge is a charge of its own, from the wallet"
           (is (= 100M (:charged (resource/charge-spend! 100M))))
           (is (= 998700M (left room run-id))))))))
+
+(deftest a-cost-beyond-the-bound-takes-the-rest-from-the-wallet
+  (with-funded-run
+    2M 10000M
+    (fn [room run-id]
+      (binding [gateway/*request-fn* (fn [_] {:status 200})
+                resource/*dispatches* (atom [])
+                resource/*dispatch-bound* 1000M]
+        (gateway/request! request)
+        (resource/settle-dispatches! 1200M)
+        (is (= 8800M (left room run-id)) "1000 from the reservation, 200 from the wallet")
+        (is (= 1200M (consumed room)))
+        (testing "settling again debits the rest once"
+          (resource/settle-dispatches! 1200M)
+          (is (= 8800M (left room run-id))))))))
+
+(deftest a-cost-beyond-what-is-left-takes-what-is-left
+  (with-funded-run
+    1M 1000M
+    (fn [room run-id]
+      (binding [gateway/*request-fn* (fn [_] {:status 200})
+                resource/*dispatches* (atom [])
+                resource/*dispatch-bound* 900M]
+        (gateway/request! request)
+        (resource/settle-dispatches! 5000M)
+        (is (= 0M (left room run-id)) "the provider was paid: the wallet gives what it has")
+        (is (= 1000M (consumed room)))))))
 
 (deftest an-ambiguous-dispatch-keeps-its-reservation
   (with-funded-run
@@ -499,32 +524,19 @@
     (gateway/request! request)
     (resource/settle-dispatches! cost)))
 
-(deftest a-charge-draws-on-every-hold-before-the-wallet
+(deftest settled-calls-keep-nothing-and-a-later-charge-pays-from-the-wallet
   (with-funded-run
     3M 1000000M
     (fn [room run-id]
       (settled-dispatch! 100M)
       (settled-dispatch! 200M)
       (is (= 999700M (left room run-id)))
-      (is (= 300M (:charged (resource/charge-spend! 300M))))
-      (is (= 999700M (left room run-id)) "both holds paid it, nothing stranded")
+      (is (= 300M (consumed room)) "each settlement consumed its own call's cost")
+      (is (every? #(not= :hold (:purpose %))
+                  (vals (:accounts (store/-resource-read-view (:store room)))))
+          "no hold account is opened")
       (is (= 50M (:charged (resource/charge-spend! 50M))))
       (is (= 999650M (left room run-id))))))
-
-(deftest a-replayed-wallet-charge-does-not-draw-a-later-hold
-  (with-funded-run
-    2M 1000000M
-    (fn [room run-id]
-      (let [scope [:replay run-id]]
-        (binding [resource/*spend-wallet* (resource/spending (resource/spend-wallet room run-id) scope)]
-          (is (= 50M (:charged (resource/charge-spend! 50M)))))
-        (is (= 999950M (left room run-id)))
-        (settled-dispatch! 100M)
-        (is (= 999850M (left room run-id)))
-        (binding [resource/*spend-wallet* (resource/spending (resource/spend-wallet room run-id) scope)]
-          (is (= 50M (:charged (resource/charge-spend! 50M))) "the replay finds its wallet debit"))
-        (is (= 100M (:charged (resource/charge-spend! 100M))) "the hold is still there for its own charge")
-        (is (= 999850M (left room run-id)))))))
 
 (deftest a-model-call-reserves-from-its-request-and-settles-at-the-usage-price
   (with-funded-run
@@ -545,6 +557,7 @@
                            #'dvergr.model.providers/ensure-initialized! (constantly nil)}
             #(let [response (chat/chat [{:role "user" :content "hello"}] {:model model :max-tokens 100})]
                (is (= "hi" (:content response)))
+               (is (true? (:usage-settled response)) "the answer says its settlement paid it")
                (is (< @seen 10000000M) "the bound was reserved before the dispatch left")
                (is (= (- 10000000M (bigdec (+ (* 100 input) (* 10 output))))
                       (left room run-id))
@@ -594,9 +607,7 @@
                               [?l :ledger/resource ?resource]
                               [?l :ledger/model ?model] [?l :ledger/cost-microdollars ?cost]]
                             @(:db-conn ctx) (:chat-id ctx)))))
-          (is (zero? (get (resource/balance room (kontor.resource/account-ref
-                                                  (resource/hold-wallet-id (resource/run-wallet-id run-id))))
-                          resource/microdollars 0M)) "accounting consumed the settled hold")
+          (is (= 3000M (consumed room)) "the settlement paid the usage; the turn did not pay it again")
           (finally (chat-ctx/close-chat! ctx)))))))
 
 (deftest anthropic-usage-counts-cached-input-and-is-final-with-the-stop-reason
@@ -633,39 +644,6 @@
         (is (= 100000 (:microdollars (dvergr.agent.spend/of-budget
                                       "claude-opus-4-7"
                                       {:used 100000 :by-type {:cache-write-1h-tokens 10000}}))))))))
-
-(deftest the-hold-is-on-the-ledger-and-a-failed-draw-keeps-it
-  (with-funded-run
-    2M 1000000M
-    (fn [room run-id]
-      (let [hold (kontor.resource/account-ref (resource/hold-wallet-id (resource/run-wallet-id run-id)))
-            held #(get (resource/balance room hold) resource/microdollars 0M)]
-        (settled-dispatch! 100M)
-        (is (= 100M (held)) "the settled cost is a ledger balance, not process state")
-        (testing "a draw the ledger refuses leaves the hold as it was"
-          (let [move @#'resource/move!]
-            (with-redefs-fn {#'resource/move!
-                             (fn [& [_ _ kind :as args]]
-                               (if (= :consume kind)
-                                 (throw (ex-info "ledger unavailable" {}))
-                                 (apply move args)))}
-              #(is (thrown? Exception (resource/charge-spend! 100M)))))
-          (is (= 100M (held))))
-        (testing "a hold that cannot be read sends nothing to the wallet"
-          (let [read resource/balance]
-            (with-redefs [resource/balance (fn [r account]
-                                             (if (= account hold)
-                                               (throw (ex-info "ledger unavailable" {}))
-                                               (read r account)))]
-              (is (thrown? Exception (resource/charge-spend! 100M)))))
-          (is (= 100M (held)))
-          (is (= 999900M (left room run-id))))
-        (testing "the charge made again draws on it"
-          (binding [resource/*spend-wallet* (resource/spending (resource/spend-wallet room run-id)
-                                                               [:test run-id])]
-            (is (= 100M (:charged (resource/charge-spend! 100M)))))
-          (is (= 0M (held)))
-          (is (= 999900M (left room run-id))))))))
 
 (deftest a-long-prompt-is-bounded-settled-and-charged-at-its-band
   (let [haiku (registry/get-model "claude-haiku-5-5")

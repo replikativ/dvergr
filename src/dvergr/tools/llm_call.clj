@@ -23,7 +23,8 @@
 
 (defn cheap-llm-call
   "Make a cheap one-shot LLM call synchronously.
-   Returns {:text :usage :model} on success, {:error} on failure.
+   Returns {:text :usage :model} on success (with `:usage-settled` when its
+   settlement already paid it on the ledger), {:error} on failure.
 
    opts:
    - :model      — model ID override (default: minimax-m3)
@@ -41,28 +42,30 @@
                                       (cond-> {:model model :max-tokens max-tokens
                                                :model-config-key (if (:model opts) :model "LLM_CALL_MODEL")}
                                         system (assoc :system system)))]
-      {:text  (or (:content result) "")
-       :usage (:usage result)
-       :model (or (:model result) model)})
+      (cond-> {:text  (or (:content result) "")
+               :usage (:usage result)
+               :model (or (:model result) model)}
+        (:usage-settled result) (assoc :usage-settled true)))
     (catch Exception e
       {:error (.getMessage e)})))
 
 (defn- account-llm-call! [chat-ctx result]
   (when (and chat-ctx (:usage result) (not (:error result)))
     (let [{:keys [input-tokens output-tokens input output]} (:usage result)
-          m (:model result)
+          opts {:model (:model result) :settled? (boolean (:usage-settled result))}
           in  (or input-tokens input 0)
           out (or output-tokens output 0)]
       (when (pos? in)
-        (chat-ctx/account-tokens! chat-ctx :input-tokens in {:model m}))
+        (chat-ctx/account-tokens! chat-ctx :input-tokens in opts))
       (when (pos? out)
-        (chat-ctx/account-tokens! chat-ctx :output-tokens out {:model m})))))
+        (chat-ctx/account-tokens! chat-ctx :output-tokens out opts)))))
 
 (defn account-response!
   "Charge a model response (its :usage, as model.chat returns it) to
-   `chat-ctx`: the accounting every sandbox model call shares."
+   `chat-ctx`: the accounting every sandbox model call shares. A response its
+   settlement paid (`:usage-settled`) is recorded, not charged again."
   [chat-ctx response]
-  (account-llm-call! chat-ctx {:usage (:usage response) :model (:model response)}))
+  (account-llm-call! chat-ctx (select-keys response [:usage :model :usage-settled])))
 
 (tools/register!
  {:name        "llm_call"

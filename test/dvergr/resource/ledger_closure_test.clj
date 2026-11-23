@@ -69,6 +69,13 @@
                       [[purpose id] left]))))
           accounts)))
 
+(defn- consumed
+  "What the Room's ledger consumed into its sink, by commodity."
+  [room]
+  (reduce (fn [out {:keys [kind resources]}]
+            (if (= :consume kind) (merge-with + out resources) out))
+          {} (:transfers (room-store/-resource-read-view (:store room)))))
+
 (def ^:private request
   {:url "https://model.test/v1/chat/completions" :method :post
    :credentials (gateway/static-credentials :test {} #{"https://model.test"})})
@@ -93,12 +100,14 @@
 (deftest a-finished-runs-hold-keeps-nothing
   ;; A funded protocol Run makes one model call the way `dvergr.model.chat`
   ;; does: its dispatch reserves a bound of 5000, the answer's usage costs
-  ;; 1200 (held, 3800 released), then the Run's charges for that usage follow
-  ;; (`charge-spend!`, as `chat.context/account-usage!` and
-  ;; `resource/charge-usage!` make them). The Run's host finish reconciles its
+  ;; 1200. Its settlement consumes the 1200 and releases 3800 (design v4,
+  ;; S1: nothing is held, and the consumers of a settled answer —
+  ;; `chat.context/account-usage!`, `resource/charge-usage!` — do not charge
+  ;; it again). A further charge of 500 (`charge-spend!`) is a charge of its
+  ;; own, from the Run's wallet. The Run's host finish reconciles its
   ;; dispatch owner and returns its wallet (`program/finish-run!`).
-  (doseq [[why charged] [["the charge draws part of the hold" 500M]
-                         ["the Run ends before it charges the usage" nil]]]
+  (doseq [[why charged] [["a further charge follows the settled call" 500M]
+                         ["the Run ends after its settled call" nil]]]
     (testing why
       (let [[room conn] (ledger-room {usd 1000000M dispatch 2M})
             team (roster/make-agent (roster/make-roster)
@@ -125,15 +134,17 @@
             (is (= :completed (:run/status result)) (pr-str result))
             (is (= {} (resource/run-balance room run-id)) "the Run's wallet returned")
             (is (= {} (stranded room))
-                "the Run's hold, reservation and wallet keep nothing once it has finished"))
+                "the Run's hold, reservation and wallet keep nothing once it has finished")
+            (is (= (+ 1200M (or charged 0M)) (get (consumed room) usd))
+                "the settlement paid the call's usage once, the further charge its own"))
           (finally (close! room conn)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Bug 2: a fork's return is not fenced against a late release
 
 (deftest a-discarded-forks-grant-returns-whole-after-its-owner-reconciles
-  ;; A granted fork's model call: its reservation settles as a hold of 1200
-  ;; and a release of 3800; the release is refused before it commits, so the
+  ;; A granted fork's model call: its reservation settles by consuming 1200
+  ;; and releasing 3800; the release is refused before it commits, so the
   ;; call exits with its owner keeping it. The fork is discarded (its wallet
   ;; returns), then the owner reconciles (`program/finish-run!` does this
   ;; after the Run's program, which may have discarded the fork, returned).

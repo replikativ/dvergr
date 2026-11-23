@@ -393,17 +393,16 @@
 ;;
 ;; - a definitive refusal (an HTTP error status, or refused before it left)
 ;;   is returned whole at once, so the next attempt can reserve;
-;; - the answer, when the provider reported its final usage, returns what
-;;   exceeds that usage's cost to the wallet and moves the cost to the
-;;   wallet's hold (`hold-wallet-id`), a durable account the charges that
-;;   follow from the same usage (`charge-spend!`) consume first, under their
-;;   own debit ids;
+;; - the answer, when the provider reported its final usage, consumes that
+;;   usage's cost from the reservation and returns the rest to the wallet; a
+;;   cost beyond the bound is debited from the wallet (what is left of it);
 ;; - every other outcome (a broken or truncated stream, an exception, a
 ;;   crash) is consumed whole.
 ;;
-;; What a hold has is never spendable again, and it survives a restart: a
-;; charge made, or replayed, after one draws on it, so a dispatch costs its
-;; wallet its usage, or its bound when the outcome is unknown.
+;; The settlement pays the call: the response says so (`:usage-settled`,
+;; `dvergr.model.chat/chat`), and its consumers record its usage without
+;; charging it again. A dispatch costs its wallet its usage, or its bound
+;; when the outcome is unknown, and a settled reservation keeps nothing.
 ;; ---------------------------------------------------------------------------
 
 (def ^:dynamic *dispatch-bound*
@@ -415,12 +414,6 @@
   "An atom of the dispatches of one model call (`[{:id :wallet :amount
    :payer :status :settled?}]`), bound by the caller that settles them."
   nil)
-
-(defn hold-wallet-id
-  "The account that holds, for the charges that follow, the settled cost of
-   the answers `wallet` paid for."
-  [wallet]
-  (stable-id [:dvergr/hold wallet]))
 
 (def dispatch-overhead-tokens
   "Input tokens a provider may add to a request on its own (a tool-use system
@@ -627,36 +620,35 @@
   (when-let [record (current-dispatch)]
     (update-dispatch! (:id record) assoc :egress-entered? true)))
 
-(defn- move! [payer reservation kind id destination amount]
-  (when (pos? amount)
-    ;; Generated audit dates belong to Kontor. Explicit fresh dates would
-    ;; change a stable command's replay payload after a lost acknowledgement.
-    (store/-transfer-resources! (resource-store! (:room payer))
-                                {:id id :kind kind
-                                 :source (kontor/account-ref reservation)
-                                 :destination destination :resources {microdollars amount}})))
-
 (defn- refused? [status]
   (or (= :refused status) (and (number? status) (>= status 400))))
 
-(defn- settlement-plan [{:keys [id wallet amount payer status egress-entered?]} cost final?]
+(defn- settlement-plan
+  "The settlement of one dispatch record: `:settle` the answer at `cost`
+   (consume what it cost from the reservation, return the rest; a cost
+   beyond the bound is `:excess`, debited from the wallet), `:release` a
+   refused one whole, `:forfeit` anything else whole."
+  [{:keys [id wallet amount payer status egress-entered?]} cost final?]
   (let [kind (cond (or (not egress-entered?) (refused? status)) :release
-                   (and final? (some? cost)) :hold
+                   (and final? (some? cost)) :settle
                    :else :forfeit)
-        held (if (= kind :hold) (min amount (max 0M (bigdec cost))) 0M)
+        priced (when (= kind :settle) (max 0M (bigdec cost)))
+        consumed (if priced (min amount priced) 0M)
         command (fn [suffix kind destination n]
                   (when (pos? n)
                     {:id (stable-id [suffix id]) :kind kind
                      :source (kontor/account-ref wallet) :destination destination
                      :effective-date (java.util.Date.) :resources {microdollars n}}))]
-    {:kind kind :held held :reported-cost (when final? cost)
-     :hold-command (when (pos? held)
-                     (command :dvergr/hold :grant
-                              (kontor/account-ref (hold-wallet-id (:wallet payer))) held))
-     :release-command (when (#{:hold :release} kind)
-                        (command :dvergr/release :return (kontor/account-ref (:wallet payer)) (- amount held)))
+    {:kind kind :consumed consumed :reported-cost (when final? cost)
+     :excess (if priced (- priced consumed) 0M)
+     :settle-command (when (pos? consumed)
+                       (command :dvergr/settle :consume kontor/sink-account consumed))
+     :release-command (when (#{:settle :release} kind)
+                        (command :dvergr/release :return (kontor/account-ref (:wallet payer)) (- amount consumed)))
      :forfeit-command (when (= :forfeit kind)
                         (command :dvergr/forfeit :consume kontor/sink-account amount))}))
+
+(declare debit-capped!)
 
 (defn- settle-record! [id]
   (let [{:keys [payer admission-payer reserve-command reserve-command-state] :as r} (dispatch-record id)]
@@ -669,12 +661,20 @@
       (when (:admission-command r)
         (submit-dispatch-command! id :admission-command admission-payer))
       (when-not (= :refused (:reserve-command-state (dispatch-record id)))
-        (when (pos? (get-in r [:settlement :held] 0))
-          (let [hold (hold-wallet-id (:wallet payer))]
-            (open-dispatch-wallet! (:room payer)
-                                   {:id hold :purpose :hold :name (str "hold " (:wallet payer))})))
-        (doseq [key [:hold-command :release-command :forfeit-command]]
-          (submit-dispatch-command! id key payer)))
+        (doseq [key [:settle-command :release-command :forfeit-command]]
+          (submit-dispatch-command! id key payer))
+        ;; the bound was too low: the provider was paid, so the rest of the
+        ;; cost comes from the wallet, what is left of it
+        (let [excess (get-in r [:settlement :excess] 0M)]
+          (when (and reserve-command (pos? excess)
+                     (not= :acknowledged (:excess-state (dispatch-record id))))
+            (try
+              (locking (wallet-lock (:wallet payer))
+                (debit-capped! payer (stable-id [:dvergr/settle-excess id]) excess))
+              (update-dispatch! id assoc :excess-state :acknowledged)
+              (catch Throwable error
+                (throw (ex-info "Model dispatch accounting requires reconciliation"
+                                {:type ::dispatch-accounting-failed :dispatch id :phase :excess} error)))))))
       (update-dispatch! id assoc :settled? true))))
 
 (defn dispatch-status!
@@ -695,15 +695,15 @@
 
 (defn settle-dispatches!
   "Freeze every unresolved plan before its first ledger submission. Retry
-   resumes the original commands, including a partially acknowledged hold and
-   return; no record is drained before acknowledgement."
+   resumes the original commands, including a partially acknowledged consume
+   and return; no record is drained before acknowledgement."
   [cost]
   (when-let [ds *dispatches*]
     (let [records @ds
           final (when (some? cost)
                   (:id (last (filter #(and (number? (:status %)) (< (:status %) 300)) records))))]
       (doseq [r records
-              :when (and (some? cost) (= :hold (get-in r [:settlement :kind]))
+              :when (and (some? cost) (= :settle (get-in r [:settlement :kind]))
                          (not= (bigdec cost) (bigdec (get-in r [:settlement :reported-cost]))))]
         (throw (ex-info "Dispatch settlement cost changed" {:type ::settlement-conflict :dispatch (:id r)})))
       (swap! ds (fn [rs]
@@ -717,7 +717,7 @@
   "Private host custody for one executor's model calls. No balances live here;
    Kontor remains authoritative. Never put this owner in forkable Room state."
   []
-  (atom {:sealed? false :calls {} :hold-transfers []}))
+  (atom {:sealed? false :calls {}}))
 
 (def ^:dynamic *dispatch-call* nil)
 (def ^:dynamic *dispatch-thread* nil)
@@ -746,13 +746,7 @@
   (when owner
     (locking owner
       (when (identical? ds (get-in @owner [:calls id :dispatches]))
-        (let [holds (for [r @ds :when (pos? (get-in r [:settlement :held] 0))]
-                      {:dispatch (:id r) :payer-wallet (get-in r [:payer :wallet])
-                       :hold-wallet (hold-wallet-id (get-in r [:payer :wallet]))
-                       :transfer (get-in r [:hold-command :id])
-                       :usage-consumption :not-established})]
-          (swap! owner #(-> % (update :calls dissoc id)
-                            (update :hold-transfers into holds))))))))
+        (swap! owner update :calls dissoc id)))))
 
 (defn- hold-dispatch-call! [owner id ds error]
   (when owner
@@ -795,22 +789,22 @@
   `(call-with-dispatch-accounting! (fn [] ~@body)))
 
 (defn dispatch-accounting-state
-  "Read-only process-local acknowledgement facts. Hold transfers are custody
-   evidence, NOT proof of usage consumption. Missing owner is unknown."
+  "Read-only process-local acknowledgement facts. A settled answer's usage
+   is consumed by its settlement (`:usage-consumption :settled` once no call
+   is pending). Missing owner is unknown."
   [owner]
   (if-not owner
     {:reservation-reconciliation :unknown :usage-consumption :not-established}
-    (let [{:keys [sealed? calls hold-transfers]} @owner]
+    (let [{:keys [sealed? calls]} @owner]
       {:admission-sealed? sealed?
        :reservation-reconciliation (if (empty? calls) :complete :pending)
-       :usage-consumption :not-established
-       :hold-transfers hold-transfers
+       :usage-consumption (if (empty? calls) :settled :pending)
        :calls (mapv (fn [[id {:keys [phase dispatches error]}]]
                       {:id id :phase phase :error-class (some-> error class .getName)
                        :dispatches (mapv #(select-keys % [:id :wallet :amount :status :egress-entered?
                                                           :reserve-command-state :admission-command-state
-                                                          :hold-command-state :release-command-state
-                                                          :forfeit-command-state :settled?]) @dispatches)}) calls)})))
+                                                          :settle-command-state :release-command-state
+                                                          :forfeit-command-state :excess-state :settled?]) @dispatches)}) calls)})))
 
 (defn reconcile-dispatch-owner!
   "After the executor's physical join, close admission and retain the original
@@ -839,40 +833,53 @@
         (try (Thread/sleep 25) (catch InterruptedException _))
         (recur)))))
 
-(defn- draw-held!
-  "Consume up to `cost` of what `payer`'s hold has (`hold-wallet-id`), under
-   debit `id`; returns the amount drawn. Its caller holds the wallet's lock."
+(defn- debit-capped!
+  "Consume `cost` microdollars from `payer`'s wallet under debit `id`, or
+   what is left when it has less: the provider was already paid, so the
+   ledger cannot refuse it. A debit refused because another writer took from
+   the wallet meanwhile (a grant to a new Run) takes the new rest. A debit
+   that was made already (its id has a receipt) is not made twice. Its
+   caller holds the wallet's lock. Returns `{:charged n :exhausted? bool}`."
   [{:keys [room wallet] :as payer} id cost]
-  (let [hold (hold-wallet-id wallet)
-        ;; no hold opened yet holds nothing; any other failure to read it
-        ;; must not send the charge to the wallet
-        has (get (try (balance room (kontor/account-ref hold))
-                      (catch clojure.lang.ExceptionInfo e
-                        (if (= :kontor.resource/account-not-found (:type (ex-data e)))
-                          {}
-                          (throw e))))
-                 microdollars 0M)
-        n (min cost has)]
-    (move! payer hold :consume id kontor/sink-account n)
-    (max n 0M)))
+  (if-let [done (store/-resource-receipt (resource-store! room) id)]
+    {:charged (get-in done [:resources microdollars] 0M)
+     :exhausted? (<= (wallet-left payer) 0M)}
+    (let [cost (bigdec cost)]
+      (loop [tries 0]
+        (let [left (wallet-left payer)
+              amount (min cost left)
+              outcome (try
+                        (when (pos? amount)
+                          (store/-transfer-resources!
+                           (resource-store! room)
+                           {:id id
+                            :kind :consume
+                            :source (kontor/account-ref wallet)
+                            :destination kontor/sink-account
+                            :resources {microdollars amount}}))
+                        {:charged amount :exhausted? (<= left cost)}
+                        (catch clojure.lang.ExceptionInfo e e))]
+          (cond
+            (map? outcome) outcome
+            (store/-resource-receipt (resource-store! room) id)
+            {:charged amount :exhausted? (<= left cost)}
+            (and (< tries 8) (< (wallet-left payer) amount)) (recur (inc tries))
+            :else (throw outcome)))))))
 
 (defn charge-spend!
   "Consume `cost` microdollars of model spend from the bound spend wallet.
    The provider was already paid, so the ledger cannot refuse it: a cost
    beyond what is left takes the rest; charges to one wallet are serialized,
    and a debit refused because another writer took from the wallet meanwhile
-   takes the new rest. The debit's id is the next one of the
-   binding's charge scope (`spending`): when that debit was already made (the
-   scope charged again, a retried step), it is not made twice. Returns
+   takes the new rest (`debit-capped!`). The debit's id is the next one of
+   the binding's charge scope (`spending`): when that debit was already made
+   (the scope charged again, a retried step), it is not made twice. Returns
    `{:charged n :exhausted? bool}`, or nil when no wallet is bound or there is
    nothing to charge.
 
-   What the wallet's hold has (settled dispatch reservations,
-   `hold-wallet-id`) is consumed first, a debit of its own derived from the
-   charge's id, the rest from the wallet under the charge's id: a charge
-   whose wallet debit exists is complete, and a replayed charge finds its
-   draw. Which charge of a wallet draws on the hold does not change what the
-   wallet pays in all.
+   A governed call's answer was paid by its settlement (`:usage-settled`):
+   its consumers do not charge it here (`spend-exhausted?` tells them whether
+   the wallet is spent).
 
    Spend follows the world (doc/design/speculation.md, Law 4): when the
    current world was granted a wallet of its own (a `:ctx` fork's,
@@ -880,54 +887,33 @@
   [cost]
   (when (pos? cost)
     (when-let [{:keys [payer id]} (world-charge)]
-      (let [{:keys [room wallet]} payer]
-        (locking (wallet-lock wallet)
-          (let [done (store/-resource-receipt (resource-store! room) id)
-                draw-id (stable-id [:dvergr/held id])
-                drawn (if-let [d (store/-resource-receipt (resource-store! room) draw-id)]
-                        (get-in d [:resources microdollars] 0M)
-                        (if done 0M (draw-held! payer draw-id (bigdec cost))))
-                cost (- (bigdec cost) drawn)]
-            (if (or done (not (pos? cost)))
-              {:charged (+ drawn (get-in done [:resources microdollars] 0M))
-               :exhausted? (<= (wallet-left payer) 0M)}
-              ;; Other writers (a grant to a new Run, a fork's escrow) may take
-                ;; from the wallet between the read and the debit; the ledger then
-                ;; refuses the debit. The provider was paid: read the rest again
-                ;; and take that.
-              (loop [tries 0]
-                (let [left (wallet-left payer)
-                      amount (min cost left)
-                      outcome (try
-                                (when (pos? amount)
-                                  (store/-transfer-resources!
-                                   (resource-store! room)
-                                   {:id id
-                                    :kind :consume
-                                    :source (kontor/account-ref wallet)
-                                    :destination kontor/sink-account
-                                    :resources {microdollars amount}}))
-                                {:charged (+ drawn amount) :exhausted? (<= left cost)}
-                                (catch clojure.lang.ExceptionInfo e e))]
-                  (cond
-                    (map? outcome) outcome
-                    (store/-resource-receipt (resource-store! room) id)
-                    {:charged (+ drawn amount) :exhausted? (<= left cost)}
-                    (and (< tries 8) (< (wallet-left payer) amount)) (recur (inc tries))
-                    :else (throw outcome)))))))))))
+      (locking (wallet-lock (:wallet payer))
+        (debit-capped! payer id cost)))))
+
+(defn spend-exhausted?
+  "Is the wallet that would pay a charge made now spent? nil when no wallet
+   pays. For the consumers of a settled answer (`:usage-settled`), which
+   charge nothing but end a budget that is spent."
+  []
+  (when-let [payer (monetary-payer)]
+    (<= (wallet-left payer) 0M)))
 
 (defn charge-usage!
   "Record one model call's provider `usage` under `model` in the bound
    `spending` and charge what it cost at the registry's price
    (`dvergr.agent.spend/of-usage`) to its payer: for model calls made outside
    a chat context (a protocol's driver or reference candidate, a judge).
-   A chat context's turns are charged by `chat.context/account-usage!`."
-  [model usage]
-  (when (map? usage)
-    (when-let [{:keys [calls]} *spend-wallet*]
-      (swap! calls conj {:model model :usage usage}))
-    ;; charged where no scope is bound too: in a world with its own wallet
-    (charge-spend! (:microdollars ((requiring-resolve 'dvergr.agent.spend/of-usage) model usage) 0))))
+   A chat context's turns are charged by `chat.context/account-usage!`. An
+   answer its settlement paid (`settled?`, the response's `:usage-settled`)
+   is recorded, not charged again."
+  ([model usage] (charge-usage! model usage nil))
+  ([model usage {:keys [settled?]}]
+   (when (map? usage)
+     (when-let [{:keys [calls]} *spend-wallet*]
+       (swap! calls conj {:model model :usage usage}))
+     ;; charged where no scope is bound too: in a world with its own wallet
+     (when-not settled?
+       (charge-spend! (:microdollars ((requiring-resolve 'dvergr.agent.spend/of-usage) model usage) 0))))))
 
 (defn admit-model-dispatch!
   "Spend one admission immediately before native model egress. No read/check/

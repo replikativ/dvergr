@@ -337,8 +337,11 @@
           content     (or (:content reply-hook) content)
           reply-notes (:notes reply-hook)
 
-          ;; Account for token usage and capture threshold warnings
+          ;; Account for token usage and capture threshold warnings. A
+          ;; governed call's settlement already paid it (`:usage-settled`):
+          ;; recorded and counted, not charged again.
           _ (chat-ctx/mark-usage-incomplete! chat-ctx usage)
+          settled? (boolean (:usage-settled response))
           ;; cached input (inside :input-tokens, as Codex and Claude Code
           ;; report it) is billed at its own rate, apart
           cache-read (long (or (:cache-read-tokens usage) 0))
@@ -346,21 +349,21 @@
           ;; the part of the writes kept an hour, at its own rate
           hour (min cache-write (long (or (:cache-write-1h-tokens usage) 0)))
           _ (when (pos? cache-read)
-              (chat-ctx/account-tokens! chat-ctx :cache-read-tokens cache-read {:model model :prompt-tokens (:input-tokens usage)}))
+              (chat-ctx/account-tokens! chat-ctx :cache-read-tokens cache-read {:model model :prompt-tokens (:input-tokens usage) :settled? settled?}))
           _ (when (pos? (- cache-write hour))
-              (chat-ctx/account-tokens! chat-ctx :cache-creation-tokens (- cache-write hour) {:model model :prompt-tokens (:input-tokens usage)}))
+              (chat-ctx/account-tokens! chat-ctx :cache-creation-tokens (- cache-write hour) {:model model :prompt-tokens (:input-tokens usage) :settled? settled?}))
           _ (when (pos? hour)
-              (chat-ctx/account-tokens! chat-ctx :cache-write-1h-tokens hour {:model model :prompt-tokens (:input-tokens usage)}))
+              (chat-ctx/account-tokens! chat-ctx :cache-write-1h-tokens hour {:model model :prompt-tokens (:input-tokens usage) :settled? settled?}))
           input-result (when (:input-tokens usage)
                          (chat-ctx/account-tokens! chat-ctx
                                                    :input-tokens
                                                    (max 0 (- (long (:input-tokens usage)) cache-read cache-write))
-                                                   {:model model :prompt-tokens (:input-tokens usage)}))
+                                                   {:model model :prompt-tokens (:input-tokens usage) :settled? settled?}))
           output-result (when (:output-tokens usage)
                           (chat-ctx/account-tokens! chat-ctx
                                                     :output-tokens
                                                     (:output-tokens usage)
-                                                    {:model model :prompt-tokens (:input-tokens usage)}))
+                                                    {:model model :prompt-tokens (:input-tokens usage) :settled? settled?}))
 
           ;; Inject threshold warnings as system messages
           _ (doseq [result [input-result output-result]

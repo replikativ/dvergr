@@ -363,8 +363,11 @@
       ;; that fails to open is (`stream-chat`). A stream that stalls cancels
       ;; the call instead (its stall bound, `*stream-idle-ms*`, K5).
       ;; Every dispatch of a funded call reserved a bound of its cost; they
-      ;; are settled here, once each: the answer's against its usage, the
-      ;; rest kept unless the provider refused them (`resource/settle-dispatches!`).
+      ;; are settled here, once each: the answer's consumes its usage's cost,
+      ;; the rest are kept unless the provider refused them
+      ;; (`resource/settle-dispatches!`). A settled answer is paid: it says so
+      ;; (`:usage-settled`), and its consumers record its usage without
+      ;; charging it again.
       (resource/with-dispatch-accounting
         (let [response
               (try
@@ -393,11 +396,12 @@
                            ((requiring-resolve 'dvergr.agent.spend/of-usage) model-id usage)]
                        (when priced? microdollars)))]
           (resource/settle-dispatches! cost)
-          (if (and reserved? (nil? cost))
-            (assoc response
-                   :usage {:input-tokens 0 :output-tokens 0}
-                   :usage-forfeited (:usage response))
-            response))))))
+          (cond
+            (not reserved?) response
+            (nil? cost) (assoc response
+                               :usage {:input-tokens 0 :output-tokens 0}
+                               :usage-forfeited (:usage response))
+            :else (assoc response :usage-settled true)))))))
 
 (defn- consume-stream
   "Stream one response and accumulate it (see `chat`)."
