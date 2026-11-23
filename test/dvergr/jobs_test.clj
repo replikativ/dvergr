@@ -200,6 +200,46 @@
       (is (= :live (deref observed 10000 ::timeout)))
       (is (= :completed (:status (jobs/status (:id job) 5000)))))))
 
+(defn- finished-failed? [room id]
+  (let [o (jobs/observe-settlement room id)]
+    (and (= :failed (:run/status (run/run room id)))
+         (= :missing (:owner-state o))
+         (= :absent (:execution-lease o)))))
+
+(deftest a-failed-spawn-finishes-the-job-failed
+  ;; the durable Run exists before the work is spawned: a spawn that throws
+  ;; finishes the job `:failed` before the throw reaches the caller
+  (with-room [room :jobs-spawn-fails]
+    (let [id (random-uuid)]
+      (with-redefs [room-scope/spawn! (fn [& _] (throw (ex-info "injected spawn failure" {})))]
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"injected spawn failure"
+                              (jobs/start! room {:kind :workflow :id id} (blocking-work (constantly 1))))))
+      (is (finished-failed? room id) (pr-str (jobs/observe-settlement room id))))))
+
+(deftest a-failed-ownership-stops-the-work-and-finishes-the-job-failed
+  ;; the work runs, but nothing would finish the job from its join: the task
+  ;; is cancelled and the job finishes `:failed`; its owner does not stay
+  (doseq [[label redefs]
+          [[:run-own (fn [_spawned] {#'run/own! (fn [& _] (throw (ex-info "injected wiring failure" {})))})]
+           [:on-joined (fn [spawned]
+                         (let [on-joined v2/on-joined]
+                           {#'v2/on-joined (fn [h f] (if (identical? h @spawned)
+                                                       (throw (ex-info "injected wiring failure" {}))
+                                                       (on-joined h f)))}))]]]
+    (testing label
+      (with-room [room (keyword (str "jobs-wiring-fails-" (name label)))]
+        (let [id (random-uuid)
+              gate (v2/deferred (:ctx room))
+              spawned (atom nil)
+              spawn! room-scope/spawn!]
+          (with-redefs-fn (merge {#'room-scope/spawn! (fn [& args] (reset! spawned (apply spawn! args)))}
+                                 (redefs spawned))
+            #(is (thrown-with-msg? clojure.lang.ExceptionInfo #"injected wiring failure"
+                                   (jobs/start! room {:kind :workflow :id id} (gated-work gate :never)))))
+          (is (finished-failed? room id) (pr-str (jobs/observe-settlement room id)))
+          (is (= ::stopped (try (v2/value @spawned 5000 ::timeout) (catch Throwable _ ::stopped)))
+              "the work was cancelled"))))))
+
 (deftest the-runs-a-job-starts-are-its-children
   (with-room [room :jobs-tree]
     (let [child (promise)

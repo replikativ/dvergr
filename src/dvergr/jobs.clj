@@ -222,6 +222,17 @@
         (changed! owner)
         (throw error)))))
 
+(defn- fail-unwired!
+  "Finish job `owner` `:failed` with `error` when its task could not be
+   spawned or wired to the job (no `joined!` will run): the cleanup stages,
+   then the Run's end. A held stage keeps the owner for recovery, as for any
+   job; a failure here is added to `error`."
+  [{:keys [state] :as owner} error]
+  (try
+    (swap! state assoc :work {:error error})
+    (finish-owned! owner :failed nil error nil)
+    (catch Throwable e (.addSuppressed ^Throwable error e))))
+
 (defn- joined!
   "The job's task has joined (K3): derive its outcome from what the work
    recorded and finish the job (the cleanup stages, then the Run's end). Host,
@@ -304,11 +315,27 @@
                          (when-not (v2/cancelled? t) (swap! state assoc :work {:error t}))
                          (throw t))))))
                (catch Throwable t
-                 (swap! live dissoc id)
-                 (throw t)))]
-    ;; a task that never ran (its world released) constructed nothing
-    (v2/on-joined task #(deliver constructed nil))
-    (run/own! id task {:on-joined #(joined! owner)})
+                 ;; the durable Run exists: the job finishes `:failed` (its
+                 ;; cleanup stages, then the Run's end) before this throws.
+                 ;; No handle came back: a task the spawn created is
+                 ;; cancelled by it, its join is not observed here
+                 (fail-unwired! owner t)
+                 (throw t)))
+        joined (promise)
+        subscribed? (volatile! false)]
+    (try
+      ;; a task that never ran (its world released) constructed nothing
+      (v2/on-joined task #(do (deliver constructed nil) (deliver joined true)))
+      (vreset! subscribed? true)
+      (run/own! id task {:on-joined #(joined! owner)})
+      (catch Throwable t
+        ;; nothing would finish the job from the task's join: stop the task,
+        ;; wait for its join when it is observed (K3), finish the job
+        ;; `:failed`, then throw
+        (try (v2/cancel-task! task) (catch Throwable e (.addSuppressed t e)))
+        (when @subscribed? @joined)
+        (fail-unwired! owner t)
+        (throw t)))
     (when-let [error @constructed]
       ;; No caller owns the failed construction: the job finished `:failed`
       ;; (or is held for recovery) before this throws.
