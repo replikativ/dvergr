@@ -15,6 +15,8 @@
             [dvergr.room.store :as store]
             [dvergr.room.store.datahike :as datahike-store]
             [dvergr.runtime.ctx :as rctx]
+            [dvergr.system.forks :as forks]
+            [kontor.actor :as actor]
             [kontor.governance :as kontor-governance]
             [kontor.resource :as kontor]))
 
@@ -136,8 +138,10 @@
         (open! st {:id kontor/source-id :purpose :room})))))
 
 (defn allocations
-  "Run allocation: a committed first grant, its exact replay, a terminal Run, a short parent,
-  a wallet that exists without its grant, an owner that is not a Run."
+  "Run allocation: a committed first grant, its exact replay and a replay with another vector,
+  a terminal Run, a short parent, a wallet that exists without its grant (with another name: refused;
+  identical to the one the allocation asserts: Datahike re-asserts it as a no-op and the grant
+  commits), a request without an effective date, an owner that is not a Run."
   []
   (with-ledger-room
     (fn [{:keys [room conn chat]}]
@@ -146,15 +150,29 @@
       (let [running (run-entity! conn chat :running)
             ended (run-entity! conn chat :running)
             short (run-entity! conn chat :running)
-            opened (run-entity! conn chat :running)]
+            opened (run-entity! conn chat :running)
+            same (run-entity! conn chat :running)
+            undated (run-entity! conn chat :running)]
         (attempt #(resource/allocate-run! room running nil {usd 5M dispatch 1M}))
         (attempt #(resource/allocate-run! room running nil {usd 5M dispatch 1M}))
+        (attempt #(resource/allocate-run! room running nil {usd 6M dispatch 1M}))  ; same id, another vector
         (dh/transact conn [{:run/id ended :run/status :completed}])
         (attempt #(resource/allocate-run! room ended nil {usd 1M}))
         (attempt #(resource/allocate-run! room short nil {usd 100M}))
         (attempt #(store/-open-resource-wallet! (#'resource/resource-store! room)
                                                 {:id opened :purpose :run :owner [:run/id opened]}))
         (attempt #(resource/allocate-run! room opened nil {usd 1M}))
+        ;; the wallet exists exactly as allocate-run! would assert it (its name included)
+        (attempt #(store/-open-resource-wallet! (#'resource/resource-store! room)
+                                                {:id same :purpose :run :owner [:run/id same]
+                                                 :name (str "Run " same)}))
+        (attempt #(resource/allocate-run! room same nil {usd 1M}))
+        ;; the allocation path builds the transfer itself (no clock): an omitted date is refused
+        (attempt #(store/-allocate-resource-wallet!
+                   (#'resource/resource-store! room)
+                   {:id undated :purpose :run :owner [:run/id undated] :name (str "Run " undated)}
+                   {:id (resource/allocation-id undated) :kind :grant :source (root room) :destination (ref undated)
+                    :resources {usd 1M}}))
         ;; through the store: a wallet owned by the Room's chat is not a Run allocation
         (let [w (random-uuid)]
           (attempt #(store/-allocate-resource-wallet!
@@ -162,6 +180,74 @@
                      {:id w :purpose :run :owner [:chat/id chat]}
                      {:id (resource/allocation-id w) :kind :grant :source (root room) :destination (ref w)
                       :resources {usd 1M} :effective-date (java.util.Date.)})))))))
+
+;; Kontor's install-unit! upserts the commodity's name and precision: a no-op when equal, an
+;; update while no posting uses it, refused (immutable history) once one does
+(defn units
+  "Re-installing a unit with the same, another, and then (after a posting) another definition."
+  []
+  (with-ledger-room
+    (fn [{:keys [room]}]
+      (resource/install-unit! room {:symbol dispatch :precision 0})
+      (resource/install-unit! room {:symbol dispatch :precision 0})
+      (attempt #(resource/install-unit! room {:symbol dispatch :precision 2}))
+      (attempt #(resource/install-unit! room {:symbol dispatch :name "Dispatches" :precision 2}))
+      (resource/mint! room {:id (random-uuid) :resources {usd 3M dispatch 1.5M}})
+      (attempt #(resource/install-unit! room {:symbol dispatch :name "Dispatches" :precision 3}))
+      (attempt #(resource/install-unit! room {:symbol dispatch :name "Dispatches" :precision 2}))
+      ;; the Room's own unit, installed with a name; omitting it names the unit by its symbol
+      (attempt #(resource/install-unit! room {:symbol usd :name "Micro US dollars" :precision 0}))
+      (attempt #(resource/install-unit! room {:symbol usd :precision 0})))))
+
+(defn actors
+  "Audited transfers: an actor is part of the command; Kontor resolves it to its entity, so two
+  spellings of one actor are the same command and a dropped or another actor is a conflict."
+  []
+  (with-ledger-room
+    (fn [{:keys [room conn st]}]
+      (actor/register-actor! conn {:uid "ops" :name "Operations" :kind :system})
+      (actor/register-actor! conn {:uid "audit" :name "Audit" :kind :system})
+      (resource/mint! room {:id (random-uuid) :resources {usd 20M} :actor "ops"})
+      (let [w (random-uuid) g (random-uuid) c (random-uuid)
+            e1 #inst "2026-11-22T10:00:00.000-00:00"
+            grant {:id g :kind :grant :source (root room) :destination (ref w) :resources {usd 5M}
+                   :effective-date e1 :actor "ops"}]
+        (open! st {:id w :purpose :world})
+        (xfer! st grant)
+        (xfer! st grant)
+        (xfer! st (assoc grant :actor [:kontor.actor/uid "ops"]))  ; the same entity
+        (xfer! st (dissoc grant :actor))                          ; the audited actor dropped
+        (xfer! st (assoc grant :actor "audit"))
+        (xfer! st {:id c :kind :consume :source (ref w) :destination kontor/sink-account
+                   :resources {usd 1M} :actor :audit})
+        (xfer! st {:id c :kind :consume :source (ref w) :destination kontor/sink-account
+                   :resources {usd 1M} :actor "audit"})))))
+
+(defn fork-route
+  "A fork's wallet through `dvergr.system.forks`' route to the ledger (grant!/return!'s two calls,
+  with fixed dates): replays of the grant and the return are duplicates, other payloads conflicts."
+  []
+  (with-ledger-room
+    (fn [{:keys [room]}]
+      (resource/mint! room {:id (random-uuid) :resources {usd 10M}})
+      (let [fst (#'forks/ledger-store room)
+            fid (random-uuid)
+            wid (forks/wallet-id fid)
+            e1 #inst "2026-11-22T10:00:00.000-00:00" e2 #inst "2026-11-22T11:00:00.000-00:00"
+            wallet {:id wid :purpose :world :name (str "fork " fid)}
+            grant {:id (forks/grant-transfer-id fid) :kind :grant :source (root room) :destination (ref wid)
+                   :resources {usd 2M} :effective-date e1}
+            ret {:id (forks/return-transfer-id fid) :kind :return :source (ref wid) :destination (root room)
+                 :resources {usd 2M} :effective-date e2}]
+        (open! fst wallet)
+        (xfer! fst grant)
+        (open! fst wallet)
+        (xfer! fst grant)
+        (xfer! fst (assoc grant :resources {usd 3M}))
+        (xfer! fst (assoc grant :effective-date e2))   ; a re-run grant! reads its clock anew
+        (xfer! fst ret)
+        (xfer! fst ret)
+        (xfer! fst (assoc ret :resources {usd 1M}))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Generation
@@ -187,7 +273,10 @@
   [["neg-vectors" "formal/gen scenarios/vectors" vectors]
    ["neg-receipts" "formal/gen scenarios/receipts" receipts]
    ["neg-accounts" "formal/gen scenarios/accounts" accounts]
-   ["neg-allocations" "formal/gen scenarios/allocations" allocations]])
+   ["neg-allocations" "formal/gen scenarios/allocations" allocations]
+   ["units" "formal/gen scenarios/units" units]
+   ["actors" "formal/gen scenarios/actors" actors]
+   ["fork-route" "formal/gen scenarios/fork-route" fork-route]])
 
 (defn- write-all! [dir name source raw]
   (let [sks (rec/stores raw)]
