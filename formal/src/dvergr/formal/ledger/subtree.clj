@@ -3,8 +3,8 @@
 
     led-subtree-flow   LReach l -> T source = false ->
                          tbal l T k + tout (rcpts l) T k = tin (rcpts l) T k
-    led-subtree-bound  ... and T sink = false, the only receipt crediting T from outside is g ->
-                         tconsumed (rcpts l) T k <= amount of g at k
+    led-subtree-bound  ... and T sink = false ->
+                         tconsumed (rcpts l) T k <= tin (rcpts l) T k
 
   tbal: what T's accounts hold; tin: what receipts moved into T from outside it (grants,
   returns, mints); tout: what they moved out of T (consumption, returns, grants elsewhere).
@@ -285,17 +285,14 @@
       (simp only [hc ho])
       (omega))))
 
-;; Theorem (B3, corollary): if the only receipt that moved anything into T from outside is g,
-;; T consumed at most what g brought
-(a/theorem led-subtree-bound [l :- Led, T :- (=> Nat Bool), g :- LedRcpt, k :- Nat]
+;; Theorem (B3, corollary): T consumed at most what entered it from outside, however many
+;; receipts brought it (`led-tin-is`: what entered is the sum of those receipts; with one grant g,
+;; its amount)
+(a/theorem led-subtree-bound [l :- Led, T :- (=> Nat Bool), k :- Nat]
   (=> (LReach l) (= (T led-source) false) (= (T led-sink) false)
-      (= (led-tin-rcpts (:rcpts l) T) (List.cons LedRcpt g (List.nil LedRcpt)))
-      (<= (led-tconsumed (:rcpts l) T k) (led-rk g k)))
-  (intros hr hs hk hg)
+      (<= (led-tconsumed (:rcpts l) T k) (led-tin (:rcpts l) T k)))
+  (intros hr hs hk)
   (have fl := (led-subtree-flow l T k hr hs))
   (simp only [led-tflow] at fl)
-  (have ti := (led-tin-is (:rcpts l) T k))
-  (rw [hg] at ti)
-  (simp only [led-rsum] at ti)
   (have le := (led-consumed-le (:rcpts l) T k hk))
   (omega))

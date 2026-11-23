@@ -10,14 +10,17 @@
     nested v        another account of T that still holds something
     hold h          a hold wallet of T that still holds something (nothing ever returns a hold)
 
-  `sys-final s T w`: w's return ran, no blocker, T holds nothing. Safety (`sys-final-stable`):
-  from a final state, a segment whose commands post no credit into T from outside it
-  (`sys-fenced`, the creation fence: no new reservation, grant or return into T) leaves T empty.
-  With no inbound blocker, every submission of an existing frozen command is fenced already
-  (`sys-submit-fenced`); the fence restricts only what is created later. Each blocker kind is
-  shown live by a computed trace from the installation (`sys-late-*`): a step allowed in a
-  reachable state credits w after its return ran (resv, inbound, nested), or the hold keeps
-  value after it (hold)."
+  `sys-final s T w`: w's return ran, no blocker, T holds nothing. What is proved of it:
+  - `sys-final-stable` is a frame: a segment whose commands post no credit into T from outside
+    it (`sys-fenced`, a fence on the transfers a step posts, not on what a step creates) leaves an
+    empty T empty. It uses only that T is empty; w's return and the blockers play no part.
+  - `sys-submit-fenced`: in one state with no inbound blocker, resubmitting an existing frozen
+    command is fenced. That this persists under steps that create nothing inbound (so that the
+    fence would restrict only what is created later) is not proved.
+  - Each blocker kind is shown live by a computed trace from the installation (`sys-late-*`): a
+    step allowed in a reachable state credits w after its return ran (resv, inbound, nested), or
+    the hold keeps value after it (hold). That is what the blockers are for; no theorem shows
+    that their absence is enough."
   (:require [ansatz.core :as a]
             [dvergr.formal.ledger.state :refer :all]
             [dvergr.formal.ledger.step :refer :all]
@@ -284,8 +287,7 @@
   (all_goals (repeat (split)))
   (all_goals (simp [sys-keep sys-disps led-cmds-fenced])))
 
-;; Theorem (decision 7, safety): from a final state, a segment that posts no credit into T from
-;; outside it leaves T empty
+;; A segment that posts no credit into T from outside it leaves an empty T empty
 (a/theorem sys-final-stable-run [T :- (=> Nat Bool), cs :- (List SysCmd)]
   (forall [s :- Sys] (=> (= (T led-source) false) (= (T led-sink) false) (led-tzero (:led s) T)
                          (= (sys-fenced T s cs) true) (led-tzero (:led (sys-run s cs)) T)))
@@ -298,13 +300,13 @@
     (have z1 := (led-run-tzero (:cmds (sys-eff s c)) T (:led s) hs hz (sys-cmds-fenced s c T hk f1)))
     (exact (ih (:sys (sys-step s c)) hs hk z1 f2))))
 
-(a/theorem sys-final-stable [s :- Sys, T :- (=> Nat Bool), w :- Nat, cs :- (List SysCmd)]
-  (=> (= (T led-source) false) (= (T led-sink) false) (sys-final s T w) (= (sys-fenced T s cs) true)
+;; Theorem (frame): from any state where T is empty (a final state's third fact, the only one it
+;; needs), a segment fenced on its postings into T leaves T empty
+(a/theorem sys-final-stable [s :- Sys, T :- (=> Nat Bool), cs :- (List SysCmd)]
+  (=> (= (T led-source) false) (= (T led-sink) false) (led-tzero (:led s) T) (= (sys-fenced T s cs) true)
       (led-tzero (:led (sys-run s cs)) T))
-  (intros hs hk hfin hf)
-  (simp only [sys-final] at hfin)
-  (obtain [f1 f2 f3] := hfin)
-  (exact (sys-final-stable-run T cs s hs hk f3 hf)))
+  (intros hs hk hz hf)
+  (exact (sys-final-stable-run T cs s hs hk hz hf)))
 
 ;; with no inbound blocker, submitting any frozen command is fenced already
 (a/theorem led-blk-pends-nil [T :- (=> Nat Bool), d :- Nat, rr :- Bool, ps :- (List LedPend), slot :- Nat, p :- LedPend]
