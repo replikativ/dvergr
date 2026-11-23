@@ -64,7 +64,9 @@
     (when-not (= purpose actual)
       (throw (ex-info "Resource wallet purpose conflicts with its immutable classification"
                       {:type ::purpose-conflict :id id :requested purpose :actual actual})))
-    (when (and (contains? spec :refund-to)
+    ;; an account opened before refund edges existed has none: it refunds to
+    ;; its Room root when it closes, and a replay naming one is not refused
+    (when (and (contains? spec :refund-to) refund
                (not= (:refund-to spec) (:kontor.resource-account/id refund)))
       (throw (ex-info "Resource wallet refund-to conflicts with its immutable one"
                       {:type ::refund-to-conflict :id id :requested (:refund-to spec)

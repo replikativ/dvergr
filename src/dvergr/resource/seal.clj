@@ -102,10 +102,14 @@
   [db eid]
   (d/q '[:find [?a ...] :in $ ?w :where [?a :dvergr.resource-account/refund-to ?w]] db eid))
 
-(defn- seal-of-eid [db wallet-eid]
-  (d/q '[:find ?s . :in $ ?w :where [?s :dvergr.wallet-seal/wallet ?w]] db wallet-eid))
+(defn- seal-eid
+  "The seal entity of wallet uuid `wallet`: found by its id, the one source
+   of truth (`wallet-seal` reads the same)."
+  [db wallet]
+  (d/q '[:find ?s . :in $ ?id :where [?s :dvergr.wallet-seal/id ?id]] db (seal-id wallet)))
 
-(defn- sealed? [db wallet-eid] (some? (seal-of-eid db wallet-eid)))
+(defn- sealed? [db wallet-eid]
+  (some? (some->> (uuid-of db wallet-eid) (seal-eid db))))
 
 (defn- seal-value [db s]
   (let [e (d/entity db s)]
@@ -117,7 +121,7 @@
 (defn wallet-seal
   "The seal of wallet uuid `wallet` in `db`, or nil."
   [db wallet]
-  (when-let [s (d/q '[:find ?s . :in $ ?id :where [?s :dvergr.wallet-seal/id ?id]] db (seal-id wallet))]
+  (when-let [s (seal-eid db wallet)]
     (seal-value db s)))
 
 (defn- members
@@ -278,16 +282,24 @@
           (when (or (not (:added dt))
                     (:dvergr.wallet-seal/id (d/entity db-before (:e dt))))
             (refuse! "Seal facts are immutable" {:entity (:e dt)})))
+        ;; a purge may leave no retraction datom: every established seal
+        ;; fact and refund edge (entity, attribute, value, transaction) must
+        ;; survive it
         (when purge?
-          (let [ids #(set (map :v (d/datoms % :aevt :dvergr.wallet-seal/id)))]
-            (when-not (every? (ids db-after) (ids db-before))
+          (let [facts (fn [db] (into #{}
+                                     (mapcat (fn [a] (map (juxt :e :a :v :tx) (d/datoms db :aevt a))))
+                                     (cons :dvergr.resource-account/refund-to (map :db/ident schema))))]
+            (when-not (every? (facts db-after) (facts db-before))
               (refuse! "Seal facts are immutable" {:purge true}))))
         ;; refund edges: with the account, to a live wallet, never changed
-        (doseq [dt (by-attr :dvergr.resource-account/refund-to)]
+        (doseq [dt (by-attr :dvergr.resource-account/refund-to)
+                :let [target (d/entity db-after (:v dt))]]
           (when (or (not (:added dt)) (not (new-account? (:e dt))))
             (refuse! "A wallet's refund-to is written with it and never changed" {:account (:e dt)}))
-          (when (or (nil? (:kontor.resource-account/id (d/entity db-after (:v dt))))
-                    (sealed? db-before (:v dt)))
+          (when-not (and (= :wallet (:kontor.resource-account/kind target))
+                         (contains? (conj closable :room) (:dvergr.resource-account/purpose target)))
+            (refuse! "A refund edge points to a Room root or a closable wallet" {:account (:e dt)}))
+          (when (or (sealed? db-before (:v dt)) (sealed? db-after (:v dt)))
             (refuse! "A refund edge points to an existing unsealed wallet" {:account (:e dt)})))
         (doseq [dt (added :kontor.resource-account/id)
                 :let [e (:e dt) p (purpose db-after e)]

@@ -3,7 +3,8 @@
    refunds; its seal consumes what its reservations have and returns what it
    has in one transaction; one writer-side predicate keeps the seal true for
    every later transaction."
-  (:require [clojure.test :refer [deftest is testing]]
+  (:require [clojure.string]
+            [clojure.test :refer [deftest is testing]]
             [datahike.api :as d]
             [dvergr.resource.ledger :as ledger]
             [dvergr.resource.seal :as seal]
@@ -32,6 +33,19 @@
           (d/release conn))))))
 
 (defn- ref [id] (kontor/account-ref id))
+
+(defn- reason
+  "Why `(f)` was refused: every message of its cause chain, or nil when it
+   was not."
+  [f]
+  (try (f) nil
+       (catch Throwable t
+         (loop [t t out []]
+           (if t (recur (.getCause t) (conj out (str (ex-message t)))) (clojure.string/join " | " out))))))
+
+(defmacro ^:private refused-for [re & body]
+  `(let [r# (reason (fn [] ~@body))]
+     (is (and r# (re-find ~re r#)) (str "refused for " ~re ", was: " r#))))
 
 (defn- send! [conn spec]
   (kontor/transfer! conn (merge {:id (random-uuid)} spec)))
@@ -62,24 +76,31 @@
       (let [a (random-uuid)]
         (ledger/open-account! conn {:id a :purpose :room})
         (doseq [p [:world :reservation]]
-          (is (thrown? Exception (ledger/open-account! conn {:id (random-uuid) :purpose p}))
-              (str p " without a refund-to")))
-        (is (thrown? Exception (ledger/open-account! conn {:id (random-uuid) :purpose :world
-                                                          :refund-to (random-uuid)}))
-            "to a wallet that does not exist")
-        (is (thrown? Exception (ledger/open-account! conn {:id (random-uuid) :purpose :hold}))
-            "no pooled hold is opened any more")
+          (refused-for #"names where it refunds" (ledger/open-account! conn {:id (random-uuid) :purpose p})))
+        (testing "to a wallet that does not exist"
+          (refused-for #"Nothing found for entity id" (ledger/open-account! conn {:id (random-uuid) :purpose :world
+                                                                           :refund-to (random-uuid)})))
+        (refused-for #"No pooled hold is opened" (ledger/open-account! conn {:id (random-uuid) :purpose :hold}))
+        (testing "a refund edge points to a Room root or a closable wallet, not the sink or a reservation"
+          (refused-for #"points to a Room root or a closable wallet"
+                       (ledger/open-account! conn {:id (random-uuid) :purpose :world :refund-to kontor/sink-id}))
+          (let [r (random-uuid) w (random-uuid)]
+            (ledger/open-account! conn {:id w :purpose :world :refund-to a})
+            (ledger/open-account! conn {:id r :purpose :reservation :refund-to w})
+            (refused-for #"points to a Room root or a closable wallet"
+                         (ledger/open-account! conn {:id (random-uuid) :purpose :world :refund-to r}))))
         (let [w (random-uuid)]
           (ledger/open-account! conn {:id w :purpose :world :refund-to a})
           (is (= (ref w) (ledger/open-account! conn {:id w :purpose :world :refund-to a})) "a replay")
-          (is (thrown? Exception (ledger/open-account! conn {:id w :purpose :world :refund-to w}))
-              "a replay naming another refund-to conflicts")
+          (refused-for #"refund-to conflicts" (ledger/open-account! conn {:id w :purpose :world :refund-to w}))
           (let [other (random-uuid)]
             (ledger/open-account! conn {:id other :purpose :room})
-            (is (thrown? Exception (d/transact conn [{:db/id (ref w) :dvergr.resource-account/refund-to (ref other)}]))
-                "refund-to never changes")
-            (is (thrown? Exception (d/transact conn [[:db/retract (ref w) :dvergr.resource-account/refund-to (ref a)]]))
-                "refund-to is never retracted")))))))
+            ;; Kontor's history guard (the account is resource history) or the
+            ;; seal predicate: both refuse it
+            (refused-for #"history is immutable|written with it and never changed"
+                         (d/transact conn [{:db/id (ref w) :dvergr.resource-account/refund-to (ref other)}]))
+            (refused-for #"history is immutable|written with it and never changed"
+                         (d/transact conn [[:db/retract (ref w) :dvergr.resource-account/refund-to (ref a)]]))))))))
 
 (deftest a-seal-consumes-and-returns-in-one-transaction
   (with-ledger
@@ -98,20 +119,23 @@
         (testing "a close replays from its seal"
           (is (= :duplicate (:status (seal/seal! conn {:wallet w :exit :close})))))
         (testing "nothing is posted to a sealed wallet or its reservations"
-          (is (thrown? Exception (send! conn {:kind :grant :source (ref a) :destination (ref w) :resources {usd 1M}})))
-          (is (thrown? Exception (send! conn {:kind :grant :source (ref a) :destination (ref r) :resources {usd 1M}})))
+          (refused-for #"Nothing is posted to a sealed wallet"
+                       (send! conn {:kind :grant :source (ref a) :destination (ref w) :resources {usd 1M}}))
+          (refused-for #"Nothing is posted to a sealed wallet"
+                       (send! conn {:kind :grant :source (ref a) :destination (ref r) :resources {usd 1M}}))
           (is (= 90M (left conn a))))
         (testing "an exact replay of a command from before the seal is a duplicate"
           (is (= :duplicate (:status (kontor/transfer! conn grant))))
           (is (= :duplicate (:status (kontor/transfer! conn spend))))
           (is (= 90M (left conn a))))
         (testing "no refund edge points into a sealed wallet"
-          (is (thrown? Exception (ledger/open-account! conn {:id (random-uuid) :purpose :reservation :refund-to w}))))
+          (refused-for #"points to an existing unsealed wallet"
+                       (ledger/open-account! conn {:id (random-uuid) :purpose :reservation :refund-to w})))
         (testing "seal facts are immutable"
           (let [s [:dvergr.wallet-seal/id (seal/seal-id w)]]
-            (is (thrown? Exception (d/transact conn [[:db/retract s :dvergr.wallet-seal/exit :close]])))
-            (is (thrown? Exception (d/transact conn [{:db/id s :dvergr.wallet-seal/exit :recovery}])))
-            (is (thrown? Exception (d/transact conn [[:db/retractEntity s]])))
+            (refused-for #"Seal facts are immutable" (d/transact conn [[:db/retract s :dvergr.wallet-seal/exit :close]]))
+            (refused-for #"Seal facts are immutable" (d/transact conn [{:db/id s :dvergr.wallet-seal/exit :recovery}]))
+            (refused-for #"Seal facts are immutable" (d/transact conn [[:db/retractEntity s]]))
             (is (= :close (:exit (seal/wallet-seal @conn w))))))))))
 
 (deftest a-seal-waits-for-the-wallets-that-refund-to-it
@@ -124,9 +148,9 @@
         (is (= ::seal/seal-children-open
                (:type (ex-data (try (seal/seal! conn {:wallet w :exit :close}) (catch Exception e e))))))
         (testing "a hand-built seal of the parent is refused by the writer"
-          (is (thrown? Exception
+          (refused-for #"seals after the wallets that refund to it"
                        (gate/transact-with-validation
-                        conn (seal/seal-tx-data (seal/sample @conn w) :close a (Date.))))))
+                        conn (seal/seal-tx-data (seal/sample @conn w) :close a (Date.)))))
         (is (= :committed (:status (seal/seal! conn {:wallet c :exit :close}))))
         (is (= 30M (left conn w)) "the child refunded into its open parent")
         (is (= :committed (:status (seal/seal! conn {:wallet w :exit :close}))))
@@ -140,28 +164,58 @@
             now (Date.)
             seal-entity (fn [wallet id] {:dvergr.wallet-seal/id id :dvergr.wallet-seal/wallet (ref wallet)
                                          :dvergr.wallet-seal/refund-to (ref a) :dvergr.wallet-seal/exit :close})
-            refused? #(try (gate/transact-with-validation conn %) false (catch Exception _ true))]
+            submit! #(gate/transact-with-validation conn %)]
         (ledger/open-account! conn {:id x :purpose :room})
-        (is (refused? [(seal-entity w (seal/seal-id w))]) "a member keeps a balance")
-        (is (refused? (seal/seal-tx-data (update (seal/sample @conn w) :reservations dissoc r) :close a now))
-            "a plan that omits a reservation")
-        (is (refused? (seal/seal-tx-data (seal/sample @conn w) :close x now))
-            "a return that pays another wallet than its refund-to")
-        (is (refused? (into (seal/seal-tx-data (seal/sample @conn w) :close a now)
-                            (kontor/transfer-tx-data {:id (random-uuid) :kind :grant :source (ref a)
-                                                      :destination (ref x) :resources {usd 1M}
-                                                      :effective-date now :tx-tempid "extra"})))
-            "no leg but its own")
-        (is (refused? [(assoc (seal-entity a (seal/seal-id a)) :dvergr.wallet-seal/refund-to (ref x))])
-            "a Room root is never sealed")
+        (testing "a member keeps a balance"
+          (refused-for #"members are empty" (submit! [(seal-entity w (seal/seal-id w))])))
+        (testing "a plan that omits a reservation"
+          (refused-for #"members are empty"
+                       (submit! (seal/seal-tx-data (update (seal/sample @conn w) :reservations dissoc r) :close a now))))
+        (testing "a return that pays another wallet than its refund-to"
+          (refused-for #"own refund-to" (submit! (seal/seal-tx-data (seal/sample @conn w) :close x now))))
+        (testing "no leg but its own"
+          (refused-for #"posts only its own legs"
+                       (submit! (into (seal/seal-tx-data (seal/sample @conn w) :close a now)
+                                      (kontor/transfer-tx-data {:id (random-uuid) :kind :grant :source (ref a)
+                                                                :destination (ref x) :resources {usd 1M}
+                                                                :effective-date now :tx-tempid "extra"})))))
+        (testing "a Room root is never sealed"
+          (refused-for #"names a closable wallet"
+                       (submit! [(assoc (seal-entity a (seal/seal-id a)) :dvergr.wallet-seal/refund-to (ref x))])))
+        (testing "a seal is named by its own wallet's id"
+          (refused-for #"names a closable wallet" (submit! [(seal-entity w (random-uuid))])))
+        (testing "no refund edge into a wallet sealing in the same transaction"
+          (let [{w2 :w a2 :a} (funded-wallet conn 10M 5M 0M)]
+            (refused-for #"points to an existing unsealed wallet"
+                         (submit! (into (seal/seal-tx-data (seal/sample @conn w2) :close a2 now)
+                                        (ledger/account-tx-data {:id (random-uuid) :purpose :reservation
+                                                                 :refund-to w2}))))))
         (testing "a stale sample aborts; a fresh one seals with what came since"
           (let [stale (seal/seal-tx-data (seal/sample @conn w) :close a now)]
             (send! conn {:kind :grant :source (ref a) :destination (ref w) :resources {usd 5M}})
-            (is (refused? stale))
+            (refused-for #"members are empty" (submit! stale))
             (is (nil? (seal/wallet-seal @conn w)))
             (is (= :committed (:status (seal/seal! conn {:wallet w :exit :close}))))
             (is (= 90M (left conn a)) "25 returned, the reservation's 10 consumed")))
-        (is (refused? [(seal-entity w (seal/seal-id w))]) "a second seal of a wallet")))))
+        (testing "a second seal of a wallet fails on the seal id's uniqueness"
+          (refused-for #"(?i)unique" (submit! [(seal-entity w (seal/seal-id w))])))))))
+
+(deftest a-purge-cannot-reopen-a-seal
+  (with-ledger
+    (fn [conn]
+      (let [{:keys [a w]} (funded-wallet conn 100M 30M 0M)
+            s [:dvergr.wallet-seal/id (seal/seal-id w)]]
+        (is (= :committed (:status (seal/seal! conn {:wallet w :exit :close}))))
+        (refused-for #"Seal facts are immutable"
+                     (d/transact conn [[:db.purge/attribute s :dvergr.wallet-seal/wallet]]))
+        (refused-for #"Seal facts are immutable" (d/transact conn [[:db.purge/entity s]]))
+        (refused-for #"history is immutable|Seal facts are immutable"
+                     (d/transact conn [[:db.purge/attribute (ref w) :dvergr.resource-account/refund-to]]))
+        (is (= {:id (seal/seal-id w) :wallet w :refund-to a :exit :close} (seal/wallet-seal @conn w)))
+        (testing "the wallet is still sealed: a grant to it is refused"
+          (refused-for #"Nothing is posted to a sealed wallet"
+                       (send! conn {:kind :grant :source (ref a) :destination (ref w) :resources {usd 1M}})))
+        (is (= 100M (left conn a)))))))
 
 (deftest a-historical-wallet-seals-to-a-room-root
   (with-ledger
@@ -173,9 +227,10 @@
         ;; an escrow, as the deleted LedgerAuthority opened them: no refund-to
         (ledger/open-account! conn {:id e :purpose :escrow})
         (send! conn {:kind :grant :source (ref a) :destination (ref e) :resources {usd 4M}})
-        (is (thrown? Exception (gate/transact-with-validation
-                                conn (seal/seal-tx-data (seal/sample @conn e) :recovery x (Date.))))
-            "not to a wallet that is no Room root")
+        (testing "not to a wallet that is no Room root"
+          (refused-for #"historical wallet refunds to a Room root"
+                       (gate/transact-with-validation
+                        conn (seal/seal-tx-data (seal/sample @conn e) :recovery x (Date.)))))
         (is (= ::seal/no-refund-destination
                (:type (ex-data (try (seal/seal! conn {:wallet e :exit :recovery}) (catch Exception ex ex))))))
         (is (= :committed (:status (seal/seal! conn {:wallet e :exit :recovery :destination a}))))
