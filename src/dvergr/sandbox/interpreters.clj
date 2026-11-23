@@ -126,11 +126,11 @@
                (swap! registry update-in [:retire id] assoc :claimed? false :error t)))))))
 
 (defn- retire-soon!
-  "Drain retirements now when off every gate, else on the host executor."
+  "Drain retirements on the host executor: whoever releases a heap (a world
+   item, an engine callback, a host thread), `sci/retire!` never runs on its
+   thread."
   []
-  (if (v2/cw)
-    (host/settle! drain-retirements!)
-    (drain-retirements!)))
+  (host/settle! drain-retirements!))
 
 ;; ---------------------------------------------------------------------------
 ;; World completion → the cleanup owner

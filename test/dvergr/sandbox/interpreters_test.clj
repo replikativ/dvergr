@@ -75,7 +75,7 @@
     (try
       (is (identical? p (interpreters/release! k w)))
       (is (nil? (interpreters/own k w)))
-      (is (retired? p))
+      (is (wait-until #(retired? p)))
       (v2/deliver! d :late)
       (is (= ::v2sci/no-interpreter
              (try (v2/value t 2000 ::timeout) (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))
@@ -89,7 +89,7 @@
     (v2/release-world! w)
     (is (not= ::timeout (v2/await-complete w 2000 ::timeout)))
     (is (wait-until #(nil? (interpreters/own k w))))
-    (is (retired? p))))
+    (is (wait-until #(retired? p)))))
 
 (deftest a-refused-merge-restart-keeps-the-forks-interpreter
   ;; R2/F5: the interpreter belongs to the fork room's world and its working
@@ -106,7 +106,7 @@
       (is (= 42 (sci/eval-string* p "kept")) "and its heap survived")
       (d/discard fork)
       (is (wait-until #(nil? (interpreters/own k (:ctx fork)))) "retired with the discarded fork's world")
-      (is (retired? p))
+      (is (wait-until #(retired? p)))
       (finally
         (when-not (d/room-closed? fork) (d/discard fork))
         (d/close-room! parent)))))
@@ -184,7 +184,7 @@
         (sci/eval-string* staged "(ns staged.extension) (def installed :yes)")
         (is (identical? staged (interpreters/replace! p staged w)))
         (is (identical? staged (interpreters/own k w)) "the world runs its agent code in the fork now")
-        (is (retired? p) "the old interpreter retires")
+        (is (wait-until #(retired? p)) "the old interpreter retires")
         (is (= [41 :yes] (ev w staged "(require '[staged.extension]) [kept staged.extension/installed]"))
             "the heap carried over, the extension is installed")
         (is (thrown? clojure.lang.ExceptionInfo (interpreters/replace! p (sci/fork staged) w))
@@ -205,21 +205,25 @@
       (let [lease (random-uuid)]
         (is (= [[k p]] (interpreters/select-and-lease! w lease [[k rev]])))
         (interpreters/replace! p (sci/fork p) w)
+        (Thread/sleep 100)
         (is (not (retired? p)) "a leased heap is not retired by its replacement")
         (is (thrown? clojure.lang.ExceptionInfo (interpreters/select-and-lease! w (random-uuid) [[k rev]]))
             "a pin of the replaced revision no longer holds")
         (interpreters/release-lease! lease)
-        (is (retired? p) "retired once the lease is released"))
+        (is (wait-until #(retired? p)) "retired once the lease is released"))
       (finally (v2/release-world! w)))))
 
 (deftest racing-drains-retire-a-queued-heap-once
-  ;; the lease's release and eight drains race for the queued heap; its
-  ;; retirement is slow, so a drain arriving meanwhile must find it claimed
+  ;; eight drainers keep draining until the queued heap has left the queue,
+  ;; so all of them are draining while its (slow) retirement runs; the
+  ;; lease's own drain is deferred to the host executor. Exactly one claim
+  ;; retires it.
   (let [w (rctx/world)
         i (interpreters/register! (sandbox/create-interpreter) w)
         k (interpreters/key-of i)
         calls (atom 0)
         retire! sci/retire!
+        queued? #(some (fn [r] (identical? i (:interp r))) (vals (:retire @@#'interpreters/registry)))
         start (java.util.concurrent.CountDownLatch. 1)]
     (try
       (with-redefs [sci/retire! (fn [x] (if (identical? x i)
@@ -227,12 +231,18 @@
                                           (retire! x)))]
         (interpreters/select-and-lease! w :hold [[k (interpreters/entry-rev k w)]])
         (interpreters/release! k w)
+        (Thread/sleep 100)
         (is (= 0 @calls) "a leased heap waits in the queue")
-        (let [racers (doall (for [f (cons #(interpreters/release-lease! :hold)
-                                          (repeat 8 interpreters/drain-retirements!))]
-                              (future (.await start) (f))))]
+        (let [deadline (+ (System/nanoTime) 10000000000)
+              racers (doall (for [_ (range 8)]
+                              (future (.await start)
+                                      (loop []
+                                        (interpreters/drain-retirements!)
+                                        (when (and (queued?) (< (System/nanoTime) deadline)) (recur))))))]
           (.countDown start)
-          (run! deref racers)))
+          (interpreters/release-lease! :hold)
+          (run! #(deref % 15000 ::timeout) racers)))
+      (is (not (queued?)))
       (is (= 1 @calls) "one claim retired it")
       (is (retired? i))
       (finally (v2/release-world! w)))))
@@ -255,7 +265,7 @@
       (is (wait-until #(nil? (interpreters/own k w))) "its completion released its entry")
       (is (wait-until #(not (contains? (:worlds @@#'interpreters/registry) w)))
           "and its completion subscription")
-      (is (retired? i))
+      (is (wait-until #(retired? i)))
       (finally (v2/release-world! other)))))
 
 (deftest revisions-and-share-generations-never-repeat
@@ -328,3 +338,20 @@
       (finally
         (interpreters/set-cleanup-owner! owner)
         (v2/release-world! w)))))
+
+(deftest a-release-from-any-thread-retires-on-the-host-executor
+  ;; also off every gate (an engine callback thread holds none): the
+  ;; releasing thread never runs `sci/retire!`
+  (let [w (rctx/world)
+        i (interpreters/register! (sandbox/create-interpreter) w)
+        k (interpreters/key-of i)
+        retired-on (promise)
+        retire! sci/retire!]
+    (try
+      (with-redefs [sci/retire! (fn [x] (when (identical? x i) (deliver retired-on (Thread/currentThread)))
+                                  (retire! x))]
+        (interpreters/release! k w)
+        (let [t (deref retired-on 5000 ::timeout)]
+          (is (not (identical? (Thread/currentThread) t)) "not on the releasing thread")
+          (is (re-find #"^dvergr-host-" (str (when (instance? Thread t) (.getName ^Thread t)))))))
+      (finally (v2/release-world! w)))))
