@@ -7,9 +7,9 @@
             [dvergr.chat.schema :as schema]
             [dvergr.discourse :as d]
             [dvergr.resource :as resource]
-            [dvergr.resource.authority :as authority]
             [dvergr.room.store :as store]
             [dvergr.room.store.datahike :as datahike-store]
+            [dvergr.system.forks :as forks]
             [kontor.governance :as governance]
             [dvergr.runtime.ctx :as rctx]
             [kontor.resource :as kontor]
@@ -47,7 +47,7 @@
         (is (= 70M (resource/wallet-microdollars room id)) "granted from the Run's wallet")
         (store/-transfer-resources! (:store room)
                                     {:id (random-uuid) :kind :consume
-                                     :source (authority/world-wallet room (:ctx child))
+                                     :source (forks/world-wallet room (:ctx child))
                                      :destination kontor/sink-account
                                      :resources {resource/microdollars 7M}})
         (is (= {resource/microdollars 7M} (budget/spend-of room id)))

@@ -9,7 +9,6 @@
             [dvergr.chat.schema :as chat-schema]
             [dvergr.discourse :as d]
             [dvergr.resource :as resource]
-            [dvergr.resource.authority :as authority]
             [dvergr.room.store :as room-store]
             [dvergr.room.store.datahike :as datahike-store]
             [dvergr.runtime.ctx :as rctx]
@@ -79,14 +78,14 @@
     (try
       (resource/mint! room {:id (random-uuid) :resources {resource/microdollars 10M}})
       (let [funded (d/fork-room room {:isolation :ctx :fork-opts {:grant {resource/microdollars 4M}}})
-            account (authority/world-wallet room (:ctx funded))
+            account (forks/world-wallet room (:ctx funded))
             child (d/fork-room funded {:isolation :ctx})]
         (is (= 4M (usd room account)))
         (binding [v2/*world* (:ctx child)
                   resource/*spend-wallet* (resource/spending (resource/room-spend-wallet room) [:unfunded])]
           (is (thrown? clojure.lang.ExceptionInfo (resource/charge-spend! 1M))
               "an unfunded child must not fall back to a bound ancestor payer"))
-        (is (thrown? clojure.lang.ExceptionInfo (authority/world-wallet room (:ctx child))))
+        (is (thrown? clojure.lang.ExceptionInfo (forks/world-wallet room (:ctx child))))
         (d/discard child)
         (is (= 4M (usd room account)) "the child's discard cannot refund its parent's live grant")
         (is (= 6M (usd room room-wallet)))
@@ -103,11 +102,11 @@
       (let [funded (d/fork-room room {:isolation :ctx :fork-opts {:grant {resource/microdollars 3M}}})
             copies (repeatedly 3 #(v2/fork! (:ctx funded)))]
         (doseq [c copies]
-          (is (thrown? clojure.lang.ExceptionInfo (authority/world-wallet room c)))
+          (is (thrown? clojure.lang.ExceptionInfo (forks/world-wallet room c)))
           (binding [v2/*world* c]
             (is (thrown? clojure.lang.ExceptionInfo (resource/charge-spend! 1M)))))
         (doseq [c copies] (v2/release-world! c))
-        (is (= 3M (usd room (authority/world-wallet room (:ctx funded)))) "nothing was spent or split")
+        (is (= 3M (usd room (forks/world-wallet room (:ctx funded)))) "nothing was spent or split")
         (d/discard funded)
         (is (= 10M (get (resource/balance room) resource/microdollars))))
       (finally (close! room conn)))))
@@ -118,7 +117,7 @@
     (try
       (resource/mint! room {:id (random-uuid) :resources {resource/microdollars 10M}})
       (let [child (d/fork-room room {:isolation :ctx :fork-opts {:grant {resource/microdollars 3M}}})
-            child-wallet (authority/world-wallet room (:ctx child))]
+            child-wallet (forks/world-wallet room (:ctx child))]
         (testing "a grant moves budget from the source's wallet into the child's"
           (is (= 3M (usd room child-wallet)))
           (is (= 7M (usd room room-wallet))))
@@ -128,7 +127,7 @@
         (testing "a fork of a funded fork is funded from the fork's wallet"
           (let [grandchild (d/fork-room child {:isolation :ctx :fork-opts {:grant {resource/microdollars 1M}}})]
             (is (= 2M (usd room child-wallet)))
-            (is (= 1M (usd room (authority/world-wallet room (:ctx grandchild)))))
+            (is (= 1M (usd room (forks/world-wallet room (:ctx grandchild)))))
             (d/discard grandchild)
             (is (= 3M (usd room child-wallet)) "it returns where it came from")))
         (testing "discarding returns what the world has left"
@@ -169,7 +168,7 @@
     (try
       (resource/mint! room {:id (random-uuid) :resources {resource/microdollars 10M}})
       (let [child (d/fork-room room {:isolation :ctx :fork-opts {:grant {resource/microdollars 3M}}})
-            child-wallet (authority/world-wallet room (:ctx child))
+            child-wallet (forks/world-wallet room (:ctx child))
             payer (resource/room-spend-wallet room)]
         (testing "a charge in the funded world is taken from its share"
           (binding [resource/*spend-wallet* (resource/spending payer [:test :child])
@@ -188,7 +187,7 @@
           (let [other (d/fork-room room {:isolation :ctx :fork-opts {:grant {resource/microdollars 2M}}})]
             (binding [v2/*world* (:ctx other)]
               (is (= 1M (:charged (resource/charge-spend! 1M)))))
-            (is (= 1M (usd room (authority/world-wallet room (:ctx other)))))
+            (is (= 1M (usd room (forks/world-wallet room (:ctx other)))))
             (is (= 5M (usd room room-wallet)) "7M less the 2M granted")
             (d/discard other)
             (is (= 6M (usd room room-wallet)) "the 1M left came back")))
@@ -200,9 +199,6 @@
         (d/merge-room room child)
         (is (= 5M (usd room room-wallet)) "conserved: 5M spent, the empty share returned nothing"))
       (finally (close! room conn)))))
-
-(deftest escrow-arrival-never-overwrites-an-owned-wallet
-  (pending "escrow-arrival-never-overwrites-an-owned-wallet" "escrow and claim (B5) are step 7's (D12)"))
 
 (deftest unreadable-committed-grants-retain-live-recovery-ownership
   (pending "unreadable-committed-grants-retain-live-recovery-ownership"
@@ -226,10 +222,6 @@
 
 (deftest model-spend-is-paid-from-the-run-s-wallet
   (pending "model-spend-is-paid-from-the-run-s-wallet" "Run worlds are port step 5d"))
-
-(deftest inference-particles-split-a-grant
-  (pending "inference-particles-split-a-grant"
-           "world.scope copies that split a grant are not ported: forks dvergr does not make own no wallet (unfunded-copies-do-not-inherit-a-live-wallet); savepoint sessions are step 7"))
 
 (deftest a-charge-scope-debits-each-charge-once
   (let [[room conn] (ledger-room)

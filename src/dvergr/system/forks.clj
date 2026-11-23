@@ -87,6 +87,21 @@
                (not (contains? #{:pending :refused} (:funding state))))
       state)))
 
+(defn world-wallet
+  "The wallet account v2 world `w` spends from (B1): the one it owns (a
+   granted `:ctx` fork's, a Run world's: `[:dvergr/wallet]` naming `w`'s
+   world-id), else the ledger Room's root wallet when `w` has none. A world
+   that inherited a wallet it does not own (any fork of a funded world, a
+   fork someone else made) is refused: it cannot spend or return its
+   ancestor's budget."
+  [ledger-room w]
+  (let [state (v2/get-in-world w [:dvergr/wallet])]
+    (cond
+      (nil? state) (kontor/account-ref (resource/room-wallet-id (:id ledger-room)))
+      (owned-wallet w) (:account state)
+      :else (throw (ex-info "World has no owned funding authority"
+                            {:type ::unfunded-world :world-id (v2/world-id w)})))))
+
 (defn- remaining [room account]
   (not-empty (into {} (filter (fn [[_ v]] (pos? v)))
                    (store/-resource-balance (ledger-store room) account))))

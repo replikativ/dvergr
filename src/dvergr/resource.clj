@@ -229,7 +229,7 @@
 
 (defonce ^:private ledger-rooms
   ;; room id -> {:room :forks}: the control Room whose ledger holds the
-  ;; wallets a ledger authority opened (a world records only its Room's id,
+  ;; wallets of Run worlds and granted forks (a world records only its Room's id,
   ;; since a Room (store, connection) cannot live in forked state), and the
   ;; forks granted a wallet from it whose remainder has not returned yet.
   ;; An entry lives while its Room is registered or one of those wallets is
@@ -252,8 +252,8 @@
   (and (empty? forks) (not (identical? room (rreg/lookup (:id room))))))
 
 (defn register-ledger-room!
-  "Make `room`'s ledger reachable from the wallets of worlds its authority
-   funds (`dvergr.resource.authority/authority` calls it), while `room` is
+  "Make `room`'s ledger reachable from the wallets of the Run worlds it
+   records (`dvergr.agent.world/open!` calls it), while `room` is
    registered."
   [room]
   (swap! ledger-rooms update (:id room) #(assoc % :room room :forks (:forks % #{})))
@@ -353,7 +353,7 @@
   "Where a charge made now goes, and the ordinal of its debit.
 
    Spend follows the world (doc/design/speculation.md, Law 4): a world the
-   ledger authority funded carries its own wallet and its own charge scope
+   fork granted resources carries its own wallet and its own charge scope
    in its state, so its spend is charged to its share on whatever thread runs
    it. Inside a bound charge scope (`*spend-wallet*`, e.g. a Run's model
    step) the binding's ordinal names the debit, scoped further by the world;
@@ -875,8 +875,8 @@
    wallet pays in all.
 
    Spend follows the world (doc/design/speculation.md, Law 4): when the
-   current world was granted a wallet of its own by the ledger authority
-   (`dvergr.resource.authority`), that wallet pays.  See `world-charge`."
+   current world was granted a wallet of its own (a `:ctx` fork's,
+   `dvergr.system.forks`), that wallet pays.  See `world-charge`."
   [cost]
   (when (pos? cost)
     (when-let [{:keys [payer id]} (world-charge)]
