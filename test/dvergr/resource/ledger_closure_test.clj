@@ -1,0 +1,171 @@
+(ns dvergr.resource.ledger-closure-test
+  "Every microdollar a wallet is granted eventually returns or is consumed:
+   once the owner of a wallet has ended (a Run's finish, a fork's discard and
+   its dispatch owner's reconciliation), no wallet below the Room's root —
+   the wallet itself, its hold, its dispatch reservations — keeps a balance.
+
+   Two ways it does not (formal ledger stage 0b, fixtures `hold-strand` and
+   `late-release`):
+
+   - a settled dispatch's hold keeps what the charges that followed did not
+     draw: nothing disposes of it (`resource/reconcile-return!` returns only
+     the Run's wallet);
+   - a fork's return samples its wallet once: a release its dispatch owner
+     commits later lands in the returned wallet, and the return cannot be
+     retried under its id."
+  (:require [clojure.test :refer [deftest is testing]]
+            [datahike.api :as dh]
+            [dvergr.agent.program :as program]
+            [dvergr.agent.roster :as roster]
+            [dvergr.chat.schema :as chat-schema]
+            [dvergr.discourse :as d]
+            [dvergr.model.gateway :as gateway]
+            [dvergr.resource :as resource]
+            [dvergr.room.store :as room-store]
+            [dvergr.room.store.datahike :as datahike-store]
+            [dvergr.runtime.ctx :as rctx]
+            [dvergr.system.forks :as forks]
+            [kontor.governance :as kontor-governance]
+            [org.replikativ.spindel.v2.core :as v2])
+  (:import [java.io IOException]))
+
+(def ^:private usd resource/microdollars)
+(def ^:private dispatch resource/model-dispatches)
+
+(defn- ledger-room
+  "A Room whose store holds a conserved-resource ledger, with `resources`
+   minted into its root wallet."
+  [resources]
+  (let [id (keyword (str "ledger-closure-" (random-uuid)))
+        cfg {:store {:backend :memory :id (random-uuid)} :keep-history? true :schema-flexibility :write}
+        chat-id (random-uuid)]
+    (dh/create-database cfg)
+    (let [conn (dh/connect cfg)]
+      (chat-schema/ensure-full-schema! conn)
+      (dh/transact conn [(merge (chat-schema/create-chat-entity {:id chat-id :title "ledger closure"})
+                                {:room/slug (room-store/room-id->slug id) :room/type :internal})])
+      (resource/install-connection! conn id chat-id)
+      (let [room (d/make-room {:id id :ctx (rctx/world) :store (datahike-store/make conn)})]
+        (resource/install-unit! room {:symbol dispatch :name "Native model dispatch admission" :precision 0})
+        (resource/mint! room {:id (random-uuid) :resources resources})
+        [room conn]))))
+
+(defn- close! [room conn]
+  (doseq [f (d/unsettled-forks room)]
+    (try (d/discard f) (catch clojure.lang.ExceptionInfo _ nil)))
+  (kontor-governance/ungovern! conn)
+  (d/close-room! room)
+  (dh/release conn))
+
+(defn- stranded
+  "Every wallet below the Room's root that still has something, by purpose:
+   `{[purpose wallet-id] {commodity amount}}`."
+  [room]
+  (let [{:keys [accounts]} (room-store/-resource-read-view (:store room))]
+    (into {}
+          (keep (fn [[id {:keys [purpose balance]}]]
+                  (let [left (into {} (filter (comp pos? val)) balance)]
+                    (when (and (contains? #{:run :world :escrow :reservation :hold} purpose) (seq left))
+                      [[purpose id] left]))))
+          accounts)))
+
+(def ^:private request
+  {:url "https://model.test/v1/chat/completions" :method :post
+   :credentials (gateway/static-credentials :test {} #{"https://model.test"})})
+
+(defn- with-store-fault
+  "Run `f` with every ledger command `dvergr.resource` submits passed to
+   `(fault commit! command)`."
+  [room fault f]
+  (let [st (:store room)
+        wrapped (reify room-store/PResourceStore
+                  (-open-resource-wallet! [_ spec] (room-store/-open-resource-wallet! st spec))
+                  (-install-resource-unit! [_ spec] (room-store/-install-resource-unit! st spec))
+                  (-allocate-resource-wallet! [_ wallet transfer] (room-store/-allocate-resource-wallet! st wallet transfer))
+                  (-resource-balance [_ account] (room-store/-resource-balance st account))
+                  (-resource-receipt [_ id] (room-store/-resource-receipt st id))
+                  (-transfer-resources! [_ command] (fault #(room-store/-transfer-resources! st command) command)))]
+    (with-redefs-fn {(ns-resolve 'dvergr.resource 'resource-store!) (constantly wrapped)} f)))
+
+;; ---------------------------------------------------------------------------
+;; Bug 1: a hold is never disposed
+
+(deftest a-finished-runs-hold-keeps-nothing
+  ;; A funded protocol Run makes one model call the way `dvergr.model.chat`
+  ;; does: its dispatch reserves a bound of 5000, the answer's usage costs
+  ;; 1200 (held, 3800 released), then the Run's charges for that usage follow
+  ;; (`charge-spend!`, as `chat.context/account-usage!` and
+  ;; `resource/charge-usage!` make them). The Run's host finish reconciles its
+  ;; dispatch owner and returns its wallet (`program/finish-run!`).
+  (doseq [[why charged] [["the charge draws part of the hold" 500M]
+                         ["the Run ends before it charges the usage" nil]]]
+    (testing why
+      (let [[room conn] (ledger-room {usd 1000000M dispatch 2M})
+            team (roster/make-agent (roster/make-roster)
+                                    {:id :candidate :model-policy {:provider :test :model "stub"}
+                                     :program {:kind :llm :max-model-steps 1}})
+            protocol {:run (fn [_]
+                             (binding [resource/*dispatch-bound* 5000M
+                                       gateway/*request-fn* (constantly {:status 200})]
+                               (resource/with-dispatch-accounting
+                                 (gateway/request! request)
+                                 (resource/settle-dispatches! 1200M)))
+                             (when charged (resource/charge-spend! charged))
+                             {:done true})}]
+        (try
+          (let [handle (binding [v2/*world* (:ctx room)]
+                         (program/hire-prepared-in! room room team :candidate
+                                                    {:task "one model call" :settlement :discard
+                                                     :resources {usd 1000000M dispatch 2M}}
+                                                    nil protocol))
+                result (binding [v2/*world* (:ctx room)]
+                         (try (v2/value (program/owned-result handle) 30000 ::timeout)
+                              (catch Throwable t t)))
+                run-id (program/run-id handle)]
+            (is (= :completed (:run/status result)) (pr-str result))
+            (is (= {} (resource/run-balance room run-id)) "the Run's wallet returned")
+            (is (= {} (stranded room))
+                "the Run's hold, reservation and wallet keep nothing once it has finished"))
+          (finally (close! room conn)))))))
+
+;; ---------------------------------------------------------------------------
+;; Bug 2: a fork's return is not fenced against a late release
+
+(deftest a-discarded-forks-grant-returns-whole-after-its-owner-reconciles
+  ;; A granted fork's model call: its reservation settles as a hold of 1200
+  ;; and a release of 3800; the release is refused before it commits, so the
+  ;; call exits with its owner keeping it. The fork is discarded (its wallet
+  ;; returns), then the owner reconciles (`program/finish-run!` does this
+  ;; after the Run's program, which may have discarded the fork, returned).
+  (let [[room conn] (ledger-room {usd 10000M dispatch 2M})]
+    (try
+      (let [child (d/fork-room room {:isolation :ctx :fork-opts {:grant {usd 6000M dispatch 1M}}})
+            fork-id (:id (d/fork-handle child))
+            owner (resource/make-dispatch-owner)
+            fail? (atom true)]
+        (with-store-fault
+          room
+          (fn [commit! command]
+            (if (and @fail? (= :return (:kind command)))
+              (throw (IOException. "store unavailable"))
+              (commit!)))
+          (fn []
+            (binding [v2/*world* (:ctx child)
+                      resource/*model-scope* {:dispatch-owner owner}
+                      resource/*dispatch-bound* 5000M
+                      gateway/*request-fn* (constantly {:status 200})]
+              (is (thrown? clojure.lang.ExceptionInfo
+                           (resource/with-dispatch-accounting
+                             (gateway/request! request)
+                             (resource/settle-dispatches! 1200M)))))
+            (is (= [:exited] (map :phase (vals (:calls @owner))))
+                "the owner keeps the unacknowledged release")
+            (d/discard child)
+            (reset! fail? false)
+            (resource/reconcile-dispatch-owner! owner)))
+        (is (= :complete (:reservation-reconciliation (resource/dispatch-accounting-state owner))))
+        (is (= {} (stranded room))
+            "the fork's wallet, hold and reservation keep nothing once its owner reconciled")
+        (testing "returning the fork's wallet again is idempotent"
+          (is (nil? (try (forks/return! fork-id) nil (catch Throwable t t))))))
+      (finally (close! room conn)))))
