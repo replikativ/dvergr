@@ -38,7 +38,7 @@ headline statements (`dvergr.formal.ledger.theorems`):
 
 | Name | In plain words |
 |---|---|
-| `led-conserved` | Per commodity, what all accounts hold is exactly what was minted. With `led-source-empty` (the source holds nothing) that is the wallets plus the sink. |
+| `led-conserved` | Per commodity, the wallets plus the sink hold exactly what was minted (`led-conserved-wallets`; `led-conserved` sums every account, and `led-source-empty`: the source holds nothing). |
 | `led-guarded` | A committed transfer from a wallet had, on every coordinate `(k, a)` of its vector, at least `a` of `k`, and leaves exactly `a` less. |
 | `led-atomic` | Any outcome other than committed leaves the ledger as it was. `led-frame-acct`, `led-frame-com`: a committed transfer changes balances only at its source and destination, and only in its vector's commodities. |
 | `led-receipt-once` | Each transfer id has at most one receipt. `led-dup` / `led-conflict-id`: a request whose receipt exists is a duplicate if it is the same command and a conflict otherwise, and writes nothing. `led-replay-dup`: the command a commit carried, replayed later with any clock, is a duplicate. |
@@ -48,10 +48,9 @@ headline statements (`dvergr.formal.ledger.theorems`):
 Underneath them is one identity (`led-post-id`, `dvergr.formal.ledger.posting`): a committed
 vector changes each balance by exactly what it credits and debits there.
 
-Two of the design note's sketches are stated differently: conservation sums every account, the
-source included (which holds nothing), rather than "wallets + sink"; the step that the two sums
-agree (only the source and the sink are not wallets) holds by construction but is not a theorem
-here. The replay identity also covers the source.
+Every reachable ledger also satisfies `led-inv2` (`led-reach-inv2`): an account is a wallet exactly
+when it is neither the source nor the sink, which turns the sum over all accounts into wallets plus
+sink. The replay identity covers the source too, which the design note's sketch leaves out.
 
 ## What is assumed (the trust boundary)
 

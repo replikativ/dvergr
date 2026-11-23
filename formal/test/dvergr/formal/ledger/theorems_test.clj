@@ -7,9 +7,10 @@
             [dvergr.formal.ledger.theorems]))
 
 (def theorems
-  '[LReach led-reach-inv led-conserved led-source-empty led-guarded led-atomic led-frame-acct
-    led-frame-com led-receipt-once led-dup led-conflict-id led-replay-dup led-replay-bal
-    led-open-dup led-open-conflict led-open-new led-alloc-together led-alloc-live led-post-id])
+  '[LReach led-reach-inv led-reach-inv2 led-conserved led-conserved-wallets led-source-empty
+    led-guarded led-atomic led-frame-acct led-frame-com led-receipt-once led-dup led-conflict-id
+    led-replay-dup led-replay-bal led-open-dup led-open-conflict led-open-new led-alloc-together
+    led-alloc-live led-post-id])
 
 (deftest headline-constants
   (doseq [t theorems]

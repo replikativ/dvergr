@@ -2,7 +2,8 @@
   "Stage 0a's theorems (formal/README.md states each in plain words).
 
     led-conserved      LReach l -> held l k = minted l k              (held: every account's balance)
-    led-source-empty   LReach l -> bal l source k = 0                 (so held = wallets + sink)
+    led-source-empty   LReach l -> bal l source k = 0
+    led-conserved-wallets  LReach l -> wallets l k + bal l sink k = minted l k   (the note's form)
     led-guarded        a committed transfer from a wallet: every coordinate (k, a) had a <= bal src k,
                        and bal' src k + a = bal src k
     led-atomic         an outcome other than committed leaves the ledger unchanged
@@ -609,3 +610,172 @@
     (case true (simp [r1 r2 r3 h2 led-refused-terminal] at o5))
     (case false
       (exact (And.intro r1 (And.intro rfl (And.intro (Nat.eq_of_beq_eq_true r2) (Nat.eq_of_beq_eq_true r3))))))))
+
+;; ---------------------------------------------------------------------------
+;; Conservation as wallets + sink
+
+;; an account is a wallet exactly when it is neither the source (0) nor the sink (1)
+(a/defn led-row-ok [a :- LedAcct] Bool
+  (if (Nat.blt led-sink (:id a)) (Nat.beq (:kind a) led-wallet-kind) (Bool.not (Nat.beq (:kind a) led-wallet-kind))))
+(a/defn led-rows-ok [as :- (List LedAcct)] Bool
+  (match as [nil true] [(cons h t) (Bool.and (led-row-ok h) (led-rows-ok t))]))
+
+(a/defn led-wsum [f :- (=> Nat Nat), as :- (List LedAcct)] Nat
+  (match as [nil 0] [(cons h t) (+ (if (Nat.beq (:kind h) led-wallet-kind) (f (:id h)) 0) (led-wsum f t))]))
+
+;; what the wallets hold of commodity k
+(a/defn led-wallets [l :- Led, k :- Nat] Nat (led-wsum (fn [y :- Nat] ((:bal l) y k)) (:accts l)))
+
+(a/defn led-inv2 [l :- Led] Prop
+  (And (= (led-rows-ok (:accts l)) true) (= (led-kind-of l led-sink) led-sink-kind)))
+
+(a/theorem led-sum-split [f :- (=> Nat Nat), as :- (List LedAcct)]
+  (=> (= (led-nat-nodup (led-acct-ids as)) true) (= (led-rows-ok as) true)
+      (= (led-sum f as)
+         (+ (led-wsum f as)
+            (+ (if (led-nat-mem led-source (led-acct-ids as)) (f led-source) 0)
+               (if (led-nat-mem led-sink (led-acct-ids as)) (f led-sink) 0)))))
+  (induction as)
+  (case nil (intros h1 h2) (simp [led-sum led-wsum led-acct-ids led-nat-mem]))
+  (case (cons h t ih)
+    (intros hn hr)
+    (simp only [led-acct-ids led-nat-nodup Bool.and_eq_true] at hn)
+    (obtain [hm ht] := hn)
+    (simp only [led-rows-ok Bool.and_eq_true] at hr)
+    (obtain [ho hrt] := hr)
+    (have r := (ih ht hrt))
+    (simp only [led-sum led-wsum led-acct-ids led-nat-mem])
+    (rw [r])
+    (cases hb (Nat.blt led-sink (:id h)))
+    (case true
+      (simp only [led-row-ok hb] at ho)
+      (simp only [Nat.blt_eq led-sink] at hb)
+      (have n0 (Not (= (:id h) led-source))) (simp only [led-source]) (omega)
+      (have n1 (Not (= (:id h) led-sink))) (simp only [led-sink]) (omega)
+      (simp only [ho (led-beq-ne _ _ n0) (led-beq-ne _ _ n1) Bool.false_or])
+      (try (simp))
+      (omega))
+    (case false
+      (simp only [led-row-ok hb] at ho)
+      (have hk := (led-not-true _ ho))
+      (simp [Nat.blt_eq led-sink] at hb)
+      (cases h0 (Nat.beq (:id h) led-source))
+      (case true
+        (have e0 := (Nat.eq_of_beq_eq_true h0))
+        (rw [e0] at hm)
+        (have m0 := (led-not-true _ hm))
+        (have n1 (Not (= (:id h) led-sink))) (rw [e0]) (simp [led-source led-sink])
+        (simp only [hk h0 m0 (led-beq-ne _ _ n1) Bool.false_or Bool.true_or])
+        (rw [e0])
+        (try (simp))
+        (omega))
+      (case false
+        (have n0 := (Nat.ne_of_beq_eq_false h0))
+        (have e1 (= (:id h) led-sink)) (simp only [led-source] at n0) (simp only [led-sink]) (omega)
+        (have h1 := (Eq.trans (congrArg (fn [z :- Nat] (Nat.beq z led-sink)) e1) (Nat.beq_refl led-sink)))
+        (rw [e1] at hm)
+        (have m1 := (led-not-true _ hm))
+        (simp only [hk h0 h1 m1 Bool.false_or Bool.true_or])
+        (rw [e1])
+        (try (simp))
+        (omega)))))
+
+(a/theorem led-inv2-accts [l1 :- Led, l2 :- Led]
+  (=> (= (:accts l2) (:accts l1)) (led-inv2 l1) (led-inv2 l2))
+  (intros h hi)
+  (simp only [led-inv2 led-kind-of] at hi)
+  (simp only [led-inv2 led-kind-of h])
+  (exact hi))
+
+(a/theorem led-inv2-add [l :- Led, l2 :- Led, w :- LedWallet]
+  (=> (led-inv l) (led-inv2 l) (= (led-find-acct (:accts l) (:id w)) (Option.none LedAcct))
+      (= (:accts l2) (List.cons LedAcct (led-wallet-acct w) (:accts l)))
+      (led-inv2 l2))
+  (intros hi h2 hf ha)
+  (have fresh := (led-find-acct-none _ _ hf))
+  (simp only [led-inv] at hi)
+  (obtain [i1 i2 i3 i4 i5 i6 i7] := hi)
+  (simp only [led-inv2] at h2)
+  (obtain [r1 r2] := h2)
+  (have k0 (Not (= (led-kind-of l led-source) 3))) (rw [i6]) (simp [led-source-kind])
+  (have k1 (Not (= (led-kind-of l led-sink) 3))) (rw [r2]) (simp [led-sink-kind])
+  (have n0 := (led-mem-ne _ _ _ fresh (led-kind-of-mem _ _ k0)))
+  (have n1 := (led-mem-ne _ _ _ fresh (led-kind-of-mem _ _ k1)))
+  (have gt (= (Nat.blt led-sink (:id w)) true))
+  (simp only [led-source] at n0) (simp only [led-sink] at n1) (simp only [led-sink Nat.blt_eq]) (omega)
+  (simp only [led-kind-of] at r2)
+  (simp only [led-inv2 led-kind-of led-rows-ok led-row-ok led-wallet-acct ha gt r1 Nat.beq_refl Bool.and_true
+              led-find-acct (led-beq-ne _ _ n1)])
+  (exact (And.intro True.intro r2)))
+
+(a/theorem led-unit-accts [l :- Led, u :- Nat]
+  (= (:accts (:led (led-step l (LedCmd.unit u)))) (:accts l))
+  (simp only [led-step led-unit])
+  (cases hm (led-nat-mem u (:units l)))
+  (all_goals (simp [hm led-add-unit])))
+
+(a/theorem led-inv2-step [l :- Led, c :- LedCmd]
+  (=> (led-inv l) (led-inv2 l) (led-inv2 (:led (led-step l c))))
+  (intros hi h2)
+  (cases hc (Nat.beq (:res (led-step l c)) led-committed))
+  (case false (rw [(led-atomic l c (Nat.ne_of_beq_eq_false hc))]) (exact h2))
+  (case true
+    (have hc2 := (Nat.eq_of_beq_eq_true hc))
+    (cases c)
+    (case (xfer x now)
+      (have ok := (led-xfer-ok _ _ _ hc2))
+      (obtain [o1 o2 o3 o4 o5 o6 o7] := ok)
+      (exact (led-inv2-accts _ _ o6 h2)))
+    (case (open w)
+      (have ok := (led-open-new _ _ hc2))
+      (obtain [f e] := ok)
+      (rw [e])
+      (exact (led-inv2-add l (led-add-acct l (led-wallet-acct w)) w hi h2 f rfl)))
+    (case (alloc w x now)
+      (have ok := (led-alloc-ok _ _ _ _ hc2))
+      (obtain [o1 o2 o3 o4 o5 o6 o7 o8 o9] := ok)
+      (exact (led-inv2-add l _ w hi h2 (led-has-acct-none _ _ o4) o8)))
+    (case (unit u) (exact (led-inv2-accts _ _ (led-unit-accts l u) h2)))))
+
+(a/theorem led-inv2-env [l :- Led, e :- LedEnv] (=> (led-inv2 l) (led-inv2 (led-env-step l e)))
+  (intro h2)
+  (have ea (= (:accts (led-env-step l e)) (:accts l)))
+  (cases e)
+  (case (born n) (simp only [led-env-step]) (cases hx (led-ent-exists l (:id n))) (all_goals (simp [hx led-set-ents])))
+  (case (ends r) (simp [led-env-step led-set-ents]))
+  (exact (led-inv2-accts _ _ ea h2)))
+
+(a/theorem led-inv2-init [] (led-inv2 led-init)
+  (simp [led-inv2 led-init led-rows-ok led-row-ok led-kind-of led-find-acct led-source led-sink
+         led-source-kind led-sink-kind led-wallet-kind]))
+
+(a/theorem led-reach-inv2 [l :- Led] (=> (LReach l) (led-inv2 l))
+  (intro hr)
+  (induction hr)
+  (case (init l1 e) (rw [e]) (exact led-inv2-init))
+  (case (step l1 c r ih) (exact (led-inv2-step l1 c (led-reach-inv l1 r) ih)))
+  (case (env l1 e r ih) (exact (led-inv2-env l1 e ih))))
+
+;; Theorem (led-conserved, the design note's form): per commodity, the wallets plus the sink hold
+;; exactly what was minted
+(a/theorem led-conserved-wallets [l :- Led, k :- Nat]
+  (=> (LReach l) (= (+ (led-wallets l k) ((:bal l) led-sink k)) ((:minted l) k)))
+  (intro hr)
+  (have hi := (led-reach-inv l hr))
+  (have h2 := (led-reach-inv2 l hr))
+  (simp only [led-inv] at hi)
+  (obtain [i1 i2 i3 i4 i5 i6 i7] := hi)
+  (simp only [led-inv2] at h2)
+  (obtain [r1 r2] := h2)
+  (have k0 (Not (= (led-kind-of l led-source) 3))) (rw [i6]) (simp [led-source-kind])
+  (have k1 (Not (= (led-kind-of l led-sink) 3))) (rw [r2]) (simp [led-sink-kind])
+  (have m0 := (led-kind-of-mem _ _ k0))
+  (have m1 := (led-kind-of-mem _ _ k1))
+  (have sp := (led-sum-split (fn [y :- Nat] ((:bal l) y k)) (:accts l) i1 r1))
+  (have h3 := (i3 k))
+  (have z := (i7 k))
+  (simp only [led-held] at h3)
+  (rw [sp] at h3)
+  (simp only [m0 m1] at h3)
+  (simp only [led-wallets])
+  (omega))
