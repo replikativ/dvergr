@@ -17,6 +17,7 @@
             [dvergr.chat.accounting]
             [dvergr.model.api.anthropic]
             [dvergr.resource :as resource]
+            [dvergr.runtime.ctx :as rctx]
             [dvergr.room.store :as store]
             [jsonista.core :as json]
             [kontor.resource]
@@ -51,7 +52,7 @@
       (dh/transact conn [(merge (schema/create-chat-entity {:id chat-id :title "reservation"})
                                 {:room/slug (store/room-id->slug id) :room/type :internal})])
       (resource/install-connection! conn id chat-id)
-      (let [room (d/make-room {:id id :store (datahike-store/make conn)})
+      (let [room (d/make-room {:id id :ctx (rctx/world) :store (datahike-store/make conn)})
             trigger (d/message :test :_runs "reservation" nil {:role :user})]
         (try
           (resource/install-unit! room {:symbol resource/model-dispatches
@@ -553,7 +554,8 @@
   (with-funded-run
     3M 10000000M
     (fn [room run-id]
-      (let [ctx (chat-ctx/create-chat-context {:title "funded successor" :with-sci? false})
+      (let [ctx (chat-ctx/create-chat-context {:title "funded successor" :with-sci? false
+                                                :execution-context (:ctx room)})
             old "accounts/fireworks/models/kimi-k2p5"
             successor "accounts/fireworks/models/kimi-k3"
             sent (atom nil)
