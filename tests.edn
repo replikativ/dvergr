@@ -10,7 +10,11 @@
           ;; until the owner-level fix lands, so they'd redden CI). Review the
           ;; live escape status on demand:
           ;;   clojure -M:test --focus-meta :security-open
-          :skip-meta   [:integration :security-open]}]
+          ;;
+          ;; Skip ^:census too — the retention census runs many attempts in
+          ;; one -Xmx1g JVM (spec-v2 §11):
+          ;;   clojure -M:test --focus-meta :census
+          :skip-meta   [:integration :security-open :census]}]
  ;; A bit more output during long runs so we can tell which ns is in flight.
  :reporter [kaocha.report/dots]
  ;; Tests write under java.io.tmpdir (target/test-tmp, see the :test alias);

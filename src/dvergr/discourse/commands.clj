@@ -44,7 +44,8 @@
    `execute!` returns {:handled? bool :no-turn? bool :reply <string-or-nil>}."
   (:require [clojure.string :as str]
             [dvergr.orchestration.skills :as skills]
-            [dvergr.principal :as principal]))
+            [dvergr.principal :as principal]
+            [dvergr.room.registry :as rreg]))
 
 ;; ============================================================================
 ;; Registry
@@ -423,6 +424,15 @@
 (defonce room-modes (atom {}))   ; room-id → :plan | :build
 
 (defn room-mode [room-id] (get @room-modes room-id :build))
+
+;; A room's mode and model overrides leave with it (its close, archive or
+;; delete): process-local settings of a room this process no longer runs
+(rreg/add-unregister-hook!
+ ::room-settings
+ (fn [room-id]
+   (when-not (rreg/lookup room-id)
+     (swap! room-modes dissoc room-id)
+     (swap! model-overrides #(into {} (remove (fn [[[rid _] _]] (= rid room-id))) %)))))
 
 (register!
  {:name "plan"

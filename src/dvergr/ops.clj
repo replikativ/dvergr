@@ -656,26 +656,41 @@
             :review (when (and world (rreg/lookup world))
                       (workflow/review world))}))))
 
-(defonce ^:private job-experiments
-  ;; job id -> the ExperimentDef content id a `catalog/benchmark` job runs:
-  ;; what names its Scorecard when every cell resumed (no child Run to read
-  ;; it from). Process-local; after a restart the child Runs say it.
-  (atom {}))
+(def ^:private job-plan-cap
+  "How many benchmark jobs' plans this process keeps (`job-plans`)."
+  256)
 
-(defonce ^:private job-cells
-  ;; job id -> how many cells its experiment has (candidates × cases ×
-  ;; repetitions): the total its progress counts towards. Process-local.
-  (atom {}))
+(defonce ^:private job-plans
+  ;; job id -> {:experiment :cells} of a `catalog/benchmark` job: the
+  ;; ExperimentDef content id it runs, what names its Scorecard when every
+  ;; cell resumed (no child Run to read it from), and how many cells it has
+  ;; (candidates × cases × repetitions), the total its progress counts
+  ;; towards. Process-local, read after the job is over too (its last poll),
+  ;; so kept for the latest `job-plan-cap` jobs: an older job reads as after
+  ;; a restart (its child Runs name the experiment, its progress has no
+  ;; total).
+  (atom {:plans {} :order clojure.lang.PersistentQueue/EMPTY}))
+
+(defn- remember-job-plan! [id plan]
+  (swap! job-plans (fn [{:keys [plans order]}]
+                     (let [order (conj order id)]
+                       (if (> (count order) job-plan-cap)
+                         {:plans (assoc (dissoc plans (peek order)) id plan) :order (pop order)}
+                         {:plans (assoc plans id plan) :order order}))))
+  nil)
+
+(defn- job-plan [id]
+  (get-in @job-plans [:plans id]))
 
 (defn- job-progress
   "How far an experiment job is, for a poll to show: cells with a verdict of
    the total, faults so far, and the phase (`running`, or
    `settling` while its worlds are archived after the last cell, `done`)."
   [daemon {:keys [id kind room-value status settled?]}]
-  (when-let [exp (and (= :experiment kind) room-value (get @job-experiments id))]
+  (when-let [exp (and (= :experiment kind) room-value (:experiment (job-plan id)))]
     (let [p (experiment/progress room-value)
           cands (:candidates (some #(when (= exp (:experiment/content-id %)) %) (:experiments p)))
-          total (get @job-cells id)
+          total (:cells (job-plan id))
           verdicts (reduce + 0 (map :verdicts cands))]
       (cond-> {:cells-done (cond-> verdicts total (min total))
                :faults (reduce + 0 (map :faults cands))
@@ -698,7 +713,7 @@
                 ;; The Scorecard of this job's experiment: a room may keep several.
       (let [cells (->> (run/runs room-value {:root-run-id id :limit 1000})
                        (filter #(= id (:run/parent %))))
-            exps (or (some-> (get @job-experiments id) hash-set)
+            exps (or (some-> (:experiment (job-plan id)) hash-set)
                      (->> cells
                           (keep #(attempts/attempt room-value (:run/id %)))
                           (keep #(get-in % [:attempt/receipt :attempt/metrics :experiment-content-id]))
@@ -1657,11 +1672,11 @@
                      (jobs/start! r (job-opts {:kind :experiment})
                                   #(runner/run-in r (assoc plan :experiment exp :parent-run %))
                                   :reason-of refused-reason))
-                    (#(do (swap! job-experiments assoc (:id %) (:experiment/content-id exp))
-                          (swap! job-cells assoc (:id %)
-                                 (* (count (:experiment/candidates exp))
-                                    (count (get-in exp [:experiment/dataset :dataset/environments]))
-                                    (:experiment/repetitions exp))))))
+                    (#(remember-job-plan! (:id %)
+                                          {:experiment (:experiment/content-id exp)
+                                           :cells (* (count (:experiment/candidates exp))
+                                                     (count (get-in exp [:experiment/dataset :dataset/environments]))
+                                                     (:experiment/repetitions exp))})))
                   (->> (job-data daemon))
                   (assoc :op "catalog/benchmark" :task workflow :models models
                          ;; its ExperimentDef: experiment_report {room, experiment}

@@ -75,8 +75,13 @@
   (let [reply (promise)
         ;; :pending until the owner replies or the caller gives up waiting
         claim (java.util.concurrent.atomic.AtomicReference. :pending)
-        withdraw (v2/on-joined task #(deliver reply [nil (ex-info "The room's owner is closed"
-                                                                  {:type ::closed})]))]
+        ;; the owner's join subscription reaches the reply only until it is
+        ;; withdrawn: spindel prunes withdrawn subscriptions as the list
+        ;; grows, and through the reply each kept the spawned task's handle
+        ;; (a Run's, with its world) alive
+        reply* (volatile! reply)
+        withdraw (v2/on-joined task #(some-> @reply* (deliver [nil (ex-info "The room's owner is closed"
+                                                                            {:type ::closed})])))]
     (try
       (v2/append! control {:f f :reply reply :claim claim})
       (let [[h t] (try @reply
@@ -90,7 +95,7 @@
                          (throw e)))]
         (when t (throw t))
         h)
-      (finally (withdraw)))))
+      (finally (withdraw) (vreset! reply* nil)))))
 
 (defn spawn!
   "Run `f` (creates a task, returns its handle) in the room's scope: the

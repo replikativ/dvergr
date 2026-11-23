@@ -10,7 +10,8 @@
    Host work of dvergr's own runs on the host executor
    (`dvergr.runtime.host`, spec-v2 O1a). What is left here are the ingress
    threads O1a does not place yet (the Telegram poll loop and its inbound
-   handlers) and the REPL client's helpers."
+   handlers) and the REPL client's helpers, and `call-unbound` for host objects
+   created in a call that keep its frame."
   (:refer-clojure :exclude [future future-call]))
 
 (def ^:private top-frame
@@ -19,6 +20,20 @@
   (let [p (promise)]
     (doto (Thread. #(deliver p (clojure.lang.Var/getThreadBindingFrame))) (.start))
     @p))
+
+(defn call-unbound
+  "Call `(f)` with the caller's dynamic bindings set aside (the frame of a
+   thread that was never bound), restoring them after. For host objects that
+   outlive the call and keep the frame they were created in: a Datahike
+   connection's writer is a core.async `go` loop, which conveys its creator's
+   bindings for as long as the connection is open, and so kept the Run or
+   attempt that happened to connect first, its world and everything that
+   world reaches."
+  [f]
+  (let [own (clojure.lang.Var/getThreadBindingFrame)]
+    (clojure.lang.Var/resetThreadBindingFrame top-frame)
+    (try (f)
+         (finally (clojure.lang.Var/resetThreadBindingFrame own)))))
 
 (defn future-call
   "`clojure.core/future-call` whose pool thread drops the task's bindings when

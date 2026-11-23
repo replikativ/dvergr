@@ -22,6 +22,7 @@
             [clojure.string :as str]
             [datahike.api :as d]
             [dvergr.chat.schema :as cschema]
+            [dvergr.runtime.threads :as threads]
             [dvergr.substrate.paths :as paths]
             [dvergr.substrate.store-ids :as store-ids])
   (:import [java.nio.charset StandardCharsets]
@@ -156,17 +157,28 @@
 
 (defonce ^:private conn-atom (atom nil))
 
+(defn- transact!
+  "`d/transact` on the system DB without the caller's bindings: a Datahike
+   writer keeps the binding frame of the last transaction made through it
+   until the next one (`threads/call-unbound`), and this connection lives as
+   long as the process, so a Run writing its fork row kept its continuation,
+   world and room reachable after its room closed."
+  [conn tx]
+  (threads/call-unbound #(d/transact conn tx)))
+
 (defn get-conn
   "The system-DB connection, creating + migrating the store on first use."
   []
   (or @conn-atom
       (let [c (cfg)]
         (when-not (d/database-exists? c) (d/create-database c))
-        (let [conn (try (d/connect c)
+        ;; without the caller's bindings: the writer of this process-wide
+        ;; connection would keep them (`threads/call-unbound`)
+        (let [conn (try (threads/call-unbound #(d/connect c))
                         (catch clojure.lang.ExceptionInfo e
                           (throw (store-ids/identity-mismatch-hint (get-in c [:store :path]) e))))]
-          (d/transact conn (vec (concat schema actor-schema assignment-schema
-                                        pricing-schema task-schema)))
+          (transact! conn (vec (concat schema actor-schema assignment-schema
+                                       pricing-schema task-schema)))
           (reset! conn-atom conn)))))
 
 (defn reset-conn!
@@ -207,10 +219,10 @@
   (let [conn (get-conn)
         id   (java.util.UUID/randomUUID)
         owner (when owner-id [:party/id owner-id])]
-    (d/transact conn [(cond-> {:system/id id :system/type type :system/name name
-                               :system/scope scope :system/created (now)}
-                        owner (assoc :system/owner owner)
-                        repository-profile (assoc :system/repository-profile repository-profile))])
+    (transact! conn [(cond-> {:system/id id :system/type type :system/name name
+                              :system/scope scope :system/created (now)}
+                       owner (assoc :system/owner owner)
+                       repository-profile (assoc :system/repository-profile repository-profile))])
     id))
 
 (defn system-by-id [id]
@@ -273,8 +285,8 @@
               [path id] (legacy-ids type scope here)]
         (store-ids/record! path id))
       (when (seq present)
-        (d/transact conn (vec (for [{:keys [id here]} present]
-                                [:db/add [:system/id id] :system/scope (str here)]))))
+        (transact! conn (vec (for [{:keys [id here]} present]
+                               [:db/add [:system/id id] :system/scope (str here)]))))
       (count present))))
 
 ;; ---------------------------------------------------------------------------
@@ -320,8 +332,8 @@
                    telegram-chat-id (assoc :room/telegram-chat-id (long telegram-chat-id))
                    (seq agent-ids)  (assoc :room/agent-ids (set agent-ids))
                    parent-slug      (assoc :room/parent-slug parent-slug))
-          report (d/transact conn [[:db.fn/call create-room-tx entity
-                                    (contains? options :default-repository-id) default-repository-id]])]
+          report (transact! conn [[:db.fn/call create-room-tx entity
+                                   (contains? options :default-repository-id) default-repository-id]])]
       (:room/id (d/entity (:db-after report) [:room/slug slug])))))
 
 (defn default-repository
@@ -366,7 +378,7 @@
    (the slug is unique: a second claim fails in the transaction). Returns
    the claimant now recorded: `creator` when this claim won."
   [slug creator]
-  (try (d/transact (get-conn) [{:room-claim/slug slug :room-claim/creator creator}])
+  (try (transact! (get-conn) [{:room-claim/slug slug :room-claim/creator creator}])
        (catch Exception _ nil))
   (:creator (room-claim slug)))
 
@@ -374,14 +386,14 @@
   "Record on the claim of `slug` the room its create provisioned (`room-id`)."
   [slug room-id]
   (when-let [e (d/q '[:find ?e . :in $ ?s :where [?e :room-claim/slug ?s]] @(get-conn) slug)]
-    (d/transact (get-conn) [{:db/id e :room-claim/room room-id}])))
+    (transact! (get-conn) [{:db/id e :room-claim/room room-id}])))
 
 (defn release-claim!
   "Drop the claim on `slug` (its create failed, the room was purged, or the
    process takes the slug over)."
   [slug]
   (when-let [e (d/q '[:find ?e . :in $ ?s :where [?e :room-claim/slug ?s]] @(get-conn) slug)]
-    (d/transact (get-conn) [[:db/retractEntity e]])))
+    (transact! (get-conn) [[:db/retractEntity e]])))
 
 (defn room-by-telegram-id
   "Registry row for a Telegram chat-id, or nil."
@@ -393,14 +405,14 @@
   "Add `agent-id` to the legacy `:room/agent-ids` compatibility projection.
    New code should call `assign-room-actor!`, which writes both models."
   [slug agent-id]
-  (d/transact (get-conn) [{:room/slug slug :room/agent-ids agent-id}]))
+  (transact! (get-conn) [{:room/slug slug :room/agent-ids agent-id}]))
 
 (defn remove-room-agent!
   "Remove `agent-id` from the legacy `:room/agent-ids` compatibility projection.
    New code should call `unassign-room-actor!`, which retracts both models."
   [slug agent-id]
   (when-let [eid (d/q '[:find ?e . :in $ ?s :where [?e :room/slug ?s]] @(get-conn) slug)]
-    (d/transact (get-conn) [[:db/retract eid :room/agent-ids agent-id]])))
+    (transact! (get-conn) [[:db/retract eid :room/agent-ids agent-id]])))
 
 ;; ---------------------------------------------------------------------------
 ;; Room assignments
@@ -539,16 +551,16 @@
         (throw (ex-info "Unknown room response policy"
                         {:response-policy response-policy
                          :allowed response-policies})))
-      (d/transact conn
-                  [(cond-> {:assignment/id id
-                            :assignment/room [:room/id (:room/id room)]
-                            :assignment/actor [:actor/id actor-id]
-                            :assignment/role role
-                            :assignment/response-policy response-policy
-                            :assignment/config (pr-str config)
-                            :assignment/updated-at timestamp}
-                     (nil? existing) (assoc :assignment/created-at timestamp))
-                   {:room/slug slug :room/agent-ids actor-id}])
+      (transact! conn
+                 [(cond-> {:assignment/id id
+                           :assignment/room [:room/id (:room/id room)]
+                           :assignment/actor [:actor/id actor-id]
+                           :assignment/role role
+                           :assignment/response-policy response-policy
+                           :assignment/config (pr-str config)
+                           :assignment/updated-at timestamp}
+                    (nil? existing) (assoc :assignment/created-at timestamp))
+                  {:room/slug slug :room/agent-ids actor-id}])
       (assignment-for slug actor-id))))
 
 (defn unassign-room-actor!
@@ -574,13 +586,13 @@
              assignment-eid (conj [:db/retractEntity assignment-eid])
              (and room-eid assignment)
              (conj [:db/retract room-eid :room/agent-ids actor-id]))]
-    (when (seq tx) (d/transact conn tx))
+    (when (seq tx) (transact! conn tx))
     (boolean assignment)))
 
 (defn set-room-parent!
   "Set a room's parent (by slugs)."
   [child-slug parent-slug]
-  (d/transact (get-conn) [{:room/slug child-slug :room/parent-slug parent-slug}]))
+  (transact! (get-conn) [{:room/slug child-slug :room/parent-slug parent-slug}]))
 
 (defn all-rooms
   "Every registered room that is not archived, fully projected (`room-pull`) —
@@ -598,7 +610,7 @@
     (when (and (d/q '[:find ?e . :in $ ?id :where [?e :room/id ?id]] @conn room-id)
                (not (d/q '[:find ?t . :in $ ?id :where [?e :room/id ?id] [?e :room/archived-at ?t]]
                          @conn room-id)))
-      (d/transact conn [{:room/id room-id :room/archived-at (java.util.Date.)}]))
+      (transact! conn [{:room/id room-id :room/archived-at (java.util.Date.)}]))
     true))
 
 (defn unarchive-room!
@@ -608,7 +620,7 @@
   (let [conn (get-conn)]
     (when-let [[e t] (d/q '[:find [?e ?t] :in $ ?id :where [?e :room/id ?id] [?e :room/archived-at ?t]]
                           @conn room-id)]
-      (d/transact conn [[:db/retract e :room/archived-at t]]))
+      (transact! conn [[:db/retract e :room/archived-at t]]))
     true))
 
 ;; ---------------------------------------------------------------------------
@@ -627,11 +639,11 @@
                       @conn room-id system-id)
         id       (java.util.UUID/randomUUID)]
     (if existing
-      (do (d/transact conn [{:db/id existing :grant/permission permission}])
+      (do (transact! conn [{:db/id existing :grant/permission permission}])
           (d/q '[:find ?gid . :in $ ?g :where [?g :grant/id ?gid]] @conn existing))
-      (do (d/transact conn [{:grant/id id :grant/room [:room/id room-id]
-                             :grant/system [:system/id system-id]
-                             :grant/permission permission :grant/created (now)}])
+      (do (transact! conn [{:grant/id id :grant/room [:room/id room-id]
+                            :grant/system [:system/id system-id]
+                            :grant/permission permission :grant/created (now)}])
           id))))
 
 (defn detach!
@@ -643,7 +655,7 @@
                     :where [?g :grant/room ?re] [?re :room/id ?r]
                     [?g :grant/system ?se] [?se :system/id ?s]]
                   @conn room-id system-id)]
-    (when g (d/transact conn [[:db/retractEntity g]]) true)))
+    (when g (transact! conn [[:db/retractEntity g]]) true)))
 
 (defn delete-system-by-scope!
   "Detach the system whose `:system/scope` is `scope` from `room-id` and retract its
@@ -655,7 +667,7 @@
                   @conn scope)]
     (when sid
       (detach! room-id sid)
-      (d/transact conn [[:db/retractEntity [:system/id sid]]])
+      (transact! conn [[:db/retractEntity [:system/id sid]]])
       true)))
 
 (defn systems-for-room
@@ -690,7 +702,7 @@
                             :where [?s :system/id ?sid]] @conn owned-system-ids))
         eids       (concat (when room-eid [room-eid]) grant-eids sys-eids)]
     (when (seq eids)
-      (d/transact conn (mapv (fn [e] [:db/retractEntity e]) eids)))
+      (transact! conn (mapv (fn [e] [:db/retractEntity e]) eids)))
     (count eids)))
 
 ;; ---------------------------------------------------------------------------
@@ -722,17 +734,17 @@
    `:parent-room`, `:origin-slug`, `:status`, `:operation`, `:locators`,
    `:wallet`, `:plan`, `:done` (absent keys keep their value)."
   [id row]
-  (d/transact (get-conn)
-              [(cond-> {:fork-row/id id :fork-row/updated (now)}
-                 (contains? row :room) (assoc :fork-row/room (edn-str (:room row)))
-                 (contains? row :parent-room) (assoc :fork-row/parent-room (edn-str (:parent-room row)))
-                 (:origin-slug row) (assoc :fork-row/origin-slug (:origin-slug row))
-                 (:status row) (assoc :fork-row/status (:status row))
-                 (:operation row) (assoc :fork-row/operation (:operation row))
-                 (contains? row :locators) (assoc :fork-row/locators (edn-str (:locators row)))
-                 (contains? row :wallet) (assoc :fork-row/wallet (edn-str (:wallet row)))
-                 (contains? row :plan) (assoc :fork-row/plan (edn-str (:plan row)))
-                 (contains? row :done) (assoc :fork-row/done (edn-str (:done row))))])
+  (transact! (get-conn)
+             [(cond-> {:fork-row/id id :fork-row/updated (now)}
+                (contains? row :room) (assoc :fork-row/room (edn-str (:room row)))
+                (contains? row :parent-room) (assoc :fork-row/parent-room (edn-str (:parent-room row)))
+                (:origin-slug row) (assoc :fork-row/origin-slug (:origin-slug row))
+                (:status row) (assoc :fork-row/status (:status row))
+                (:operation row) (assoc :fork-row/operation (:operation row))
+                (contains? row :locators) (assoc :fork-row/locators (edn-str (:locators row)))
+                (contains? row :wallet) (assoc :fork-row/wallet (edn-str (:wallet row)))
+                (contains? row :plan) (assoc :fork-row/plan (edn-str (:plan row)))
+                (contains? row :done) (assoc :fork-row/done (edn-str (:done row))))])
   nil)
 
 (defn fork-row

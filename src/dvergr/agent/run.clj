@@ -928,7 +928,8 @@
   ;; run id -> the search that reserved it in this process: made before a
   ;; claim's durable writes, so a claim a failed write left partial is still
   ;; this search's to resume (settling a member needs its live world, which
-  ;; is this process's too)
+  ;; is this process's too). A claim whose writes all landed drops its
+  ;; reservations: each member's record refuses another search from then on
   (atom {}))
 
 (defn- store-claim!
@@ -972,7 +973,8 @@
         (doseq [[run-id search] records
                 :let [existing (get loaded run-id)]
                 :when (nil? (:run/search existing))]
-          (store-claim! room-store room-id existing search))))))
+          (store-claim! room-store room-id existing search))
+        (swap! search-reservations #(apply dissoc % (keys records)))))))
 
 (defn search-record
   "The search record of durable `run` (`record-search!`), as data, or nil."
