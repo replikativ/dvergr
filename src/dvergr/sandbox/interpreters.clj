@@ -406,19 +406,21 @@
    refuses there; a share pointer is followed, a revoked or stale one
    refuses); else, after a lineage with no boundary, the registered
    interpreter `captured` derives from (fresh inference worlds, stamped
-   fresh roots). nil refuses."
+   fresh roots). A lineage that cannot be read here (another world's item,
+   a released world) refuses: it is never taken for an empty one, which
+   would fall through to the captured interpreter. nil refuses."
   [key w captured]
   (let [m @registry
         own-e (entry-of m key w)
         found (if own-e
                 (follow m key own-e)
-                (let [tokens (runtime-ctx/lineage-tokens w)
-                      boundaries (if (seq tokens) (runtime-ctx/sci-boundaries w) #{})]
+                (if-let [{:keys [tokens boundaries]} (runtime-ctx/lineage-view w)]
                   (loop [ts (rseq (vec tokens))]
                     (when-let [t (first ts)]
                       (if-let [e (get-in m [:entries key t])]
                         (follow m key e)
-                        (if (contains? boundaries t) ::refused (recur (next ts))))))))]
+                        (if (contains? boundaries t) ::refused (recur (next ts))))))
+                  ::refused))]
     (cond
       (= ::refused found) nil
       found found

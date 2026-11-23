@@ -77,3 +77,27 @@
                  (is (identical? owner (runtime-ctx/selected-world owner))))
                (finally (v2/release-world! other)))))
       (finally (v2/release-world! owner)))))
+
+(deftest an-unknown-lineage-refuses
+  ;; an unmanaged fork's lineage is in its state: read inside it or from a
+  ;; host thread; from another world's item, or once released, it is
+  ;; unknown, and every reader refuses instead of taking it for unrelated
+  (let [owner (runtime-ctx/world)
+        other (runtime-ctx/world)
+        foreign (v2/fork! owner)
+        released (v2/fork! owner)
+        refusal (fn [f] (try (f) :no-refusal (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))]
+    (try
+      (is (runtime-ctx/descendant-world? foreign owner) "from a host thread the lineage is read")
+      (is (= {:value true} (in-body foreign #(runtime-ctx/descendant-world? foreign owner))) "and inside the fork")
+      (is (= ::runtime-ctx/lineage-unknown
+             (v2/host-call! other #(refusal (fn [] (runtime-ctx/descendant-world? foreign owner)))))
+          "from another world's item it is unknown: refused")
+      (is (= ::runtime-ctx/lineage-unknown
+             (v2/host-call! other #(refusal (fn [] (binding [v2/*world* foreign] (runtime-ctx/selected-world owner))))))
+          "a handle is never given its owner for a fork whose lineage is unknown")
+      (v2/release-world! released)
+      (is (not= ::timeout (v2/await-complete released 5000 ::timeout)))
+      (is (= ::runtime-ctx/lineage-unknown (refusal #(runtime-ctx/descendant-world? released owner))))
+      (is (= ::runtime-ctx/lineage-unknown (refusal #(binding [v2/*world* released] (runtime-ctx/selected-world owner)))))
+      (finally (run! v2/release-world! [foreign other owner])))))

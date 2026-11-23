@@ -98,17 +98,39 @@
         (when (identical? w (v2/cw))
           (birth-of w (v2/get-in-world w birth-path))))))
 
+(defn- lineage-state
+  "`w`'s state for a lineage read: inside `w` (its slice or item) at once;
+   from a thread that processes no world through a host item of `w` (a
+   wait, as any host call); else `::unknown`: another world's item may not
+   wait for `w` (B7), and a released `w` answers no host item."
+  [w]
+  (cond
+    (identical? w (v2/cw)) (v2/world-state w)
+    (nil? (v2/cw)) (try (v2/world-state w)
+                        (catch clojure.lang.ExceptionInfo e
+                          (if (:spindel/released (ex-data e)) ::unknown (throw e))))
+    :else ::unknown))
+
 (defn- lineage
   "`w`'s lineage: dvergr's record for the worlds it made, else `w`'s state
-   (read in `w`: from host code, or from a body of `w`)."
+   (an unmanaged fork's, inherited; `[]` for none), else `::unknown`."
   [w]
-  (or (.get lineages w) (v2/get-in-world w lineage-path)))
+  (or (.get lineages w)
+      (let [state (lineage-state w)]
+        (if (= ::unknown state) ::unknown (or (get-in state lineage-path) [])))))
+
+(defn- unknown-lineage [w]
+  (ex-info "The lineage of this world cannot be read here (another world's item, or a released world)"
+           {:type ::lineage-unknown :world-id (v2/world-id w)}))
 
 (defn lineage-tokens
   "The tokens of the dvergr worlds `w` descends from, oldest first, its own
-   last when dvergr made it (an unmanaged fork has its parent's)."
+   last when dvergr made it (an unmanaged fork has its parent's). Refuses
+   (`::lineage-unknown`) where `w`'s lineage cannot be read: an unmanaged
+   world from another world's item, or released."
   [w]
-  (lineage w))
+  (let [l (lineage w)]
+    (if (= ::unknown l) (throw (unknown-lineage w)) l)))
 
 (def ^:private sci-boundaries-path [:dvergr/sci-boundaries])
 
@@ -126,18 +148,35 @@
     w))
 
 (defn sci-boundaries
-  "The tokens of `w`'s lineage marked as SCI boundaries."
+  "The tokens of `w`'s lineage marked as SCI boundaries. Refuses
+   (`::lineage-unknown`) where `w`'s state cannot be read (as
+   `lineage-tokens`)."
   [w]
-  (or (v2/get-in-world w sci-boundaries-path) #{}))
+  (let [state (lineage-state w)]
+    (if (= ::unknown state)
+      (throw (unknown-lineage w))
+      (or (get-in state sci-boundaries-path) #{}))))
+
+(defn lineage-view
+  "`{:tokens :boundaries}` of `w` (as `lineage-tokens`, `sci-boundaries`), or
+   nil where they cannot be read: a caller treats nil as unknown and
+   refuses, never as an empty lineage."
+  [w]
+  (let [state (lineage-state w)]
+    (when-not (= ::unknown state)
+      {:tokens (or (.get lineages w) (get-in state lineage-path) [])
+       :boundaries (or (get-in state sci-boundaries-path) #{})})))
 
 (defn descendant-world?
-  "True when `candidate` is `ancestor` or one of its forks."
+  "True when `candidate` is `ancestor` or one of its forks. Refuses
+   (`::lineage-unknown`) when `candidate`'s lineage cannot be read here: no
+   caller may take an unknown lineage for an unrelated world."
   [candidate ancestor]
   (boolean
    (when (and candidate ancestor)
      (or (identical? candidate ancestor)
          (when-let [token (world-token ancestor)]
-           (some #{token} (lineage candidate)))))))
+           (some #{token} (lineage-tokens candidate)))))))
 
 (defn selected-world
   "The world a stable handle owned by `owner` acts in: the current world when

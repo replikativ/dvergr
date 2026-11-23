@@ -377,3 +377,16 @@
         (is (nil? (interpreters/own (interpreters/key-of i) w)) "it released the entry")
         (is (not (contains? (:worlds @@#'interpreters/registry) wk)) "and left no subscription behind"))
       (finally (interpreters/set-cleanup-owner! owner)))))
+
+(deftest resolve-refuses-where-the-lineage-is-unknown
+  ;; never the captured interpreter for a lineage that cannot be read here
+  (let [w (rctx/world)
+        other (rctx/world)
+        foreign (v2/fork! w)
+        p (interpreters/register! (sandbox/create-interpreter) w)
+        k (interpreters/key-of p)]
+    (try
+      (is (identical? p (interpreters/resolve k foreign p)) "read from a host thread: the ancestor's")
+      (is (nil? (v2/host-call! other #(interpreters/resolve k foreign p)))
+          "unknown from another world's item: refused")
+      (finally (run! v2/release-world! [foreign other w])))))
