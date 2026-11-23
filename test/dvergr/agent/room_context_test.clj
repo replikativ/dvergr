@@ -19,6 +19,16 @@
             [dvergr.sandbox.interpreters :as interpreters]
             [org.replikativ.spindel.v2.core :as v2]))
 
+;; every room a test registers (`make-room` registers) is closed by it: a
+;; registered room outlives the test otherwise, with its store, and a later
+;; registry scan reaches its released connection
+(clojure.test/use-fixtures :each
+  (fn [t]
+    (let [before (set (map :id (registry/list-rooms)))]
+      (t)
+      (is (empty? (remove before (map :id (registry/list-rooms))))
+          "every room the test registered is closed"))))
+
 (defn- ledger-count [conn]
   (or (dh/q '[:find (count ?e) . :where [?e :ledger/id _]] @conn) 0))
 
@@ -43,7 +53,7 @@
             (is (identical? cc1 cc2) "second call returns the cached ctx (no rebuild)")
             (is (some #(str/includes? % "earlier message") (non-system-contents cc1))
                 "seeded the conversation from the room store")
-            (finally (rc/drop-ctx! :rc-seed :var))))))))
+            (finally (rc/drop-ctx! :rc-seed :var) (d/close-room! room))))))))
 
 (deftest concurrent-first-context-creation-is-singleton
   (testing "one Room fence covers component allocation and cache publication"
@@ -79,6 +89,7 @@
         (finally
           (deliver release-constructor true)
           (rc/drop-ctx! :rc-concurrent-first :var)
+          (d/close-room! room)
           (v2/release-world! c))))))
 
 (deftest failed-hydration-is-unpublished-and-retryable
@@ -226,7 +237,7 @@
                                            (random-uuid) :user "admitted"
                                            "Alice" nil)))
             (is (some #(str/includes? % "admitted") (non-system-contents cc))))
-          (finally (rc/drop-ctx! :rc-no-eager-fold :var)))))))
+          (finally (rc/drop-ctx! :rc-no-eager-fold :var) (d/close-room! room)))))))
 
 (deftest append-inbound-dedups-by-id
   (let [c (rctx/world)]
@@ -240,7 +251,7 @@
           (is (nil? (rc/append-inbound! :rc-dedup :var id :user "again" nil nil)) "same id → no-op")
           (is (= 1 (count (filter #(= "once" %) (non-system-contents cc))))
               "appended exactly once despite two calls with the same id")
-          (finally (rc/drop-ctx! :rc-dedup :var)))))))
+          (finally (rc/drop-ctx! :rc-dedup :var) (d/close-room! room)))))))
 
 (deftest forked-working-context-owns-child-persistence
   (let [parent-ctx (rctx/world)
@@ -249,6 +260,7 @@
                      {:store {:backend :memory :id (random-uuid)}})
         child-conn (schema/create-chat-db!
                     {:store {:backend :memory :id (random-uuid)}})
+        child-room* (atom nil)
         parent (d/make-room {:id :rc-db-parent
                              :ctx parent-ctx
                              :store (store-dh/make parent-conn)})]
@@ -264,7 +276,8 @@
                   (interpreters/attach-batch! t child-ctx))
               child (d/make-room {:id :rc-db-child
                                   :ctx child-ctx
-                                  :store (store-dh/make child-conn)})]
+                                  :store (store-dh/make child-conn)})
+              _ (reset! child-room* child)]
           (dh/transact child-conn
                        [(schema/create-chat-entity
                          {:id (:chat-id working) :title (:title working)
@@ -279,6 +292,10 @@
       (finally
         (rc/drop-ctx! :rc-db-child :var)
         (rc/drop-ctx! :rc-db-parent :var)
+        ;; the rooms are registered (`make-room`): closed before their
+        ;; stores' connections are released
+        (some-> @child-room* d/close-room!)
+        (d/close-room! parent)
         (dh/release child-conn)
         (dh/release parent-conn)
         (when-let [child-ctx @child-ctx*]
@@ -318,7 +335,7 @@
                   contents (non-system-contents restored)]
               (is (some #(str/includes? % "trigger") contents))
               (is (not-any? #(str/includes? % "remember only") contents)))
-            (finally (rc/drop-ctx! :rc-cons :var))))))))
+            (finally (rc/drop-ctx! :rc-cons :var) (d/close-room! room))))))))
 
 (deftest legacy-runs-materialize-a-provider-baseline
   (testing "pre-attention rooms keep non-trigger history even when Runs exist"
@@ -364,7 +381,7 @@
               (is (= 2 (count (set (map :attention/message-id
                                         (filter #(= :applied (:attention/status %))
                                                 facts)))))))
-            (finally (rc/drop-ctx! :rc-legacy-cutover :var))))))))
+            (finally (rc/drop-ctx! :rc-legacy-cutover :var) (d/close-room! room))))))))
 
 (deftest baseline-marker-lookup-is-not-history-bounded
   (testing "an aged migration marker cannot retroactively admit ignored speech"
@@ -408,4 +425,4 @@
               (is (not-any? #(str/includes? % "must stay ignored") contents))
               (is (empty? (rstore/-list-attention
                            (:store room) room-id {:id retroactive-applied-id}))))
-            (finally (rc/drop-ctx! room-id :var))))))))
+            (finally (rc/drop-ctx! room-id :var) (d/close-room! room))))))))
