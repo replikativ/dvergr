@@ -157,6 +157,7 @@ zero-remainder `return!` becomes visible (it reads and writes nothing).
   hold witness strands value rather than receiving a credit.
 - A charge's two transfers share one clock reading.
 - Recorded: hold-strand, late-release (w1), 10 reservation_test cases, authority_test 234/280,
-  budget_test 67. Not recorded: overlapping returns (w2), zero remainder (w3); the grant re-run
-  conflict (w4) is 0a's fork-route fixture.
-- Added on request: `target.clj`, the approved fix as a TARGET beside the baseline.
+  budget_test 67, zero remainder (w3, `zero-remainder`). Not recorded: overlapping returns (w2:
+  return-all is one step in the model); the grant re-run conflict (w4) is 0a's fork-route fixture.
+- Added on request: `target.clj` / `target_theorems.clj`, the fix (design v4) as a TARGET beside
+  the baseline, theorems (a)-(g) kernel-checked.

@@ -106,10 +106,9 @@ sink. The replay identity covers the source too, which the design note's sketch 
   twice); its receipts' dates are not compared.
 - **The recorder's redefinitions of dvergr.resource's private dispatch functions** (and of the
   two return functions) are test-only, as the store wrapper is.
-- **Target premises**: one writer per home, taken at boot before recovery or any admission (only
-  then may boot treat unclosed wallets as ownerless); P10's world join before the close (a charge
-  after it is not posted: spend under-counts, a finding; conservation is unaffected). Credits
-  into a sealed wallet need no premise: the seal guard refuses them.
+- **Return-all is one step in the model.** The code samples the wallet, then transfers; two
+  overlapping returns of one wallet (both sample before either writes) are not representable,
+  and are not recorded (the plan's w2). The second would conflict on its fresh date.
 
 ## Stage 0b: dispatch accounting, returns, attenuation (baseline)
 
@@ -142,32 +141,42 @@ what charges did not draw stays (700 of 1200 in the fixture); a fork's return is
 release its owner's reconciler retries later lands in the returned fork wallet (3800 + 1200
 stranded of 6000).
 
-## Stage 0b target: the approved fix (`dvergr.formal.ledger.target`)
+## Stage 0b target: the fix (design v4)
 
-TARGET, not baseline: the `close-wallet!` design (`.internal/research/ledger-hold-return-fix.md`,
-its review, and the user's decisions: one writer per home, the ledger as the seal authority, one
-priced-usage function, boot forfeiting each reservation's remainder). A `Tgt` is the baseline
-`Sys` plus the fence (wallets closing; process-local), the sealed wallets (recorded by the close's
-own ledger transaction) and the stuck ones. Every ledger write passes the seal guard: a transfer
-into a sealed wallet is refused. The base commands are the baseline's, except that a reservation
-or admission against a closing or sealed wallet is refused. `close` is one guarded ledger step,
-atomic with the seal: once no unsettled record pays the wallet, its hold's and reservations'
-remainders go to the sink, the wallet returns its positive part (stable ids, no dates), and all
-of them are sealed; a close of a sealed wallet writes nothing. `deadline` marks a close that
-cannot drain stuck, records kept; `crash` drops the process-local state (boot is fence + close).
-Not modelled: the frozen persisted close plan for adapters that cannot compose the transaction.
-With one priced-usage function the reported spend equals the consumption legs (a code-level
-decision; not modelled).
+`dvergr.formal.ledger.target` models the fix for the two findings beside the baseline (which is
+unchanged, findings included), following `.internal/research/ledger-hold-return-fix-v4.md`; the
+source cites its sections, simplifications (S1, S3–S5) and decision items. A `Tgt` is a `Sys` plus
+the process-local lease table and wallet phases (open, closing, sealing) and, in the ledger, the
+seals and the refund edges (`refund-to`; a reservation's is its payer). Settlement consumes
+`min(bound, cost)` at once (S1): the target has no hold, plans hold nothing, charges draw on no
+hold. New liability is granted only to an open, non-root payer; a debit also while closing; the
+last lease of a closing wallet makes it sealing. A seal is one transaction once the wallet is
+sealing, has no lease, its children are sealed and its destination is not: each positive member
+reservation is consumed, the wallet returns its positive part, every member then reads zero and
+the seal is written; a refused transaction commits nothing and the wallet stays sealing (no
+stuck state, S5). Every ledger write passes the writer-side seal predicate (no posting into a
+sealed member, no account under one, no refund edge into a sealed wallet). A settlement the store
+refuses for good keeps its dispatch lease (item 3), so its wallet stays closing (blocked, decision
+7) until a reboot, whose recovery seals every unsealed wallet without a live lease, leaves first,
+forfeiting each reservation's remainder.
 
 | Name | In plain words |
 |---|---|
 | `tgt-led` | Every reachable target ledger is a reachable 0a ledger. |
-| `tgt-close-drained` | A close seals a wallet only once no unsettled record pays it. |
-| `tgt-stuck-custody` | A stuck close keeps every record. |
-| `tgt-sealed-no-credit` | Whatever a step does, a sealed wallet stays sealed and what it holds does not grow (the guard); `tgt-sealed-stays-empty`: a sealed wallet that held nothing holds nothing after any run. |
-| `tgt-closed-flow` | B3 at closure: with the subtree empty, everything that entered it has left it (in = out). |
-| `tgt-close-sealed-noop` | A close re-run on a sealed wallet writes nothing and changes nothing. |
-| `tgt-findings-clean` | hold-strand and late-release replayed under the target, and a crash through boot, end with the wallet sealed and nothing in it, its reservation or its hold; the close requested while the release is pending is refused until the record settles; after the seal a grant into the wallet is refused. |
+| `tgt-sealed-untouched` | (a) Whatever a step does, a sealed member's balance is unchanged and it stays sealed (the seal predicate plus the writer-side check). |
+| `tgt-seal-no-lease` | (b) A seal commits only with no lease on the wallet. |
+| `tgt-seal-flow` | (c) B3 at the seal, inside = 0: per installed unit, everything that entered the members from outside has left them, returned or consumed. |
+| `tgt-seal-replay` | (d) A seal of a sealed wallet is a duplicate and changes nothing (the seal id is unique-value). |
+| `tgt-fund-sealed`, `tgt-child-blocks` | (f) A refund edge into a sealed wallet is refused; a child's refund lease blocks its parent's seal. |
+| `tgt-recover-seals` | (g) After a crash, a wallet with no live lease, no seal, its children sealed and its destination open is sealed by recovery and one seal whose transaction commits; leaves first, so every wallet in turn. |
+| `tgt-traces` | (e, f, g) Computed traces: hold-strand and late-release end with the wallet sealed and it, its reservation and the nested wallet at zero; late-release's seal waits on the dispatch lease (the wallet is blocked); a settlement refused for good blocks it until a reboot, after which it is sealed and empty; a nested parent's seal waits on its child; after the seal a refund edge or a grant into the wallet is refused. |
+
+Target premises: one writer per home (I5, the home lock); one close worker per ledger; progress
+(the store eventually commits a seal whose predicate holds: `tgt-recover-seals` takes the commit
+as a premise). Not modelled: Run publication after the seal, or with `:pending` after a timeout
+(item 10); pricing (§9); the legacy pooled and root holds (historical); first-boot logging and
+archived ledgers. A historical wallet without a refund edge returns to the source in the model,
+which the ledger refuses; v4 sends it to the Room root (S4).
 
 ## How to run
 
