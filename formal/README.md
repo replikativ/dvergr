@@ -51,9 +51,9 @@ headline statements (`dvergr.formal.ledger.theorems`):
 | `led-conserved` | Per commodity, the wallets plus the sink hold exactly what was minted (`led-conserved-wallets`; `led-conserved` sums every account, and `led-source-empty`: the source holds nothing). |
 | `led-guarded` | A committed transfer from a wallet had, on every coordinate `(k, a)` of its vector, at least `a` of `k`, and leaves exactly `a` less. |
 | `led-atomic` | Any outcome other than committed leaves the ledger as it was. `led-frame-acct`, `led-frame-com`: a committed transfer changes balances only at its source and destination, and only in its vector's commodities. |
-| `led-receipt-once` | Each transfer id has at most one receipt. `led-dup` / `led-conflict-id` (transfer commands only; an allocation's replay first re-opens its wallet): a transfer whose receipt exists is a duplicate if it is the same command and a conflict otherwise, and writes nothing. `led-replay-dup`: on the ledger right after a commit, the transfer that commit carried, replayed with any clock, is a duplicate. |
+| `led-receipt-once` | Each transfer id has at most one receipt. `led-dup` / `led-conflict-id` (transfer commands only; an allocation's replay first re-opens its wallet): a transfer whose receipt exists is a duplicate if it is the same command and a conflict otherwise, and writes nothing. `led-replay-dup`: on the ledger right after a commit, the transfer that commit carried, replayed with any clock, is a duplicate. "Any clock" is Kontor's own clock for the dates a request omits: a caller that stamps a fresh explicit date on each attempt (`forks/grant!`, `forks/return!`, the authority paths) sends another command, and its re-run is a conflict. `led-alloc-replay-dup`: on the ledger right after a committed allocation, the same allocation (`allocate-run!`'s retry) is a duplicate. |
 | `led-replay-bal` | Every balance is what the receipts credited minus what they debited (for the source: its debits are what it minted). It is a sum, so the receipts' order does not matter. |
-| `led-accounts` | `led-open-dup` / `led-open-conflict`: re-opening with the same purpose (and owner, if one is named) is a duplicate; another purpose or another named owner is a conflict. `led-open-new`: a committed opening adds exactly the new wallet. `led-alloc-together`: a committed Run allocation's grant is new, carries its effective date and adds its receipt; its wallet is added with it, or already existed exactly as the allocation asserts it, and then no account changes. `led-alloc-live`: only for an owner that is a non-terminal Run, as a grant into its wallet. |
+| `led-accounts` | `led-open-dup` / `led-open-conflict`: re-opening with the same purpose (and owner, if one is named) is a duplicate; another purpose or another named owner is a conflict. `led-open-new`: a committed opening adds exactly the new wallet. `led-alloc-together`: a committed Run allocation's grant has a new receipt id, carries its effective date and adds its receipt; its wallet is added with it, or already existed exactly as the allocation asserts it (and may then already hold funds from plain grants), and then no account changes. `led-alloc-live`: the allocation's grant goes into the wallet of its owner, a Run that is not terminal. It constrains the allocation command only: a plain grant or return into a terminal Run's wallet is a transfer (late credits are Stage 0b). |
 
 Underneath them is one identity (`led-post-id`, `dvergr.formal.ledger.posting`): a committed
 vector changes each balance by exactly what it credits and debits there.
@@ -64,27 +64,35 @@ sink. The replay identity covers the source too, which the design note's sketch 
 
 ## What is assumed (the trust boundary)
 
-- **One ledger per route.** Every modelled write goes to one unbranched Datahike store. The oracle
-  checks it per fixture (each records the store it wrote and its branch, `:db` everywhere).
+- **One ledger per route.** Every modelled write goes to one unbranched Datahike store. This is an
+  assumption: the oracle checks only that each fixture's store is on the main branch (`:db`); a
+  route that wrote two unbranched stores would give two fixtures and pass.
 - **Kontor and Datahike internals** are not modelled: the gate's transaction functions, lookup-ref
   resolution and the writer are summarized by the order of checks in `step.clj`, which the fixtures
-  confirm. Requests the model cannot express (a double amount, a non-UUID id, an explicit nil date)
+  confirm except where `step.clj` says a branch is read from the code only. Requests the model cannot express (a double amount, a non-UUID id, an explicit nil date)
   are outside it.
 - **The environment** (chats and Runs appearing, Runs ending) is an input, not a model of the Run
   lifecycle.
 - **The clock.** Kontor's `transfer!` reads its clock just before it writes; the model takes that
-  reading as the input `now`. The oracle sets `now` to the commit's Datahike transaction instant and
-  checks that each generated date lies between the call's start and that instant, and that a
-  transfer's two generated dates are one reading. They are not the transaction instant itself
-  (the recorded readings are a few milliseconds earlier).
+  reading as the input `now`. The oracle checks the recorded reading against independent bounds
+  (it lies between the call's start and the commit's Datahike transaction instant, and a transfer's
+  two generated dates are one reading) and then uses it as `now`, so every receipt date compares
+  exactly. The reading is not the transaction instant itself (it is a few milliseconds earlier).
 - **Identities and definitions** are trace-local Nats: an actor is the entity Kontor resolves it
   to (an actor that resolves to nothing is outside the model: a fresh transfer naming one is
   refused by Datahike); a wallet's name is Kontor's `(or name (str id))`; a unit's definition is
   its name and precision. Kontor's gate comparing an existing wallet with the one an allocation
-  asserts is summarized by `led-acct-same` (a wallet's path, type and active flag follow from its
-  id).
+  asserts is summarized by `led-acct-same`: a wallet's path and type follow from its id, and its
+  active flag is assumed true (dvergr never deactivates a wallet; on a deactivated one Kontor would
+  refuse what the model matches).
+- **Writes on the connection** (the Room's installation, a test's direct Kontor calls) have no store
+  call to classify: the oracle replays them as committed commands and checks only that the model
+  commits them too.
 - **Encoding**: a request's non-positive amount is encoded 0, which every check treats as Kontor
   treats any non-positive amount (a shape refusal when fresh, a conflict on replay).
+- **The fork route's replays are hand-built.** The `fork-route` scenario sends `grant!`'s and
+  `return!`'s calls with fixed dates through `forks/ledger-store`; the real functions stamp a fresh
+  `(java.util.Date.)` per call, so re-running one is a conflict (the scenario records that too).
 - Out of scope (Stage 0b): reservation, hold and dispatch closure; the fork return's zero
   remainder; late credits.
 
@@ -99,15 +107,18 @@ clojure -M:repl        # nREPL with the test path
 ## The oracle
 
 `test/dvergr/formal/ledger/oracle/*.edn` are recorded fixtures; `oracle_test` replays each through
-the compiled `led-step` and compares, per event, the outcome class and, after each commit, every
-account's balance in every commodity, the account set, the receipt's dates (exactly where the
-request supplied them, within the call's window where Kontor's clock did; see the trust
-boundary), a unit's definition as the commit left it, that Kontor's status agreed with what the
-writer committed, and that dvergr's `read-view` agreed with Kontor's balance on the same database
-value. After every event it also evaluates the invariant's conservation and replay parts on the
-model's ledger. Every outcome class occurs in some fixture; `review-cases-recorded` names the
-cases each fixture set must contain and `checks-bite` shows the date, status and unit checks
-fail on a perturbed fixture.
+the compiled `led-step` and compares, per event, the outcome class, that Kontor's status agreed
+with what the writer committed, and that a store call which committed nothing left every resource
+fact of the store as it was. After each commit it compares every account's balance in every
+commodity, the account set, the wallet row the commit wrote (kind, purpose, owner, name), the
+receipt it wrote (kind, source, destination, vector, actor and dates; see the trust boundary for
+the clock), a unit's definition as the commit left it, and that dvergr's `read-view` agreed with
+Kontor's balance on the same database value. After every event it also runs the invariant's
+conservation and replay parts on the model's ledger: a consistency check of the compiled
+definitions, which cannot fail while `led-reach-inv` is proved. Every outcome class occurs in some
+fixture; `review-cases-recorded` names the cases the fixtures must contain, `checks-bite` shows
+the date, status, receipt, wallet, unit and unchanged-store checks fail on a perturbed fixture,
+and `outcome_test` checks how the recorder classifies a call and computes its status flag.
 
 The recorder (`gen/dvergr/formal/ledger/record.clj`) runs on dvergr's test classpath and changes
 no production code. A Datahike listener gives the commit order and each commit's balances from its
@@ -126,8 +137,10 @@ decimals; dates stay epoch milliseconds.
 as a transfer prefix in four ledgers, `:202`) and seven written scenarios: vectors, receipts,
 accounts, allocations (overdraft of one coordinate in a two-commodity vector, zero, negative and
 empty vectors, duplicate coordinates, topology, unknown commodities, exact and different replays,
-purpose and owner conflicts, an allocation's conflicting replay, a terminal Run, an existing
-wallet with another name and one identical to the allocation's, an allocation without a date),
+purpose and owner conflicts, a new wallet with an unknown owner, an allocation's exact replay and
+replays with another vector, a missing wallet, another purpose and another owner, a terminal Run,
+an existing wallet with another name and one identical to the allocation's, an allocation without
+a date),
 units (the same, another and a used unit's definition), actors (an audited transfer, its replay
 under another spelling of the actor, without it and with another actor) and the fork route
 (`dvergr.system.forks`' own store accessor: a fork wallet's grant and return, each replayed
