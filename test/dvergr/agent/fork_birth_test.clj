@@ -14,6 +14,7 @@
             [dvergr.sandbox :as sandbox]
             [dvergr.sandbox.interpreters :as interpreters]
             [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.v2.sci :as v2sci]
             [sci.core :as sci]))
 
 (defn- room [id]
@@ -37,6 +38,9 @@
 
 (defn- entries-of [key]
   (get-in @@#'interpreters/registry [:entries key]))
+
+(defn- wait-until [f]
+  (loop [n 0] (cond (f) true (> n 400) false :else (do (Thread/sleep 10) (recur (inc n))))))
 
 (defn- child-interp [fork]
   (cc/sci-context-in (room-context/lookup (:id fork) :agent) (:ctx fork)))
@@ -63,18 +67,36 @@
         (is (= #{parent-token} (ev parent-i (:ctx r) "@marks")))
         (v2/cancel-task! (ev parent-i (:ctx r) "bg"))))))
 
-(deftest probe-a-prime-a-slice-queued-at-the-fork
+(deftest probe-a-prime-a-slice-in-flight-at-the-fork
+  ;; the resumption of a parent task is in flight at the world fork: an item
+  ;; holds the parent's gate while the deliver and then the fork's item queue
+  ;; behind it, so the child inherits the task runnable. Its copy resumes as
+  ;; the child's first slice: on the child's heap, where the world already
+  ;; knows its birth token (a slice before the stamp would record nil)
   (with-agent :birth-a-prime
     (fn [r parent-i]
-      (let [gate (binding [v2/*world* (:ctx r)] (v2/deferred))]
+      (let [w (:ctx r)
+            gate (binding [v2/*world* w] (v2/deferred))]
         (sci/intern parent-i (sci/create-ns 'user nil) 'gate gate)
         (sci/intern parent-i (sci/create-ns 'user nil) 'here #(rctx/world-token (v2/current-world)))
-        (ev parent-i (:ctx r) "(def marks (atom #{})) (def bg (task (await gate) (swap! marks conj (here)))) :ok")
-        ;; the slice that resumes the task is queued when the fork happens
-        (v2/deliver! gate :go)
-        (let [fork (d/fork-room r {:isolation :ctx})]
-          (Thread/sleep 200)
-          (is (not (contains? (ev parent-i (:ctx r) "@marks") (rctx/world-token (:ctx fork)))))
+        (ev parent-i w "(def marks (atom #{})) (def bg (task (await gate) (swap! marks conj (here)))) :ok")
+        (let [engine-fork! v2/fork!
+              fork (with-redefs [v2/fork!
+                                 (fn [parent & args]
+                                   ;; right before the engine fork: an item
+                                   ;; holds the parent's gate, the deliver
+                                   ;; queues behind it, the fork's item next
+                                   (let [entered (promise) release (promise)]
+                                     (future (v2/host-call! parent #(do (deliver entered true) (deref release 10000 nil))))
+                                     (deref entered 5000 nil)
+                                     (v2/send-world! parent #(v2/deliver! gate :go))
+                                     (future (Thread/sleep 50) (deliver release true))
+                                     (apply engine-fork! parent args)))]
+                     (d/fork-room r {:isolation :ctx}))
+              t (rctx/world-token (:ctx fork))]
+          (is (wait-until #(contains? (ev (child-interp fork) (:ctx fork) "@marks") t))
+              "the inherited resumption ran in the child, on its heap, with its birth token")
+          (is (= #{(rctx/world-token w)} (ev parent-i w "@marks")) "the parent's heap has only its own slice")
           (d/discard fork))))))
 
 (deftest probe-b-a-released-child-entry-refuses
@@ -112,6 +134,15 @@
               (is (some? @born))
               (is (not= ::timeout (v2/await-complete @born 5000 ::timeout)) "the fork is discarded"))))))))
 
+(deftest probe-c-a-construction-failure-after-attach-releases-the-batch-with-the-child
+  (with-agent :birth-c-construct
+    (fn [r parent-i]
+      (let [key (interpreters/key-of parent-i)
+            before (count (entries-of key))]
+        (with-redefs-fn {#'d/clone-participants! (fn [& _] (throw (ex-info "injected" {})))}
+          #(is (thrown-with-msg? clojure.lang.ExceptionInfo #"injected" (d/fork-room r {:isolation :ctx}))))
+        (is (wait-until #(= before (count (entries-of key))))
+            "the discarded child's completion releases its entries (asynchronously)")))))
 
 (deftest the-birth-token-is-exact
   (with-agent :birth-token
@@ -175,3 +206,48 @@
         (is (= 1 (v2/get-in-world (:ctx fork) [:window-n])) "the world has the write")
         (is (= 0 (ev (child-interp fork) (:ctx fork) "@heap-n")) "the heap does not (interim)")
         (d/discard fork)))))
+
+(deftest an-inherited-parent-task-is-refused-in-a-run
+  ;; the parent's running SCI task is copied into the Run world; its first
+  ;; slice there must refuse (no entry under the Run's boundary), never run
+  ;; on the parent's heap (before birth-time registration it did, recording
+  ;; nil before the stamp)
+  (with-agent :birth-run-task
+    (fn [r parent-i]
+      (sci/intern parent-i (sci/create-ns 'user nil) 'here #(rctx/world-token (v2/current-world)))
+      (ev parent-i (:ctx r) "(def marks (atom #{})) (def bg (task (loop [] (sleep 1) (swap! marks conj (here)) (recur)))) :ok")
+      (let [run-world ((requiring-resolve 'dvergr.agent.world/open!) r (random-uuid) :discard)
+            w (:ctx (:work run-world))
+            bg (ev parent-i (:ctx r) "bg")]
+        (try
+          (is (= ::v2sci/no-interpreter
+                 (try (v2/value (v2/in-world w bg) 5000 ::timeout)
+                      (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))
+              "the Run's copy of the task fails at its first slice")
+          (is (= #{(rctx/world-token (:ctx r))} (ev parent-i (:ctx r) "@marks"))
+              "no Run slice ran on the parent's heap")
+          (finally
+            ((requiring-resolve 'dvergr.agent.world/settle!) run-world :failed)
+            (v2/cancel-task! bg)))))))
+
+(deftest a-nested-run-is-born-its-own-boundary
+  (with-agent :birth-run-nested
+    (fn [r parent-i]
+      (let [open! (requiring-resolve 'dvergr.agent.world/open!)
+            settle! (requiring-resolve 'dvergr.agent.world/settle!)
+            outer (open! r (random-uuid) :discard)
+            ow (:ctx (:work outer))
+            own (interpreters/register! (sandbox/create-interpreter) ow {:policy :copy})]
+        (try
+          (let [inner (open! (:work outer) (random-uuid) :discard)
+                iw (:ctx (:work inner))
+                t (rctx/world-token iw)]
+            (try
+              (is (= t (peek (rctx/lineage-tokens iw))) "born with its own token")
+              (is (not= t (rctx/world-token ow)))
+              (is (contains? (rctx/sci-boundaries iw) t))
+              (is (contains? (rctx/sci-boundaries iw) (rctx/world-token ow)) "and inherits the outer boundary")
+              (is (nil? (interpreters/resolve (interpreters/key-of own) iw own)) "the outer Run's heap is refused")
+              (is (nil? (interpreters/resolve (interpreters/key-of parent-i) iw parent-i)) "and the room's")
+              (finally (settle! inner :failed))))
+          (finally (settle! outer :failed)))))))

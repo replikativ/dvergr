@@ -212,6 +212,31 @@
         (is (retired? p) "retired once the lease is released"))
       (finally (v2/release-world! w)))))
 
+(deftest racing-drains-retire-a-queued-heap-once
+  ;; the lease's release and eight drains race for the queued heap; its
+  ;; retirement is slow, so a drain arriving meanwhile must find it claimed
+  (let [w (rctx/world)
+        i (interpreters/register! (sandbox/create-interpreter) w)
+        k (interpreters/key-of i)
+        calls (atom 0)
+        retire! sci/retire!
+        start (java.util.concurrent.CountDownLatch. 1)]
+    (try
+      (with-redefs [sci/retire! (fn [x] (if (identical? x i)
+                                          (do (swap! calls inc) (Thread/sleep 50) (retire! x))
+                                          (retire! x)))]
+        (interpreters/select-and-lease! w :hold [[k (interpreters/entry-rev k w)]])
+        (interpreters/release! k w)
+        (is (= 0 @calls) "a leased heap waits in the queue")
+        (let [racers (doall (for [f (cons #(interpreters/release-lease! :hold)
+                                          (repeat 8 interpreters/drain-retirements!))]
+                              (future (.await start) (f))))]
+          (.countDown start)
+          (run! deref racers)))
+      (is (= 1 @calls) "one claim retired it")
+      (is (retired? i))
+      (finally (v2/release-world! w)))))
+
 ;; ---------------------------------------------------------------------------
 ;; 6d slice 1 review: a world's key never waits; revisions never repeat;
 ;; cleanup runs on the host executor
