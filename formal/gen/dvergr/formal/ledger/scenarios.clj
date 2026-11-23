@@ -4,8 +4,9 @@
   recorded from a real Kontor ledger in a Datahike store; none is written by hand.
 
   Generate (from the dvergr root, on its test classpath; see formal/README.md):
-    clojure -Sdeps '{:aliases {:rec {:extra-paths [\"formal/gen\"]}}}' -M:test:rec \\
-            -m dvergr.formal.ledger.scenarios formal/test/dvergr/formal/ledger/oracle"
+    clojure -Sdeps '{:aliases {:rec {:extra-paths [\"formal/gen\"]
+                                      :main-opts [\"-m\" \"dvergr.formal.ledger.scenarios\"]}}}' \\
+            -M:test:rec formal/test/dvergr/formal/ledger/oracle"
   (:require [datahike.api :as dh]
             [dvergr.chat.schema :as schema]
             [dvergr.discourse :as d]

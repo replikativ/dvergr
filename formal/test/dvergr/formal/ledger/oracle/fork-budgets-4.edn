@@ -117,7 +117,7 @@
     :vec [[0 3M]],
     :actor nil,
     :eff 8},
-   :rcpt {:eff 8, :posted 8},
+   :rcpt {:eff 8, :posted 9},
    :tx 10,
    :bal {0 {0 -100M}, 1 {}, 3 {0 100M}, 5 {}, 7 {}},
    :view-ok true}
@@ -138,8 +138,8 @@
     :dst 11,
     :vec [[0 2M]],
     :actor nil,
-    :eff 9},
-   :rcpt {:eff 9, :posted 9},
+    :eff 10},
+   :rcpt {:eff 10, :posted 11},
    :tx 12,
    :bal {0 {0 -100M}, 1 {}, 3 {0 98M}, 5 {}, 7 {}, 11 {0 2M}},
    :view-ok true}
@@ -153,8 +153,8 @@
     :dst 3,
     :vec [[0 2M]],
     :actor nil,
-    :eff 10},
-   :rcpt {:eff 10, :posted 10},
+    :eff 12},
+   :rcpt {:eff 12, :posted 13},
    :tx 13,
    :bal {0 {0 -100M}, 1 {}, 3 {0 100M}, 5 {}, 7 {}, 11 {}},
    :view-ok true}
@@ -175,8 +175,8 @@
     :dst 14,
     :vec [[0 2M]],
     :actor nil,
-    :eff 11},
-   :rcpt {:eff 11, :posted 12},
+    :eff 14},
+   :rcpt {:eff 14, :posted 14},
    :tx 15,
    :bal {0 {0 -100M}, 1 {}, 3 {0 98M}, 5 {}, 7 {}, 11 {}, 14 {0 2M}},
    :view-ok true}
@@ -190,8 +190,8 @@
     :dst 3,
     :vec [[0 2M]],
     :actor nil,
-    :eff 13},
-   :rcpt {:eff 13, :posted 14},
+    :eff 15},
+   :rcpt {:eff 15, :posted 16},
    :tx 16,
    :bal {0 {0 -100M}, 1 {}, 3 {0 100M}, 5 {}, 7 {}, 11 {}, 14 {}},
    :view-ok true}]}

@@ -200,7 +200,7 @@
     :vec [[0 2M]],
     :actor nil,
     :eff 16},
-   :rcpt {:eff 16, :posted 16},
+   :rcpt {:eff 16, :posted 17},
    :tx 16,
    :bal {0 {0 -100M}, 1 {}, 3 {0 100M}, 5 {}, 8 {}, 10 {}, 12 {}},
    :view-ok true}]}

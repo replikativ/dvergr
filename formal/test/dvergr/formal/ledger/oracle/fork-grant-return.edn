@@ -117,7 +117,7 @@
     :vec [[0 4M]],
     :actor nil,
     :eff 8},
-   :rcpt {:eff 8, :posted 8},
+   :rcpt {:eff 8, :posted 9},
    :tx 10,
    :bal {0 {0 -10M}, 1 {}, 3 {0 10M}, 5 {}, 8 {}},
    :view-ok true}
@@ -138,4 +138,4 @@
     :dst 11,
     :vec [[0 100M]],
     :actor nil,
-    :eff 9}}]}
+    :eff 10}}]}
