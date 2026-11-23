@@ -149,19 +149,29 @@
   (reset! cleanup-owner f))
 
 (defn- watch-world!
-  "Subscribe `w`'s completion once: it signals the cleanup owner off-gate."
+  "Subscribe `w`'s completion once: it signals the cleanup owner off-gate.
+   The slot is claimed before the subscription: a world already complete
+   fires at once, and its cleanup (another thread) may remove the slot
+   before the subscription returns; the withdraw fn is recorded only into
+   the claim it made, never into a slot the cleanup already removed."
   [w]
-  (let [wk (world-key w)]
-    (when-not (get-in @registry [:worlds wk])
-      (let [withdraw (v2/on-complete
-                      w (fn []
-                          (host/settle!
-                           #(try (@cleanup-owner w)
+  (let [wk (world-key w)
+        claim (Object.)
+        [old _] (swap-vals! registry (fn [m] (if (contains? (:worlds m) wk) m (assoc-in m [:worlds wk] claim))))]
+    (when-not (contains? (:worlds old) wk)
+      (let [withdraw (try
+                       (v2/on-complete
+                        w (fn []
+                            (host/settle!
+                             #(try (@cleanup-owner w)
                                    (catch Throwable t
                                      (tel/log! {:level :warn :id ::world-cleanup-failed
                                                 :data {:error (ex-message t)}}
-                                               "A world's interpreter cleanup failed"))))))]
-        (swap! registry (fn [m] (if (get-in m [:worlds wk]) m (assoc-in m [:worlds wk] withdraw))))))))
+                                               "A world's interpreter cleanup failed"))))))
+                       (catch Throwable t
+                         (swap! registry (fn [m] (if (identical? claim (get-in m [:worlds wk])) (update m :worlds dissoc wk) m)))
+                         (throw t)))]
+        (swap! registry (fn [m] (if (identical? claim (get-in m [:worlds wk])) (assoc-in m [:worlds wk] withdraw) m)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Registration, release, replacement

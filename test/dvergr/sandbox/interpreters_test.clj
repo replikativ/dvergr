@@ -355,3 +355,25 @@
           (is (not (identical? (Thread/currentThread) t)) "not on the releasing thread")
           (is (re-find #"^dvergr-host-" (str (when (instance? Thread t) (.getName ^Thread t)))))))
       (finally (v2/release-world! w)))))
+
+(deftest watching-a-completed-world-leaves-no-subscription
+  ;; a complete world's completion fires at once; here the subscription
+  ;; returns only after that cleanup ran, which removed the world's slot
+  (let [w (rctx/world)
+        wk (rctx/world-token w)
+        cleaned (promise)
+        owner @@#'interpreters/cleanup-owner
+        on-complete v2/on-complete]
+    (v2/release-world! w)
+    (is (not= ::timeout (v2/await-complete w 5000 ::timeout)))
+    (interpreters/set-cleanup-owner! (fn [x] (owner x) (when (identical? x w) (deliver cleaned true))))
+    (try
+      (let [i (with-redefs [v2/on-complete (fn [x cb]
+                                             (let [withdraw (on-complete x cb)]
+                                               (when (identical? x w) (deref cleaned 5000 nil))
+                                               withdraw))]
+                (interpreters/register! (sandbox/create-interpreter) w))]
+        (is (true? (deref cleaned 0 false)) "the completion cleanup ran during the subscription")
+        (is (nil? (interpreters/own (interpreters/key-of i) w)) "it released the entry")
+        (is (not (contains? (:worlds @@#'interpreters/registry) wk)) "and left no subscription behind"))
+      (finally (interpreters/set-cleanup-owner! owner)))))
