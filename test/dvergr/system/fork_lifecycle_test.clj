@@ -227,6 +227,9 @@
         (write-kb! nested "nested unsettled work")
         (let [{:keys [abandoned not-abandoned stuck]} (d/stop-forks!)]
           (is (empty? stuck))
+          ;; the stop asks for the closes; the daemon's drain waits for them
+          (sealed! room nested)
+          (sealed! room fork)
           (is (= 10M (room-usd room)) "the stop returned both wallets (B2)")
           (is (every? d/room-closed? [fork nested]) "their runtimes closed")
           (if (seq abandoned)

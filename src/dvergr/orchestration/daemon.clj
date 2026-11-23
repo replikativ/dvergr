@@ -1114,12 +1114,18 @@
                     "Rooms did not stop in time: they stay registered and reachable; stop again to resume")
           stuck)
       (do (room-context/clear-all!)
-          ;; no close worker or funding resolver may touch a ledger store
-          ;; once it is released: they drain (to the deadline) and stop
-          ;; first; an unsealed wallet left is boot's to close
-          ((requiring-resolve 'dvergr.resource/stop-closes!) (:deadline-ms opts 10000))
-          (srooms/release-room-stores!)
-          nil))))
+          ;; the wallets' closes drain (to the deadline); a ledger writer
+          ;; still live keeps its stores (and the home), as a stuck Room
+          ;; does; otherwise no close worker or funding resolver is left to
+          ;; touch a released store, and an unsealed wallet is boot's to close
+          (let [{:keys [live-writers]} ((requiring-resolve 'dvergr.resource/drain-closes!)
+                                        (:deadline-ms opts d/default-close-deadline-ms))]
+            (if (seq live-writers)
+              (do (tel/log! {:level :warn :id :daemon/ledger-writers-live :data {:wallets live-writers}}
+                            "Wallets still have live writers: the stores stay; stop again to resume")
+                  {:ledger-writers live-writers})
+              (do (srooms/release-room-stores!)
+                  nil)))))))
 
 (defn- stop-ingress!
   [daemon]

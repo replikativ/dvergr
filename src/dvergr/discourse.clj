@@ -1780,20 +1780,9 @@
           {:abandoned [] :not-abandoned [] :stuck {} ::closing []}
           ;; children before their parents
           (sort-by #(- (count (str (:slug %)))) forks))]
-     ;; every close is requested first, then all are awaited against one
-     ;; deadline: a parent's seal waits only for children already asked
-     (let [until (+ (System/currentTimeMillis) deadline-ms)]
-         (doseq [fork (::closing result)]
-           (try
-             (when (= :pending (:state (forks/await-closed! (:id (fork-handle fork))
-                                                            (max 0 (- until (System/currentTimeMillis))))))
-               (tel/log! {:level :warn :id ::fork-wallet-not-sealed :data {:room (:id fork)}}
-                         "A fork's wallet did not seal at stop; boot recovery seals it"))
-             (catch Throwable t
-               (tel/log! {:level :warn :id ::fork-wallet-not-sealed
-                          :data {:room (:id fork) :error (ex-message t)}}
-                         "A fork's wallet could not be awaited at stop; boot recovery seals it"))))
-       (dissoc result ::closing)))))
+     ;; the closes are only asked for here: the daemon's drain
+     ;; (`dvergr.resource/drain-closes!`) waits for all of them at once
+     (dissoc result ::closing))))
 
 (defn- post-event! [event]
   (try (peer-bus/post! event)

@@ -571,28 +571,44 @@
         (is (sealed? room w)))
       (finally (close! room conn)))))
 
-(deftest a-shutdown-stops-the-workers-before-the-stores-go
+(deftest a-shutdown-keeps-the-stores-while-a-ledger-writer-is-live
+  ;; a shutdown sees the whole process: nothing an earlier test left
+  (resource/reset-process-state!)
   (let [[room conn] (ledger-room {usd 1000M})]
     (try
       (let [held (start-run! room {usd 100M})
-            failing (start-run! room {usd 100M})
             holder (resource/acquire-lease! held :dispatch :holder)]
         (resource/close-wallet! room held)
+        (is (= {:live-writers [held]} (resource/drain-closes! 50))
+            "a wallet with a live writer: nothing is stopped or forgotten")
+        (is (= :closing (resource/closure-state held)))
+        (resource/release-lease! held holder)
+        (is (sealed? room held) "its close went on"))
+      (finally (close! room conn)))))
+
+(deftest a-shutdown-stops-the-workers-before-the-stores-go
+  (resource/reset-process-state!)
+  (let [[room conn] (ledger-room {usd 1000M})]
+    (try
+      (let [failing (start-run! room {usd 100M})]
         (with-seal-faults
           1000000
           (fn [attempts failed]
             (resource/close-wallet! room failing)
             (is (deref failed 10000 false))
             (let [threads (keep :thread (vals @@#'resource/close-workers))]
-              (is (= #{held failing} (set (resource/stop-closes! 50))))
+              (is (= {:unresolved [failing]} (resource/drain-closes! 50))
+                  "no live writer: what is left is the next start's to recover")
               (is (empty? @@#'resource/close-workers))
               (is (every? #(not (.isAlive ^Thread %)) threads) "no worker is left to retry")
               (let [n @attempts]
                 (is (nil? (resource/closure-state failing)))
                 (is (= n @attempts))))))
-        (resource/release-lease! held holder)
-        (is (nil? (resource/closure-state held)) "the next boot closes what was left")
-        (is (nil? (room-store/-wallet-seal (:store room) held))))
+        (is (nil? (room-store/-wallet-seal (:store room) failing)))
+        (testing "the next start's recovery seals it"
+          (resource/ensure-ledger-recovered! room)
+          (is (some? (room-store/-wallet-seal (:store room) failing)))
+          (is (= {usd 1000M} (resource/balance room)))))
       (finally (close! room conn)))))
 
 ;; ---------------------------------------------------------------------------
