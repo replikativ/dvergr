@@ -9,9 +9,9 @@
     resource facts (new commodities, new wallets, transfer receipts) and environment facts
     (new chats and Runs, a Run turning terminal) are read from that report's own `db-after`,
     with every resource account's balance and a `read-view` agreement flag.
-  - Caller side: the store protocol `PResourceStore`. The three accessors through which dvergr
-    reaches it (`dvergr.resource/resource-store!`, `dvergr.system.forks/ledger-store`,
-    `dvergr.resource.authority/store!`) return a delegating wrapper, as
+  - Caller side: the store protocol `PResourceStore`. The two accessors through which dvergr
+    reaches it (`dvergr.resource/resource-store!`, `dvergr.system.forks/ledger-store`) return a
+    delegating wrapper, as
     test/dvergr/model/reservation_test.clj's `with-transfer-fault` does. Per call it logs the
     route (which accessor reached the store), the intent, the actor's entity and the instant at
     entry, and the outcome class at exit. That test's own wrapper is pointed at this
@@ -410,8 +410,7 @@
         redefs (into {#'d/connect (fn [& args] (listen! (apply connect args)))}
                      (map wrap-accessor)
                      [[#'dvergr.resource/resource-store! :resource]
-                      [(requiring-resolve 'dvergr.system.forks/ledger-store) :fork]
-                      [(requiring-resolve 'dvergr.resource.authority/store!) :authority]])
+                      [(requiring-resolve 'dvergr.system.forks/ledger-store) :fork]])
         redefs (cond-> redefs
                  ;; the test's own fault wrapper delegates to `(:store room)`: point it at the recorder
                  fault (assoc fault (let [orig @fault]
