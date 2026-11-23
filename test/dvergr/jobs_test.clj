@@ -10,6 +10,7 @@
             [dvergr.room.store.memory :as memory]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.runtime.host :as host]
+            [dvergr.runtime.room-scope :as room-scope]
             [org.replikativ.spindel.v2.core :as v2]))
 
 (defmacro ^:private with-room [[sym id] & body]
@@ -174,6 +175,30 @@
       (is (true? (deref inner 5000 ::timeout)) "the work runs in the admitting room's world")
       (is (= :cancelled (:status (jobs/cancel! (:id job)))))
       (is (true? (deref exited 0 false)) "the work's own child had exited before the job ended"))))
+
+(deftest the-jobs-owner-exists-before-its-work-runs
+  ;; The work gets its job's id (a HOST :admit! hook does too) and may
+  ;; observe the job: its owner is registered before the work can run, never
+  ;; read as :missing (lost) while the work runs. Forced order: the host
+  ;; returns from spawning the work only once the work has observed its job.
+  (with-room [room :jobs-owner-first]
+    (let [observed (promise)
+          host-thread (Thread/currentThread)
+          spawn! room-scope/spawn!
+          job (with-redefs [room-scope/spawn!
+                            (fn [& args]
+                              (let [h (apply spawn! args)]
+                                (when (identical? host-thread (Thread/currentThread))
+                                  (deref observed 10000 nil))
+                                h))]
+                (jobs/start! room {:kind :workflow}
+                             (fn [id]
+                               (v2/task
+                                (host/blocking
+                                 (deliver observed (:owner-state (jobs/observe-settlement room id))))
+                                :done))))]
+      (is (= :live (deref observed 10000 ::timeout)))
+      (is (= :completed (:status (jobs/status (:id job) 5000)))))))
 
 (deftest the-runs-a-job-starts-are-its-children
   (with-room [room :jobs-tree]

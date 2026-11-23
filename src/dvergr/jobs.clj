@@ -280,26 +280,32 @@
                :changed (atom (promise))
                :before-finish before-finish :settled settled :finish finish :reason-of reason-of}
         constructed (promise)
+        ;; the owner exists before the work can run: the work (and a HOST
+        ;; admission hook) observes its job by id
+        _ (swap! live assoc id owner)
         ;; the room's runtime owns it (F9): fork-local, never run in a fork
         ;; of the room's world
-        task (room-scope/spawn!
-              (:ctx room) (some-> (:runtime room) deref)
-              #(v2/task
-                (let [h (try (work id)
-                             (catch Throwable t
-                               (swap! state assoc :work {:error t})
-                               (deliver constructed t)
-                               (throw t)))]
-                  (deliver constructed nil)
-                  (try
-                    (let [value (v2/await h)]
-                      (swap! state assoc :work {:value value})
-                      value)
-                    (catch Throwable t
-                      ;; a cancellation records nothing: the work was stopped
-                      (when-not (v2/cancelled? t) (swap! state assoc :work {:error t}))
-                      (throw t))))))]
-    (swap! live assoc id owner)
+        task (try
+               (room-scope/spawn!
+                 (:ctx room) (some-> (:runtime room) deref)
+                 #(v2/task
+                   (let [h (try (work id)
+                                (catch Throwable t
+                                  (swap! state assoc :work {:error t})
+                                  (deliver constructed t)
+                                  (throw t)))]
+                     (deliver constructed nil)
+                     (try
+                       (let [value (v2/await h)]
+                         (swap! state assoc :work {:value value})
+                         value)
+                       (catch Throwable t
+                         ;; a cancellation records nothing: the work was stopped
+                         (when-not (v2/cancelled? t) (swap! state assoc :work {:error t}))
+                         (throw t))))))
+               (catch Throwable t
+                 (swap! live dissoc id)
+                 (throw t)))]
     ;; a task that never ran (its world released) constructed nothing
     (v2/on-joined task #(deliver constructed nil))
     (run/own! id task {:on-joined #(joined! owner)})
