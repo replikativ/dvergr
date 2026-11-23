@@ -166,28 +166,22 @@
 ;; ---------------------------------------------------------------------------
 ;; Generation
 
-(def ^:private with-ctx
-  "reservation_test builds its Room without `:ctx`, which `make-room` requires at the pin; the
-  recorder supplies a fresh world, as the other tests pass one. Nothing else changes."
-  (delay (let [orig d/make-room]
-           {#'d/make-room (fn [m] (orig (cond-> m (nil? (:ctx m)) (assoc :ctx (rctx/world)))))})))
-
 (def tests
-  "[name source test-var extra-redefs]"
+  "[name source test-var]"
   [["ledger-view" "test/dvergr/resource/ledger_test.clj:81 view-is-pinned-and-balances-match-kontor"
-    'dvergr.resource.ledger-test/view-is-pinned-and-balances-match-kontor nil]
+    'dvergr.resource.ledger-test/view-is-pinned-and-balances-match-kontor]
    ["reservation-settlement-lost-ack"
     "test/dvergr/model/reservation_test.clj:93 settlement-lost-ack-retains-the-original-ledger-commands"
-    'dvergr.model.reservation-test/settlement-lost-ack-retains-the-original-ledger-commands :ctx]
+    'dvergr.model.reservation-test/settlement-lost-ack-retains-the-original-ledger-commands]
    ["reservation-reserve-lost-ack"
     "test/dvergr/model/reservation_test.clj:118 reserve-lost-ack-is-retained-and-does-not-become-provider-spend"
-    'dvergr.model.reservation-test/reserve-lost-ack-is-retained-and-does-not-become-provider-spend :ctx]
+    'dvergr.model.reservation-test/reserve-lost-ack-is-retained-and-does-not-become-provider-spend]
    ["fork-grant-return" "test/dvergr/system/fork_lifecycle_test.clj:68 a-granted-fork-owns-a-wallet-and-returns-it"
-    'dvergr.system.fork-lifecycle-test/a-granted-fork-owns-a-wallet-and-returns-it nil]
+    'dvergr.system.fork-lifecycle-test/a-granted-fork-owns-a-wallet-and-returns-it]
    ["fork-budgets" "test/dvergr/system/fork_lifecycle_test.clj:97 budgets-are-conserved-over-fork-merge-discard-and-stop (transfer prefix only)"
-    'dvergr.system.fork-lifecycle-test/budgets-are-conserved-over-fork-merge-discard-and-stop nil]
+    'dvergr.system.fork-lifecycle-test/budgets-are-conserved-over-fork-merge-discard-and-stop]
    ["fork-daemon-stop" "test/dvergr/system/fork_lifecycle_test.clj:202 a-daemon-stop-returns-fork-wallets-and-leaves-forks-to-boot"
-    'dvergr.system.fork-lifecycle-test/a-daemon-stop-returns-fork-wallets-and-leaves-forks-to-boot nil]])
+    'dvergr.system.fork-lifecycle-test/a-daemon-stop-returns-fork-wallets-and-leaves-forks-to-boot]])
 
 (def written
   [["neg-vectors" "formal/gen scenarios/vectors" vectors]
@@ -204,8 +198,8 @@
 (defn generate! [dir]
   (doseq [n (distinct (map (comp symbol namespace #(nth % 2)) tests))] (require n))
   (concat
-   (for [[name source v ctx] tests
-         :let [{:keys [log counters]} (rec/run-test-var (resolve v) (if ctx @with-ctx {}))]]
+   (for [[name source v] tests
+         :let [{:keys [log counters]} (rec/run-test-var (resolve v))]]
      (do (when (pos? (+ (:fail counters) (:error counters)))
            (throw (ex-info "a recorded test failed" {:test v :counters counters})))
          (write-all! dir name source log)))

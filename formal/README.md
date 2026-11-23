@@ -107,6 +107,3 @@ clojure -Sdeps '{:aliases {:rec {:extra-paths ["formal/gen"]
 
 (about a minute). Regenerated fixtures differ from the committed ones only where a request's
 explicit date and the writer's clock fall in the same millisecond or not; both replay.
-
-At the pinned dvergr revision `reservation_test.clj`'s Room lacks the `:ctx` that `make-room`
-requires; the generator supplies a fresh world there and changes nothing else.
