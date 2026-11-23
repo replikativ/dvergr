@@ -20,3 +20,60 @@
   (testing "the intended refusals are reachable: every outcome class appears in some fixture"
     (let [seen (set (for [f (o/fixtures dir), e (:events (o/read-fixture f)) :when (:result e)] (:result e)))]
       (is (= (set o/results) seen)))))
+
+;; ---------------------------------------------------------------------------
+;; The cases the review asked for are recorded, and the oracle's checks can fail
+
+(defn- fixture [n] (o/read-fixture (str dir "/" n ".edn")))
+
+(defn- opened-before?
+  "In fixture fx, a committed allocation into a wallet a committed :open had already added."
+  [fx]
+  (loop [[e & more] (:events fx), opened #{}]
+    (cond (nil? e) false
+          (and (= :alloc (:op e)) (= :committed (:result e)) (opened (:id (:wallet e)))) true
+          :else (recur more (cond-> opened (and (= :open (:op e)) (= :committed (:result e)))
+                                  (conj (:id (:wallet e))))))))
+
+(deftest review-cases-recorded
+  (let [evs (for [f (o/fixtures dir), e (:events (o/read-fixture f))] e)
+        has? (fn [pred] (boolean (some pred evs)))]
+    (testing "the fork route's replays"
+      (is (has? #(and (= :fork (:route %)) (= :xfer (:op %)) (= :duplicate (:result %)))))
+      (is (has? #(and (= :fork (:route %)) (= :xfer (:op %)) (= :conflict (:result %))))))
+    (testing "allocations: a conflicting replay, a missing date, an identical existing wallet"
+      (is (has? #(and (= :alloc (:op %)) (= :conflict (:result %)))))
+      (is (has? #(and (= :alloc (:op %)) (= :refused-shape (:result %)) (not (contains? (:xfer %) :eff)))))
+      (is (opened-before? (fixture "neg-allocations"))))
+    (testing "a unit redefined while unused, refused once used"
+      (let [us (filter #(and (= :unit (:op %)) (= :store (:via %))) (:events (fixture "units")))]
+        (is (some #(and (= :committed (:result %)) (= 2 (:precision %))) us))
+        (is (some #(= :refused-exists (:result %)) us))))
+    (testing "audited transfers: an actor, committed and replayed"
+      (is (has? #(and (= :xfer (:op %)) (= :committed (:result %)) (some? (:actor (:xfer %))))))
+      (is (has? #(and (= :xfer (:op %)) (= :duplicate (:result %)) (some? (:actor (:xfer %)))))))
+    (testing "a transfer whose dates Kontor's clock filled in"
+      (is (has? #(and (= :store (:via %)) (= :xfer (:op %)) (= :committed (:result %))
+                      (not (contains? (:xfer %) :eff)) (not (contains? (:xfer %) :posted))))))))
+
+(defn- first-index [fx pred] (first (keep-indexed (fn [i e] (when (pred e) i)) (:events fx))))
+
+(deftest checks-bite
+  (let [fx (fixture "actors")
+        gen (first-index fx #(and (= :store (:via %)) (= :xfer (:op %)) (= :committed (:result %))
+                                  (not (contains? (:xfer %) :eff))))
+        e (get-in fx [:events gen])]
+    (testing "a generated date outside the call's window, or two generated dates that differ"
+      (is (seq (:diffs (o/replay (assoc-in fx [:events gen :rcpt :eff] (dec (:called e)))))))
+      (is (seq (:diffs (o/replay (assoc-in fx [:events gen :rcpt :posted] (inc (:at e)))))))
+      (is (seq (:diffs (o/replay (update-in fx [:events gen :rcpt :posted] dec))))))
+    (testing "Kontor's status disagreeing with the writer"
+      (is (seq (:diffs (o/replay (assoc-in fx [:events gen :status-mismatch] true)))))))
+  (let [fx (fixture "neg-allocations")
+        i (first-index fx #(and (= :alloc (:op %)) (= :committed (:result %))))]
+    (testing "an allocation's posted date is its effective date"
+      (is (seq (:diffs (o/replay (update-in fx [:events i :rcpt :posted] inc)))))))
+  (let [fx (fixture "units")
+        i (first-index fx #(and (= :unit (:op %)) (= :store (:via %)) (= :committed (:result %))))]
+    (testing "the unit definition the commit left"
+      (is (seq (:diffs (o/replay (update-in fx [:events i :installed :def] inc))))))))
