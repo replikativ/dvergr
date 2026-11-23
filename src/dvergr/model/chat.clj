@@ -387,6 +387,9 @@
                   (resource/settle-dispatches! nil)
                   (throw e)))
               reserved? (some :reserve-command @resource/*dispatches*)
+              ;; a wallet pays the settled answer: its settlement debits it,
+              ;; also beyond (or without) a reservation
+              paid? (some #(get-in % [:payer :wallet]) @resource/*dispatches*)
               ;; only usage the provider reported as final settles: a stream
               ;; that ended without it, or an unpriced answer, forfeits its
               ;; reservation, which then stands for its cost, so no usage is
@@ -397,11 +400,11 @@
                        (when priced? microdollars)))]
           (resource/settle-dispatches! cost)
           (cond
-            (not reserved?) response
-            (nil? cost) (assoc response
-                               :usage {:input-tokens 0 :output-tokens 0}
-                               :usage-forfeited (:usage response))
-            :else (assoc response :usage-settled true)))))))
+            (and reserved? (nil? cost)) (assoc response
+                                               :usage {:input-tokens 0 :output-tokens 0}
+                                               :usage-forfeited (:usage response))
+            (and paid? (some? cost)) (assoc response :usage-settled true)
+            :else response))))))
 
 (defn- consume-stream
   "Stream one response and accumulate it (see `chat`)."

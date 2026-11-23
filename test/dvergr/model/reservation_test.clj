@@ -68,6 +68,9 @@
                                                                [:test run-id])]
             (f room run-id))
           (finally
+            ;; the Run's wallet closes as its finish closes it
+            (resource/close-wallet! room run-id)
+            (resource/await-closed! room run-id 10000)
             (run/finish! run-id :completed)
             (d/close-room! room)
             (dh/release conn)))))))
@@ -400,6 +403,51 @@
         (testing "settling again debits the rest once"
           (resource/settle-dispatches! 1200M)
           (is (= 8800M (left room run-id))))))))
+
+(deftest an-excess-debit-whose-acknowledgement-was-lost-is-found-by-its-receipt
+  (with-funded-run
+    2M 10000M
+    (fn [room run-id]
+      (binding [gateway/*request-fn* (fn [_] {:status 200})
+                resource/*dispatches* (atom [])
+                resource/*dispatch-bound* 1000M]
+        (gateway/request! request)
+        (let [wallet (kontor.resource/account-ref (resource/run-wallet-id run-id))
+              lost (atom 0)]
+          (with-transfer-fault room
+            (fn [commit! command]
+              (let [result (commit!)]
+                (when (and (= :consume (:kind command)) (= wallet (:source command))
+                           (contains? (:resources command) resource/microdollars)
+                           (= 1 (swap! lost inc)))
+                  (throw (IOException. "Excess committed; acknowledgement lost")))
+                result))
+            #(is (thrown? clojure.lang.ExceptionInfo (resource/settle-dispatches! 1200M))))
+          (is (= 1 @lost))
+          (is (not (:settled? (first @resource/*dispatches*))) "the record is not settled yet")
+          (is (= 8800M (left room run-id)) "the excess committed once")
+          (resource/settle-dispatches! 1200M)
+          (is (:settled? (first @resource/*dispatches*)))
+          (is (= 8800M (left room run-id)) "its replay found the receipt: no second debit")
+          (is (= 1200M (consumed room))))))))
+
+(deftest a-zero-bound-paid-record-debits-a-positive-price-from-the-wallet
+  ;; a monetary dispatch whose bound is zero (zero-rate prices) reserves
+  ;; nothing; a positive final price is still paid by its settlement, from
+  ;; the wallet, what is left of it (v4 §3), so no consumer pays it again
+  (with-funded-run
+    2M 10000M
+    (fn [room run-id]
+      (binding [gateway/*request-fn* (fn [_] {:status 200})
+                resource/*dispatches* (atom [])
+                resource/*dispatch-bound* 0M]
+        (gateway/request! request)
+        (is (nil? (:reserve-command (first @resource/*dispatches*))))
+        (resource/settle-dispatches! 1200M)
+        (is (= 8800M (left room run-id)))
+        (is (= 1200M (consumed room)))
+        (resource/settle-dispatches! 1200M)
+        (is (= 8800M (left room run-id)) "settled once")))))
 
 (deftest a-cost-beyond-what-is-left-takes-what-is-left
   (with-funded-run

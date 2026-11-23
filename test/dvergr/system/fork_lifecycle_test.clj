@@ -302,3 +302,34 @@
                     @@#'vygg/settlements)
           "no settlement record of the lineage remains")
       (finally (kontor-governance/ungovern! (:conn ledger))))))
+
+(deftest boot-asks-for-every-close-before-it-waits
+  ;; a crash left two fork rows, a parent fork's and its child fork's whose
+  ;; wallet refunds into the parent's; and a terminal row whose wallet was
+  ;; never sealed: boot closes all three without a parent waiting on a child
+  ;; nobody asked to close
+  (let [{:keys [room] :as ledger} (ledger-room 10)
+        [p c t] (repeatedly 3 random-uuid)
+        worlds (atom [])
+        world! #(let [w (v2/fork! (:ctx room))] (swap! worlds conj w) w)]
+    (try
+      (let [pw (world!) cw (world!) tw (world!)]
+        (doseq [[id status] [[p :open] [c :open] [t :open]]]
+          (sdb/write-fork-row! id {:room (keyword (str "crashed-" id)) :parent-room (:id room) :origin-slug (:slug room)
+                                   :status status :locators {} :done #{}}))
+        (forks/grant! room p (:ctx room) pw {usd 4M})
+        (forks/grant! room c pw cw {usd 1M})
+        (forks/grant! room t (:ctx room) tw {usd 2M})
+        (sdb/write-fork-row! t {:status :discarded})
+        (is (= 4M (room-usd room)))
+        (resource/reset-process-state!)
+        (let [started (System/currentTimeMillis)
+              cleaned (forks/cleanup-fork-rows! {})]
+          (is (= #{p c} (set (filter #{p c t} cleaned))))
+          (is (< (- (System/currentTimeMillis) started) 20000) "no close waited out a deadline"))
+        (is (= 10M (room-usd room)) "all three wallets returned")
+        (is (= :discarded (:status (sdb/fork-row t))) "the terminal row stays as it was")
+        (is (some? (resource/wallet-seal room (forks/wallet-id t)))))
+      (finally
+        (doseq [w @worlds] (v2/release-world! w))
+        (close-ledger! ledger)))))

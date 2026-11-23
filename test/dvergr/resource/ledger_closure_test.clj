@@ -191,3 +191,53 @@
           (is (= :sealed (:state (resource/await-closed! room (forks/wallet-id fork-id) 10000))))
           (is (= {usd 8800M dispatch 1M} (resource/balance room)))))
       (finally (close! room conn)))))
+
+;; ---------------------------------------------------------------------------
+;; A fork whose world ends before its wallet's custody began
+
+(deftest a-fork-discarded-before-its-grant-still-closes-its-wallet
+  ;; the fork's construction pauses after its room exists and before its
+  ;; grant; its parent's end discards it meanwhile (the settlement hook finds
+  ;; no wallet yet); then the grant runs against a world that completed
+  (let [[room conn] (ledger-room {usd 10000M dispatch 2M})]
+    (try
+      (let [parent (d/fork-room room {:isolation :ctx})
+            entered (promise) go (promise)
+            grant forks/grant!]
+        (with-redefs-fn {#'forks/grant! (fn [ledger fork-id parent-world child resources]
+                                          (deliver entered [fork-id child])
+                                          (deref go 10000 nil)
+                                          (grant ledger fork-id parent-world child resources))}
+          (fn []
+            (let [built (future (try (d/fork-room parent {:isolation :ctx :fork-opts {:grant {usd 3000M}}})
+                                     (catch Throwable t t)))
+                  [fork-id child] (deref entered 10000 nil)
+                  discarded (future (try (d/discard parent) :discarded (catch Throwable t t)))]
+              (is (true? (v2/await-complete child 10000 false))
+                  "the fork's world completed before its wallet's custody began")
+              (deliver go true)
+              (deref built 10000 nil)
+              (deref discarded 10000 nil)
+              (is (= :sealed (:state (resource/await-closed! room (forks/wallet-id fork-id) 10000))))
+              (is (nil? (resource/closure-state (forks/wallet-id fork-id))) "nothing is retained")))))
+      (is (= {} (stranded room)))
+      (is (= {usd 10000M dispatch 2M} (resource/balance room)))
+      (finally (close! room conn)))))
+
+(deftest a-grant-to-a-world-that-already-completed-closes-its-wallet
+  ;; the order-independence itself: custody that begins after its owner (the
+  ;; fork's world) ended is closed by that end all the same, with no
+  ;; settlement hook to ask for it
+  (let [[room conn] (ledger-room {usd 10000M dispatch 2M})]
+    (try
+      (let [fork-id (random-uuid)
+            w (v2/fork! (:ctx room))]
+        (v2/release-world! w)
+        (is (true? (v2/await-complete w 10000 false)))
+        ;; the funding commits; recording it in the released world then fails
+        (is (thrown? clojure.lang.ExceptionInfo (forks/grant! room fork-id (:ctx room) w {usd 3000M})))
+        (is (= :sealed (:state (resource/await-closed! room (forks/wallet-id fork-id) 10000))))
+        (is (nil? (resource/closure-state (forks/wallet-id fork-id))) "nothing is retained"))
+      (is (= {} (stranded room)))
+      (is (= {usd 10000M dispatch 2M} (resource/balance room)))
+      (finally (close! room conn)))))

@@ -1109,6 +1109,10 @@
                     "Rooms did not stop in time: they stay registered and reachable; stop again to resume")
           stuck)
       (do (room-context/clear-all!)
+          ;; no close worker or funding resolver may touch a ledger store
+          ;; once it is released: they drain (to the deadline) and stop
+          ;; first; an unsealed wallet left is boot's to close
+          ((requiring-resolve 'dvergr.resource/stop-closes!) (:deadline-ms opts 10000))
           (srooms/release-room-stores!)
           nil))))
 

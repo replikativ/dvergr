@@ -108,11 +108,14 @@
    `resources` from the parent's wallet (the one it owns, else the ledger
    Room's root wallet), in one ledger transfer `[fork-id :grant]` without a
    date, so a replay is a duplicate. The wallet's closure custody begins
-   first (`resource/open-wallet!`): its owner is the fork's world, released
-   when that world completes. The row names the wallet before the transfer
-   can commit, so boot cleanup can close what a crash left. Throws when the
-   ledger refuses it (the caller discards the fresh fork, whose settlement
-   closes the wallet)."
+   first (`resource/open-wallet!`): its owner is the fork's world, whose
+   completion ends it and asks for its close, whenever that happens, also
+   before this custody began (a fork its parent's end discarded while it was
+   constructed). The row names the wallet before the transfer can commit, so
+   boot cleanup can close what a crash left. The funding lease goes only once
+   the grant's outcome is known (`resource/fund!`). Throws when the ledger
+   refuses it (the caller discards the fresh fork, whose settlement closes
+   the wallet)."
   [ledger-room fork-id parent-world child resources]
   (let [source-id (or (:wallet (owned-wallet parent-world))
                       (resource/room-wallet-id (:id ledger-room)))
@@ -121,19 +124,20 @@
         account (kontor/account-ref wid)
         wallet {:kind :world :fork-id fork-id :world-id (v2/world-id child) :room-id (:id ledger-room)
                 :wallet wid :account account :from source}]
-    (let [funding (resource/open-wallet! ledger-room wid source-id)]
+    (let [{:keys [funding owner-ended]} (resource/open-wallet! ledger-room wid source-id)]
       ;; the fork's world is the wallet's owner: nothing it runs can charge
-      ;; the wallet once it completed
-      (v2/on-complete child #(resource/release-owner! wid))
-      (try
-        (sdb/write-fork-row! fork-id {:wallet (assoc wallet :funding :pending)})
-        (store/-open-resource-wallet! (ledger-store ledger-room)
-                                      {:id wid :purpose :world :name (str "fork " fork-id)
-                                       :refund-to source-id})
-        (store/-transfer-resources! (ledger-store ledger-room)
-                                    {:id (grant-transfer-id fork-id) :kind :grant :source source
-                                     :destination account :resources resources})
-        (finally (resource/release-lease! wid funding))))
+      ;; the wallet once it completed, so its completion closes it (at once
+      ;; when it completed already)
+      (v2/on-complete child owner-ended)
+      (try (sdb/write-fork-row! fork-id {:wallet (assoc wallet :funding :pending)})
+           (catch Throwable t (resource/release-lease! wid funding) (throw t)))
+      (resource/fund! wid funding
+                      #(do (store/-open-resource-wallet! (ledger-store ledger-room)
+                                                         {:id wid :purpose :world :name (str "fork " fork-id)
+                                                          :refund-to source-id})
+                           (store/-transfer-resources! (ledger-store ledger-room)
+                                                       {:id (grant-transfer-id fork-id) :kind :grant :source source
+                                                        :destination account :resources resources}))))
     (v2/swap-world! child assoc :dvergr/wallet (assoc wallet :funding :funded))
     (sdb/write-fork-row! fork-id {:wallet (assoc wallet :funding :funded)})
     wallet))
@@ -186,12 +190,13 @@
    `:on-discard` payload): on a merge into a durable room (`into-fork?`
    false) the grants of the adopted child-only stores are committed (into a
    fork they stay pending, carried by the adopting registration); the
-   wallet closes either way."
+   wallet closes either way, first, so a failed grant publication cannot
+   leave it open."
   [operation fork-id payload into-fork?]
+  (return! fork-id)
   (when (and (= :merge operation) (not into-fork?))
     (when-let [grants (seq (keep :grant (vals (:adopted payload))))]
       ((requiring-resolve 'dvergr.system.rooms/commit-fork-grants!) grants)))
-  (return! fork-id)
   nil)
 
 ;; ---------------------------------------------------------------------------
@@ -221,12 +226,13 @@
       (when-let [h (systems w sid)]
         [h (get (metas w) sid)]))))
 
-(defn- keep-wallet?
-  "Step 7 (direction D12): the wallet of a terminal Run that still has an
-   unclaimed checkpoint is kept for its resume. Until step 7 every listed
-   wallet returns."
-  [_row]
-  false)
+(defn- wallet-unsealed?
+  "Does terminal fork row `row` name a wallet its ledger has not sealed (a
+   crash between the fork's settlement and the seal)?"
+  [row]
+  (let [fork-id (:fork/id row)]
+    (when-let [room (row-ledger-room fork-id)]
+      (nil? (resource/wallet-seal room (wallet-id fork-id))))))
 
 (defn cleanup-fork-rows!
   "Boot, before `gc-orphan-fork-branches!`: settle every fork row a crash or
@@ -235,37 +241,58 @@
    id and `{:fork/id :status :operation :landed [sid …]}` when a settlement
    was interrupted (which stores landed); the listed Datahike branches are
    deleted in the durable room's stores (`resolve-system`, `(fn [origin-slug
-   sid])` → `[handle meta]` in the room's world, default
-   `room-system`), the listed child-only stores deleted, the
-   wallet closed (sealed, its remainder returned); the row becomes
-   `:cleaned`. A row whose cleanup fails, or whose wallet does not seal in
-   time, stays for the next boot. Returns the cleaned fork ids."
+   sid])` → `[handle meta]` in the room's world, default `room-system`), the
+   listed child-only stores deleted, and the wallet's close asked for. Every
+   close is asked for first, then all are awaited against one deadline, so a
+   parent never waits for a child not asked yet. A row becomes `:cleaned`
+   once its wallet sealed; one whose cleanup fails, or whose wallet does not
+   seal in time, stays for the next boot. A terminal row whose wallet the
+   ledger has not sealed is closed too (until the ledger recovery barrier
+   takes this over). Returns the cleaned fork ids."
   [{:keys [report! resolve-system] :or {resolve-system room-system}}]
-  (reduce
-   (fn [cleaned {:keys [status operation done locators parent-room origin-slug] :as row}]
-     (let [fork-id (:fork/id row)]
-       (try
-         (when (and report! (contains? #{:settling :incomplete} status))
-           (report! parent-room {:fork/id fork-id :status status :operation operation
-                                 :landed (vec (sort-by str done))}))
-         (doseq [[sid {:keys [branch child-only meta]}] locators]
-           (cond
-             child-only (child-only-cleanup {:sid sid :meta meta})
-             branch
-             (when-let [[sys meta] (resolve-system origin-slug sid)]
-               (when (contains? datahike-types (:type meta))
-                 (delete-branch! sys branch)))))
-         (when-not (keep-wallet? row)
-           (return! fork-id)
-           (let [{:keys [state]} (await-closed! fork-id 30000)]
-             (when (= :pending state)
-               (throw (ex-info "The fork's wallet did not seal" {:type ::wallet-unsealed :fork/id fork-id})))))
-         (sdb/write-fork-row! fork-id {:status :cleaned})
-         (conj cleaned fork-id)
-         (catch Throwable t
-           (tel/log! {:level :warn :id ::fork-row-cleanup-failed
-                      :data {:fork/id fork-id :error (ex-message t)}}
-                     "A fork row's boot cleanup failed: it stays for the next boot")
-           cleaned))))
-   []
-   (sdb/open-fork-rows)))
+  (let [fail! (fn [fork-id t]
+                (tel/log! {:level :warn :id ::fork-row-cleanup-failed
+                           :data {:fork/id fork-id :error (ex-message t)}}
+                          "A fork row's boot cleanup failed: it stays for the next boot"))
+        asked (reduce
+               (fn [asked {:keys [status operation done locators parent-room origin-slug] :as row}]
+                 (let [fork-id (:fork/id row)]
+                   (try
+                     (when (and report! (contains? #{:settling :incomplete} status))
+                       (report! parent-room {:fork/id fork-id :status status :operation operation
+                                             :landed (vec (sort-by str done))}))
+                     (doseq [[sid {:keys [branch child-only meta]}] locators]
+                       (cond
+                         child-only (child-only-cleanup {:sid sid :meta meta})
+                         branch
+                         (when-let [[sys meta] (resolve-system origin-slug sid)]
+                           (when (contains? datahike-types (:type meta))
+                             (delete-branch! sys branch)))))
+                     (return! fork-id)
+                     (conj asked fork-id)
+                     (catch Throwable t (fail! fork-id t) asked))))
+               []
+               (sdb/open-fork-rows))
+        terminal (reduce (fn [asked row]
+                           (try (if (wallet-unsealed? row)
+                                  (do (return! (:fork/id row)) (conj asked (:fork/id row)))
+                                  asked)
+                                (catch Throwable t (fail! (:fork/id row) t) asked)))
+                         [] (sdb/wallet-fork-rows))
+        until (+ (System/currentTimeMillis) 30000)
+        sealed? (fn [fork-id]
+                  (try
+                    (let [{:keys [state]} (await-closed! fork-id (max 0 (- until (System/currentTimeMillis))))]
+                      (or (not= :pending state)
+                          (do (fail! fork-id (ex-info "The fork's wallet did not seal"
+                                                      {:type ::wallet-unsealed :fork/id fork-id}))
+                              false)))
+                    (catch Throwable t (fail! fork-id t) false)))]
+    (doseq [fork-id terminal] (sealed? fork-id))
+    (reduce (fn [cleaned fork-id]
+              (if (sealed? fork-id)
+                (try (sdb/write-fork-row! fork-id {:status :cleaned})
+                     (conj cleaned fork-id)
+                     (catch Throwable t (fail! fork-id t) cleaned))
+                cleaned))
+            [] asked)))

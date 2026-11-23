@@ -1746,36 +1746,49 @@
                                  (when (identical? f (root-of f))
                                    [(:id f) (and (contains? #{:open :transferred :incomplete} (fork-status f))
                                                  (systems/abandon! (fork-handle f)))])))
-                         forks)]
-     (reduce
-      (fn [acc fork]
-        (let [r (try (close-room! fork {:deadline-ms deadline-ms})
-                     (catch clojure.lang.ExceptionInfo e
-                       (if (= ::room-lifecycle-in-progress (:type (ex-data e)))
-                         {:status :stuck :open {:settling true}}
-                         (throw e))))
-              acc (if (get abandoned (:id (root-of fork)))
-                    (update acc :abandoned conj (:id fork))
-                    (update acc :not-abandoned conj (:id fork)))]
-          (if (= :stuck (:status r))
-            (assoc-in acc [:stuck (:id fork)] (:open r))
-            (do (try (forks/return! (:id (fork-handle fork)))
-                     (when (= :pending (:state (forks/await-closed! (:id (fork-handle fork)) deadline-ms)))
-                       (tel/log! {:level :warn :id ::fork-wallet-not-sealed
-                                  :data {:room (:id fork)}}
-                                 "A fork's wallet did not seal at stop; boot recovery seals it"))
-                     (catch Throwable t
-                       (tel/log! {:level :warn :id ::fork-wallet-not-returned
-                                  :data {:room (:id fork) :error (ex-message t)}}
-                                 "A fork's wallet could not be closed at stop; boot recovery seals it")))
-                ;; its record left the process (boot cleanup owns it now):
-                ;; the closed fork room leaves the registry with its daemon
-                (when (get abandoned (:id (root-of fork)))
-                  (rreg/unregister! (:id fork)))
-                acc))))
-      {:abandoned [] :not-abandoned [] :stuck {}}
-      ;; children before their parents
-      (sort-by #(- (count (str (:slug %)))) forks)))))
+                         forks)
+         result
+         (reduce
+          (fn [acc fork]
+            (let [r (try (close-room! fork {:deadline-ms deadline-ms})
+                         (catch clojure.lang.ExceptionInfo e
+                           (if (= ::room-lifecycle-in-progress (:type (ex-data e)))
+                             {:status :stuck :open {:settling true}}
+                             (throw e))))
+                  acc (if (get abandoned (:id (root-of fork)))
+                        (update acc :abandoned conj (:id fork))
+                        (update acc :not-abandoned conj (:id fork)))]
+              (if (= :stuck (:status r))
+                (assoc-in acc [:stuck (:id fork)] (:open r))
+                (let [acc (try (forks/return! (:id (fork-handle fork)))
+                               (update acc ::closing conj fork)
+                               (catch Throwable t
+                                 (tel/log! {:level :warn :id ::fork-wallet-not-returned
+                                            :data {:room (:id fork) :error (ex-message t)}}
+                                           "A fork's wallet could not be closed at stop; boot recovery seals it")
+                                 acc))]
+                  ;; its record left the process (boot cleanup owns it now):
+                  ;; the closed fork room leaves the registry with its daemon
+                  (when (get abandoned (:id (root-of fork)))
+                    (rreg/unregister! (:id fork)))
+                  acc))))
+          {:abandoned [] :not-abandoned [] :stuck {} ::closing []}
+          ;; children before their parents
+          (sort-by #(- (count (str (:slug %)))) forks))]
+     ;; every close is requested first, then all are awaited against one
+     ;; deadline: a parent's seal waits only for children already asked
+     (let [until (+ (System/currentTimeMillis) deadline-ms)]
+         (doseq [fork (::closing result)]
+           (try
+             (when (= :pending (:state (forks/await-closed! (:id (fork-handle fork))
+                                                            (max 0 (- until (System/currentTimeMillis))))))
+               (tel/log! {:level :warn :id ::fork-wallet-not-sealed :data {:room (:id fork)}}
+                         "A fork's wallet did not seal at stop; boot recovery seals it"))
+             (catch Throwable t
+               (tel/log! {:level :warn :id ::fork-wallet-not-sealed
+                          :data {:room (:id fork) :error (ex-message t)}}
+                         "A fork's wallet could not be awaited at stop; boot recovery seals it"))))
+       (dissoc result ::closing)))))
 
 (defn- post-event! [event]
   (try (peer-bus/post! event)
