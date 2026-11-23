@@ -18,13 +18,19 @@
     base c       a baseline command, with §5's lease rules: new liability (a reservation, an
                  admission) only while its payer is open, never paid by a Room root (a wallet with
                  no refund edge, §8); a debit (a charge for usage already incurred) also while
-                 closing. Settlement consumes (S1): a plan holds nothing (no hold slot) and a
-                 charge draws on no hold. A reservation takes a dispatch lease on its payer; its
-                 settlement releases it. A settlement the store refuses for good keeps its lease
-                 (item 3): the wallet stays closing, blocked, until a reboot
-    fund w to    custody for a funded wallet w with refund-to `to`: owner and funding leases on w,
-                 a child lease on `to`; refused into a sealed `to`
-    release      a lease ends; the last one of a closing wallet makes it sealing
+                 closing; a plain ledger credit into a closable wallet only under its funding
+                 lease. Settlement consumes (S1): a plan holds nothing (no hold slot) and a charge
+                 draws on no hold; `return-all` is gone (a close replaces it, §6). The lease table
+                 changes only when the step commits: a committed reservation takes a dispatch
+                 lease on its payer, a committed settlement releases it. A settlement the store
+                 refuses for good is never settled and keeps its lease (item 3): the wallet stays
+                 closing, blocked, until a crash clears the records
+    fund w to    custody for a new wallet w with refund-to `to`, written once (§4 rule 3): w is no
+                 account yet, in no edge and not `to`; `to` open and unsealed. Owner and funding
+                 leases on w, a child lease on `to`
+    release      the caller's owner or funding lease ends (a child lease ends with the child's
+                 seal, a dispatch lease with its settlement); the last lease of a closing wallet
+                 makes it sealing
     close w      close-wallet!: open -> closing, or sealing with no lease left
     seal w       the close worker: ONE seal transaction (§4), once w is sealing, has no lease, its
                  children are sealed (leaves first, I3) and its destination is not: each positive
@@ -36,7 +42,8 @@
     crash        the process dies: leases, phases, calls and records go; the ledger stays
     recover w    boot (§7; one writer per home, a premise): a wallet with no live lease and no seal
                  goes to sealing; its seal then forfeits each reservation's remainder (the crash
-                 rule) and returns the rest, leaves first
+                 rule) and returns the rest. The barrier itself (after a crash, before admission,
+                 every wallet, leaves first) is not modelled
 
   Not modelled: Run publication after the seal, or `:pending` after a timeout (item 10); pricing
   (§9); the legacy pooled hold and the root hold (historical, §7); first-boot logging (item 7);
@@ -93,16 +100,24 @@
 (a/defn led-set-phase [ps :- (List LedPhase), w :- Nat, ph :- Nat] (List LedPhase)
   (List.cons LedPhase (LedPhase.mk w ph) ps))
 
-(a/defn led-has-lease [ls :- (List LedLease), w :- Nat] Bool
-  (match ls nil false (cons l t) (Bool.or (Nat.beq (:w l) w) (led-has-lease t w))))
 (a/defn led-same-lease [l :- LedLease, w :- Nat, k :- Nat, s :- Nat] Bool
   (Bool.and (Nat.beq (:w l) w) (Bool.and (Nat.beq (:kind l) k) (Nat.beq (:subj l) s))))
+(a/defn led-lease-mem [ls :- (List LedLease), w :- Nat, k :- Nat, s :- Nat] Bool
+  (match ls nil false (cons l t) (Bool.or (led-same-lease l w k s) (led-lease-mem t w k s))))
+(a/defn led-has-lease [ls :- (List LedLease), w :- Nat] Bool
+  (match ls nil false (cons l t) (Bool.or (Nat.beq (:w l) w) (led-has-lease t w))))
 ;; release one lease (by its handle: wallet, kind, subject)
 (a/defn led-drop-lease [ls :- (List LedLease), w :- Nat, k :- Nat, s :- Nat] (List LedLease)
   (match ls nil (List.nil LedLease)
          (cons l t) (if (led-same-lease l w k s) t (List.cons LedLease l (led-drop-lease t w k s)))))
 
-;; a refund edge's destination (0, the source, when w has none: a Room root or a historical wallet)
+;; w has a refund edge (refund-to): a closable wallet. One without is a Room root (or historical)
+(a/defn led-has-edge [es :- (List LedPar), w :- Nat] Bool
+  (match es nil false (cons e t) (Bool.or (Nat.beq (:child e) w) (led-has-edge t w))))
+;; w appears in an edge, as child or destination
+(a/defn led-node-in [es :- (List LedPar), w :- Nat] Bool
+  (match es nil false (cons e t) (Bool.or (Bool.or (Nat.beq (:child e) w) (Nat.beq (:parent e) w)) (led-node-in t w))))
+;; a refund edge's destination (0, the source, when w has none)
 (a/defn led-dest [es :- (List LedPar), w :- Nat] Nat
   (match es nil 0 (cons e t) (if (Nat.beq (:child e) w) (:parent e) (led-dest t w))))
 (a/defn led-kids [es :- (List LedPar), w :- Nat] (List Nat)
@@ -146,20 +161,31 @@
 (a/defn led-payer-of [ds :- (List LedDisp), d :- Nat] Nat
   (match (led-find-disp ds d) none 0 (some r) (:payer r)))
 
+;; a plain ledger credit into a closable wallet needs its funding lease (the funding call, §5)
+(a/defn led-funded [t :- Tgt, w :- Nat] Bool
+  (Bool.or (Bool.not (led-has-edge (:edges t) w)) (led-lease-mem (:leases t) w led-lk-funding 0)))
+(a/defn led-cmd-funded [t :- Tgt, c :- LedCmd] Bool
+  (match c
+    (xfer x now) (led-funded t (:dst x))
+    (open w) true
+    (alloc w x) (led-funded t (:dst x))
+    (unit u d) true))
+
 (a/defn tgt-base-ok [t :- Tgt, c :- SysCmd] Bool
   (match c
-    (led lc) true
+    (led lc) (led-cmd-funded t lc)
     (call o k) true
-    (reserve d) (Bool.and (Nat.beq (tgt-phase t (:payer d)) led-ph-open) (Bool.not (Nat.beq (led-dest (:edges t) (:payer d)) 0)))
+    (reserve d) (Bool.and (Nat.beq (tgt-phase t (:payer d)) led-ph-open) (led-has-edge (:edges t) (:payer d)))
     (admit d x) (Bool.and (Nat.beq (tgt-phase t (led-payer-of (:disps (:sys t)) d)) led-ph-open)
-                          (Bool.not (Nat.beq (led-dest (:edges t) (led-payer-of (:disps (:sys t)) d)) 0)))
+                          (led-has-edge (:edges t) (led-payer-of (:disps (:sys t)) d)))
     (plan d hold ps) (Bool.not (led-plan-hold ps))
     (submit d slot now ack) true
     (settle d) true
     (exit o k) true
     (seal o) true
     (charge w hold u id did cost has gaveup now) (Bool.and (Nat.ble (tgt-phase t w) led-ph-closing) (Nat.beq has 0))
-    (return-all w to rid eff now) true))
+    ;; forks/return! and reconcile-return! are gone: a close request replaces them (§6)
+    (return-all w to rid eff now) false))
 
 ;; the lease a committed base command takes or ends
 (a/defn tgt-base-leases [t :- Tgt, c :- SysCmd] Tgt
@@ -176,10 +202,14 @@
     (charge w hold u id did cost has gaveup now) t
     (return-all w to rid eff now) t))
 
+;; the lease table changes only with a committed step
+(a/defn tgt-base-commit [t :- Tgt, c :- SysCmd, o :- SysOut] Tgt
+  (if (Nat.beq (:res o) led-committed) (tgt-base-leases (tgt-with-sys t (:sys o)) c) (tgt-with-sys t (:sys o))))
+
 (a/defn tgt-base [t :- Tgt, c :- SysCmd] TgtOut
   (if (tgt-base-ok t c)
     (if (led-cmds-clear (:seals t) (:cmds (sys-eff (:sys t) c)))
-      (TgtOut.mk (tgt-base-leases (tgt-with-sys t (:sys (sys-step (:sys t) c))) c) (:res (sys-step (:sys t) c)))
+      (TgtOut.mk (tgt-base-commit t c (sys-step (:sys t) c)) (:res (sys-step (:sys t) c)))
       (TgtOut.mk t led-refused-sealed))
     ;; a charge after the seal is refused and logged, never rerouted (item 2)
     (TgtOut.mk t led-refused-phase)))
@@ -254,8 +284,15 @@
 ;; ---------------------------------------------------------------------------
 ;; The other commands
 
+;; refund-to is written with a new account, once, to an existing open wallet (§4 rule 3): w is not
+;; an account yet and in no edge, and is not its own destination
+(a/defn tgt-fund-ok [t :- Tgt, w :- Nat, to :- Nat] Bool
+  (Bool.and (Bool.and (Nat.beq (tgt-phase t to) led-ph-open) (Bool.not (led-sealed-member (:seals t) to)))
+            (Bool.and (Bool.and (Bool.not (Nat.beq w to)) (Bool.not (led-node-in (:edges t) w)))
+                      (Bool.not (led-has-acct (:led (:sys t)) w)))))
+
 (a/defn tgt-fund [t :- Tgt, w :- Nat, to :- Nat] TgtOut
-  (if (Bool.and (Nat.beq (tgt-phase t to) led-ph-open) (Bool.not (led-sealed-member (:seals t) to)))
+  (if (tgt-fund-ok t w to)
     (TgtOut.mk (Tgt.mk (:sys t)
                        (List.cons LedLease (LedLease.mk w led-lk-owner 0)
                          (List.cons LedLease (LedLease.mk w led-lk-funding 0)
@@ -280,11 +317,15 @@
                led-committed)
     (TgtOut.mk t led-refused-phase)))
 
+;; a caller releases only its owner or funding lease; a child lease ends with the child's seal, a
+;; dispatch lease with its record's committed settlement
+(a/defn tgt-release-ok [k :- Nat] Bool (Bool.or (Nat.beq k led-lk-owner) (Nat.beq k led-lk-funding)))
+
 (a/defn tgt-step [t :- Tgt, c :- TgtCmd] TgtOut
   (match c
     (base b) (tgt-base t b)
     (fund w to) (tgt-fund t w to)
-    (release w k s) (TgtOut.mk (tgt-release t w k s) led-committed)
+    (release w k s) (if (tgt-release-ok k) (TgtOut.mk (tgt-release t w k s) led-committed) (TgtOut.mk t led-refused-phase))
     (close w) (tgt-close t w)
     (seal w now) (tgt-seal t w now)
     crash (TgtOut.mk (tgt-crash t) led-committed)
