@@ -18,10 +18,12 @@
     recorder, so the recorder sits between the fault and the store: it sees the store's real
     outcome, and the fault (a lost acknowledgement) happens outside it.
 
-  A call that commits nothing is classified by evidence, never by default: Kontor's status for a
-  transfer or allocation, and for an :open or :unit call the wallet's or commodity's facts before
-  and after (equal: a duplicate; else unexplained). Each commit carries Datahike's transaction
-  instant, the oracle's clock.
+  A call that commits nothing is classified by evidence, never by default
+  (dvergr.formal.ledger.outcome): Kontor's status for a transfer or allocation, and for an :open
+  or :unit call the store's resource facts before and after (equal: a duplicate; else
+  unexplained). Every call that commits nothing records whether those facts stayed equal; the
+  oracle requires it. A committed call records the receipt and wallet row the commit left. Each
+  commit carries Datahike's transaction instant.
 
   `normalize` merges both into the fixture format (`write-fixtures!`): a call that committed sits
   at its commit's position; a direct write without a protocol call (Room installation, tests
@@ -33,6 +35,7 @@
             [clojure.string :as str]
             [clojure.test :as t]
             [datahike.api :as d]
+            [dvergr.formal.ledger.outcome :as outcome]
             [dvergr.resource.ledger :as ledger]
             [dvergr.room.store :as store]
             [kontor.actor :as actor]
@@ -146,15 +149,15 @@
 ;; ---------------------------------------------------------------------------
 ;; The protocol wrapper
 
+(defn- resource-attr? [a]
+  (and (keyword? a)
+       (let [n (namespace a)] (boolean (and n (or (str/starts-with? n "kontor.") (= n "dvergr.resource-account")))))))
+
 (defn- snapshot
-  "What an :open or :unit call could change: the wallet's or the commodity's facts (nil if absent).
-  A call that commits nothing must leave it equal; only then is it a duplicate."
-  [db op intent]
-  (try (case op
-         :open (d/pull db '[*] [:kontor.resource-account/id (:id (:wallet intent))])
-         :unit (d/pull db '[*] [:kontor.commodity/symbol (:symbol (:unit intent))])
-         nil)
-       (catch Throwable _ nil)))
+  "Every resource fact of the store (Kontor's and dvergr's purpose): a call that commits nothing
+  must leave them equal (a duplicate or a refusal writes nothing)."
+  [db]
+  (into #{} (comp (filter #(resource-attr? (:a %))) (map (juxt :e :a :v))) (d/datoms db {:index :eavt})))
 
 (defn- actor-eid
   "The entity a request's :actor names, as Kontor resolves it on replay (`requested-receipt`)."
@@ -167,17 +170,17 @@
         db @(:conn st)
         sk (store-key db)
         called (System/currentTimeMillis)
-        pre (snapshot db op intent)
+        pre (snapshot db)
         actor (some->> (:xfer intent) (actor-eid db))]
     (emit! (cond-> {:ev :call :n n :op op :route route :store sk :intent intent :called called}
              actor (assoc :actor-eid actor)))
     (try
       (let [r (f)]
         (emit! {:ev :ret :n n :status (if (map? r) (:status r) :ok)
-                :unchanged (= pre (snapshot @(:conn st) op intent))})
+                :unchanged (= pre (snapshot @(:conn st)))})
         r)
       (catch Throwable e
-        (emit! {:ev :ret :n n :error (classify e)})
+        (emit! {:ev :ret :n n :error (classify e) :unchanged (= pre (snapshot @(:conn st)))})
         (throw e)))))
 
 (def ^:private wrappers (java.util.WeakHashMap.))
@@ -328,28 +331,24 @@
         out (atom [])
         call-event (fn [c r commit]
                      (let [{:keys [op intent route called]} c
-                           result (cond commit :committed
-                                        (:error r) (:error r)
-                                        ;; Kontor's own word for a replay
-                                        (#{:xfer :alloc} op) (if (= :duplicate (:status r))
-                                                               :duplicate
-                                                               [:unexplained-status (:status r)])
-                                        ;; an :open or :unit without a commit: a duplicate only if it
-                                        ;; left the wallet's or commodity's facts as they were
-                                        (:unchanged r) :duplicate
-                                        :else [:unexplained-status (:status r) :changed])
+                           result (outcome/result op r (some? commit))
                            rcpt (some (fn [[tag x]] (when (= :xfer tag) x)) (:items commit))
+                           acct (some (fn [[tag x]] (when (= :account tag) x)) (:items commit))
                            unit (some (fn [[tag x]] (when (= :unit tag) x)) (:items commit))]
                        (cond-> {:via :store :route route :op op :result result :called called}
+                         ;; a call that committed nothing must have left every resource fact as it was
+                         (not commit) (assoc :unchanged (boolean (:unchanged r)))
                          (#{:xfer :alloc} op) (assoc :xfer (intent-xfer (:xfer intent) (:actor-eid c)))
                          (#{:open :alloc} op) (assoc :wallet (wallet (:wallet intent)))
                          (= :unit op) (merge (unit-def (:unit intent)))
                          unit (assoc :installed (dissoc (unit-def unit) :unit))
-                         rcpt (assoc :rcpt {:eff (date (:effective-date rcpt)) :posted (date (:posted-at rcpt))})
+                         ;; what the commit left: the receipt and the wallet row, as Kontor reads them back
+                         rcpt (assoc :rcpt (rcpt-xfer rcpt))
+                         acct (assoc :acct (assoc (wallet acct) :kind (:kind acct)))
                          commit (assoc :tx (:tx-no commit) :at (:at commit)
                                        :bal (bal (:bal commit)) :view-ok (:view-ok commit))
                          ;; Kontor's status must agree with what the writer saw
-                         (and (#{:xfer :alloc} op) (if commit (not= :committed (:status r)) (= :committed (:status r))))
+                         (outcome/status-mismatch? op (:status r) (some? commit))
                          (assoc :status-mismatch true))))]
     (doseq [e raw]
       (case (:ev e)
@@ -375,9 +374,9 @@
                               :unit (let [u (unit-def x)] (assoc u :via :conn :op :unit :installed (dissoc u :unit)))
                               :account (if (#{:source :sink} (:kind x))
                                          {:via :conn :op :install :account (ident (:id x)) :kind (:kind x)}
-                                         {:via :conn :op :open :wallet (wallet x)})
+                                         {:via :conn :op :open :wallet (wallet x) :acct (assoc (wallet x) :kind (:kind x))})
                               :xfer (let [x' (rcpt-xfer x)]
-                                      {:via :conn :op :xfer :xfer x' :rcpt (select-keys x' [:eff :posted])}))
+                                      {:via :conn :op :xfer :xfer x' :rcpt x'}))
                             {:result :committed :tx (:tx-no e) :at (:at e) :bal (bal (:bal e)) :view-ok (:view-ok e)}))))))))
     @out))
 
