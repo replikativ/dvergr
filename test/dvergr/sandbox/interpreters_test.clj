@@ -222,3 +222,22 @@
           (is (= 1 @calls))))
       (finally (v2/release-world! w)))))
 
+;; ---------------------------------------------------------------------------
+;; 6d slice 1 review: a world's key never waits
+
+(deftest a-tokenless-worlds-key-never-waits-for-it
+  (let [other (rctx/world)
+        w (v2/world)
+        i (sandbox/fork-for-session w)
+        k (interpreters/key-of i)]
+    (try
+      (is (nil? (v2/host-call! other #(rctx/world-token w)))
+          "from another world's item: no token, no host call into w (B7)")
+      (v2/release-world! w)
+      (is (not= ::timeout (v2/await-complete w 5000 ::timeout)))
+      (is (nil? (rctx/world-token w)) "a released raw world has no token")
+      (is (wait-until #(nil? (interpreters/own k w))) "its completion released its entry")
+      (is (wait-until #(not (contains? (:worlds @@#'interpreters/registry) w)))
+          "and its completion subscription")
+      (is (retired? i))
+      (finally (v2/release-world! other)))))

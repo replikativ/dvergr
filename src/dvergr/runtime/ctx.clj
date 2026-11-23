@@ -67,31 +67,36 @@
          (assoc-in birth-path {:token t :world-id world-id})
          (merge extra)))))
 
-(defn- birth-token
-  "The token `w` was born with, when `w` is exactly that world (its engine id
-   is the birth's): a raw descendant copies the record but not the id."
-  [w]
-  (let [b (v2/get-in-world w birth-path)]
-    (when (and b (= (:world-id b) (v2/world-id w))) (:token b))))
+(defn- birth-of
+  "The token in birth record `b` when `w` is exactly the world born with it
+   (its engine id is the birth's): a raw descendant copies the record but
+   not the id."
+  [w b]
+  (when (and b (= (:world-id b) (v2/world-id w))) (:token b)))
 
 (defn stamp-born!
   "Record the token `w` was born with (`birth-init`) as its dvergr token,
-   without appending another. Returns `w`."
+   without appending another. Host code, off every gate: it reads `w`'s state
+   in a host item of `w` (throws when `w` was released). Returns `w`."
   [w]
-  (when-not (birth-token w)
-    (throw (ex-info "Not a world born from a managed fork" {:type ::not-born})))
-  (.put lineages w (v2/get-in-world w lineage-path))
+  (let [state (v2/world-state w)]
+    (when-not (birth-of w (get-in state birth-path))
+      (throw (ex-info "Not a world born from a managed fork" {:type ::not-born})))
+    (.put lineages w (get-in state lineage-path)))
   w)
 
 (defn world-token
   "The token of `w` when dvergr made it, else nil: its host stamp, or for a
-   managed fork before the stamp its exact birth token. What a world owns (a
-   wallet, a grant) names this token; a fork has another one, so it never
-   owns what it inherited."
+   managed fork before the stamp its exact birth token, read only inside
+   `w` (its slice or item, where the read runs at once). It never waits for a
+   world: from anywhere else an unstamped world has none (a released one
+   too). What a world owns (a wallet, a grant) names this token; a fork has
+   another one, so it never owns what it inherited."
   [w]
   (when w
     (or (peek (.get lineages w))
-        (birth-token w))))
+        (when (identical? w (v2/cw))
+          (birth-of w (v2/get-in-world w birth-path))))))
 
 (defn- lineage
   "`w`'s lineage: dvergr's record for the worlds it made, else `w`'s state
