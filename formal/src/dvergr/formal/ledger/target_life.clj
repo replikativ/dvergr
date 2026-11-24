@@ -94,7 +94,7 @@
     (cases c1 (tgt-fund-ok t w to))
     (case false (exact h))
     (case true
-      (simp only [tgt-enabled tgt-enabled-other tgt-custody-request tgt-lst Bool.and_true Bool.and_eq_true] at en)
+      (simp only [tgt-enabled tgt-enabled-other tgt-custody-request tgt-ledger-write tgt-lst Bool.and_true Bool.or_false Bool.and_eq_true] at en)
       (obtain [e1 e2] := en)
       (have s1 := (led-not-true _ e1))
       (have s2 := (led-not-true _ e2))
@@ -193,7 +193,9 @@
   (simp [tgt-acquire-ok c0])
   (have ne (= (Nat.beq led-ls-open led-ls-stopping) false))
   (rfl)
-  (simp [tgt-step tgt-acquire ok tgt-acquire-res tgt-custody-res h1 h2 h3 h4 c0 ne]))
+  (have ll (= (tgt-lease-lst t k) true))
+  (simp [tgt-lease-lst tgt-debits h1])
+  (simp [tgt-step tgt-acquire ok tgt-acquire-res tgt-custody-res h1 h2 h3 h4 c0 ne ll]))
 
 ;; ---------------------------------------------------------------------------
 ;; 7b: a capped debit's outcome is stable

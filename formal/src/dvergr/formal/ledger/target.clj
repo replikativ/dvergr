@@ -212,10 +212,14 @@
   (Bool.or (Bool.not (led-has-edge (:edges t) w)) (led-lease-mem (:leases t) w led-lk-funding 0)))
 (a/defn led-cmd-funded [t :- Tgt, c :- LedCmd] Bool
   (match c
-    (xfer x now) (led-funded t (:dst x))
+    (xfer x now) (Bool.or (led-funded t (:dst x)) (led-has-rcpt (:led (:sys t)) (:id x)))
     (open w) true
-    (alloc w x) (led-funded t (:dst x))
+    (alloc w x) (Bool.or (led-funded t (:dst x)) (led-has-rcpt (:led (:sys t)) (:id x)))
     (unit u d) true))
+
+;; a debit adds no liability: an open ledger, or a stopping one (its drain waits for it)
+(a/defn tgt-debits [t :- Tgt] Bool
+  (Bool.or (Nat.beq (tgt-lst t) led-ls-open) (Nat.beq (tgt-lst t) led-ls-stopping)))
 
 ;; new liability (a reservation, an admission): an open ledger, a payer in custody (never a Room
 ;; root, §8), open
@@ -228,6 +232,10 @@
   (if (Nat.beq (tgt-lst t) led-ls-stopping)
     led-refused-stopping
     (if (Bool.or (tgt-root t w) (Bool.or (tgt-in-custody t w) (led-sealed-w (:seals t) w))) led-refused-phase led-refused-custody)))
+(a/defn tgt-debit-res [t :- Tgt, w :- Nat] Nat
+  (if (tgt-debits t)
+    (if (Bool.or (tgt-root t w) (Bool.or (tgt-in-custody t w) (led-sealed-w (:seals t) w))) led-refused-phase led-refused-custody)
+    led-refused-stopping))
 (a/defn tgt-base-res [t :- Tgt, c :- SysCmd] Nat
   (match c
     (led lc) led-refused-phase
@@ -239,7 +247,7 @@
     (settle d) led-refused-phase
     (exit o k) led-refused-phase
     (seal o) led-refused-phase
-    (charge w hold u id did cost has gaveup now) (tgt-custody-res t w)
+    (charge w hold u id did cost has gaveup now) (tgt-debit-res t w)
     (return-all w to rid eff now) led-refused-phase))
 
 (a/defn tgt-base-ok [t :- Tgt, c :- SysCmd] Bool
@@ -254,7 +262,7 @@
     (exit o k) true
     (seal o) true
     (charge w hold u id did cost has gaveup now)
-    (Bool.and (Bool.and (Nat.beq has 0) (Nat.beq (tgt-lst t) led-ls-open))
+    (Bool.and (Bool.and (Nat.beq has 0) (tgt-debits t))
               (Bool.or (tgt-root t w) (Bool.and (tgt-in-custody t w) (Nat.ble (tgt-phase t w) led-ph-closing))))
     ;; forks/return! and reconcile-return! are gone: a close request replaces them (§6)
     (return-all w to rid eff now) false))
@@ -446,7 +454,7 @@
 (a/defn life-to [f :- TgtLife, to :- Nat, r :- Nat] TgtLife
   (if (Nat.beq to led-ls-recovering)
     (TgtLife.mk to (List.nil Nat) (List.cons Nat r (:roots f)) r (:adm f) (:zeros f))
-    (TgtLife.mk to (:custody f) (:roots f) (:root f) (:adm f) (:zeros f))))
+    (TgtLife.mk to (:custody f) (if (Nat.beq to led-ls-open) (List.cons Nat r (:roots f)) (:roots f)) (:root f) (:adm f) (:zeros f))))
 (a/defn tgt-ledger [t :- Tgt, to :- Nat, r :- Nat] TgtOut
   (if (Nat.beq to led-ls-stopped)
     (if (led-live (:leases t)) (TgtOut.mk t led-refused-phase) (TgtOut.mk (tgt-crash t) led-committed))
@@ -464,15 +472,17 @@
   (Bool.or (Nat.beq k led-lk-scope) (Bool.or (Nat.beq k led-lk-debit) (Nat.beq k led-lk-admission))))
 (a/defn tgt-granted [t :- Tgt, w :- Nat, k :- Nat] Bool
   (if (Nat.beq k led-lk-debit) (Nat.ble (tgt-phase t w) led-ph-closing) (Nat.beq (tgt-phase t w) led-ph-open)))
+(a/defn tgt-lease-lst [t :- Tgt, k :- Nat] Bool
+  (if (Nat.beq k led-lk-debit) (tgt-debits t) (Nat.beq (tgt-lst t) led-ls-open)))
 (a/defn tgt-acquire-ok [t :- Tgt, w :- Nat, k :- Nat] Bool
-  (Bool.and (Bool.and (tgt-acquire-kind k) (Nat.beq (tgt-lst t) led-ls-open))
+  (Bool.and (Bool.and (tgt-acquire-kind k) (tgt-lease-lst t k))
             (Bool.and (tgt-in-custody t w) (tgt-granted t w k))))
 ;; a root takes no lease (its command goes on); a sealed wallet refuses; 7a: an unsealed wallet that
 ;; is no root and has no custody is refused (the rework asserts); a stopping ledger takes no custody
 (a/defn tgt-acquire-res [t :- Tgt, w :- Nat, k :- Nat] Nat
   (if (Bool.not (tgt-acquire-kind k))
     led-refused-phase
-    (if (Nat.beq (tgt-lst t) led-ls-stopping)
+    (if (Bool.not (tgt-lease-lst t k))
       led-refused-stopping
       (if (tgt-root t w)
         led-nothing
@@ -515,11 +525,21 @@
 (a/defn tgt-transition-ok [from :- Nat, to :- Nat] Bool
   (Bool.or (Bool.or (Bool.and (Nat.beq from led-ls-stopped) (Nat.beq to led-ls-recovering))
                     (Bool.and (Nat.beq from led-ls-recovering) (Nat.beq to led-ls-open)))
-           (Bool.or (Bool.and (Nat.beq from led-ls-open) (Nat.beq to led-ls-stopping))
+           (Bool.or (Bool.or (Bool.and (Nat.beq from led-ls-open) (Nat.beq to led-ls-stopping))
+                             ;; another Room admitted on an open ledger: its root
+                             (Bool.and (Nat.beq from led-ls-open) (Nat.beq to led-ls-open)))
                     (Bool.and (Nat.beq from led-ls-stopping) (Nat.beq to led-ls-stopped)))))
-;; every other command: not on a stopped ledger, and no custody request while recovering
+(a/defn tgt-ledger-write [c :- TgtCmd] Bool
+  (match c
+    (base b) (match b (led lc) true (call o k) false (reserve d) false (admit d x) false (plan d hold ps) false
+                    (submit d slot now ack) false (settle d) false (exit o k) false (seal o) false
+                    (charge w hold u id did cost has gaveup now) false (return-all w to rid eff now) false)
+    (fund w to) false (release w k s) false (close w) false (seal w now) false crash false
+    (recover w) false (acquire w k s) false (ledger to r) false))
+;; every other command: not on a stopped ledger (a plain ledger write, which needs no custody,
+;; excepted: a Room's installation before its admission), and no custody request while recovering
 (a/defn tgt-enabled-other [t :- Tgt, c :- TgtCmd] Bool
-  (Bool.and (Bool.not (Nat.beq (tgt-lst t) led-ls-stopped))
+  (Bool.and (Bool.or (Bool.not (Nat.beq (tgt-lst t) led-ls-stopped)) (tgt-ledger-write c))
             (Bool.not (Bool.and (Nat.beq (tgt-lst t) led-ls-recovering) (tgt-custody-request c)))))
 
 (a/defn tgt-enabled [t :- Tgt, c :- TgtCmd] Bool
