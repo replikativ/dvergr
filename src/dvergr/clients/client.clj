@@ -88,12 +88,14 @@
    deadline (they stay registered)."
   []
   (if-let [control @!lite]
-    (let [{:keys [stuck]} (d/close-registered-rooms!)
+    (let [ledgers ((requiring-resolve 'dvergr.resource/ledgers-of)
+                   ((requiring-resolve 'dvergr.room.registry/list-rooms)))
+          {:keys [stuck]} (d/close-registered-rooms!)
           ;; as the daemon's stop: the wallets' closes drain, and a live
           ;; ledger writer keeps the stores and the home
           {:keys [live-writers]} (when-not (seq stuck)
                                    ((requiring-resolve 'dvergr.resource/drain-closes!)
-                                    d/default-close-deadline-ms))
+                                    d/default-close-deadline-ms ledgers))
           stuck (cond-> stuck (seq live-writers) (assoc :ledger-writers live-writers))]
       ((requiring-resolve 'dvergr.agent.room-context/clear-all!))
       (try ((requiring-resolve 'dvergr.rooms.messages/clear-all!)) (catch Throwable _))

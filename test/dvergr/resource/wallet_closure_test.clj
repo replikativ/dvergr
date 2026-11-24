@@ -844,3 +844,20 @@
         (is (= ::seal/fork-branch
                (error-type #(seal/recover! (atom {:config {:branch :fork-1}}) {:skip? (constantly false)})))))
       (finally (close! room conn)))))
+
+(deftest a-shutdown-drains-only-the-ledgers-it-releases
+  ;; another ledger of the process (a Room this stop does not release) and
+  ;; its live writers are not this shutdown's
+  (resource/reset-process-state!)
+  (let [[room conn] (ledger-room {usd 1000M})
+        [other other-conn] (ledger-room {usd 1000M})]
+    (try
+      (let [w (start-run! room {usd 100M})
+            live (start-run! other {usd 100M})]
+        (resource/close-wallet! room w)
+        (is (sealed? room w))
+        (is (= {:unresolved []} (resource/drain-closes! 50 (resource/ledgers-of [room]))))
+        (is (= :open (resource/closure-state live)) "the other ledger's wallet is untouched")
+        (resource/close-wallet! other live)
+        (is (sealed? other live) "and its close still works"))
+      (finally (close! room conn) (close! other other-conn)))))

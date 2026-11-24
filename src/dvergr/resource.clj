@@ -357,7 +357,7 @@
                               (recur (inc n)))))))
                   (swap! funding-resolvers disj @entry))
                 (str "dvergr-funding-resolver-" wallet))]
-    (reset! entry {:thread thread :stop? stop?})
+    (reset! entry {:thread thread :stop? stop? :ledger (get-in @wallet-leases [wallet :ledger])})
     (swap! funding-resolvers conj @entry)
     (doto thread (.setDaemon true) (.start))
     nil))
@@ -568,20 +568,30 @@
         (.start thread)))))
 
 (defn- stop-threads!
-  "Stop every close worker and funding resolver and wait (at most
-   `timeout-ms`) for each to exit: an attempt in flight ends first."
-  [timeout-ms]
+  "Stop the close workers and funding resolvers of the ledgers `mine?`
+   accepts (all, without one) and wait (at most `timeout-ms`) for each to
+   exit: an attempt in flight ends first."
+  ([timeout-ms] (stop-threads! timeout-ms (constantly true)))
+  ([timeout-ms mine?]
   (let [workers (locking close-worker-lock
-                  (let [ws (vals @close-workers)] (reset! close-workers {}) ws))
-        resolvers @funding-resolvers]
+                  (let [ws (into {} (filter (comp mine? key)) @close-workers)]
+                    (swap! close-workers #(apply dissoc % (keys ws)))
+                    (vals ws)))
+        resolvers (filter (comp mine? :ledger) @funding-resolvers)]
     (doseq [{:keys [stop? ^java.util.concurrent.BlockingQueue queue]} workers]
       (reset! stop? true) (.offer queue true))
     (doseq [{:keys [stop? ^Thread thread]} resolvers]
       (reset! stop? true) (.interrupt thread))
     (doseq [{:keys [^Thread thread]} (concat workers resolvers)]
-      (.join thread (long timeout-ms)))))
+      (.join thread (long timeout-ms))))))
 
 (declare recovered-ledgers)
+
+(defn ledgers-of
+  "The ledger ids of `rooms`' sealing stores: what a shutdown drains
+   (`drain-closes!`)."
+  [rooms]
+  (into #{} (keep #(some-> % sealing-store store/-ledger-id)) rooms))
 
 (defn- live-writers
   "Wallets something can still write into or out of: a lease other than a
@@ -594,32 +604,38 @@
 
 (defn drain-closes!
   "Shutdown, after every Room joined and before the ledger stores are
-   released (design v4 §6.5): wait until `deadline-ms` for every wallet
-   already closing to seal. Returns `{:live-writers [wallet …]}` when some
-   wallet still has a live writer (`live-writers`): nothing is stopped, the
-   caller keeps the stores and the home and stops again later. Otherwise the
-   close workers and funding resolvers stop (an attempt in flight ends
-   first, so none touches a released store), what is left is forgotten and
+   released (design v4 §6.5), for the ledgers `ledgers` (the stores about to
+   be released, `ledgers-of`; every ledger of the process without it): wait
+   until `deadline-ms` for every wallet of them already closing to seal.
+   Returns `{:live-writers [wallet …]}` when one of their wallets still has
+   a live writer (`live-writers`): nothing is stopped, the caller keeps the
+   stores and the home and stops again later. Otherwise their close workers
+   and funding resolvers stop (an attempt in flight ends first, so none
+   touches a released store), what is left of them is forgotten and
    returned as `{:unresolved [wallet …]}`: an unsealed wallet in the ledger
    is the durable obligation, which the next start's recovery closes."
-  [deadline-ms]
-  (let [until (+ (System/currentTimeMillis) deadline-ms)]
-    (loop []
-      (when (and (some (fn [[_ e]] (#{:closing :sealing} (:state e))) @wallet-leases)
-                 (< (System/currentTimeMillis) until))
-        (Thread/sleep 25)
-        (recur))))
-  (if-let [live (seq (live-writers @wallet-leases))]
-    {:live-writers (vec live)}
-    (do
-      (stop-threads! 10000)
-      ;; a start after this is a cold start again: its ledgers recover first
-      (reset! recovered-ledgers #{})
-      (let [[old _] (reset-vals! wallet-leases {})]
-        (when (seq old)
-          (tel/log! {:level :warn :id ::closes-left-to-boot :data {:wallets (vec (keys old))}}
-                    "Wallets not sealed at shutdown: the next start's recovery closes them"))
-        {:unresolved (vec (keys old))}))))
+  ([deadline-ms] (drain-closes! deadline-ms nil))
+  ([deadline-ms ledgers]
+   (let [mine? (if ledgers #(contains? ledgers %) (constantly true))
+         ours (fn [] (into {} (filter (comp mine? :ledger val)) @wallet-leases))
+         until (+ (System/currentTimeMillis) deadline-ms)]
+     (loop []
+       (when (and (some (fn [[_ e]] (#{:closing :sealing} (:state e))) (ours))
+                  (< (System/currentTimeMillis) until))
+         (Thread/sleep 25)
+         (recur)))
+     (if-let [live (seq (live-writers (ours)))]
+       {:live-writers (vec live)}
+       (do
+         (stop-threads! 10000 mine?)
+         ;; a start after this is a cold start again: its ledgers recover first
+         (swap! recovered-ledgers #(into #{} (remove mine?) %))
+         (let [[old _] (swap-vals! wallet-leases #(into {} (remove (comp mine? :ledger val)) %))
+               left (vec (keys (into {} (filter (comp mine? :ledger val)) old)))]
+           (when (seq left)
+             (tel/log! {:level :warn :id ::closes-left-to-boot :data {:wallets left}}
+                       "Wallets not sealed at shutdown: the next start's recovery closes them"))
+           {:unresolved left}))))))
 
 (defonce ^:private recovered-ledgers (atom #{}))
 (defonce ^:private ledger-locks (atom {}))
