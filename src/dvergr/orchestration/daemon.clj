@@ -61,7 +61,7 @@
             [dvergr.scheduler.core :as scheduler]
             [dvergr.security.allowlist :as allowlist]
             [dvergr.rooms :as rooms]
-            [dvergr.resource :as resource]
+            [dvergr.resource.lifecycle :as lifecycle]
             [dvergr.room.registry :as rreg]
             [dvergr.runtime.control :as control]
             [dvergr.runtime.host :as host]
@@ -1110,7 +1110,7 @@
       (tel/log! {:level :warn :id :daemon/forks-not-abandoned :data {:forks not-abandoned}}
                 "The layer cannot abandon forks at stop: their parents' end discards them")))
   (let [;; the ledgers of the stores this stop releases: its Rooms'
-        ledgers (resource/ledgers-of (rreg/list-rooms))
+        ledgers (lifecycle/ledgers-of (rreg/list-rooms))
         {:keys [stuck]} (d/close-registered-rooms! (select-keys opts [:deadline-ms]))]
     (if (seq stuck)
       (do (tel/log! {:level :warn :id :daemon/rooms-stuck :data {:rooms stuck}}
@@ -1121,7 +1121,7 @@
           ;; still live keeps its stores (and the home), as a stuck Room
           ;; does; otherwise no close worker or funding resolver is left to
           ;; touch a released store, and an unsealed wallet is boot's to close
-          (let [{:keys [live-writers]} (resource/drain-closes!
+          (let [{:keys [live-writers]} (lifecycle/drain-closes!
                                         (:deadline-ms opts d/default-close-deadline-ms) ledgers)]
             (if (seq live-writers)
               (do (tel/log! {:level :warn :id :daemon/ledger-writers-live :data {:wallets live-writers}}

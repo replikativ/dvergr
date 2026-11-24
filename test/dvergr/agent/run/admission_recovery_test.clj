@@ -6,6 +6,7 @@
             [dvergr.agent.evaluation :as evaluation]
             [dvergr.jobs :as jobs]
             [dvergr.resource :as resource]
+            [dvergr.resource.lifecycle :as lifecycle]
             [dvergr.runtime.preparation :as preparation]
             [dvergr.agent.roster :as roster]
             [dvergr.agent.run :as run]
@@ -231,13 +232,13 @@
                               (v2/await (evaluation/evaluate room (team) :worker env scorer
                                                              {:parent-run id}))))
                            :before-finish (fn [id _ _]
-                                            (resource/close-wallet! room id)))
+                                            (lifecycle/close-wallet! room id)))
                       status (jobs/status (:id job) 5000)]
                   (is (= :failed (:status status)))
                   (is (:settled? status))
                   (is (= "Room has live participant preparation" (:error status)))
                   (is (nil? (jobs/recovery-state (:id job))))
-                  (is (= :sealed (:state (resource/await-closed! room @job-id 10000))))
+                  (is (= :sealed (:state (lifecycle/await-closed! room @job-id 10000))))
                   (is (= grant (resource/balance room)))
                   (is (= [(:id job)] (mapv :run/id (run/runs room {:limit 10})))))))))
         (is (zero? @executed))

@@ -8,6 +8,7 @@
             [dvergr.model.registry :as registry]
             [dvergr.model.reservation-test :as fixture]
             [dvergr.resource :as resource]
+            [dvergr.resource.dispatch :as dispatch]
             [jsonista.core :as json])
   (:import [java.io ByteArrayInputStream IOException]
            [java.util.concurrent CancellationException]))
@@ -17,8 +18,8 @@
 (def request @#'fixture/request)
 
 (deftest zero-is-a-real-bound-not-an-invented-price-or-output-cap
-  (is (= 0M (resource/dispatch-bound (registry/get-model! "codex-subscription-sol") {} 100 nil)))
-  (is (= 0M (resource/dispatch-bound {:pricing {:input 0 :output 0 :cache-read 0 :cache-write 0}}
+  (is (= 0M (dispatch/dispatch-bound (registry/get-model! "codex-subscription-sol") {} 100 nil)))
+  (is (= 0M (dispatch/dispatch-bound {:pricing {:input 0 :output 0 :cache-read 0 :cache-write 0}}
                                      {:input [{:type "input_file" :file_id "f"}]} 100 nil)))
   (doseq [model [{:pricing {}} {:pricing {:input 0}} {:pricing {:output 0}}
                  {:long-context {:pricing {:input 0 :output 0}}}
@@ -33,20 +34,20 @@
                  {:pricing {:input 0 :output ##Inf}}
                  {:pricing {:input 0 :output 0 :cache-read nil}}
                  {:pricing {:input 0 :output 0} :long-context {:pricing {:input -1}}}]]
-    (is (nil? (resource/dispatch-bound model {} 100 nil)) (pr-str model)))
-  (is (pos? (resource/dispatch-bound {:pricing {:input 0 :output 0 :cache-read 1}} {} 100 10))))
+    (is (nil? (dispatch/dispatch-bound model {} 100 nil)) (pr-str model)))
+  (is (pos? (dispatch/dispatch-bound {:pricing {:input 0 :output 0 :cache-read 1}} {} 100 10))))
 
 (deftest zero-dollar-dispatch-still-consumes-every-model-admission
   (funded
    2M (fn [room id]
         (let [calls (atom 0)]
           (binding [gateway/*request-fn* (fn [_] (swap! calls inc) {:status 200})
-                    resource/*dispatches* (atom []) resource/*dispatch-bound* 0M]
+                    dispatch/*dispatches* (atom []) dispatch/*dispatch-bound* 0M]
             (dotimes [_ 2] (is (= 200 (:status (gateway/request! request)))))
             (is (thrown? clojure.lang.ExceptionInfo (gateway/request! request)))
             (is (= 2 @calls))
-            (is (not-any? :reserve-command @resource/*dispatches*) "Admissions have identities without a fictional monetary reservation")
-            (resource/settle-dispatches! 0M)
+            (is (not-any? :reserve-command @dispatch/*dispatches*) "Admissions have identities without a fictional monetary reservation")
+            (dispatch/settle-dispatches! 0M)
             (is (= {resource/microdollars 10000M} (resource/run-balance room id))))))))
 
 (deftest zero-dollar-auth-retries-are-not-free-dispatches
@@ -61,7 +62,7 @@
                            (resolve-auth! [_ _] {:headers {} :version :test})
                            (recover-auth! [_ _ _] true))]
          (binding [gateway/*request-fn* (fn [_] {:status (if (= 1 (swap! calls inc)) 401 200)})
-                   resource/*dispatches* (atom []) resource/*dispatch-bound* 0M]
+                   dispatch/*dispatches* (atom []) dispatch/*dispatch-bound* 0M]
            (if (= 1M admissions)
              (is (thrown? clojure.lang.ExceptionInfo (gateway/request! (assoc request :credentials credentials))))
              (is (= 200 (:status (gateway/request! (assoc request :credentials credentials))))))
@@ -73,14 +74,14 @@
    1M (fn [room id]
         (let [calls (atom 0)]
           (binding [gateway/*request-fn* (fn [_] (swap! calls inc) (throw (IOException. "ambiguous")))
-                    resource/*dispatches* (atom []) resource/*dispatch-bound* 0M]
+                    dispatch/*dispatches* (atom []) dispatch/*dispatch-bound* 0M]
             (binding [resource/*model-scope* (assoc resource/*model-scope* :cancel? (constantly true))]
               (is (thrown? CancellationException (gateway/request! request))))
             (is (zero? @calls))
             (is (thrown? IOException (gateway/request! request)))
             (is (thrown? clojure.lang.ExceptionInfo (gateway/request! request)))
             (is (= 1 @calls))
-            (resource/settle-dispatches! nil)
+            (dispatch/settle-dispatches! nil)
             (is (= {resource/microdollars 10000M} (resource/run-balance room id))))))))
 
 (deftest zero-does-not-bypass-owning-model-call-or-invalid-bound-checks
@@ -88,11 +89,11 @@
    1M (fn [room id]
         (let [calls (atom 0)]
           (binding [gateway/*request-fn* (fn [_] (swap! calls inc) {:status 200})
-                    resource/*dispatch-bound* 0M]
+                    dispatch/*dispatch-bound* 0M]
             (is (thrown-with-msg? clojure.lang.ExceptionInfo #"settles it" (gateway/request! request))))
           (doseq [bad [nil -1M ##NaN ##Inf]]
             (binding [gateway/*request-fn* (fn [_] (swap! calls inc) {:status 200})
-                      resource/*dispatches* (atom []) resource/*dispatch-bound* bad]
+                      dispatch/*dispatches* (atom []) dispatch/*dispatch-bound* bad]
               (is (thrown? clojure.lang.ExceptionInfo (gateway/request! request)))))
           (is (zero? @calls))
           (is (= {resource/model-dispatches 1M resource/microdollars 10000M} (resource/run-balance room id)))))))

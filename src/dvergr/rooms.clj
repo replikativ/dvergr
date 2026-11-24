@@ -303,7 +303,7 @@
   (reduce
    (fn [done {:room/keys [slug]}]
      (if-let [store (some-> (sdb/room-by-slug slug) :room/id srooms/room-ctx-for (room-store slug))]
-       (try ((requiring-resolve 'dvergr.resource/ensure-ledger-recovered!)
+       (try ((requiring-resolve 'dvergr.resource.lifecycle/ensure-ledger-recovered!)
              {:id (rstore/slug->room-id slug) :store store})
             (conj done slug)
             (catch Throwable _ done))

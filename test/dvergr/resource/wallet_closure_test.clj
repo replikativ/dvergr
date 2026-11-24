@@ -12,6 +12,8 @@
             [dvergr.discourse :as d]
             [dvergr.model.gateway :as gateway]
             [dvergr.resource :as resource]
+            [dvergr.resource.dispatch :as dispatch]
+            [dvergr.resource.lifecycle :as lifecycle]
             [dvergr.resource.ledger :as ledger]
             [dvergr.resource.seal :as seal]
             [dvergr.room.store :as room-store]
@@ -84,7 +86,7 @@
     (resource/allocate-run! room id parent resources)
     id))
 
-(defn- entry [wallet] (get @@#'resource/wallet-leases wallet))
+(defn- entry [wallet] (get @@#'lifecycle/wallet-leases wallet))
 
 (defn- pause-first
   "`f` whose first call delivers `entered`, then waits for `go`."
@@ -106,7 +108,7 @@
      ~@body))
 
 (defn- sealed? [room wallet]
-  (= :sealed (:state (resource/await-closed! room wallet 10000))))
+  (= :sealed (:state (lifecycle/await-closed! room wallet 10000))))
 
 (defn- error-type [f]
   (try (f) nil
@@ -123,23 +125,23 @@
             entered (atom 0)]
         (with-run-scope room run-id
           (binding [gateway/*request-fn* (fn [_] (swap! entered inc) {:status 200})
-                    resource/*dispatches* (atom [])
-                    resource/*dispatch-bound* 5000M]
+                    dispatch/*dispatches* (atom [])
+                    dispatch/*dispatch-bound* 5000M]
             (gateway/request! request)
             (testing "a reservation taken before the close holds the wallet open"
-              (resource/close-wallet! room run-id)
-              (is (= :closing (resource/closure-state run-id)))
-              (is (= {:state :pending} (resource/await-closed! room run-id 50))))
+              (lifecycle/close-wallet! room run-id)
+              (is (= :closing (lifecycle/closure-state run-id)))
+              (is (= {:state :pending} (lifecycle/await-closed! room run-id 50))))
             (testing "a reservation after the close is refused before any effect"
               (let [before (transfers room)]
-                (binding [resource/*dispatches* (atom [])]
-                  (is (= ::resource/wallet-closing (error-type #(gateway/request! request)))))
+                (binding [dispatch/*dispatches* (atom [])]
+                  (is (= ::lifecycle/wallet-closing (error-type #(gateway/request! request)))))
                 (is (= 1 @entered) "the refused dispatch never left")
                 (is (= before (transfers room)) "nothing was reserved or admitted")))
             (testing "the last settlement hands the wallet to its seal"
-              (resource/settle-dispatches! 1200M)
+              (dispatch/settle-dispatches! 1200M)
               (is (sealed? room run-id))
-              (is (nil? (resource/closure-state run-id))))))
+              (is (nil? (lifecycle/closure-state run-id))))))
         (is (= {} (stranded room)))
         (is (= {usd 1200M dispatch 1M} (consumed room)))
         (is (= {usd 998800M dispatch 3M} (resource/balance room)) "the rest returned to the root"))
@@ -151,12 +153,12 @@
       (let [run-id (start-run! room {dispatch 1M})]
         (with-run-scope room run-id
           (binding [gateway/*request-fn* (constantly {:status 200})
-                    resource/*dispatches* (atom [])
-                    resource/*dispatch-bound* 0M]
+                    dispatch/*dispatches* (atom [])
+                    dispatch/*dispatch-bound* 0M]
             (gateway/request! request)
-            (resource/close-wallet! room run-id)
-            (is (= :closing (resource/closure-state run-id)) "the admission-only record is a writer")
-            (resource/settle-dispatches! nil)
+            (lifecycle/close-wallet! room run-id)
+            (is (= :closing (lifecycle/closure-state run-id)) "the admission-only record is a writer")
+            (dispatch/settle-dispatches! nil)
             (is (sealed? room run-id))))
         (is (= {dispatch 1M} (consumed room)))
         (is (= {usd 1000M dispatch 1M} (resource/balance room))))
@@ -168,12 +170,12 @@
       (let [run-id (start-run! room {usd 10000M dispatch 1M})]
         (with-run-scope room run-id
           (binding [gateway/*request-fn* (constantly {:status 200})
-                    resource/*dispatches* (atom [])
-                    resource/*dispatch-bound* 5000M]
-            (with-redefs-fn {#'resource/append-dispatch!
+                    dispatch/*dispatches* (atom [])
+                    dispatch/*dispatch-bound* 5000M]
+            (with-redefs-fn {#'dispatch/append-dispatch!
                              (fn [_] (throw (ex-info "owner sealed" {:type ::refused})))}
               #(is (= ::refused (error-type (fn [] (gateway/request! request))))))))
-        (resource/close-wallet! room run-id)
+        (lifecycle/close-wallet! room run-id)
         (is (sealed? room run-id) "no lease was left behind")
         (is (= {usd 100000M dispatch 2M} (resource/balance room))))
       (finally (close! room conn)))))
@@ -185,10 +187,10 @@
   "Run `(f attempts failed)` with the first `n` seal attempts failing:
    `attempts` counts them, `failed` is delivered at the first failure."
   [n f]
-  (let [seal-store @#'resource/seal-store
+  (let [seal-store @#'lifecycle/seal-store
         attempts (atom 0)
         failed (promise)]
-    (with-redefs-fn {#'resource/seal-store
+    (with-redefs-fn {#'lifecycle/seal-store
                      (fn [room]
                        (let [s (seal-store room)]
                          (reify room-store/PWalletSeal
@@ -210,11 +212,11 @@
           (fn [attempts _]
             (with-run-scope room run-id
               (binding [gateway/*request-fn* (constantly {:status 200})
-                        resource/*dispatches* (atom [])
-                        resource/*dispatch-bound* 5000M]
+                        dispatch/*dispatches* (atom [])
+                        dispatch/*dispatch-bound* 5000M]
                 (gateway/request! request)
-                (resource/close-wallet! room run-id)
-                (resource/settle-dispatches! 1200M)))
+                (lifecycle/close-wallet! room run-id)
+                (dispatch/settle-dispatches! 1200M)))
             (is (sealed? room run-id))
             (is (= 3 @attempts) "two failed attempts, then the seal")))
         (is (= {} (stranded room)))
@@ -232,21 +234,21 @@
   (let [[room conn] (ledger-room {usd 100000M dispatch 2M})]
     (try
       (let [run-id (start-run! room {usd 10000M dispatch 1M})
-            owner (resource/make-dispatch-owner)]
+            owner (dispatch/make-dispatch-owner)]
         (with-run-scope room run-id
           (binding [resource/*model-scope* (assoc resource/*model-scope* :dispatch-owner owner)
                     gateway/*request-fn* (constantly {:status 200})
-                    resource/*dispatch-bound* 5000M]
+                    dispatch/*dispatch-bound* 5000M]
             (with-release-fault room
               (fn []
                 (is (thrown? clojure.lang.ExceptionInfo
-                             (resource/with-dispatch-accounting
+                             (dispatch/with-dispatch-accounting
                                (gateway/request! request)
-                               (resource/settle-dispatches! 1200M))))
-                (resource/close-wallet! room run-id)
-                (is (= :closing (resource/closure-state run-id)) "the refused settlement keeps its lease")
-                (is (= {:state :pending} (resource/await-closed! room run-id 50)))))))
-        (resource/reconcile-dispatch-owner! owner)
+                               (dispatch/settle-dispatches! 1200M))))
+                (lifecycle/close-wallet! room run-id)
+                (is (= :closing (lifecycle/closure-state run-id)) "the refused settlement keeps its lease")
+                (is (= {:state :pending} (lifecycle/await-closed! room run-id 50)))))))
+        (dispatch/reconcile-dispatch-owner! owner)
         (is (sealed? room run-id))
         (is (= {} (stranded room)))
         (is (= {usd 98800M dispatch 1M} (resource/balance room))))
@@ -258,20 +260,20 @@
       (let [run-id (start-run! room {usd 1000M})]
         ;; the custody of its first allocation is gone (as after a crash):
         ;; the replay, answered from its receipt, begins it again
-        (resource/reset-process-state!)
+        (lifecycle/reset-process-state!)
         (is (= :duplicate (get-in (resource/allocate-run! room run-id nil {usd 1000M}) [:receipt :status])))
-        (is (= :open (resource/closure-state run-id)))
-        (let [holder (resource/acquire-lease! run-id :dispatch :test)]
+        (is (= :open (lifecycle/closure-state run-id)))
+        (let [holder (lifecycle/acquire-lease! run-id :dispatch :test)]
           (is (some? holder) "a dispatch on it takes a lease")
-          (resource/close-wallet! room run-id)
-          (is (= :closing (resource/closure-state run-id)))
-          (is (= ::resource/wallet-closing (error-type #(start-run! room {usd 100M} run-id)))
+          (lifecycle/close-wallet! room run-id)
+          (is (= :closing (lifecycle/closure-state run-id)))
+          (is (= ::lifecycle/wallet-closing (error-type #(start-run! room {usd 100M} run-id)))
               "no child is funded from it while it closes")
-          (resource/release-lease! run-id holder))
+          (lifecycle/release-lease! run-id holder))
         (is (sealed? room run-id))
         (testing "a replay after the seal begins nothing"
           (is (= :duplicate (get-in (resource/allocate-run! room run-id nil {usd 1000M}) [:receipt :status])))
-          (is (nil? (resource/closure-state run-id))))
+          (is (nil? (lifecycle/closure-state run-id))))
         (is (= {usd 1000M} (resource/balance room))))
       (finally (close! room conn)))))
 
@@ -283,14 +285,14 @@
     (try
       (let [parent (start-run! room {usd 1000M})
             child (start-run! room {usd 400M} parent)]
-        (resource/close-wallet! room parent)
-        (is (= :closing (resource/closure-state parent)) "the child's edge holds it")
-        (is (= {:state :pending} (resource/await-closed! room parent 50)))
+        (lifecycle/close-wallet! room parent)
+        (is (= :closing (lifecycle/closure-state parent)) "the child's edge holds it")
+        (is (= {:state :pending} (lifecycle/await-closed! room parent 50)))
         (testing "with the leases bypassed, the ledger refuses the parent's seal"
           (is (= :dvergr.resource.seal/seal-children-open
                  (error-type #(room-store/-seal-wallet! (:store room) {:wallet parent :exit :close})))))
         (resource/consume! room child {:id (random-uuid) :resources {usd 100M}})
-        (resource/close-wallet! room child)
+        (lifecycle/close-wallet! room child)
         (is (sealed? room child))
         (is (sealed? room parent))
         (is (= {} (stranded room)))
@@ -301,10 +303,10 @@
   (let [[room conn] (ledger-room {usd 1000M})]
     (try
       (let [parent (start-run! room {usd 1000M})
-            holder (resource/acquire-lease! parent :dispatch :test)]
-        (resource/close-wallet! room parent)
-        (is (= ::resource/wallet-closing (error-type #(start-run! room {usd 400M} parent))))
-        (resource/release-lease! parent holder)
+            holder (lifecycle/acquire-lease! parent :dispatch :test)]
+        (lifecycle/close-wallet! room parent)
+        (is (= ::lifecycle/wallet-closing (error-type #(start-run! room {usd 400M} parent))))
+        (lifecycle/release-lease! parent holder)
         (is (sealed? room parent))
         (is (= {usd 1000M} (resource/balance room))))
       (finally (close! room conn)))))
@@ -316,8 +318,8 @@
   "Drop this process's closure custody (a restart) and close `wallet` as an
    owner that ended before this boot."
   [room wallet]
-  (resource/reset-process-state!)
-  (resource/request-close! room wallet)
+  (lifecycle/reset-process-state!)
+  (lifecycle/request-close! room wallet)
   (sealed? room wallet))
 
 (defn- with-release-fault [room f]
@@ -342,23 +344,23 @@
            ["after the settlement consumed, before its release"
             (fn [room]
               (gateway/request! request)
-              (with-release-fault room #(try (resource/settle-dispatches! 1200M) (catch Exception _ nil))))
+              (with-release-fault room #(try (dispatch/settle-dispatches! 1200M) (catch Exception _ nil))))
             5000M 5000M]
            ["after the release, before the close"
             (fn [_room]
               (gateway/request! request)
-              (resource/settle-dispatches! 1200M))
+              (dispatch/settle-dispatches! 1200M))
             1200M 8800M]
            ["after a seal attempt the store refused"
             (fn [room]
               (gateway/request! request)
-              (resource/settle-dispatches! 1200M)
+              (dispatch/settle-dispatches! 1200M)
               (with-seal-faults 1000
                 (fn [_ failed]
-                  (resource/close-wallet! room (:run-id resource/*model-scope*))
+                  (lifecycle/close-wallet! room (:run-id resource/*model-scope*))
                   (is (deref failed 10000 false))
                   ;; the crash, while the store still refuses
-                  (resource/reset-process-state!))))
+                  (lifecycle/reset-process-state!))))
             1200M 8800M]]]
     (testing point
       (let [[room conn] (ledger-room {usd 100000M dispatch 2M})]
@@ -366,8 +368,8 @@
           (let [run-id (start-run! room {usd 10000M dispatch 1M})]
             (with-run-scope room run-id
               (binding [gateway/*request-fn* (constantly {:status 200})
-                        resource/*dispatches* (atom [])
-                        resource/*dispatch-bound* 5000M]
+                        dispatch/*dispatches* (atom [])
+                        dispatch/*dispatch-bound* 5000M]
                 (legs! room)))
             (is (restart-and-close! room run-id))
             (is (= {} (stranded room)))
@@ -384,7 +386,7 @@
     (try
       (let [parent (start-run! room {usd 1000M})
             child (start-run! room {usd 400M} parent)]
-        (resource/close-wallet! room child)
+        (lifecycle/close-wallet! room child)
         (is (sealed? room child))
         (is (restart-and-close! room parent))
         (is (= {} (stranded room)))
@@ -400,32 +402,32 @@
     (try
       (testing "the close commits while the acquire is in its swap: the acquire is refused"
         (let [w (start-run! room {usd 100M})
-              holder (resource/acquire-lease! w :dispatch :holder)
+              holder (lifecycle/acquire-lease! w :dispatch :holder)
               entered (promise) go (promise)]
-          (with-redefs-fn {#'resource/acquire-in (pause-first @#'resource/acquire-in entered go)}
+          (with-redefs-fn {#'lifecycle/acquire-in (pause-first @#'lifecycle/acquire-in entered go)}
             (fn []
-              (let [racer (future (try (resource/acquire-lease! w :dispatch :racer) (catch Throwable t t)))]
+              (let [racer (future (try (lifecycle/acquire-lease! w :dispatch :racer) (catch Throwable t t)))]
                 (is (deref entered 10000 false))
-                (resource/close-wallet! room w)
+                (lifecycle/close-wallet! room w)
                 (deliver go true)
-                (is (= ::resource/wallet-closing (:type (ex-data (deref racer 10000 nil))))))))
+                (is (= ::lifecycle/wallet-closing (:type (ex-data (deref racer 10000 nil))))))))
           (is (= #{:holder} (set (map :subject (vals (:leases (entry w)))))) "no lease after the close")
-          (resource/release-lease! w holder)
+          (lifecycle/release-lease! w holder)
           (is (sealed? room w))))
       (testing "the acquire commits while the close is in its swap: the lease holds the close"
         (let [w (start-run! room {usd 100M})
               entered (promise) go (promise)
               lease (atom nil)]
-          (with-redefs-fn {#'resource/close-entry (pause-first @#'resource/close-entry entered go)}
+          (with-redefs-fn {#'lifecycle/close-entry (pause-first @#'lifecycle/close-entry entered go)}
             (fn []
-              (let [closer (future (resource/close-wallet! room w) :closed)]
+              (let [closer (future (lifecycle/close-wallet! room w) :closed)]
                 (is (deref entered 10000 false))
-                (reset! lease (resource/acquire-lease! w :dispatch :racer))
+                (reset! lease (lifecycle/acquire-lease! w :dispatch :racer))
                 (deliver go true)
                 (is (= :closed (deref closer 10000 nil))))))
           (is (some? @lease))
-          (is (= :closing (resource/closure-state w)))
-          (resource/release-lease! w @lease)
+          (is (= :closing (lifecycle/closure-state w)))
+          (lifecycle/release-lease! w @lease)
           (is (sealed? room w))))
       (is (= {usd 1000M} (resource/balance room)))
       (finally (close! room conn)))))
@@ -436,20 +438,20 @@
       (testing "a signal before the worker's exit check keeps it"
         (let [[a b] [(start-run! room {usd 100M}) (start-run! room {usd 100M})]
               entered (promise) go (promise)]
-          (with-redefs-fn {#'resource/exit-worker? (pause-first @#'resource/exit-worker? entered go)}
+          (with-redefs-fn {#'lifecycle/exit-worker? (pause-first @#'lifecycle/exit-worker? entered go)}
             (fn []
-              (resource/close-wallet! room a)
+              (lifecycle/close-wallet! room a)
               (is (deref entered 10000 false) "the worker sealed a and checks whether to exit")
-              (resource/close-wallet! room b)
+              (lifecycle/close-wallet! room b)
               (deliver go true)
               (is (sealed? room a))
               (is (sealed? room b))))))
       (testing "a signal after the worker left starts another"
         (let [[a b] [(start-run! room {usd 100M}) (start-run! room {usd 100M})]
               exited (promise) go (promise)
-              exit? @#'resource/exit-worker?
+              exit? @#'lifecycle/exit-worker?
               first? (atom true)]
-          (with-redefs-fn {#'resource/exit-worker?
+          (with-redefs-fn {#'lifecycle/exit-worker?
                            (fn [& args]
                              (let [r (apply exit? args)]
                                (when (and r (compare-and-set! first? true false))
@@ -457,9 +459,9 @@
                                  (deref go 10000 nil))
                                r))}
             (fn []
-              (resource/close-wallet! room a)
+              (lifecycle/close-wallet! room a)
               (is (deref exited 10000 false) "the worker sealed a and left")
-              (resource/close-wallet! room b)
+              (lifecycle/close-wallet! room b)
               (is (sealed? room b) "a new worker sealed b")
               (deliver go true)
               (is (sealed? room a))))))
@@ -473,12 +475,12 @@
             child (start-run! room {usd 400M} parent)
             store (:store room)]
         ;; a restart: no custody of either; the parent's replay resumes it
-        (resource/reset-process-state!)
+        (lifecycle/reset-process-state!)
         (resource/allocate-run! room parent nil {usd 1000M})
-        (is (= :open (resource/closure-state parent)))
+        (is (= :open (lifecycle/closure-state parent)))
         (testing "the child's seal commits between its replay's seal read and its custody"
           (let [reads (atom 0)]
-            (with-redefs-fn {#'resource/seal-store
+            (with-redefs-fn {#'lifecycle/seal-store
                              (fn [_]
                                (reify room-store/PWalletSeal
                                  (-seal-wallet! [_ spec] (room-store/-seal-wallet! store spec))
@@ -491,10 +493,10 @@
                                  (-ledger-id [_] (room-store/-ledger-id store))))}
               #(is (= :duplicate (get-in (resource/allocate-run! room child parent {usd 400M}) [:receipt :status]))))
             (is (some? (room-store/-wallet-seal store child)))
-            (is (nil? (resource/closure-state child)) "the sealed wallet has no custody")
+            (is (nil? (lifecycle/closure-state child)) "the sealed wallet has no custody")
             (is (= #{:owner} (set (map :kind (vals (:leases (entry parent))))))
                 "and no lease on its parent")))
-        (resource/close-wallet! room parent)
+        (lifecycle/close-wallet! room parent)
         (is (sealed? room parent))
         (is (= {} (stranded room)))
         (is (= {usd 1000M} (resource/balance room))))
@@ -516,8 +518,8 @@
             :destination (kontor/account-ref id) :resources {usd 300M} :effective-date started-at})
           (finally (ledger/govern! conn)))
         (is (= :duplicate (get-in (resource/allocate-run! room id nil {usd 300M}) [:receipt :status])))
-        (is (= :open (resource/closure-state id)) "its custody begins")
-        (resource/close-wallet! room id)
+        (is (= :open (lifecycle/closure-state id)) "its custody begins")
+        (lifecycle/close-wallet! room id)
         (is (sealed? room id) "it seals to its Room root")
         (is (= root (:refund-to (room-store/-wallet-seal (:store room) id))))
         (is (= {usd 1000M} (resource/balance room))))
@@ -550,9 +552,9 @@
                       (-transfer-resources! [_ command] (room-store/-transfer-resources! st command)))]
         (with-redefs-fn {(ns-resolve 'dvergr.resource 'resource-store!) (constantly wrapped)}
           #(is (thrown? InterruptedException (resource/allocate-run! room id nil {usd 300M}))))
-        (resource/close-wallet! room id)
-        (is (= :closing (resource/closure-state id)) "the funding's outcome is unknown: its lease holds")
-        (is (= {:state :pending} (resource/await-closed! room id 50)))
+        (lifecycle/close-wallet! room id)
+        (is (= :closing (lifecycle/closure-state id)) "the funding's outcome is unknown: its lease holds")
+        (is (= {:state :pending} (lifecycle/await-closed! room id 50)))
         (deliver committed true)
         (is (sealed? room id) "sealed once the ledger answered, not :absent")
         (is (= {} (stranded room)))
@@ -563,50 +565,50 @@
   (let [[room conn] (ledger-room {usd 1000M})]
     (try
       (let [w (start-run! room {usd 100M})
-            holder (resource/acquire-lease! w :dispatch :holder)]
-        (resource/close-wallet! room w)
-        (dotimes [_ 3] (is (= {:state :pending} (resource/await-closed! room w 10))))
+            holder (lifecycle/acquire-lease! w :dispatch :holder)]
+        (lifecycle/close-wallet! room w)
+        (dotimes [_ 3] (is (= {:state :pending} (lifecycle/await-closed! room w 10))))
         (is (empty? (:waiters (entry w))))
-        (resource/release-lease! w holder)
+        (lifecycle/release-lease! w holder)
         (is (sealed? room w)))
       (finally (close! room conn)))))
 
 (deftest a-shutdown-keeps-the-stores-while-a-ledger-writer-is-live
   ;; a shutdown sees the whole process: nothing an earlier test left
-  (resource/reset-process-state!)
+  (lifecycle/reset-process-state!)
   (let [[room conn] (ledger-room {usd 1000M})]
     (try
       (let [held (start-run! room {usd 100M})
-            holder (resource/acquire-lease! held :dispatch :holder)]
-        (resource/close-wallet! room held)
-        (is (= {:live-writers [held]} (resource/drain-closes! 50))
+            holder (lifecycle/acquire-lease! held :dispatch :holder)]
+        (lifecycle/close-wallet! room held)
+        (is (= {:live-writers [held]} (lifecycle/drain-closes! 50))
             "a wallet with a live writer: nothing is stopped or forgotten")
-        (is (= :closing (resource/closure-state held)))
-        (resource/release-lease! held holder)
+        (is (= :closing (lifecycle/closure-state held)))
+        (lifecycle/release-lease! held holder)
         (is (sealed? room held) "its close went on"))
       (finally (close! room conn)))))
 
 (deftest a-shutdown-stops-the-workers-before-the-stores-go
-  (resource/reset-process-state!)
+  (lifecycle/reset-process-state!)
   (let [[room conn] (ledger-room {usd 1000M})]
     (try
       (let [failing (start-run! room {usd 100M})]
         (with-seal-faults
           1000000
           (fn [attempts failed]
-            (resource/close-wallet! room failing)
+            (lifecycle/close-wallet! room failing)
             (is (deref failed 10000 false))
-            (let [threads (keep :thread (vals @@#'resource/close-workers))]
-              (is (= {:unresolved [failing]} (resource/drain-closes! 50))
+            (let [threads (keep :thread (vals @@#'lifecycle/close-workers))]
+              (is (= {:unresolved [failing]} (lifecycle/drain-closes! 50))
                   "no live writer: what is left is the next start's to recover")
-              (is (empty? @@#'resource/close-workers))
+              (is (empty? @@#'lifecycle/close-workers))
               (is (every? #(not (.isAlive ^Thread %)) threads) "no worker is left to retry")
               (let [n @attempts]
-                (is (nil? (resource/closure-state failing)))
+                (is (nil? (lifecycle/closure-state failing)))
                 (is (= n @attempts))))))
         (is (nil? (room-store/-wallet-seal (:store room) failing)))
         (testing "the next start's recovery seals it"
-          (resource/ensure-ledger-recovered! room)
+          (lifecycle/ensure-ledger-recovered! room)
           (is (some? (room-store/-wallet-seal (:store room) failing)))
           (is (= {usd 1000M} (resource/balance room)))))
       (finally (close! room conn)))))
@@ -641,17 +643,17 @@
   (let [[room conn] (ledger-room {usd 1000M})]
     (try
       (let [w (start-run! room {usd 1000M})
-            holder (resource/acquire-lease! w :dispatch :holder)
+            holder (lifecycle/acquire-lease! w :dispatch :holder)
             entered (promise) go (promise)]
-        (resource/close-wallet! room w)
+        (lifecycle/close-wallet! room w)
         (with-paused-consume room entered go
           (fn []
             (let [charge (future (binding [resource/*spend-wallet*
                                            (resource/spending (resource/spend-wallet room w) [:test :late])]
                                    (resource/charge-spend! 300M)))]
               (is (deref entered 10000 false) "a charge for usage already incurred is taken while closing")
-              (resource/release-lease! w holder)
-              (is (= :closing (resource/closure-state w)) "its debit lease holds the seal")
+              (lifecycle/release-lease! w holder)
+              (is (= :closing (lifecycle/closure-state w)) "its debit lease holds the seal")
               (deliver go true)
               (is (= 300M (:charged (deref charge 10000 nil)))))))
         (is (sealed? room w))
@@ -670,9 +672,9 @@
           (with-seal-faults
             1000000
             (fn [_ failed]
-              (resource/close-wallet! room w)
+              (lifecycle/close-wallet! room w)
               (is (deref failed 10000 false))
-              (is (= :sealing (resource/closure-state w)))
+              (is (= :sealing (lifecycle/closure-state w)))
               (is (= ::resource/wallet-sealed
                      (error-type #(binding [resource/*spend-wallet* (spending :sealing)]
                                     (resource/charge-spend! 50M))))))))
@@ -698,19 +700,19 @@
         (testing "an open scope holds the payer's seal"
           (resource/with-spend-scope (spending 1)
             (resource/charge-spend! 100M)
-            (resource/close-wallet! room w)
-            (is (= :closing (resource/closure-state w))))
+            (lifecycle/close-wallet! room w)
+            (is (= :closing (lifecycle/closure-state w))))
           (is (sealed? room w)))
         (testing "a scope on a payer that is closing is refused before it runs"
           (let [v (start-run! room {usd 500M})
-                holder (resource/acquire-lease! v :dispatch :holder)
+                holder (lifecycle/acquire-lease! v :dispatch :holder)
                 ran (atom false)]
-            (resource/close-wallet! room v)
-            (is (= ::resource/wallet-closing
+            (lifecycle/close-wallet! room v)
+            (is (= ::lifecycle/wallet-closing
                    (error-type #(resource/with-spend-scope (resource/spending (resource/spend-wallet room v) [:o])
                                   (reset! ran true)))))
             (is (false? @ran))
-            (resource/release-lease! v holder)
+            (lifecycle/release-lease! v holder)
             (is (sealed? room v))))
         (is (= {usd 900M} (resource/balance room))))
       (finally (close! room conn)))))
@@ -722,11 +724,11 @@
             n (transfers room)]
         (binding [resource/*spend-wallet* (resource/spending (resource/room-spend-wallet room) [:root])
                   resource/*model-scope* {:room room}
-                  resource/*dispatches* (atom [])
-                  resource/*dispatch-bound* 5000M
+                  dispatch/*dispatches* (atom [])
+                  dispatch/*dispatch-bound* 5000M
                   gateway/*request-fn* (fn [_] (swap! entered inc) {:status 200})]
-          (is (= ::resource/room-root-payer (error-type #(gateway/request! request))))
-          (is (= ::resource/room-root-payer (error-type #(resource/admit-model-dispatch!)))))
+          (is (= ::dispatch/room-root-payer (error-type #(gateway/request! request))))
+          (is (= ::dispatch/room-root-payer (error-type #(dispatch/admit-model-dispatch!)))))
         (is (zero? @entered))
         (is (= n (transfers room)) "refused before any effect"))
       (finally (close! room conn)))))
@@ -736,15 +738,15 @@
     (try
       (let [w (start-run! room {dispatch 3M})]
         (with-run-scope room w
-          (resource/admit-model-dispatch!)
+          (dispatch/admit-model-dispatch!)
           (is (= {dispatch 2M} (resource/run-balance room w)) "an open payer admits")
-          (let [holder (resource/acquire-lease! w :dispatch :holder)]
-            (resource/close-wallet! room w)
-            (is (= ::resource/wallet-closing (error-type #(resource/admit-model-dispatch!)))
+          (let [holder (lifecycle/acquire-lease! w :dispatch :holder)]
+            (lifecycle/close-wallet! room w)
+            (is (= ::lifecycle/wallet-closing (error-type #(dispatch/admit-model-dispatch!)))
                 "a closing payer admits no new egress")
-            (resource/release-lease! w holder))
+            (lifecycle/release-lease! w holder))
           (is (sealed? room w))
-          (is (= ::resource/wallet-sealed (error-type #(resource/admit-model-dispatch!)))
+          (is (= ::resource/wallet-sealed (error-type #(dispatch/admit-model-dispatch!)))
               "a sealed payer refuses it"))
         (is (= {dispatch 1M} (consumed room)))
         (is (= {usd 1000M dispatch 3M} (resource/balance room))))
@@ -771,8 +773,8 @@
         ;; the child's dispatch reserved 2000 when the process died
         (with-run-scope room child
           (binding [gateway/*request-fn* (constantly {:status 200})
-                    resource/*dispatches* (atom [])
-                    resource/*dispatch-bound* 2000M]
+                    dispatch/*dispatches* (atom [])
+                    dispatch/*dispatch-bound* 2000M]
             (gateway/request! request)))
         ;; what an earlier dvergr left: a pooled hold on the root, a wallet
         ;; without refund-to
@@ -786,12 +788,12 @@
                                        :destination (kontor/account-ref historical)
                                        :resources {usd 700M}})))
         ;; the restart: no custody of anything; a new Run of this process is live
-        (resource/reset-process-state!)
+        (lifecycle/reset-process-state!)
         (let [live (start-run! room {usd 1000M})]
           (with-redefs-fn {#'seal/recover! (let [recover seal/recover!]
                                              (fn [c opts]
                                                (recover c (assoc opts :log-plan! #(reset! plan %)))))}
-            #(resource/ensure-ledger-recovered! room))
+            #(lifecycle/ensure-ledger-recovered! room))
           (is (= {:reservations-forfeited 1 :forfeited {usd 2000M}
                   :root-holds-consumed 1 :consumed {usd 300M}
                   :wallets-sealed 3 :returned {usd 8700M dispatch 1M}
@@ -801,14 +803,14 @@
           (is (every? #(some? (room-store/-wallet-seal (:store room) %)) [parent child historical]))
           (is (= root (:refund-to (room-store/-wallet-seal (:store room) historical)))
               "a historical wallet refunds to its Room root")
-          (is (= :open (resource/closure-state live)) "the live Run is left alone")
+          (is (= :open (lifecycle/closure-state live)) "the live Run is left alone")
           (is (nil? (room-store/-wallet-seal (:store room) live)))
           (is (= {usd 1000M} (resource/run-balance room live)))
           (is (= #{[:run live]} (set (keys (stranded room))))
               "nothing but the live Run (and the root) keeps a balance")
           (testing "it runs once per ledger per process"
             (let [n (transfers room)]
-              (resource/ensure-ledger-recovered! room)
+              (lifecycle/ensure-ledger-recovered! room)
               (is (= n (transfers room)))))
           (is (= {usd (- 100000M 2000M 300M 1000M) dispatch 3M} (resource/balance room))
               "the root got back all but the forfeit, the hold, the live grant and one admission")))
@@ -817,7 +819,7 @@
 (deftest a-ledger-recovers-once-even-when-first-admissions-race
   (let [[room conn] (ledger-room {usd 1000M})]
     (try
-      (resource/reset-process-state!)
+      (lifecycle/reset-process-state!)
       (let [calls (atom 0) entered (promise) go (promise) fail? (atom true)
             recover seal/recover!]
         (with-redefs-fn {#'seal/recover! (fn [c opts]
@@ -829,16 +831,16 @@
                                              (recover c opts)))}
           (fn []
             (testing "a failed recovery is not marked done: the next admission tries again"
-              (let [a (future (error-type #(resource/ensure-ledger-recovered! room)))]
+              (let [a (future (error-type #(lifecycle/ensure-ledger-recovered! room)))]
                 (is (deref entered 10000 false))
                 (deliver go true)
-                (is (= ::resource/recovery-failed (deref a 10000 nil)))
+                (is (= ::lifecycle/recovery-failed (deref a 10000 nil)))
                 (is (= 1 @calls))))
             (testing "concurrent first admissions wait for the one recovery"
-              (let [[a b] (repeatedly 2 #(future (resource/ensure-ledger-recovered! room) :ok))]
+              (let [[a b] (repeatedly 2 #(future (lifecycle/ensure-ledger-recovered! room) :ok))]
                 (is (= [:ok :ok] [(deref a 10000 nil) (deref b 10000 nil)]))
                 (is (= 2 @calls) "one more recovery, not two")))
-            (resource/ensure-ledger-recovered! room)
+            (lifecycle/ensure-ledger-recovered! room)
             (is (= 2 @calls) "done once: not again"))))
       (testing "never on a fork's branch"
         (is (= ::seal/fork-branch
@@ -848,16 +850,16 @@
 (deftest a-shutdown-drains-only-the-ledgers-it-releases
   ;; another ledger of the process (a Room this stop does not release) and
   ;; its live writers are not this shutdown's
-  (resource/reset-process-state!)
+  (lifecycle/reset-process-state!)
   (let [[room conn] (ledger-room {usd 1000M})
         [other other-conn] (ledger-room {usd 1000M})]
     (try
       (let [w (start-run! room {usd 100M})
             live (start-run! other {usd 100M})]
-        (resource/close-wallet! room w)
+        (lifecycle/close-wallet! room w)
         (is (sealed? room w))
-        (is (= {:unresolved []} (resource/drain-closes! 50 (resource/ledgers-of [room]))))
-        (is (= :open (resource/closure-state live)) "the other ledger's wallet is untouched")
-        (resource/close-wallet! other live)
+        (is (= {:unresolved []} (lifecycle/drain-closes! 50 (lifecycle/ledgers-of [room]))))
+        (is (= :open (lifecycle/closure-state live)) "the other ledger's wallet is untouched")
+        (lifecycle/close-wallet! other live)
         (is (sealed? other live) "and its close still works"))
       (finally (close! room conn) (close! other other-conn)))))

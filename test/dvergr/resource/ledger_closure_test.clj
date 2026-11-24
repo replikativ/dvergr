@@ -21,6 +21,8 @@
             [dvergr.discourse :as d]
             [dvergr.model.gateway :as gateway]
             [dvergr.resource :as resource]
+            [dvergr.resource.dispatch :as dispatch]
+            [dvergr.resource.lifecycle :as lifecycle]
             [dvergr.room.store :as room-store]
             [dvergr.room.store.datahike :as datahike-store]
             [dvergr.runtime.ctx :as rctx]
@@ -114,11 +116,11 @@
                                     {:id :candidate :model-policy {:provider :test :model "stub"}
                                      :program {:kind :llm :max-model-steps 1}})
             protocol {:run (fn [_]
-                             (binding [resource/*dispatch-bound* 5000M
+                             (binding [dispatch/*dispatch-bound* 5000M
                                        gateway/*request-fn* (constantly {:status 200})]
-                               (resource/with-dispatch-accounting
+                               (dispatch/with-dispatch-accounting
                                  (gateway/request! request)
-                                 (resource/settle-dispatches! 1200M)))
+                                 (dispatch/settle-dispatches! 1200M)))
                              (when charged (resource/charge-spend! charged))
                              {:done true})}]
         (try
@@ -152,7 +154,7 @@
     (try
       (let [child (d/fork-room room {:isolation :ctx :fork-opts {:grant {usd 6000M dispatch 1M}}})
             fork-id (:id (d/fork-handle child))
-            owner (resource/make-dispatch-owner)
+            owner (dispatch/make-dispatch-owner)
             fail? (atom true)]
         (with-store-fault
           room
@@ -163,24 +165,24 @@
           (fn []
             (binding [v2/*world* (:ctx child)
                       resource/*model-scope* {:dispatch-owner owner}
-                      resource/*dispatch-bound* 5000M
+                      dispatch/*dispatch-bound* 5000M
                       gateway/*request-fn* (constantly {:status 200})]
               (is (thrown? clojure.lang.ExceptionInfo
-                           (resource/with-dispatch-accounting
+                           (dispatch/with-dispatch-accounting
                              (gateway/request! request)
-                             (resource/settle-dispatches! 1200M)))))
+                             (dispatch/settle-dispatches! 1200M)))))
             (is (= [:exited] (map :phase (vals (:calls @owner))))
                 "the owner keeps the unacknowledged release")
             (d/discard child)
             (testing "the discarded fork's wallet waits for its owner's release"
-              (is (= :closing (resource/closure-state (forks/wallet-id fork-id))))
-              (is (= {:state :pending} (resource/await-closed! room (forks/wallet-id fork-id) 50))))
+              (is (= :closing (lifecycle/closure-state (forks/wallet-id fork-id))))
+              (is (= {:state :pending} (lifecycle/await-closed! room (forks/wallet-id fork-id) 50))))
             (reset! fail? false)
-            (resource/reconcile-dispatch-owner! owner)))
+            (dispatch/reconcile-dispatch-owner! owner)))
         ;; the release of its last lease hands the wallet to its ledger's
         ;; close worker (design v4 §5): the seal is asynchronous
-        (is (= :sealed (:state (resource/await-closed! room (forks/wallet-id fork-id) 10000))))
-        (is (= :complete (:reservation-reconciliation (resource/dispatch-accounting-state owner))))
+        (is (= :sealed (:state (lifecycle/await-closed! room (forks/wallet-id fork-id) 10000))))
+        (is (= :complete (:reservation-reconciliation (dispatch/dispatch-accounting-state owner))))
         (is (= {} (stranded room))
             "the fork's wallet, hold and reservation keep nothing once its owner reconciled")
         (is (= 1200M (get (consumed room) usd)) "the settlement consumed the usage, nothing more")
@@ -188,7 +190,7 @@
             "the fork's 4800 and its unused admission returned to the root")
         (testing "returning the fork's wallet again is idempotent"
           (is (nil? (try (forks/return! fork-id) nil (catch Throwable t t))))
-          (is (= :sealed (:state (resource/await-closed! room (forks/wallet-id fork-id) 10000))))
+          (is (= :sealed (:state (lifecycle/await-closed! room (forks/wallet-id fork-id) 10000))))
           (is (= {usd 8800M dispatch 1M} (resource/balance room)))))
       (finally (close! room conn)))))
 
@@ -225,8 +227,8 @@
               (deliver go true)
               (deref built 10000 nil)
               (deref discarded 10000 nil)
-              (is (= :sealed (:state (resource/await-closed! room (forks/wallet-id fork-id) 10000))))
-              (is (nil? (resource/closure-state (forks/wallet-id fork-id))) "nothing is retained")))))
+              (is (= :sealed (:state (lifecycle/await-closed! room (forks/wallet-id fork-id) 10000))))
+              (is (nil? (lifecycle/closure-state (forks/wallet-id fork-id))) "nothing is retained")))))
       (is (= {} (stranded room)))
       (is (= {usd 10000M dispatch 2M} (resource/balance room)))
       (finally (close! room conn)))))
@@ -243,8 +245,8 @@
         (is (true? (v2/await-complete w 10000 false)))
         ;; the funding commits; recording it in the released world then fails
         (is (thrown? clojure.lang.ExceptionInfo (forks/grant! room fork-id (:ctx room) w {usd 3000M})))
-        (is (= :sealed (:state (resource/await-closed! room (forks/wallet-id fork-id) 10000))))
-        (is (nil? (resource/closure-state (forks/wallet-id fork-id))) "nothing is retained"))
+        (is (= :sealed (:state (lifecycle/await-closed! room (forks/wallet-id fork-id) 10000))))
+        (is (nil? (lifecycle/closure-state (forks/wallet-id fork-id))) "nothing is retained"))
       (is (= {} (stranded room)))
       (is (= {usd 10000M dispatch 2M} (resource/balance room)))
       (finally (close! room conn)))))

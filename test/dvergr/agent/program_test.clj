@@ -19,6 +19,7 @@
             [dvergr.model.providers :as providers]
             [dvergr.agent.spend :as spend]
             [dvergr.resource :as resource]
+            [dvergr.resource.lifecycle :as lifecycle]
             [dvergr.room.registry :as registry]
             [dvergr.rooms.forks :as forks]
             [dvergr.room.store :as room-store]
@@ -299,8 +300,8 @@
         (is (same-receipt? consume-a consume-b)
             "consume retry does not acquire a new timestamp")
         (is (= :duplicate (:status consume-b))))
-      (let [close! #(do (resource/close-wallet! room run-id)
-                        (resource/await-closed! room run-id 10000))
+      (let [close! #(do (lifecycle/close-wallet! room run-id)
+                        (lifecycle/await-closed! room run-id 10000))
             close-a (close!)
             close-b (close!)]
         (is (= :sealed (:state close-a) (:state close-b))
@@ -1540,8 +1541,8 @@
       (testing "a child returning while the subtree is read changes nothing"
         (with-redefs [run/runs (fn [& args]
                                  (when (compare-and-set! returned? false true)
-                                   (resource/close-wallet! room c)
-                                   (resource/await-closed! room c 10000))
+                                   (lifecycle/close-wallet! room c)
+                                   (lifecycle/await-closed! room c 10000))
                                  (apply runs args))]
           (is (= {} (budget/spend-by-role room r))))
         (is @returned?))
@@ -1564,8 +1565,8 @@
       (resource/allocate-run! room r nil (md 100M))
       (resource/allocate-run! room c r (md 80M))
       (resource/consume! room c {:id (random-uuid) :resources (md 5M)})
-      (resource/close-wallet! room c)
-      (is (= :sealed (:state (resource/await-closed! room c 10000))))
+      (lifecycle/close-wallet! room c)
+      (is (= :sealed (:state (lifecycle/await-closed! room c 10000))))
       (is (= (md 5M) (budget/spend-of room c)) "it returned 75 and consumed 5")
       (is (= {} (budget/spend-of room r)))
       (is (= {:judge (md 5M)} (budget/spend-by-role room r)))

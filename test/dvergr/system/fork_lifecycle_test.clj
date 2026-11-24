@@ -9,6 +9,7 @@
             [dvergr.chat.schema :as chat-schema]
             [dvergr.discourse :as d]
             [dvergr.resource :as resource]
+            [dvergr.resource.lifecycle :as lifecycle]
             [dvergr.room.registry :as registry]
             [dvergr.room.store :as room-store]
             [dvergr.room.store.datahike :as datahike-store]
@@ -67,7 +68,7 @@
    the fork's world completed (design v4 §5)."
   [room fork]
   (is (contains? #{:sealed :absent}
-                 (:state (resource/await-closed! room (forks/wallet-id (:id (d/fork-handle fork))) 10000)))))
+                 (:state (lifecycle/await-closed! room (forks/wallet-id (:id (d/fork-handle fork))) 10000)))))
 
 (defn- write-kb! [fork text]
   (dh/transact (:conn (systems/system (:ctx fork) "room-kb-ledger")) [{:datum/text text}]))
@@ -196,8 +197,8 @@
       (is (= 6M (room-usd room)))
       ;; the crash: nothing of the fork is left in the process; the next
       ;; boot's ledger recovery seals its wallet
-      (resource/reset-process-state!)
-      (resource/ensure-ledger-recovered! room)
+      (lifecycle/reset-process-state!)
+      (lifecycle/ensure-ledger-recovered! room)
       (let [cleaned (forks/cleanup-fork-rows!
                      {:report! (fn [room-id report] (swap! reports conj [room-id report]))
                       :resolve-system (fn [slug sid]
@@ -327,14 +328,14 @@
         (forks/grant! room t (:ctx room) tw {usd 2M})
         (sdb/write-fork-row! t {:status :discarded})
         (is (= 4M (room-usd room)))
-        (resource/reset-process-state!)
-        (resource/ensure-ledger-recovered! room)
+        (lifecycle/reset-process-state!)
+        (lifecycle/ensure-ledger-recovered! room)
         (is (= 10M (room-usd room)) "all three wallets returned")
-        (is (every? #(some? (resource/wallet-seal room (forks/wallet-id %))) [p c t]))
+        (is (every? #(some? (lifecycle/wallet-seal room (forks/wallet-id %))) [p c t]))
         (let [cleaned (forks/cleanup-fork-rows! {})]
           (is (= #{p c} (set (filter #{p c t} cleaned)))))
         (is (= :discarded (:status (sdb/fork-row t))) "the terminal row stays as it was")
-        (is (some? (resource/wallet-seal room (forks/wallet-id t)))))
+        (is (some? (lifecycle/wallet-seal room (forks/wallet-id t)))))
       (finally
         (doseq [w @worlds] (v2/release-world! w))
         (close-ledger! ledger)))))

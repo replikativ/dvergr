@@ -15,6 +15,7 @@
             [dvergr.model.chat :as chat]
             [dvergr.model.providers :as providers]
             [dvergr.resource :as resource]
+            [dvergr.resource.lifecycle :as lifecycle]
             [dvergr.room.registry :as registry]
             [dvergr.room.store.memory :as memory]
             [org.replikativ.spindel.v2.core :as v2]
@@ -138,8 +139,8 @@
       (finally
         ;; the child Job releases its lease after it published its result
         (run/await-family! control parent)
-        (resource/close-wallet! control parent)
-        (resource/await-closed! control parent 10000)
+        (lifecycle/close-wallet! control parent)
+        (lifecycle/await-closed! control parent 10000)
         (run/finish! parent :completed)
         (#'fixtures/close-resource-test-room! clean clean-conn)
         (#'fixtures/close-resource-test-room! control conn)))))

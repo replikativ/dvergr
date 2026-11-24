@@ -7,6 +7,7 @@
             [dvergr.chat.schema :as schema]
             [dvergr.discourse :as d]
             [dvergr.resource :as resource]
+            [dvergr.resource.dispatch :as dispatch]
             [dvergr.room.store :as store]
             [dvergr.room.store.datahike :as datahike-store]
             [dvergr.system.forks :as forks]
@@ -80,12 +81,12 @@
         (binding [v2/*world* (:ctx (:work @run-world))
                   resource/*model-scope* (resource/model-scope room id)
                   resource/*spend-wallet* (resource/spending (resource/spend-wallet room id) [:reservation-test])
-                  resource/*dispatch-bound* 30M
-                  resource/*dispatches* (atom [])]
-          (resource/reserve-dispatch!)
+                  dispatch/*dispatch-bound* 30M
+                  dispatch/*dispatches* (atom [])]
+          (dispatch/reserve-dispatch!)
           (is (= {resource/microdollars 30M} (budget/spend-of room id)))
-          (resource/dispatch-status! 200)
-          (resource/settle-dispatches! 7M)
+          (dispatch/dispatch-status! 200)
+          (dispatch/settle-dispatches! 7M)
           (is (= {resource/microdollars 7M} (budget/spend-of room id))
               "the settlement consumed the answer's cost; its consumers do not charge it again")
           (resource/charge-spend! 2M)

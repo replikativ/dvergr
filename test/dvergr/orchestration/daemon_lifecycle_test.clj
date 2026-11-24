@@ -3,7 +3,7 @@
   (:require [clojure.test :refer [deftest is testing use-fixtures]]
             [dvergr.agent.run :as agent-run]
             [dvergr.orchestration.daemon :as daemon]
-            [dvergr.resource :as resource]
+            [dvergr.resource.lifecycle :as lifecycle]
             [dvergr.room.store :as rstore]
             [dvergr.rooms :as droom]
             [dvergr.substrate.home-lock :as home-lock]
@@ -154,9 +154,9 @@
         (finally (daemon/stop! d))))
     (is (not (home-lock/held?)) "the stop releases it")
     (let [events (atom [])
-          ensure resource/ensure-ledger-recovered!
+          ensure lifecycle/ensure-ledger-recovered!
           admit agent-run/open-room-admission!]
-      (with-redefs [resource/ensure-ledger-recovered! (fn [room]
+      (with-redefs [lifecycle/ensure-ledger-recovered! (fn [room]
                                                        (ensure room)
                                                        ;; its first completion (later calls find it done)
                                                        (swap! events #(cond-> %
