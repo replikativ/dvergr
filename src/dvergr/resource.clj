@@ -519,17 +519,21 @@
 
 (defn charge-usage!
   "Record one model call's provider `usage` under `model` in the bound
-   `spending` and charge what it cost at the registry's price
-   (`dvergr.agent.spend/of-usage`) to its payer: for model calls made outside
-   a chat context (a protocol's driver or reference candidate, a judge).
-   A chat context's turns are charged by `chat.context/account-usage!`. An
-   answer its settlement paid (`settled?`, the response's `:usage-settled`)
-   is recorded, not charged again."
+   `spending` and charge what it cost to its payer: for model calls made
+   outside a chat context (a protocol's driver or reference candidate, a
+   judge). A chat context's turns are charged by
+   `chat.context/account-usage!`. Its price is the answer's own (`priced`,
+   the response's `:priced`), else the registry's now
+   (`dvergr.model.pricing/priced-usage`), and the record keeps it, so its
+   report does not price it again. An answer its settlement paid
+   (`settled?`, the response's `:usage-settled`) is recorded, not charged
+   again."
   ([model usage] (charge-usage! model usage nil))
-  ([model usage {:keys [settled?]}]
+  ([model usage {:keys [settled? priced]}]
    (when (map? usage)
-     (when-let [{:keys [calls]} *spend-wallet*]
-       (swap! calls conj {:model model :usage usage}))
-     ;; charged where no scope is bound too: in a world with its own wallet
-     (when-not settled?
-       (charge-spend! (:microdollars ((requiring-resolve 'dvergr.agent.spend/of-usage) model usage) 0))))))
+     (let [priced (or priced ((requiring-resolve 'dvergr.model.pricing/priced-usage) model usage))]
+       (when-let [{:keys [calls]} *spend-wallet*]
+         (swap! calls conj {:model model :usage usage :priced priced}))
+       ;; charged where no scope is bound too: in a world with its own wallet
+       (when-not settled?
+         (charge-spend! (or (:microdollars priced) 0)))))))

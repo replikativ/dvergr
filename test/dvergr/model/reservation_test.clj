@@ -13,8 +13,10 @@
             [dvergr.model.gateway :as gateway]
             [dvergr.model.provider :as provider]
             [dvergr.model.registry :as registry]
-            [dvergr.agent.spend]
-            [dvergr.chat.accounting]
+            [dvergr.agent.spend :as spend]
+            [dvergr.catalog.room :as catalog-room]
+            [dvergr.chat.accounting :as acct]
+            [dvergr.model.pricing :as pricing]
             [dvergr.model.api.anthropic]
             [dvergr.resource :as resource]
             [dvergr.resource.dispatch :as dispatch]
@@ -729,3 +731,46 @@
                        @conn chat-id))
               "what is persisted, and restored after a restart, is the band's cost"))
         (finally (dh/release conn))))))
+
+(deftest a-judged-answer-is-priced-once-from-its-response-to-its-report
+  ;; an ungoverned judge whose answer reports its final usage: the response
+  ;; carries its one price; the judge charges it and the report folds it,
+  ;; whatever the rates are by then
+  (with-funded-run
+    1M 10000000M
+    (fn [room run-id]
+      (let [sse (str "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"yes\"}}]}\n\n"
+                     "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+                     "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":10}}\n\n"
+                     "data: [DONE]\n\n")
+            model "gpt-5.6-luna"
+            priced-usage pricing/priced-usage
+            pricings (atom 0)
+            judging (resource/spending (resource/spend-wallet room run-id) [:observe run-id])
+            before (left room run-id)]
+        (with-redefs-fn {#'dvergr.model.providers/get-provider!
+                         (constantly (openai/create {:api-key "test" :base-url "https://model.test"}))
+                         #'dvergr.model.providers/ensure-initialized! (constantly nil)
+                         #'pricing/priced-usage (fn [& args] (swap! pricings inc) (apply priced-usage args))}
+          (fn []
+            (binding [gateway/*request-fn* (fn [_] {:status 200 :body (ByteArrayInputStream. (.getBytes sse "UTF-8"))})
+                      resource/*model-scope* nil
+                      resource/*spend-wallet* judging]
+              (is (= "yes" ((#'catalog-room/model-judge model) "Is it?"))))
+            (let [[{:keys [priced]} :as calls] @(:calls judging)
+                  md (:microdollars priced)]
+              (is (= 1 (count calls)))
+              (is (pos? md))
+              (is (= 1 @pricings) "priced once, where the answer came back")
+              (is (= (bigdec md) (- before (left room run-id))) "the judge charged that price")
+              (testing "the rates change before the report"
+                (with-redefs-fn {#'registry/long-context-pricing (constantly nil)
+                                 #'acct/get-model-pricing (constantly {:input 1000 :output 1000})}
+                  #(is (= md (:microdollars (spend/of-calls calls))) "the report keeps the answer's price")))
+              (is (= 1 @pricings) "nothing priced it again"))))))))
+
+(deftest reported-tokens-count-cache-writes-once
+  ;; the bill takes the larger of the two names of one count; so does the report
+  (let [usage {:input-tokens 1000 :output-tokens 10 :cache-creation-tokens 300 :cache-write-tokens 300}]
+    (is (= {:input 1000 :output 10 :cache-write 300} (:tokens (spend/of-usage "gpt-5.6-luna" usage))))
+    (is (= 300 (get-in (spend/of-roles {:driver "gpt-5.6-luna"} {:driver usage}) [:tokens :cache-write])))))

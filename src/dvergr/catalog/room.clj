@@ -411,7 +411,8 @@
            {:model model :max-tokens 200})]
       (if error
         (throw (ex-info (str "The judge failed: " error) {:type ::judge-failed}))
-        (do (resource/charge-usage! (:model answer) usage {:settled? (:usage-settled answer)})
+        (do (resource/charge-usage! (:model answer) usage {:settled? (:usage-settled answer)
+                                                           :priced (:priced answer)})
             (let [t (str/trim (str text))] (subs t 0 (min (count t) 500))))))))
 
 (defn evaluator
