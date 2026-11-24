@@ -160,11 +160,13 @@ seals and the refund edges (`refund-to`; a reservation's is its payer).
   nothing, charges draw on no hold. `return-all` is gone (a close replaces it, §6).
 - Leases change only with a committed step: a committed reservation takes a dispatch lease on its
   payer, a committed settlement releases it. A caller releases only its owner or funding lease; a
-  child lease ends with the child's seal. New liability goes only to an open payer with a refund
-  edge (not a Room root); a debit also while closing. A plain ledger credit into a closable wallet
-  needs its funding lease. The last lease of a closing wallet makes it sealing.
-- `fund` writes a refund edge with a new account, once: the wallet is not yet an account, in no
-  edge, and not its own destination, which must be open and unsealed (§4 rule 3).
+  child lease ends with the child's seal. New liability goes only to an open payer in custody
+  (not a Room root); a debit also while closing, and on a stopping ledger. A plain ledger credit
+  into a closable wallet needs its funding lease, unless it replays a committed one. The last
+  lease of a closing wallet makes it sealing.
+- `fund` writes a refund edge once: the wallet is in no edge (its account may exist already: a
+  wallet opened before its allocation) and not its own destination, which must be an existing
+  wallet, a root or in custody, open and unsealed (§4 rule 3; finding 5).
 - A seal is one transaction once the wallet is sealing, has no lease, its children are sealed and
   its destination is not: each positive member reservation is consumed, the wallet returns its
   positive part, every member then reads zero and the seal is written. A refused transaction
@@ -176,9 +178,11 @@ seals and the refund edges (`refund-to`; a reservation's is its payer).
   recovery then seals the wallet, forfeiting its reservations' remainder.
 - The ledger's lifecycle (ledger-lifecycle-owner.md): stopped -> recovering (a boot admitting a
   Room root) -> open -> stopping -> stopped; a crash goes to stopped. A step is taken only when
-  enabled (`tgt-enabled`, a premise of `TgtReach.step`): a stopped ledger only boots, recovery
-  runs only while recovering, and a custody request waits while recovering (OPEN-2). A stopping
-  ledger refuses new custody (`led-refused-stopping`) and continues releases, closes and seals.
+  enabled (`tgt-enabled`, a premise of `TgtReach.step`): a stopped ledger only boots (plain
+  ledger writes excepted, such as a Room's installation before its admission), recovery runs only
+  while recovering, and a custody request waits while recovering (OPEN-2). Another Room admitted
+  on an open ledger adds its root. A stopping ledger refuses new custody other than debits
+  (`led-refused-stopping`) and continues releases, closes and seals.
 - Custody is a per-wallet set, separate from refund edges: `fund` installs it, a crash or a
   stop clears it. A lease, reservation, admission or debit needs custody or a Room root; on an
   open ledger an unsealed wallet that has neither is refused (`led-refused-custody`, 7a).
@@ -220,8 +224,13 @@ Known limits (review G4–G8 and others), with no proof:
   are not proved.
 - A record's dispatch lease is on its money payer only; v4 leases each distinct payer wallet of
   the record (an admission paid elsewhere).
-- G7 (no target oracle) is addressed by the target oracle below; it covers the fix once its
-  recordings exist (`oracle/post-fix`, pending the fix's module split).
+- G7 (no target oracle) is covered: the 33 post-fix recordings replay through the target (the
+  oracle, below).
+- A historical wallet closed through a close request (not recovery) refunds, in the code, to the
+  root of the Room that requested its close; the model knows only recovery's admitting root.
+  After the recovery barrier no unsealed historical wallet remains, so the path is not reached;
+  no recording has a historical wallet (recovery's destination was checked against the code:
+  `recovery-plan` sends one to the admitting Room's root, as the model's `tgt-dest`).
 - A replayed `allocate-run!` resumes custody without a funding call (`resume-wallet!`); the
   model's `fund` refuses an existing account, so that path diverges.
 - Recovery is per wallet: which wallets recovery selects (its skip set, and the ancestors of a
@@ -249,7 +258,7 @@ Fixtures live in two directories:
 | Directory | Recorded on | Replays against |
 |---|---|---|
 | `oracle/pre-fix/` (33) | dvergr before the ledger fix (637a052a / 0732027e); history, kept as recorded, including the findings `hold-strand` and `late-release` | the baseline model |
-| `oracle/post-fix/` (none yet) | `fix/ledger-hold-and-return`; waits for the fix's module split | the target model, and the baseline with the fix's own lease events skipped |
+| `oracle/post-fix/` (33) | `fix/ledger-hold-and-return` at f5369eb0 (harness head f1076db4; each fixture's `:recorded-on`) | the target model, and the baseline with the fix's own lease events skipped |
 
 `oracle.clj` is one replay engine parameterised by the model step (`baseline`: `sys-step`;
 `target`: `tgt-step`, whose `base` command wraps the baseline step). The target also replays the
@@ -258,11 +267,23 @@ fix's own events: custody (`open-wallet!` as `fund`), leases around a caller's c
 the process's lease table and wallet phases with the model's; for a seal, the outcome, the
 transfers of the seal's transaction against the model's legs, that they are only consumes into
 the sink and the return to the refund destination (`led-legs-ok`), and that destination; for a
-new account, its refund edge. The 8 pre-fix fixtures without caller-layer events replay through
-the target too.
+new account, its refund edge (where the model has one: wallets opened through the store directly,
+outside custody, carry edges the target does not track). A recording on the fix carries its
+ledger's admission (`:ledger` events: boot, recovery, open, drain, stop), so the target starts
+stopped and each step must be enabled (`tgt-enabled`); a capped debit's zero outcome is checked
+against the ledger marker the charge wrote. The 8 pre-fix fixtures without caller-layer events
+replay through the target too (admitted and open from the start).
 
-Planned post-fix recordings (the fix checks must end with every wallet sealed and nothing
-stranded):
+`the-fix-check` replays the five fix checks through the target and requires, in its final state,
+every closable wallet sealed and nothing in it or its reservations, each by its path: hold-strand
+consumes its cost with no hold account; late-release's seal waits on the dispatch lease until the
+settlement; nested seals the child first, refunding to the parent; refused-for-good keeps the
+lease until the crash, then recovery forfeits and seals; zero-remainder seals with nothing to
+return. `refused-allocations-release-their-funding`: a definitively refused allocation is
+attempted once and releases its funding lease (f5369eb0), and no post-fix fixture ends holding a
+funding lease. The pre-fix fixtures still show both bugs (`stage0b-cases-recorded`).
+
+Post-fix recordings (mapping from the pre-fix ones):
 
 | Pre-fix | On the fix |
 |---|---|
@@ -272,6 +293,14 @@ stranded):
 | hold-strand, late-release, zero-remainder | rewritten as `-fixed`: the Run (fork) closes; the seal returns what is left; late-release's seal waits on the dispatch lease |
 | rt-draw-every-hold, rt-replayed-charge | retired: their subject, the pooled hold's draw, is gone (C1) |
 | none | new: `nested-fixed` (a parent seals after its child refunded), `refused-for-good-fixed` (the lease is kept until a restart; recovery forfeits the reservation and seals) |
+
+The recorder (test-only redefinitions, as for Stage 0b) logs the fix's own layer from
+`dvergr.resource.lifecycle` (`open-wallet!`, `acquire-lease!`/`release-lease!` for scope, debit
+and admission leases, `close-wallet!`/`request-close!`/`close-gen!`, `attempt-seal!` and
+`drop-gen!`, `admit!`/`recovered!`/`drain!`), `dvergr.resource.seal` (`seal!`, `recover!`,
+recovery's batched seals) and the test support's `restart!`, each with the lease table right
+after it, all under one lock; a seal is logged before its waiters wake. Dispatch accounting is
+hooked in `dvergr.resource.dispatch`. The store wrapper delegates the fix's markers (`-mark!`).
 
 `oracle_test` replays each fixture through
 the compiled `led-step` and compares, per event, the outcome class, that Kontor's status agreed
@@ -304,7 +333,9 @@ tests that call Kontor on a connection) are reconstructed from their transaction
 become trace-local Nats (an actor through the entity Kontor resolves it to); amounts stay exact
 decimals; dates stay epoch milliseconds.
 
-`gen/dvergr/formal/ledger/scenarios.clj` regenerated the pre-fix fixtures (33): 19 dvergr tests
+`gen/dvergr/formal/ledger/scenarios.clj` now records the post-fix fixtures (17 dvergr tests on the
+fix and 13 written scenarios: 33 fixtures, fork-budgets in four ledgers). Its earlier version
+recorded the pre-fix fixtures (33): 19 dvergr tests
 (`ledger_test.clj:81`; `reservation_test.clj:93`, `:118`, `:140`, `:176`, `:201`, `:248`,
 `:267`, `:365`, `:391`, `:402`, `:502`, `:514`; `fork_lifecycle_test.clj:68`, `:97` as a transfer
 prefix in four ledgers, `:202`; `authority_test.clj:234`, `:280`; `budget_test.clj:67`) and 11
@@ -332,7 +363,7 @@ From the dvergr root:
 ```bash
 clojure -Sdeps '{:aliases {:rec {:extra-paths ["formal/gen"]
                                   :main-opts ["-m" "dvergr.formal.ledger.scenarios"]}}}' \
-        -M:test:rec formal/test/dvergr/formal/ledger/oracle
+        -M:test:rec formal/test/dvergr/formal/ledger/oracle/post-fix
 ```
 
 (about a minute and a half). Regenerated fixtures differ from the committed ones in their dates and

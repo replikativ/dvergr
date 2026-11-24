@@ -237,3 +237,20 @@
           s (first (filter #(= :committed (:result %)) (tgt-events fx :seal)))]
       (is s)
       (is (not-any? #(and (= :conn (:via %)) (= (:dtx s) (:dtx %))) (:events fx))))))
+
+(deftest refused-allocations-release-their-funding
+  (testing "neg-allocations (f5369eb0): an allocation Kontor refuses (immutable history) is attempted once
+            and its funding lease is released at once; no replay"
+    (let [evs (vec (:events (post-fixture "neg-allocations")))
+          refused (filter #(and (= :alloc (:op %)) (= :refused-exists (:result %)) (not (:in %))) evs)
+          id (get-in (first refused) [:xfer :id])
+          w (get-in (first refused) [:xfer :dst])
+          attempts (filter #(and (= :alloc (:op %)) (= id (get-in % [:xfer :id]))) evs)
+          i (.indexOf evs (first attempts))]
+      (is (= 1 (count attempts)) "one attempt")
+      (is (= {:op :tgt :cmd :release :w w :kind :funding}
+             (select-keys (get evs (inc i)) [:op :cmd :w :kind])) "its funding lease, released next")))
+  (testing "every post-fix fixture ends with no funding lease held: each funding's outcome is known"
+    (doseq [f (o/fixtures post-dir)
+            :let [last-snap (:leases (last (filter #(= :tgt (:op %)) (:events (o/read-fixture f)))))]]
+      (is (not-any? (fn [[_ _ ls]] (some #(= :funding (first %)) ls)) last-snap) (.getName f)))))
