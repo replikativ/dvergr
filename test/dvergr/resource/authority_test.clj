@@ -268,7 +268,10 @@
             (with-redefs [dvergr.chat.accounting/get-model-pricing (fn [_] {:input 1 :output 2})]
               (binding [resource/*spend-wallet* s]
                 (resource/charge-usage! "m" {:input-tokens 10 :output-tokens 5})))
-            (is (= [{:model "m" :usage {:input-tokens 10 :output-tokens 5}}] @(:calls s)))
+            (is (= [{:model "m" :usage {:input-tokens 10 :output-tokens 5}}]
+                   (mapv #(select-keys % [:model :usage]) @(:calls s))))
+            (is (= 20 (get-in (first @(:calls s)) [:priced :microdollars]))
+                "the call carries the one price it was charged at")
             (is (= 705M (left)))))
         (testing "concurrent charges to one wallet take what is left, not fail"
           (let [n (left)

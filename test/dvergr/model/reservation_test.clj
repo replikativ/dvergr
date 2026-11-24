@@ -93,6 +93,8 @@
                   (-allocate-resource-wallet! [_ wallet transfer] (store/-allocate-resource-wallet! st wallet transfer))
                   (-resource-balance [_ account] (store/-resource-balance st account))
                   (-resource-receipt [_ id] (store/-resource-receipt st id))
+                  (-mark! [_ id] (store/-mark! st id))
+                  (-marked? [_ id] (store/-marked? st id))
                   (-transfer-resources! [_ command] (fault #(store/-transfer-resources! st command) command)))]
     ;; Protocol calls compile to interface dispatch; redefining their Vars
     ;; would silently leave the real implementation uninstrumented.

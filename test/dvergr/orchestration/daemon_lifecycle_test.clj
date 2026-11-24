@@ -195,7 +195,10 @@
                   "every ledger recovered before the first Room admitted work")
               (doseq [id ids]
                 (is (< (at :reconciled id) (at :admitted id)) "orphaned Runs failed before the Room admits")))
-            (is (= (set slugs) (set (:recovered @report))))
+            ;; the first start created the global Room (default "boardroom"):
+            ;; it is hydrated with them, so its ledger is recovered too
+            (is (= (conj (set slugs) "boardroom") (set (:recovered @report)))
+                "every hydrated Room's ledger is recovered")
             (is (= :recovers-on-re-admission (get-in @report [:archived "ledgered-archived"]))
                 "the archived Room is reported, not recovered")
             (finally (daemon/stop! d))))))))

@@ -93,6 +93,8 @@
                   (-allocate-resource-wallet! [_ wallet transfer] (room-store/-allocate-resource-wallet! st wallet transfer))
                   (-resource-balance [_ account] (room-store/-resource-balance st account))
                   (-resource-receipt [_ id] (room-store/-resource-receipt st id))
+                  (-mark! [_ id] (room-store/-mark! st id))
+                  (-marked? [_ id] (room-store/-marked? st id))
                   (-transfer-resources! [_ command] (fault #(room-store/-transfer-resources! st command) command)))]
     (with-redefs-fn {(ns-resolve 'dvergr.resource 'resource-store!) (constantly wrapped)} f)))
 

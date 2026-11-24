@@ -325,6 +325,8 @@
                   (-allocate-resource-wallet! [_ wallet transfer] (room-store/-allocate-resource-wallet! st wallet transfer))
                   (-resource-balance [_ account] (room-store/-resource-balance st account))
                   (-resource-receipt [_ id] (room-store/-resource-receipt st id))
+                  (-mark! [_ id] (room-store/-mark! st id))
+                  (-marked? [_ id] (room-store/-marked? st id))
                   (-transfer-resources! [_ command]
                     (if (= :return (:kind command))
                       (throw (IOException. "store unavailable"))
@@ -518,6 +520,8 @@
                                   (room-store/-allocate-resource-wallet! st wallet transfer))))
                           (-resource-balance [_ account] (room-store/-resource-balance st account))
                           (-resource-receipt [_ id] (room-store/-resource-receipt st id))
+                          (-mark! [_ id] (room-store/-mark! st id))
+                          (-marked? [_ id] (room-store/-marked? st id))
                           (-transfer-resources! [_ command] (room-store/-transfer-resources! st command)))]
             (with-redefs-fn {(ns-resolve 'dvergr.resource 'resource-store!) (constantly wrapped)}
               #(is (identical? error (try (resource/allocate-run! room id nil {usd 300M}) nil
@@ -600,6 +604,8 @@
                   (-allocate-resource-wallet! [_ wallet transfer] (room-store/-allocate-resource-wallet! st wallet transfer))
                   (-resource-balance [_ account] (room-store/-resource-balance st account))
                   (-resource-receipt [_ id] (room-store/-resource-receipt st id))
+                  (-mark! [_ id] (room-store/-mark! st id))
+                  (-marked? [_ id] (room-store/-marked? st id))
                   (-transfer-resources! [_ command]
                     (when (and (= :consume (:kind command)) (contains? (:resources command) usd)
                                (compare-and-set! first? true false))
