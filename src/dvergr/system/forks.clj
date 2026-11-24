@@ -172,11 +172,15 @@
 
 (def child-only-cleanup
   "The `:cleanup` policy of a store created in a fork (a data DB, a book):
-   when the fork is discarded, the store is deleted; no grant was ever
-   written for it."
+   when the fork is discarded, or boot cleans up after it, the store is
+   deleted, unless its grant was committed. A merge's settlement hook
+   (`settled!`) registers the adopted store before the fork's row ends, so
+   a crash in between leaves a row whose store a durable room owns now: it
+   stays."
   (fn [{:keys [meta]}]
     (when-let [grant (:grant meta)]
-      ((requiring-resolve 'dvergr.system.rooms/drop-fork-grant!) grant))))
+      (when-not (sdb/scope-registered? (:scope grant))
+        ((requiring-resolve 'dvergr.system.rooms/drop-fork-grant!) grant)))))
 
 (defn settled!
   "The settlement hooks of fork `fork-id` (the layer's `:on-merge` /

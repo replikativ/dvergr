@@ -667,6 +667,11 @@
                   @conn room-id system-id)]
     (when g (transact! conn [[:db/retractEntity g]]) true)))
 
+(defn scope-registered?
+  "Is a system with store locator `scope` registered (a granted store)?"
+  [scope]
+  (some? (d/q '[:find ?e . :in $ ?sc :where [?e :system/scope ?sc]] @(get-conn) scope)))
+
 (defn delete-system-by-scope!
   "Detach the system whose `:system/scope` is `scope` from `room-id` and retract its
    system entity. Used to remove an agent-created room data DB. Returns true if a

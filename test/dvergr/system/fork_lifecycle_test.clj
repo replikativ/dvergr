@@ -218,6 +218,31 @@
         (v2/release-world! scratch)
         (close-ledger! ledger)))))
 
+(deftest boot-cleanup-keeps-a-store-whose-grant-the-merge-committed
+  ;; a crash after the merge's settlement hook committed the grant of an
+  ;; adopted child-only store, before the row ended: the store is the
+  ;; parent room's now, and boot must not delete it; a child-only store
+  ;; whose grant was never committed is still deleted
+  (let [{:keys [room] :as ledger} (ledger-room 1)
+        fork-id (random-uuid)
+        grant (fn [] {:type :data :name "scratch" :scope (str (random-uuid)) :room-id (:id room)})
+        adopted (grant)
+        pending (grant)
+        dropped (atom [])]
+    (try
+      (srooms/commit-fork-grants! [adopted])
+      (sdb/write-fork-row! fork-id {:room :crashed-fork :parent-room (:id room) :origin-slug (:slug room)
+                                    :status :settling :operation :merge
+                                    :locators {"room-data-adopted" {:base nil :child-only true :meta {:grant adopted}}
+                                               "room-data-pending" {:base nil :child-only true :meta {:grant pending}}}
+                                    :done #{"room-data-adopted"}})
+      (with-redefs [srooms/drop-fork-grant! #(swap! dropped conj %)]
+        (is (some #{fork-id} (forks/cleanup-fork-rows! {}))))
+      (is (= [pending] @dropped) "only the store no room was granted is deleted")
+      (is (sdb/scope-registered? (:scope adopted)) "the adopted store stays registered")
+      (is (= :cleaned (:status (sdb/fork-row fork-id))))
+      (finally (close-ledger! ledger)))))
+
 (deftest a-daemon-stop-returns-fork-wallets-and-leaves-forks-to-boot
   ;; F11: a fork and its own fork are abandoned to boot cleanup (the
   ;; outermost first, before any world closes), their runtimes closed and
