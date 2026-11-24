@@ -1414,7 +1414,7 @@
         (run/cancel-family! control-room id)))
     (run/await-family! control-room id)
     (let [cleanup-error (run-cleanups! rc)]
-      (dispatch/reconcile-dispatch-owner! (:dispatch-owner rc))
+      (dispatch/reconcile-dispatch-owner! (:dispatch-owner rc) control-room (resource/run-wallet-id id))
       (close-run-wallet! control-room id allocation-state)
       (let [o @outcome]
         (let [metrics @(:metrics rc)

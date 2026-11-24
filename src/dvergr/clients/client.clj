@@ -83,30 +83,23 @@
 
 (defn stop!
   "Tear down a lite daemon booted by `start!` (no-op when attached to a real
-   one): every registered room is closed (joined), then the control plane.
-   Returns :stopped, or {:status :stuck :rooms …} when rooms missed the close
-   deadline (they stay registered)."
+   one): the daemon's teardown (`daemon/release-rooms!`: every registered
+   room closed, the ledgers of its stores drained, the stores released),
+   then the control plane. Returns :stopped, or {:status :stuck :rooms …}
+   when rooms or ledgers did not stop in time: everything stays, and a
+   later stop resumes."
   []
   (if-let [control @!lite]
-    (let [ledgers ((requiring-resolve 'dvergr.resource.lifecycle/ledgers-of)
-                   ((requiring-resolve 'dvergr.room.registry/list-rooms)))
-          {:keys [stuck]} (d/close-registered-rooms!)
-          ;; as the daemon's stop: the wallets' closes drain, and a live
-          ;; ledger writer keeps the stores and the home
-          {:keys [live-writers]} (when-not (seq stuck)
-                                   ((requiring-resolve 'dvergr.resource.lifecycle/drain-closes!)
-                                    d/default-close-deadline-ms ledgers))
-          stuck (cond-> stuck (seq live-writers) (assoc :ledger-writers live-writers))]
-      ((requiring-resolve 'dvergr.agent.room-context/clear-all!))
-      (try ((requiring-resolve 'dvergr.rooms.messages/clear-all!)) (catch Throwable _))
-      (when-not (seq stuck)
-        ((requiring-resolve 'dvergr.system.rooms/release-room-stores!)))
-      (control/stop! control)
-      (reset! !lite nil)
-      (reset! daemon/current-daemon nil)
-      (when-not (seq stuck)
-        ((requiring-resolve 'dvergr.substrate.home-lock/release!)))
-      (if (seq stuck) {:status :stuck :rooms stuck} :stopped))
+    ;; the daemon's teardown: a stuck one keeps everything a later stop
+    ;; resumes (the rooms, the stores, the control plane, this client)
+    (if-let [stuck (daemon/release-rooms! {})]
+      {:status :stuck :rooms stuck}
+      (do (try ((requiring-resolve 'dvergr.rooms.messages/clear-all!)) (catch Throwable _))
+          (control/stop! control)
+          (reset! !lite nil)
+          (reset! daemon/current-daemon nil)
+          ((requiring-resolve 'dvergr.substrate.home-lock/release!))
+          :stopped))
     :attached-noop))
 
 ;; ============================================================================

@@ -131,8 +131,8 @@
       ;; when it completed already)
       (v2/on-complete child owner-ended)
       (try (sdb/write-fork-row! fork-id {:wallet (assoc wallet :funding :pending)})
-           (catch Throwable t (lifecycle/release-lease! wid funding) (throw t)))
-      (lifecycle/fund! wid funding
+           (catch Throwable t (lifecycle/release-lease! funding) (throw t)))
+      (lifecycle/fund! funding
                       #(do (store/-open-resource-wallet! (ledger-store ledger-room)
                                                          {:id wid :purpose :world :name (str "fork " fork-id)
                                                           :refund-to source-id})
@@ -237,7 +237,7 @@
    sid])` → `[handle meta]` in the room's world, default `room-system`), the
    listed child-only stores deleted; the row becomes `:cleaned`. Its wallet
    is the ledger's: its cold-start recovery sealed it before the Room was
-   admitted (`dvergr.resource/ensure-ledger-recovered!`). A row whose cleanup
+   admitted (`dvergr.resource.recovery/ensure-ledger-recovered!`). A row whose cleanup
    fails stays for the next boot. Returns the cleaned fork ids."
   [{:keys [report! resolve-system] :or {resolve-system room-system}}]
   (reduce

@@ -2,8 +2,13 @@
   "Standalone daemon lifecycle contracts. Never nested inside a live daemon fixture."
   (:require [clojure.test :refer [deftest is testing use-fixtures]]
             [dvergr.agent.run :as agent-run]
+            [dvergr.clients.client :as client]
+            [dvergr.discourse :as d]
             [dvergr.orchestration.daemon :as daemon]
+            [dvergr.resource :as resource]
             [dvergr.resource.lifecycle :as lifecycle]
+            [dvergr.resource.recovery :as recovery]
+            [dvergr.runtime.control :as control]
             [dvergr.room.store :as rstore]
             [dvergr.rooms :as droom]
             [dvergr.substrate.home-lock :as home-lock]
@@ -154,9 +159,9 @@
         (finally (daemon/stop! d))))
     (is (not (home-lock/held?)) "the stop releases it")
     (let [events (atom [])
-          ensure lifecycle/ensure-ledger-recovered!
+          ensure recovery/ensure-ledger-recovered!
           admit agent-run/open-room-admission!]
-      (with-redefs [lifecycle/ensure-ledger-recovered! (fn [room]
+      (with-redefs [recovery/ensure-ledger-recovered! (fn [room]
                                                        (ensure room)
                                                        ;; its first completion (later calls find it done)
                                                        (swap! events #(cond-> %
@@ -177,3 +182,67 @@
               (is (and first-admitted (< last-recovered first-admitted))
                   "every hydrated ledger recovered before any of its Rooms admitted work"))
             (finally (daemon/stop! d))))))))
+
+(defn- live-ledger-writer!
+  "A provisioned Room whose Run wallet is closing under a held `:scope`
+   lease: a live ledger writer of the Room's store."
+  [slug]
+  (droom/create-room! {:slug slug :parent-id false})
+  (let [room (registry/lookup (rstore/slug->room-id slug))
+        run-id (random-uuid)
+        trigger (d/message :test :_runs "live writer" nil {:role :user})]
+    (resource/mint! room {:id (random-uuid) :resources {resource/microdollars 1000M}})
+    (d/post! room trigger)
+    (agent-run/start! room :test trigger nil {:id run-id})
+    (resource/allocate-run! room run-id nil {resource/microdollars 100M})
+    (let [holder (lifecycle/acquire-lease! room run-id :scope :test)]
+      ;; the Run's owner ended; the scope's code still runs
+      (lifecycle/close-wallet! room run-id)
+      (agent-run/finish! run-id :completed)
+      {:room room :wallet run-id :holder holder :ledger (lifecycle/ledger-of room)})))
+
+(deftest a-stop-with-a-live-ledger-writer-keeps-its-stores-until-a-later-stop
+  ;; the drain's ledgers are those of the stores the stop releases, so a
+  ;; second stop (the Room unregistered by the first) still drains them
+  (let [d (daemon/start! {:db-path (tmp-db-path)})
+        {:keys [wallet holder ledger]} (live-ledger-writer! "live-writer")]
+    (try
+      (dotimes [attempt 2]
+        (testing (str "stop " (inc attempt) " while the writer lives")
+          (let [r (daemon/stop! d {:deadline-ms 100})]
+            (is (= :stuck (:status r)))
+            (is (= {:live-writers [wallet]} (get-in r [:rooms :ledgers ledger]))))
+          (is (contains? (droom/released-ledgers) ledger) "its store is kept")
+          (is (contains? (lifecycle/stopping-ledgers) ledger))
+          (is (home-lock/held?) "and the home")
+          (is (identical? d @daemon/current-daemon))))
+      (lifecycle/release-lease! holder)
+      (is (= :stopped (daemon/stop! d {:deadline-ms 5000})) "the writer is done: the stop resumes and ends")
+      (is (empty? (lifecycle/stopping-ledgers)))
+      (is (empty? (droom/released-ledgers)) "its store was released")
+      (is (not (home-lock/held?)))
+      (finally (lifecycle/release-lease! holder)))))
+
+(deftest a-lite-stop-with-a-live-ledger-writer-keeps-the-client-until-a-later-stop
+  (is (= :booted-lite (client/start!)))
+  (let [lite @daemon/current-daemon
+        control (:control lite)
+        {:keys [wallet holder ledger]} (live-ledger-writer! "lite-writer")]
+    (try
+      (dotimes [attempt 2]
+        (testing (str "stop " (inc attempt) " while the writer lives")
+          (let [r (client/stop!)]
+            (is (= :stuck (:status r)))
+            (is (= {:live-writers [wallet]} (get-in r [:rooms :ledgers ledger]))))
+          (is (identical? lite @daemon/current-daemon) "the client stays attached")
+          (is (identical? control (control/current)) "its control plane lives on")
+          (is (contains? (droom/released-ledgers) ledger))))
+      (lifecycle/release-lease! holder)
+      (is (= :stopped (client/stop!)))
+      (is (nil? @daemon/current-daemon))
+      (is (empty? (droom/released-ledgers)))
+      (is (not (home-lock/held?)))
+      (finally
+        (lifecycle/release-lease! holder)
+        (when (identical? lite @daemon/current-daemon)
+          (client/stop!))))))

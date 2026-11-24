@@ -294,7 +294,7 @@
 
 (defn recover-ledgers!
   "Boot, after `srooms/hydrate-rooms!` and before `hydrate-registry!`: the
-   cold-start recovery barrier (`dvergr.resource/ensure-ledger-recovered!`)
+   cold-start recovery barrier (`dvergr.resource.recovery/ensure-ledger-recovered!`)
    of every hydrated Room's ledger, so every one completes before any Room
    admits work again. A Room whose recovery fails is logged here; its
    construction in `hydrate-registry!` tries again and, failing, leaves it
@@ -303,12 +303,21 @@
   (reduce
    (fn [done {:room/keys [slug]}]
      (if-let [store (some-> (sdb/room-by-slug slug) :room/id srooms/room-ctx-for (room-store slug))]
-       (try ((requiring-resolve 'dvergr.resource.lifecycle/ensure-ledger-recovered!)
+       (try ((requiring-resolve 'dvergr.resource.recovery/ensure-ledger-recovered!)
              {:id (rstore/slug->room-id slug) :store store})
             (conj done slug)
             (catch Throwable _ done))
        done))
    [] (sdb/all-rooms)))
+
+(defn released-ledgers
+  "The ledgers of the Room stores `srooms/release-room-stores!` releases:
+   each held Room context's own messages store. What a shutdown drains
+   (`dvergr.orchestration.daemon/release-rooms!`)."
+  []
+  (into #{}
+        (keep (fn [[id ctx]] (some-> (srooms/room-msgs-conn ctx id) datahike-store/make rstore/-ledger-id)))
+        (srooms/room-contexts)))
 
 (defn hydrate-registry!
   "For each room in the system-db registry (RF5 S4), build a discourse.Room

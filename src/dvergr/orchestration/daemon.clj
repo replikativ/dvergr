@@ -1096,12 +1096,15 @@
           (tel/log! {:id :daemon/started :data {:agent-count (count (:agents config))}} "Daemon started")
           daemon-final)))))
 
-(defn- close-rooms-or-stuck!
-  "Close every registered Room (spec L7). When all closed: drop the room
-   contexts, release the room stores and return nil. When some are stuck:
-   keep everything a later stop needs to resume their joins (the room
-   contexts, the stores, the discourse root and the control world) and
-   return the stuck map."
+(defn release-rooms!
+  "The teardown of a daemon's stop and of the lite client's (spec L7): close
+   every registered Room, then drain the ledgers of the Room stores this
+   process holds (`rooms/released-ledgers`, with those an earlier stuck stop
+   left stopping) and release those stores. Returns nil once released.
+   Otherwise everything a later call needs to resume stays (the room
+   contexts, the stores, the discourse root and the control world) and it
+   returns what is stuck: the Rooms that missed the deadline, or
+   `{:ledgers {ledger why}}` (`lifecycle/drain!`)."
   [opts]
   ;; F11: fork runtimes close, their wallets return and their settlement
   ;; records are left to boot cleanup (F6a), before their parents close
@@ -1109,26 +1112,24 @@
     (when (seq not-abandoned)
       (tel/log! {:level :warn :id :daemon/forks-not-abandoned :data {:forks not-abandoned}}
                 "The layer cannot abandon forks at stop: their parents' end discards them")))
-  (let [;; the ledgers of the stores this stop releases: its Rooms'
-        ledgers (lifecycle/ledgers-of (rreg/list-rooms))
-        {:keys [stuck]} (d/close-registered-rooms! (select-keys opts [:deadline-ms]))]
+  (let [{:keys [stuck]} (d/close-registered-rooms! (select-keys opts [:deadline-ms]))]
     (if (seq stuck)
       (do (tel/log! {:level :warn :id :daemon/rooms-stuck :data {:rooms stuck}}
                     "Rooms did not stop in time: they stay registered and reachable; stop again to resume")
           stuck)
       (do (room-context/clear-all!)
-          ;; the wallets' closes drain (to the deadline); a ledger writer
-          ;; still live keeps its stores (and the home), as a stuck Room
-          ;; does; otherwise no close worker or funding resolver is left to
-          ;; touch a released store, and an unsealed wallet is boot's to close
-          (let [{:keys [live-writers]} (lifecycle/drain-closes!
-                                        (:deadline-ms opts d/default-close-deadline-ms) ledgers)]
-            (if (seq live-writers)
-              (do (tel/log! {:level :warn :id :daemon/ledger-writers-live :data {:wallets live-writers}}
-                            "Wallets still have live writers: the stores stay; stop again to resume")
-                  {:ledger-writers live-writers})
-              (do (srooms/release-room-stores!)
-                  nil)))))))
+          ;; the wallets' closes drain (to the deadline) on the ledgers of
+          ;; the stores released here; a ledger with a live writer, or a
+          ;; thread that did not exit, keeps its stores (and the home), as a
+          ;; stuck Room does; otherwise no close worker or resolver is left
+          ;; to touch a released store, and what is unsealed is boot's
+          (if-let [stuck (lifecycle/drain! (into (lifecycle/stopping-ledgers) (rooms/released-ledgers))
+                                           (:deadline-ms opts d/default-close-deadline-ms))]
+            (do (tel/log! {:level :warn :id :daemon/ledgers-stopping :data {:ledgers stuck}}
+                          "Ledgers did not stop: their stores stay; stop again to resume")
+                {:ledgers stuck})
+            (do (srooms/release-room-stores!)
+                nil))))))
 
 (defn- stop-ingress!
   [daemon]
@@ -1177,7 +1178,7 @@
    (tel/log! {:id :daemon/stopping} "Stopping daemon")
    (when-not (= :stuck @(:status daemon))
      (stop-ingress! daemon))
-   (if-let [stuck (close-rooms-or-stuck! opts)]
+   (if-let [stuck (release-rooms! opts)]
      (do (reset! (:status daemon) :stuck)
          {:status :stuck :rooms stuck})
      (do (rreg/set-discourse-root! nil)
@@ -1202,7 +1203,7 @@
    (stop-gc-loop!)
    (srooms/enable-storage-gc! false)
    (try (mail/stop-sync!) (catch Throwable _ nil))
-   (if-let [stuck (close-rooms-or-stuck! opts)]
+   (if-let [stuck (release-rooms! opts)]
      {:status :stuck :rooms stuck}
      (do (rreg/set-discourse-root! nil)
          (reset! starting-room nil)

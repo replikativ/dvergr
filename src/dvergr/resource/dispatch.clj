@@ -6,7 +6,8 @@
             [dvergr.resource :as resource]
             [dvergr.resource.lifecycle :as lifecycle]
             [dvergr.room.store :as store]
-            [kontor.resource.identity :as kontor])
+            [kontor.resource.identity :as kontor]
+            [taoensso.telemere :as tel])
   (:import [java.nio.charset StandardCharsets]
            [java.util UUID]))
 
@@ -166,19 +167,19 @@
    pays it (`payers`): a wallet that is closing refuses it before any effect.
    The record keeps its leases until it settles (`settle-record!`)."
   [record payers]
-  (let [leases (reduce (fn [acquired w]
-                         (let [h (try (lifecycle/acquire-lease! w :dispatch (:id record))
+  (let [leases (reduce (fn [acquired {:keys [room wallet]}]
+                         (let [h (try (lifecycle/acquire-lease! room wallet :dispatch (:id record))
                                       (catch Throwable t
-                                        (doseq [[w h] acquired] (lifecycle/release-lease! w h))
+                                        (run! lifecycle/release-lease! acquired)
                                         (throw t)))]
-                           (cond-> acquired h (conj [w h]))))
-                       [] (distinct (keep :wallet payers)))
+                           (cond-> acquired h (conj h))))
+                       [] (vals (into {} (map (juxt :wallet identity)) (filter :wallet payers))))
         record (assoc record :leases leases)]
     (try
       (append-dispatch! record)
       record
       (catch Throwable t
-        (doseq [[w h] leases] (lifecycle/release-lease! w h))
+        (run! lifecycle/release-lease! leases)
         (throw t)))))
 
 (defn- refuse-root-payer!
@@ -304,7 +305,7 @@
                                 {:type ::dispatch-accounting-failed :dispatch id :phase :excess} error)))))))
       (update-dispatch! id assoc :settled? true)
       ;; settled: its wallets may close
-      (doseq [[w h] (:leases r)] (lifecycle/release-lease! w h)))))
+      (run! lifecycle/release-lease! (:leases r)))))
 
 (defn dispatch-status!
   "Record refusal evidence before its fallible refund. A lost refund ACK must
@@ -435,32 +436,61 @@
                                                           :settle-command-state :release-command-state
                                                           :forfeit-command-state :excess-state :settled?]) @dispatches)}) calls)})))
 
-(defn reconcile-dispatch-owner!
-  "After the executor's physical join, close admission and retain the original
-   owner until all submitted reservation/admission commands acknowledge.
-   Active conveyed calls are not classified as exited. This native finalizer
-   retries exact ledger commands only, never HTTP or consumer usage charging."
+(defn- reconcile-exited!
+  "One pass over `owner`'s calls that exited: each settles
+   (`settle-dispatches!`) or is held again with its error. True when no
+   call is left."
   [owner]
-  (when owner
-    (locking owner (swap! owner assoc :sealed? true))
-    (loop []
-      (doseq [id (keys (:calls @owner))]
-        (when-let [call (locking owner
-                          (let [current (get-in @owner [:calls id])]
-                            (when (= :exited (:phase current))
-                              (swap! owner assoc-in [:calls id :phase] :reconciling)
-                              current)))]
-          (let [ds (:dispatches call)]
-            (binding [*dispatches* ds]
-              (try
-                (settle-dispatches! nil)
-                (complete-dispatch-call! owner id ds)
-                (catch Throwable error (hold-dispatch-call! owner id ds error)))))))
-      (when (seq (:calls @owner))
-        ;; Cleanup is externally supervised, like a wallet's close. A store
-        ;; failure or interrupt cannot silently abandon its owned obligations.
-        (try (Thread/sleep 25) (catch InterruptedException _))
-        (recur)))))
+  (doseq [id (keys (:calls @owner))]
+    (when-let [call (locking owner
+                      (let [current (get-in @owner [:calls id])]
+                        (when (= :exited (:phase current))
+                          (swap! owner assoc-in [:calls id :phase] :reconciling)
+                          current)))]
+      (let [ds (:dispatches call)]
+        (binding [*dispatches* ds]
+          (try
+            (settle-dispatches! nil)
+            (complete-dispatch-call! owner id ds)
+            (catch Throwable error (hold-dispatch-call! owner id ds error)))))))
+  (empty? (:calls @owner)))
+
+(defn reconcile-dispatch-owner!
+  "After the executor's physical join: close admission and settle the
+   submitted commands of every call that exited, retried with backoff
+   (`lifecycle/backoff-ms`, logged every 20) until the Run finish's
+   deadline (`lifecycle/*close-await-ms*`). Active conveyed calls are not
+   classified as exited. What is left then (a permanently refused
+   settlement keeps its record and its dispatch lease) goes to the
+   resolver of `wallet` (the Run's) on `room`'s ledger, which keeps
+   replaying it; a shutdown stops it and boot recovery forfeits the
+   reservation's remainder. Exact ledger commands only, never HTTP or
+   consumer usage charging. Returns `:complete` or `:pending`."
+  [owner room wallet]
+  (if-not owner
+    :complete
+    (let [until (+ (System/currentTimeMillis) lifecycle/*close-await-ms*)]
+      (locking owner (swap! owner assoc :sealed? true))
+      (loop [n 1]
+        (cond
+          (reconcile-exited! owner) :complete
+
+          (>= (System/currentTimeMillis) until)
+          (let [handed? (some-> (lifecycle/ledger-of room)
+                                (lifecycle/start-resolver! wallet {:attempt! #(reconcile-exited! owner)
+                                                                   :describe #(dispatch-accounting-state owner)}))]
+            (tel/log! {:level :warn :id ::settlement-unresolved
+                       :data {:wallet wallet :resolver? (boolean handed?) :owes (dispatch-accounting-state owner)}}
+                      "A dispatch settlement is unresolved at its owner's end: it is replayed, and boot forfeits what a stop leaves")
+            :pending)
+
+          :else
+          (do (when (zero? (mod n 20))
+                (tel/log! {:level :warn :id ::settlement-retrying
+                           :data {:wallet wallet :attempts n :owes (dispatch-accounting-state owner)}}
+                          "A dispatch settlement keeps failing; it is retried"))
+              (try (Thread/sleep (long (lifecycle/backoff-ms n))) (catch InterruptedException _ nil))
+              (recur (inc n))))))))
 
 (defn admit-model-dispatch!
   "Spend one admission immediately before native model egress. No read/check/
@@ -480,7 +510,7 @@
                    :resources {resource/model-dispatches 1M}}
           record (current-dispatch)]
       (refuse-root-payer! payer)
-      (if (and record (some #(= (:wallet payer) (first %)) (:leases record)))
+      (if (and record (some #(= (:wallet payer) (:wallet %)) (:leases record)))
         ;; the record's lease on this payer covers the admission
         (do (update-dispatch! (:id record) assoc :admission-command command :admission-payer payer)
             (submit-dispatch-command! (:id record) :admission-command payer))

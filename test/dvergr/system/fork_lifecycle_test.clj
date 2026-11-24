@@ -10,6 +10,8 @@
             [dvergr.discourse :as d]
             [dvergr.resource :as resource]
             [dvergr.resource.lifecycle :as lifecycle]
+            [dvergr.resource.lifecycle-support :as support]
+            [dvergr.resource.recovery :as recovery]
             [dvergr.room.registry :as registry]
             [dvergr.room.store :as room-store]
             [dvergr.room.store.datahike :as datahike-store]
@@ -197,8 +199,8 @@
       (is (= 6M (room-usd room)))
       ;; the crash: nothing of the fork is left in the process; the next
       ;; boot's ledger recovery seals its wallet
-      (lifecycle/reset-process-state!)
-      (lifecycle/ensure-ledger-recovered! room)
+      (support/restart!)
+      (recovery/ensure-ledger-recovered! room)
       (let [cleaned (forks/cleanup-fork-rows!
                      {:report! (fn [room-id report] (swap! reports conj [room-id report]))
                       :resolve-system (fn [slug sid]
@@ -328,8 +330,8 @@
         (forks/grant! room t (:ctx room) tw {usd 2M})
         (sdb/write-fork-row! t {:status :discarded})
         (is (= 4M (room-usd room)))
-        (lifecycle/reset-process-state!)
-        (lifecycle/ensure-ledger-recovered! room)
+        (support/restart!)
+        (recovery/ensure-ledger-recovered! room)
         (is (= 10M (room-usd room)) "all three wallets returned")
         (is (every? #(some? (lifecycle/wallet-seal room (forks/wallet-id %))) [p c t]))
         (let [cleaned (forks/cleanup-fork-rows! {})]

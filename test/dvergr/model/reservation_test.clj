@@ -167,8 +167,8 @@
               (is (= :pending (:reservation-reconciliation (dispatch/dispatch-accounting-state owner))))
               (is (= [:exited] (mapv :phase (:calls (dispatch/dispatch-accounting-state owner)))))
               (reset! fail? false)
-              (let [a (future (dispatch/reconcile-dispatch-owner! owner) :done)
-                    b (future (dispatch/reconcile-dispatch-owner! owner) :done)]
+              (let [a (future (dispatch/reconcile-dispatch-owner! owner room run-id) :done)
+                    b (future (dispatch/reconcile-dispatch-owner! owner room run-id) :done)]
                 (is (= :done (deref a 5000 :timeout)))
                 (is (= :done (deref b 5000 :timeout))))
               (is (= :complete (:reservation-reconciliation (dispatch/dispatch-accounting-state owner))))
@@ -197,7 +197,7 @@
               (is (zero? @entered))
               (is (= :pending (:reservation-reconciliation (dispatch/dispatch-accounting-state owner))))
               (reset! fail? false)
-              (dispatch/reconcile-dispatch-owner! owner)
+              (dispatch/reconcile-dispatch-owner! owner room run-id)
               (is (= :complete (:reservation-reconciliation (dispatch/dispatch-accounting-state owner))))
               (is (= {resource/microdollars 1000M} (resource/run-balance room run-id)))
               (is (zero? @entered)))))))))
@@ -225,7 +225,7 @@
                 (is (false? (@#'chat/retryable-error? error))))
               (is @closed?)
               (reset! fail? false)
-              (dispatch/reconcile-dispatch-owner! owner)
+              (dispatch/reconcile-dispatch-owner! owner room run-id)
               (is (= 10000M (left room run-id))))))))))
 
 (deftest active-call-is-not-physical-return-and-sealed-scope-cannot-admit
@@ -237,7 +237,7 @@
         finalizer (atom nil)]
     (try
       (is (= true (deref entered 5000 :timeout)))
-      (reset! finalizer (future (dispatch/reconcile-dispatch-owner! owner) :returned))
+      (reset! finalizer (future (dispatch/reconcile-dispatch-owner! owner nil nil) :returned))
       (loop [remaining 100]
         (when (and (pos? remaining) (not (:sealed? @owner)))
           (Thread/sleep 5) (recur (dec remaining))))
@@ -286,7 +286,7 @@
               (is (= :pending (:reservation-reconciliation (dispatch/dispatch-accounting-state owner))))
               (is (= :submitted (-> (dispatch/dispatch-accounting-state owner) :calls first :dispatches first :release-command-state)))
               (reset! fail? false)
-              (dispatch/reconcile-dispatch-owner! owner)
+              (dispatch/reconcile-dispatch-owner! owner room run-id)
               (is (= 8800M (left room run-id)))
               (is (= :complete (:reservation-reconciliation (dispatch/dispatch-accounting-state owner)))))))))))
 
@@ -311,7 +311,7 @@
               (is @closed?)
               (is (= :pending (:reservation-reconciliation (dispatch/dispatch-accounting-state owner))))
               (reset! fail? false)
-              (dispatch/reconcile-dispatch-owner! owner)
+              (dispatch/reconcile-dispatch-owner! owner room run-id)
               (is (= 5000M (left room run-id)))
               (is (= :complete (:reservation-reconciliation (dispatch/dispatch-accounting-state owner)))))))))))
 
@@ -326,7 +326,7 @@
                                 (catch Exception _ :failed)))))
         (is (= true (deref entered 5000 :timeout)))
         (is (= [:active] (mapv :phase (:calls (dispatch/dispatch-accounting-state owner)))))
-        (reset! finalizer (future (dispatch/reconcile-dispatch-owner! owner) :done))
+        (reset! finalizer (future (dispatch/reconcile-dispatch-owner! owner nil nil) :done))
         (is (= :waiting (deref @finalizer 20 :waiting)))
         (deliver release true)
         (is (= :failed (deref @worker 5000 :timeout)))
@@ -359,7 +359,7 @@
                 (is (= 1 (count (:calls state)))))
               (deliver release true)
               (is (= 200 (:status (deref @child 5000 nil))))
-              (dispatch/reconcile-dispatch-owner! owner)
+              (dispatch/reconcile-dispatch-owner! owner nil nil)
               (is (= :complete (:reservation-reconciliation (dispatch/dispatch-accounting-state owner)))))
             (finally (deliver start true) (deliver release true)
                      (when @child (deref @child 5000 nil)))))))))

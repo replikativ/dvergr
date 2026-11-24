@@ -392,7 +392,7 @@
   ;; anything of the Room starts or admits work: a failure throws, and the
   ;; Room is not built (the next attempt recovers again)
   (when store
-    ((requiring-resolve 'dvergr.resource.lifecycle/ensure-ledger-recovered!) {:id id :store store}))
+    ((requiring-resolve 'dvergr.resource.recovery/ensure-ledger-recovered!) {:id id :store store}))
   (let [slug  (or slug (name id))
         title (or title slug)
         ;; Durability-first (durable-cursor bus): the bus persists each
@@ -1781,7 +1781,7 @@
           ;; children before their parents
           (sort-by #(- (count (str (:slug %)))) forks))]
      ;; the closes are only asked for here: the daemon's drain
-     ;; (`dvergr.resource/drain-closes!`) waits for all of them at once
+     ;; (`dvergr.resource.lifecycle/drain!`) waits for all of them at once
      (dissoc result ::closing))))
 
 (defn- post-event! [event]

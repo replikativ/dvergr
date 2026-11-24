@@ -178,7 +178,7 @@
               (is (= :closing (lifecycle/closure-state (forks/wallet-id fork-id))))
               (is (= {:state :pending} (lifecycle/await-closed! room (forks/wallet-id fork-id) 50))))
             (reset! fail? false)
-            (dispatch/reconcile-dispatch-owner! owner)))
+            (dispatch/reconcile-dispatch-owner! owner room (forks/wallet-id fork-id))))
         ;; the release of its last lease hands the wallet to its ledger's
         ;; close worker (design v4 §5): the seal is asynchronous
         (is (= :sealed (:state (lifecycle/await-closed! room (forks/wallet-id fork-id) 10000))))

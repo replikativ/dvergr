@@ -169,7 +169,8 @@
     "The identity of the ledger this store holds (one close worker each).")
   (-recover-ledger! [this opts]
     "The cold-start recovery of this ledger (`dvergr.resource.seal/recover!`,
-     opts `:skip? :default-root :log-plan!`): its plan's summary."))
+     opts `:default-root :log-plan!`), under its recovery fence: its plan's
+     summary."))
 
 (defprotocol PResourceReadView
   "Optional immutable, eager resource-ledger snapshot for attribution.

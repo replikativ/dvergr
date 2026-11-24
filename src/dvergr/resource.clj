@@ -126,21 +126,19 @@
 (defn lease-command!
   "Lease `kind` on `payer`'s wallet around `submit!`, one exact ledger
    command `id` (`fund!` releases it once its outcome is known). A command
-   with a receipt replays without a lease (it moves nothing new). A wallet
-   without custody here takes no lease: the Room root, or one already
-   sealed, which refuses it (`::wallet-sealed`, logged)."
+   with a receipt replays without a lease (it moves nothing new). The Room
+   root takes no lease; a sealed wallet refuses it (`::wallet-sealed`,
+   logged)."
   [kind {:keys [room wallet]} id submit!]
   (if (and id (store/-resource-receipt (resource-store! room) id))
     (submit!)
-    (let [handle (try (lifecycle/acquire-lease! wallet kind id)
+    (let [handle (try (lifecycle/acquire-lease! room wallet kind id)
                       (catch clojure.lang.ExceptionInfo e
                         (if (= ::lifecycle/wallet-sealed (:type (ex-data e)))
                           (throw (sealed-refusal kind wallet id))
                           (throw e))))]
-      (when (and (nil? handle) (not (root? room wallet)) (lifecycle/wallet-seal room wallet))
-        (throw (sealed-refusal kind wallet id)))
       (if handle
-        (lifecycle/fund! wallet handle submit!)
+        (lifecycle/fund! handle submit!)
         (submit!)))))
 
 (defn allocate-run!
@@ -175,12 +173,12 @@
                       allocate! #(store/-allocate-resource-wallet! resource-store wallet-spec transfer)]
                   (if (store/-resource-receipt resource-store (:id transfer))
                     ;; replay first: a committed command takes no funding
-                    ;; lease, but its wallet is fenced as any other
+                    ;; lease; its wallet is in custody here, or sealed
                     (let [receipt (allocate!)]
-                      (lifecycle/resume-wallet! room (run-wallet-id run-id) parent-wallet)
+                      (lifecycle/resume-wallet! room (run-wallet-id run-id))
                       receipt)
                     (let [{:keys [funding]} (lifecycle/open-wallet! room (run-wallet-id run-id) parent-wallet)]
-                      (lifecycle/fund! (run-wallet-id run-id) funding allocate!))))})))
+                      (lifecycle/fund! funding allocate!))))})))
 
 (defn consume!
   "Consume resources from one Run into the global sink. A stable UUID `:id` is
@@ -366,9 +364,9 @@
   [spending f]
   (binding [*spend-wallet* spending]
     (let [;; a payer that cannot pay at all refuses the charges themselves
-          {:keys [wallet]} (try (monetary-payer) (catch clojure.lang.ExceptionInfo _ nil))
-          handle (when wallet (lifecycle/acquire-lease! wallet :scope (:scope spending)))]
-      (try (f) (finally (lifecycle/release-lease! wallet handle))))))
+          {:keys [room wallet]} (try (monetary-payer) (catch clojure.lang.ExceptionInfo _ nil))
+          handle (when wallet (lifecycle/acquire-lease! room wallet :scope (:scope spending)))]
+      (try (f) (finally (lifecycle/release-lease! handle))))))
 
 (defmacro with-spend-scope
   "`call-with-spend-scope` over `body`: a host charge scope (an Attempt's
