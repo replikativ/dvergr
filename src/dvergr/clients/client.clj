@@ -74,12 +74,13 @@
    current-daemon so every `c/*` fn drives it. Idempotent. Returns :attached |
    :booted-lite."
   [& _]
-  (if @daemon/current-daemon
-    :attached
-    (let [control (control/create!)]
-      (reset! !lite control)
-      (reset! daemon/current-daemon {:control control :status (atom :running) :config {}})
-      :booted-lite)))
+  (locking daemon/lifecycle-lock
+    (if @daemon/current-daemon
+      :attached
+      (let [control (control/create!)]
+        (reset! !lite control)
+        (reset! daemon/current-daemon {:control control :status (atom :running) :config {}})
+        :booted-lite))))
 
 (defn stop!
   "Tear down a lite daemon booted by `start!` (no-op when attached to a real
@@ -89,18 +90,19 @@
    when rooms or ledgers did not stop in time: everything stays, and a
    later stop resumes."
   []
-  (if-let [control @!lite]
-    ;; the daemon's teardown: a stuck one keeps everything a later stop
-    ;; resumes (the rooms, the stores, the control plane, this client)
-    (if-let [stuck (daemon/release-rooms! {})]
-      {:status :stuck :rooms stuck}
-      (do (try ((requiring-resolve 'dvergr.rooms.messages/clear-all!)) (catch Throwable _))
-          (control/stop! control)
-          (reset! !lite nil)
-          (reset! daemon/current-daemon nil)
-          ((requiring-resolve 'dvergr.substrate.home-lock/release!))
-          :stopped))
-    :attached-noop))
+  (locking daemon/lifecycle-lock
+    (if-let [control @!lite]
+      ;; the daemon's teardown: a stuck one keeps everything a later stop
+      ;; resumes (the rooms, the stores, the control plane, this client)
+      (if-let [stuck (daemon/release-rooms! {})]
+        {:status :stuck :rooms stuck}
+        (do (try ((requiring-resolve 'dvergr.rooms.messages/clear-all!)) (catch Throwable _))
+            (control/stop! control)
+            (reset! !lite nil)
+            (daemon/release-home!)
+            (reset! daemon/current-daemon nil)
+            :stopped))
+      :attached-noop)))
 
 ;; ============================================================================
 ;; Rooms — the handle

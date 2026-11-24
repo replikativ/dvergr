@@ -740,7 +740,22 @@
                                   ". The fork was cleaned up.")
                              nil {:dvergr/fork-interrupted report}))))
 
+(def lifecycle-lock
+  "The process monitor that serializes a daemon's start and stop (and the
+   lite client's): a stop's release of the home and a start's claim of it
+   never interleave."
+  (Object.))
+
+(declare boot!)
+
 (defn start!
+  "Start the daemon with the given configuration (`boot!`), serialized with
+   every start and stop of this process (`lifecycle-lock`). Returns the
+   Daemon record."
+  [config]
+  (locking lifecycle-lock (boot! config)))
+
+(defn- boot!
   "Start the daemon with the given configuration.
 
    Config map:
@@ -1160,6 +1175,14 @@
     (channels/disconnect! (:id tg-ch)))
   nil)
 
+(defn release-home!
+  "Give up the home after its stores were released: the system DB's cached
+   connection first (the next `sdb/get-conn` claims the home again), then
+   the home's lock, so no writable connection of this process outlives it."
+  []
+  (sdb/reset-conn!)
+  (home-lock/release!))
+
 (defn stop!
   "Orderly shutdown of the daemon (spec L7).
 
@@ -1175,20 +1198,22 @@
    `d/default-close-deadline-ms`)."
   ([daemon] (stop! daemon {}))
   ([daemon opts]
-   (tel/log! {:id :daemon/stopping} "Stopping daemon")
-   (when-not (= :stuck @(:status daemon))
-     (stop-ingress! daemon))
-   (if-let [stuck (release-rooms! opts)]
-     (do (reset! (:status daemon) :stuck)
-         {:status :stuck :rooms stuck})
-     (do (rreg/set-discourse-root! nil)
-         (control/stop! (:control daemon))
-         (reset! (:status daemon) :stopped)
-         (reset! current-daemon nil)
-         ;; the home is free for a later start (also in this process)
-         (home-lock/release!)
-         (tel/log! {:id :daemon/stopped} "Daemon stopped")
-         :stopped))))
+   (locking lifecycle-lock
+     (tel/log! {:id :daemon/stopping} "Stopping daemon")
+     (when-not (= :stuck @(:status daemon))
+       (stop-ingress! daemon))
+     (if-let [stuck (release-rooms! opts)]
+       (do (reset! (:status daemon) :stuck)
+           {:status :stuck :rooms stuck})
+       (do (rreg/set-discourse-root! nil)
+           (control/stop! (:control daemon))
+           (reset! (:status daemon) :stopped)
+           ;; the home is free for a later start (also in this process)
+           ;; before this daemon stops being the current one
+           (release-home!)
+           (reset! current-daemon nil)
+           (tel/log! {:id :daemon/stopped} "Daemon stopped")
+           :stopped)))))
 
 (defn abort-start!
   "Undo what a `start!` that threw had begun, with no daemon to `stop!`: the
@@ -1200,17 +1225,18 @@
    `abort-start!` resumes their joins. Opts: `:deadline-ms` as for `stop!`."
   ([] (abort-start! {}))
   ([opts]
-   (stop-gc-loop!)
-   (srooms/enable-storage-gc! false)
-   (try (mail/stop-sync!) (catch Throwable _ nil))
-   (if-let [stuck (release-rooms! opts)]
-     {:status :stuck :rooms stuck}
-     (do (rreg/set-discourse-root! nil)
-         (reset! starting-room nil)
-         (control/stop! (control/current))
-         (reset! current-daemon nil)
-         (home-lock/release!)
-         :aborted))))
+   (locking lifecycle-lock
+     (stop-gc-loop!)
+     (srooms/enable-storage-gc! false)
+     (try (mail/stop-sync!) (catch Throwable _ nil))
+     (if-let [stuck (release-rooms! opts)]
+       {:status :stuck :rooms stuck}
+       (do (rreg/set-discourse-root! nil)
+           (reset! starting-room nil)
+           (control/stop! (control/current))
+           (release-home!)
+           (reset! current-daemon nil)
+           :aborted)))))
 
 ;; ============================================================================
 ;; Inspection

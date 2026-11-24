@@ -186,9 +186,10 @@
 
 (defn reset-conn!
   "Drop the cached system-DB connection so the next `get-conn` reconnects at the
-   *current* `paths/system-db-dir`. For tests that re-root
-   `dvergr.substrate.paths` to an isolated temp dir (call after
-   `paths/set-home!`), so they neither read nor pollute the real `.dvergr`.
+   *current* `paths/system-db-dir`, and claims the home's lock again. A stop
+   calls it before it releases the home (`daemon/release-home!`); tests that
+   re-root `dvergr.substrate.paths` to an isolated temp dir call it after
+   `paths/set-home!`, so they neither read nor pollute the real `.dvergr`.
 
    Releases the connection: Datahike caches connections by store id, so an
    unreleased one would be handed out again for the same id, also after the

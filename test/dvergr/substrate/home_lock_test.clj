@@ -2,6 +2,8 @@
   "One writer per home: the first writable open takes the home's exclusive
    lock, and a second claimant is refused with the holder's pid."
   (:require [clojure.test :refer [deftest is testing]]
+            [dvergr.orchestration.daemon :as daemon]
+            [dvergr.substrate.datahike :as sdh]
             [dvergr.substrate.home-lock :as home-lock]
             [dvergr.substrate.paths :as paths]
             [dvergr.system.db :as sdb])
@@ -56,3 +58,36 @@
         (is (home-lock/held?) "taking it again is idempotent")
         (home-lock/release!)
         (is (not (home-lock/held?)))))))
+
+(deftest a-released-home-keeps-no-writer-and-a-second-claimant-takes-it
+  ;; the stop's release: the system DB's cached connection goes before the
+  ;; lock, so this process cannot write the home once another claims it
+  (with-home
+    (fn [home]
+      (sdb/get-conn)
+      (is (home-lock/held?))
+      (daemon/release-home!)
+      (is (not (home-lock/held?)))
+      (let [[ch lk] (other-holder! (.getCanonicalPath (java.io.File. home)) 4242)]
+        (try
+          (is (some? lk) "a second claimant takes the home")
+          (is (= ::home-lock/home-locked
+                 (:type (ex-data (try (sdb/register-system! {:type :kb :scope (str (random-uuid))
+                                                             :owner-id (random-uuid)})
+                                      nil
+                                      (catch clojure.lang.ExceptionInfo e e)))))
+              "a system DB write of the old holder is refused: it has no cached writer left")
+          (finally (.release lk) (.close ch)))))))
+
+(deftest a-store-is-created-only-under-the-home-lock
+  (with-home
+    (fn [home]
+      (.mkdirs (java.io.File. home))
+      (let [[ch lk] (other-holder! (.getCanonicalPath (java.io.File. home)) 4242)
+            path (str home "/stores/created-" (random-uuid))
+            cfg {:store {:backend :file :path path :id (random-uuid)} :schema-flexibility :write}]
+        (try
+          (is (= ::home-lock/home-locked
+                 (:type (ex-data (try (sdh/connect! cfg) nil (catch clojure.lang.ExceptionInfo e e))))))
+          (is (not (.exists (java.io.File. path))) "nothing was created")
+          (finally (.release lk) (.close ch)))))))
