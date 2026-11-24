@@ -9,9 +9,9 @@
     resource facts (new commodities, new wallets, transfer receipts) and environment facts
     (new chats and Runs, a Run turning terminal) are read from that report's own `db-after`,
     with every resource account's balance and a `read-view` agreement flag.
-  - Caller side: the store protocol `PResourceStore`. The three accessors through which dvergr
-    reaches it (`dvergr.resource/resource-store!`, `dvergr.system.forks/ledger-store`,
-    `dvergr.resource.authority/store!`) return a delegating wrapper, as
+  - Caller side: the store protocol `PResourceStore`. The two accessors through which dvergr
+    reaches it (`dvergr.resource/resource-store!`, `dvergr.system.forks/ledger-store`) return a
+    delegating wrapper, as
     test/dvergr/model/reservation_test.clj's `with-transfer-fault` does. Per call it logs the
     route (which accessor reached the store), the intent, the actor's entity and the instant at
     entry, and the outcome class at exit. That test's own wrapper is pointed at this
@@ -165,6 +165,10 @@
   (when (some? (:actor x))
     (or (actor/resolve-actor db (:actor x)) [:unresolved-actor (pr-str (:actor x))])))
 
+(def ^:dynamic *in-sys*
+  "The dispatch-accounting event (`sys-call!`) a store call happens inside, or nil."
+  nil)
+
 (defn- call! [st route op intent f]
   (let [n (swap! call-seq inc)
         db @(:conn st)
@@ -173,7 +177,8 @@
         pre (snapshot db)
         actor (some->> (:xfer intent) (actor-eid db))]
     (emit! (cond-> {:ev :call :n n :op op :route route :store sk :intent intent :called called}
-             actor (assoc :actor-eid actor)))
+             actor (assoc :actor-eid actor)
+             *in-sys* (assoc :in *in-sys*)))
     (try
       (let [r (f)]
         (emit! {:ev :ret :n n :status (if (map? r) (:status r) :ok)
@@ -226,6 +231,172 @@
             (swap! by-route assoc route w)
             w)))))
 
+;; ---------------------------------------------------------------------------
+;; Dispatch accounting (Stage 0b): the caller layer beside the ledger
+;;
+;; Test-only redefinitions of dvergr.resource's private dispatch functions (and of the two
+;; return functions) log what the caller layer does: a call registers, a record is published
+;; (its reserve frozen), an admission or a settlement plan is frozen, a frozen command is
+;; submitted (and how its call returned), a record settles, a call exits, an owner is sealed, a
+;; charge draws and debits, a wallet's return runs. Store calls made inside one carry its number
+;; (`:in`), so the oracle replays the event, not its store calls, and checks them against it.
+
+(def ^:private sys-seq (atom 0))
+(def ^:dynamic *charge-ctx* "What the charge on this thread saw (payer, debit id, hold read)." nil)
+(def ^:private sys-seen (atom #{}))
+
+(defn- sys-store [room] (try (store-key @(:conn (:store room))) (catch Throwable _ nil)))
+
+(defn- sys-emit! [sk m]
+  (let [n (swap! sys-seq inc)] (emit! (merge {:ev :sys :n n :store sk} m)) n))
+
+(defn- sys-fill! [n m]
+  (swap! log (fn [l] (mapv #(if (and (= :sys (:ev %)) (= n (:n %))) (merge % m) %) l))))
+
+(defn- sys-call!
+  "Run `f` as dispatch-accounting event `m`; its store calls carry its number."
+  [sk m f]
+  (let [n (sys-emit! sk m)]
+    (try (let [r (binding [*in-sys* n] (f))] (sys-fill! n {:threw nil}) r)
+         (catch Throwable e
+           (sys-fill! n {:threw (classify (or (ex-cause e) e))
+                         :reached (boolean (some #(and (= :call (:ev %)) (= n (:in %))) @log))})
+           (throw e)))))
+
+(defn- rs [sym] (ns-resolve 'dvergr.resource sym))
+(defn- dispatches [] (some-> (rs '*dispatches*) deref (as-> a (when a @a))))
+(defn- disp-record [id] (some #(when (= id (:id %)) %) (dispatches)))
+(defn- owner-key [] (or (:dispatch-owner @(rs '*model-scope*)) @(rs '*dispatches*)))
+(defn- call-key [] (or @(rs '*dispatch-call*) @(rs '*dispatches*)))
+
+(def ^:private slot-of {:reserve-command :reserve :admission-command :admission
+                        :hold-command :hold :release-command :release :forfeit-command :forfeit})
+
+(defn- once! [k] (when-not (@sys-seen k) (swap! sys-seen conj k) true))
+
+(defn- ensure-call! [sk]
+  (let [o (owner-key) c (call-key)]
+    (when (once! [:call o c]) (sys-emit! sk {:op :call :owner o :call c}))
+    (swap! sys-seen conj [:owner-store o sk])
+    [o c]))
+
+(defn- ensure-reserve! [sk id payer cmds]
+  (when (once! [:reserve id])
+    (let [[o c] (ensure-call! sk)]
+      (sys-emit! sk {:op :reserve :disp id :owner o :call c :payer (:wallet payer)
+                     :resv (:wallet (disp-record id)) :cmds cmds}))))
+
+(defn- ensure-plan! [sk id payer]
+  (when (once! [:plan id])
+    (let [r (disp-record id)]
+      (sys-emit! sk {:op :plan :disp id :hold ((rs 'hold-wallet-id) (:wallet payer))
+                     :pends (vec (for [k [:hold-command :release-command :forfeit-command] :when (get r k)]
+                                   [(slot-of k) (get r k)]))}))))
+
+(defn- sys-redefs []
+  (let [append @(rs 'append-dispatch!) submit @(rs 'submit-dispatch-command!) settle @(rs 'settle-record!)
+        complete @(rs 'complete-dispatch-call!) hold-call @(rs 'hold-dispatch-call!)
+        reconcile @(rs 'reconcile-dispatch-owner!) world-charge @(rs 'world-charge) draw @(rs 'draw-held!)
+        charge @(rs 'charge-spend!) reconcile-return @(rs 'reconcile-return!)
+        fork-return-var (requiring-resolve 'dvergr.system.forks/return!) fork-return @fork-return-var]
+    {(rs 'append-dispatch!)
+     (fn [record]
+       (let [r (append record)]
+         (when-let [payer (:payer record)]
+           (ensure-reserve! (sys-store (:room payer)) (:id record) payer
+                            (if-let [x (:reserve-command record)] [[:reserve x]] [])))
+         r))
+     (rs 'submit-dispatch-command!)
+     (fn [id key payer]
+       (let [r (disp-record id) command (get r key)
+             st (get r (keyword (str (name key) "-state")))]
+         (if (or (nil? command) (#{:acknowledged :refused} st))
+           (submit id key payer)
+           (let [sk (sys-store (:room payer))]
+             (when (= key :admission-command)
+               (ensure-reserve! sk id (or (:payer r) payer) [])
+               (when (once! [:admit id]) (sys-emit! sk {:op :admit :disp id :xfer command})))
+             (when (#{:hold-command :release-command :forfeit-command} key) (ensure-plan! sk id (:payer r)))
+             (sys-call! sk {:op :submit :disp id :slot (slot-of key)} #(submit id key payer))))))
+     (rs 'settle-record!)
+     (fn [id]
+       (let [res (settle id) r (disp-record id)]
+         (when (and (:settled? r) (:payer r) (@sys-seen [:reserve id]))
+           (let [sk (sys-store (:room (:payer r)))]
+             (ensure-plan! sk id (:payer r))
+             (when (once! [:settle id]) (sys-emit! sk {:op :settle :disp id}))))
+         res))
+     (rs 'complete-dispatch-call!)
+     (fn [owner id ds]
+       (let [res (complete owner id ds)]
+         (when (and owner (@sys-seen [:call owner id]))
+           (when-let [p (some :payer @ds)] (sys-emit! (sys-store (:room p)) {:op :exit :owner owner :call id})))
+         res))
+     (rs 'hold-dispatch-call!)
+     (fn [owner id ds error]
+       (let [res (hold-call owner id ds error)]
+         (when (and owner (@sys-seen [:call owner id]))
+           (when-let [p (some :payer @ds)] (sys-emit! (sys-store (:room p)) {:op :exit :owner owner :call id})))
+         res))
+     (rs 'reconcile-dispatch-owner!)
+     (fn [owner]
+       (when owner
+         (doseq [k @sys-seen :when (and (vector? k) (= :owner-store (first k)) (= owner (second k)))]
+           (when (once! [:seal owner (nth k 2)]) (sys-emit! (nth k 2) {:op :seal :owner owner}))))
+       (reconcile owner))
+     (rs 'world-charge)
+     (fn [] (let [r (world-charge)] (some-> *charge-ctx* (reset! r)) r))
+     (rs 'draw-held!)
+     (fn [{:keys [room wallet] :as payer} id cost]
+       (let [hold ((rs 'hold-wallet-id) wallet)
+             has (get (try ((rs 'balance) room (kontor/account-ref hold)) (catch Throwable _ {}))
+                      @(rs 'microdollars) 0M)]
+         (some-> *charge-ctx* (swap! assoc :has has))
+         (draw payer id cost)))
+     (rs 'charge-spend!)
+     (fn [cost]
+       (if-not (pos? cost)
+         (charge cost)
+         (let [n (sys-emit! nil {:op :charge :cost (bigdec cost)})
+               charge-ctx (atom nil)]
+           (try
+             (let [r (binding [*in-sys* n *charge-ctx* charge-ctx] (charge cost))
+                   {:keys [payer id has]} @charge-ctx]
+               (sys-fill! n (if payer
+                              {:store (sys-store (:room payer)) :w (:wallet payer)
+                               :hold ((rs 'hold-wallet-id) (:wallet payer)) :id id
+                               :did ((rs 'stable-id) [:dvergr/held id]) :has (or has 0M) :gaveup false}
+                              {:noop true}))
+               r)
+             (catch Throwable e
+               (let [{:keys [payer id has]} @charge-ctx]
+                 (sys-fill! n (if payer
+                                {:store (sys-store (:room payer)) :w (:wallet payer)
+                                 :hold ((rs 'hold-wallet-id) (:wallet payer)) :id id
+                                 :did ((rs 'stable-id) [:dvergr/held id]) :has (or has 0M) :gaveup true
+                                 :threw (classify e)}
+                                {:noop true})))
+               (throw e))))))
+     (rs 'reconcile-return!)
+     (fn [room run-id parent-run allocation-state]
+       (sys-call! (sys-store room)
+                  {:op :return-all :w run-id
+                   :to (if parent-run ((rs 'run-wallet-id) parent-run) ((rs 'room-wallet-id) (:id room)))
+                   :rid ((rs 'return-id) run-id)}
+                  #(reconcile-return room run-id parent-run allocation-state)))
+     fork-return-var
+     (fn [fork-id]
+       (let [row ((requiring-resolve 'dvergr.system.db/fork-row) fork-id)
+             {:keys [account from room-id]} (:wallet row)
+             room (when room-id (or ((requiring-resolve 'dvergr.room.registry/lookup) room-id)
+                                    ((rs 'ledger-room) room-id)))]
+         (if (and account room)
+           (sys-call! (sys-store room)
+                      {:op :return-all :w (second account) :to (second from)
+                       :rid ((requiring-resolve 'dvergr.system.forks/return-transfer-id) fork-id) :fork true}
+                      #(fork-return fork-id))
+           (fork-return fork-id))))}))
+
 (defn- wrap-accessor [[v route]]
   (let [orig @v] [v (fn [& args] (recording (apply orig args) route))]))
 
@@ -233,18 +404,18 @@
   "Run `f` with the recorder installed (plus `extra` redefinitions); returns the raw log."
   [extra f]
   (reset! log [])
+  (reset! sys-seen #{})
   (let [connect d/connect
         fault (some-> (resolve 'dvergr.model.reservation-test/with-transfer-fault))
         redefs (into {#'d/connect (fn [& args] (listen! (apply connect args)))}
                      (map wrap-accessor)
                      [[#'dvergr.resource/resource-store! :resource]
-                      [(requiring-resolve 'dvergr.system.forks/ledger-store) :fork]
-                      [(requiring-resolve 'dvergr.resource.authority/store!) :authority]])
+                      [(requiring-resolve 'dvergr.system.forks/ledger-store) :fork]])
         redefs (cond-> redefs
                  ;; the test's own fault wrapper delegates to `(:store room)`: point it at the recorder
                  fault (assoc fault (let [orig @fault]
                                       (fn [room flt g] (orig (assoc room :store (recording (:store room) :resource)) flt g)))))]
-    (with-redefs-fn (merge redefs extra) f)
+    (with-redefs-fn (merge redefs (sys-redefs) extra) f)
     @log))
 
 (defn run-test-var
@@ -325,6 +496,32 @@
                       :open #{[:account (:id (:wallet intent))]}
                       :unit #{[:unit (:symbol (:unit intent))]}))
         item-key (fn [[tag x]] (case tag :xfer [:xfer (:id x)] :account [:account (:id x)] :unit [:unit (:symbol x)]))
+        pend (fn [[slot x]] [slot (intent-xfer x nil)])
+        sys-event (fn [{:keys [op] :as e}]
+                    (when-not (:noop e)
+                      (merge
+                       {:op :sys :n (:n e) :cmd op}
+                       (case op
+                         :call {:owner (ident [:owner (:owner e)]) :call (ident [:call (:call e)])}
+                         :reserve {:disp (ident [:disp (:disp e)]) :owner (ident [:owner (:owner e)])
+                                   :call (ident [:call (:call e)]) :payer (ident (:payer e)) :resv (ident (:resv e))
+                                   :cmds (mapv pend (:cmds e))}
+                         :admit {:disp (ident [:disp (:disp e)]) :xfer (intent-xfer (:xfer e) nil)}
+                         :plan {:disp (ident [:disp (:disp e)]) :hold (ident (:hold e)) :pends (mapv pend (:pends e))}
+                         :submit {:disp (ident [:disp (:disp e)]) :slot (:slot e)
+                                  :ack (cond (nil? (:threw e)) :yes
+                                               ;; Kontor's insufficient-balance refusal is a definite answer:
+                                               ;; the code marks the slot refused (submit-dispatch-command!)
+                                               (and (:reached e) (= :refused-insufficient (:threw e))) :yes
+                                               (:reached e) :lost
+                                               :else :none)}
+                         :settle {:disp (ident [:disp (:disp e)])}
+                         :exit {:owner (ident [:owner (:owner e)]) :call (ident [:call (:call e)])}
+                         :seal {:owner (ident [:owner (:owner e)])}
+                         :charge {:w (ident (:w e)) :hold (ident (:hold e)) :id (ident (:id e)) :did (ident (:did e))
+                                  :u (sym @(rs 'microdollars))
+                                  :cost (:cost e) :has (:has e) :gaveup (:gaveup e)}
+                         :return-all {:w (ident (:w e)) :to (ident (:to e)) :rid (ident (:rid e)) :fork (boolean (:fork e))}))))
         tx-no (atom -1)
         open-calls (atom {})
         committed (atom #{})
@@ -336,6 +533,7 @@
                            acct (some (fn [[tag x]] (when (= :account tag) x)) (:items commit))
                            unit (some (fn [[tag x]] (when (= :unit tag) x)) (:items commit))]
                        (cond-> {:via :store :route route :op op :result result :called called}
+                         (:in c) (assoc :in (:in c))
                          ;; a call that committed nothing must have left every resource fact as it was
                          (not commit) (assoc :unchanged (boolean (:unchanged r)))
                          (#{:xfer :alloc} op) (assoc :xfer (intent-xfer (:xfer intent) (:actor-eid c)))
@@ -352,6 +550,7 @@
                          (assoc :status-mismatch true))))]
     (doseq [e raw]
       (case (:ev e)
+        :sys (when-let [se (sys-event e)] (swap! out conj se))
         :call (swap! open-calls assoc (:n e) e)
         :tx-error (swap! out conj {:op :recorder-error :error (:error e)})
         :ret (when-let [c (get @open-calls (:n e))]

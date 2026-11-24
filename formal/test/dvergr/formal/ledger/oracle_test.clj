@@ -8,7 +8,7 @@
 
 (deftest fixtures-replay
   (let [fs (o/fixtures dir)]
-    (is (= 16 (count fs)) "every committed fixture is replayed")
+    (is (= 33 (count fs)) "every committed fixture is replayed")
     (doseq [f fs
             :let [fx (o/read-fixture f) r (o/replay fx)]]
       (testing (.getName f)
@@ -96,4 +96,57 @@
   (let [fx (fixture "units")
         i (first-index fx #(and (= :unit (:op %)) (= :store (:via %)) (= :committed (:result %))))]
     (testing "the unit definition the commit left"
-      (is (seq (:diffs (o/replay (update-in fx [:events i :installed :def] inc))))))))
+      (is (seq (:diffs (o/replay (update-in fx [:events i :installed :def] inc)))))))
+  (let [fx (fixture "hold-strand")
+        i (first-index fx #(and (:in %) (= :committed (:result %)) (:rcpt %)))]
+    (testing "a store call inside a dispatch-accounting event: its receipt, status and view"
+      (is (empty? (:diffs (o/replay fx))))
+      (is (seq (:diffs (o/replay (assoc-in fx [:events i :rcpt :kind] :mint)))))
+      (is (seq (:diffs (o/replay (update-in fx [:events i :rcpt :actor] (fnil inc 0))))))
+      (is (seq (:diffs (o/replay (assoc-in fx [:events i :status-mismatch] true)))))
+      (is (seq (:diffs (o/replay (assoc-in fx [:events i :view-ok] false)))))))
+  (let [[fx j] (first (for [f (o/fixtures dir)
+                            :let [fx (o/read-fixture f)
+                                  j (first-index fx #(and (:in %) (not= :committed (:result %)) (true? (:unchanged %))))]
+                            :when j]
+                        [fx j]))]
+    (testing "a store call inside a dispatch-accounting event that committed nothing but changed the store"
+      (is j)
+      (is (seq (:diffs (o/replay (assoc-in fx [:events j :unchanged] false))))))))
+
+;; ---------------------------------------------------------------------------
+;; Stage 0b: the dispatch-accounting fixtures and the two findings
+
+(defn- sys-events [n] (filter #(= :sys (:op %)) (:events (fixture n))))
+
+(defn- final-bal
+  "Each account's balance after the fixture's last commit (the store's own record)."
+  [n]
+  (:bal (last (filter :bal (:events (fixture n))))))
+
+(deftest stage0b-cases-recorded
+  (let [evs (for [f (o/fixtures dir), e (:events (o/read-fixture f)) :when (= :sys (:op e))] e)
+        cmds (set (map :cmd evs))]
+    (testing "every caller-layer step occurs in some fixture"
+      (is (= #{:call :reserve :admit :plan :submit :settle :exit :seal :charge :return-all} cmds)))
+    (testing "a submission acknowledged, lost after the store, and failing before it"
+      (is (= #{:yes :lost :none} (set (keep :ack evs))))))
+  (testing "refused-reserve: Kontor refuses the reservation for insufficient balance, an acknowledged answer"
+    (let [evs (:events (fixture "refused-reserve"))
+          sub (first (filter #(and (= :sys (:op %)) (= :submit (:cmd %))) evs))]
+      (is (= :yes (:ack sub)))
+      (is (some #(and (= (:n sub) (:in %)) (= :refused-insufficient (:result %))) evs))
+      (is (some #(and (= :sys (:op %)) (= :settle (:cmd %))) evs))))
+  (testing "hold-strand: after the Run's return its hold still holds what the charge did not draw"
+    (let [sys (sys-events "hold-strand")
+          hold (:hold (first (filter #(= :plan (:cmd %)) sys)))]
+      (is (some #(= :return-all (:cmd %)) sys))
+      (is (pos? (get-in (final-bal "hold-strand") [hold 0] 0M)))))
+  (testing "late-release: a release lands in the fork wallet after the fork's return ran"
+    (let [evs (:events (fixture "late-release"))
+          ret (first (keep-indexed (fn [i e] (when (and (= :sys (:op e)) (= :return-all (:cmd e))) [i (:w e)])) evs))
+          [i w] ret]
+      (is ret)
+      (is (some #(and (= :committed (:result %)) (= w (get-in % [:xfer :dst])) (= :return (get-in % [:xfer :kind])))
+                (drop (inc i) evs)))
+      (is (pos? (get-in (final-bal "late-release") [w 0] 0M))))))

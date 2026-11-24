@@ -262,6 +262,114 @@
         (xfer! fst (assoc ret :resources {usd 1M}))))))
 
 ;; ---------------------------------------------------------------------------
+;; Stage 0b: dispatch accounting through the real paths (reservation_test's helpers and fixture)
+
+(defn- rt [sym] @(requiring-resolve (symbol "dvergr.model.reservation-test" (name sym))))
+
+(defn- with-registry
+  "reservation_test's :each fixture (the shipped model registry), around `f`."
+  [f]
+  (require 'dvergr.model.reservation-test)
+  ((clojure.test/join-fixtures (:clojure.test/each-fixtures (meta (find-ns 'dvergr.model.reservation-test)))) f))
+
+(defn hold-strand
+  "A Run's dispatch settles as a hold of 1200 (the rest released); a charge draws 500 of it; the
+  Run returns its wallet the way its finish does (`reconcile-return!`). What the charge did not
+  draw stays in the hold wallet: nothing returns it."
+  []
+  (with-registry
+    #((rt 'with-funded-run)
+      2M 1000000M
+      (fn [room run-id]
+        (let [request (rt 'request)
+              request-fn (requiring-resolve 'dvergr.model.gateway/*request-fn*)
+              request! (requiring-resolve 'dvergr.model.gateway/request!)]
+          (with-bindings {request-fn (fn [_] {:status 200})
+                          #'resource/*dispatches* (atom [])
+                          #'resource/*dispatch-bound* 5000M}
+            (request! request)
+            (resource/settle-dispatches! 1200M)
+            (resource/charge-spend! 500M))
+          (resource/reconcile-return! room run-id nil (atom :allocated)))))))
+
+(defn late-release
+  "A funded fork world's model call: its reservation settles as a hold and a release, and the
+  release fails (the store refuses before committing); the call exits, its owner keeps it. The
+  fork is discarded: `forks/return!` returns what the wallet has. Then the owner's
+  `reconcile-dispatch-owner!` retries the release, which lands in the returned fork wallet."
+  []
+  (with-registry
+    (fn []
+      (let [[room conn] ((requiring-resolve 'dvergr.resource.authority-test/ledger-room))
+            request (rt 'request)
+            request-fn (requiring-resolve 'dvergr.model.gateway/*request-fn*)
+            request! (requiring-resolve 'dvergr.model.gateway/request!)
+            fork-room (requiring-resolve 'dvergr.discourse/fork-room)
+            discard (requiring-resolve 'dvergr.discourse/discard)
+            v2-world (requiring-resolve 'org.replikativ.spindel.v2.core/*world*)]
+        (try
+          (resource/install-unit! room {:symbol dispatch :name "Native model dispatch admission" :precision 0})
+          (resource/mint! room {:id (random-uuid) :resources {usd 10000M dispatch 2M}})
+          (let [child (fork-room room {:isolation :ctx :fork-opts {:grant {usd 6000M dispatch 1M}}})
+                owner (resource/make-dispatch-owner)
+                fail? (atom true)]
+            ((rt 'with-transfer-fault)
+             room
+             (fn [commit! command]
+               (if (and @fail? (= :return (:kind command)))
+                 (throw (java.io.IOException. "store unavailable"))
+                 (commit!)))
+             (fn []
+               (with-bindings {v2-world (:ctx child)
+                               #'resource/*model-scope* {:dispatch-owner owner}
+                               #'resource/*dispatch-bound* 5000M
+                               request-fn (constantly {:status 200})}
+                 (attempt #(resource/with-dispatch-accounting
+                             (request! request)
+                             (resource/settle-dispatches! 1200M))))
+               (discard child)
+               (reset! fail? false)
+               (resource/reconcile-dispatch-owner! owner))))
+          (finally
+            (kontor-governance/ungovern! conn)
+            (d/close-room! room)))))))
+
+(defn zero-remainder
+  "A funded fork world spends its whole grant (a charge in the world), then is discarded:
+  `forks/return!` reads nothing and writes nothing, so no receipt shows the return ran (plan w3)."
+  []
+  (let [[room conn] ((requiring-resolve 'dvergr.resource.authority-test/ledger-room))
+        fork-room (requiring-resolve 'dvergr.discourse/fork-room)
+        discard (requiring-resolve 'dvergr.discourse/discard)
+        v2-world (requiring-resolve 'org.replikativ.spindel.v2.core/*world*)]
+    (try
+      (resource/mint! room {:id (random-uuid) :resources {usd 1000M}})
+      (let [child (fork-room room {:isolation :ctx :fork-opts {:grant {usd 300M}}})]
+        (with-bindings {v2-world (:ctx child)} (resource/charge-spend! 300M))
+        (discard child))
+      (finally
+        (kontor-governance/ungovern! conn)
+        (d/close-room! room)))))
+
+(defn refused-reserve
+  "A Run's model call whose bound (5000) exceeds its wallet (1000): Kontor refuses the
+  reservation for insufficient balance, the code marks the slot refused (a definite answer, not a
+  lost acknowledgement), and the record settles with no settlement command submitted."
+  []
+  (with-registry
+    #((rt 'with-funded-run)
+      2M 1000M
+      (fn [_room _run-id]
+        (let [request (rt 'request)
+              request-fn (requiring-resolve 'dvergr.model.gateway/*request-fn*)
+              request! (requiring-resolve 'dvergr.model.gateway/request!)]
+          (with-bindings {request-fn (fn [_] {:status 200})
+                          #'resource/*dispatches* (atom [])
+                          #'resource/*dispatch-bound* 5000M}
+            (attempt (fn [] (request! request)))
+            (attempt (fn [] (resource/settle-dispatches! 0M)))))))))
+
+;; ---------------------------------------------------------------------------
 ;; Generation
 
 (def tests
@@ -279,7 +387,33 @@
    ["fork-budgets" "test/dvergr/system/fork_lifecycle_test.clj:97 budgets-are-conserved-over-fork-merge-discard-and-stop (transfer prefix only)"
     'dvergr.system.fork-lifecycle-test/budgets-are-conserved-over-fork-merge-discard-and-stop]
    ["fork-daemon-stop" "test/dvergr/system/fork_lifecycle_test.clj:202 a-daemon-stop-returns-fork-wallets-and-leaves-forks-to-boot"
-    'dvergr.system.fork-lifecycle-test/a-daemon-stop-returns-fork-wallets-and-leaves-forks-to-boot]])
+    'dvergr.system.fork-lifecycle-test/a-daemon-stop-returns-fork-wallets-and-leaves-forks-to-boot]
+   ["rt-owner-unwind" "test/dvergr/model/reservation_test.clj:140 original-owner-retains-a-call-after-unwind-and-seals-admission"
+    'dvergr.model.reservation-test/original-owner-retains-a-call-after-unwind-and-seals-admission]
+   ["rt-admission-ack-loss" "test/dvergr/model/reservation_test.clj:176 admission-only-ack-loss-retains-identity-without-ever-entering-http"
+    'dvergr.model.reservation-test/admission-only-ack-loss-retains-identity-without-ever-entering-http]
+   ["rt-refusal-refund" "test/dvergr/model/reservation_test.clj:201 refusal-refund-failure-closes-the-untransferred-response"
+    'dvergr.model.reservation-test/refusal-refund-failure-closes-the-untransferred-response]
+   ["rt-nested-calls" "test/dvergr/model/reservation_test.clj:248 nested-model-calls-have-independent-settlement-plans"
+    'dvergr.model.reservation-test/nested-model-calls-have-independent-settlement-plans]
+   ["rt-refused-settlement" "test/dvergr/model/reservation_test.clj:267 a-refused-settlement-command-remains-an-outstanding-obligation"
+    'dvergr.model.reservation-test/a-refused-settlement-command-remains-an-outstanding-obligation]
+   ["rt-answer-hold-draw" "test/dvergr/model/reservation_test.clj:365 the-answer-settles-its-reservation-and-the-charge-draws-on-it"
+    'dvergr.model.reservation-test/the-answer-settles-its-reservation-and-the-charge-draws-on-it]
+   ["rt-ambiguous" "test/dvergr/model/reservation_test.clj:391 an-ambiguous-dispatch-keeps-its-reservation"
+    'dvergr.model.reservation-test/an-ambiguous-dispatch-keeps-its-reservation]
+   ["rt-refused-dispatch" "test/dvergr/model/reservation_test.clj:402 a-refused-dispatch-returns-its-reservation-at-once"
+    'dvergr.model.reservation-test/a-refused-dispatch-returns-its-reservation-at-once]
+   ["rt-draw-every-hold" "test/dvergr/model/reservation_test.clj:502 a-charge-draws-on-every-hold-before-the-wallet"
+    'dvergr.model.reservation-test/a-charge-draws-on-every-hold-before-the-wallet]
+   ["rt-replayed-charge" "test/dvergr/model/reservation_test.clj:514 a-replayed-wallet-charge-does-not-draw-a-later-hold"
+    'dvergr.model.reservation-test/a-replayed-wallet-charge-does-not-draw-a-later-hold]
+   ["at-charge-scope" "test/dvergr/resource/authority_test.clj:234 a-charge-scope-debits-each-charge-once"
+    'dvergr.resource.authority-test/a-charge-scope-debits-each-charge-once]
+   ["at-charge-race" "test/dvergr/resource/authority_test.clj:280 a-charge-takes-what-another-writer-left"
+    'dvergr.resource.authority-test/a-charge-takes-what-another-writer-left]
+   ["bt-reservations-holds" "test/dvergr/agent/budget_test.clj:67 actual-reservations-holds-and-charges-count-once"
+    'dvergr.agent.budget-test/actual-reservations-holds-and-charges-count-once]])
 
 (def written
   [["neg-vectors" "formal/gen scenarios/vectors" vectors]
@@ -288,7 +422,11 @@
    ["neg-allocations" "formal/gen scenarios/allocations" allocations]
    ["units" "formal/gen scenarios/units" units]
    ["actors" "formal/gen scenarios/actors" actors]
-   ["fork-route" "formal/gen scenarios/fork-route" fork-route]])
+   ["fork-route" "formal/gen scenarios/fork-route" fork-route]
+   ["hold-strand" "formal/gen scenarios/hold-strand (reservation_test helpers)" hold-strand]
+   ["late-release" "formal/gen scenarios/late-release (authority_test and reservation_test helpers)" late-release]
+   ["zero-remainder" "formal/gen scenarios/zero-remainder (authority_test helpers)" zero-remainder]
+   ["refused-reserve" "formal/gen scenarios/refused-reserve (reservation_test helpers)" refused-reserve]])
 
 (defn- write-all! [dir name source raw]
   (let [sks (rec/stores raw)]
@@ -296,18 +434,24 @@
            (rec/write-fixture! dir (if (= 1 (count sks)) name (str name "-" (inc i)))
                                (rec/fixture name source raw sk))))))
 
-(defn generate! [dir]
-  (doseq [n (distinct (map (comp symbol namespace #(nth % 2)) tests))] (require n))
-  (concat
-   (for [[name source v] tests
-         :let [{:keys [log counters]} (rec/run-test-var (resolve v))]]
-     (do (when (pos? (+ (:fail counters) (:error counters)))
-           (throw (ex-info "a recorded test failed" {:test v :counters counters})))
-         (write-all! dir name source log)))
-   (for [[name source f] written]
-     (write-all! dir name source (rec/with-recorder {} f)))))
+(defn generate!
+  "Every fixture, or only those named in `only` (scenario names, as in `tests` and `written`)."
+  ([dir] (generate! dir nil))
+  ([dir only]
+   (let [pick (fn [rows] (if (seq only) (filter #((set only) (first %)) rows) rows))]
+     (doseq [n (distinct (map (comp symbol namespace #(nth % 2)) tests))] (require n))
+     (concat
+      (for [[name source v] (pick tests)
+            :let [{:keys [log counters]} (rec/run-test-var (resolve v))]]
+        (do (when (pos? (+ (:fail counters) (:error counters)))
+              (throw (ex-info "a recorded test failed" {:test v :counters counters})))
+            (write-all! dir name source log)))
+      (for [[name source f] (pick written)]
+        (write-all! dir name source (rec/with-recorder {} f)))))))
 
-(defn -main [& [dir]]
-  (doseq [fs (doall (generate! (or dir "formal/test/dvergr/formal/ledger/oracle")))] (doseq [f fs] (println f)))
+(defn -main
+  "Write the fixtures into `dir`; further arguments name the scenarios to regenerate (default all)."
+  [& [dir & only]]
+  (doseq [fs (doall (generate! (or dir "formal/test/dvergr/formal/ledger/oracle") only))] (doseq [f fs] (println f)))
   (shutdown-agents)
   (System/exit 0))

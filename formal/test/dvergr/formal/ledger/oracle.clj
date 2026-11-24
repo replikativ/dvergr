@@ -9,7 +9,8 @@
   present only if the caller supplied it. An allocation has no clock. A transfer's clock `now` is
   Kontor's reading as the receipt records it, admitted only after the window check below.
 
-  Per event: the outcome class must be the model's, and Kontor's own status must have agreed
+  Per event (and per store call inside a dispatch-accounting event, `nested-diffs`): the outcome
+  class must be the model's, and Kontor's own status must have agreed
   with what the writer committed (`:status-mismatch`). A store call that committed nothing must
   have left every resource fact of the store as it was (`:unchanged`). After a commit:
   - every account's balance in every commodity of the trace must be the model's (the source's
@@ -28,18 +29,26 @@
             [clojure.java.io :as io]
             [dvergr.formal.ledger.state :as s]
             [dvergr.formal.ledger.step :as st]
-            [dvergr.formal.ledger.inv :as inv]))
+            [dvergr.formal.ledger.inv :as inv]
+            [dvergr.formal.ledger.sys :as sys]))
 
 (def kinds {:mint 0 :grant 1 :consume 2 :return 3})
 (def purposes {:room 1 :run 2 :world 3 :escrow 4 :reservation 5 :hold 6})
 (def results [:committed :duplicate :conflict :refused-shape :refused-route :refused-insufficient
               :refused-unknown :refused-exists :refused-run :refused-terminal])
 
+;; 0b's outcome codes beyond 0a's (sys.clj)
+(def sys-results (into results [:nothing :refused-caller :unreached]))
+(def slots {:reserve 0 :admission 1 :hold 2 :release 3 :forfeit 4})
+(def acks {:yes 0 :lost 1 :none 2})
+
 (defn read-fixture [f] (edn/read-string {:readers {}} (slurp f)))
 
 (defn- amounts [fx]
   (concat (for [e (:events fx), [_ a] (get-in e [:xfer :vec])] a)
-          (for [e (:events fx), [_ m] (:bal e), [_ a] m] a)))
+          (for [e (:events fx), [_ m] (:bal e), [_ a] m] a)
+          (for [e (:events fx), [_ x] (concat (:cmds e) (:pends e)), [_ a] (:vec x)] a)
+          (for [e (:events fx), k [:cost :has] :when (get e k)] (get e k))))
 
 (defn scale
   "The trace's decimal scale: the most fraction digits of any amount."
@@ -100,8 +109,9 @@
        [{:rcpt {:one-clock rec}}]))))
 
 (defn- rcpt-diffs
-  "The receipt the commit wrote against the model's receipt r."
-  [s e r]
+  "The receipt the commit wrote against the model's receipt r (on keys `ks`, all by default)."
+  ([s e r] (rcpt-diffs s e r [:kind :src :dst :vec :actor :eff :posted]))
+  ([s e r ks]
   (let [rec (:rcpt e) x (:x r)
         ledger {:kind (get kinds (:kind rec) 4) :src (:src rec) :dst (:dst rec)
                 :vec (into {} (for [[c a] (:vec rec)] [c (coef s a)])) :actor (or (:actor rec) 0)
@@ -110,9 +120,9 @@
                :vec (into {} (for [h (:coords x)] [(:com h) (biginteger (:amt h))])) :actor (:actor x)
                :eff (:eff r) :posted (:posted r)}]
     (concat (window-diffs e)
-            (for [k [:kind :src :dst :vec :actor :eff :posted]
+            (for [k ks
                   :when (not= (get ledger k) (get model k))]
-              {:rcpt {k {:ledger (get ledger k) :model (get model k)}}}))))
+              {:rcpt {k {:ledger (get ledger k) :model (get model k)}}})))))
 
 (def ^:private acct-kinds {:source 0 :sink 1 :wallet 2})
 
@@ -158,26 +168,142 @@
                      (+ ((inv/led-debits (:rcpts l) a) k) (((:bal l) a) k)))]
      {:invariant :replay :account a :commodity k})))
 
+(defn- pend [s [slot x]] (sys/->LedPend (slots slot) (xfer s x) 0))
+
+(defn- sys-command
+  "A recorded dispatch-accounting event as the model's command; `nested` are its store calls."
+  [s e nested]
+  (let [commit (last (filter #(= :committed (:result %)) nested))
+        now (or (some-> commit clock) 0)]
+    (case (:cmd e)
+      :call [1 (:owner e) (:call e)]
+      :reserve [2 (sys/->LedDisp (:disp e) (:owner e) (:call e) (:payer e) (:resv e) (mapv #(pend s %) (:cmds e)) false false)]
+      :admit [3 (:disp e) (xfer s (:xfer e))]
+      :plan [4 (:disp e) (:hold e) (mapv #(pend s %) (:pends e))]
+      :submit [5 (:disp e) (slots (:slot e)) now (acks (:ack e))]
+      :settle [6 (:disp e)]
+      :exit [7 (:owner e) (:call e)]
+      :seal [8 (:owner e)]
+      :charge [9 (:w e) (:hold e) (:u e) (:id e) (:did e) (request-amount s (:cost e)) (request-amount s (:has e))
+               (boolean (:gaveup e)) now]
+      :return-all [10 (:w e) (:to e) (:rid e) (some-> (first (filter #(= :xfer (:op %)) nested)) :xfer :eff) now])))
+
+(defn- concurrent?
+  "Another commit landed while store call c ran (after its start, before its return): its store
+  can have changed for that reason alone."
+  [evs c]
+  (some #(and (:at %) (<= (:called c) (:at %))) (take (::ix c) evs)))
+
+(defn- nested-diffs
+  "0a's per-call checks for each store call inside a dispatch-accounting event: Kontor's status
+  agreed with the writer; a call that committed nothing left the store as it was (unless another
+  commit landed while it ran); a commit's receipt is the model's receipt of that id (kind, source,
+  destination, vector, actor; and its dates, except a charge's draw, whose clock reading the
+  model shares with the debit's) and `read-view` agreed with Kontor."
+  [s evs e nested l']
+  (let [last-commit (last (filter #(= :committed (:result %)) nested))]
+    (mapcat
+     (fn [n]
+       (let [tag (fn [d] (assoc d :call (::ix n)))]
+         (map tag
+              (concat
+               (when (:status-mismatch n) [{:status-mismatch true}])
+               (when (and (not= :committed (:result n)) (not (true? (:unchanged n))) (not (concurrent? evs n)))
+                 [{:stray-write (:result n)}])
+               (when (= :committed (:result n))
+                 (concat
+                  (when-not (#{true} (:view-ok n)) [{:view-ok (:view-ok n)}])
+                  (when (:rcpt n)
+                    (if-let [r (first (filter #(= (:id (:xfer n)) (:id (:x %))) (:rcpts l')))]
+                      (rcpt-diffs s n r (if (and (= :charge (:cmd e)) (not= n last-commit))
+                                          [:kind :src :dst :vec :actor]
+                                          [:kind :src :dst :vec :actor :eff :posted]))
+                      [{:rcpt {:id (:id (:xfer n)) :model :absent}}]))))))))
+     nested)))
+
+(defn- sys-diffs
+  "The model's step for event e against what its store calls recorded."
+  [s coms evs e nested res l l']
+  (let [stores (filter #(= :xfer (:op %)) nested)
+        commits (filter #(= :committed (:result %)) nested)
+        last-commit (last commits)]
+    (concat
+     ;; the caller layer's own steps happened in the code: the model must take them
+     (when (and (#{:call :reserve :admit :plan :settle :exit :seal} (:cmd e)) (not= res :committed))
+       [{:sys {:cmd (:cmd e) :model res}}])
+     ;; a submission: the store's outcome is the model's (or it never reached the store)
+     (when (= :submit (:cmd e))
+       (if (= :none (:ack e))
+         (when (not= res :unreached) [{:sys {:submit :unreached :model res}}])
+         (let [r (:result (last stores))]
+           (when (not= r res) [{:sys {:submit r :model res}}]))))
+     ;; a return: what the store did, or nothing to write
+     (when (= :return-all (:cmd e))
+       (let [r (if (seq stores) (:result (last stores)) :nothing)]
+         (when (not= r res) [{:sys {:return-all r :model res}}])))
+     ;; a charge: refused when the code threw, else committed or a replay
+     (when (= :charge (:cmd e))
+       (when (not= (boolean (:gaveup e)) (not (#{:committed :duplicate} res)))
+         [{:sys {:charge (:gaveup e) :model res}}]))
+     ;; every store commit inside the event is a receipt of the model's step
+     (when (not= (count commits) (- (count (:rcpts l')) (count (:rcpts l))))
+       [{:sys {:commits (count commits) :model (- (count (:rcpts l')) (count (:rcpts l)))}}])
+     (when last-commit (bal-diffs s coms l' last-commit))
+     (nested-diffs s evs e nested l'))))
+
+(defn- reorder
+  "A dispatch-accounting event takes effect at its last store call: replay it there, after the
+  writes other callers (or concurrent events) made while it ran."
+  [evs]
+  (let [v (vec evs)
+        last-in (reduce (fn [m [i e]] (if (:in e) (assoc m (:in e) i) m)) {} (map-indexed vector v))
+        moved (set (keep (fn [e] (when (and (= :sys (:op e)) (last-in (:n e))) (:n e))) v))
+        sys-of (into {} (keep (fn [e] (when (= :sys (:op e)) [(:n e) e]))) v)]
+    (vec (mapcat (fn [[i e]]
+                   (cond
+                     (and (= :sys (:op e)) (moved (:n e))) []
+                     (and (:in e) (= i (last-in (:in e)))) [e (sys-of (:in e))]
+                     :else [e]))
+                 (map-indexed vector v)))))
+
 (defn replay
-  "Replay fixture `fx`; returns {:events n :compared n :scale s :diffs [...]}. A difference
-  names the event index, its op and what differs."
+  "Replay fixture `fx` through the caller layer's step (0a's ledger inside it); returns
+  {:events n :compared n :scale s :diffs [...]}. A difference names the event index, its op
+  and what differs. Store calls made inside a dispatch-accounting event (`:in`) are not
+  replayed on their own: the event is, and they are checked against it."
   [fx]
-  (let [s (scale fx) coms (commodities fx)]
-    (loop [l s/led-init, [e & more] (:events fx), i 0, n 0, diffs []]
+  (let [s (scale fx) coms (commodities fx)
+        orig (vec (map-indexed (fn [i e] (assoc e ::ix i)) (:events fx)))
+        evs (reorder orig)
+        nested-of (group-by :in (filter :in evs))]
+    (loop [y sys/sys-init, [e & more] evs, i 0, n 0, diffs []]
       (if (nil? e)
         {:events i :compared n :scale s :diffs diffs}
-        (let [bad (fn [d] (conj diffs (merge {:event i :op (:op e)} d)))]
-          (case (:op e)
-            :env (if (#{:born :ends} (first (:env e)))
-                   (recur (st/led-env-step l (env (:env e))) more (inc i) n diffs)
-                   (recur l more (inc i) n (bad {:unsupported (:env e)})))
-            :install (recur l more (inc i) n
-                            (if (= [(:account e) (:kind e)] (if (= 0 (:account e)) [0 :source] [1 :sink]))
-                              diffs (bad {:install e})))
-            (:unit :open :xfer :alloc)
-            (let [o (st/led-step l (command s e))
-                  l' (:led o)
-                  res (nth results (:res o))
+        (let [bad (fn [d] (conj diffs (merge {:event i :op (:op e)} d)))
+              l (:led y)]
+          (cond
+            (:in e) (recur y more (inc i) n diffs)
+            (= :env (:op e))
+            (if (#{:born :ends} (first (:env e)))
+              (recur (sys/sys-set-led y (st/led-env-step l (env (:env e)))) more (inc i) n diffs)
+              (recur y more (inc i) n (bad {:unsupported (:env e)})))
+            (= :install (:op e))
+            (recur y more (inc i) n
+                   (if (= [(:account e) (:kind e)] (if (= 0 (:account e)) [0 :source] [1 :sink]))
+                     diffs (bad {:install e})))
+            (= :sys (:op e))
+            (let [nested (get nested-of (:n e))
+                  o (sys/sys-step y (sys-command s e nested))
+                  y' (:sys o)
+                  res (nth sys-results (:res o))
+                  d (sys-diffs s coms orig e nested res l (:led y'))]
+              (recur y' more (inc i) (inc n)
+                     (into diffs (map #(merge {:event i :op :sys :cmd (:cmd e)} %)) (concat d (inv-diffs coms (:led y'))))))
+            (#{:unit :open :xfer :alloc} (:op e))
+            (let [o (sys/sys-step y [0 (command s e)])
+                  y' (:sys o)
+                  l' (:led y')
+                  res (nth sys-results (:res o))
                   d (concat
                      (when (not= res (:result e)) [{:result {:ledger (:result e) :model res}}])
                      (when (:status-mismatch e) [{:status-mismatch true}])
@@ -192,9 +318,9 @@
                           [{:unit {:ledger (:installed e) :model ((:udef l') (:unit e))}}])
                         (when (:acct e) (acct-diffs l' e))
                         (when (:rcpt e) (rcpt-diffs s e (first (:rcpts l')))))))]
-              (recur l' more (inc i) (inc n)
+              (recur y' more (inc i) (inc n)
                      (into diffs (map #(merge {:event i :op (:op e)} %)) (concat d (inv-diffs coms l')))))
-            (recur l more (inc i) n (bad {:unknown-event e}))))))))
+            :else (recur y more (inc i) n (bad {:unknown-event e}))))))))
 
 (defn fixtures [dir]
   (sort-by #(.getName ^java.io.File %)

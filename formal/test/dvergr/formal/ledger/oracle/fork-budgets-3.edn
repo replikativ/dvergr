@@ -16,7 +16,7 @@
    :view-ok nil,
    :bal {0 {}, 1 {}},
    :kind :source,
-   :at 1795417657467}
+   :at 1795464173920}
   {:via :conn,
    :op :install,
    :account 1,
@@ -25,7 +25,7 @@
    :view-ok nil,
    :bal {0 {}, 1 {}},
    :kind :sink,
-   :at 1795417657467}
+   :at 1795464173920}
   {:unit 0,
    :via :conn,
    :name "Micro US dollars",
@@ -35,7 +35,7 @@
    :result :committed,
    :view-ok true,
    :bal {0 {}, 1 {}},
-   :at 1795417657533,
+   :at 1795464174022,
    :def 0,
    :installed {:name "Micro US dollars", :precision 0, :def 0}}
   {:acct {:id 3, :purpose :room, :owner 2, :name 1, :kind :wallet},
@@ -46,7 +46,7 @@
    :result :committed,
    :view-ok true,
    :bal {0 {}, 1 {}, 3 {}},
-   :at 1795417657564}
+   :at 1795464174049}
   {:via :store,
    :rcpt
    {:id 4,
@@ -55,16 +55,16 @@
     :dst 3,
     :vec [[0 100M]],
     :actor nil,
-    :eff 1795417657644,
-    :posted 1795417657644},
+    :eff 1795464174113,
+    :posted 1795464174113},
    :route :resource,
    :op :xfer,
    :tx 4,
    :result :committed,
    :view-ok true,
    :bal {0 {0 -100M}, 1 {}, 3 {0 100M}},
-   :at 1795417657666,
-   :called 1795417657643,
+   :at 1795464174134,
+   :called 1795464174112,
    :xfer
    {:id 4, :kind :mint, :src 0, :dst 3, :vec [[0 100M]], :actor nil}}
   {:acct {:id 5, :purpose :world, :owner nil, :name 2, :kind :wallet},
@@ -76,8 +76,8 @@
    :result :committed,
    :view-ok true,
    :bal {0 {0 -100M}, 1 {}, 3 {0 100M}, 5 {}},
-   :at 1795417657878,
-   :called 1795417657877}
+   :at 1795464174305,
+   :called 1795464174304}
   {:via :store,
    :rcpt
    {:id 6,
@@ -86,16 +86,16 @@
     :dst 5,
     :vec [[0 5M]],
     :actor nil,
-    :eff 1795417657900,
-    :posted 1795417657901},
+    :eff 1795464174324,
+    :posted 1795464174325},
    :route :fork,
    :op :xfer,
    :tx 6,
    :result :committed,
    :view-ok true,
    :bal {0 {0 -100M}, 1 {}, 3 {0 95M}, 5 {0 5M}},
-   :at 1795417657902,
-   :called 1795417657900,
+   :at 1795464174326,
+   :called 1795464174324,
    :xfer
    {:id 6,
     :kind :grant,
@@ -103,7 +103,8 @@
     :dst 5,
     :vec [[0 5M]],
     :actor nil,
-    :eff 1795417657900}}
+    :eff 1795464174324}}
+  {:op :sys, :n 39, :cmd :return-all, :w 5, :to 3, :rid 7, :fork true}
   {:via :store,
    :rcpt
    {:id 7,
@@ -112,16 +113,16 @@
     :dst 3,
     :vec [[0 5M]],
     :actor nil,
-    :eff 1795417658034,
-    :posted 1795417658035},
+    :eff 1795464174401,
+    :posted 1795464174402},
    :route :fork,
    :op :xfer,
    :tx 7,
    :result :committed,
    :view-ok true,
    :bal {0 {0 -100M}, 1 {}, 3 {0 100M}, 5 {}},
-   :at 1795417658036,
-   :called 1795417658035,
+   :at 1795464174403,
+   :called 1795464174401,
    :xfer
    {:id 7,
     :kind :return,
@@ -129,7 +130,9 @@
     :dst 3,
     :vec [[0 5M]],
     :actor nil,
-    :eff 1795417658034}}
+    :eff 1795464174401},
+   :in 39}
+  {:op :sys, :n 40, :cmd :return-all, :w 5, :to 3, :rid 7, :fork true}
   {:acct {:id 8, :purpose :world, :owner nil, :name 3, :kind :wallet},
    :wallet {:id 8, :purpose :world, :owner nil, :name 3},
    :via :store,
@@ -139,8 +142,8 @@
    :result :committed,
    :view-ok true,
    :bal {0 {0 -100M}, 1 {}, 3 {0 100M}, 5 {}, 8 {}},
-   :at 1795417658220,
-   :called 1795417658219}
+   :at 1795464174543,
+   :called 1795464174542}
   {:via :store,
    :rcpt
    {:id 9,
@@ -149,16 +152,16 @@
     :dst 8,
     :vec [[0 3M]],
     :actor nil,
-    :eff 1795417658258,
-    :posted 1795417658259},
+    :eff 1795464174575,
+    :posted 1795464174577},
    :route :fork,
    :op :xfer,
    :tx 9,
    :result :committed,
    :view-ok true,
    :bal {0 {0 -100M}, 1 {}, 3 {0 97M}, 5 {}, 8 {0 3M}},
-   :at 1795417658260,
-   :called 1795417658258,
+   :at 1795464174578,
+   :called 1795464174576,
    :xfer
    {:id 9,
     :kind :grant,
@@ -166,7 +169,10 @@
     :dst 8,
     :vec [[0 3M]],
     :actor nil,
-    :eff 1795417658258}}
+    :eff 1795464174575}}
+  {:op :sys, :n 41, :cmd :return-all, :w 5, :to 3, :rid 7, :fork true}
+  {:op :sys, :n 42, :cmd :return-all, :w 5, :to 3, :rid 7, :fork true}
+  {:op :sys, :n 43, :cmd :return-all, :w 5, :to 3, :rid 7, :fork true}
   {:acct {:id 10, :purpose :world, :owner nil, :name 4, :kind :wallet},
    :wallet {:id 10, :purpose :world, :owner nil, :name 4},
    :via :store,
@@ -176,8 +182,8 @@
    :result :committed,
    :view-ok true,
    :bal {0 {0 -100M}, 1 {}, 3 {0 97M}, 5 {}, 8 {0 3M}, 10 {}},
-   :at 1795417658846,
-   :called 1795417658845}
+   :at 1795464175013,
+   :called 1795464175012}
   {:via :store,
    :rcpt
    {:id 11,
@@ -186,16 +192,16 @@
     :dst 10,
     :vec [[0 5M]],
     :actor nil,
-    :eff 1795417658872,
-    :posted 1795417658873},
+    :eff 1795464175046,
+    :posted 1795464175047},
    :route :fork,
    :op :xfer,
    :tx 11,
    :result :committed,
    :view-ok true,
    :bal {0 {0 -100M}, 1 {}, 3 {0 92M}, 5 {}, 8 {0 3M}, 10 {0 5M}},
-   :at 1795417658875,
-   :called 1795417658872,
+   :at 1795464175048,
+   :called 1795464175046,
    :xfer
    {:id 11,
     :kind :grant,
@@ -203,7 +209,7 @@
     :dst 10,
     :vec [[0 5M]],
     :actor nil,
-    :eff 1795417658872}}
+    :eff 1795464175046}}
   {:acct {:id 12, :purpose :world, :owner nil, :name 5, :kind :wallet},
    :wallet {:id 12, :purpose :world, :owner nil, :name 5},
    :via :store,
@@ -214,8 +220,8 @@
    :view-ok true,
    :bal
    {0 {0 -100M}, 1 {}, 3 {0 92M}, 5 {}, 8 {0 3M}, 10 {0 5M}, 12 {}},
-   :at 1795417659137,
-   :called 1795417659136}
+   :at 1795464175233,
+   :called 1795464175232}
   {:via :store,
    :rcpt
    {:id 13,
@@ -224,8 +230,8 @@
     :dst 12,
     :vec [[0 2M]],
     :actor nil,
-    :eff 1795417659175,
-    :posted 1795417659176},
+    :eff 1795464175262,
+    :posted 1795464175263},
    :route :fork,
    :op :xfer,
    :tx 13,
@@ -239,8 +245,8 @@
     8 {0 3M},
     10 {0 5M},
     12 {0 2M}},
-   :at 1795417659179,
-   :called 1795417659175,
+   :at 1795464175264,
+   :called 1795464175262,
    :xfer
    {:id 13,
     :kind :grant,
@@ -248,7 +254,8 @@
     :dst 12,
     :vec [[0 2M]],
     :actor nil,
-    :eff 1795417659175}}
+    :eff 1795464175262}}
+  {:op :sys, :n 44, :cmd :return-all, :w 8, :to 3, :rid 14, :fork true}
   {:via :store,
    :rcpt
    {:id 14,
@@ -257,8 +264,8 @@
     :dst 3,
     :vec [[0 3M]],
     :actor nil,
-    :eff 1795417659453,
-    :posted 1795417659454},
+    :eff 1795464175459,
+    :posted 1795464175460},
    :route :fork,
    :op :xfer,
    :tx 14,
@@ -266,8 +273,8 @@
    :view-ok true,
    :bal
    {0 {0 -100M}, 1 {}, 3 {0 93M}, 5 {}, 8 {}, 10 {0 5M}, 12 {0 2M}},
-   :at 1795417659456,
-   :called 1795417659453,
+   :at 1795464175462,
+   :called 1795464175459,
    :xfer
    {:id 14,
     :kind :return,
@@ -275,7 +282,15 @@
     :dst 3,
     :vec [[0 3M]],
     :actor nil,
-    :eff 1795417659453}}
+    :eff 1795464175459},
+   :in 44}
+  {:op :sys,
+   :n 45,
+   :cmd :return-all,
+   :w 10,
+   :to 3,
+   :rid 15,
+   :fork true}
   {:via :store,
    :rcpt
    {:id 15,
@@ -284,16 +299,16 @@
     :dst 3,
     :vec [[0 5M]],
     :actor nil,
-    :eff 1795417659678,
-    :posted 1795417659679},
+    :eff 1795464175666,
+    :posted 1795464175667},
    :route :fork,
    :op :xfer,
    :tx 15,
    :result :committed,
    :view-ok true,
    :bal {0 {0 -100M}, 1 {}, 3 {0 98M}, 5 {}, 8 {}, 10 {}, 12 {0 2M}},
-   :at 1795417659680,
-   :called 1795417659678,
+   :at 1795464175668,
+   :called 1795464175666,
    :xfer
    {:id 15,
     :kind :return,
@@ -301,7 +316,15 @@
     :dst 3,
     :vec [[0 5M]],
     :actor nil,
-    :eff 1795417659678}}
+    :eff 1795464175666},
+   :in 45}
+  {:op :sys,
+   :n 46,
+   :cmd :return-all,
+   :w 12,
+   :to 3,
+   :rid 16,
+   :fork true}
   {:via :store,
    :rcpt
    {:id 16,
@@ -310,16 +333,16 @@
     :dst 3,
     :vec [[0 2M]],
     :actor nil,
-    :eff 1795417659925,
-    :posted 1795417659926},
+    :eff 1795464175854,
+    :posted 1795464175855},
    :route :fork,
    :op :xfer,
    :tx 16,
    :result :committed,
    :view-ok true,
    :bal {0 {0 -100M}, 1 {}, 3 {0 100M}, 5 {}, 8 {}, 10 {}, 12 {}},
-   :at 1795417659927,
-   :called 1795417659925,
+   :at 1795464175857,
+   :called 1795464175854,
    :xfer
    {:id 16,
     :kind :return,
@@ -327,4 +350,5 @@
     :dst 3,
     :vec [[0 2M]],
     :actor nil,
-    :eff 1795417659925}}]}
+    :eff 1795464175854},
+   :in 46}]}
