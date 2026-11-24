@@ -26,8 +26,9 @@
                  refuses for good is never settled and keeps its lease (item 3): the wallet stays
                  closing, blocked, until a crash clears the records
     fund w to    custody for a new wallet w with refund-to `to`, written once (§4 rule 3): w is no
-                 account yet, in no edge and not `to`; `to` open and unsealed. Owner and funding
-                 leases on w, a child lease on `to`
+                 account yet, in no edge and not `to`; `to` an existing wallet account (not the
+                 source or the sink), open and unsealed. Owner and funding leases on w, a child
+                 lease on `to`
     release      a caller's lease ends: owner, funding, scope, debit, admission (a child lease ends
                  with the child's seal, a dispatch lease with its settlement); the last lease of a
                  closing wallet makes it sealing
@@ -289,10 +290,15 @@
 ;; ---------------------------------------------------------------------------
 ;; The other commands
 
-;; refund-to is written with a new account, once, to an existing open wallet (§4 rule 3): w is not
-;; an account yet and in no edge, and is not its own destination
-(a/defn tgt-fund-ok [t :- Tgt, w :- Nat, to :- Nat] Bool
+;; refund-to is written with a new account, once (§4 rule 3), to a wallet that exists before it
+;; (the lifecycle rework's decision on finding 5), open and unsealed: an account that is not the
+;; source or the sink
+(a/defn tgt-fund-to-ok [t :- Tgt, to :- Nat] Bool
   (Bool.and (Bool.and (Nat.beq (tgt-phase t to) led-ph-open) (Bool.not (led-sealed-member (:seals t) to)))
+            (Bool.and (led-has-acct (:led (:sys t)) to) (Nat.blt led-sink to))))
+;; ... and w is not an account yet, in no edge, and not its own destination
+(a/defn tgt-fund-ok [t :- Tgt, w :- Nat, to :- Nat] Bool
+  (Bool.and (tgt-fund-to-ok t to)
             (Bool.and (Bool.and (Bool.not (Nat.beq w to)) (Bool.not (led-node-in (:edges t) w)))
                       (Bool.not (led-has-acct (:led (:sys t)) w)))))
 

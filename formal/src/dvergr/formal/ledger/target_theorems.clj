@@ -300,7 +300,7 @@
 (a/theorem tgt-fund-sealed [t :- Tgt, w :- Nat, to :- Nat]
   (=> (= (led-sealed-member (:seals t) to) true) (= (tgt-step t (TgtCmd.fund w to)) (TgtOut.mk t led-refused-sealed)))
   (intro h)
-  (simp only [tgt-step tgt-fund tgt-fund-ok h Bool.not_true Bool.and_false Bool.false_and]))
+  (simp only [tgt-step tgt-fund tgt-fund-ok tgt-fund-to-ok h Bool.not_true Bool.and_false Bool.false_and]))
 
 ;; ... and a child's refund lease on its destination blocks the destination's seal
 (a/theorem tgt-child-blocks [t :- Tgt, to :- Nat, w :- Nat, now :- Nat]
