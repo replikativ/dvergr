@@ -93,7 +93,10 @@
                 [:account {:id (:v dt) :kind (attr db-after :kontor.resource-account/kind e)
                            :purpose (attr db-after :dvergr.resource-account/purpose e)
                            :name (attr db-after :kontor.account/name e)
-                           :owner (owner-ref db-after (:db/id (attr db-after :kontor.resource-account/owner e)))}])
+                           :owner (owner-ref db-after (:db/id (attr db-after :kontor.resource-account/owner e)))
+                           ;; the fix's refund edge (absent before it)
+                           :refund-to (some->> (attr db-after :dvergr.resource-account/refund-to e) :db/id
+                                               (attr db-after :kontor.resource-account/id))}])
         xfers (for [dt added :when (= :kontor.resource-transfer/id (:a dt))]
                 [:xfer (dissoc (kontor/receipt conn (:v dt)) :transaction)])
         env (concat
@@ -270,7 +273,9 @@
 (defn- call-key [] (or @(rs '*dispatch-call*) @(rs '*dispatches*)))
 
 (def ^:private slot-of {:reserve-command :reserve :admission-command :admission
-                        :hold-command :hold :release-command :release :forfeit-command :forfeit})
+                        :hold-command :hold :release-command :release :forfeit-command :forfeit
+                        :settle-command :settle})
+(def ^:private plan-keys [:hold-command :settle-command :release-command :forfeit-command])
 
 (defn- once! [k] (when-not (@sys-seen k) (swap! sys-seen conj k) true))
 
@@ -289,16 +294,33 @@
 (defn- ensure-plan! [sk id payer]
   (when (once! [:plan id])
     (let [r (disp-record id)]
-      (sys-emit! sk {:op :plan :disp id :hold ((rs 'hold-wallet-id) (:wallet payer))
-                     :pends (vec (for [k [:hold-command :release-command :forfeit-command] :when (get r k)]
+      (sys-emit! sk {:op :plan :disp id :hold (when-let [h (rs 'hold-wallet-id)] (@h (:wallet payer)))
+                     :pends (vec (for [k plan-keys :when (get r k)]
                                    [(slot-of k) (get r k)]))}))))
+
+;; WIP (fix harness): the target layer's hooks (open-wallet!, acquire-lease!/release-lease!,
+;; close-wallet!/request-close!/close-gen!, attempt-seal!, seal/seal!, seal/recover!,
+;; reset-process-state!) wait for the fix's module split; none is installed yet.
+(defn- tgt-redefs [] {})
+
+(defn- no-hold
+  "The code's pooled hold of wallet `w`, or (the fix: no hold) a name that is never an account."
+  [w]
+  (if-let [h (rs 'hold-wallet-id)] (@h w) [:no-hold w]))
+
+(defn- draw-id [id]
+  (if (rs 'draw-held!) ((rs 'stable-id) [:dvergr/held id]) [:no-draw id]))
 
 (defn- sys-redefs []
   (let [append @(rs 'append-dispatch!) submit @(rs 'submit-dispatch-command!) settle @(rs 'settle-record!)
         complete @(rs 'complete-dispatch-call!) hold-call @(rs 'hold-dispatch-call!)
-        reconcile @(rs 'reconcile-dispatch-owner!) world-charge @(rs 'world-charge) draw @(rs 'draw-held!)
-        charge @(rs 'charge-spend!) reconcile-return @(rs 'reconcile-return!)
-        fork-return-var (requiring-resolve 'dvergr.system.forks/return!) fork-return @fork-return-var]
+        reconcile @(rs 'reconcile-dispatch-owner!) world-charge @(rs 'world-charge)
+        draw (some-> (rs 'draw-held!) deref)
+        charge @(rs 'charge-spend!)
+        reconcile-return (some-> (rs 'reconcile-return!) deref)
+        fork-return-var (requiring-resolve 'dvergr.system.forks/return!) fork-return @fork-return-var
+        return-id (resolve 'dvergr.system.forks/return-transfer-id)]
+    (merge
     {(rs 'append-dispatch!)
      (fn [record]
        (let [r (append record)]
@@ -316,7 +338,8 @@
              (when (= key :admission-command)
                (ensure-reserve! sk id (or (:payer r) payer) [])
                (when (once! [:admit id]) (sys-emit! sk {:op :admit :disp id :xfer command})))
-             (when (#{:hold-command :release-command :forfeit-command} key) (ensure-plan! sk id (:payer r)))
+             (when ((set (rest plan-keys)) key) (ensure-plan! sk id (:payer r)))
+             (when (= :hold-command key) (ensure-plan! sk id (:payer r)))
              (sys-call! sk {:op :submit :disp id :slot (slot-of key)} #(submit id key payer))))))
      (rs 'settle-record!)
      (fn [id]
@@ -346,13 +369,6 @@
        (reconcile owner))
      (rs 'world-charge)
      (fn [] (let [r (world-charge)] (some-> *charge-ctx* (reset! r)) r))
-     (rs 'draw-held!)
-     (fn [{:keys [room wallet] :as payer} id cost]
-       (let [hold ((rs 'hold-wallet-id) wallet)
-             has (get (try ((rs 'balance) room (kontor/account-ref hold)) (catch Throwable _ {}))
-                      @(rs 'microdollars) 0M)]
-         (some-> *charge-ctx* (swap! assoc :has has))
-         (draw payer id cost)))
      (rs 'charge-spend!)
      (fn [cost]
        (if-not (pos? cost)
@@ -364,27 +380,38 @@
                    {:keys [payer id has]} @charge-ctx]
                (sys-fill! n (if payer
                               {:store (sys-store (:room payer)) :w (:wallet payer)
-                               :hold ((rs 'hold-wallet-id) (:wallet payer)) :id id
-                               :did ((rs 'stable-id) [:dvergr/held id]) :has (or has 0M) :gaveup false}
+                               :hold (no-hold (:wallet payer)) :id id
+                               :did (draw-id id) :has (or has 0M) :gaveup false}
                               {:noop true}))
                r)
              (catch Throwable e
                (let [{:keys [payer id has]} @charge-ctx]
                  (sys-fill! n (if payer
                                 {:store (sys-store (:room payer)) :w (:wallet payer)
-                                 :hold ((rs 'hold-wallet-id) (:wallet payer)) :id id
-                                 :did ((rs 'stable-id) [:dvergr/held id]) :has (or has 0M) :gaveup true
+                                 :hold (no-hold (:wallet payer)) :id id
+                                 :did (draw-id id) :has (or has 0M) :gaveup true
                                  :threw (classify e)}
                                 {:noop true})))
-               (throw e))))))
-     (rs 'reconcile-return!)
-     (fn [room run-id parent-run allocation-state]
-       (sys-call! (sys-store room)
-                  {:op :return-all :w run-id
-                   :to (if parent-run ((rs 'run-wallet-id) parent-run) ((rs 'room-wallet-id) (:id room)))
-                   :rid ((rs 'return-id) run-id)}
-                  #(reconcile-return room run-id parent-run allocation-state)))
-     fork-return-var
+               (throw e))))))}
+    ;; before the fix only: the pooled hold's draw, and the two returns
+    (when draw
+      {(rs 'draw-held!)
+       (fn [{:keys [room wallet] :as payer} id cost]
+         (let [hold (no-hold wallet)
+               has (get (try ((rs 'balance) room (kontor/account-ref hold)) (catch Throwable _ {}))
+                        @(rs 'microdollars) 0M)]
+           (some-> *charge-ctx* (swap! assoc :has has))
+           (draw payer id cost)))})
+    (when reconcile-return
+      {(rs 'reconcile-return!)
+       (fn [room run-id parent-run allocation-state]
+         (sys-call! (sys-store room)
+                    {:op :return-all :w run-id
+                     :to (if parent-run ((rs 'run-wallet-id) parent-run) ((rs 'room-wallet-id) (:id room)))
+                     :rid ((rs 'return-id) run-id)}
+                    #(reconcile-return room run-id parent-run allocation-state)))})
+    (when return-id
+     {fork-return-var
      (fn [fork-id]
        (let [row ((requiring-resolve 'dvergr.system.db/fork-row) fork-id)
              {:keys [account from room-id]} (:wallet row)
@@ -393,9 +420,10 @@
          (if (and account room)
            (sys-call! (sys-store room)
                       {:op :return-all :w (second account) :to (second from)
-                       :rid ((requiring-resolve 'dvergr.system.forks/return-transfer-id) fork-id) :fork true}
+                       :rid (@return-id fork-id) :fork true}
                       #(fork-return fork-id))
-           (fork-return fork-id))))}))
+           (fork-return fork-id))))})
+    (tgt-redefs))))
 
 (defn- wrap-accessor [[v route]]
   (let [orig @v] [v (fn [& args] (recording (apply orig args) route))]))
