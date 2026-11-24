@@ -12,7 +12,8 @@
             [dvergr.formal.ledger.target-theorems]
             [dvergr.formal.ledger.target-invariants]
             [dvergr.formal.ledger.target-seal]
-            [dvergr.formal.ledger.target-life]))
+            [dvergr.formal.ledger.target-life]
+            [dvergr.formal.ledger.target-traces]))
 
 (def theorems '[led-subtree-flow led-subtree-bound sys-led sys-exit-keeps sys-retained sys-final-stable sys-submit-fenced sys-late-resv sys-late-inbound sys-late-nested sys-late-hold sys-frozen sys-charge-hold-first sys-resv-not-empty
                 tgt-led tgt-sealed-untouched tgt-seal-no-lease tgt-seal-flow tgt-seal-replay tgt-fund-sealed
