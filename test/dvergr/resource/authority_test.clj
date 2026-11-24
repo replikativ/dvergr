@@ -13,6 +13,7 @@
             [dvergr.room.store.datahike :as datahike-store]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.system.forks :as forks]
+            [dvergr.resource.lifecycle-support :as support]
             [dvergr.test-support :as test-support]
             [kontor.governance :as kontor-governance]
             [kontor.resource :as kontor]
@@ -42,7 +43,7 @@
   "Wait for `fork`'s wallet's seal: its ledger's close worker seals it once
    the fork's world completed (design v4 §5)."
   [fork]
-  (is (= :sealed (:state (forks/await-closed! (:id (d/fork-handle fork)) 10000)))))
+  (is (= :sealed (:state (support/await-fork-closed! (:id (d/fork-handle fork)) 10000)))))
 
 (defn- pending [what why]
   (test-support/skip! (str what ": " why)))
@@ -169,7 +170,7 @@
         (is (thrown-with-msg? Exception #"acknowledgement lost"
                               (d/fork-room room {:isolation :ctx :fork-opts {:grant {resource/microdollars 3M}}}))))
       (is (= 1 @lost))
-      (is (= :sealed (:state (forks/await-closed! @granted 10000))))
+      (is (= :sealed (:state (support/await-fork-closed! @granted 10000))))
       (is (= 10M (usd room room-wallet)) "the committed grant came back with the discard")
       (is (empty? (d/unsettled-forks room)))
       (finally (close! room conn)))))

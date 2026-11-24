@@ -490,20 +490,25 @@
                   (try (Thread/sleep (long (backoff-ms n))) (catch InterruptedException _ nil))
                   (recur (inc n))))))))))
 
+(def ^:private refusals
+  "The `ex-info` types of a definitive rejection by the ledger's writer or by
+   Kontor: the command did not commit, and replaying it changes nothing."
+  #{:kontor.resource/insufficient :kontor.resource/invalid-transfer
+    :kontor.resource/idempotency-conflict
+    :room-store/terminal-run-resource-allocation :room-store/invalid-run-resource-allocation
+    :dvergr.resource.seal/violation
+    :dvergr.resource.ledger/purpose-conflict :dvergr.resource.ledger/refund-to-conflict})
+
 (defn- refusal?
-  "Did the ledger answer `error` (an `ex-info` with a `:type` in its chain,
-   on a caller that was not interrupted), so its command did not commit?"
+  "Did the ledger reject the command that failed with `error` definitively
+   (a `refusals` type in its cause chain)? Anything else (an interrupt, an
+   I/O error, any other `ex-info`) leaves its outcome unknown."
   [error]
-  (and (not (.isInterrupted (Thread/currentThread)))
-       (loop [t error]
-         (cond
-           (nil? t) false
-           (or (instance? InterruptedException t)
-               (instance? java.util.concurrent.CancellationException t)
-               (instance? java.io.IOException t)
-               (instance? java.util.concurrent.TimeoutException t)) false
-           (:type (ex-data t)) true
-           :else (recur (.getCause ^Throwable t))))))
+  (loop [t error]
+    (cond
+      (nil? t) false
+      (contains? refusals (:type (ex-data t))) true
+      :else (recur (.getCause ^Throwable t)))))
 
 (defn fund!
   "Run `submit!`, one exact, replayable ledger command made under lease

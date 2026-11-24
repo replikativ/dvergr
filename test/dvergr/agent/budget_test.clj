@@ -11,6 +11,7 @@
             [dvergr.room.store :as store]
             [dvergr.room.store.datahike :as datahike-store]
             [dvergr.system.forks :as forks]
+            [dvergr.resource.lifecycle-support :as support]
             [kontor.governance :as governance]
             [dvergr.runtime.ctx :as rctx]
             [kontor.resource :as kontor]
@@ -53,7 +54,7 @@
                                      :resources {resource/microdollars 7M}})
         (is (= {resource/microdollars 7M} (budget/spend-of room id)))
         (d/discard child)
-        (is (= :sealed (:state (forks/await-closed! (:id (d/fork-handle child)) 10000))))
+        (is (= :sealed (:state (support/await-fork-closed! (:id (d/fork-handle child)) 10000))))
         (is (= 93M (resource/wallet-microdollars room id)) "the discard returned the rest to the Run")
         (is (= {resource/microdollars 7M} (budget/spend-of room id))))
       (world/settle! @run-world :failed)

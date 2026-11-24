@@ -1,6 +1,7 @@
 (ns dvergr.resource.lifecycle-support
   "Test support for the ledgers' closure custody (`dvergr.resource.lifecycle`)."
-  (:require [dvergr.resource.lifecycle :as lifecycle]))
+  (:require [dvergr.resource.lifecycle :as lifecycle]
+            [dvergr.system.forks :as forks]))
 
 (defn restart!
   "Forget this process's closure custody, as a crash and a restart do: every
@@ -19,3 +20,12 @@
       (doseq [^Thread t (cons thread resolvers) :when t] (.join t 10000)))
     (reset! ledgers {})
     nil))
+
+(defn await-fork-closed!
+  "Wait up to `timeout-ms` for fork `fork-id`'s wallet's seal
+   (`lifecycle/await-closed!`), its ledger Room named by its row;
+   `{:state :absent}` when it has no wallet."
+  [fork-id timeout-ms]
+  (if-let [room (#'forks/row-ledger-room fork-id)]
+    (lifecycle/await-closed! room (forks/wallet-id fork-id) timeout-ms)
+    {:state :absent}))

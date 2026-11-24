@@ -488,41 +488,48 @@
         (is (= {usd 1000M} (resource/balance room))))
       (finally (close! room conn)))))
 
-(deftest an-interrupted-funding-keeps-its-custody-until-the-ledger-answers
-  (let [[room conn] (ledger-room {usd 1000M})]
-    (try
-      (let [id (durable-run! room)
-            st (:store room)
-            committed (promise)
-            first? (atom true)
-            wrapped (reify
-                      room-store/PRoomStore
-                      (-load-run [_ room-id run-id] (room-store/-load-run st room-id run-id))
-                      room-store/PResourceStore
-                      (-open-resource-wallet! [_ spec] (room-store/-open-resource-wallet! st spec))
-                      (-install-resource-unit! [_ spec] (room-store/-install-resource-unit! st spec))
-                      (-allocate-resource-wallet! [_ wallet transfer]
-                        (if (compare-and-set! first? true false)
-                          ;; submitted: the writer commits it later, while the
-                          ;; caller's wait is interrupted
-                          (do (future (deref committed 10000 nil)
-                                      (room-store/-allocate-resource-wallet! st wallet transfer))
-                              (throw (InterruptedException. "the caller was cancelled")))
-                          (do (deref committed 10000 nil)
-                              (room-store/-allocate-resource-wallet! st wallet transfer))))
-                      (-resource-balance [_ account] (room-store/-resource-balance st account))
-                      (-resource-receipt [_ id] (room-store/-resource-receipt st id))
-                      (-transfer-resources! [_ command] (room-store/-transfer-resources! st command)))]
-        (with-redefs-fn {(ns-resolve 'dvergr.resource 'resource-store!) (constantly wrapped)}
-          #(is (thrown? InterruptedException (resource/allocate-run! room id nil {usd 300M}))))
-        (lifecycle/close-wallet! room id)
-        (is (= :closing (lifecycle/closure-state id)) "the funding's outcome is unknown: its lease holds")
-        (is (= {:state :pending} (lifecycle/await-closed! room id 50)))
-        (deliver committed true)
-        (is (sealed? room id) "sealed once the ledger answered, not :absent")
-        (is (= {} (stranded room)))
-        (is (= {usd 1000M} (resource/balance room)) "the committed grant came back"))
-      (finally (close! room conn)))))
+(deftest an-unknown-funding-keeps-its-custody-until-the-ledger-answers
+  ;; only a definitive rejection is an outcome: an interrupt, or any other
+  ;; failure (a typed one too), leaves the funding to its resolver
+  (doseq [[case error] [["an interrupt" (InterruptedException. "the caller was cancelled")]
+                        ["a typed failure that is no rejection"
+                         (ex-info "The writer is unavailable" {:type :datahike/writer-unavailable})]]]
+    (testing case
+      (let [[room conn] (ledger-room {usd 1000M})]
+        (try
+          (let [id (durable-run! room)
+                st (:store room)
+                committed (promise)
+                first? (atom true)
+                wrapped (reify
+                          room-store/PRoomStore
+                          (-load-run [_ room-id run-id] (room-store/-load-run st room-id run-id))
+                          room-store/PResourceStore
+                          (-open-resource-wallet! [_ spec] (room-store/-open-resource-wallet! st spec))
+                          (-install-resource-unit! [_ spec] (room-store/-install-resource-unit! st spec))
+                          (-allocate-resource-wallet! [_ wallet transfer]
+                            (if (compare-and-set! first? true false)
+                              ;; submitted: the writer commits it later, while
+                              ;; the caller fails without knowing
+                              (do (future (deref committed 10000 nil)
+                                          (room-store/-allocate-resource-wallet! st wallet transfer))
+                                  (throw error))
+                              (do (deref committed 10000 nil)
+                                  (room-store/-allocate-resource-wallet! st wallet transfer))))
+                          (-resource-balance [_ account] (room-store/-resource-balance st account))
+                          (-resource-receipt [_ id] (room-store/-resource-receipt st id))
+                          (-transfer-resources! [_ command] (room-store/-transfer-resources! st command)))]
+            (with-redefs-fn {(ns-resolve 'dvergr.resource 'resource-store!) (constantly wrapped)}
+              #(is (identical? error (try (resource/allocate-run! room id nil {usd 300M}) nil
+                                          (catch Throwable t t)))))
+            (lifecycle/close-wallet! room id)
+            (is (= :closing (lifecycle/closure-state id)) "the funding's outcome is unknown: its lease holds")
+            (is (= {:state :pending} (lifecycle/await-closed! room id 50)))
+            (deliver committed true)
+            (is (sealed? room id) "sealed once the ledger answered, not :absent")
+            (is (= {} (stranded room)))
+            (is (= {usd 1000M} (resource/balance room)) "the committed grant came back"))
+          (finally (close! room conn)))))))
 
 (deftest a-timed-out-wait-leaves-nothing-behind
   (let [[room conn] (ledger-room {usd 1000M})]

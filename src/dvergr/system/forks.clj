@@ -167,14 +167,6 @@
         (lifecycle/request-close! room wid))))
   nil)
 
-(defn await-closed!
-  "Wait up to `timeout-ms` for fork `fork-id`'s wallet's seal
-   (`lifecycle/await-closed!`); `{:state :absent}` when it has no wallet."
-  [fork-id timeout-ms]
-  (if-let [room (row-ledger-room fork-id)]
-    (lifecycle/await-closed! room (wallet-id fork-id) timeout-ms)
-    {:state :absent}))
-
 ;; ---------------------------------------------------------------------------
 ;; Grants of child-only stores (F8)
 
