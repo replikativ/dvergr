@@ -40,7 +40,8 @@
               :refused-unknown :refused-exists :refused-run :refused-terminal])
 
 ;; 0b's outcome codes beyond 0a's (sys.clj)
-(def sys-results (into results [:nothing :refused-caller :unreached :refused-sealed :refused-phase]))
+(def sys-results (into results [:nothing :refused-caller :unreached :refused-sealed :refused-phase
+                                 :refused-custody :refused-stopping]))
 (def slots {:reserve 0 :admission 1 :hold 2 :release 3 :forfeit 4 :settle 5})
 (def acks {:yes 0 :lost 1 :none 2})
 
@@ -280,9 +281,17 @@
    :led :led
    :env (fn [y e] (sys/sys-set-led y (st/led-env-step (:led y) e)))})
 
+(def ledger-states {:recovering 0 :open 1 :stopping 2 :stopped 3})
+
+(defn target-init
+  "The target's state when a recording starts: its ledger admitted (booted with the Room root
+  `root`, recovered, open)."
+  [root]
+  (reduce (fn [t c] (:tgt (tgt/tgt-step t c))) tgt/tgt-init [[8 0 root] [8 1 0]]))
+
 (def target
   {:name :target
-   :init tgt/tgt-init
+   :init (target-init 0)
    :step (fn [t c] (let [o (tgt/tgt-step t [0 c])] [(:tgt o) (:res o)]))
    :led #(:led (:sys %))
    :env (fn [t e] (tgt/tgt-with-sys t (sys/sys-set-led (:sys t) (st/led-env-step (:led (:sys t)) e))))})
@@ -293,7 +302,9 @@
 ;;   :close {w owner}        close-wallet! (owner true: its owner lease ends) or request-close!
 ;;   :seal {w result now dest dtx legs}   one seal attempt of the close worker or of recovery
 ;;   :crash {}               the process's custody is gone (reset, a stopped ledger)
-;;   :recover {ws}           recovery's plan: the wallets it seals, leaves first
+;;   :ledger {to root}       a lifecycle transition (boot admitting Room root `root`, recovered,
+;;                           drain, stop)
+;;   :recover {ws}           recovery's selection: the wallets it seals, leaves first
 ;; each with `:leases`, the process's lease table right after it: [[w state [[kind subj] …]] …].
 (def lease-kinds {:owner 0 :funding 1 :child 2 :dispatch 3 :scope 4 :debit 5 :admission 6})
 (def phases {:open 0 :closing 1 :sealing 2})
@@ -308,9 +319,10 @@
     :close (if (:owner e) [[2 (:w e) 0 0] [3 (:w e)]] [[3 (:w e)]])
     :seal [[4 (:w e) (or (:now e) 0)]]
     :crash [[5]]
+    :ledger [[8 (ledger-states (:to e)) (or (:root e) 0)]]
     :recover (vec (for [w (:ws e)] [6 w]))))
 
-(defn- edge? [t w] (boolean (tgt/led-has-edge (:edges t) w)))
+(defn- custody? [t w] (boolean (tgt/tgt-in-custody t w)))
 
 (defn- lease-diffs
   "The process's lease table and phases after event e against the model's: every lease on a
@@ -318,11 +330,11 @@
   [t e]
   (when-let [real (:leases e)]
     (let [r-leases (frequencies (for [[w _ ls] real, [k s] ls] [w (lease-kinds k) (or s 0)]))
-          m-leases (frequencies (for [l (:leases t) :when (edge? t (:w l))] [(:w l) (:kind l) (:subj l)]))
+          m-leases (frequencies (for [l (:leases t) :when (custody? t (:w l))] [(:w l) (:kind l) (:subj l)]))
           r-phase (into {} (for [[w st _] real] [w (phases st)]))
           m-phase (fn [w] (tgt/tgt-phase t w))
           busy (for [l (concat (:phases t)) :let [w (:w l)]
-                     :when (and (edge? t w) (#{1 2} (m-phase w)))] w)]
+                     :when (and (custody? t w) (#{1 2} (m-phase w)))] w)]
       (concat
        (when (not= r-leases m-leases) [{:leases {:process r-leases :model m-leases}}])
        (for [[w p] r-phase :when (not= p (m-phase w))] {:phase {:wallet w :process p :model (m-phase w)}})
@@ -353,10 +365,10 @@
      (when (= :committed res)
        (concat
         (when (not= real-legs model-legs) [{:seal-legs {:process real-legs :model model-legs}}])
-        (when-not (tseal/led-legs-ok w (tgt/led-dest (:edges t) w) (tgt/tgt-seal-cmds t w (or (:now e) 0)))
+        (when-not (tseal/led-legs-ok w (tgt/tgt-dest t w) (tgt/tgt-seal-cmds t w (or (:now e) 0)))
           [{:seal-legs :not-own}])
-        (when (and (:dest e) (not= (:dest e) (tgt/led-dest (:edges t) w)))
-          [{:seal-dest {:process (:dest e) :model (tgt/led-dest (:edges t) w)}}]))))))
+        (when (and (:dest e) (not= (:dest e) (tgt/tgt-dest t w)))
+          [{:seal-dest {:process (:dest e) :model (tgt/tgt-dest t w)}}]))))))
 
 (defn replay
   "Replay fixture `fx` through `model` (`baseline` by default, or `target`); returns
@@ -369,6 +381,7 @@
   ([fx] (replay fx baseline))
   ([fx {:keys [step led env] :as model}]
   (let [s (scale fx) coms (commodities fx)
+        model (cond-> model (and (= :target (:name model)) (:root fx)) (assoc :init (target-init (:root fx))))
         orig (vec (map-indexed (fn [i e] (assoc e ::ix i)) (:events fx)))
         evs (reorder orig)
         nested-of (group-by :in (filter :in evs))

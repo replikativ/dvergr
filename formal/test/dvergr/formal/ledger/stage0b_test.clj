@@ -11,12 +11,15 @@
             [dvergr.formal.ledger.charge]
             [dvergr.formal.ledger.target-theorems]
             [dvergr.formal.ledger.target-invariants]
-            [dvergr.formal.ledger.target-seal]))
+            [dvergr.formal.ledger.target-seal]
+            [dvergr.formal.ledger.target-life]))
 
 (def theorems '[led-subtree-flow led-subtree-bound sys-led sys-exit-keeps sys-retained sys-final-stable sys-submit-fenced sys-late-resv sys-late-inbound sys-late-nested sys-late-hold sys-frozen sys-charge-hold-first sys-resv-not-empty
                 tgt-led tgt-sealed-untouched tgt-seal-no-lease tgt-seal-flow tgt-seal-replay tgt-fund-sealed
                 tgt-child-blocks tgt-recover-seals tgt-traces tgt-g1-refused-settle
-                tgt-unsettled-leased tgt-unsettled-blocks tgt-edges-ranked led-edge-rank tgt-seal-legs tgt-sweep-noop])
+                tgt-unsettled-leased tgt-unsettled-blocks tgt-edges-ranked led-edge-rank tgt-seal-legs tgt-sweep-noop
+                tgt-fence-reach tgt-recovery-no-custody tgt-recovery-seals-no-custody tgt-no-custody-refused
+                tgt-charge-replay tgt-charge-records])
 
 (deftest headline-constants
   (doseq [t theorems]

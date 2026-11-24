@@ -174,21 +174,35 @@ seals and the refund edges (`refund-to`; a reservation's is its payer).
 - A settlement the store refuses for good is never settled, so it keeps its dispatch lease (item
   3) and its wallet stays closing (blocked, decision 7) until a crash clears the records;
   recovery then seals the wallet, forfeiting its reservations' remainder.
+- The ledger's lifecycle (ledger-lifecycle-owner.md): stopped -> recovering (a boot admitting a
+  Room root) -> open -> stopping -> stopped; a crash goes to stopped. A step is taken only when
+  enabled (`tgt-enabled`, a premise of `TgtReach.step`): a stopped ledger only boots, recovery
+  runs only while recovering, and a custody request waits while recovering (OPEN-2). A stopping
+  ledger refuses new custody (`led-refused-stopping`) and continues releases, closes and seals.
+- Custody is a per-wallet set, separate from refund edges: `fund` installs it, a crash or a
+  stop clears it. A lease, reservation, admission or debit needs custody or a Room root; on an
+  open ledger an unsealed wallet that has neither is refused (`led-refused-custody`, 7a).
+- A capped debit that debits nothing writes a stable zero outcome under its id (7b).
+- A historical wallet (no refund edge) refunds to the root of the Room that admitted its
+  recovery (S4).
 
 | Name | In plain words |
 |---|---|
 | `tgt-led` | Every reachable target ledger is a reachable 0a ledger. |
 | `tgt-sealed-untouched` | (a) Whatever a step does, a sealed member's balance is unchanged and it stays sealed (the seal predicate plus the writer-side check). |
 | `tgt-seal-no-lease` | (b) A seal commits only with no lease on the wallet. |
-| `tgt-seal-flow` | (c) B3 at the seal, inside = 0: per installed unit, everything that entered the members from outside has left them. `tgt-seal-legs`: the seal's own transfers are consumes into the sink or the wallet's return to its refund destination. That every earlier transfer out of the members was a return or a consume is not claimed (a grant to a child leaves them too). |
+| `tgt-seal-flow` | (c) B3 at the seal, inside = 0: per installed unit, everything that entered the members from outside has left them. `tgt-seal-legs`: the seal's own transfers are consumes into the sink or the wallet's return to its destination (its refund edge, or the admitting root). That every earlier transfer out of the members was a return or a consume is not claimed (a grant to a child leaves them too). |
 | `tgt-seal-replay` | (d) A seal of a sealed wallet is a duplicate and changes nothing (the seal id is unique-value). |
 | `tgt-fund-sealed`, `tgt-child-blocks` | (f) A refund edge into a sealed wallet is refused; a child's refund lease blocks its parent's seal. |
-| `tgt-recover-seals` | (g) A wallet with no live lease, no seal, its children sealed and its destination open is sealed by `recover` and one seal whose transaction commits (one wallet; the theorem needs no crash before it). |
+| `tgt-recover-seals` | (g) A wallet recovery selects (no seal, no lease, no custody), its children sealed and its destination (its edge, or the admitting root) open, is sealed by one seal whose transaction commits (one wallet). |
+| `tgt-fence-reach`, `tgt-recovery-no-custody`, `tgt-recovery-seals-no-custody` | Finding 4: every reachable state is fenced: while the ledger recovers or is stopped no wallet is in custody, so recovery never seals a wallet in custody. |
+| `tgt-no-custody-refused` | 7a: on an open ledger a scope, debit or admission lease on an unsealed wallet that is no root and has no custody is refused with its own outcome. |
+| `tgt-charge-replay`, `tgt-charge-records` | 7b: a charge's commit that committed leaves its outcome (a receipt, or a zero outcome under its id); once it has one, replaying the charge moves no value. |
 | `tgt-unsettled-leased` | G1: in every reachable state, a record that is not settled holds its dispatch lease on its payer; `tgt-unsettled-blocks`: so the payer's seal cannot commit. |
 | `tgt-edges-ranked`, `led-edge-rank` | G2: the refund edges of every reachable state are fresh; along an edge the depth drops by one, so they have no cycle. |
 | `tgt-sweep-noop` | T3: a committed seal at a normal close (each member reservation's record, paid by the wallet, still on record) sweeps nothing, under the reservation premise. |
 | `tgt-g1-refused-settle` | On the late-release trace, a settle the caller layer refuses keeps the lease: the seal is refused, the wallet is blocked, the reservation keeps its 50 and the frozen release still commits. Before the fix (commit 8376de2e, `tgt-g1-hole`) the seal committed and consumed the 50. |
-| `tgt-traces` | (e, f, g) Computed traces: hold-strand and late-release end with the wallet sealed and it, its reservation and the nested wallet at zero; late-release's seal waits on the dispatch lease (the wallet is blocked); a settlement refused for good blocks it until a reboot, after which it is sealed and empty; a nested parent's seal waits on its child; after the seal a refund edge or a grant into the wallet is refused. |
+| `tgt-traces` | (e, f, g) Computed traces, every step enabled (each starts by booting and opening the ledger): hold-strand and late-release end with the wallet sealed and it, its reservation and the nested wallet at zero; late-release's seal waits on the dispatch lease (the wallet is blocked); a settlement refused for good blocks it until a reboot, after which it is sealed and empty; a nested parent's seal waits on its child; after the seal a refund edge or a grant into the wallet is refused; a historical wallet recovered by a boot that admits root 2 is sealed and returns to 2; a lease or a reservation on a wallet without custody is refused (7a). |
 
 Target premises: one writer per home (I5, the home lock); one close worker per ledger; progress
 (the store eventually commits a seal whose predicate holds: `tgt-recover-seals` takes the commit
@@ -208,19 +222,17 @@ Known limits (review G4–G8 and others), with no proof:
   the record (an admission paid elsewhere).
 - G7 (no target oracle) is addressed by the target oracle below; it covers the fix once its
   recordings exist (`oracle/post-fix`, pending the fix's module split).
-- Custody is not modelled apart from the refund edge: the model treats every wallet with an edge
-  as in custody, also after `crash`, so it grants leases and reservations the process would not
-  (the fix's lifecycle rework makes a lease on an unsealed wallet without custody an assertion).
 - A replayed `allocate-run!` resumes custody without a funding call (`resume-wallet!`); the
   model's `fund` refuses an existing account, so that path diverges.
-- No ledger lifecycle: recovery, drain and custody are not serialized (`:recovering`, `:open`,
-  `:stopping`, `:stopped` in the rework); `crash` stands for a stopped ledger.
-- A capped debit that finds nothing writes no outcome in the model (the baseline's `charge`), so a
-  replayed charge can debit later; the rework writes a stable zero outcome.
+- Recovery is per wallet: which wallets recovery selects (its skip set, and the ancestors of a
+  skipped wallet) and their order (leaves first) are not modelled; that a recovery seals every
+  wallet is not proved.
+- One admitting root per boot; a ledger shared by several admitted Rooms has them all in its
+  roots, and a historical wallet refunds to the root that admitted the recovery that recovered it.
+- The baseline's `charge` (pre-fix) has no zero outcome, as the code before the fix had none.
 - Not modelled: Run publication after the seal, or with `:pending` after a timeout (item 10);
   pricing (§9); the legacy pooled and root holds (historical); first-boot logging and archived
-  ledgers. A historical wallet without a refund edge returns to the source in the model, which
-  the ledger refuses; v4 sends it to the Room root (S4).
+  ledgers; the CLI entry claim.
 
 ## How to run
 

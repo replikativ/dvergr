@@ -58,7 +58,7 @@
 ;; Theorem (G3): every transfer of a seal is a consume into the sink or W's return to its refund
 ;; destination
 (a/theorem tgt-seal-legs [t :- Tgt, w :- Nat, now :- Nat]
-  (= (led-legs-ok w (led-dest (:edges t) w) (tgt-seal-cmds t w now)) true)
+  (= (led-legs-ok w (tgt-dest t w) (tgt-seal-cmds t w now)) true)
   (simp only [tgt-seal-cmds])
   (rw [led-legs-cat])
   (simp [led-sweep-legs led-return-legs]))

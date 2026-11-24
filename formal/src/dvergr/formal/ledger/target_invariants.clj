@@ -46,11 +46,16 @@
   (case (settle d) (simp only [tgt-base-leases]) (exact (And.left (And.right (tgt-release-le _ _ _ _)))))
   (all_goals (simp [tgt-base-leases])))
 
-(a/theorem tgt-base-commit-edges [t :- Tgt, c :- SysCmd, o :- SysOut] (= (:edges (tgt-base-commit t c o)) (:edges t))
-  (simp only [tgt-base-commit])
+(a/theorem tgt-lease-commit-edges [t :- Tgt, c :- SysCmd, o :- SysOut] (= (:edges (tgt-lease-commit t c o)) (:edges t))
+  (simp only [tgt-lease-commit])
   (cases e (Nat.beq (:res o) led-committed))
   (case true (simp only [e]) (rw [(tgt-base-leases-edges (tgt-with-sys t (:sys o)) c)]) (try (simp [tgt-with-sys])))
   (case false (simp [e tgt-with-sys])))
+
+(a/theorem tgt-base-commit-edges [t :- Tgt, c :- SysCmd, o :- SysOut] (= (:edges (tgt-base-commit t c o)) (:edges t))
+  (simp only [tgt-base-commit])
+  (rw [(And.left (And.right (And.right (And.right (tgt-zero-mark-frame (tgt-lease-commit t c o) c o)))))])
+  (exact (tgt-lease-commit-edges t c o)))
 
 ;; ---------------------------------------------------------------------------
 ;; Leases
@@ -249,15 +254,15 @@
 ;; a command whose committed step takes no lease
 (a/theorem tgt-commit-id [t :- Tgt, c :- SysCmd, o :- SysOut]
   (=> (= (tgt-takes-lease c) false) (= (tgt-li (tgt-with-sys t (:sys o))) true)
-      (= (tgt-li (tgt-base-commit t c o)) true))
+      (= (tgt-li (tgt-lease-commit t c o)) true))
   (intros hx h)
-  (simp only [tgt-base-commit])
+  (simp only [tgt-lease-commit])
   (cases e (Nat.beq (:res o) led-committed))
   (case true (try (simp only [])) (rw [(tgt-leases-none c (tgt-with-sys t (:sys o)) hx)]) (exact h))
   (case false (try (simp only [])) (exact h)))
 
 (a/theorem tgt-li-commit [t :- Tgt, b :- SysCmd]
-  (=> (= (tgt-li t) true) (= (tgt-li (tgt-base-commit t b (sys-step (:sys t) b))) true))
+  (=> (= (tgt-li t) true) (= (tgt-li (tgt-lease-commit t b (sys-step (:sys t) b))) true))
   (intro h)
   (simp only [tgt-li] at h)
   (have ne (= (Nat.beq led-refused-caller led-committed) false)) (rfl)
@@ -272,7 +277,7 @@
     (case true (simp only [hc sys-keep]) (exact h))
     (case false (simp only [hc]) (exact h)))
   (case (reserve d)
-    (simp only [tgt-base-commit sys-step sys-apply sys-eff sys-reserve])
+    (simp only [tgt-lease-commit sys-step sys-apply sys-eff sys-reserve])
     (cases hc (Bool.and (Bool.and (led-call-active (:calls (:sys t)) (:owner d) (:call d)) (Bool.not (led-nat-mem (:owner d) (:sealed (:sys t)))))
                         (Bool.and (led-disp-new (:disps (:sys t)) (:id d))
                                   (Bool.and (led-reserve-ok d) (Bool.and (Bool.not (:planned d)) (Bool.not (:settled d)))))))
@@ -320,7 +325,7 @@
           (case true (simp only [ha sys-disps]) (apply led-dall-put) (exact h) (exact (led-leased-same _ r _ rfl rfl rfl (led-dall-find _ _ _ _ h hf))))
           (case false (simp only [ha]) (apply led-dall-put) (exact h) (exact (led-leased-same _ r _ rfl rfl rfl (led-dall-find _ _ _ _ h hf))))))))
   (case (settle d)
-    (simp only [tgt-base-commit sys-step sys-apply sys-eff sys-settle])
+    (simp only [tgt-lease-commit sys-step sys-apply sys-eff sys-settle])
     (cases hf (led-find-disp (:disps (:sys t)) d))
     (case none (simp only [sys-keep ne tgt-with-sys tgt-li]) (exact h))
     (case (some r)
@@ -352,6 +357,9 @@
   (cases c)
   (case (base b)
     (simp only [tgt-step tgt-base])
+    (cases c0 (tgt-charge-replayed t b))
+    (case true (exact h))
+    (case false
     (cases c1 (tgt-base-ok t b))
     (case false (exact h))
     (case true
@@ -359,7 +367,11 @@
       (case false (exact h))
       (case true
         (show (= (tgt-li (tgt-base-commit t b (sys-step (:sys t) b))) true))
-        (exact (tgt-li-commit t b h)))))
+        (have fr := (tgt-zero-mark-frame (tgt-lease-commit t b (sys-step (:sys t) b)) b (sys-step (:sys t) b)))
+        (obtain [f1 [f2 [f3 f4]]] := fr)
+        (simp only [tgt-li tgt-base-commit])
+        (rw [f3 f1])
+        (exact (tgt-li-commit t b h))))))
   (case (fund w to)
     (simp only [tgt-step tgt-fund])
     (cases c1 (tgt-fund-ok t w to))
@@ -382,8 +394,8 @@
     (cases c1 (Nat.beq (tgt-phase t w) led-ph-open))
     (case false (exact h))
     (case true
-      (show (= (tgt-li (tgt-settle-phase (Tgt.mk (:sys t) (:leases t) (led-set-phase (:phases t) w led-ph-closing) (:seals t) (:edges t)) w)) true))
-      (have e := (tgt-settle-phase-le (Tgt.mk (:sys t) (:leases t) (led-set-phase (:phases t) w led-ph-closing) (:seals t) (:edges t)) w))
+      (show (= (tgt-li (tgt-settle-phase (Tgt.mk (:sys t) (:leases t) (led-set-phase (:phases t) w led-ph-closing) (:seals t) (:edges t) (:life t)) w)) true))
+      (have e := (tgt-settle-phase-le (Tgt.mk (:sys t) (:leases t) (led-set-phase (:phases t) w led-ph-closing) (:seals t) (:edges t) (:life t)) w))
       (obtain [e1 [e2 e3]] := e)
       (simp only [tgt-li])
       (rw [e1 e3])
@@ -402,23 +414,28 @@
           (show (= (tgt-li (tgt-sealed-state t w now)) true))
           (simp only [tgt-sealed-state])
           (apply tgt-li-rel)
-          (exact (led-li-kind (:leases t) (led-dest (:edges t) w) led-lk-child w (:disps (:sys t)) rfl h))))))
+          (exact (led-li-kind (:leases t) (tgt-dest t w) led-lk-child w (:disps (:sys t)) rfl h))))))
   (case crash (rfl))
   (case (recover w)
     (simp only [tgt-step tgt-recover])
-    (cases c1 (Bool.and (Bool.not (led-sealed-w (:seals t) w)) (Bool.not (led-has-lease (:leases t) w))))
+    (cases c1 (tgt-recover-ok t w))
     (all_goals (exact h)))
   (case (acquire w k s)
     (simp only [tgt-step tgt-acquire])
     (cases c1 (tgt-acquire-ok t w k))
     (case false (exact h))
-    (case true (exact (led-li-cons (:leases t) (LedLease.mk w k s) (:disps (:sys t)) h)))))
+    (case true (exact (led-li-cons (:leases t) (LedLease.mk w k s) (:disps (:sys t)) h))))
+  (case (ledger to r)
+    (simp only [tgt-step tgt-ledger])
+    (cases c1 (Nat.beq to led-ls-stopped))
+    (case false (exact h))
+    (case true (cases c2 (led-live (:leases t))) (case true (exact h)) (case false (rfl)))))
 
 (a/theorem tgt-li-reach [t :- Tgt] (=> (TgtReach t) (= (tgt-li t) true))
   (intro hr)
   (induction hr)
   (case (init t1 e) (rw [e]) (try (rfl)))
-  (case (step t1 c r ih) (exact (tgt-li-step t1 c ih)))
+  (case (step t1 c en r ih) (exact (tgt-li-step t1 c ih)))
   (case (env t1 e r ih) (exact ih)))
 
 ;; Theorem (G1): in every reachable target state, a record that is not settled holds its dispatch
@@ -456,6 +473,9 @@
   (cases c)
   (case (base b)
     (simp only [tgt-step tgt-base])
+    (cases c0 (tgt-charge-replayed t b))
+    (case true (exact h))
+    (case false
     (cases c1 (tgt-base-ok t b))
     (case false (exact h))
     (case true
@@ -464,7 +484,7 @@
       (case true
         (show (= (led-edges-fresh (:edges (tgt-base-commit t b (sys-step (:sys t) b)))) true))
         (rw [(tgt-base-commit-edges t b (sys-step (:sys t) b))])
-        (exact h))))
+        (exact h)))))
   (case (fund w to)
     (simp only [tgt-step tgt-fund])
     (cases c1 (tgt-fund-ok t w to))
@@ -488,8 +508,8 @@
     (cases c1 (Nat.beq (tgt-phase t w) led-ph-open))
     (case false (exact h))
     (case true
-      (show (= (led-edges-fresh (:edges (tgt-settle-phase (Tgt.mk (:sys t) (:leases t) (led-set-phase (:phases t) w led-ph-closing) (:seals t) (:edges t)) w))) true))
-      (rw [(And.left (And.right (tgt-settle-phase-le (Tgt.mk (:sys t) (:leases t) (led-set-phase (:phases t) w led-ph-closing) (:seals t) (:edges t)) w)))])
+      (show (= (led-edges-fresh (:edges (tgt-settle-phase (Tgt.mk (:sys t) (:leases t) (led-set-phase (:phases t) w led-ph-closing) (:seals t) (:edges t) (:life t)) w))) true))
+      (rw [(And.left (And.right (tgt-settle-phase-le (Tgt.mk (:sys t) (:leases t) (led-set-phase (:phases t) w led-ph-closing) (:seals t) (:edges t) (:life t)) w)))])
       (exact h)))
   (case (seal w now)
     (simp only [tgt-step tgt-seal])
@@ -509,19 +529,24 @@
   (case crash (exact h))
   (case (recover w)
     (simp only [tgt-step tgt-recover])
-    (cases c1 (Bool.and (Bool.not (led-sealed-w (:seals t) w)) (Bool.not (led-has-lease (:leases t) w))))
+    (cases c1 (tgt-recover-ok t w))
     (all_goals (exact h)))
   (case (acquire w k s)
     (simp only [tgt-step tgt-acquire])
     (cases c1 (tgt-acquire-ok t w k))
-    (all_goals (exact h))))
+    (all_goals (exact h)))
+  (case (ledger to r)
+    (simp only [tgt-step tgt-ledger])
+    (cases c1 (Nat.beq to led-ls-stopped))
+    (case false (exact h))
+    (case true (cases c2 (led-live (:leases t))) (all_goals (exact h)))))
 
 ;; Theorem (G2): every reachable target state's refund edges are fresh
 (a/theorem tgt-edges-ranked [t :- Tgt] (=> (TgtReach t) (= (led-edges-fresh (:edges t)) true))
   (intro hr)
   (induction hr)
   (case (init t1 e) (rw [e]) (try (rfl)))
-  (case (step t1 c r ih) (exact (tgt-edges-step t1 c ih)))
+  (case (step t1 c en r ih) (exact (tgt-edges-step t1 c ih)))
   (case (env t1 e r ih) (exact ih)))
 
 ;; the depth of w: the number of refund edges from w to a wallet without one
