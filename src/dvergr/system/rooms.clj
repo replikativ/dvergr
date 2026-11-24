@@ -93,6 +93,12 @@
                     error))
     (:ctx (assert-readable-entry! room-id (get @room-ctxs room-id)))))
 
+(defn room-contexts
+  "Room id → its own execution context, for every Room whose native stores
+   this process holds: what `release-room-stores!` releases."
+  []
+  (into {} (map (fn [[id entry]] [id (:ctx entry)])) @room-ctxs))
+
 (defn- replace-entry! [id expected replacement]
   (loop []
     (let [before @room-ctxs]

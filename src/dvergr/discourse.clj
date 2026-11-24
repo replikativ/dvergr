@@ -392,7 +392,7 @@
   ;; anything of the Room starts or admits work: a failure throws, and the
   ;; Room is not built (the next attempt recovers again)
   (when store
-    ((requiring-resolve 'dvergr.resource/ensure-ledger-recovered!) {:id id :store store}))
+    ((requiring-resolve 'dvergr.resource.recovery/ensure-ledger-recovered!) {:id id :store store}))
   (let [slug  (or slug (name id))
         title (or title slug)
         ;; Durability-first (durable-cursor bus): the bus persists each
@@ -1751,9 +1751,8 @@
                                  (when (identical? f (root-of f))
                                    [(:id f) (and (contains? #{:open :transferred :incomplete} (fork-status f))
                                                  (systems/abandon! (fork-handle f)))])))
-                         forks)
-         result
-         (reduce
+                         forks)]
+     (reduce
           (fn [acc fork]
             (let [r (try (close-room! fork {:deadline-ms deadline-ms})
                          (catch clojure.lang.ExceptionInfo e
@@ -1765,24 +1764,23 @@
                         (update acc :not-abandoned conj (:id fork)))]
               (if (= :stuck (:status r))
                 (assoc-in acc [:stuck (:id fork)] (:open r))
-                (let [acc (try (forks/return! (:id (fork-handle fork)))
-                               (update acc ::closing conj fork)
-                               (catch Throwable t
-                                 (tel/log! {:level :warn :id ::fork-wallet-not-returned
-                                            :data {:room (:id fork) :error (ex-message t)}}
-                                           "A fork's wallet could not be closed at stop; boot recovery seals it")
-                                 acc))]
+                (do
+                  ;; its wallet's close is only asked for here: the daemon's
+                  ;; drain (`dvergr.resource.lifecycle/drain!`) waits for all
+                  ;; of them at once
+                  (try (forks/return! (:id (fork-handle fork)))
+                       (catch Throwable t
+                         (tel/log! {:level :warn :id ::fork-wallet-not-returned
+                                    :data {:room (:id fork) :error (ex-message t)}}
+                                   "A fork's wallet could not be closed at stop; boot recovery seals it")))
                   ;; its record left the process (boot cleanup owns it now):
                   ;; the closed fork room leaves the registry with its daemon
                   (when (get abandoned (:id (root-of fork)))
                     (rreg/unregister! (:id fork)))
                   acc))))
-          {:abandoned [] :not-abandoned [] :stuck {} ::closing []}
+          {:abandoned [] :not-abandoned [] :stuck {}}
           ;; children before their parents
-          (sort-by #(- (count (str (:slug %)))) forks))]
-     ;; the closes are only asked for here: the daemon's drain
-     ;; (`dvergr.resource/drain-closes!`) waits for all of them at once
-     (dissoc result ::closing))))
+          (sort-by #(- (count (str (:slug %)))) forks)))))
 
 (defn- post-event! [event]
   (try (peer-bus/post! event)

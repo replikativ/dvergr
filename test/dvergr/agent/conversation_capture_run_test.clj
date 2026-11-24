@@ -10,6 +10,7 @@
             [dvergr.chat.context :as chat]
             [dvergr.model.providers :as providers]
             [dvergr.resource :as resource]
+            [dvergr.resource.lifecycle :as lifecycle]
             [dvergr.room.store :as store]
             [konserve.core :as k]
             [org.replikativ.spindel.core :as sp]
@@ -178,7 +179,7 @@
                (let [remaining (into {} (filter (fn [[_ amount]] (pos? amount)))
                                      (resource/run-balance room id))]
                  (when (seq remaining)
-                   (resource/close-wallet! room id)
-                   (resource/await-closed! room id 10000))
+                   (lifecycle/close-wallet! room id)
+                   (lifecycle/await-closed! room id 10000))
                  (is (empty? (resource/run-balance room id))
                      "The deliberately retained fixture grant is returned before deleting its store"))))))))))

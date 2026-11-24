@@ -34,6 +34,8 @@
    :-transfer-resources!        :runtime
    :-resource-balance     {:read-by #{:room/wallet}}
    :-resource-receipt     :internal
+   :-mark!                :runtime
+   :-marked?              :internal
    :-resource-read-view   :internal
    ;; attention (routing state, not a user-facing record)
    :-store-attention!     :runtime

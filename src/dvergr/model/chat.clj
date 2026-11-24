@@ -10,6 +10,7 @@
             [dvergr.model.registry :as registry]
             [dvergr.model.subscription :as subscription]
             [dvergr.resource :as resource]
+            [dvergr.resource.dispatch :as dispatch]
             [hato.client :as hc]
             [jsonista.core :as json]
             [clojure.java.io :as io]
@@ -193,10 +194,10 @@
         {:keys [url headers body credentials]} (p/build-request provider messages opts)
 
         ;; Make HTTP request; a funded dispatch reserves a bound of its cost
-        ;; (`resource/reserve-dispatch!`)
-        response (binding [resource/*dispatch-bound*
+        ;; (`dispatch/reserve-dispatch!`)
+        response (binding [dispatch/*dispatch-bound*
                            (when resource/*model-scope*
-                             (resource/dispatch-bound
+                             (dispatch/dispatch-bound
                               model-def
                               body
                               (alength (.getBytes ^String (json/write-value-as-string body) "UTF-8"))
@@ -365,10 +366,10 @@
       ;; Every dispatch of a funded call reserved a bound of its cost; they
       ;; are settled here, once each: the answer's consumes its usage's cost,
       ;; the rest are kept unless the provider refused them
-      ;; (`resource/settle-dispatches!`). A settled answer is paid: it says so
+      ;; (`dispatch/settle-dispatches!`). A settled answer is paid: it says so
       ;; (`:usage-settled`), and its consumers record its usage without
       ;; charging it again.
-      (resource/with-dispatch-accounting
+      (dispatch/with-dispatch-accounting
         (let [response
               (try
                 (loop [attempt 0]
@@ -384,12 +385,12 @@
                           (recur (inc attempt)))
                       (assoc (:response r) :model model-id))))
                 (catch Throwable e
-                  (resource/settle-dispatches! nil)
+                  (dispatch/settle-dispatches! nil)
                   (throw e)))
-              reserved? (some :reserve-command @resource/*dispatches*)
+              reserved? (some :reserve-command @dispatch/*dispatches*)
               ;; a wallet pays the settled answer: its settlement debits it,
               ;; also beyond (or without) a reservation
-              paid? (some #(get-in % [:payer :wallet]) @resource/*dispatches*)
+              paid? (some #(get-in % [:payer :wallet]) @dispatch/*dispatches*)
               ;; only usage the provider reported as final settles: a stream
               ;; that ended without it, or an unpriced answer, forfeits its
               ;; reservation, which then stands for its cost, so no usage is
@@ -400,7 +401,7 @@
                        ((requiring-resolve 'dvergr.model.pricing/priced-usage) model-id usage))
               response (cond-> response priced (assoc :priced priced))
               cost (when (:priced? priced) (:microdollars priced))]
-          (resource/settle-dispatches! cost)
+          (dispatch/settle-dispatches! cost)
           (cond
             (and reserved? (nil? cost)) (assoc response
                                                :usage {:input-tokens 0 :output-tokens 0}

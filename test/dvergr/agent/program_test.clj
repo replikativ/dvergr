@@ -19,6 +19,7 @@
             [dvergr.model.providers :as providers]
             [dvergr.agent.spend :as spend]
             [dvergr.resource :as resource]
+            [dvergr.resource.lifecycle :as lifecycle]
             [dvergr.room.registry :as registry]
             [dvergr.rooms.forks :as forks]
             [dvergr.room.store :as room-store]
@@ -299,8 +300,8 @@
         (is (same-receipt? consume-a consume-b)
             "consume retry does not acquire a new timestamp")
         (is (= :duplicate (:status consume-b))))
-      (let [close! #(do (resource/close-wallet! room run-id)
-                        (resource/await-closed! room run-id 10000))
+      (let [close! #(do (lifecycle/close-wallet! room run-id)
+                        (lifecycle/await-closed! room run-id 10000))
             close-a (close!)
             close-b (close!)]
         (is (= :sealed (:state close-a) (:state close-b))
@@ -1540,8 +1541,8 @@
       (testing "a child returning while the subtree is read changes nothing"
         (with-redefs [run/runs (fn [& args]
                                  (when (compare-and-set! returned? false true)
-                                   (resource/close-wallet! room c)
-                                   (resource/await-closed! room c 10000))
+                                   (lifecycle/close-wallet! room c)
+                                   (lifecycle/await-closed! room c 10000))
                                  (apply runs args))]
           (is (= {} (budget/spend-by-role room r))))
         (is @returned?))
@@ -1564,8 +1565,8 @@
       (resource/allocate-run! room r nil (md 100M))
       (resource/allocate-run! room c r (md 80M))
       (resource/consume! room c {:id (random-uuid) :resources (md 5M)})
-      (resource/close-wallet! room c)
-      (is (= :sealed (:state (resource/await-closed! room c 10000))))
+      (lifecycle/close-wallet! room c)
+      (is (= :sealed (:state (lifecycle/await-closed! room c 10000))))
       (is (= (md 5M) (budget/spend-of room c)) "it returned 75 and consumed 5")
       (is (= {} (budget/spend-of room r)))
       (is (= {:judge (md 5M)} (budget/spend-by-role room r)))
@@ -2043,6 +2044,8 @@
                   (-allocate-resource-wallet! [_ wallet transfer] (room-store/-allocate-resource-wallet! st wallet transfer))
                   (-resource-balance [_ account] (room-store/-resource-balance st account))
                   (-resource-receipt [_ id] (room-store/-resource-receipt st id))
+                  (-mark! [_ id] (room-store/-mark! st id))
+                  (-marked? [_ id] (room-store/-marked? st id))
                   (-transfer-resources! [_ command]
                     (let [value (room-store/-transfer-resources! st command)]
                       (when (and @fail? (= :consume (:kind command))
@@ -2642,3 +2645,46 @@
                   (is (= expected (:run/status (run/run room (deref child-id 1000 nil))))
                       "the child's end")))))
           (finally (d/close-room! room)))))))
+
+(deftest a-single-use-run-enters-once-whatever-its-debit-replays
+  ;; the admission debit keeps its stable id; the entry is claimed apart:
+  ;; a debit replayed as a duplicate (its acknowledgement lost, or a failure
+  ;; before the entry) enters, and only a second entry is refused
+  (doseq [[case debit entered?]
+          [["a replayed debit with no entry yet enters" {:status :duplicate} true]
+           ["a second entry is refused" nil false]]]
+    (testing case
+      (let [[room conn] (resource-test-room (keyword (str "cli-entry-" (random-uuid))))
+            calls (atom [])
+            team (roster/make-agent
+                  (roster/make-roster)
+                  {:id :worker :tools #{} :model-policy {:provider :claude-code :model "claude-code-haiku"}
+                   :program {:kind :llm :execution-mode :text :single-use? true
+                             :max-model-steps 1 :auto-compact? false}})
+            consume! resource/consume!
+            claim! resource/claim-cli-entry!]
+        (try
+          (resource/install-unit! room {:symbol resource/cli-run-admissions :name "CLI Run admissions" :precision 0})
+          (resource/mint! room {:id (random-uuid) :resources {resource/cli-run-admissions 1M}})
+          (with-redefs [providers/ensure-initialized! (constantly nil)
+                        providers/get-provider! (constantly (claude-code/create {}))
+                        claude-code/execution-policy (constantly {:version 1 :mode :text :cli-version "test"})
+                        model-chat/chat (fn [_ opts]
+                                          (swap! calls conj opts)
+                                          {:content "" :usage {:input-tokens 0 :output-tokens 0}
+                                           :stop-reason :end-turn})
+                        ;; the debit as its replay answers it
+                        resource/consume! (fn [room run-id spec]
+                                            (let [r (consume! room run-id spec)] (or debit r)))
+                        ;; an earlier entry claimed it already
+                        resource/claim-cli-entry! (fn [room run-id]
+                                                    (when-not entered? (claim! room run-id))
+                                                    (claim! room run-id))]
+            (let [handle (binding [v2/*world* (:ctx room)]
+                           (program/hire! room team :worker
+                                          {:task "Enter once" :settlement :discard
+                                           :resources {resource/cli-run-admissions 1M}}))
+                  result (binding [v2/*world* (:ctx room)] @handle)]
+              (is (= (if entered? 1 0) (count @calls)) (pr-str result))
+              (is (false? (claim! room (program/run-id handle))) "its one entry is claimed")))
+          (finally (close-resource-test-room! room conn)))))))

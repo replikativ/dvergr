@@ -151,6 +151,13 @@
   (-transfer-resources! [this spec]
     "Commit a governed :mint/:grant/:consume/:return transfer spec.")
 
+  (-mark! [this id]
+    "Record durable marker `id` (a uuid) in the ledger once: `:marked`, or
+     `:exists` when it was recorded before.")
+
+  (-marked? [this id]
+    "Is durable marker `id` recorded in the ledger?")
+
   (-resource-receipt [this transfer-id]
     "Return the durable transfer receipt, or nil."))
 
@@ -169,7 +176,8 @@
     "The identity of the ledger this store holds (one close worker each).")
   (-recover-ledger! [this opts]
     "The cold-start recovery of this ledger (`dvergr.resource.seal/recover!`,
-     opts `:skip? :default-root :log-plan!`): its plan's summary."))
+     opts `:default-root :log-plan!`), under its recovery fence: its plan's
+     summary."))
 
 (defprotocol PResourceReadView
   "Optional immutable, eager resource-ledger snapshot for attribution.

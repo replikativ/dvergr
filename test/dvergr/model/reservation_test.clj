@@ -13,10 +13,14 @@
             [dvergr.model.gateway :as gateway]
             [dvergr.model.provider :as provider]
             [dvergr.model.registry :as registry]
-            [dvergr.agent.spend]
-            [dvergr.chat.accounting]
+            [dvergr.agent.spend :as spend]
+            [dvergr.catalog.room :as catalog-room]
+            [dvergr.chat.accounting :as acct]
+            [dvergr.model.pricing :as pricing]
             [dvergr.model.api.anthropic]
             [dvergr.resource :as resource]
+            [dvergr.resource.dispatch :as dispatch]
+            [dvergr.resource.lifecycle :as lifecycle]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.room.store :as store]
             [jsonista.core :as json]
@@ -69,8 +73,8 @@
             (f room run-id))
           (finally
             ;; the Run's wallet closes as its finish closes it
-            (resource/close-wallet! room run-id)
-            (resource/await-closed! room run-id 10000)
+            (lifecycle/close-wallet! room run-id)
+            (lifecycle/await-closed! room run-id 10000)
             (run/finish! run-id :completed)
             (d/close-room! room)
             (dh/release conn)))))))
@@ -89,6 +93,8 @@
                   (-allocate-resource-wallet! [_ wallet transfer] (store/-allocate-resource-wallet! st wallet transfer))
                   (-resource-balance [_ account] (store/-resource-balance st account))
                   (-resource-receipt [_ id] (store/-resource-receipt st id))
+                  (-mark! [_ id] (store/-mark! st id))
+                  (-marked? [_ id] (store/-marked? st id))
                   (-transfer-resources! [_ command] (fault #(store/-transfer-resources! st command) command)))]
     ;; Protocol calls compile to interface dispatch; redefining their Vars
     ;; would silently leave the real implementation uninstrumented.
@@ -100,8 +106,8 @@
     (fn [room run-id]
       (doseq [kind [:consume :return]]
         (binding [gateway/*request-fn* (constantly {:status 200})
-                  resource/*dispatches* (atom [])
-                  resource/*dispatch-bound* 5000M]
+                  dispatch/*dispatches* (atom [])
+                  dispatch/*dispatch-bound* 5000M]
           (gateway/request! request)
           (let [fail? (atom true) commands (atom [])]
             (with-transfer-fault room
@@ -112,9 +118,9 @@
                     (throw (IOException. "Committed; acknowledgement lost")))
                   result))
               (fn []
-                (is (thrown? clojure.lang.ExceptionInfo (resource/settle-dispatches! 1200M)))
-                (is (seq @resource/*dispatches*) "Unacknowledged settlement stays reachable")
-                (resource/settle-dispatches! 1200M)
+                (is (thrown? clojure.lang.ExceptionInfo (dispatch/settle-dispatches! 1200M)))
+                (is (seq @dispatch/*dispatches*) "Unacknowledged settlement stays reachable")
+                (dispatch/settle-dispatches! 1200M)
                 (doseq [[_ attempts] (group-by :id @commands)]
                   (is (apply = attempts) "Replay keeps the exact command, including audit timestamps")))))))
       (is (= 47600M (left room run-id))))))
@@ -123,7 +129,7 @@
   (with-funded-run
     1M 10000M
     (fn [room run-id]
-      (binding [resource/*dispatches* (atom []) resource/*dispatch-bound* 5000M]
+      (binding [dispatch/*dispatches* (atom []) dispatch/*dispatch-bound* 5000M]
         (let [fail? (atom true) entered (atom 0)]
           (with-transfer-fault room
             (fn [commit! _command]
@@ -135,8 +141,8 @@
               (binding [gateway/*request-fn* (fn [_] (swap! entered inc) {:status 200})]
                 (is (thrown? clojure.lang.ExceptionInfo (gateway/request! request))))
               (is (zero? @entered))
-              (is (seq @resource/*dispatches*))
-              (resource/settle-dispatches! nil)
+              (is (seq @dispatch/*dispatches*))
+              (dispatch/settle-dispatches! nil)
               (is (= 10000M (left room run-id)))
               (is (= 1M (get (resource/run-balance room run-id) resource/model-dispatches))))))))))
 
@@ -144,9 +150,9 @@
   (with-funded-run
     3M 10000M
     (fn [room run-id]
-      (let [owner (resource/make-dispatch-owner) fail? (atom true) commands (atom [])]
+      (let [owner (dispatch/make-dispatch-owner) fail? (atom true) commands (atom [])]
         (binding [resource/*model-scope* (assoc resource/*model-scope* :dispatch-owner owner)
-                  resource/*dispatch-bound* 5000M
+                  dispatch/*dispatch-bound* 5000M
                   gateway/*request-fn* (constantly {:status 200})]
           (with-transfer-fault
             room
@@ -159,18 +165,18 @@
                 result))
             (fn []
               (is (thrown? clojure.lang.ExceptionInfo
-                           (resource/with-dispatch-accounting
+                           (dispatch/with-dispatch-accounting
                              (gateway/request! request)
-                             (resource/settle-dispatches! 1200M))))
-              (is (= :pending (:reservation-reconciliation (resource/dispatch-accounting-state owner))))
-              (is (= [:exited] (mapv :phase (:calls (resource/dispatch-accounting-state owner)))))
+                             (dispatch/settle-dispatches! 1200M))))
+              (is (= :pending (:reservation-reconciliation (dispatch/dispatch-accounting-state owner))))
+              (is (= [:exited] (mapv :phase (:calls (dispatch/dispatch-accounting-state owner)))))
               (reset! fail? false)
-              (let [a (future (resource/reconcile-dispatch-owner! owner) :done)
-                    b (future (resource/reconcile-dispatch-owner! owner) :done)]
+              (let [a (future (dispatch/reconcile-dispatch-owner! owner room run-id) :done)
+                    b (future (dispatch/reconcile-dispatch-owner! owner room run-id) :done)]
                 (is (= :done (deref a 5000 :timeout)))
                 (is (= :done (deref b 5000 :timeout))))
-              (is (= :complete (:reservation-reconciliation (resource/dispatch-accounting-state owner))))
-              (is (= :settled (:usage-consumption (resource/dispatch-accounting-state owner))))
+              (is (= :complete (:reservation-reconciliation (dispatch/dispatch-accounting-state owner))))
+              (is (= :settled (:usage-consumption (dispatch/dispatch-accounting-state owner))))
               (is (= 8800M (left room run-id)))
               (is (thrown? clojure.lang.ExceptionInfo (gateway/request! request)))
               (doseq [[_ attempts] (group-by :id @commands)] (is (apply = attempts))))))))))
@@ -179,7 +185,7 @@
   (with-funded-run
     1M 1000M
     (fn [room run-id]
-      (let [owner (resource/make-dispatch-owner) fail? (atom true) entered (atom 0)]
+      (let [owner (dispatch/make-dispatch-owner) fail? (atom true) entered (atom 0)]
         (binding [resource/*model-scope* (assoc resource/*model-scope* :dispatch-owner owner)
                   resource/*spend-wallet* nil
                   gateway/*request-fn* (fn [_] (swap! entered inc) {:status 200})]
@@ -193,10 +199,10 @@
             (fn []
               (is (thrown? clojure.lang.ExceptionInfo (gateway/request! request)))
               (is (zero? @entered))
-              (is (= :pending (:reservation-reconciliation (resource/dispatch-accounting-state owner))))
+              (is (= :pending (:reservation-reconciliation (dispatch/dispatch-accounting-state owner))))
               (reset! fail? false)
-              (resource/reconcile-dispatch-owner! owner)
-              (is (= :complete (:reservation-reconciliation (resource/dispatch-accounting-state owner))))
+              (dispatch/reconcile-dispatch-owner! owner room run-id)
+              (is (= :complete (:reservation-reconciliation (dispatch/dispatch-accounting-state owner))))
               (is (= {resource/microdollars 1000M} (resource/run-balance room run-id)))
               (is (zero? @entered)))))))))
 
@@ -204,11 +210,11 @@
   (with-funded-run
     1M 10000M
     (fn [room run-id]
-      (let [owner (resource/make-dispatch-owner) fail? (atom true) closed? (atom false)
+      (let [owner (dispatch/make-dispatch-owner) fail? (atom true) closed? (atom false)
             body (proxy [ByteArrayInputStream] [(byte-array 0)]
                    (close [] (reset! closed? true)))]
         (binding [resource/*model-scope* (assoc resource/*model-scope* :dispatch-owner owner)
-                  resource/*dispatch-bound* 5000M
+                  dispatch/*dispatch-bound* 5000M
                   gateway/*request-fn* (constantly {:status 400 :body body})]
           (with-transfer-fault
             room
@@ -219,30 +225,30 @@
                 result))
             (fn []
               (let [error (try (gateway/request! request) nil (catch Exception e e))]
-                (is (= :dvergr.resource/dispatch-accounting-failed (:type (ex-data error))))
+                (is (= ::dispatch/dispatch-accounting-failed (:type (ex-data error))))
                 (is (false? (@#'chat/retryable-error? error))))
               (is @closed?)
               (reset! fail? false)
-              (resource/reconcile-dispatch-owner! owner)
+              (dispatch/reconcile-dispatch-owner! owner room run-id)
               (is (= 10000M (left room run-id))))))))))
 
 (deftest active-call-is-not-physical-return-and-sealed-scope-cannot-admit
-  (let [owner (resource/make-dispatch-owner) entered (promise) release (promise)
+  (let [owner (dispatch/make-dispatch-owner) entered (promise) release (promise)
         worker (future
                  (binding [resource/*model-scope* {:dispatch-owner owner}]
-                   (resource/with-dispatch-accounting
+                   (dispatch/with-dispatch-accounting
                      (deliver entered true) @release)))
         finalizer (atom nil)]
     (try
       (is (= true (deref entered 5000 :timeout)))
-      (reset! finalizer (future (resource/reconcile-dispatch-owner! owner) :returned))
+      (reset! finalizer (future (dispatch/reconcile-dispatch-owner! owner nil nil) :returned))
       (loop [remaining 100]
         (when (and (pos? remaining) (not (:sealed? @owner)))
           (Thread/sleep 5) (recur (dec remaining))))
       (is (:sealed? @owner))
       (is (= :waiting (deref @finalizer 20 :waiting)))
       (binding [resource/*model-scope* {:dispatch-owner owner}]
-        (is (thrown? clojure.lang.ExceptionInfo (resource/with-dispatch-accounting :late))))
+        (is (thrown? clojure.lang.ExceptionInfo (dispatch/with-dispatch-accounting :late))))
       (finally (deliver release :exited) (deref worker 5000 nil)
                (when @finalizer (is (= :returned (deref @finalizer 5000 :timeout))))))))
 
@@ -250,27 +256,27 @@
   (with-funded-run
     2M 10000M
     (fn [room run-id]
-      (let [owner (resource/make-dispatch-owner)]
+      (let [owner (dispatch/make-dispatch-owner)]
         (binding [resource/*model-scope* (assoc resource/*model-scope* :dispatch-owner owner)
                   gateway/*request-fn* (constantly {:status 200})]
-          (resource/with-dispatch-accounting
-            (binding [resource/*dispatch-bound* 5000M] (gateway/request! request))
-            (let [outer resource/*dispatches*]
-              (resource/with-dispatch-accounting
-                (is (not (identical? outer resource/*dispatches*)))
-                (binding [resource/*dispatch-bound* 2000M] (gateway/request! request))
-                (resource/settle-dispatches! 100M)))
-            (resource/settle-dispatches! 1000M))
+          (dispatch/with-dispatch-accounting
+            (binding [dispatch/*dispatch-bound* 5000M] (gateway/request! request))
+            (let [outer dispatch/*dispatches*]
+              (dispatch/with-dispatch-accounting
+                (is (not (identical? outer dispatch/*dispatches*)))
+                (binding [dispatch/*dispatch-bound* 2000M] (gateway/request! request))
+                (dispatch/settle-dispatches! 100M)))
+            (dispatch/settle-dispatches! 1000M))
           (is (= 8900M (left room run-id)))
-          (is (= :complete (:reservation-reconciliation (resource/dispatch-accounting-state owner)))))))))
+          (is (= :complete (:reservation-reconciliation (dispatch/dispatch-accounting-state owner)))))))))
 
 (deftest a-refused-settlement-command-remains-an-outstanding-obligation
   (with-funded-run
     1M 10000M
     (fn [room run-id]
-      (let [owner (resource/make-dispatch-owner) fail? (atom true)]
+      (let [owner (dispatch/make-dispatch-owner) fail? (atom true)]
         (binding [resource/*model-scope* (assoc resource/*model-scope* :dispatch-owner owner)
-                  resource/*dispatch-bound* 5000M gateway/*request-fn* (constantly {:status 200})]
+                  dispatch/*dispatch-bound* 5000M gateway/*request-fn* (constantly {:status 200})]
           (with-transfer-fault
             room
             (fn [commit! command]
@@ -279,23 +285,23 @@
                 (commit!)))
             (fn []
               (is (thrown? clojure.lang.ExceptionInfo
-                           (resource/with-dispatch-accounting
-                             (gateway/request! request) (resource/settle-dispatches! 1200M))))
-              (is (= :pending (:reservation-reconciliation (resource/dispatch-accounting-state owner))))
-              (is (= :submitted (-> (resource/dispatch-accounting-state owner) :calls first :dispatches first :release-command-state)))
+                           (dispatch/with-dispatch-accounting
+                             (gateway/request! request) (dispatch/settle-dispatches! 1200M))))
+              (is (= :pending (:reservation-reconciliation (dispatch/dispatch-accounting-state owner))))
+              (is (= :submitted (-> (dispatch/dispatch-accounting-state owner) :calls first :dispatches first :release-command-state)))
               (reset! fail? false)
-              (resource/reconcile-dispatch-owner! owner)
+              (dispatch/reconcile-dispatch-owner! owner room run-id)
               (is (= 8800M (left room run-id)))
-              (is (= :complete (:reservation-reconciliation (resource/dispatch-accounting-state owner)))))))))))
+              (is (= :complete (:reservation-reconciliation (dispatch/dispatch-accounting-state owner)))))))))))
 
 (deftest raw-success-response-closes-if-its-final-accounting-loses-acknowledgement
   (with-funded-run
     1M 10000M
     (fn [room run-id]
-      (let [owner (resource/make-dispatch-owner) fail? (atom true) closed? (atom false)
+      (let [owner (dispatch/make-dispatch-owner) fail? (atom true) closed? (atom false)
             body (proxy [ByteArrayInputStream] [(byte-array 0)] (close [] (reset! closed? true)))]
         (binding [resource/*model-scope* (assoc resource/*model-scope* :dispatch-owner owner)
-                  resource/*dispatch-bound* 5000M gateway/*request-fn* (constantly {:status 200 :body body})]
+                  dispatch/*dispatch-bound* 5000M gateway/*request-fn* (constantly {:status 200 :body body})]
           (with-transfer-fault
             room
             (fn [commit! command]
@@ -307,24 +313,24 @@
             (fn []
               (is (thrown? clojure.lang.ExceptionInfo (gateway/request! request)))
               (is @closed?)
-              (is (= :pending (:reservation-reconciliation (resource/dispatch-accounting-state owner))))
+              (is (= :pending (:reservation-reconciliation (dispatch/dispatch-accounting-state owner))))
               (reset! fail? false)
-              (resource/reconcile-dispatch-owner! owner)
+              (dispatch/reconcile-dispatch-owner! owner room run-id)
               (is (= 5000M (left room run-id)))
-              (is (= :complete (:reservation-reconciliation (resource/dispatch-accounting-state owner)))))))))))
+              (is (= :complete (:reservation-reconciliation (dispatch/dispatch-accounting-state owner)))))))))))
 
 (deftest original-cleanup-hands-off-only-after-it-stops-touching-the-call
-  (let [owner (resource/make-dispatch-owner) entered (promise) release (promise)
+  (let [owner (dispatch/make-dispatch-owner) entered (promise) release (promise)
         worker (atom nil) finalizer (atom nil)]
     (try
-      (with-redefs [resource/settle-dispatches! (fn [_] (deliver entered true) @release)]
+      (with-redefs [dispatch/settle-dispatches! (fn [_] (deliver entered true) @release)]
         (reset! worker (future
                          (binding [resource/*model-scope* {:dispatch-owner owner}]
-                           (try (resource/with-dispatch-accounting (throw (ex-info "Original failure" {})))
+                           (try (dispatch/with-dispatch-accounting (throw (ex-info "Original failure" {})))
                                 (catch Exception _ :failed)))))
         (is (= true (deref entered 5000 :timeout)))
-        (is (= [:active] (mapv :phase (:calls (resource/dispatch-accounting-state owner)))))
-        (reset! finalizer (future (resource/reconcile-dispatch-owner! owner) :done))
+        (is (= [:active] (mapv :phase (:calls (dispatch/dispatch-accounting-state owner)))))
+        (reset! finalizer (future (dispatch/reconcile-dispatch-owner! owner nil nil) :done))
         (is (= :waiting (deref @finalizer 20 :waiting)))
         (deliver release true)
         (is (= :failed (deref @worker 5000 :timeout)))
@@ -339,26 +345,26 @@
     2M 10000M
     (fn [_ _]
       (doseq [start-before-exit? [true false]]
-        (let [owner (resource/make-dispatch-owner) start (promise) entered (promise) release (promise)
+        (let [owner (dispatch/make-dispatch-owner) start (promise) entered (promise) release (promise)
               child (atom nil)]
           (try
             (binding [resource/*model-scope* (assoc resource/*model-scope* :dispatch-owner owner)
-                      resource/*dispatch-bound* 0M
+                      dispatch/*dispatch-bound* 0M
                       gateway/*request-fn* (fn [_] (deliver entered true) @release {:status 200})]
-              (resource/with-dispatch-accounting
+              (dispatch/with-dispatch-accounting
                 (reset! child (future @start (gateway/request! request)))
                 (when start-before-exit?
                   (deliver start true)
                   (is (= true (deref entered 5000 :timeout)))))
               (deliver start true)
               (is (= true (deref entered 5000 :timeout)))
-              (let [state (resource/dispatch-accounting-state owner)]
+              (let [state (dispatch/dispatch-accounting-state owner)]
                 (is (= :pending (:reservation-reconciliation state)))
                 (is (= 1 (count (:calls state)))))
               (deliver release true)
               (is (= 200 (:status (deref @child 5000 nil))))
-              (resource/reconcile-dispatch-owner! owner)
-              (is (= :complete (:reservation-reconciliation (resource/dispatch-accounting-state owner)))))
+              (dispatch/reconcile-dispatch-owner! owner nil nil)
+              (is (= :complete (:reservation-reconciliation (dispatch/dispatch-accounting-state owner)))))
             (finally (deliver start true) (deliver release true)
                      (when @child (deref @child 5000 nil)))))))))
 
@@ -374,15 +380,15 @@
     2M 1000000M
     (fn [room run-id]
       (binding [gateway/*request-fn* (fn [_] {:status 200})
-                resource/*dispatches* (atom [])
-                resource/*dispatch-bound* 5000M]
+                dispatch/*dispatches* (atom [])
+                dispatch/*dispatch-bound* 5000M]
         (gateway/request! request)
         (is (= 995000M (left room run-id)) "the bound is reserved before the answer")
-        (resource/settle-dispatches! 1200M)
+        (dispatch/settle-dispatches! 1200M)
         (is (= 998800M (left room run-id)) "the rest returns once the usage is known")
         (is (= 1200M (consumed room)) "the settlement consumed the usage's cost: nothing is held")
         (testing "settling again changes nothing"
-          (resource/settle-dispatches! 1200M)
+          (dispatch/settle-dispatches! 1200M)
           (is (= 998800M (left room run-id)))
           (is (= 1200M (consumed room))))
         (testing "a further charge is a charge of its own, from the wallet"
@@ -394,14 +400,14 @@
     2M 10000M
     (fn [room run-id]
       (binding [gateway/*request-fn* (fn [_] {:status 200})
-                resource/*dispatches* (atom [])
-                resource/*dispatch-bound* 1000M]
+                dispatch/*dispatches* (atom [])
+                dispatch/*dispatch-bound* 1000M]
         (gateway/request! request)
-        (resource/settle-dispatches! 1200M)
+        (dispatch/settle-dispatches! 1200M)
         (is (= 8800M (left room run-id)) "1000 from the reservation, 200 from the wallet")
         (is (= 1200M (consumed room)))
         (testing "settling again debits the rest once"
-          (resource/settle-dispatches! 1200M)
+          (dispatch/settle-dispatches! 1200M)
           (is (= 8800M (left room run-id))))))))
 
 (deftest an-excess-debit-whose-acknowledgement-was-lost-is-found-by-its-receipt
@@ -409,8 +415,8 @@
     2M 10000M
     (fn [room run-id]
       (binding [gateway/*request-fn* (fn [_] {:status 200})
-                resource/*dispatches* (atom [])
-                resource/*dispatch-bound* 1000M]
+                dispatch/*dispatches* (atom [])
+                dispatch/*dispatch-bound* 1000M]
         (gateway/request! request)
         (let [wallet (kontor.resource/account-ref (resource/run-wallet-id run-id))
               lost (atom 0)]
@@ -422,12 +428,12 @@
                            (= 1 (swap! lost inc)))
                   (throw (IOException. "Excess committed; acknowledgement lost")))
                 result))
-            #(is (thrown? clojure.lang.ExceptionInfo (resource/settle-dispatches! 1200M))))
+            #(is (thrown? clojure.lang.ExceptionInfo (dispatch/settle-dispatches! 1200M))))
           (is (= 1 @lost))
-          (is (not (:settled? (first @resource/*dispatches*))) "the record is not settled yet")
+          (is (not (:settled? (first @dispatch/*dispatches*))) "the record is not settled yet")
           (is (= 8800M (left room run-id)) "the excess committed once")
-          (resource/settle-dispatches! 1200M)
-          (is (:settled? (first @resource/*dispatches*)))
+          (dispatch/settle-dispatches! 1200M)
+          (is (:settled? (first @dispatch/*dispatches*)))
           (is (= 8800M (left room run-id)) "its replay found the receipt: no second debit")
           (is (= 1200M (consumed room))))))))
 
@@ -439,14 +445,14 @@
     2M 10000M
     (fn [room run-id]
       (binding [gateway/*request-fn* (fn [_] {:status 200})
-                resource/*dispatches* (atom [])
-                resource/*dispatch-bound* 0M]
+                dispatch/*dispatches* (atom [])
+                dispatch/*dispatch-bound* 0M]
         (gateway/request! request)
-        (is (nil? (:reserve-command (first @resource/*dispatches*))))
-        (resource/settle-dispatches! 1200M)
+        (is (nil? (:reserve-command (first @dispatch/*dispatches*))))
+        (dispatch/settle-dispatches! 1200M)
         (is (= 8800M (left room run-id)))
         (is (= 1200M (consumed room)))
-        (resource/settle-dispatches! 1200M)
+        (dispatch/settle-dispatches! 1200M)
         (is (= 8800M (left room run-id)) "settled once")))))
 
 (deftest a-cost-beyond-what-is-left-takes-what-is-left
@@ -454,10 +460,10 @@
     1M 1000M
     (fn [room run-id]
       (binding [gateway/*request-fn* (fn [_] {:status 200})
-                resource/*dispatches* (atom [])
-                resource/*dispatch-bound* 900M]
+                dispatch/*dispatches* (atom [])
+                dispatch/*dispatch-bound* 900M]
         (gateway/request! request)
-        (resource/settle-dispatches! 5000M)
+        (dispatch/settle-dispatches! 5000M)
         (is (= 0M (left room run-id)) "the provider was paid: the wallet gives what it has")
         (is (= 1000M (consumed room)))))))
 
@@ -466,10 +472,10 @@
     2M 1000000M
     (fn [room run-id]
       (binding [gateway/*request-fn* (fn [_] (throw (IOException. "broken")))
-                resource/*dispatches* (atom [])
-                resource/*dispatch-bound* 5000M]
+                dispatch/*dispatches* (atom [])
+                dispatch/*dispatch-bound* 5000M]
         (is (thrown? IOException (gateway/request! request)))
-        (resource/settle-dispatches! nil)
+        (dispatch/settle-dispatches! nil)
         (is (= 995000M (left room run-id)))))))
 
 (deftest a-refused-dispatch-returns-its-reservation-at-once
@@ -483,12 +489,12 @@
                           (recover-auth! [_ _ _] true))
             called (atom 0)]
         (binding [gateway/*request-fn* (fn [_] (if (= 1 (swap! called inc)) {:status 401} {:status 200}))
-                  resource/*dispatches* (atom [])
-                  resource/*dispatch-bound* 5000M]
+                  dispatch/*dispatches* (atom [])
+                  dispatch/*dispatch-bound* 5000M]
           (is (= 200 (:status (gateway/request! (assoc request :credentials credentials))))
               "a wallet that covers one bound can retry after a refusal")
           (is (= 0M (left room run-id)))
-          (resource/settle-dispatches! 300M)
+          (dispatch/settle-dispatches! 300M)
           (is (= 4700M (left room run-id))))))))
 
 (deftest a-dispatch-without-a-bound-or-cover-does-not-leave
@@ -499,8 +505,8 @@
         (fn [room run-id]
           (let [called (atom 0)]
             (binding [gateway/*request-fn* (fn [_] (swap! called inc) {:status 200})
-                      resource/*dispatches* (atom [])
-                      resource/*dispatch-bound* bound]
+                      dispatch/*dispatches* (atom [])
+                      dispatch/*dispatch-bound* bound]
               (is (thrown? Exception (gateway/request! request)))
               (is (zero? @called))
               (is (= {resource/model-dispatches 1M resource/microdollars md}
@@ -511,23 +517,23 @@
     1M 1000000M
     (fn [_ _]
       (binding [gateway/*request-fn* (fn [_] {:status 200})
-                resource/*dispatch-bound* 5000M]
+                dispatch/*dispatch-bound* 5000M]
         (is (thrown-with-msg? clojure.lang.ExceptionInfo #"settles it"
                               (gateway/request! request)))))))
 
 (deftest content-its-size-does-not-bound-has-no-bound
   (let [model {:pricing {:input 1.0 :output 2.0}}]
-    (is (some? (resource/dispatch-bound model {:messages [{:content "hi"}]} 100 10)))
-    (is (nil? (resource/dispatch-bound model {:messages [{:content [{:type "image_url" :image_url {:url "https://example.org/a.png"}}]}]} 100 10)))
-    (is (nil? (resource/dispatch-bound model {:messages [{:content [{:type "image" :source {:type "url" :url "https://example.org/a.png"}}]}]} 100 10)))
-    (is (nil? (resource/dispatch-bound model {:input [{:type "input_file" :file_id "file-1"}]} 100 10)))
-    (is (nil? (resource/dispatch-bound model {:messages [{:content [{:type "document" :source {:type "base64" :media_type "application/pdf" :data "JVBERi0"}}]}]} 100 10))
+    (is (some? (dispatch/dispatch-bound model {:messages [{:content "hi"}]} 100 10)))
+    (is (nil? (dispatch/dispatch-bound model {:messages [{:content [{:type "image_url" :image_url {:url "https://example.org/a.png"}}]}]} 100 10)))
+    (is (nil? (dispatch/dispatch-bound model {:messages [{:content [{:type "image" :source {:type "url" :url "https://example.org/a.png"}}]}]} 100 10)))
+    (is (nil? (dispatch/dispatch-bound model {:input [{:type "input_file" :file_id "file-1"}]} 100 10)))
+    (is (nil? (dispatch/dispatch-bound model {:messages [{:content [{:type "document" :source {:type "base64" :media_type "application/pdf" :data "JVBERi0"}}]}]} 100 10))
         "an inline PDF's encoded size does not bound its pages")
-    (is (nil? (resource/dispatch-bound model {:messages [{:content [{:type "input_audio" :input_audio {:data "AA" :format "wav"}}]}]} 100 10)))
-    (is (nil? (resource/dispatch-bound model {:messages []} 100 nil)) "no output limit")
-    (is (nil? (resource/dispatch-bound {:pricing {:input 1.0}} {} 100 10)) "no output price")
+    (is (nil? (dispatch/dispatch-bound model {:messages [{:content [{:type "input_audio" :input_audio {:data "AA" :format "wav"}}]}]} 100 10)))
+    (is (nil? (dispatch/dispatch-bound model {:messages []} 100 nil)) "no output limit")
+    (is (nil? (dispatch/dispatch-bound {:pricing {:input 1.0}} {} 100 10)) "no output price")
     (testing "a URL or file id in a tool call's arguments is data, not content"
-      (is (some? (resource/dispatch-bound
+      (is (some? (dispatch/dispatch-bound
                   model
                   {:messages [{:role "assistant"
                                :content [{:type "tool_use" :id "t" :name "fetch"
@@ -539,8 +545,8 @@
                    :tools [{:name "fetch" :input_schema {:type "object" :properties {:url {:type "string"}}}}]}
                   100 10))))
     (testing "an inline image is bounded by a per-image allowance, not its bytes"
-      (is (< (resource/dispatch-bound model {:messages [{:content "x"}]} 100 10)
-             (resource/dispatch-bound model {:messages [{:content [{:type "image_url" :image_url {:url "data:image/png;base64,AA"}}]}]} 100 10))))))
+      (is (< (dispatch/dispatch-bound model {:messages [{:content "x"}]} 100 10)
+             (dispatch/dispatch-bound model {:messages [{:content [{:type "image_url" :image_url {:url "data:image/png;base64,AA"}}]}]} 100 10))))))
 
 (deftest a-stream-without-final-usage-keeps-its-reservation
   (with-funded-run
@@ -554,8 +560,8 @@
           (with-redefs-fn {#'dvergr.model.providers/get-provider!
                            (constantly (openai/create {:api-key "test" :base-url "https://model.test"}))
                            #'dvergr.model.providers/ensure-initialized! (constantly nil)
-                           #'resource/settle-dispatches!
-                           (let [settle resource/settle-dispatches!]
+                           #'dispatch/settle-dispatches!
+                           (let [settle dispatch/settle-dispatches!]
                              (fn [cost] (reset! spent cost) (settle cost)))}
             #(let [response (chat/chat [{:role "user" :content "hello"}] {:model model :max-tokens 100})]
                (is (= {:input-tokens 0 :output-tokens 0} (:usage response))
@@ -567,10 +573,10 @@
   "One funded dispatch whose answer settles at `cost`."
   [cost]
   (binding [gateway/*request-fn* (fn [_] {:status 200})
-            resource/*dispatches* (atom [])
-            resource/*dispatch-bound* 5000M]
+            dispatch/*dispatches* (atom [])
+            dispatch/*dispatch-bound* 5000M]
     (gateway/request! request)
-    (resource/settle-dispatches! cost)))
+    (dispatch/settle-dispatches! cost)))
 
 (deftest settled-calls-keep-nothing-and-a-later-charge-pays-from-the-wallet
   (with-funded-run
@@ -623,7 +629,7 @@
             sent (atom nil)
             reserved (atom nil)
             bounded-model (atom nil)
-            bound resource/dispatch-bound
+            bound dispatch/dispatch-bound
             sse (str "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n"
                      "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
                      "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":0}}\n\n"
@@ -637,7 +643,7 @@
             (with-redefs-fn {#'dvergr.model.providers/get-provider!
                              (constantly (openai/create {:api-key "test" :base-url "https://model.test"}))
                              #'dvergr.model.providers/ensure-initialized! (constantly nil)
-                             #'resource/dispatch-bound
+                             #'dispatch/dispatch-bound
                              (fn [model & args]
                                (reset! bounded-model (:id model))
                                (apply bound model args))}
@@ -698,7 +704,7 @@
   (let [haiku (registry/get-model "claude-haiku-5-5")
         usage {:input-tokens 100001 :output-tokens 64000}
         billed (+ (* 100001 0.50) (* 64000 2.50))]
-    (is (<= billed (resource/dispatch-bound haiku {:messages []} 300000 64000))
+    (is (<= billed (dispatch/dispatch-bound haiku {:messages []} 300000 64000))
         "the bound covers the long-context band")
     (is (= (Math/round billed) (:microdollars (dvergr.agent.spend/of-usage "claude-haiku-5-5" usage)))
         "settlement prices the whole request in its band")
@@ -727,3 +733,46 @@
                        @conn chat-id))
               "what is persisted, and restored after a restart, is the band's cost"))
         (finally (dh/release conn))))))
+
+(deftest a-judged-answer-is-priced-once-from-its-response-to-its-report
+  ;; an ungoverned judge whose answer reports its final usage: the response
+  ;; carries its one price; the judge charges it and the report folds it,
+  ;; whatever the rates are by then
+  (with-funded-run
+    1M 10000000M
+    (fn [room run-id]
+      (let [sse (str "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"yes\"}}]}\n\n"
+                     "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+                     "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":10}}\n\n"
+                     "data: [DONE]\n\n")
+            model "gpt-5.6-luna"
+            priced-usage pricing/priced-usage
+            pricings (atom 0)
+            judging (resource/spending (resource/spend-wallet room run-id) [:observe run-id])
+            before (left room run-id)]
+        (with-redefs-fn {#'dvergr.model.providers/get-provider!
+                         (constantly (openai/create {:api-key "test" :base-url "https://model.test"}))
+                         #'dvergr.model.providers/ensure-initialized! (constantly nil)
+                         #'pricing/priced-usage (fn [& args] (swap! pricings inc) (apply priced-usage args))}
+          (fn []
+            (binding [gateway/*request-fn* (fn [_] {:status 200 :body (ByteArrayInputStream. (.getBytes sse "UTF-8"))})
+                      resource/*model-scope* nil
+                      resource/*spend-wallet* judging]
+              (is (= "yes" ((#'catalog-room/model-judge model) "Is it?"))))
+            (let [[{:keys [priced]} :as calls] @(:calls judging)
+                  md (:microdollars priced)]
+              (is (= 1 (count calls)))
+              (is (pos? md))
+              (is (= 1 @pricings) "priced once, where the answer came back")
+              (is (= (bigdec md) (- before (left room run-id))) "the judge charged that price")
+              (testing "the rates change before the report"
+                (with-redefs-fn {#'registry/long-context-pricing (constantly nil)
+                                 #'acct/get-model-pricing (constantly {:input 1000 :output 1000})}
+                  #(is (= md (:microdollars (spend/of-calls calls))) "the report keeps the answer's price")))
+              (is (= 1 @pricings) "nothing priced it again"))))))))
+
+(deftest reported-tokens-count-cache-writes-once
+  ;; the bill takes the larger of the two names of one count; so does the report
+  (let [usage {:input-tokens 1000 :output-tokens 10 :cache-creation-tokens 300 :cache-write-tokens 300}]
+    (is (= {:input 1000 :output 10 :cache-write 300} (:tokens (spend/of-usage "gpt-5.6-luna" usage))))
+    (is (= 300 (get-in (spend/of-roles {:driver "gpt-5.6-luna"} {:driver usage}) [:tokens :cache-write])))))

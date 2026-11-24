@@ -13,9 +13,30 @@
   (when-not (d/entity @conn :dvergr.resource-account/purpose)
     (d/transact conn [{:db/ident :dvergr.resource-account/purpose
                        :db/valueType :db.type/keyword :db/cardinality :db.cardinality/one}]))
+  (when-not (d/entity @conn :dvergr.ledger-marker/id)
+    (d/transact conn [{:db/ident :dvergr.ledger-marker/id :db/valueType :db.type/uuid
+                       :db/cardinality :db.cardinality/one :db/unique :db.unique/value}]))
   ;; where a wallet refunds, and the wallet seal (`dvergr.resource.seal`)
   (seal/ensure-schema! conn)
   conn)
+
+(defn marked?
+  "Is durable marker `id` recorded in ledger `db`?"
+  [db id]
+  (some? (d/q '[:find ?m . :in $ ?id :where [?m :dvergr.ledger-marker/id ?id]] db id)))
+
+(defn mark!
+  "Record durable marker `id` (a uuid) in ledger `conn` once: `:marked`, or
+   `:exists` when it was recorded before. A marker is an outcome without a
+   transfer that a replay must find: a capped debit's zero, a single-use
+   Run's one entry."
+  [conn id]
+  (if (marked? @conn id)
+    :exists
+    (try (d/transact conn [{:dvergr.ledger-marker/id id}])
+         :marked
+         (catch Throwable t
+           (if (marked? @conn id) :exists (throw t))))))
 
 (defn validate-report! [{:keys [db-before db-after tx-data] :as report}]
   (let [purpose-eid (:db/id (d/entity db-after :dvergr.resource-account/purpose))

@@ -13,6 +13,7 @@
             [dvergr.room.store.datahike :as datahike-store]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.system.forks :as forks]
+            [dvergr.resource.lifecycle-support :as support]
             [dvergr.test-support :as test-support]
             [kontor.governance :as kontor-governance]
             [kontor.resource :as kontor]
@@ -42,7 +43,7 @@
   "Wait for `fork`'s wallet's seal: its ledger's close worker seals it once
    the fork's world completed (design v4 §5)."
   [fork]
-  (is (= :sealed (:state (forks/await-closed! (:id (d/fork-handle fork)) 10000)))))
+  (is (= :sealed (:state (support/await-fork-closed! (:id (d/fork-handle fork)) 10000)))))
 
 (defn- pending [what why]
   (test-support/skip! (str what ": " why)))
@@ -169,7 +170,7 @@
         (is (thrown-with-msg? Exception #"acknowledgement lost"
                               (d/fork-room room {:isolation :ctx :fork-opts {:grant {resource/microdollars 3M}}}))))
       (is (= 1 @lost))
-      (is (= :sealed (:state (forks/await-closed! @granted 10000))))
+      (is (= :sealed (:state (support/await-fork-closed! @granted 10000))))
       (is (= 10M (usd room room-wallet)) "the committed grant came back with the discard")
       (is (empty? (d/unsettled-forks room)))
       (finally (close! room conn)))))
@@ -267,7 +268,10 @@
             (with-redefs [dvergr.chat.accounting/get-model-pricing (fn [_] {:input 1 :output 2})]
               (binding [resource/*spend-wallet* s]
                 (resource/charge-usage! "m" {:input-tokens 10 :output-tokens 5})))
-            (is (= [{:model "m" :usage {:input-tokens 10 :output-tokens 5}}] @(:calls s)))
+            (is (= [{:model "m" :usage {:input-tokens 10 :output-tokens 5}}]
+                   (mapv #(select-keys % [:model :usage]) @(:calls s))))
+            (is (= 20 (get-in (first @(:calls s)) [:priced :microdollars]))
+                "the call carries the one price it was charged at")
             (is (= 705M (left)))))
         (testing "concurrent charges to one wallet take what is left, not fail"
           (let [n (left)

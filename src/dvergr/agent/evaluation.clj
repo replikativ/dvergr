@@ -605,8 +605,7 @@
                           (spend/of-metrics (:run/metrics result)))
         ;; what judging the Attempt cost (the observation's model calls), kept
         ;; apart: it is the experiment's cost, not the candidate's
-        judge-spend (when-let [calls (seq @(:calls judging))]
-                      (spend/total (map (fn [{:keys [model usage]}] (spend/of-usage model usage)) calls)))
+        judge-spend (some-> (seq @(:calls judging)) spend/of-calls)
         elapsed-ms (long (/ (- (System/nanoTime) started-nanos) 1000000))
         receipt
         (environment/make-attempt-receipt

@@ -12,6 +12,7 @@
             [dvergr.discourse :as d]
             [dvergr.jobs :as jobs]
             [dvergr.resource :as resource]
+            [dvergr.resource.lifecycle :as lifecycle]
             [org.replikativ.spindel.v2.core :as v2]))
 
 (defn start!
@@ -88,7 +89,7 @@
                     ;; the Job's wallet closes; its parent's edge keeps the
                     ;; parent open until it is sealed
                     (when (contains? #{:attempting :allocated :uncertain} @allocation)
-                      (resource/close-wallet! control-room (resource/run-wallet-id id))))
+                      (lifecycle/close-wallet! control-room (resource/run-wallet-id id))))
                   :settled
                   (fn [status value]
                     (when-let [settled! (:settled! host-options)]

@@ -48,6 +48,13 @@
     (when-not (store-ids/store-exists? path)
       (store-ids/forget! path))))
 
+(defn- hold-home!
+  "A store on disk is the home's: its single writer is this process, or its
+   open (or creation) is refused. A memory store belongs to no home."
+  [cfg]
+  (when (= :file (get-in cfg [:store :backend]))
+    (home-lock/hold!)))
+
 (defn connect
   "`d/connect` for a dvergr store: a store that refuses the id recorded beside
    it gets that explained, and a derived id it refused dropped
@@ -55,10 +62,7 @@
    bindings: the connection (cached by store id) outlives the caller, and
    its writer would keep them (`threads/call-unbound`)."
   [cfg]
-  ;; a store on disk is the home's: its single writer is this process, or
-  ;; the open is refused (a memory store belongs to no home)
-  (when (= :file (get-in cfg [:store :backend]))
-    (home-lock/hold!))
+  (hold-home! cfg)
   (try (threads/call-unbound #(d/connect cfg))
        (catch clojure.lang.ExceptionInfo e
          (throw (if-let [path (get-in cfg [:store :path])]
@@ -69,6 +73,7 @@
   "Connect to `cfg`, creating the database first when it doesn't exist.
    Plain create+connect — no schema, no registration. Returns the conn."
   [cfg]
+  (hold-home! cfg)
   (when-not (d/database-exists? cfg) (d/create-database cfg))
   (connect cfg))
 

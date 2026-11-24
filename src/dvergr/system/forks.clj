@@ -14,7 +14,7 @@
      of its own, keyed by its fork id and its world (`v2/world-id`), funded
      from its parent's wallet in one ledger transfer `[fork-id :grant]` and
      refunding there. Merge, discard, daemon stop and boot cleanup ask for
-     its close (`resource/request-close!`); the ledger seals it, returning
+     its close (`lifecycle/request-close!`); the ledger seals it, returning
      what is left, once its world completed and its last writer (a dispatch
      its owner still settles, a nested fork) is done (design v4 §5). A fork
      without a grant owns no wallet: an inherited one is its parent's and
@@ -27,6 +27,7 @@
             [dvergr.room.registry :as rreg]
             [dvergr.room.store :as store]
             [dvergr.resource :as resource]
+            [dvergr.resource.lifecycle :as lifecycle]
             [dvergr.system.db :as sdb]
             [kontor.resource.identity :as kontor]
             [org.replikativ.spindel.v2.core :as v2]
@@ -108,12 +109,12 @@
    `resources` from the parent's wallet (the one it owns, else the ledger
    Room's root wallet), in one ledger transfer `[fork-id :grant]` without a
    date, so a replay is a duplicate. The wallet's closure custody begins
-   first (`resource/open-wallet!`): its owner is the fork's world, whose
+   first (`lifecycle/open-wallet!`): its owner is the fork's world, whose
    completion ends it and asks for its close, whenever that happens, also
    before this custody began (a fork its parent's end discarded while it was
    constructed). The row names the wallet before the transfer can commit, so
    boot cleanup can close what a crash left. The funding lease goes only once
-   the grant's outcome is known (`resource/fund!`). Throws when the ledger
+   the grant's outcome is known (`lifecycle/fund!`). Throws when the ledger
    refuses it (the caller discards the fresh fork, whose settlement closes
    the wallet)."
   [ledger-room fork-id parent-world child resources]
@@ -124,14 +125,14 @@
         account (kontor/account-ref wid)
         wallet {:kind :world :fork-id fork-id :world-id (v2/world-id child) :room-id (:id ledger-room)
                 :wallet wid :account account :from source}]
-    (let [{:keys [funding owner-ended]} (resource/open-wallet! ledger-room wid source-id)]
+    (let [{:keys [funding owner-ended]} (lifecycle/open-wallet! ledger-room wid source-id)]
       ;; the fork's world is the wallet's owner: nothing it runs can charge
       ;; the wallet once it completed, so its completion closes it (at once
       ;; when it completed already)
       (v2/on-complete child owner-ended)
       (try (sdb/write-fork-row! fork-id {:wallet (assoc wallet :funding :pending)})
-           (catch Throwable t (resource/release-lease! wid funding) (throw t)))
-      (resource/fund! wid funding
+           (catch Throwable t (lifecycle/release-lease! funding) (throw t)))
+      (lifecycle/fund! funding
                       #(do (store/-open-resource-wallet! (ledger-store ledger-room)
                                                          {:id wid :purpose :world :name (str "fork " fork-id)
                                                           :refund-to source-id})
@@ -152,7 +153,7 @@
                         {:type ::no-ledger :room-id room-id :fork/id fork-id})))))
 
 (defn return!
-  "Ask for the close of fork `fork-id`'s wallet (`resource/request-close!`):
+  "Ask for the close of fork `fork-id`'s wallet (`lifecycle/request-close!`):
    the ledger seals it, returning what is left to where it came from, once
    its world completed and its last writer is done. By wallet id, so a
    settlement after the fork left the registry still closes it; a wallet of
@@ -160,19 +161,11 @@
    waits; nil."
   [fork-id]
   (let [wid (wallet-id fork-id)]
-    (if (resource/closure-state wid)
-      (resource/request-close! wid)
+    (if (lifecycle/closure-state wid)
+      (lifecycle/request-close! wid)
       (when-let [room (row-ledger-room fork-id)]
-        (resource/request-close! room wid))))
+        (lifecycle/request-close! room wid))))
   nil)
-
-(defn await-closed!
-  "Wait up to `timeout-ms` for fork `fork-id`'s wallet's seal
-   (`resource/await-closed!`); `{:state :absent}` when it has no wallet."
-  [fork-id timeout-ms]
-  (if-let [room (row-ledger-room fork-id)]
-    (resource/await-closed! room (wallet-id fork-id) timeout-ms)
-    {:state :absent}))
 
 ;; ---------------------------------------------------------------------------
 ;; Grants of child-only stores (F8)
@@ -236,7 +229,7 @@
    sid])` → `[handle meta]` in the room's world, default `room-system`), the
    listed child-only stores deleted; the row becomes `:cleaned`. Its wallet
    is the ledger's: its cold-start recovery sealed it before the Room was
-   admitted (`dvergr.resource/ensure-ledger-recovered!`). A row whose cleanup
+   admitted (`dvergr.resource.recovery/ensure-ledger-recovered!`). A row whose cleanup
    fails stays for the next boot. Returns the cleaned fork ids."
   [{:keys [report! resolve-system] :or {resolve-system room-system}}]
   (reduce

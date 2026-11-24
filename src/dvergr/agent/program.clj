@@ -37,6 +37,8 @@
             [dvergr.model.registry :as registry]
             [dvergr.model.api.claude-code :as claude-code]
             [dvergr.resource :as resource]
+            [dvergr.resource.dispatch :as dispatch]
+            [dvergr.resource.lifecycle :as lifecycle]
             [dvergr.room.store :as room-store]
             [dvergr.runtime.host :as host]
             [dvergr.system.rooms :as system-rooms]
@@ -69,7 +71,7 @@
   [control-room run-id {:keys [deadline-nanos] :as host-options}]
   (cond-> {:run-id run-id
            :control-room control-room
-           :dispatch-owner (resource/make-dispatch-owner)
+           :dispatch-owner (dispatch/make-dispatch-owner)
            :metrics (atom nil)
            ;; LIFO; closed once the host finish runs them
            :cleanups (atom {:open? true :stack []})}
@@ -632,13 +634,12 @@
       (throw (ex-info "Admitted Claude Code policy changed" {:type ::provider-policy-drift}))))
   (when (get-in agent [:agent/program :single-use?])
     ;; The Run owns exactly ONE conserved admission, under one stable id per
-    ;; Run, so a lost acknowledgement replays as the same debit. A second
-    ;; physical entry finds that debit made (a duplicate) and is refused, as
-    ;; Kontor refuses a second debit of the one admission.
-    (when (= :duplicate (:status (resource/consume! control-room run-id
-                                                    {:id (resource/cli-admission-id run-id)
-                                                     :resources {resource/cli-run-admissions 1M}})))
-      (throw (ex-info "A single-use Run is entered once" {:type ::single-use-entered :run/id run-id}))))
+    ;; Run, so a lost acknowledgement or a failure before the provider's
+    ;; entry replays as the same debit (a duplicate), and initialization
+    ;; goes on. Only its entry is claimed once (`execute-llm-program`).
+    (resource/consume! control-room run-id
+                       {:id (resource/cli-admission-id run-id)
+                        :resources {resource/cli-run-admissions 1M}}))
   (let [{:keys [chat-ctx owned-db?]}
         (new-program-context control-room work-room run-id agent budget-dollars chat-id rc)
         _ (when owned-db?
@@ -739,6 +740,11 @@
                  (host/stall-bounded
                   (when (and provider-policy (not= provider-policy (claude-code/execution-policy)))
                     (throw (ex-info "Claude Code execution policy changed" {:type ::provider-policy-drift})))
+                  ;; a single-use Run's provider is entered once: a second
+                  ;; physical entry is refused
+                  (when (and (zero? model-step) (get-in agent [:agent/program :single-use?])
+                             (not (resource/claim-cli-entry! control-room run-id)))
+                    (throw (ex-info "A single-use Run is entered once" {:type ::single-use-entered :run/id run-id})))
                   (binding [chat-agent/*turn-failure* failure
                             chat-agent/*run-activity* activity
                             ;; the step is the charge scope: its debits have ids
@@ -1224,21 +1230,21 @@
   (contains? #{:attempting :allocated :uncertain} @allocation-state))
 
 (defn- close-run-wallet!
-  "The Run's work joined: its wallet closes (`resource/close-wallet!`). No
+  "The Run's work joined: its wallet closes (`lifecycle/close-wallet!`). No
    new liability from now; the ledger seals it, returning what is left to
    its grant source, once its last writer is done. Never waits."
   [room id allocation-state]
   (when (wallet-requested? allocation-state)
-    (resource/close-wallet! room (resource/run-wallet-id id))))
+    (lifecycle/close-wallet! room (resource/run-wallet-id id))))
 
 (defn- await-run-wallet!
-  "Wait for the Run's wallet's seal, at most `resource/*close-await-ms*`:
+  "Wait for the Run's wallet's seal, at most `lifecycle/*close-await-ms*`:
    `:sealed`, `:absent` (its allocation never committed) or `:pending` (the
    seal happens later, on its ledger's close worker or at boot)."
   [room id allocation-state]
   (when (wallet-requested? allocation-state)
-    (let [{:keys [state]} (resource/await-closed! room (resource/run-wallet-id id)
-                                                  resource/*close-await-ms*)]
+    (let [{:keys [state]} (lifecycle/await-closed! room (resource/run-wallet-id id)
+                                                  lifecycle/*close-await-ms*)]
       (when (= :pending state)
         (tel/log! {:level :warn :id ::run-wallet-unsealed :data {:run/id id}}
                   "A Run's wallet was not sealed in time; the Run publishes without waiting longer"))
@@ -1412,7 +1418,7 @@
         (run/cancel-family! control-room id)))
     (run/await-family! control-room id)
     (let [cleanup-error (run-cleanups! rc)]
-      (resource/reconcile-dispatch-owner! (:dispatch-owner rc))
+      (dispatch/reconcile-dispatch-owner! (:dispatch-owner rc) control-room (resource/run-wallet-id id))
       (close-run-wallet! control-room id allocation-state)
       (let [o @outcome]
         (let [metrics @(:metrics rc)
@@ -1566,7 +1572,7 @@
                   (cond-> {:id id :kind :agent-task :provenance provenance
                            :native-controls
                            {:settlement-observer
-                            #(resource/dispatch-accounting-state (:dispatch-owner rc))}}
+                            #(dispatch/dispatch-accounting-state (:dispatch-owner rc))}}
                     parent-run (assoc :parent parent-run)))
       (catch Throwable t
         ;; Drop the world the Run never owned, by its own policy (a deferred
