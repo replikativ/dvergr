@@ -24,9 +24,13 @@
     (let [root (resource/room-wallet-id (:id room))]
       (when (= :recover (lifecycle/admit! ledger room root))
         (let [plan (atom nil)
+              log-plan! (fn [summary]
+                          (reset! plan summary)
+                          (tel/log! {:level :info :id ::recovery-plan
+                                     :data (assoc summary :room-id (:id room) :ledger ledger)}
+                                    "Ledger recovery: the plan, before anything is written"))
               summary (try
-                        (store/-recover-ledger! (:store room) {:default-root root
-                                                               :log-plan! #(reset! plan %)})
+                        (store/-recover-ledger! (:store room) {:default-root root :log-plan! log-plan!})
                         (catch Throwable t
                           (lifecycle/recovery-failed! ledger)
                           (tel/log! {:level :error :id ::ledger-recovery-failed

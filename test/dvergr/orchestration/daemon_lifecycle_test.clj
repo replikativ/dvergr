@@ -149,38 +149,55 @@
 (deftest a-start-recovers-every-ledger-before-any-room-admits
   ;; the home lock is the process's from start to stop, and a restart in the
   ;; same process takes it again; at the restart every hydrated Room's ledger
-  ;; recovers before any of those Rooms admits work
+  ;; recovers, and each Room's orphaned Runs are failed, before any Room
+  ;; admits work; an archived Room is in the boot report, recovering when it
+  ;; is admitted again
   (let [db-path (tmp-db-path)
-        id (rstore/slug->room-id "ledgered")]
+        slugs ["ledgered-a" "ledgered-b"]
+        ids (set (map rstore/slug->room-id slugs))]
     (let [d (daemon/start! {:db-path db-path})]
       (try
         (is (home-lock/held?) "the start holds the home")
-        (droom/create-room! {:slug "ledgered" :parent-id false})
+        (doseq [slug (conj slugs "ledgered-archived")]
+          (droom/create-room! {:slug slug :parent-id false}))
+        (sdb/archive-room! (:room/id (sdb/room-by-slug "ledgered-archived")))
         (finally (daemon/stop! d))))
     (is (not (home-lock/held?)) "the stop releases it")
     (let [events (atom [])
+          report (atom nil)
           ensure recovery/ensure-ledger-recovered!
-          admit agent-run/open-room-admission!]
+          reconcile agent-run/reconcile-orphaned-runs!
+          admit agent-run/open-room-admission!
+          recover droom/recover-ledgers!]
       (with-redefs [recovery/ensure-ledger-recovered! (fn [room]
                                                        (ensure room)
                                                        ;; its first completion (later calls find it done)
                                                        (swap! events #(cond-> %
                                                                         (not (some #{[:recovered (:id room)]} %))
                                                                         (conj [:recovered (:id room)]))))
+                    agent-run/reconcile-orphaned-runs! (fn [room]
+                                                         (swap! events conj [:reconciled (:id room)])
+                                                         (reconcile room))
                     agent-run/open-room-admission! (fn [room-id ctx]
                                                      (swap! events conj [:admitted room-id])
-                                                     (admit room-id ctx))]
+                                                     (admit room-id ctx))
+                    droom/recover-ledgers! (fn [] (reset! report (recover)))]
         (let [d (daemon/start! {:db-path db-path})]
           (try
             (is (home-lock/held?) "the restart takes the home again")
-            (let [es @events
-                  recovered (set (keep (fn [[k r]] (when (= :recovered k) r)) es))
-                  index (fn [pred] (first (keep-indexed (fn [i e] (when (pred e) i)) es)))
-                  last-recovered (apply max (keep-indexed (fn [i [k]] (when (= :recovered k) i)) es))
-                  first-admitted (index (fn [[k r]] (and (= :admitted k) (contains? recovered r))))]
-              (is (contains? recovered id) "the Room's ledger recovered")
-              (is (and first-admitted (< last-recovered first-admitted))
-                  "every hydrated ledger recovered before any of its Rooms admitted work"))
+            (let [es (filterv (fn [[_ id]] (contains? ids id)) @events)
+                  at (fn [k id] (first (keep-indexed (fn [i e] (when (= [k id] e) i)) es)))
+                  recovered (keep #(at :recovered %) ids)
+                  admitted (keep #(at :admitted %) ids)]
+              (is (= 2 (count recovered)) "both ledgers recovered")
+              (is (= 2 (count admitted)) "both Rooms admit work")
+              (is (< (apply max recovered) (apply min admitted))
+                  "every ledger recovered before the first Room admitted work")
+              (doseq [id ids]
+                (is (< (at :reconciled id) (at :admitted id)) "orphaned Runs failed before the Room admits")))
+            (is (= (set slugs) (set (:recovered @report))))
+            (is (= :recovers-on-re-admission (get-in @report [:archived "ledgered-archived"]))
+                "the archived Room is reported, not recovered")
             (finally (daemon/stop! d))))))))
 
 (defn- live-ledger-writer!

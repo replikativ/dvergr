@@ -231,25 +231,6 @@
           (balance db eid))
     {}))
 
-(defn- room-root-of
-  "The Room root a historical `wallet` (no refund-to) was funded from,
-   following funding grants upward, else `default-root`."
-  [db wallet default-root]
-  (loop [frontier #{wallet} seen #{}]
-    (if (empty? frontier)
-      default-root
-      (let [sources (set (d/q '[:find [?sid ...] :in $ [?w ...]
-                                :where
-                                [?wa :kontor.resource-account/id ?w]
-                                [?t :kontor.resource-transfer/destination ?wa]
-                                [?t :kontor.resource-transfer/kind :grant]
-                                [?t :kontor.resource-transfer/source ?s]
-                                [?s :kontor.resource-account/id ?sid]]
-                              db (vec frontier)))]
-        (if-let [root (first (filter #(= :room (purpose db (account-eid db %))) sources))]
-          root
-          (recur (remove (into seen frontier) sources) (into seen frontier)))))))
-
 (defn recovery-plan
   "What `recover!` would do to ledger `db`: `:forfeit` [[reservation
    vector]], `:root-holds` [[root vector]] and `:seal` [[wallet destination
@@ -282,7 +263,9 @@
                       (recur (into done (sort-by str ready)) (remove (set ready) left))))))]
     {:forfeit forfeit
      :root-holds root-holds
-     :seal (mapv (fn [w] [w (or (refund w) (room-root-of db w default-root)) (vector-of db w)]) order)}))
+     ;; a historical wallet (no refund-to) refunds to the admitting Room's
+     ;; root: its provenance is not derived (design v4 §7)
+     :seal (mapv (fn [w] [w (or (refund w) default-root) (vector-of db w)]) order)}))
 
 (defn plan-summary
   "Counts and totals of a recovery `plan`, for the log."
@@ -297,8 +280,8 @@
    each dead reservation's remaining balance (a crash forfeits it) and each
    Room root's leftover pooled hold, under stable ids, then seal every
    unsealed closable wallet, leaves first, zero ones in batched transactions,
-   a historical one (no refund-to) refunding to the Room root it was funded
-   from (`default-root` when none is found). It runs under the ledger's
+   a historical one (no refund-to) refunding to `default-root`, the
+   admitting Room's root. It runs under the ledger's
    recovery fence (`dvergr.resource.recovery`): nothing else of the ledger
    runs, so the plan holds until its last commit. `log-plan!` gets the
    plan's summary before anything is written. Returns that summary."

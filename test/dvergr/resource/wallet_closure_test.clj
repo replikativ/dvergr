@@ -1020,3 +1020,26 @@
         (is (= 0M (:charged (charge!))) "the replay charges nothing now either")
         (is (= {usd 60M} (resource/run-balance room parent))))
       (finally (close! room conn)))))
+
+(deftest a-historical-wallet-refunds-to-the-admitting-rooms-root
+  ;; no provenance is derived (design v4 §7): on a shared ledger a historical
+  ;; wallet funded from the other Room's root refunds to the root of the
+  ;; Room whose admission recovers the ledger
+  (let [[room conn] (ledger-room {usd 1000M})
+        other (shared-ledger-room conn)
+        historical (random-uuid)]
+    (try
+      (resource/mint! other {:id (random-uuid) :resources {usd 500M}})
+      (without-seal-guard conn
+        #(do (ledger/open-account! conn {:id historical :purpose :world})
+             (kontor.resource/transfer! conn {:id (random-uuid) :kind :grant
+                                              :source (kontor/account-ref (resource/room-wallet-id (:id other)))
+                                              :destination (kontor/account-ref historical)
+                                              :resources {usd 200M}})))
+      (support/restart!)
+      (recovery/ensure-ledger-recovered! room)
+      (is (= (resource/room-wallet-id (:id room))
+             (:refund-to (room-store/-wallet-seal (:store room) historical))))
+      (is (= {usd 1200M} (resource/balance room)))
+      (is (= {usd 300M} (resource/balance other)))
+      (finally (close! room conn)))))

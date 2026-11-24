@@ -606,6 +606,12 @@
   (d/q '[:find [(pull ?e ?pull) ...] :in $ ?pull
          :where [?e :room/id] (not [?e :room/archived-at _])] @(get-conn) room-pull))
 
+(defn archived-room-slugs
+  "The slugs of the archived rooms (not hydrated: their ledgers recover when
+   they are admitted again)."
+  []
+  (d/q '[:find [?slug ...] :where [?e :room/archived-at _] [?e :room/slug ?slug]] @(get-conn)))
+
 (defn archive-room!
   "Mark the room `room-id` archived: from now on it is neither hydrated nor
    listed. Nothing is retracted; its row, grants and stores stay. Idempotent."

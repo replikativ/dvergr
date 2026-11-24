@@ -296,19 +296,26 @@
   "Boot, after `srooms/hydrate-rooms!` and before `hydrate-registry!`: the
    cold-start recovery barrier (`dvergr.resource.recovery/ensure-ledger-recovered!`)
    of every hydrated Room's ledger, so every one completes before any Room
-   admits work again. A Room whose recovery fails is logged here; its
+   admits work again. A Room whose recovery fails is not admitted; its
    construction in `hydrate-registry!` tries again and, failing, leaves it
-   unloaded. Returns the slugs whose ledgers recovered."
+   unloaded. Returns the boot report, also logged: `:recovered` and
+   `:failed` slugs, and the `:archived` ones, whose ledgers recover when they
+   are admitted again."
   []
-  (reduce
-   (fn [done {:room/keys [slug]}]
-     (if-let [store (some-> (sdb/room-by-slug slug) :room/id srooms/room-ctx-for (room-store slug))]
-       (try ((requiring-resolve 'dvergr.resource.recovery/ensure-ledger-recovered!)
-             {:id (rstore/slug->room-id slug) :store store})
-            (conj done slug)
-            (catch Throwable _ done))
-       done))
-   [] (sdb/all-rooms)))
+  (let [report (reduce
+                (fn [report {:room/keys [slug]}]
+                  (if-let [store (some-> (sdb/room-by-slug slug) :room/id srooms/room-ctx-for (room-store slug))]
+                    (try ((requiring-resolve 'dvergr.resource.recovery/ensure-ledger-recovered!)
+                          {:id (rstore/slug->room-id slug) :store store})
+                         (update report :recovered conj slug)
+                         (catch Throwable _ (update report :failed conj slug)))
+                    report))
+                {:recovered [] :failed []
+                 :archived (into {} (map (fn [slug] [slug :recovers-on-re-admission])) (sdb/archived-room-slugs))}
+                (sdb/all-rooms))]
+    (tel/log! {:level (if (seq (:failed report)) :warn :info) :id :rooms/ledgers-recovered :data report}
+              "Boot: the hydrated Rooms' ledgers recovered before any admits work")
+    report))
 
 (defn released-ledgers
   "The ledgers of the Room stores `srooms/release-room-stores!` releases:
@@ -363,7 +370,25 @@
                             :data {:slug slug :error (some-> error ex-message)
                                    :room-ctx? (some? room-ctx)}}
                            "Room not loaded: its context or messages store is unavailable")
-                 (if-let [room (try
+                 ;; what the previous daemon left running has no owner now:
+                 ;; mark it before the Room is built and admits new work
+                 (let [_ (try (some-> (srooms/msgs-conn-for-slug room-ctx slug)
+                                      (chat-schema/close-orphaned-tool-calls!))
+                              (catch Throwable t
+                                (tel/log! {:level :warn :id :rooms/reconcile-tool-calls-failed
+                                           :data {:slug slug :error (ex-message t)}}
+                                          "Could not close orphaned tool calls")))
+                       orphans (try (agent-run/reconcile-orphaned-runs! {:id id :store store})
+                                    (catch Throwable t
+                                      (tel/log! {:level :warn :id :rooms/reconcile-failed
+                                                 :data {:slug slug :error (ex-message t)}}
+                                                "Could not reconcile orphaned Runs")
+                                      []))]
+                   (when (seq orphans)
+                     (tel/log! {:level :info :id :rooms/orphaned-runs
+                                :data {:slug slug :runs (count orphans)}}
+                               "Failed Runs the previous process left running"))
+                   (try
                                  (d/make-room {:id        id
                                                :slug      slug
                                                :title     (or name slug)
@@ -378,26 +403,7 @@
                                    ;; its ledger did not recover: not admitted
                                    (tel/log! {:level :error :id :rooms/not-loaded
                                               :data {:slug slug :error (ex-message t)}}
-                                             "Room not loaded: its ledger did not recover")
-                                   nil))]
-                   (let [;; A Run the previous daemon left running has no owner
-                         ;; now; mark it before the room admits new work.
-                         _ (try (some-> (srooms/msgs-conn-for-slug room-ctx slug)
-                                        (chat-schema/close-orphaned-tool-calls!))
-                                (catch Throwable t
-                                  (tel/log! {:level :warn :id :rooms/reconcile-tool-calls-failed
-                                             :data {:slug slug :error (ex-message t)}}
-                                            "Could not close orphaned tool calls")))
-                         orphans (try (agent-run/reconcile-orphaned-runs! room)
-                                      (catch Throwable t
-                                        (tel/log! {:level :warn :id :rooms/reconcile-failed
-                                                   :data {:slug slug :error (ex-message t)}}
-                                                  "Could not reconcile orphaned Runs")
-                                        []))]
-                     (when (seq orphans)
-                       (tel/log! {:level :info :id :rooms/orphaned-runs
-                                  :data {:slug slug :runs (count orphans)}}
-                                 "Failed Runs the previous process left running")))
+                                             "Room not loaded: its ledger did not recover")))
                    nil))))))
        (tel/log! {:id :rooms/registry-hydrated :data {:count (count rooms)}}
                  "Hydrated room registry")))))
