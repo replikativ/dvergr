@@ -89,6 +89,14 @@
             (ledger/open-account! conn {:id r :purpose :reservation :refund-to w})
             (refused-for #"points to a Room root or a closable wallet"
                          (ledger/open-account! conn {:id (random-uuid) :purpose :world :refund-to r}))))
+        (testing "to a wallet of the same transaction: two new wallets refunding to each other are no cycle"
+          (let [[x y] (repeatedly 2 random-uuid)
+                tx (fn [id other]
+                     (mapv #(assoc % :db/id (str id) :dvergr.resource-account/refund-to (str other))
+                           (ledger/account-tx-data {:id id :purpose :world})))]
+            (refused-for #"points to a Room root or a closable wallet that exists already"
+                         (d/transact conn (into (tx x y) (tx y x))))
+            (is (nil? (d/q '[:find ?e . :in $ ?id :where [?e :kontor.resource-account/id ?id]] @conn x)))))
         (let [w (random-uuid)]
           (ledger/open-account! conn {:id w :purpose :world :refund-to a})
           (is (= (ref w) (ledger/open-account! conn {:id w :purpose :world :refund-to a})) "a replay")

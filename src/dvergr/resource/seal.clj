@@ -412,14 +412,21 @@
                                      (cons :dvergr.resource-account/refund-to (map :db/ident schema))))]
             (when-not (every? (facts db-after) (facts db-before))
               (refuse! "Seal facts are immutable" {:purge true}))))
-        ;; refund edges: with the account, to a live wallet, never changed
+        ;; refund edges: from a closable wallet or a reservation, written
+        ;; with it and never changed, to a wallet that existed before this
+        ;; transaction (so no edges of one transaction form a cycle) and is
+        ;; not sealed
         (doseq [dt (by-attr :dvergr.resource-account/refund-to)
-                :let [target (d/entity db-after (:v dt))]]
+                :let [target (d/entity db-before (:v dt))]]
           (when (or (not (:added dt)) (not (new-account? (:e dt))))
             (refuse! "A wallet's refund-to is written with it and never changed" {:account (:e dt)}))
-          (when-not (and (= :wallet (:kontor.resource-account/kind target))
+          (when-not (contains? (conj closable :reservation) (purpose db-after (:e dt)))
+            (refuse! "A refund edge starts at a closable wallet or a reservation" {:account (:e dt)}))
+          (when-not (and (:kontor.resource-account/id target)
+                         (= :wallet (:kontor.resource-account/kind target))
                          (contains? (conj closable :room) (:dvergr.resource-account/purpose target)))
-            (refuse! "A refund edge points to a Room root or a closable wallet" {:account (:e dt)}))
+            (refuse! "A refund edge points to a Room root or a closable wallet that exists already"
+                     {:account (:e dt)}))
           (when (or (sealed? db-before (:v dt)) (sealed? db-after (:v dt)))
             (refuse! "A refund edge points to an existing unsealed wallet" {:account (:e dt)})))
         (doseq [dt (added :kontor.resource-account/id)
