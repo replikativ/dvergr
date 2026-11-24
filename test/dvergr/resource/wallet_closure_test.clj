@@ -535,6 +535,48 @@
             (is (= {usd 1000M} (resource/balance room)) "the committed grant came back"))
           (finally (close! room conn)))))))
 
+(deftest a-definitive-rejection-ends-the-funding
+  ;; every validation Kontor or the ledger's writer refuses a command with:
+  ;; it did not commit, so its lease goes and nothing replays it
+  (doseq [type [:kontor.resource/insufficient :kontor.resource/invalid-transfer
+                :kontor.resource/idempotency-conflict :kontor.resource/immutable-history
+                :kontor.resource/unreceipted-posting :kontor.resource/invalid-vector
+                :kontor.resource/invalid-unit :kontor.resource/invalid-account
+                :kontor.resource/account-not-found :kontor.resource/owner-not-found
+                :room-store/terminal-run-resource-allocation
+                :room-store/invalid-run-resource-allocation
+                :dvergr.resource.seal/violation :dvergr.resource.ledger/invalid-purpose
+                :dvergr.resource.ledger/purpose-conflict :dvergr.resource.ledger/refund-to-conflict]]
+    (testing type
+      (let [[room conn] (ledger-room {usd 1000M})]
+        (try
+          (let [id (durable-run! room)
+                st (:store room)
+                attempts (atom 0)
+                wrapped (reify
+                          room-store/PRoomStore
+                          (-load-run [_ room-id run-id] (room-store/-load-run st room-id run-id))
+                          room-store/PResourceStore
+                          (-open-resource-wallet! [_ spec] (room-store/-open-resource-wallet! st spec))
+                          (-install-resource-unit! [_ spec] (room-store/-install-resource-unit! st spec))
+                          (-allocate-resource-wallet! [_ _ _]
+                            (swap! attempts inc)
+                            (throw (ex-info "Refused by the ledger" {:type type})))
+                          (-resource-balance [_ account] (room-store/-resource-balance st account))
+                          (-resource-receipt [_ id] (room-store/-resource-receipt st id))
+                          (-mark! [_ id] (room-store/-mark! st id))
+                          (-marked? [_ id] (room-store/-marked? st id))
+                          (-transfer-resources! [_ command] (room-store/-transfer-resources! st command)))]
+            (with-redefs-fn {(ns-resolve 'dvergr.resource 'resource-store!) (constantly wrapped)}
+              (fn []
+                (is (= type (error-type #(resource/allocate-run! room id nil {usd 300M}))))
+                (lifecycle/close-wallet! room id)
+                (is (= {:state :absent} (lifecycle/await-closed! room id 10000))
+                    "no funding lease holds the close")
+                (is (= 1 @attempts) "the refused command is not replayed")))
+            (is (= {usd 1000M} (resource/balance room))))
+          (finally (close! room conn)))))))
+
 (deftest a-timed-out-wait-leaves-nothing-behind
   (let [[room conn] (ledger-room {usd 1000M})]
     (try

@@ -492,12 +492,18 @@
 
 (def ^:private refusals
   "The `ex-info` types of a definitive rejection by the ledger's writer or by
-   Kontor: the command did not commit, and replaying it changes nothing."
+   Kontor: the command did not commit, and replaying it changes nothing.
+   Kontor's are all of `kontor.resource`'s command and report validations
+   (kontor 0.1.40). `:room-store/concurrent-resource-allocation` is none: the
+   store resolves it against the receipt itself."
   #{:kontor.resource/insufficient :kontor.resource/invalid-transfer
-    :kontor.resource/idempotency-conflict
+    :kontor.resource/idempotency-conflict :kontor.resource/immutable-history
+    :kontor.resource/unreceipted-posting :kontor.resource/invalid-vector
+    :kontor.resource/invalid-unit :kontor.resource/invalid-account
+    :kontor.resource/account-not-found :kontor.resource/owner-not-found
     :room-store/terminal-run-resource-allocation :room-store/invalid-run-resource-allocation
     :dvergr.resource.seal/violation
-    :dvergr.resource.ledger/purpose-conflict :dvergr.resource.ledger/refund-to-conflict})
+    :dvergr.resource.ledger/invalid-purpose :dvergr.resource.ledger/purpose-conflict :dvergr.resource.ledger/refund-to-conflict})
 
 (defn- refusal?
   "Did the ledger reject the command that failed with `error` definitively
