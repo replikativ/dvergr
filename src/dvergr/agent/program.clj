@@ -634,13 +634,12 @@
       (throw (ex-info "Admitted Claude Code policy changed" {:type ::provider-policy-drift}))))
   (when (get-in agent [:agent/program :single-use?])
     ;; The Run owns exactly ONE conserved admission, under one stable id per
-    ;; Run, so a lost acknowledgement replays as the same debit. A second
-    ;; physical entry finds that debit made (a duplicate) and is refused, as
-    ;; Kontor refuses a second debit of the one admission.
-    (when (= :duplicate (:status (resource/consume! control-room run-id
-                                                    {:id (resource/cli-admission-id run-id)
-                                                     :resources {resource/cli-run-admissions 1M}})))
-      (throw (ex-info "A single-use Run is entered once" {:type ::single-use-entered :run/id run-id}))))
+    ;; Run, so a lost acknowledgement or a failure before the provider's
+    ;; entry replays as the same debit (a duplicate), and initialization
+    ;; goes on. Only its entry is claimed once (`execute-llm-program`).
+    (resource/consume! control-room run-id
+                       {:id (resource/cli-admission-id run-id)
+                        :resources {resource/cli-run-admissions 1M}}))
   (let [{:keys [chat-ctx owned-db?]}
         (new-program-context control-room work-room run-id agent budget-dollars chat-id rc)
         _ (when owned-db?
@@ -741,6 +740,11 @@
                  (host/stall-bounded
                   (when (and provider-policy (not= provider-policy (claude-code/execution-policy)))
                     (throw (ex-info "Claude Code execution policy changed" {:type ::provider-policy-drift})))
+                  ;; a single-use Run's provider is entered once: a second
+                  ;; physical entry is refused
+                  (when (and (zero? model-step) (get-in agent [:agent/program :single-use?])
+                             (not (resource/claim-cli-entry! control-room run-id)))
+                    (throw (ex-info "A single-use Run is entered once" {:type ::single-use-entered :run/id run-id})))
                   (binding [chat-agent/*turn-failure* failure
                             chat-agent/*run-activity* activity
                             ;; the step is the charge scope: its debits have ids

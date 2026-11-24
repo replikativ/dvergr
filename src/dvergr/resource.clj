@@ -202,6 +202,15 @@
   [run-id]
   (stable-id [:dvergr/cli-admission run-id]))
 
+(defn claim-cli-entry!
+  "Claim the one physical entry of single-use Run `run-id` (its admission
+   debited under `cli-admission-id`) in control Room `room`'s ledger, right
+   before its provider is first entered: true, or false when the Run was
+   entered before. Apart from the debit, so a debit replayed after a lost
+   acknowledgement or a failure before the entry still enters once."
+  [room run-id]
+  (= :marked (store/-mark! (resource-store! room) (stable-id [:dvergr/cli-entry run-id]))))
+
 (defn model-scope
   "Resolve opt-in dispatch authority from the original durable Run allocation,
    not its remaining balance (zero must never disable enforcement)."
@@ -443,33 +452,37 @@
    what is left when it has less: the provider was already paid, so the
    ledger cannot refuse it. A debit refused because another writer took from
    the wallet meanwhile (a grant to a new Run) takes the new rest. A debit
-   that was made already (its id has a receipt) is not made twice. Its
-   caller holds the wallet's lock. Returns `{:charged n :exhausted? bool}`."
+   that was made already (its id has a receipt, or the marker of a zero
+   outcome: it found nothing left) is not made twice, so a replay after
+   something came back to the wallet charges nothing either. Its caller
+   holds the wallet's lock. Returns `{:charged n :exhausted? bool}`."
   [{:keys [room wallet] :as payer} id cost]
-  (if-let [done (store/-resource-receipt (resource-store! room) id)]
-    {:charged (get-in done [:resources microdollars] 0M)
-     :exhausted? (<= (wallet-left payer) 0M)}
-    (let [cost (bigdec cost)]
-      (loop [tries 0]
-        (let [left (wallet-left payer)
-              amount (min cost left)
-              outcome (try
-                        (when (pos? amount)
-                          (store/-transfer-resources!
-                           (resource-store! room)
-                           {:id id
-                            :kind :consume
-                            :source (kontor/account-ref wallet)
-                            :destination kontor/sink-account
-                            :resources {microdollars amount}}))
-                        {:charged amount :exhausted? (<= left cost)}
-                        (catch clojure.lang.ExceptionInfo e e))]
-          (cond
-            (map? outcome) outcome
-            (store/-resource-receipt (resource-store! room) id)
-            {:charged amount :exhausted? (<= left cost)}
-            (and (< tries 8) (< (wallet-left payer) amount)) (recur (inc tries))
-            :else (throw outcome)))))))
+  (let [st (resource-store! room)]
+    (if-let [done (or (store/-resource-receipt st id) (when (store/-marked? st id) {}))]
+      {:charged (get-in done [:resources microdollars] 0M)
+       :exhausted? (<= (wallet-left payer) 0M)}
+      (let [cost (bigdec cost)]
+        (loop [tries 0]
+          (let [left (wallet-left payer)
+                amount (min cost left)
+                outcome (try
+                          (if (pos? amount)
+                            (store/-transfer-resources!
+                             st
+                             {:id id
+                              :kind :consume
+                              :source (kontor/account-ref wallet)
+                              :destination kontor/sink-account
+                              :resources {microdollars amount}})
+                            (store/-mark! st id))
+                          {:charged amount :exhausted? (<= left cost)}
+                          (catch clojure.lang.ExceptionInfo e e))]
+            (cond
+              (map? outcome) outcome
+              (store/-resource-receipt st id)
+              {:charged amount :exhausted? (<= left cost)}
+              (and (< tries 8) (< (wallet-left payer) amount)) (recur (inc tries))
+              :else (throw outcome))))))))
 
 (defn charge-spend!
   "Consume `cost` microdollars of model spend from the bound spend wallet.

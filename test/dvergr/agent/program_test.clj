@@ -2643,3 +2643,46 @@
                   (is (= expected (:run/status (run/run room (deref child-id 1000 nil))))
                       "the child's end")))))
           (finally (d/close-room! room)))))))
+
+(deftest a-single-use-run-enters-once-whatever-its-debit-replays
+  ;; the admission debit keeps its stable id; the entry is claimed apart:
+  ;; a debit replayed as a duplicate (its acknowledgement lost, or a failure
+  ;; before the entry) enters, and only a second entry is refused
+  (doseq [[case debit entered?]
+          [["a replayed debit with no entry yet enters" {:status :duplicate} true]
+           ["a second entry is refused" nil false]]]
+    (testing case
+      (let [[room conn] (resource-test-room (keyword (str "cli-entry-" (random-uuid))))
+            calls (atom [])
+            team (roster/make-agent
+                  (roster/make-roster)
+                  {:id :worker :tools #{} :model-policy {:provider :claude-code :model "claude-code-haiku"}
+                   :program {:kind :llm :execution-mode :text :single-use? true
+                             :max-model-steps 1 :auto-compact? false}})
+            consume! resource/consume!
+            claim! resource/claim-cli-entry!]
+        (try
+          (resource/install-unit! room {:symbol resource/cli-run-admissions :name "CLI Run admissions" :precision 0})
+          (resource/mint! room {:id (random-uuid) :resources {resource/cli-run-admissions 1M}})
+          (with-redefs [providers/ensure-initialized! (constantly nil)
+                        providers/get-provider! (constantly (claude-code/create {}))
+                        claude-code/execution-policy (constantly {:version 1 :mode :text :cli-version "test"})
+                        model-chat/chat (fn [_ opts]
+                                          (swap! calls conj opts)
+                                          {:content "" :usage {:input-tokens 0 :output-tokens 0}
+                                           :stop-reason :end-turn})
+                        ;; the debit as its replay answers it
+                        resource/consume! (fn [room run-id spec]
+                                            (let [r (consume! room run-id spec)] (or debit r)))
+                        ;; an earlier entry claimed it already
+                        resource/claim-cli-entry! (fn [room run-id]
+                                                    (when-not entered? (claim! room run-id))
+                                                    (claim! room run-id))]
+            (let [handle (binding [v2/*world* (:ctx room)]
+                           (program/hire! room team :worker
+                                          {:task "Enter once" :settlement :discard
+                                           :resources {resource/cli-run-admissions 1M}}))
+                  result (binding [v2/*world* (:ctx room)] @handle)]
+              (is (= (if entered? 1 0) (count @calls)) (pr-str result))
+              (is (false? (claim! room (program/run-id handle))) "its one entry is claimed")))
+          (finally (close-resource-test-room! room conn)))))))

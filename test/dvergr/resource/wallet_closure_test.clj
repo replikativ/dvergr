@@ -1002,3 +1002,21 @@
         (is (= {usd 95000M} (select-keys (resource/balance room) [usd]))
             "the settled cost and the forfeit are spent; the rest came back"))
       (finally (close! room conn)))))
+
+(deftest a-capped-debit-that-found-nothing-stays-zero-on-replay
+  ;; an empty parent is charged, a child then refunds to it: the replay of
+  ;; that debit (the same scope and ordinal) charges nothing either
+  (let [[room conn] (ledger-room {usd 1000M})]
+    (try
+      (let [parent (start-run! room {usd 100M})
+            child (start-run! room {usd 60M} parent)
+            charge! #(binding [resource/*spend-wallet* (resource/spending (resource/spend-wallet room parent) [:test :empty])]
+                       (resource/charge-spend! 50M))]
+        (resource/consume! room parent {:id (random-uuid) :resources {usd 40M}})
+        (is (= {:charged 0M :exhausted? true} (charge!)) "nothing was left: nothing charged")
+        (lifecycle/close-wallet! room child)
+        (is (sealed? room child))
+        (is (= {usd 60M} (resource/run-balance room parent)) "the child's refund came back")
+        (is (= 0M (:charged (charge!))) "the replay charges nothing now either")
+        (is (= {usd 60M} (resource/run-balance room parent))))
+      (finally (close! room conn)))))

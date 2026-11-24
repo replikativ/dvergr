@@ -1890,6 +1890,12 @@
   (-transfer-resources! [_ spec]
     (resource/transfer! conn spec))
 
+  (-mark! [_ id]
+    (resource-ledger/mark! conn id))
+
+  (-marked? [_ id]
+    (resource-ledger/marked? @conn id))
+
   (-resource-receipt [_ transfer-id]
     (resource/receipt conn transfer-id)))
 
