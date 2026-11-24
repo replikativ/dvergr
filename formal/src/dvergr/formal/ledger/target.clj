@@ -33,8 +33,8 @@
                  lease on its payer, a committed settlement releases it. A settlement the store
                  refuses for good is never settled and keeps its lease (item 3): the wallet stays
                  closing, blocked, until a crash clears the records
-    fund w to    custody for a new wallet w with refund-to `to`, written once (§4 rule 3): w is no
-                 account yet, in no edge and not `to`; `to` an existing wallet account (not the
+    fund w to    custody for a wallet w with refund-to `to`, written once (§4 rule 3): w in no
+                 edge and not `to`; `to` an existing wallet account (not the
                  source or the sink), open and unsealed. Owner and funding leases on w, a child
                  lease on `to`
     release      a caller's lease ends: owner, funding, scope, debit, admission (a child lease ends
@@ -395,11 +395,11 @@
                       (Bool.and (led-has-acct (:led (:sys t)) to) (Nat.blt led-sink to)))
             ;; an open ledger; the destination a root or a wallet in custody (7a)
             (Bool.and (Nat.beq (tgt-lst t) led-ls-open) (Bool.or (tgt-root t to) (tgt-in-custody t to)))))
-;; ... and w is not an account yet, in no edge, and not its own destination
+;; ... and w is in no edge (so its refund edge is written once) and not its own destination; its
+;; account may exist already (a wallet opened before its allocation: `open!` takes its custody)
 (a/defn tgt-fund-ok [t :- Tgt, w :- Nat, to :- Nat] Bool
   (Bool.and (tgt-fund-to-ok t to)
-            (Bool.and (Bool.and (Bool.not (Nat.beq w to)) (Bool.not (led-node-in (:edges t) w)))
-                      (Bool.not (led-has-acct (:led (:sys t)) w)))))
+            (Bool.and (Bool.not (Nat.beq w to)) (Bool.not (led-node-in (:edges t) w)))))
 
 (a/defn life-custody [f :- TgtLife, w :- Nat] TgtLife
   (TgtLife.mk (:lst f) (List.cons Nat w (:custody f)) (:roots f) (:root f) (:adm f) (:zeros f)))

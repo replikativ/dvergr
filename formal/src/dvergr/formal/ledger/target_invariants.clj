@@ -493,7 +493,7 @@
       (show (= (led-edges-fresh (List.cons LedPar (LedPar.mk w to) (:edges t))) true))
       (have f := c1)
       (simp only [tgt-fund-ok Bool.and_eq_true] at f)
-      (obtain [a [[b1 b2] b3]] := f)
+      (obtain [a [b1 b2]] := f)
       (simp only [led-edges-fresh b1 b2 h Bool.and_self])))
   (case (release w k s)
     (simp only [tgt-step])

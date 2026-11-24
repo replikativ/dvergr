@@ -31,6 +31,7 @@
   trace-local Nats (source 0, sink 1), as are wallet names and unit definitions (name and
   precision); amounts stay exact decimals; dates are epoch milliseconds."
   (:require [clojure.java.io :as io]
+            [clojure.java.shell :as sh]
             [clojure.pprint :as pp]
             [clojure.string :as str]
             [clojure.test :as t]
@@ -99,6 +100,8 @@
                                                (attr db-after :kontor.resource-account/id))}])
         xfers (for [dt added :when (= :kontor.resource-transfer/id (:a dt))]
                 [:xfer (dissoc (kontor/receipt conn (:v dt)) :transaction)])
+        ;; the fix's durable markers (a capped debit's zero outcome, a Run's one entry)
+        markers (for [dt added :when (= :dvergr.ledger-marker/id (:a dt))] [:marker (:v dt)])
         env (concat
              (for [dt added :when (= :chat/id (:a dt))] [:born (:v dt) false false])
              (for [dt added :when (= :run/id (:a dt))
@@ -109,7 +112,7 @@
                          before (attr db-before :run/status (:e dt))]
                    :when (and before (not= (boolean (terminal before)) (boolean (terminal (:v dt)))))]
                [(if (terminal (:v dt)) :ends :unends) rid]))]
-    {:items (vec (concat units accts xfers))
+    {:items (vec (concat units accts xfers markers))
      :env (vec env)
      ;; the writer's clock: the instant Datahike stamped on this transaction
      :at (some (fn [dt] (when (= :db/txInstant (:a dt)) (.getTime ^java.util.Date (:v dt)))) tx-data)
@@ -230,22 +233,24 @@
                       (call! st route :alloc {:wallet wallet :xfer xfer} #(store/-allocate-resource-wallet! st wallet xfer)))
                     (-resource-balance [_ account] (store/-resource-balance st account))
                     (-transfer-resources! [_ spec] (call! st route :xfer {:xfer spec} #(store/-transfer-resources! st spec)))
-                    (-resource-receipt [_ id] (store/-resource-receipt st id)))]
+                    (-resource-receipt [_ id] (store/-resource-receipt st id))
+                    (-mark! [_ id] (call! st route :mark {:mark id} #(store/-mark! st id)))
+                    (-marked? [_ id] (store/-marked? st id)))]
             (swap! by-route assoc route w)
             w)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Dispatch accounting (Stage 0b): the caller layer beside the ledger
 ;;
-;; Test-only redefinitions of dvergr.resource's private dispatch functions (and of the two
-;; return functions) log what the caller layer does: a call registers, a record is published
-;; (its reserve frozen), an admission or a settlement plan is frozen, a frozen command is
-;; submitted (and how its call returned), a record settles, a call exits, an owner is sealed, a
-;; charge draws and debits, a wallet's return runs. Store calls made inside one carry its number
-;; (`:in`), so the oracle replays the event, not its store calls, and checks them against it.
+;; Test-only redefinitions of dvergr.resource.dispatch's private dispatch functions (and of the
+;; facade's charge) log what the caller layer does: a call registers, a record is published (its
+;; reserve frozen), an admission or a settlement plan is frozen, a frozen command is submitted
+;; (and how its call returned), a record settles, a call exits, an owner is sealed, a charge
+;; debits. Store calls made inside one carry its number (`:in`), so the oracle replays the event,
+;; not its store calls, and checks them against it.
 
 (def ^:private sys-seq (atom 0))
-(def ^:dynamic *charge-ctx* "What the charge on this thread saw (payer, debit id, hold read)." nil)
+(def ^:dynamic *charge-ctx* "What the charge on this thread saw (payer, debit id)." nil)
 (def ^:private sys-seen (atom #{}))
 
 (defn- sys-store [room] (try (store-key @(:conn (:store room))) (catch Throwable _ nil)))
@@ -267,15 +272,16 @@
            (throw e)))))
 
 (defn- rs [sym] (ns-resolve 'dvergr.resource sym))
-(defn- dispatches [] (some-> (rs '*dispatches*) deref (as-> a (when a @a))))
+(defn- ds [sym] (ns-resolve 'dvergr.resource.dispatch sym))
+(defn- lc [sym] (ns-resolve 'dvergr.resource.lifecycle sym))
+(defn- dispatches [] (some-> (ds '*dispatches*) deref (as-> a (when a @a))))
 (defn- disp-record [id] (some #(when (= id (:id %)) %) (dispatches)))
-(defn- owner-key [] (or (:dispatch-owner @(rs '*model-scope*)) @(rs '*dispatches*)))
-(defn- call-key [] (or @(rs '*dispatch-call*) @(rs '*dispatches*)))
+(defn- owner-key [] (or (:dispatch-owner @(rs '*model-scope*)) @(ds '*dispatches*)))
+(defn- call-key [] (or @(ds '*dispatch-call*) @(ds '*dispatches*)))
 
 (def ^:private slot-of {:reserve-command :reserve :admission-command :admission
-                        :hold-command :hold :release-command :release :forfeit-command :forfeit
-                        :settle-command :settle})
-(def ^:private plan-keys [:hold-command :settle-command :release-command :forfeit-command])
+                        :release-command :release :forfeit-command :forfeit :settle-command :settle})
+(def ^:private plan-keys [:settle-command :release-command :forfeit-command])
 
 (defn- once! [k] (when-not (@sys-seen k) (swap! sys-seen conj k) true))
 
@@ -291,44 +297,25 @@
       (sys-emit! sk {:op :reserve :disp id :owner o :call c :payer (:wallet payer)
                      :resv (:wallet (disp-record id)) :cmds cmds}))))
 
-(defn- ensure-plan! [sk id payer]
+(defn- ensure-plan! [sk id]
   (when (once! [:plan id])
     (let [r (disp-record id)]
-      (sys-emit! sk {:op :plan :disp id :hold (when-let [h (rs 'hold-wallet-id)] (@h (:wallet payer)))
-                     :pends (vec (for [k plan-keys :when (get r k)]
-                                   [(slot-of k) (get r k)]))}))))
-
-;; WIP (fix harness): the target layer's hooks (open-wallet!, acquire-lease!/release-lease!,
-;; close-wallet!/request-close!/close-gen!, attempt-seal!, seal/seal!, seal/recover!,
-;; reset-process-state!) wait for the fix's module split; none is installed yet.
-(defn- tgt-redefs [] {})
-
-(defn- no-hold
-  "The code's pooled hold of wallet `w`, or (the fix: no hold) a name that is never an account."
-  [w]
-  (if-let [h (rs 'hold-wallet-id)] (@h w) [:no-hold w]))
-
-(defn- draw-id [id]
-  (if (rs 'draw-held!) ((rs 'stable-id) [:dvergr/held id]) [:no-draw id]))
+      (sys-emit! sk {:op :plan :disp id :hold nil
+                     :pends (vec (for [k plan-keys :when (get r k)] [(slot-of k) (get r k)]))}))))
 
 (defn- sys-redefs []
-  (let [append @(rs 'append-dispatch!) submit @(rs 'submit-dispatch-command!) settle @(rs 'settle-record!)
-        complete @(rs 'complete-dispatch-call!) hold-call @(rs 'hold-dispatch-call!)
-        reconcile @(rs 'reconcile-dispatch-owner!) world-charge @(rs 'world-charge)
-        draw (some-> (rs 'draw-held!) deref)
-        charge @(rs 'charge-spend!)
-        reconcile-return (some-> (rs 'reconcile-return!) deref)
-        fork-return-var (requiring-resolve 'dvergr.system.forks/return!) fork-return @fork-return-var
-        return-id (resolve 'dvergr.system.forks/return-transfer-id)]
-    (merge
-    {(rs 'append-dispatch!)
+  (let [append @(ds 'append-dispatch!) submit @(ds 'submit-dispatch-command!) settle @(ds 'settle-record!)
+        complete @(ds 'complete-dispatch-call!) hold-call @(ds 'hold-dispatch-call!)
+        reconcile @(ds 'reconcile-dispatch-owner!) world-charge @(rs 'world-charge)
+        charge @(rs 'charge-spend!)]
+    {(ds 'append-dispatch!)
      (fn [record]
        (let [r (append record)]
          (when-let [payer (:payer record)]
            (ensure-reserve! (sys-store (:room payer)) (:id record) payer
                             (if-let [x (:reserve-command record)] [[:reserve x]] [])))
          r))
-     (rs 'submit-dispatch-command!)
+     (ds 'submit-dispatch-command!)
      (fn [id key payer]
        (let [r (disp-record id) command (get r key)
              st (get r (keyword (str (name key) "-state")))]
@@ -338,35 +325,36 @@
              (when (= key :admission-command)
                (ensure-reserve! sk id (or (:payer r) payer) [])
                (when (once! [:admit id]) (sys-emit! sk {:op :admit :disp id :xfer command})))
-             (when ((set (rest plan-keys)) key) (ensure-plan! sk id (:payer r)))
-             (when (= :hold-command key) (ensure-plan! sk id (:payer r)))
+             (when ((set plan-keys) key) (ensure-plan! sk id))
              (sys-call! sk {:op :submit :disp id :slot (slot-of key)} #(submit id key payer))))))
-     (rs 'settle-record!)
+     (ds 'settle-record!)
      (fn [id]
-       (let [res (settle id) r (disp-record id)]
-         (when (and (:settled? r) (:payer r) (@sys-seen [:reserve id]))
-           (let [sk (sys-store (:room (:payer r)))]
-             (ensure-plan! sk id (:payer r))
+       (let [res (settle id) r (disp-record id)
+             ;; a record without a money payer (admission only) is its admission payer's
+             payer (or (:payer r) (:admission-payer r))]
+         (when (and (:settled? r) payer (@sys-seen [:reserve id]))
+           (let [sk (sys-store (:room payer))]
+             (ensure-plan! sk id)
              (when (once! [:settle id]) (sys-emit! sk {:op :settle :disp id}))))
          res))
-     (rs 'complete-dispatch-call!)
-     (fn [owner id ds]
-       (let [res (complete owner id ds)]
+     (ds 'complete-dispatch-call!)
+     (fn [owner id ds']
+       (let [res (complete owner id ds')]
          (when (and owner (@sys-seen [:call owner id]))
-           (when-let [p (some :payer @ds)] (sys-emit! (sys-store (:room p)) {:op :exit :owner owner :call id})))
+           (when-let [p (some :payer @ds')] (sys-emit! (sys-store (:room p)) {:op :exit :owner owner :call id})))
          res))
-     (rs 'hold-dispatch-call!)
-     (fn [owner id ds error]
-       (let [res (hold-call owner id ds error)]
+     (ds 'hold-dispatch-call!)
+     (fn [owner id ds' error]
+       (let [res (hold-call owner id ds' error)]
          (when (and owner (@sys-seen [:call owner id]))
-           (when-let [p (some :payer @ds)] (sys-emit! (sys-store (:room p)) {:op :exit :owner owner :call id})))
+           (when-let [p (some :payer @ds')] (sys-emit! (sys-store (:room p)) {:op :exit :owner owner :call id})))
          res))
-     (rs 'reconcile-dispatch-owner!)
-     (fn [owner]
+     (ds 'reconcile-dispatch-owner!)
+     (fn [owner room wallet]
        (when owner
          (doseq [k @sys-seen :when (and (vector? k) (= :owner-store (first k)) (= owner (second k)))]
            (when (once! [:seal owner (nth k 2)]) (sys-emit! (nth k 2) {:op :seal :owner owner}))))
-       (reconcile owner))
+       (reconcile owner room wallet))
      (rs 'world-charge)
      (fn [] (let [r (world-charge)] (some-> *charge-ctx* (reset! r)) r))
      (rs 'charge-spend!)
@@ -374,56 +362,206 @@
        (if-not (pos? cost)
          (charge cost)
          (let [n (sys-emit! nil {:op :charge :cost (bigdec cost)})
-               charge-ctx (atom nil)]
+               charge-ctx (atom nil)
+               fill (fn [gaveup e]
+                      (let [{:keys [payer id]} @charge-ctx]
+                        (sys-fill! n (if payer
+                                       (cond-> {:store (sys-store (:room payer)) :w (:wallet payer)
+                                                ;; the fix: no hold; the draw is never an account
+                                                :hold [:no-hold (:wallet payer)] :id id :did [:no-draw id]
+                                                :has 0M :gaveup gaveup}
+                                         e (assoc :threw (classify e)))
+                                       {:noop true}))))]
            (try
-             (let [r (binding [*in-sys* n *charge-ctx* charge-ctx] (charge cost))
-                   {:keys [payer id has]} @charge-ctx]
-               (sys-fill! n (if payer
-                              {:store (sys-store (:room payer)) :w (:wallet payer)
-                               :hold (no-hold (:wallet payer)) :id id
-                               :did (draw-id id) :has (or has 0M) :gaveup false}
-                              {:noop true}))
+             (let [r (binding [*in-sys* n *charge-ctx* charge-ctx] (charge cost))]
+               (fill false nil)
                r)
-             (catch Throwable e
-               (let [{:keys [payer id has]} @charge-ctx]
-                 (sys-fill! n (if payer
-                                {:store (sys-store (:room payer)) :w (:wallet payer)
-                                 :hold (no-hold (:wallet payer)) :id id
-                                 :did (draw-id id) :has (or has 0M) :gaveup true
-                                 :threw (classify e)}
-                                {:noop true})))
-               (throw e))))))}
-    ;; before the fix only: the pooled hold's draw, and the two returns
-    (when draw
-      {(rs 'draw-held!)
-       (fn [{:keys [room wallet] :as payer} id cost]
-         (let [hold (no-hold wallet)
-               has (get (try ((rs 'balance) room (kontor/account-ref hold)) (catch Throwable _ {}))
-                        @(rs 'microdollars) 0M)]
-           (some-> *charge-ctx* (swap! assoc :has has))
-           (draw payer id cost)))})
-    (when reconcile-return
-      {(rs 'reconcile-return!)
-       (fn [room run-id parent-run allocation-state]
-         (sys-call! (sys-store room)
-                    {:op :return-all :w run-id
-                     :to (if parent-run ((rs 'run-wallet-id) parent-run) ((rs 'room-wallet-id) (:id room)))
-                     :rid ((rs 'return-id) run-id)}
-                    #(reconcile-return room run-id parent-run allocation-state)))})
-    (when return-id
-     {fork-return-var
-     (fn [fork-id]
-       (let [row ((requiring-resolve 'dvergr.system.db/fork-row) fork-id)
-             {:keys [account from room-id]} (:wallet row)
-             room (when room-id (or ((requiring-resolve 'dvergr.room.registry/lookup) room-id)
-                                    ((rs 'ledger-room) room-id)))]
-         (if (and account room)
-           (sys-call! (sys-store room)
-                      {:op :return-all :w (second account) :to (second from)
-                       :rid (@return-id fork-id) :fork true}
-                      #(fork-return fork-id))
-           (fork-return fork-id))))})
-    (tgt-redefs))))
+             (catch Throwable e (fill true e) (throw e))))))}))
+
+;; ---------------------------------------------------------------------------
+;; The fix's own layer (the target's events): custody, leases, closes, seals, the ledger's
+;; lifecycle. Test-only redefinitions of dvergr.resource.lifecycle's (and the seal's)
+;; functions log each transition with the process's lease table right after it, all under one
+;; lock, so a snapshot is consistent with the log's order (the close worker's thread included).
+
+(def ^:private tlock (Object.))
+(def ^:dynamic *seal-out* "Where seal! reports to the attempt that runs it." nil)
+(def ^:dynamic *in-seal* false)
+(def ^:dynamic *in-recover* false)
+
+(defn- ledger-sk [ledger] [(str ledger) :db])
+(defn- table [] @@(lc 'ledgers))
+(defn- entry [ledger wallet] (get-in (table) [ledger :entries wallet]))
+
+(defn- snap [ledger]
+  (vec (for [[w e] (:entries (get (table) ledger))]
+         [w (:state e) (vec (for [[_ {:keys [kind subject]}] (:leases e)] [kind subject]))])))
+
+(defn- tgt-emit! [ledger m]
+  (emit! (merge {:ev :tgt :store (ledger-sk ledger)} m {:leases (snap ledger)})))
+
+(defn- refusal-class
+  "A lease or custody refusal as the target's outcome."
+  [e had-entry?]
+  (case (:type (ex-data e))
+    :dvergr.resource.lifecycle/wallet-closing :refused-phase
+    :dvergr.resource.lifecycle/wallet-sealed (if had-entry? :refused-phase :refused-sealed)
+    :dvergr.resource/wallet-sealed :refused-sealed
+    :dvergr.resource.lifecycle/no-custody :refused-custody
+    :dvergr.resource.lifecycle/ledger-stopping :refused-stopping
+    :dvergr.resource.lifecycle/wallet-open :refused-phase
+    [:unexplained (:type (ex-data e)) (ex-message e)]))
+
+(def ^:private own-kinds #{:scope :debit :admission})
+
+(defn- seal-ledger [conn] (get-in @conn [:config :store :id]))
+
+(defn- seal-event [conn spec outcome tx]
+  (merge {:op :seal :w (:wallet spec) :exit (:exit spec)}
+         (if (instance? Throwable outcome)
+           {:result :retry :error (classify outcome)}
+           {:result (:status outcome) :dest (some-> outcome :seal :refund-to)
+            :dtx (when (= :committed (:status outcome)) tx)})))
+
+(defn- tgt-redefs []
+  (let [open-wallet @(lc 'open-wallet!) acquire @(lc 'acquire-lease!) release @(lc 'release-lease!)
+        close-wallet @(lc 'close-wallet!) request-close @(lc 'request-close!) close-gen @(lc 'close-gen!)
+        holding @(lc 'holding) ledger-of @(lc 'ledger-of)
+        attempt-seal @(lc 'attempt-seal!) admit @(lc 'admit!) recovered @(lc 'recovered!) drain @(lc 'drain!)
+        drop-gen @(lc 'drop-gen!) update-ledger @(lc 'update-ledger!)
+        seal! @(requiring-resolve 'dvergr.resource.seal/seal!)
+        recover! @(requiring-resolve 'dvergr.resource.seal/recover!)
+        transact @(requiring-resolve 'kontor.gate/transact-with-validation)
+        restart-var (try (requiring-resolve 'dvergr.resource.lifecycle-support/restart!) (catch Throwable _ nil))
+        closing (fn [ledger wallet owner? f]
+                  (locking tlock
+                    (let [before (entry ledger wallet)
+                          r (f)
+                          after (entry ledger wallet)]
+                      (when (and ledger (or before after))
+                        (tgt-emit! ledger {:op :close :w wallet :owner owner?}))
+                      r)))]
+    (cond->
+     {(lc 'open-wallet!)
+      (fn [room wallet refund-to]
+        (locking tlock
+          (let [ledger (ledger-of room)]
+            (try (let [r (open-wallet room wallet refund-to)]
+                   (tgt-emit! ledger {:op :fund :w wallet :to refund-to :result :committed})
+                   r)
+                 (catch clojure.lang.ExceptionInfo e
+                   (when ledger (tgt-emit! ledger {:op :fund :w wallet :to refund-to :result (refusal-class e false)}))
+                   (throw e))))))
+      (lc 'acquire-lease!)
+      (fn [room wallet kind subject]
+        (let [ledger (ledger-of room)]
+          (if-not (and ledger (own-kinds kind))
+            (acquire room wallet kind subject)
+            (locking tlock
+              (let [had (some? (entry ledger wallet))]
+                (try (let [h (acquire room wallet kind subject)]
+                       (tgt-emit! ledger {:op :acquire :w wallet :kind kind :subj subject
+                                          :result (if h :committed :nothing)})
+                       h)
+                     (catch clojure.lang.ExceptionInfo e
+                       (tgt-emit! ledger {:op :acquire :w wallet :kind kind :subj subject :result (refusal-class e had)})
+                       (throw e))))))))
+      (lc 'release-lease!)
+      (fn [handle]
+        (let [{:keys [ledger wallet]} handle
+              {:keys [kind subject]} (when handle (get-in (table) [ledger :entries wallet :leases handle]))]
+          (if (and kind (not (#{:dispatch :child} kind)))
+            (locking tlock
+              (let [r (release handle)]
+                (tgt-emit! ledger {:op :release :w wallet :kind kind :subj subject})
+                r))
+            (release handle))))
+      (lc 'close-wallet!)
+      (fn [room wallet]
+        (closing (or (holding wallet) (some-> room ledger-of)) wallet true #(close-wallet room wallet)))
+      (lc 'request-close!)
+      (fn ([wallet] (closing (holding wallet) wallet false #(request-close wallet)))
+          ([room wallet] (closing (or (holding wallet) (some-> room ledger-of)) wallet false #(request-close room wallet))))
+      (lc 'close-gen!)
+      (fn [ledger wallet gen]
+        (locking tlock
+          (let [acts? (identical? gen (:gen (entry ledger wallet)))
+                r (close-gen ledger wallet gen)]
+            (when acts? (tgt-emit! ledger {:op :close :w wallet :owner true}))
+            r)))
+      (lc 'attempt-seal!)
+      (fn [ledger wallet]
+        (locking tlock
+          (let [out (atom nil)
+                r (binding [*seal-out* out] (attempt-seal ledger wallet))]
+            ;; an attempt that dropped no entry (it failed: a retry) logs here
+            (when-let [ev @out] (when (map? ev) (tgt-emit! ledger ev)))
+            r)))
+      ;; a seal's end: logged before its waiters wake (`await-closed!` returns), so nothing the
+      ;; waiting thread does next precedes it in the log
+      (lc 'drop-gen!)
+      (fn [ledger wallet gen result]
+        (let [waiters (update-ledger ledger
+                                     (fn [l]
+                                       (if (identical? gen (get-in l [:entries wallet :gen]))
+                                         [(update-in l [:entries wallet] dissoc :waiters) (get-in l [:entries wallet :waiters])]
+                                         [l nil])))
+              r (drop-gen ledger wallet gen result)]
+          (when-let [ev (some-> *seal-out* deref)]
+            (when (map? ev)
+              (tgt-emit! ledger ev)
+              (reset! *seal-out* ::emitted)))
+          (doseq [p waiters] (deliver p result))
+          r))
+      (requiring-resolve 'dvergr.resource.seal/seal!)
+      (fn [conn spec]
+        (let [outcome (try (binding [*in-seal* true] (seal! conn spec)) (catch Throwable t t))
+              ev (seal-event conn spec outcome (:max-tx @conn))]
+          (if *seal-out*
+            (reset! *seal-out* ev)
+            (tgt-emit! (seal-ledger conn) ev))
+          (if (instance? Throwable outcome) (throw outcome) outcome)))
+      (requiring-resolve 'dvergr.resource.seal/recover!)
+      (fn [conn opts]
+        (locking tlock (binding [*in-recover* true] (recover! conn opts))))
+      (requiring-resolve 'kontor.gate/transact-with-validation)
+      (fn [conn tx-data & more]
+        (let [r (apply transact conn tx-data more)]
+          (when (and *in-recover* (not *in-seal*))
+            (doseq [m tx-data :when (and (map? m) (:dvergr.wallet-seal/id m))]
+              (tgt-emit! (seal-ledger conn)
+                         {:op :seal :w (second (:dvergr.wallet-seal/wallet m)) :exit :recovery :result :committed
+                          :dest (some-> (:dvergr.wallet-seal/refund-to m) second) :dtx (:max-tx @conn)})))
+          r))
+      (lc 'admit!)
+      (fn [ledger room root]
+        (locking tlock
+          (let [r (admit ledger room root)]
+            (tgt-emit! ledger {:op :ledger :to (if (= :recover r) :recovering :open) :root root})
+            r)))
+      (lc 'recovered!)
+      (fn [ledger]
+        (locking tlock
+          (let [r (recovered ledger)]
+            (tgt-emit! ledger {:op :ledger :to :open})
+            r)))
+      (lc 'drain!)
+      (fn [ids deadline-ms]
+        (let [opened (filter #(= :open (get-in (table) [% :state])) ids)]
+          (locking tlock (doseq [l opened] (tgt-emit! l {:op :ledger :to :stopping})))
+          (let [r (drain ids deadline-ms)]
+            (locking tlock
+              (doseq [l ids :when (and (nil? (get (table) l)) (not (contains? r l)))]
+                (tgt-emit! l {:op :ledger :to :stopped})))
+            r)))}
+      restart-var
+      (assoc restart-var
+             (let [restart @restart-var]
+               (fn []
+                 (let [ls (keys (table))
+                       r (restart)]
+                   (locking tlock (doseq [l ls] (tgt-emit! l {:op :crash})))
+                   r)))))))
 
 (defn- wrap-accessor [[v route]]
   (let [orig @v] [v (fn [& args] (recording (apply orig args) route))]))
@@ -433,17 +571,18 @@
   [extra f]
   (reset! log [])
   (reset! sys-seen #{})
+  (require 'dvergr.resource.dispatch 'dvergr.resource.lifecycle 'dvergr.resource.recovery)
   (let [connect d/connect
         fault (some-> (resolve 'dvergr.model.reservation-test/with-transfer-fault))
         redefs (into {#'d/connect (fn [& args] (listen! (apply connect args)))}
                      (map wrap-accessor)
-                     [[#'dvergr.resource/resource-store! :resource]
+                     [[(requiring-resolve 'dvergr.resource/resource-store!) :resource]
                       [(requiring-resolve 'dvergr.system.forks/ledger-store) :fork]])
         redefs (cond-> redefs
                  ;; the test's own fault wrapper delegates to `(:store room)`: point it at the recorder
                  fault (assoc fault (let [orig @fault]
                                       (fn [room flt g] (orig (assoc room :store (recording (:store room) :resource)) flt g)))))]
-    (with-redefs-fn (merge redefs (sys-redefs) extra) f)
+    (with-redefs-fn (merge redefs (sys-redefs) (tgt-redefs) extra) f)
     @log))
 
 (defn run-test-var
@@ -506,8 +645,9 @@
                            :vec (canon-vec (:resources r) sym) :actor (actor-id (:actor r))
                            :eff (date (:effective-date r)) :posted (date (:posted-at r))})
         ;; Kontor names a wallet `(or name (str id))`
-        wallet (fn [w] {:id (ident (:id w)) :purpose (:purpose w) :owner (some-> (canon-owner (:owner w)) ident)
-                        :name (nm (or (:name w) (str (:id w))))})
+        wallet (fn [w] (cond-> {:id (ident (:id w)) :purpose (:purpose w) :owner (some-> (canon-owner (:owner w)) ident)
+                                :name (nm (or (:name w) (str (:id w))))}
+                         (:refund-to w) (assoc :refund-to (ident (:refund-to w)))))
         unit-def (fn [u] (let [n (or (:name u) (:symbol u)) p (long (:precision u 0))]
                            {:unit (sym (:symbol u)) :name n :precision p :def (udef [n p])}))
         bal (fn [b] (into (sorted-map) (for [[a v] b] [(ident a) (into (sorted-map) (for [[c x] v] [(sym c) x]))])))
@@ -522,8 +662,32 @@
                       :xfer #{[:xfer (:id (:xfer intent))]}
                       :alloc #{[:xfer (:id (:xfer intent))] [:account (:id (:wallet intent))]}
                       :open #{[:account (:id (:wallet intent))]}
-                      :unit #{[:unit (:symbol (:unit intent))]}))
-        item-key (fn [[tag x]] (case tag :xfer [:xfer (:id x)] :account [:account (:id x)] :unit [:unit (:symbol x)]))
+                      :unit #{[:unit (:symbol (:unit intent))]}
+                      :mark #{[:marker (:mark intent)]}))
+        item-key (fn [[tag x]] (case tag :xfer [:xfer (:id x)] :account [:account (:id x)] :unit [:unit (:symbol x)]
+                                 :marker [:marker x]))
+        subj (fn [kind x] (case kind
+                            (:owner :funding :admission) nil
+                            (:child :debit) (ident x)
+                            :dispatch (ident [:disp x])
+                            :scope (ident [:scope x])
+                            (ident [kind x])))
+        tgt-event (fn [{:keys [op] :as e}]
+                    (merge
+                     {:op :tgt :cmd op
+                      :leases (vec (for [[w st ls] (:leases e)]
+                                     [(ident w) st (vec (sort-by pr-str (for [[k x] ls] [k (subj k x)])))]))}
+                     (case op
+                       :fund {:w (ident (:w e)) :to (ident (:to e)) :result (:result e)}
+                       :acquire {:w (ident (:w e)) :kind (:kind e) :subj (subj (:kind e) (:subj e)) :result (:result e)}
+                       :release {:w (ident (:w e)) :kind (:kind e) :subj (subj (:kind e) (:subj e))}
+                       :close {:w (ident (:w e)) :owner (boolean (:owner e))}
+                       :seal (cond-> {:w (ident (:w e)) :exit (:exit e) :result (:result e)}
+                               (:dest e) (assoc :dest (ident (:dest e)))
+                               (:dtx e) (assoc :dtx (:dtx e))
+                               (:error e) (assoc :error (:error e)))
+                       :ledger (cond-> {:to (:to e)} (:root e) (assoc :root (ident (:root e))))
+                       :crash {})))
         pend (fn [[slot x]] [slot (intent-xfer x nil)])
         sys-event (fn [{:keys [op] :as e}]
                     (when-not (:noop e)
@@ -566,6 +730,7 @@
                          (not commit) (assoc :unchanged (boolean (:unchanged r)))
                          (#{:xfer :alloc} op) (assoc :xfer (intent-xfer (:xfer intent) (:actor-eid c)))
                          (#{:open :alloc} op) (assoc :wallet (wallet (:wallet intent)))
+                         (= :mark op) (assoc :mark (ident (:mark intent)))
                          (= :unit op) (merge (unit-def (:unit intent)))
                          unit (assoc :installed (dissoc (unit-def unit) :unit))
                          ;; what the commit left: the receipt and the wallet row, as Kontor reads them back
@@ -579,6 +744,7 @@
     (doseq [e raw]
       (case (:ev e)
         :sys (when-let [se (sys-event e)] (swap! out conj se))
+        :tgt (swap! out conj (tgt-event e))
         :call (swap! open-calls assoc (:n e) e)
         :tx-error (swap! out conj {:op :recorder-error :error (:error e)})
         :ret (when-let [c (get @open-calls (:n e))]
@@ -603,8 +769,9 @@
                                          {:via :conn :op :install :account (ident (:id x)) :kind (:kind x)}
                                          {:via :conn :op :open :wallet (wallet x) :acct (assoc (wallet x) :kind (:kind x))})
                               :xfer (let [x' (rcpt-xfer x)]
-                                      {:via :conn :op :xfer :xfer x' :rcpt x'}))
-                            {:result :committed :tx (:tx-no e) :at (:at e) :bal (bal (:bal e)) :view-ok (:view-ok e)}))))))))
+                                      {:via :conn :op :xfer :xfer x' :rcpt x'})
+                              :marker {:via :conn :op :mark :mark (ident x)})
+                            {:result :committed :tx (:tx-no e) :dtx (:tx e) :at (:at e) :bal (bal (:bal e)) :view-ok (:view-ok e)}))))))))
     @out))
 
 (defn stores
@@ -612,12 +779,21 @@
   [raw]
   (distinct (keep (fn [e] (when (or (#{:call} (:ev e)) (and (= :tx (:ev e)) (seq (:items e)))) (:store e))) raw)))
 
-(def pins {:dvergr "637a052a" :kontor "0.1.40" :datahike "0.8.1910"})
+(def pins {:dvergr "9d53d5a3" :kontor "0.1.40" :datahike "0.8.1910"})
+
+(defn- git [& args]
+  (let [{:keys [exit out]} (apply sh/sh "git" args)] (when (zero? exit) (str/trim out))))
+
+(def recorded-on
+  "The dvergr code a recording ran on: the harness head, and the fix commit it contains."
+  (delay {:head (git "rev-parse" "--short" "HEAD")
+          :fix (some-> (git "merge-base" "HEAD" "fix/ledger-hold-and-return") (subs 0 8))}))
 
 (defn fixture [scenario source raw sk]
   {:format 2
+   :recorded-on @recorded-on
    :model "dvergr.formal.ledger (Stage 0a)"
-   :pins pins
+   :pins (assoc pins :dvergr (:fix @recorded-on))
    :scenario scenario
    :source source
    ;; the physical ledgers the scenario wrote (one per Room store), and which one this is

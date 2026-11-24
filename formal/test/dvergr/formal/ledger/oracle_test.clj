@@ -2,7 +2,8 @@
   "The recorded fixtures replay through the model with no difference (formal/README.md, \"The
   oracle\"). Each fixture is one physical ledger (one Room store, the unbranched main branch)."
   (:require [clojure.test :refer [deftest is testing]]
-            [dvergr.formal.ledger.oracle :as o]))
+            [dvergr.formal.ledger.oracle :as o]
+            [dvergr.formal.ledger.target :as tgt]))
 
 (def dir
   "Recordings made before the ledger fix (dvergr 637a052a/0732027e): history, replayed against
@@ -14,6 +15,7 @@
   "test/dvergr/formal/ledger/oracle/post-fix")
 
 (deftest post-fix-fixtures-replay
+  (is (= 33 (count (o/fixtures post-dir))) "every post-fix fixture is replayed")
   (doseq [f (o/fixtures post-dir)
           :let [fx (o/read-fixture f)]]
     (testing (.getName f)
@@ -176,3 +178,62 @@
       (is (some #(and (= :committed (:result %)) (= w (get-in % [:xfer :dst])) (= :return (get-in % [:xfer :kind])))
                 (drop (inc i) evs)))
       (is (pos? (get-in (final-bal "late-release") [w 0] 0M))))))
+
+;; ---------------------------------------------------------------------------
+;; The fix check: the findings re-recorded on the fixed code end with every closable wallet
+;; sealed and nothing stranded in it or its reservations (the target's final state), each by the
+;; path it was written for
+
+(defn- post-fixture [n] (o/read-fixture (str post-dir "/" n ".edn")))
+(defn- tgt-events [fx cmd] (filter #(and (= :tgt (:op %)) (= cmd (:cmd %))) (:events fx)))
+
+(defn- nothing-stranded
+  "The target's final state of `fx`: the closable wallets (refund edges) and their reservations,
+  each sealed (the wallets) and at zero in every commodity."
+  [fx]
+  (let [t (:final (o/replay fx o/target))
+        l (:led (:sys t))
+        ws (distinct (map :child (:edges t)))
+        rs (for [w ws, p (:par (:sys t)) :when (= w (:parent p))] (:child p))]
+    {:wallets (count ws)
+     :unsealed (vec (remove #(tgt/led-sealed-w (:seals t) %) ws))
+     :holding (vec (for [a (concat ws rs), k (:units l) :when (pos? (((:bal l) a) k))] [a k]))}))
+
+(deftest the-fix-check
+  (doseq [n ["hold-strand-fixed" "late-release-fixed" "zero-remainder-fixed" "nested-fixed" "refused-for-good-fixed"]]
+    (testing n
+      (let [r (nothing-stranded (post-fixture n))]
+        (is (pos? (:wallets r)))
+        (is (= [] (:unsealed r)) "every closable wallet sealed")
+        (is (= [] (:holding r)) "nothing left in a wallet or its reservations"))))
+  (testing "hold-strand-fixed: the settlement consumes its cost, no hold account exists"
+    (let [fx (post-fixture "hold-strand-fixed")]
+      (is (not-any? #(= :hold (get-in % [:acct :purpose])) (:events fx)))
+      (is (some #(and (= :committed (:result %)) (= :close (:exit %))) (tgt-events fx :seal)))))
+  (testing "late-release-fixed: the seal waits on the dispatch lease until the settlement"
+    (let [fx (post-fixture "late-release-fixed")
+          evs (vec (:events fx))
+          close-i (first (keep-indexed (fn [i e] (when (and (= :tgt (:op e)) (= :close (:cmd e))
+                                                            (some (fn [[_ st ls]] (and (= :closing st) (some #(= :dispatch (first %)) ls)))
+                                                                  (:leases e))) i)) evs))
+          settle-i (first (keep-indexed (fn [i e] (when (and (= :sys (:op e)) (= :settle (:cmd e))) i)) evs))
+          seal-i (first (keep-indexed (fn [i e] (when (and (= :tgt (:op e)) (= :seal (:cmd e)) (= :committed (:result e))) i)) evs))]
+      (is (and close-i settle-i seal-i (< close-i settle-i seal-i)))))
+  (testing "nested-fixed: the child seals before its parent, refunding to it"
+    (let [[c p] (filter #(= :committed (:result %)) (tgt-events (post-fixture "nested-fixed") :seal))]
+      (is (and c p (= (:dest c) (:w p))))))
+  (testing "refused-for-good-fixed: the lease is kept until the crash; recovery forfeits and seals"
+    (let [fx (post-fixture "refused-for-good-fixed")
+          evs (vec (:events fx))
+          kept (first (keep-indexed (fn [i e] (when (and (= :tgt (:op e))
+                                                         (some (fn [[_ st ls]] (and (= :closing st) (some #(= :dispatch (first %)) ls)))
+                                                               (:leases e))) i)) evs))
+          crash (first (keep-indexed (fn [i e] (when (and (= :tgt (:op e)) (= :crash (:cmd e))) i)) evs))
+          sealed (first (keep-indexed (fn [i e] (when (and (= :tgt (:op e)) (= :seal (:cmd e)) (= :recovery (:exit e))
+                                                           (= :committed (:result e))) i)) evs))]
+      (is (and kept crash sealed (< kept crash sealed)))))
+  (testing "zero-remainder-fixed: a seal with nothing to return"
+    (let [fx (post-fixture "zero-remainder-fixed")
+          s (first (filter #(= :committed (:result %)) (tgt-events fx :seal)))]
+      (is s)
+      (is (not-any? #(and (= :conn (:via %)) (= (:dtx s) (:dtx %))) (:events fx))))))

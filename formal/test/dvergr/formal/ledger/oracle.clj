@@ -180,7 +180,10 @@
         now (or (some-> commit clock) 0)]
     (case (:cmd e)
       :call [1 (:owner e) (:call e)]
-      :reserve [2 (sys/->LedDisp (:disp e) (:owner e) (:call e) (:payer e) (:resv e) (mapv #(pend s %) (:cmds e)) false false)]
+      ;; a record without a reservation (admission only, a zero bound) gets a name that is never an
+      ;; account, so its refund entry names nothing the ledger holds
+      :reserve [2 (sys/->LedDisp (:disp e) (:owner e) (:call e) (:payer e) (or (:resv e) (+ 1000000 (:disp e)))
+                                 (mapv #(pend s %) (:cmds e)) false false)]
       :admit [3 (:disp e) (xfer s (:xfer e))]
       :plan [4 (:disp e) (or (:hold e) 0) (mapv #(pend s %) (:pends e))]
       :submit [5 (:disp e) (slots (:slot e)) now (acks (:ack e))]
@@ -228,7 +231,7 @@
   "The model's step for event e against what its store calls recorded."
   [s coms evs e nested res l l']
   (let [stores (filter #(= :xfer (:op %)) nested)
-        commits (filter #(= :committed (:result %)) nested)
+        commits (filter #(and (= :committed (:result %)) (#{:xfer :alloc} (:op %))) nested)
         last-commit (last commits)]
     (concat
      ;; the caller layer's own steps happened in the code: the model must take them
@@ -317,9 +320,12 @@
     :acquire [[7 (:w e) (lease-kinds (:kind e)) (or (:subj e) 0)]]
     :release [[2 (:w e) (lease-kinds (:kind e)) (or (:subj e) 0)]]
     :close (if (:owner e) [[2 (:w e) 0 0] [3 (:w e)]] [[3 (:w e)]])
-    :seal [[4 (:w e) (or (:now e) 0)]]
+    :seal (cond (= :retry (:result e)) []
+                (= :recovery (:exit e)) [[6 (:w e)] [4 (:w e) 0]]
+                :else [[4 (:w e) 0]])
     :crash [[5]]
     :ledger [[8 (ledger-states (:to e)) (or (:root e) 0)]]
+    :acquire-dispatch []
     :recover (vec (for [w (:ws e)] [6 w]))))
 
 (defn- custody? [t w] (boolean (tgt/tgt-in-custody t w)))
@@ -331,7 +337,11 @@
   (when-let [real (:leases e)]
     (let [r-leases (frequencies (for [[w _ ls] real, [k s] ls] [w (lease-kinds k) (or s 0)]))
           m-leases (frequencies (for [l (:leases t) :when (custody? t (:w l))] [(:w l) (:kind l) (:subj l)]))
-          r-phase (into {} (for [[w st _] real] [w (phases st)]))
+          ;; a close request of a wallet sealed already makes a sealing entry; its worker finds the
+          ;; seal (a duplicate): sealing in the process is the model's sealed
+          r-phase (into {} (for [[w st _] real
+                                 :let [p (phases st)]]
+                             [w (if (and (= 2 p) (= 3 (tgt/tgt-phase t w))) 3 p)]))
           m-phase (fn [w] (tgt/tgt-phase t w))
           busy (for [l (concat (:phases t)) :let [w (:w l)]
                      :when (and (custody? t w) (#{1 2} (m-phase w)))] w)]
@@ -381,7 +391,12 @@
   ([fx] (replay fx baseline))
   ([fx {:keys [step led env] :as model}]
   (let [s (scale fx) coms (commodities fx)
-        model (cond-> model (and (= :target (:name model)) (:root fx)) (assoc :init (target-init (:root fx))))
+        ;; a recording on the fix carries its ledger's admission (`:ledger` events): the target starts
+        ;; stopped; one without (before the fix) starts admitted and open
+        boots? (some #(and (= :tgt (:op %)) (= :ledger (:cmd %))) (:events fx))
+        model (cond-> model
+                (and (= :target (:name model)) boots?) (assoc :init tgt/tgt-init)
+                (and (= :target (:name model)) (not boots?) (:root fx)) (assoc :init (target-init (:root fx))))
         orig (vec (map-indexed (fn [i e] (assoc e ::ix i)) (:events fx)))
         evs (reorder orig)
         nested-of (group-by :in (filter :in evs))
@@ -390,7 +405,7 @@
         legs-of (group-by :dtx (filter #(and (= :conn (:via %)) (seal-txs (:dtx %))) evs))]
     (loop [y (:init model), [e & more] evs, i 0, n 0, diffs []]
       (if (nil? e)
-        {:events i :compared n :scale s :diffs diffs}
+        {:events i :compared n :scale s :diffs diffs :final y}
         (let [bad (fn [d] (conj diffs (merge {:event i :op (:op e)} d)))
               l (led y)]
           (cond
@@ -399,10 +414,17 @@
             (= :tgt (:op e))
             (if-not tgt?
               (recur y more (inc i) n diffs)
-              (let [[y' ress] (reduce (fn [[t rs] c] (let [o (tgt/tgt-step t c)] [(:tgt o) (conj rs (nth sys-results (:res o)))]))
-                                      [y []] (tgt-commands e))
+              (let [[y' ress off] (reduce (fn [[t rs off] c]
+                                            (let [o (tgt/tgt-step t c)]
+                                              [(:tgt o) (conj rs (nth sys-results (:res o)))
+                                               (cond-> off (not (tgt/tgt-enabled t c)) (conj c))]))
+                                          [y [] []] (tgt-commands e))
                     res (last ress)
                     d (concat
+                       (for [c off] {:not-enabled c})
+                       (when (and (= :seal (:cmd e)) (= :retry (:result e))
+                                  (= 0 (:res (tgt/tgt-step y [4 (:w e) 0]))))
+                         [{:seal {:wallet (:w e) :process :retry :model :committed}}])
                        (case (:cmd e)
                          (:fund :acquire) (when (not= (:result e) res) [{:result {:process (:result e) :model res}}])
                          :seal (seal-diffs s y y' res e (get legs-of (:dtx e)))
@@ -419,11 +441,26 @@
             (recur y more (inc i) n
                    (if (= [(:account e) (:kind e)] (if (= 0 (:account e)) [0 :source] [1 :sink]))
                      diffs (bad {:install e})))
+            (= :mark (:op e))
+            ;; a marker outside a dispatch event (a settlement's excess debit that found nothing):
+            ;; not a model step; Kontor's answer only
+            (recur y more (inc i) n
+                   (if (#{:committed :duplicate} (:result e)) diffs (bad {:mark (:result e)})))
             (= :sys (:op e))
             (let [nested (get nested-of (:n e))
-                  [y' r] (step y (sys-command s e nested))
+                  cmd (sys-command s e nested)
+                  [y' r] (step y cmd)
                   res (nth sys-results r)
-                  d (sys-diffs s coms orig e nested res l (led y'))]
+                  d (concat
+                     (sys-diffs s coms orig e nested res l (led y'))
+                     (when (and tgt? (not (tgt/tgt-enabled y [0 cmd]))) [{:not-enabled (:cmd e)}])
+                     ;; a capped debit that found nothing: its zero outcome, as the ledger's marker
+                     (when (and tgt? (= :charge (:cmd e)))
+                       (let [marked (set (keep #(when (and (= :mark (:op %)) (= :committed (:result %))) (:mark %)) nested))
+                             zeros (set (:zeros (:life y')))
+                             new-zero (when (and (contains? zeros (:id e)) (not (contains? (set (:zeros (:life y))) (:id e)))) (:id e))]
+                         (when (not= marked (if new-zero #{new-zero} #{}))
+                           [{:zero-outcome {:ledger marked :model new-zero}}]))))]
               (recur y' more (inc i) (inc n)
                      (into diffs (map #(merge {:event i :op :sys :cmd (:cmd e)} %)) (concat d (inv-diffs coms (led y'))))))
             (#{:unit :open :xfer :alloc} (:op e))
@@ -431,9 +468,11 @@
                   l' (led y')
                   res (nth sys-results r)
                   d (concat
+                     (when (and tgt? (not (tgt/tgt-enabled y [0 [0 (command s e)]]))) [{:not-enabled (:op e)}])
                      (when (not= res (:result e)) [{:result {:ledger (:result e) :model res}}])
                      (when (:status-mismatch e) [{:status-mismatch true}])
-                     (when (and (= :store (:via e)) (not= :committed (:result e)) (not (true? (:unchanged e))))
+                     (when (and (= :store (:via e)) (not= :committed (:result e)) (not (true? (:unchanged e)))
+                                (not (concurrent? orig e)))
                        [{:stray-write (:result e)}])
                      (when (= :committed (:result e))
                        (concat
@@ -446,6 +485,7 @@
                         ;; the refund edge written with the account: a closable wallet's from its
                         ;; custody (`fund`), a reservation's its payer
                         (when (and tgt? (:acct e) (contains? (:acct e) :refund-to)
+                                   (model-refund y' (get-in e [:acct :id]))
                                    (not= (:refund-to (:acct e)) (model-refund y' (get-in e [:acct :id]))))
                           [{:refund-to {:ledger (:refund-to (:acct e)) :model (model-refund y' (get-in e [:acct :id]))}}])
                         (when (:rcpt e) (rcpt-diffs s e (first (:rcpts l')))))))]
