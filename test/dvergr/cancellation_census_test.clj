@@ -26,6 +26,19 @@
 
 (def ^:private wait-ms 15000)
 
+(def ^:private hold-ms
+  ;; host work blocks until its cancellation interrupts it; this bound only
+  ;; keeps a work item its cancellation missed from outliving the test run
+  300000)
+
+(defn- hold!
+  "Block until interrupted (a cancellation) or `release` is delivered (the
+   test's end); never finish on its own while the burst is being cancelled,
+   however slow the machine."
+  [release]
+  (when (= ::held (deref release hold-ms ::held))
+    (throw (ex-info "Census work was never cancelled" {}))))
+
 (deftest a-burst-of-cancelled-work-leaves-nothing-live
   (let [contexts (atom {})
         ;; ids of the Runs whose host work is still running
@@ -35,10 +48,11 @@
         watch-key (Object.)
         n 3
         started (CountDownLatch. (* n 5))
+        release (promise)
         work! (fn [id]
                 (swap! running conj id)
                 (.countDown started)
-                (try (Thread/sleep 60000)
+                (try (hold! release)
                      (finally (Thread/sleep 20) (swap! running disj id))))]
     (with-redefs [room-context/stage-ctx!
                   (fn [room agent-id & _]
@@ -97,7 +111,7 @@
               (is (= expected
                      (into {} (for [r rooms run (run/runs r {:limit 100})]
                                 [(:run/id run) [(:run/status run) (:run/reason run)]])))))))
-        (finally (run/unwatch-runs! watch-key))))))
+        (finally (deliver release true) (run/unwatch-runs! watch-key))))))
 
 (deftest a-burst-of-cancelled-evaluations-leaves-nothing-live
   ;; Evaluations whose Runs are blocked in host work (a protocol), stopped
@@ -109,13 +123,14 @@
         watch-key (Object.)
         n 2
         started (CountDownLatch. (* n 4))
+        release (promise)
         protocol (evaluation/make-protocol
                   {:id :census/blocked
                    :run (fn [{id :run/id room :control-room task :task}]
                           (swap! run-ids assoc [(:id room) task] id)
                           (swap! running conj id)
                           (.countDown started)
-                          (try (Thread/sleep 60000) {:done true}
+                          (try (hold! release) {:done true}
                                (finally (Thread/sleep 20) (swap! running disj id))))})
         evaluator (evaluation/make-evaluator
                    {:id :census/check :observe (fn [{:keys [default]}] default)
@@ -177,4 +192,4 @@
                    (into {} (map (juxt identity status)) [:by-evaluation :by-run :by-deadline :by-close])))
             (is (every? #(nil? (registry/lookup (:run/world %))) (run/runs room {:limit 100}))
                 "no Run world of the room's lineage is left registered"))))
-      (finally (run/unwatch-runs! watch-key)))))
+      (finally (deliver release true) (run/unwatch-runs! watch-key)))))
