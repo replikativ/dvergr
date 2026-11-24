@@ -125,6 +125,10 @@
   (case (recover w)
     (simp only [tgt-step tgt-recover])
     (cases c1 (Bool.and (Bool.not (led-sealed-w (:seals t) w)) (Bool.not (led-has-lease (:leases t) w))))
+    (all_goals (exact h)))
+  (case (acquire w k s)
+    (simp only [tgt-step tgt-acquire])
+    (cases c1 (tgt-acquire-ok t w k))
     (all_goals (exact h))))
 
 ;; Theorem (target): every ledger of a reachable target state is a reachable 0a ledger
@@ -262,6 +266,10 @@
   (case (recover w)
     (simp only [tgt-step tgt-recover])
     (cases c1 (Bool.and (Bool.not (led-sealed-w (:seals t) w)) (Bool.not (led-has-lease (:leases t) w))))
+    (all_goals (exact (And.intro rfl hy))))
+  (case (acquire w k2 s)
+    (simp only [tgt-step tgt-acquire])
+    (cases c1 (tgt-acquire-ok t w k2))
     (all_goals (exact (And.intro rfl hy)))))
 
 ;; ---------------------------------------------------------------------------

@@ -140,9 +140,9 @@
 
 (a/theorem tgt-release-ok-kind [k :- Nat] (=> (= (tgt-release-ok k) true) (= (Nat.beq k led-lk-dispatch) false))
   (intro h)
-  (cases e (Nat.beq k led-lk-owner))
-  (case true (rw [(Nat.eq_of_beq_eq_true e)]) (try (rfl)))
-  (case false (simp only [tgt-release-ok e Bool.false_or] at h) (rw [(Nat.eq_of_beq_eq_true h)]) (try (rfl))))
+  (cases e (Nat.beq k led-lk-dispatch))
+  (case false (rfl))
+  (case true (simp only [tgt-release-ok e Bool.or_true Bool.not_true] at h) (exact (Bool.noConfusion h))))
 
 ;; ---------------------------------------------------------------------------
 ;; G1: an unsettled record holds its dispatch lease
@@ -407,7 +407,12 @@
   (case (recover w)
     (simp only [tgt-step tgt-recover])
     (cases c1 (Bool.and (Bool.not (led-sealed-w (:seals t) w)) (Bool.not (led-has-lease (:leases t) w))))
-    (all_goals (exact h))))
+    (all_goals (exact h)))
+  (case (acquire w k s)
+    (simp only [tgt-step tgt-acquire])
+    (cases c1 (tgt-acquire-ok t w k))
+    (case false (exact h))
+    (case true (exact (led-li-cons (:leases t) (LedLease.mk w k s) (:disps (:sys t)) h)))))
 
 (a/theorem tgt-li-reach [t :- Tgt] (=> (TgtReach t) (= (tgt-li t) true))
   (intro hr)
@@ -505,6 +510,10 @@
   (case (recover w)
     (simp only [tgt-step tgt-recover])
     (cases c1 (Bool.and (Bool.not (led-sealed-w (:seals t) w)) (Bool.not (led-has-lease (:leases t) w))))
+    (all_goals (exact h)))
+  (case (acquire w k s)
+    (simp only [tgt-step tgt-acquire])
+    (cases c1 (tgt-acquire-ok t w k))
     (all_goals (exact h))))
 
 ;; Theorem (G2): every reachable target state's refund edges are fresh

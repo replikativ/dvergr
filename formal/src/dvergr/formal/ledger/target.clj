@@ -28,9 +28,12 @@
     fund w to    custody for a new wallet w with refund-to `to`, written once (§4 rule 3): w is no
                  account yet, in no edge and not `to`; `to` open and unsealed. Owner and funding
                  leases on w, a child lease on `to`
-    release      the caller's owner or funding lease ends (a child lease ends with the child's
-                 seal, a dispatch lease with its settlement); the last lease of a closing wallet
-                 makes it sealing
+    release      a caller's lease ends: owner, funding, scope, debit, admission (a child lease ends
+                 with the child's seal, a dispatch lease with its settlement); the last lease of a
+                 closing wallet makes it sealing
+    acquire      a scope, debit or admission lease around the caller's own commands (C4): a debit
+                 while open or closing, the others while open; refused otherwise; none (and
+                 `led-nothing`) on a wallet without custody (a Room root, a sealed wallet)
     close w      close-wallet!: open -> closing, or sealing with no lease left
     seal w       the close worker: ONE seal transaction (§4), once w is sealing, has no lease, its
                  children are sealed (leaves first, I3) and its destination is not: each positive
@@ -61,6 +64,7 @@
 (defcodes
   ;; lease kinds (§5); all but a debit are liability leases
   led-lk-owner 0  led-lk-funding 1  led-lk-child 2  led-lk-dispatch 3  led-lk-scope 4  led-lk-debit 5
+  led-lk-admission 6
   ;; wallet phases (§5); sealed is the ledger's seal
   led-ph-open 0  led-ph-closing 1  led-ph-sealing 2  led-ph-sealed 3
   ;; outcomes beyond the baseline's
@@ -81,7 +85,8 @@
   (close [w Nat])
   (seal [w Nat] [now Nat])
   (crash)
-  (recover [w Nat]))
+  (recover [w Nat])
+  (acquire [w Nat] [kind Nat] [subj Nat]))
 
 ;; ---------------------------------------------------------------------------
 ;; State
@@ -319,7 +324,26 @@
 
 ;; a caller releases only its owner or funding lease; a child lease ends with the child's seal, a
 ;; dispatch lease with its record's committed settlement
-(a/defn tgt-release-ok [k :- Nat] Bool (Bool.or (Nat.beq k led-lk-owner) (Nat.beq k led-lk-funding)))
+;; (owner, funding, scope, debit, admission: every kind but a child's and a dispatch's)
+(a/defn tgt-release-ok [k :- Nat] Bool (Bool.not (Bool.or (Nat.beq k led-lk-child) (Nat.beq k led-lk-dispatch))))
+
+;; a lease a caller takes around its own commands (§5, C4): a scope, a debit, an admission. A
+;; debit is granted while open or closing, the others while open; a wallet without custody (no
+;; refund edge: a Room root) or sealed takes no lease, and its command goes on without one
+(a/defn tgt-acquire-kind [k :- Nat] Bool
+  (Bool.or (Nat.beq k led-lk-scope) (Bool.or (Nat.beq k led-lk-debit) (Nat.beq k led-lk-admission))))
+(a/defn tgt-custody [t :- Tgt, w :- Nat] Bool
+  (Bool.and (led-has-edge (:edges t) w) (Bool.not (led-sealed-w (:seals t) w))))
+(a/defn tgt-granted [t :- Tgt, w :- Nat, k :- Nat] Bool
+  (if (Nat.beq k led-lk-debit) (Nat.ble (tgt-phase t w) led-ph-closing) (Nat.beq (tgt-phase t w) led-ph-open)))
+(a/defn tgt-acquire-ok [t :- Tgt, w :- Nat, k :- Nat] Bool
+  (Bool.and (tgt-acquire-kind k) (Bool.and (tgt-custody t w) (tgt-granted t w k))))
+(a/defn tgt-acquire-res [t :- Tgt, w :- Nat, k :- Nat] Nat
+  (if (Bool.not (tgt-acquire-kind k)) led-refused-phase (if (tgt-custody t w) led-refused-phase led-nothing)))
+(a/defn tgt-acquire [t :- Tgt, w :- Nat, k :- Nat, s :- Nat] TgtOut
+  (if (tgt-acquire-ok t w k)
+    (TgtOut.mk (tgt-with-leases t (List.cons LedLease (LedLease.mk w k s) (:leases t))) led-committed)
+    (TgtOut.mk t (tgt-acquire-res t w k))))
 
 (a/defn tgt-step [t :- Tgt, c :- TgtCmd] TgtOut
   (match c
@@ -329,7 +353,8 @@
     (close w) (tgt-close t w)
     (seal w now) (tgt-seal t w now)
     crash (TgtOut.mk (tgt-crash t) led-committed)
-    (recover w) (tgt-recover t w)))
+    (recover w) (tgt-recover t w)
+    (acquire w k s) (tgt-acquire t w k s)))
 
 ;; decision 7: a closing wallet waits on its leases; the dispatch lease of a settlement the store
 ;; refuses for good (item 3) keeps it there until a reboot

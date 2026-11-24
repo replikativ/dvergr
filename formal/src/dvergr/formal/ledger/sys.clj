@@ -39,6 +39,8 @@
 (defcodes
   ;; the slots of a dispatch record
   led-slot-reserve 0  led-slot-admission 1  led-slot-hold 2  led-slot-release 3  led-slot-forfeit 4
+  ;; the fix (design v4, S1): settlement consumes min(bound, cost) from the reservation
+  led-slot-settle 5
   ;; the caller's view of a frozen command
   led-st-frozen 0  led-st-submitted 1  led-st-acked 2  led-st-refused 3
   ;; how a submission's call returned: acknowledged, lost after the store, failed before it

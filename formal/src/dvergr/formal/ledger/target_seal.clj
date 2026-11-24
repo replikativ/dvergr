@@ -72,7 +72,7 @@
                        (led-pends-amt t lo hi k))))
 ;; what the record's reserve puts into its reservation, and what its plan takes out
 (a/defn led-resv-in [r :- LedDisp, k :- Nat] Nat (led-pends-amt (:cmds r) led-slot-reserve led-slot-reserve k))
-(a/defn led-resv-out [r :- LedDisp, k :- Nat] Nat (led-pends-amt (:cmds r) led-slot-hold led-slot-forfeit k))
+(a/defn led-resv-out [r :- LedDisp, k :- Nat] Nat (led-pends-amt (:cmds r) led-slot-hold led-slot-settle k))
 
 ;; The reservation premise, for a settled record at unit k: (i) its plan sums to its reserve
 ;; (settlement-plan); (ii) only its record's commands touched the reservation, so its balance is
