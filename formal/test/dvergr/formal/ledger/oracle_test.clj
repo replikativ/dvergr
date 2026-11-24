@@ -4,11 +4,37 @@
   (:require [clojure.test :refer [deftest is testing]]
             [dvergr.formal.ledger.oracle :as o]))
 
-(def dir "test/dvergr/formal/ledger/oracle")
+(def dir
+  "Recordings made before the ledger fix (dvergr 637a052a/0732027e): history, replayed against
+  the baseline model."
+  "test/dvergr/formal/ledger/oracle/pre-fix")
+(def post-dir
+  "Recordings made on the ledger fix: replayed against the TARGET model (and, its own lease events
+  skipped, against the baseline)."
+  "test/dvergr/formal/ledger/oracle/post-fix")
+
+(deftest post-fix-fixtures-replay
+  (doseq [f (o/fixtures post-dir)
+          :let [fx (o/read-fixture f)]]
+    (testing (.getName f)
+      (let [r (o/replay fx o/target)]
+        (is (pos? (:compared r)))
+        (is (= [] (:diffs r)) "against the target"))
+      (is (= [] (:diffs (o/replay fx o/baseline))) "against the baseline"))))
+
+(deftest ledger-only-fixtures-replay-against-the-target
+  (testing "a pre-fix fixture without caller-layer events replays through the target's base step too"
+    (let [fs (for [f (o/fixtures dir) :let [fx (o/read-fixture f)]
+                   :when (not-any? #(= :sys (:op %)) (:events fx))]
+               [f fx])]
+      (is (= 8 (count fs)))
+      (doseq [[f fx] fs]
+        (testing (.getName f)
+          (is (= [] (:diffs (o/replay fx o/target)))))))))
 
 (deftest fixtures-replay
   (let [fs (o/fixtures dir)]
-    (is (= 33 (count fs)) "every committed fixture is replayed")
+    (is (= 33 (count fs)) "every pre-fix fixture is replayed")
     (doseq [f fs
             :let [fx (o/read-fixture f) r (o/replay fx)]]
       (testing (.getName f)

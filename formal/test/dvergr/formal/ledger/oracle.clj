@@ -30,7 +30,9 @@
             [dvergr.formal.ledger.state :as s]
             [dvergr.formal.ledger.step :as st]
             [dvergr.formal.ledger.inv :as inv]
-            [dvergr.formal.ledger.sys :as sys]))
+            [dvergr.formal.ledger.sys :as sys]
+            [dvergr.formal.ledger.target :as tgt]
+            [dvergr.formal.ledger.target-seal :as tseal]))
 
 (def kinds {:mint 0 :grant 1 :consume 2 :return 3})
 (def purposes {:room 1 :run 2 :world 3 :escrow 4 :reservation 5 :hold 6})
@@ -38,8 +40,8 @@
               :refused-unknown :refused-exists :refused-run :refused-terminal])
 
 ;; 0b's outcome codes beyond 0a's (sys.clj)
-(def sys-results (into results [:nothing :refused-caller :unreached]))
-(def slots {:reserve 0 :admission 1 :hold 2 :release 3 :forfeit 4})
+(def sys-results (into results [:nothing :refused-caller :unreached :refused-sealed :refused-phase]))
+(def slots {:reserve 0 :admission 1 :hold 2 :release 3 :forfeit 4 :settle 5})
 (def acks {:yes 0 :lost 1 :none 2})
 
 (defn read-fixture [f] (edn/read-string {:readers {}} (slurp f)))
@@ -136,7 +138,7 @@
         model (when m {:kind (:kind m) :purpose (:purpose m) :owner (:owner m) :name (:name m)})]
     (when (not= ledger model) [{:acct {:id (:id w) :ledger ledger :model model}}])))
 
-(defn- env [[tag id run? terminal?]]
+(defn- env-cmd [[tag id run? terminal?]]
   (case tag :born [0 (s/->LedEnt id run? terminal?)] :ends [1 id]))
 
 (defn- model-bal [l a c]
@@ -179,7 +181,7 @@
       :call [1 (:owner e) (:call e)]
       :reserve [2 (sys/->LedDisp (:disp e) (:owner e) (:call e) (:payer e) (:resv e) (mapv #(pend s %) (:cmds e)) false false)]
       :admit [3 (:disp e) (xfer s (:xfer e))]
-      :plan [4 (:disp e) (:hold e) (mapv #(pend s %) (:pends e))]
+      :plan [4 (:disp e) (or (:hold e) 0) (mapv #(pend s %) (:pends e))]
       :submit [5 (:disp e) (slots (:slot e)) now (acks (:ack e))]
       :settle [6 (:disp e)]
       :exit [7 (:owner e) (:call e)]
@@ -266,26 +268,139 @@
                      :else [e]))
                  (map-indexed vector v)))))
 
+;; ---------------------------------------------------------------------------
+;; The models a fixture replays through: the baseline caller layer (`sys.clj`) or the TARGET
+;; (`target.clj`, the fix). Both run the same ledger and dispatch steps (the target's `base`
+;; command wraps the baseline's); only the target has the fix's own events (`:op :tgt`).
+
+(def baseline
+  {:name :baseline
+   :init sys/sys-init
+   :step (fn [y c] (let [o (sys/sys-step y c)] [(:sys o) (:res o)]))
+   :led :led
+   :env (fn [y e] (sys/sys-set-led y (st/led-env-step (:led y) e)))})
+
+(def target
+  {:name :target
+   :init tgt/tgt-init
+   :step (fn [t c] (let [o (tgt/tgt-step t [0 c])] [(:tgt o) (:res o)]))
+   :led #(:led (:sys %))
+   :env (fn [t e] (tgt/tgt-with-sys t (sys/sys-set-led (:sys t) (st/led-env-step (:led (:sys t)) e))))})
+
+;; The target's own events, as the recorder logs them (gen/.../record.clj):
+;;   :fund {w to result}     open-wallet!: custody of a new wallet refunding to `to`
+;;   :acquire {w kind subj result}, :release {w kind subj}   a lease around a caller's command
+;;   :close {w owner}        close-wallet! (owner true: its owner lease ends) or request-close!
+;;   :seal {w result now dest dtx legs}   one seal attempt of the close worker or of recovery
+;;   :crash {}               the process's custody is gone (reset, a stopped ledger)
+;;   :recover {ws}           recovery's plan: the wallets it seals, leaves first
+;; each with `:leases`, the process's lease table right after it: [[w state [[kind subj] …]] …].
+(def lease-kinds {:owner 0 :funding 1 :child 2 :dispatch 3 :scope 4 :debit 5 :admission 6})
+(def phases {:open 0 :closing 1 :sealing 2})
+
+(defn- tgt-commands
+  "The TargetCmd steps of a target event."
+  [e]
+  (case (:cmd e)
+    :fund [[1 (:w e) (:to e)]]
+    :acquire [[7 (:w e) (lease-kinds (:kind e)) (or (:subj e) 0)]]
+    :release [[2 (:w e) (lease-kinds (:kind e)) (or (:subj e) 0)]]
+    :close (if (:owner e) [[2 (:w e) 0 0] [3 (:w e)]] [[3 (:w e)]])
+    :seal [[4 (:w e) (or (:now e) 0)]]
+    :crash [[5]]
+    :recover (vec (for [w (:ws e)] [6 w]))))
+
+(defn- edge? [t w] (boolean (tgt/led-has-edge (:edges t) w)))
+
+(defn- lease-diffs
+  "The process's lease table and phases after event e against the model's: every lease on a
+  wallet in custody (a Room root has none), and each wallet's phase."
+  [t e]
+  (when-let [real (:leases e)]
+    (let [r-leases (frequencies (for [[w _ ls] real, [k s] ls] [w (lease-kinds k) (or s 0)]))
+          m-leases (frequencies (for [l (:leases t) :when (edge? t (:w l))] [(:w l) (:kind l) (:subj l)]))
+          r-phase (into {} (for [[w st _] real] [w (phases st)]))
+          m-phase (fn [w] (tgt/tgt-phase t w))
+          busy (for [l (concat (:phases t)) :let [w (:w l)]
+                     :when (and (edge? t w) (#{1 2} (m-phase w)))] w)]
+      (concat
+       (when (not= r-leases m-leases) [{:leases {:process r-leases :model m-leases}}])
+       (for [[w p] r-phase :when (not= p (m-phase w))] {:phase {:wallet w :process p :model (m-phase w)}})
+       (for [w (distinct busy) :when (not (contains? r-phase w))]
+         {:phase {:wallet w :process :none :model (m-phase w)}})))))
+
+(defn- model-refund [t id]
+  (let [d (tgt/led-dest (:edges t) id) p (tgt/led-dest (:par (:sys t)) id)]
+    (cond (pos? d) d (pos? p) p :else nil)))
+
+(defn- leg [x] {:kind (:kind x) :src (:src x) :dst (:dst x) :vec (:vec x)})
+
+(defn- seal-diffs
+  "A seal attempt: the outcome, the legs the ledger committed (the recorded transfers of its
+  transaction) against the model's, that they are only consumes into the sink and the return to
+  the wallet's refund destination (`led-legs-ok`), and that destination."
+  [s t t' res e legs]
+  (let [w (:w e) l (:led (:sys t)) l' (:led (:sys t'))
+        new-rcpts (drop-last (count (:rcpts l)) (:rcpts l'))
+        model-legs (frequencies (for [r new-rcpts :let [x (:x r)]]
+                                  {:kind ({0 :mint 1 :grant 2 :consume 3 :return} (:kind x)) :src (:src x) :dst (:dst x)
+                                   :vec (into {} (for [h (:coords x)] [(:com h) (biginteger (:amt h))]))}))
+        real-legs (frequencies (for [x legs]
+                                 (assoc (leg (:rcpt x)) :vec (into {} (for [[c a] (:vec (:rcpt x))] [c (coef s a)])))))
+        expect ({:committed :committed :duplicate :duplicate :absent :committed} (:result e) :refused-sealed)]
+    (concat
+     (when (not= expect res) [{:seal {:wallet w :process (:result e) :model res}}])
+     (when (= :committed res)
+       (concat
+        (when (not= real-legs model-legs) [{:seal-legs {:process real-legs :model model-legs}}])
+        (when-not (tseal/led-legs-ok w (tgt/led-dest (:edges t) w) (tgt/tgt-seal-cmds t w (or (:now e) 0)))
+          [{:seal-legs :not-own}])
+        (when (and (:dest e) (not= (:dest e) (tgt/led-dest (:edges t) w)))
+          [{:seal-dest {:process (:dest e) :model (tgt/led-dest (:edges t) w)}}]))))))
+
 (defn replay
-  "Replay fixture `fx` through the caller layer's step (0a's ledger inside it); returns
+  "Replay fixture `fx` through `model` (`baseline` by default, or `target`); returns
   {:events n :compared n :scale s :diffs [...]}. A difference names the event index, its op
   and what differs. Store calls made inside a dispatch-accounting event (`:in`) are not
-  replayed on their own: the event is, and they are checked against it."
-  [fx]
+  replayed on their own: the event is, and they are checked against it. The baseline skips the
+  target's own events (the fix's lease table is not its state); the ledger writes they cause
+  are recorded as ledger events and replay as such. The target replays a seal's transfers as
+  the seal (the recorded transfers of the seal's transaction, `:dtx`, are compared with it)."
+  ([fx] (replay fx baseline))
+  ([fx {:keys [step led env] :as model}]
   (let [s (scale fx) coms (commodities fx)
         orig (vec (map-indexed (fn [i e] (assoc e ::ix i)) (:events fx)))
         evs (reorder orig)
-        nested-of (group-by :in (filter :in evs))]
-    (loop [y sys/sys-init, [e & more] evs, i 0, n 0, diffs []]
+        nested-of (group-by :in (filter :in evs))
+        tgt? (= :target (:name model))
+        seal-txs (if tgt? (set (keep #(when (and (= :tgt (:op %)) (= :seal (:cmd %))) (:dtx %)) evs)) #{})
+        legs-of (group-by :dtx (filter #(and (= :conn (:via %)) (seal-txs (:dtx %))) evs))]
+    (loop [y (:init model), [e & more] evs, i 0, n 0, diffs []]
       (if (nil? e)
         {:events i :compared n :scale s :diffs diffs}
         (let [bad (fn [d] (conj diffs (merge {:event i :op (:op e)} d)))
-              l (:led y)]
+              l (led y)]
           (cond
             (:in e) (recur y more (inc i) n diffs)
+            (and (= :conn (:via e)) (seal-txs (:dtx e))) (recur y more (inc i) n diffs)
+            (= :tgt (:op e))
+            (if-not tgt?
+              (recur y more (inc i) n diffs)
+              (let [[y' ress] (reduce (fn [[t rs] c] (let [o (tgt/tgt-step t c)] [(:tgt o) (conj rs (nth sys-results (:res o)))]))
+                                      [y []] (tgt-commands e))
+                    res (last ress)
+                    d (concat
+                       (case (:cmd e)
+                         (:fund :acquire) (when (not= (:result e) res) [{:result {:process (:result e) :model res}}])
+                         :seal (seal-diffs s y y' res e (get legs-of (:dtx e)))
+                         nil)
+                       (when-let [lg (last (get legs-of (:dtx e)))] (when (= :seal (:cmd e)) (bal-diffs s coms (led y') lg)))
+                       (lease-diffs y' e))]
+                (recur y' more (inc i) (inc n)
+                       (into diffs (map #(merge {:event i :op :tgt :cmd (:cmd e)} %)) (concat d (inv-diffs coms (led y')))))))
             (= :env (:op e))
             (if (#{:born :ends} (first (:env e)))
-              (recur (sys/sys-set-led y (st/led-env-step l (env (:env e)))) more (inc i) n diffs)
+              (recur (env y (env-cmd (:env e))) more (inc i) n diffs)
               (recur y more (inc i) n (bad {:unsupported (:env e)})))
             (= :install (:op e))
             (recur y more (inc i) n
@@ -293,17 +408,15 @@
                      diffs (bad {:install e})))
             (= :sys (:op e))
             (let [nested (get nested-of (:n e))
-                  o (sys/sys-step y (sys-command s e nested))
-                  y' (:sys o)
-                  res (nth sys-results (:res o))
-                  d (sys-diffs s coms orig e nested res l (:led y'))]
+                  [y' r] (step y (sys-command s e nested))
+                  res (nth sys-results r)
+                  d (sys-diffs s coms orig e nested res l (led y'))]
               (recur y' more (inc i) (inc n)
-                     (into diffs (map #(merge {:event i :op :sys :cmd (:cmd e)} %)) (concat d (inv-diffs coms (:led y'))))))
+                     (into diffs (map #(merge {:event i :op :sys :cmd (:cmd e)} %)) (concat d (inv-diffs coms (led y'))))))
             (#{:unit :open :xfer :alloc} (:op e))
-            (let [o (sys/sys-step y [0 (command s e)])
-                  y' (:sys o)
-                  l' (:led y')
-                  res (nth sys-results (:res o))
+            (let [[y' r] (step y [0 (command s e)])
+                  l' (led y')
+                  res (nth sys-results r)
                   d (concat
                      (when (not= res (:result e)) [{:result {:ledger (:result e) :model res}}])
                      (when (:status-mismatch e) [{:status-mismatch true}])
@@ -317,10 +430,15 @@
                         (when (and (= :unit (:op e)) (not= ((:udef l') (:unit e)) (:def (:installed e))))
                           [{:unit {:ledger (:installed e) :model ((:udef l') (:unit e))}}])
                         (when (:acct e) (acct-diffs l' e))
+                        ;; the refund edge written with the account: a closable wallet's from its
+                        ;; custody (`fund`), a reservation's its payer
+                        (when (and tgt? (:acct e) (contains? (:acct e) :refund-to)
+                                   (not= (:refund-to (:acct e)) (model-refund y' (get-in e [:acct :id]))))
+                          [{:refund-to {:ledger (:refund-to (:acct e)) :model (model-refund y' (get-in e [:acct :id]))}}])
                         (when (:rcpt e) (rcpt-diffs s e (first (:rcpts l')))))))]
               (recur y' more (inc i) (inc n)
                      (into diffs (map #(merge {:event i :op (:op e)} %)) (concat d (inv-diffs coms l')))))
-            :else (recur y more (inc i) n (bad {:unknown-event e}))))))))
+            :else (recur y more (inc i) n (bad {:unknown-event e})))))))))
 
 (defn fixtures [dir]
   (sort-by #(.getName ^java.io.File %)
