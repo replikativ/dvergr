@@ -206,10 +206,17 @@ Known limits (review G4–G8 and others), with no proof:
   are not proved.
 - A record's dispatch lease is on its money payer only; v4 leases each distinct payer wallet of
   the record (an admission paid elsewhere).
-- The target has no oracle: nothing from `fix/ledger-hold-and-return` is replayed through
-  `tgt-step`; its evidence is the theorems and traces written from the design.
-- A replayed `allocate-run!` skips `open-wallet!` and takes no leases; the implementation handles
-  that path, the model does not describe it.
+- G7 (no target oracle) is addressed by the target oracle below; it covers the fix once its
+  recordings exist (`oracle/post-fix`, pending the fix's module split).
+- Custody is not modelled apart from the refund edge: the model treats every wallet with an edge
+  as in custody, also after `crash`, so it grants leases and reservations the process would not
+  (the fix's lifecycle rework makes a lease on an unsealed wallet without custody an assertion).
+- A replayed `allocate-run!` resumes custody without a funding call (`resume-wallet!`); the
+  model's `fund` refuses an existing account, so that path diverges.
+- No ledger lifecycle: recovery, drain and custody are not serialized (`:recovering`, `:open`,
+  `:stopping`, `:stopped` in the rework); `crash` stands for a stopped ledger.
+- A capped debit that finds nothing writes no outcome in the model (the baseline's `charge`), so a
+  replayed charge can debit later; the rework writes a stable zero outcome.
 - Not modelled: Run publication after the seal, or with `:pending` after a timeout (item 10);
   pricing (§9); the legacy pooled and root holds (historical); first-boot logging and archived
   ledgers. A historical wallet without a refund edge returns to the source in the model, which
@@ -225,7 +232,36 @@ clojure -M:repl        # nREPL with the test path
 
 ## The oracle
 
-`test/dvergr/formal/ledger/oracle/*.edn` are recorded fixtures; `oracle_test` replays each through
+Fixtures live in two directories:
+
+| Directory | Recorded on | Replays against |
+|---|---|---|
+| `oracle/pre-fix/` (33) | dvergr before the ledger fix (637a052a / 0732027e); history, kept as recorded, including the findings `hold-strand` and `late-release` | the baseline model |
+| `oracle/post-fix/` (none yet) | `fix/ledger-hold-and-return`; waits for the fix's module split | the target model, and the baseline with the fix's own lease events skipped |
+
+`oracle.clj` is one replay engine parameterised by the model step (`baseline`: `sys-step`;
+`target`: `tgt-step`, whose `base` command wraps the baseline step). The target also replays the
+fix's own events: custody (`open-wallet!` as `fund`), leases around a caller's commands
+(`acquire`, `release`), close requests, seal attempts, a crash, recovery. After each it compares
+the process's lease table and wallet phases with the model's; for a seal, the outcome, the
+transfers of the seal's transaction against the model's legs, that they are only consumes into
+the sink and the return to the refund destination (`led-legs-ok`), and that destination; for a
+new account, its refund edge. The 8 pre-fix fixtures without caller-layer events replay through
+the target too.
+
+Planned post-fix recordings (the fix checks must end with every wallet sealed and nothing
+stranded):
+
+| Pre-fix | On the fix |
+|---|---|
+| ledger-view, reservation-settlement-lost-ack, reservation-reserve-lost-ack, rt-owner-unwind, rt-admission-ack-loss, rt-refusal-refund, rt-nested-calls, rt-refused-settlement, rt-ambiguous, rt-refused-dispatch, at-charge-scope, at-charge-race, fork-grant-return, fork-budgets, fork-daemon-stop, neg-vectors, neg-receipts, units, actors, refused-reserve | kept (re-recorded; the fork tests' returns are now seals) |
+| neg-accounts, neg-allocations, fork-route | kept, with `:refund-to` (the Room root) on their :run/:world/:reservation wallets, which the fix requires; fork-route's return under a local stable id (`forks/return-transfer-id` is gone) |
+| rt-answer-hold-draw, bt-reservations-holds | rewritten: the answer consumes its cost (`reservation_test` the-answer-settles-its-reservation-by-consuming-its-cost), budget_test actual-reservations-settlements-and-charges-count-once |
+| hold-strand, late-release, zero-remainder | rewritten as `-fixed`: the Run (fork) closes; the seal returns what is left; late-release's seal waits on the dispatch lease |
+| rt-draw-every-hold, rt-replayed-charge | retired: their subject, the pooled hold's draw, is gone (C1) |
+| none | new: `nested-fixed` (a parent seals after its child refunded), `refused-for-good-fixed` (the lease is kept until a restart; recovery forfeits the reservation and seals) |
+
+`oracle_test` replays each fixture through
 the compiled `led-step` and compares, per event, the outcome class, that Kontor's status agreed
 with what the writer committed, and that a store call which committed nothing left every resource
 fact of the store as it was. A dispatch-accounting event is replayed as one caller-layer step at
@@ -256,7 +292,7 @@ tests that call Kontor on a connection) are reconstructed from their transaction
 become trace-local Nats (an actor through the entity Kontor resolves it to); amounts stay exact
 decimals; dates stay epoch milliseconds.
 
-`gen/dvergr/formal/ledger/scenarios.clj` regenerates every fixture (33): 19 dvergr tests
+`gen/dvergr/formal/ledger/scenarios.clj` regenerated the pre-fix fixtures (33): 19 dvergr tests
 (`ledger_test.clj:81`; `reservation_test.clj:93`, `:118`, `:140`, `:176`, `:201`, `:248`,
 `:267`, `:365`, `:391`, `:402`, `:502`, `:514`; `fork_lifecycle_test.clj:68`, `:97` as a transfer
 prefix in four ledgers, `:202`; `authority_test.clj:234`, `:280`; `budget_test.clj:67`) and 11
