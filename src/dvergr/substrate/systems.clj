@@ -36,6 +36,10 @@
 ;; has not unregistered (weakly held, by identity)
 (defonce ^:private ^Map records (Collections/synchronizedMap (WeakHashMap.)))
 
+;; world -> atom #{sid}: what dvergr unregistered from the world once it was
+;; complete, which the layer can no longer be told (weakly held)
+(defonce ^:private ^Map unregistered (Collections/synchronizedMap (WeakHashMap.)))
+
 ;; world -> its state as it was when its runtime closed (weakly held)
 (defonce ^:private ^Map retained-states (Collections/synchronizedMap (WeakHashMap.)))
 
@@ -47,6 +51,11 @@
   (locking records
     (or (.get records w)
         (let [a (atom {})] (.put records w a) a))))
+
+(defn- unregistered-of [w]
+  (locking unregistered
+    (or (.get unregistered w)
+        (let [a (atom #{})] (.put unregistered w a) a))))
 
 (defn- complete? [w] (v2/complete? w))
 
@@ -81,10 +90,19 @@
 
 (defn unregister!
   "Drops system `sid` from `w`, the world that registered it. The store's
-   lifetime stays the caller's. True when it was registered."
+   lifetime stays the caller's. True when it was registered.
+
+   Of a complete world the layer takes no unregistration, and it drops its
+   own entry for the world only later, off this thread (on the world's
+   completion, or when an unsettled fork settles): dvergr remembers the
+   unregistration, so the system is gone from every query here at once."
   [w sid]
   (require-world! w "unregister!")
-  (let [layer? (when-not (complete? w) (ygg/unregister! w sid))
+  (let [layer? (if (complete? w)
+                 (let [held? (contains? (ygg/systems w) sid)]
+                   (swap! (unregistered-of w) conj sid)
+                   held?)
+                 (ygg/unregister! w sid))
         [before _] (swap-vals! (record-of w) dissoc sid)]
     (boolean (or layer? (contains? before sid)))))
 
@@ -132,11 +150,12 @@
 (defn metas
   "{sid meta} of the systems `w` holds (of a complete world: those the
    layer still holds for it, an unsettled fork's, and those dvergr
-   registered there and has not unregistered)."
+   registered there, less what dvergr unregistered since)."
   [w]
   (require-world! w "metas")
   (if (complete? w)
-    (merge (ygg/systems w) (update-vals @(record-of w) :meta))
+    (merge (apply dissoc (ygg/systems w) (some-> (.get unregistered w) deref))
+           (update-vals @(record-of w) :meta))
     (ygg/systems w)))
 
 (defn has?

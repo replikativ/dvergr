@@ -8,6 +8,7 @@
             [dvergr.substrate.systems :as systems]
             [dvergr.system.rooms :as rooms]
             [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.v2.yggdrasil :as ygg]
             [yggdrasil.adapters.datahike :as dh-adapter]))
 
 (defn- with-store [f]
@@ -61,3 +62,27 @@
           (is (identical? conn (:conn (get (systems/registered w) "room-msgs-x")))))
         (is (true? (systems/unregister! w "room-msgs-x")))
         (is (empty? (systems/metas w)))))))
+
+(deftest a-system-unregistered-from-a-complete-world-is-gone-before-the-layer-drops-the-world
+  ;; The layer drops a complete world's entry later, on its executor (the
+  ;; world's on-complete hands it over): held here, so the window a closed
+  ;; room's retirement unregisters in stays open for the whole test.
+  (with-store
+    (fn [conn]
+      (let [prev @@#'ygg/executor
+            held (atom [])
+            w (rctx/world)]
+        (ygg/set-executor! #(swap! held conj %))
+        (try
+          (systems/register! w (dh-adapter/create conn {:system-name "room-msgs-x"}) :msgs)
+          (v2/release-world! w)
+          (is (true? (v2/await-complete w 10000 false)))
+          (is (contains? (ygg/systems w) "room-msgs-x") "the layer still holds the complete world")
+          (is (true? (systems/unregister! w "room-msgs-x")))
+          (is (not (systems/has? w "room-msgs-x")))
+          (is (empty? (systems/metas w)))
+          (is (nil? (systems/system w "room-msgs-x")))
+          (finally
+            (ygg/set-executor! prev)
+            (run! #(%) @held)))
+        (is (empty? (systems/metas w)) "nor once the layer handled the completion")))))
