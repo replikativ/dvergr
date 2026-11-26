@@ -1027,11 +1027,15 @@
                              :on-dropped
                              (fn [reason error]
                                (case reason
+                                 ;; the participant left: the Run is
+                                 ;; cancelled (`:cancelling` until its work,
+                                 ;; e.g. an in-flight call, has joined)
                                  :abandoned
-                                 (run/settle! run-id :cancelled
-                                              {:reason (if (run/cancel-requested? run-id)
-                                                         :cancel-requested
-                                                         :participant-left)})
+                                 (do (run/settle! run-id :cancelled
+                                                  {:reason (if (run/cancel-requested? run-id)
+                                                             :cancel-requested
+                                                             :participant-left)})
+                                     (run/cancel-run! run-id))
                                  :handler-failed
                                  (run/settle! run-id :failed
                                               {:reason (or (turn-outcome/error-stop-reason error) :error)

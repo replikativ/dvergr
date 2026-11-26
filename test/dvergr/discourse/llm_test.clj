@@ -550,14 +550,18 @@
       (try
         (d/post! r (d/message :alice :worker "go"))
         (is (= true (deref entered wait-ms ::timeout)))
-        (d/leave r :worker)
-        (Thread/sleep 100)
-        (is (= [:cancelling] (mapv :run/status (run/active-runs (:id r))))
-            "the Run is cancelled but its call still runs")
-        (deliver gate true)
+        ;; leave joins the participant with the host work it ran (K3): it
+        ;; returns once the call has, so the live Run is observed meanwhile
+        (let [leaving (future (d/leave r :worker))]
+          (is (await-condition #(= [:cancelling] (mapv :run/status (run/active-runs (:id r))))
+                               wait-ms)
+              "the Run is cancelled but its call still runs")
+          (is (not (realized? leaving)) "leave waits for the call")
+          (deliver gate true)
+          (is (nil? (deref leaving wait-ms ::timeout))))
         (is (await-condition #(= :cancelled (:run/status (first (run/runs r)))) wait-ms))
         (is (= :participant-left (:run/reason (first (run/runs r)))))
-        (is (empty? (run/active-runs (:id r))))
+        (is (await-condition #(empty? (run/active-runs (:id r))) wait-ms))
         (finally
           (deliver gate true)
           (d/close-room! r))))))

@@ -1142,9 +1142,12 @@
       (when-let [active (:active p)]
         (reset! active ::participant-closed)))
     (preparation/cancel-participant! room p)
-    (cancel-task! (:process p))
-    ;; The cancelled handler cannot settle what it owes; the participant does.
+    ;; The cancelled handler cannot settle what it owes; the participant does,
+    ;; before it cancels the handler: the work of a Run the handler owns ends
+    ;; the Run once it has joined, and without the obligation's outcome
+    ;; recorded by then the Run would read as `:abandoned`.
     (settle-obligations! p :abandoned nil true)
+    (cancel-task! (:process p))
     (some-> (:topics p) (reset! #{}))
     (some-> (:arbitration p) (reset! {}))
     (swap! (:participants room)
