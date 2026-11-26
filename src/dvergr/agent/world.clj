@@ -129,7 +129,8 @@
    `:review` and `:deferred` worlds, and work that stopped at `:waiting`,
    stay `:open`: their runtime ends (the world is closed), unsettled and
    reviewable. An automatic merge failure is retained for review only if
-   authority is still open. Partial mutation is retained as
+   authority is still open (a merge whose Datahike merge base is lost with
+   reason `:dvergr.rooms.forks/merge-base-lost`). Partial mutation is retained as
    `:recovery-required`, never advertised as ordinary review."
   [world execution-status]
   (cond
@@ -167,6 +168,9 @@
                  (:in-progress? (ex-data t))
                  (not= :incomplete (d/fork-status (:work world))))
           {:status :review :reason :settlement-in-progress}
-          (let [failure (settlement-failure world :automatic-merge-failed t)]
+          (let [failure (settlement-failure world (if (= ::forks/merge-base-lost (:type (ex-data t)))
+                                                    ::forks/merge-base-lost
+                                                    :automatic-merge-failed)
+                                            t)]
             (when (= :review (:status failure)) (close-unsettled! world))
             failure))))))

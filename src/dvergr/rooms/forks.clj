@@ -23,7 +23,8 @@
             [clojure.string :as str]
             [hasch.core :as hasch]
             [dvergr.substrate.systems :as systems]
-            [org.replikativ.spindel.v2.yggdrasil :as vygg]))
+            [org.replikativ.spindel.v2.yggdrasil :as vygg]
+            [yggdrasil.protocols :as yp]))
 
 (declare fork-diff)
 
@@ -436,15 +437,50 @@
 (defn- parent-workspace-lock [parent]
   (some-> (git/current-workspace (:ctx parent)) :conn git/workspace-lock))
 
+(defn merge-base
+  "The merge base of Datahike system handle `h`'s branch `branch` and
+   `parent-ref` (the parent's branch, or the commit it is at): their common
+   ancestor through the commit graph, or nil."
+  [h branch parent-ref]
+  (yp/common-ancestor h branch parent-ref))
+
+(defn assert-merge-bases!
+  "Refuse the merge of `fork` into `parent` (`::merge-base-lost`, nothing
+   written) when a Datahike store the fork branched has no merge base with
+   the parent's: the store's merge would then add the fork's datoms without
+   a base, losing its retractions without a signal (step 7, D-7m M1; a
+   history cut removes the common ancestor). Read-only, on the stopped fork,
+   before anything of the merge is written. The precheck of every `:ctx`
+   merge with dvergr's options runs it first, forced ones too
+   (`workspace-merge-guard`, `pinned`). Clamping a cut to the oldest ancestor
+   an open fork or a held checkpoint needs (M2) belongs to the change that
+   allows room-history cuts."
+  [parent fork]
+  (when (ctx-fork? fork)
+    (let [pw (:ctx parent)
+          parent-held (systems/held pw)
+          parent-bases (delay (vygg/snapshot-ids pw))]
+      (doseq [[sid h] (sort-by (comp str key) (systems/held (:ctx fork)))
+              :when (and (= :datahike (yp/system-type h)) (systems/has? pw sid))]
+        (let [parent-ref (if-let [ph (get parent-held sid)]
+                           (yp/current-branch ph)
+                           (get @parent-bases sid))]
+          (when-not (merge-base h (yp/current-branch h) parent-ref)
+            (throw (ex-info (str "Fork " (name (:id fork)) " has no merge base with " (name (:id parent))
+                                 " in store " sid " (its history was cut): merge refused")
+                            {:type ::merge-base-lost :fork (:id fork) :parent (:id parent) :sid sid}))))))))
+
 (defn workspace-merge-guard
   "`discourse/merge-room` options for an unpinned workspace settlement: the
    parent's workspace lock is held through the whole settlement, and the
-   precheck, on the stopped fork, refuses a dirty parent and commits the
+   precheck, on the stopped fork, checks every branched Datahike store's
+   merge base (`assert-merge-bases!`), refuses a dirty parent and commits the
    fork's work, before the merge permissions are checked against those
    commits."
   [parent fork]
   {:workspace-lock (parent-workspace-lock parent)
-   :precheck #(prepare-workspaces! parent fork)})
+   :precheck #(do (assert-merge-bases! parent fork)
+                  (prepare-workspaces! parent fork))})
 
 (defn uncommitted
   "What `room`'s workspace holds that is not committed, exactly: one entry per
@@ -506,11 +542,13 @@
   "`discourse/merge-room` options for a merge pinned to `expect-state`: the
    parent's workspace lock is held through the settlement, and the
    precheck, on the stopped fork and under the fork's workspace lock (no
-   write between the check and the commit), refuses a dirty parent, checks
+   write between the check and the commit), checks every branched Datahike
+   store's merge base (`assert-merge-bases!`), refuses a dirty parent, checks
    the fork is still in `expect-state`, then commits its uncommitted files."
   [parent fork expect-state]
   {:workspace-lock (parent-workspace-lock parent)
    :precheck (fn []
+               (assert-merge-bases! parent fork)
                (refuse-dirty-parent! parent)
                (let [check-and-commit
                      (fn []
