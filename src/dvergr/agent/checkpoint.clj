@@ -16,7 +16,8 @@
    `write!` is the turn gap's host work: pins first (a durable branch at each
    writable base's commit, `pin!`), then the guarded record transaction, then
    the superseded record's pins are deleted. A failed write costs
-   resumability, never progress."
+   resumability, never progress. `preflight!` checks, before a resume claims
+   a record, that its bases still load."
   (:require [clojure.edn :as edn]
             [clojure.java.shell :as shell]
             [clojure.string :as str]
@@ -382,6 +383,49 @@
                             :data {:pin pin :error (ex-message t)}}
                            "Superseded checkpoint pins were not deleted; the sweep removes them")
                  [])))))
+
+;; ---------------------------------------------------------------------------
+;; The resume preflight (§3.2 step 4b)
+
+(defn- base-available?
+  "Whether `base` loads on the durable store handle `h` now, read-only: a
+   Datahike commit by its id; a Geschichte origin by the adapter's own
+   preflight; a Git head as a commit object. A Geschichte logical commit (an
+   unbranched workspace) is repository data, kept with the repository."
+  [h base]
+  (case [(yp/system-type h) (if (contains? base :checkpoint) :checkpoint :snapshot)]
+    [:datahike :snapshot] (some? (some->> (parse-uuid (:snapshot base))
+                                          (dv/commit-as-db (:store @(:conn h)))))
+    [:geschichte :checkpoint] (do (yp/validate-checkpoint-origin! h (:checkpoint base) {:sync? true})
+                                  true)
+    [:geschichte :snapshot] true
+    [:git :snapshot] (zero? (:exit (git (:repo-path h) "cat-file" "-e" (str (:snapshot base) "^{commit}"))))
+    false))
+
+(defn preflight!
+  "Check, read-only and before a resume writes anything, that `record`'s
+   bases can still be used (§3.2 step 4b): neither the layer's fork nor
+   `world/open!` loads a base, so an unavailable one would otherwise fail
+   the successor only at its first use, after the claim. Each base's system
+   must still be held by `world-parent`, the successor's world parent
+   (`::checkpoint-systems-changed`), and the base must load on the durable
+   Room's registered handle of it, where its pin lives
+   (`::checkpoint-unavailable`). Returns nil."
+  [control-room world-parent record]
+  (let [durable (delay (durable-room control-room))]
+    (doseq [[sid base] (sort-by key (:checkpoint/bases record))]
+      (when-not (systems/has? (:ctx world-parent) sid)
+        (throw (ex-info "A system the checkpoint names is no longer in the world it resumes in"
+                        {:type ::checkpoint-systems-changed :sid sid
+                         :checkpoint/id (:checkpoint/id record)})))
+      (let [unavailable #(ex-info "A checkpoint base is no longer available"
+                                  {:type ::checkpoint-unavailable :sid sid :base base
+                                   :checkpoint/id (:checkpoint/id record)}
+                                  %)
+            h (first (forks/room-system (:slug @durable) sid))]
+        (when-not (try (and h (base-available? h base))
+                       (catch Throwable t (throw (unavailable t))))
+          (throw (unavailable nil)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; The write at a turn gap (§2.5)

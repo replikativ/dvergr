@@ -25,7 +25,7 @@
    (default `parent`) is the Room that keeps the Run."
   ([parent run-id policy] (open! parent run-id policy parent))
   ([parent run-id policy record-room] (open! parent run-id policy record-room nil))
-  ([parent run-id policy record-room {:keys [snapshots checkpoints retain-construction!]}]
+  ([parent run-id policy record-room {:keys [bases retain-construction!]}]
    (when-not (contains? settlement-policies policy)
      (throw (ex-info "Unknown Run settlement policy"
                      {:type ::invalid-settlement-policy
@@ -33,21 +33,17 @@
                       :allowed settlement-policies})))
    (let [fork! (if retain-construction!
                  #(d/fork-room-owned! %1 %2 retain-construction!) d/fork-room)
-         ;; Step 7: a resume's recorded `snapshots` become bases too, with
-         ;; the Run's independent savepoint seed.
-         _ (when snapshots
-             (throw (ex-info "Run worlds resumed from savepoints come with port step 7"
-                             {:type ::not-ported :step 7})))
          ;; A Run world is an internal transaction, not a child
          ;; conversation: nested agents enter only through explicit
          ;; hire/tool effects, so no participant is cloned. Its stores start
-         ;; at the host's selected `checkpoints` ({sid origin}) when given.
-         ;; an SCI boundary with no ancestor entries from birth (port step
+         ;; at the host's selected `bases` when given, in the layer's form
+         ;; (`{sid {:snapshot id}}`, `{sid {:checkpoint origin}}`), lazily:
+         ;; a store branches at its base when the Run world first uses it.
+         ;; An SCI boundary with no ancestor entries from birth (port step
          ;; 6d slice 1, Q-6c-1): the Run gets an interpreter of its own
          work (fork! parent (cond-> {:isolation :ctx :clone-participants? false
                                      :plan :empty :birth {:dvergr/run-id run-id}}
-                              (seq checkpoints)
-                              (assoc :fork-opts {:bases (update-vals checkpoints #(hash-map :checkpoint %))})))]
+                              (seq bases) (assoc :fork-opts {:bases bases})))]
      ;; the world knows its Run: a resource authority spends from its wallet
      (resource/register-ledger-room! record-room)
      ;; A Run owns its payer; never inherit a funded ancestor world's wallet

@@ -1576,6 +1576,39 @@
         (doseq [id [c r]] (run/finish! id :completed))
         (close-resource-test-room! room conn)))))
 
+(deftest spend-follows-the-ledger-through-a-resume
+  ;; a resumed Run's predecessor sealed at its end, returning what was left
+  ;; to its grant source (the parent's wallet); the successor is granted
+  ;; that return again from the same source (port step 7, §3.4)
+  (let [[room conn] (resource-test-room :budget-resume)
+        [r p s] (repeatedly 3 random-uuid)
+        md #(hash-map resource/microdollars %)]
+    (try
+      (resource/mint! room {:id (random-uuid) :resources (md 100M)})
+      (ledger-runs! room [{:id r} {:id p :parent r :role :candidate}])
+      (resource/allocate-run! room r nil (md 100M))
+      (resource/allocate-run! room p r (md 100M))
+      (resource/consume! room p {:id (random-uuid) :resources (md 20M)})
+      (run/finish! p :failed)
+      (lifecycle/close-wallet! room p)
+      (is (= :sealed (:state (lifecycle/await-closed! room p 10000))))
+      (is (= (md 80M) (resource/run-balance room r)) "the predecessor's remainder returned to the parent")
+      (ledger-runs! room [{:id s :parent r :role :candidate}])
+      (let [request (#'program/resume-request room (run/run room p))]
+        (is (= (md 80M) request) "the successor's default request is that return")
+        (resource/allocate-run! room s r request))
+      (resource/consume! room s {:id (random-uuid) :resources (md 10M)})
+      (lifecycle/close-wallet! room s)
+      (is (= :sealed (:state (lifecycle/await-closed! room s 10000))))
+      (is (= (md 20M) (budget/spend-of room p)) "the predecessor spent what it consumed")
+      (is (= (md 10M) (budget/spend-of room s)))
+      (is (= {} (budget/spend-of room r)) "the parent consumed nothing")
+      (is (= {:candidate (md 30M)} (budget/spend-by-role room r)))
+      (is (= (md 70M) (resource/run-balance room r)) "and the successor's, at its seal")
+      (finally
+        (doseq [id [s r]] (run/finish! id :completed))
+        (close-resource-test-room! room conn)))))
+
 ;; ---------------------------------------------------------------------------
 ;; Cases with SCI working contexts, restored by port step 6b (parked in 5d)
 
@@ -1611,11 +1644,10 @@
                  (:resources (room-store/-resource-receipt (:store room)
                                                            (resource/cli-admission-id (program/run-id handle)))))
               "the admission debit has the Run's one stable id")
-          ;; resume! comes with port step 7, which restores the
-          ;; `::program/resume-denied` expectation of a single-use Run
-          (is (= ::program/not-ported
+          (is (= ::program/resume-denied
                  (try (program/resume! room room (program/run-id handle)) nil
-                      (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))))))
+                      (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))
+              "a single-use Run is not resumed")))
       (finally (close-resource-test-room! room conn)))))
 
 (deftest controlled-stop-persists-failure-and-accounted-usage-without-output-nudging

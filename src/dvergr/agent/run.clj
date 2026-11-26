@@ -502,16 +502,21 @@
 
 (defn- admit-durable!
   "The durable admission of `run` (`start-unowned!`), inside its critical
-   section: the store write of the new Run. Returns `:committed`. A throw is
-   the store's refusal (its typed writer refusals) or an unknown outcome
-   (`::start-not-durable`)."
-  [entry run]
+   section: the store write of the new Run or, for a resumed Run's successor
+   (`resume` `{:from predecessor :checkpoint id}`), the claim that admits it
+   and moves the predecessor's checkpoint onto it in one transaction
+   (`-admit-resumed-run!`). Returns `:committed`. A throw is the store's
+   refusal (its typed writer refusals) or an unknown outcome
+   (`::start-not-durable`, an unacknowledged claim)."
+  [entry run resume]
   (when-let [room-store (:store entry)]
-    (when-not (store/-store-run! room-store (:store-room-id entry) run)
-      (throw (ex-info "Run admission failed: start was not durable"
-                      {:type ::start-not-durable
-                       :run/id (:run/id run)
-                       :run/room (:run/room run)}))))
+    (if resume
+      (store/-admit-resumed-run! room-store (:store-room-id entry) run (:from resume) (:checkpoint resume))
+      (when-not (store/-store-run! room-store (:store-room-id entry) run)
+        (throw (ex-info "Run admission failed: start was not durable"
+                        {:type ::start-not-durable
+                         :run/id (:run/id run)
+                         :run/room (:run/room run)})))))
   :committed)
 
 (defn- publish-admitted!
@@ -528,11 +533,14 @@
    `trigger` is the precise triggering message (or its UUID). `:parent` is
    optional explicit structural containment (the Run that spawned this Run),
    never inferred from causal message succession. `:caused-by` names terminal
-   Runs this one continues (a resumed Run's predecessor), recorded with its
-   admission. Returns the public Run map."
+   Runs this one continues, recorded with its admission. With `:resume`
+   (`{:from predecessor :checkpoint id}`) the Run is a resumed Run's
+   successor: it records `:run/resumes`, and its admission is the claim that
+   moves the predecessor's checkpoint onto it (`admit-durable!`). Returns the
+   public Run map."
   ([room actor trigger live-chat-ctx]
    (start! room actor trigger live-chat-ctx {}))
-  ([room actor trigger live-chat-ctx {:keys [id kind parent caused-by now provenance native-controls]
+  ([room actor trigger live-chat-ctx {:keys [id kind parent caused-by now provenance native-controls resume]
                                       :or {kind :agent-turn}}]
    (when-let [unknown (seq (remove provenance-keys (keys provenance)))]
      (throw (ex-info "Run provenance may not override causal identity"
@@ -553,7 +561,8 @@
                                :run/started-at now
                                :run/updated-at now}
                         parent (assoc :run/parent parent)
-                        (seq caused-by) (assoc :run/caused-by (set caused-by)))
+                        (seq caused-by) (assoc :run/caused-by (set caused-by))
+                        resume (assoc :run/resumes (:from resume)))
                       provenance))
          entry      {:run run
                      :execution-context (:ctx room)
@@ -583,7 +592,7 @@
         ;; Persistence is inside the same admission critical section as the
         ;; fence check: teardown can see either no Run or the fully admitted
         ;; Run, never a durable-but-unowned half-admission.
-        (admit-durable! entry run)
+        (admit-durable! entry run resume)
         (locking lifecycle-lock
           (publish-admitted! room parent run entry))))
      (replay-child-cancellation! room parent (:run/id run))
@@ -990,6 +999,12 @@
   "The search record of durable `run` (`record-search!`), as data, or nil."
   [run]
   (some-> (:run/search run) clojure.edn/read-string))
+
+(defn live?
+  "Whether Run `run-id` is live in this process: admitted here and its
+   execution lease not released."
+  [run-id]
+  (contains? @active run-id))
 
 (defn cancel-requested?
   "True when targeted cancellation has been requested for this live Run. The

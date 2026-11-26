@@ -16,8 +16,8 @@
 
    `run-inputs`/`inputs-id` say what a Run presents to its candidate when it
    starts (assembled prompt, tools, resolved model), which an experiment's
-   resume compares per cell. Resuming a Run from a turn savepoint comes with
-   port step 7."
+   resume compares per cell. `resume!` continues a stopped LLM Run from the
+   checkpoint it wrote at its last turn gap (`dvergr.agent.checkpoint`)."
   (:require [clojure.string :as str]
             [dvergr.agent.roster :as roster]
             [dvergr.agent.sci-program :as sci-program]
@@ -40,6 +40,7 @@
             [dvergr.resource :as resource]
             [dvergr.resource.dispatch :as dispatch]
             [dvergr.resource.lifecycle :as lifecycle]
+            [dvergr.resource.seal :as seal]
             [dvergr.room.store :as room-store]
             [dvergr.runtime.host :as host]
             [dvergr.system.rooms :as system-rooms]
@@ -655,9 +656,16 @@
                      (cond-> spec
                        (:model spec) (update :model registry/resolve-alias)))
         instructions (llm-instructions agent tool-map)
+        ;; resuming from a checkpoint: the conversation so far is the stopped
+        ;; Run's, up to its checkpoint, system prompt included; the inputs id
+        ;; names the system prompt it continues with
+        resumed (:messages (::resume agent))
+        sent (if resumed
+               (some #(when (= :system (:message/role %)) (:message/content %)) resumed)
+               instructions)
         compaction (compaction-spec agent model-spec)
         inputs (with-experiment-inputs
-                 (cond-> (llm-inputs instructions tool-map model-spec compaction (:agent/sandbox agent))
+                 (cond-> (llm-inputs sent tool-map model-spec compaction (:agent/sandbox agent))
                    (get-in agent [:agent/program :execution-mode])
                    (assoc :execution-mode (get-in agent [:agent/program :execution-mode])
                           :provider-policy (claude-code/execution-policy)))
@@ -676,8 +684,10 @@
         :usage {}}
         (seq limits) (assoc :limits {:max-model-steps (:max-model-steps limits)
                                      :budget-dollars budget-dollars}))))
-    (chat-context/add-message! chat-ctx {:role :system :content instructions})
-    (chat-context/add-message! chat-ctx {:role :user :content (result-content task)})
+    (if resumed
+      (chat-context/replace-messages! chat-ctx resumed)
+      (do (chat-context/add-message! chat-ctx {:role :system :content instructions})
+          (chat-context/add-message! chat-ctx {:role :user :content (result-content task)})))
     {:chat-ctx chat-ctx
      :tool-map tool-map
      :tool-ctx tool-ctx
@@ -693,8 +703,10 @@
    Run interrupts it and closes its stream), so cancelling the Run stops the
    loop between and within steps.
 
-   The working context is built through the SCI sandbox (`turn/new-working-ctx`),
-   which comes with port step 6; turn savepoints come with port step 7."
+   The working context is built through the SCI sandbox (`turn/new-working-ctx`).
+   At each gap between model steps the Run checkpoints itself
+   (`checkpoint/write!`); a resumed Run (`::resume`) starts from its
+   predecessor's checkpoint: its conversation and the next step."
   [control-room work-room run-id chat-id agent task trigger rc limits]
   (let [{:keys [max-model-steps budget-dollars auto-compact?]
          :or {max-model-steps default-max-model-steps
@@ -730,7 +742,8 @@
            ;; whether this Run's model called tools, and whether it then ended
            ;; silently (`chat-agent/*run-activity*`)
            activity (volatile! {})]
-       (loop [model-step 0]
+       ;; a resumed Run counts on from its checkpoint's step
+       (loop [model-step (if-let [{:keys [step]} (::resume agent)] (inc step) 0)]
          (let [failure (volatile! nil)
                ;; An in-flight call has no complete usage report yet. If
                ;; cancellation stops it, terminal metrics must not retain the
@@ -1515,15 +1528,23 @@
    The preparer runs in the Run's task against the isolated work Room after
    durable admission and before resource allocation or candidate-visible
    work. The private trigger is already durable at that point so a setup
-   failure remains causally valid. The optional HOST :checkpoints map selects
-   only this admission's initial repository state (port step 7). This entry
-   point is deliberately absent from the SCI surface."
+   failure remains causally valid. The optional HOST `:bases` (`{sid
+   {:snapshot id}}` or `{sid {:checkpoint origin}}`, the layer's form) or
+   `:checkpoints` (`{sid origin}`, Geschichte workspace origins) select only
+   this admission's initial store states. With `:resume` (`{:from predecessor
+   :checkpoint id :step k :messages ms}`, `resume!`) the Run is a resumed
+   Run's successor: its admission is the claim of the predecessor's
+   checkpoint and its LLM loop continues from it. This entry point is
+   deliberately absent from the SCI surface."
   [control-room world-parent roster agent-ref
    {:keys [task from parent-run settlement resources limits role]
     :or {from :repl settlement :automatic}
     :as raw-opts}
-   prepare-world! & [protocol {preset-id :id deadline-nanos :deadline-nanos :as host-options}]]
+   prepare-world! & [protocol {preset-id :id deadline-nanos :deadline-nanos resume :resume
+                               :as host-options}]]
   (host/refuse-in-body! "program/hire!" {})
+  (when (and (contains? host-options :bases) (contains? host-options :checkpoints))
+    (throw (ex-info "A hire takes :bases or :checkpoints, not both" {:type ::invalid-bases})))
   (when-not (or (nil? deadline-nanos) (integer? deadline-nanos))
     (throw (ex-info "Run deadline must be an absolute monotonic timestamp"
                     {:type ::invalid-deadline})))
@@ -1546,7 +1567,9 @@
         run-world (try
                     (world/open! world-parent id settlement control-room
                                  (not-empty (into {} (remove (comp nil? val))
-                                                  (cond-> (select-keys host-options [:snapshots :checkpoints])
+                                                  (cond-> {:bases (or (:bases host-options)
+                                                                      (some-> (:checkpoints host-options)
+                                                                              (update-vals #(hash-map :checkpoint %))))}
                                                     parent-run
                                                     (assoc :retain-construction!
                                                            (fn [cleanup!]
@@ -1597,7 +1620,11 @@
                            :native-controls
                            {:settlement-observer
                             #(dispatch/dispatch-accounting-state (:dispatch-owner rc))}}
-                    parent-run (assoc :parent parent-run)))
+                    parent-run (assoc :parent parent-run)
+                    ;; a resumed Run's successor: admitted by the claim of its
+                    ;; predecessor's checkpoint, which caused it
+                    resume (assoc :caused-by #{(:from resume)}
+                                  :resume (select-keys resume [:from :checkpoint]))))
       (catch Throwable t
         ;; Drop the world the Run never owned, by its own policy (a deferred
         ;; world refuses a plain discard), and keep the admission error. For a
@@ -1647,7 +1674,9 @@
     (let [outcome (atom nil)
           phase (atom :admitted)
           ctx {:control-room control-room :work-room work-room :run-world run-world
-               :agent (cond-> agent protocol (assoc ::protocol protocol))
+               :agent (cond-> agent
+                        protocol (assoc ::protocol protocol)
+                        resume (assoc ::resume (select-keys resume [:from :step :messages])))
                :task task :trigger trigger :id id :chat-id chat-id
                :parent-run parent-run :resources resources :rc rc
                :allocation-state allocation-state :limits limits
@@ -1680,19 +1709,116 @@
        (hire-prepared-unowned-in! control-room world-parent roster agent-ref opts prepare-world!
                                   protocol (assoc host-options :id id))))))
 
+(defn- chain-tail
+  "The last Run of the resume chain of Run `run-id` of `room` (§3.2 step 1):
+   while a Run was resumed (`:run/resumed-by`), its successor."
+  [room run-id]
+  (loop [r (or (run/run room run-id)
+               (throw (ex-info "No such Run" {:type ::run-not-found :run/id run-id})))]
+    (if-let [successor (:run/resumed-by r)]
+      (recur (run/run room successor))
+      r)))
+
+(defn- resumable!
+  "Refuse to resume chain tail `tail` unless it is a stopped LLM agent-task
+   Run that holds a checkpoint (§3.2 step 2): live here (`::run-live`), not
+   `:failed`/`:cancelled` (`::run-not-stopped`: also a completed or waiting
+   Run, which released its checkpoint at that write), no checkpoint
+   (`::no-checkpoint`: a legacy row, or a Run stopped before its first gap),
+   or a single-use Run (`::resume-denied`). Returns `tail`."
+  [tail]
+  (let [id (:run/id tail)
+        refuse! (fn [message type] (throw (ex-info message {:type type :run/id id
+                                                             :run/status (:run/status tail)})))
+        record (checkpoint/run-record tail)]
+    (cond
+      (run/live? id) (refuse! "The Run is live in this process: nothing to resume" ::run-live)
+      (not (#{:failed :cancelled} (:run/status tail)))
+      (refuse! "Only a failed or cancelled Run is resumed" ::run-not-stopped)
+      (nil? record) (refuse! "The Run holds no checkpoint to resume from" ::no-checkpoint)
+      (not (and (= :agent-task (:run/kind tail)) (= :llm (:run/program-kind tail))))
+      (refuse! "Only an LLM agent-task Run is resumed" ::resume-denied)
+      (get-in record [:checkpoint/agent :agent/program :single-use?])
+      (refuse! "Single-use CLI Runs require a new explicitly admitted task" ::resume-denied))
+    tail))
+
+(defn- resume-request
+  "The default resources of `tail`'s successor (§3.4): what the seal of the
+   nearest Run of the chain that had an allocation (`tail`, else back over
+   `:run/resumes`) returned to its grant source; nil when no Run of the chain
+   was allocated. Refuses `::wallet-not-sealed` while that wallet's close is
+   behind (after `lifecycle/*close-await-ms*`) and `::nothing-left` when its
+   seal returned nothing. A request, not a reservation: the source may have
+   spent it since."
+  [room tail]
+  (let [st (:store room)]
+    (when (satisfies? room-store/PResourceStore st)
+      (loop [r tail]
+        (if (room-store/-resource-receipt st (resource/allocation-id (:run/id r)))
+          (let [wallet (resource/run-wallet-id (:run/id r))]
+            (when-not (or (lifecycle/wallet-seal room wallet)
+                          (= :sealed (:state (lifecycle/await-closed! room wallet lifecycle/*close-await-ms*))))
+              (throw (ex-info "The stopped Run's wallet is not sealed yet"
+                              {:type ::wallet-not-sealed :run/id (:run/id tail) :wallet wallet})))
+            (or (not-empty (:resources (room-store/-resource-receipt st (seal/return-id wallet))))
+                (throw (ex-info "The stopped Run's wallet returned nothing at its seal"
+                                {:type ::nothing-left :run/id (:run/id tail) :wallet wallet}))))
+          (when-let [predecessor (:run/resumes r)]
+            (recur (run/run room predecessor))))))))
+
 (defn resume!
-  "Continue a stopped Run from its turn savepoint as a causally linked new
-   Run. Comes with port step 7 (D10: a dvergr-owned Run checkpoint record,
-   resumed through the layer's `:bases`): refused until then."
-  [control-room _world-parent run-id]
-  (let [old (run/run control-room run-id)]
-    (when-not old
-      (throw (ex-info "No such Run" {:type ::run-not-found :run/id run-id})))
-    (when-not (contains? room-store/terminal-run-statuses (:run/status old))
-      (throw (ex-info "Only a stopped Run is resumed" {:type ::run-not-terminal
-                                                       :run/id run-id :run/status (:run/status old)})))
-    (throw (ex-info "Resuming a Run comes with port step 7"
-                    {:type ::not-ported :step 7 :run/id run-id}))))
+  "Continue a stopped Run from its checkpoint (`dvergr.agent.checkpoint`) as
+   a new Run, its successor. Host only. Follows the resume chain from Run
+   `run-id` of `control-room` to its last Run and resumes that one: a
+   `:failed` or `:cancelled` LLM agent-task Run holding a checkpoint. Its
+   successor forks `world-parent` at the checkpoint's bases, starts with the
+   checkpoint's conversation and counts its model steps on from it; it keeps
+   the predecessor's structural parent, settlement policy and role.
+
+   Nothing is written before the checks: the chain tail, the checkpoint
+   (loaded and validated), the funding, and every base, read-only on the
+   durable stores (`checkpoint/preflight!`). Then the one hire path admits
+   the successor by the claim: one transaction that admits it and moves the
+   checkpoint from the predecessor onto it (`:run/resumed-by`, set once). A
+   Run is resumed at most once; a refused claim changes nothing. A successor
+   that fails after its claim holds the checkpoint and is resumed in turn.
+
+   Funding (§3.4): the predecessor's wallet sealed at its end, returning what
+   was left to its grant source; the successor is an ordinary allocation from
+   that source (its parent Run's wallet, or the Room root), by default asking
+   for that return (`resume-request`). `:resources` replace the default.
+   `:deadline-nanos` is the successor's deadline; nothing is inherited.
+
+   The step the predecessor stopped in is redone from the checkpoint; its
+   `:once` effects are the caller's to reconcile."
+  ([control-room world-parent run-id] (resume! control-room world-parent run-id {}))
+  ([control-room world-parent run-id {:keys [resources deadline-nanos]}]
+   (host/refuse-in-body! "program/resume!" {})
+   (let [tail (resumable! (chain-tail control-room run-id))
+         tail-id (:run/id tail)
+         st (:store control-room)
+         {:keys [record messages]}
+         (or (when (satisfies? room-store/PRunCheckpointStore st)
+               (room-store/-load-run-checkpoint st (room-store/conversation-id control-room) tail-id))
+             (throw (ex-info "The Run holds no checkpoint to resume from"
+                             {:type ::no-checkpoint :run/id tail-id})))
+         resources (or resources (resume-request control-room tail))
+         _ (checkpoint/preflight! control-room world-parent record)
+         agent (:checkpoint/agent record)]
+     (hire-prepared-in!
+      control-room world-parent
+      (assoc-in (roster/make-roster) [:roster/agents (:agent/id agent)] agent)
+      (:agent/id agent)
+      (cond-> {:task (:checkpoint/task record) :from :resume
+               :settlement (:run/settlement-policy tail :automatic)}
+        (:run/parent tail) (assoc :parent-run (:run/parent tail))
+        (:run/role tail) (assoc :role (:run/role tail))
+        (seq resources) (assoc :resources resources))
+      nil nil
+      (cond-> {:resume {:from tail-id :checkpoint (:checkpoint/id record)
+                        :step (:checkpoint/step record) :messages messages}
+               :bases (:checkpoint/bases record)}
+        deadline-nanos (assoc :deadline-nanos deadline-nanos))))))
 
 (defn hire-in!
   "Start one AgentDef execution with separate control and work parents.

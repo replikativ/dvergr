@@ -902,20 +902,23 @@
               (run-data (run/run r (uuid-arg id)))))}
 
    :run/resume
-   {:doc (str "Continue a stopped Run (failed when its process stopped, cancelled, or failed) from "
-              "its latest turn savepoint (run_detail's resumable-from-step): a new Run, caused by it, "
-              "whose world is forked at the snapshots the savepoint recorded and whose conversation "
-              "starts where the old one was; the old Run's remaining budget moves to it. A Run is "
-              "resumed once. The step it stopped in is redone: if that step had posted, committed or "
-              "run a shell command, check its effects first.")
+   {:doc (str "Continue a stopped Run (failed, also when its process stopped, or cancelled) from "
+              "the checkpoint of its last turn gap (run_detail's resumable-from-step): a new Run, "
+              "caused by it, whose stores start at the states the checkpoint recorded and whose "
+              "conversation starts where the old one was. A Run that was resumed before is "
+              "followed to its last successor, which is resumed. Funding: the old Run's wallet "
+              "returned what was left to its source when it ended; the new Run is granted that "
+              "amount from the same source again, if the source still has it. A Run is resumed "
+              "once. The step it stopped in is redone: if that step had posted, committed or run "
+              "a shell command, check its effects first.")
     :authz {:action :admin}
     :kind :write
     :schema [:map [:room Room] [:run [:string {:description "the stopped Run's id"}]]]
     :impl (fn [daemon {:keys [room run]}]
             (when-let [r (resolve-room daemon room)]
-              (let [old (uuid-arg run)
-                    handle (program/resume! r r old)]
-                {:run (str (program/run-id handle)) :resumes (str old)})))}
+              (let [id (program/run-id (program/resume! r r (uuid-arg run)))]
+                ;; the Run it continues: the last of the chain
+                {:run (str id) :resumes (some-> (run/run r id) :run/resumes str)})))}
 
    :room/wallet
    {:doc "Conserved resources of a room's wallet, or of one Run's wallet: what is left to spend."
