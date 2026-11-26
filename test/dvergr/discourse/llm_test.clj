@@ -356,7 +356,7 @@
               "a new run does not replay historical tool activity")
           (is (= (:thread-root-id reply) (:thread-root-id activity))
               "tool activity projects into the trigger's dedicated thread")
-          (is (empty? (run/active-runs (:id r)))))
+          (is (await-condition #(empty? (run/active-runs (:id r))) wait-ms)))
         (finally
           (d/close-room! r))))))
 
@@ -397,11 +397,13 @@
                wait-ms)))
         (let [reply (await-spin r #(d/ask % :worker {:content "next run"}))]
           (is (= "second completed" (:content reply)))
-          (is (= :completed
-                 (:run/status (run/run r (get-in reply [:metadata :run-id])))))
+          ;; the Run ends once its reply is durable: after the reply
+          (is (await-condition
+               #(= :completed (:run/status (run/run r (get-in reply [:metadata :run-id]))))
+               wait-ms))
           (is (= #{:cancelled :completed}
                  (set (map :run/status (run/runs r)))))
-          (is (empty? (run/active-runs (:id r)))))
+          (is (await-condition #(empty? (run/active-runs (:id r))) wait-ms)))
         (finally
           (d/close-room! r))))))
 
@@ -455,7 +457,7 @@
           (is (= :reply-emission-failed (:run/reason failed)))
           (is (empty? (filter #(= (:run/id failed) (get-in % [:metadata :run-id]))
                               (d/messages r {:limit 20}))))
-          (is (empty? (run/active-runs (:id r)))))
+          (is (await-condition #(empty? (run/active-runs (:id r))) wait-ms)))
         (finally
           (d/close-room! r))))))
 
@@ -479,7 +481,7 @@
           (is (= :silent (:run/reason completed)))
           (is (empty? (filter #(= :worker (:from %)) (d/messages r {:limit 20})))
               "a silent reply is not posted")
-          (is (empty? (run/active-runs (:id r)))))
+          (is (await-condition #(empty? (run/active-runs (:id r))) wait-ms)))
         (is (nil? (d/close-room! r)) "teardown finds no live Run to wait for")
         (finally
           (d/close-room! r))))))
@@ -503,7 +505,7 @@
         (d/post! r (d/message :alice :worker "go"))
         (is (await-condition #(= :completed (:run/status (first (run/runs r)))) wait-ms))
         (is (= :withheld (:run/reason (first (run/runs r)))))
-        (is (empty? (run/active-runs (:id r))))
+        (is (await-condition #(empty? (run/active-runs (:id r))) wait-ms))
         (finally
           (d/close-room! r))))))
 
@@ -524,7 +526,7 @@
         (is (await-condition #(= :cancelled (:run/status (first (run/runs r)))) wait-ms))
         (is (= :participant-left (:run/reason (first (run/runs r))))
             (str (:run/error (first (run/runs r)))))
-        (is (empty? (run/active-runs (:id r))))
+        (is (await-condition #(empty? (run/active-runs (:id r))) wait-ms))
         (is (nil? (d/close-room! r)))
         (finally
           (d/close-room! r))))))
@@ -602,7 +604,7 @@
         (d/post! r (d/message :alice :worker "anything?"))
         (is (await-condition #(= :completed (:run/status (first (run/runs r)))) wait-ms))
         (is (= :silent (:run/reason (first (run/runs r)))))
-        (is (empty? (run/active-runs (:id r))))
+        (is (await-condition #(empty? (run/active-runs (:id r))) wait-ms))
         (finally
           (d/close-room! r))))))
 
@@ -653,7 +655,7 @@
         (is (some #(and (= :_activity (:to %))
                         (re-find #"repeated identical tool calls" (str (:content %)))) (d/messages r))))
       (is (= "recovered answer" (:content (await-spin r #(d/ask % :worker {:content "try a different task"})))))
-      (is (empty? (run/active-runs (:id r))))
+      (is (await-condition #(empty? (run/active-runs (:id r))) wait-ms))
       (finally (run/unwatch-runs! key) (d/close-room! r)))))
 
 (deftest cancellation-before-controlled-stop-finalization-keeps-cancel-reason
