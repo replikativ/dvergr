@@ -471,6 +471,15 @@
                @wait-reason [:waiting {:reason @wait-reason}]
                :else [:completed {}])}))
 
+(defn- cancel-sampled
+  "The `[status opts]` a turn settles its Run with once it has taken the
+   Run's obligation back (its finalization boundary): a cancellation requested
+   before then wins over how the turn's work ended."
+  [run-id outcome]
+  (if (run/cancel-requested? run-id)
+    [:cancelled {:reason :cancel-requested}]
+    outcome))
+
 (defn- turn-task
   "One execution of `id`'s turn for `msg`: a task (the handler's child) that
    runs the provider/tool loop, with every provider call a child task of its
@@ -840,7 +849,7 @@
                          ;; No reply carries the obligation: the turn settles its
                          ;; Run itself; the end is written once this task joined (R9).
            (when (and outcome run-id (d/release-obligation! p obligation))
-             (apply run/settle! run-id outcome))
+             (apply run/settle! run-id (cancel-sampled run-id outcome)))
            (when (and reply run-id) (run/awaiting-reply! run-id))
            reply)
          (catch Throwable t
@@ -849,9 +858,10 @@
                          ;; turn's outcome.
            (when-not (d/spin-cancellation? t)
              (when (and run-id (d/release-obligation! p obligation))
-               (run/settle! run-id :failed
-                            {:reason (or (turn-outcome/error-stop-reason t) :error)
-                             :error t})))
+               (apply run/settle! run-id
+                      (cancel-sampled run-id
+                                      [:failed {:reason (or (turn-outcome/error-stop-reason t) :error)
+                                                :error t}]))))
            (throw t)))))))
 
 (defn llm-agent
