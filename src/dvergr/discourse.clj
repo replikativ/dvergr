@@ -515,6 +515,22 @@
   (when-let [on-dropped (:on-dropped callbacks)]
     (run-callback! p ::reply-dropped-callback-error on-dropped reason error)))
 
+(defn- register-obligation!
+  "Register obligation `token` with `callbacks` on `p`, in one swap:
+   `{:accepted? true :token t}` when it is pending now, `{:accepted? false
+   :token t}` when the participant has left (closed registration: the caller
+   settles it at once). A participant without obligations accepts nothing
+   and settles nothing: `{:accepted? true :token t}`."
+  [p token callbacks]
+  (if-let [obligations (:obligations p)]
+    (let [[before _] (swap-vals! obligations
+                                 (fn [state]
+                                   (if (:closed? state)
+                                     state
+                                     (assoc-in state [:pending token] callbacks))))]
+      {:accepted? (not (:closed? before)) :token token})
+    {:accepted? true :token token}))
+
 (defn reply-obligation!
   "Register a reply obligation for the handler `p` is running and return its
    token. The participant settles the obligation exactly once, by calling one
@@ -535,16 +551,10 @@
    reply passes through wrappers it does not know."
   [p callbacks]
   (let [token (Object.)]
-    (when-let [obligations (:obligations p)]
-      (let [[before _] (swap-vals! obligations
-                                   (fn [state]
-                                     (if (:closed? state)
-                                       state
-                                       (assoc-in state [:pending token] callbacks))))]
-        ;; Registered after the participant left: nothing will settle it
-        ;; later, so it is settled now.
-        (when (:closed? before)
-          (drop-obligation! p callbacks :abandoned nil))))
+    (when-not (:accepted? (register-obligation! p token callbacks))
+      ;; Registered after the participant left: nothing will settle it
+      ;; later, so it is settled now.
+      (drop-obligation! p callbacks :abandoned nil))
     token))
 
 (defn carry-obligation
@@ -554,32 +564,36 @@
   (assoc reply-spec obligation-key token))
 
 (defn- claim-obligation!
-  "Remove obligation `token` from `p` and return its callbacks, or nil when it
-   was settled before."
+  "Remove obligation `token` from `p`, in one swap: `{:accepted? true :token t
+   :callbacks cs}` when this call settles it, `{:accepted? false :token t}`
+   when it was settled before."
   [p token]
-  (when-let [obligations (when token (:obligations p))]
-    (let [[before _] (swap-vals! obligations update :pending dissoc token)]
-      (get-in before [:pending token]))))
+  (let [callbacks (when-let [obligations (when token (:obligations p))]
+                    (let [[before _] (swap-vals! obligations update :pending dissoc token)]
+                      (get-in before [:pending token])))]
+    (cond-> {:accepted? (some? callbacks) :token token}
+      callbacks (assoc :callbacks callbacks))))
 
 (defn release-obligation!
   "Take obligation `token` back from `p`: true when the caller now settles the
    lifecycle itself, false when the participant settled it already (it left)."
   [p token]
-  (boolean (claim-obligation! p token)))
+  (:accepted? (claim-obligation! p token)))
 
 (defn withhold-reply!
   "Settle the obligation `reply-spec` carries as dropped for `reason`. A wrapper
    that decides not to emit a reply calls this, so its reason reaches the
    lifecycle owner; a wrapper that omits it is still settled, as `:withheld`."
   [p reply-spec reason]
-  (when-let [callbacks (claim-obligation! p (get reply-spec obligation-key))]
+  (when-let [callbacks (:callbacks (claim-obligation! p (get reply-spec obligation-key)))]
     (drop-obligation! p callbacks reason nil))
   nil)
 
 (defn- settle-obligations!
-  "Settle every obligation `p` still holds as dropped for `reason`. With
-   `close?` (the participant leaves) obligations registered later are settled
-   as `:abandoned` when they are registered."
+  "Settle every obligation `p` still holds as dropped for `reason`, claimed in
+   one swap. With `close?` (the participant leaves) obligations registered
+   later are settled as `:abandoned` when they are registered. Returns the
+   tokens it settled."
   ([p reason error] (settle-obligations! p reason error false))
   ([p reason error close?]
    (when-let [obligations (:obligations p)]
@@ -588,8 +602,8 @@
                                     (cond-> (assoc state :pending {})
                                       close? (assoc :closed? true))))]
        (doseq [callbacks (vals (:pending before))]
-         (drop-obligation! p callbacks reason error))))
-   nil))
+         (drop-obligation! p callbacks reason error))
+       (vec (keys (:pending before)))))))
 
 (defn spin-cancellation?
   "True when `t` is (or is caused by) the engine stopping a run: a task
@@ -614,8 +628,8 @@
   [room p reply-spec parent-message]
   (when reply-spec
     (let [token (get reply-spec obligation-key)
-          callbacks (claim-obligation! p token)]
-      (if (and token (:obligations p) (nil? callbacks))
+          {:keys [accepted? callbacks]} (claim-obligation! p token)]
+      (if (and token (:obligations p) (not accepted?))
         (tel/log! {:level :debug :id ::reply-after-settled-obligation
                    :data {:participant (:id p)}}
                   "A reply whose obligation was already settled is not posted")

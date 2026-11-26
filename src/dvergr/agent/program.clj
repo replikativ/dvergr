@@ -1387,6 +1387,13 @@
       (and sci (:deadline-nanos rc)) (min sci (:deadline-nanos rc))
       :else (or sci (:deadline-nanos rc)))))
 
+(defn- record-outcome!
+  "Record `value` as the Run's outcome in `outcome` (its work's end, or
+   `::unstarted` when its task never started), once: a compare-and-set from
+   nil. Returns `{:accepted? bool}`."
+  [outcome value]
+  {:accepted? (compare-and-set! outcome nil value)})
+
 (defn- run-task-body
   "The Run's task: the pipeline, raced against the Run's deadline inside this
    task (K5): on timeout the pipeline is the loser, cancelled and joined with
@@ -1398,21 +1405,22 @@
          r (if deadline
              (v2/await-any [work (v2/task (v2/sleep (remaining-ms deadline)) ::deadline)])
              (v2/await work))]
-     (reset! outcome
-             (cond
-               (not= ::deadline r) r
-               ;; expiry before the candidate entered is a host fault of
-               ;; setup or allocation, never a model-quality verdict
-               (and prepare-world! (not= :candidate @phase))
-               (let [error (ex-info "Run deadline expired during world setup"
-                                    {:type ::world-setup-cancelled :run/id (:run-id rc)})]
-                 {:result {:run/id (:run-id rc) :run/status :failed :run/error (ex-message error)}
-                  :finish-opts {:reason :world-setup-cancelled :error error}
-                  ::stopped true})
-               :else
-               {:result {:run/id (:run-id rc) :run/status :cancelled}
-                :finish-opts {:reason :deadline}
-                ::stopped true}))
+     (record-outcome!
+      outcome
+      (cond
+        (not= ::deadline r) r
+        ;; expiry before the candidate entered is a host fault of
+        ;; setup or allocation, never a model-quality verdict
+        (and prepare-world! (not= :candidate @phase))
+        (let [error (ex-info "Run deadline expired during world setup"
+                             {:type ::world-setup-cancelled :run/id (:run-id rc)})]
+          {:result {:run/id (:run-id rc) :run/status :failed :run/error (ex-message error)}
+           :finish-opts {:reason :world-setup-cancelled :error error}
+           ::stopped true})
+        :else
+        {:result {:run/id (:run-id rc) :run/status :cancelled}
+         :finish-opts {:reason :deadline}
+         ::stopped true}))
      nil)))
 
 (defn- finish-run!
@@ -1651,9 +1659,9 @@
                     (catch Throwable t
                       ;; Not started: nothing executed. The grant returns to
                       ;; where it came from, and the world is settled as failed.
-                      (reset! outcome {::unstarted true
-                                       :result {:run/id id :run/status :failed :run/error (ex-message t)}
-                                       :finish-opts {:reason :spawn-failed :error t}})
+                      (record-outcome! outcome {::unstarted true
+                                                :result {:run/id id :run/status :failed :run/error (ex-message t)}
+                                                :finish-opts {:reason :spawn-failed :error t}})
                       nil))]
       (if started
         ;; Cancelling the Run cancels the task (K1, a request made before is
