@@ -29,6 +29,7 @@
    Op key → binding name: `:room/post` → `room_post` (MCP tool), etc."
   (:require [clojure.string :as str]
             [malli.json-schema :as mjs]
+            [dvergr.agent.checkpoint :as checkpoint]
             [dvergr.agent.episode :as attempts]
             [dvergr.agent.experiment :as experiment]
             [dvergr.agent.ops :as aops]
@@ -395,10 +396,11 @@
      :created-at     (:run/created-at r)
      :started-at     (:run/started-at r)
      :ended-at       (:run/ended-at r)
-     ;; resuming (doc/runs.md, Resuming a Run): the step its latest savepoint follows,
-     ;; and the Run that continued it
-     :resumable-from-step (some-> (run/savepoint r) :savepoint/payload :step)
-     :resumed-by     (some-> (:run/resumed-by r) str)}))
+     ;; resuming (dvergr.agent.checkpoint): the step the checkpoint it holds
+     ;; follows, the Run that continued it, and the Run it continues
+     :resumable-from-step (:checkpoint/step (checkpoint/run-record r))
+     :resumed-by     (some-> (:run/resumed-by r) str)
+     :resumes        (some-> (:run/resumes r) str)}))
 
 (defn- attempt-data
   "One certified Attempt as a leaderboard row: who, on what, reward, checks,

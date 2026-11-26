@@ -723,20 +723,25 @@
     :db/valueType :db.type/keyword
     :db/cardinality :db.cardinality/one}
 
-   {:db/ident :run/savepoint
+   {:db/ident :run/checkpoint
     :db/valueType :db.type/string
     :db/cardinality :db.cardinality/one
-    :db/doc "The Run's latest portable savepoint (spindel savepoint.portable/persist), EDN: what resuming it continues from (doc/runs.md, Resuming a Run)"}
+    :db/doc "The Run checkpoint this row holds, EDN (dvergr.agent.checkpoint): what resuming it continues from. On at most one row per checkpoint id"}
 
    {:db/ident :run/conversation-ref
     :db/valueType :db.type/store-ref
     :db/cardinality :db.cardinality/one
-    :db/doc "GC-tracked exact working conversation for the latest turn savepoint"}
+    :db/doc "GC-tracked exact working conversation of :run/checkpoint; moves with it"}
 
    {:db/ident :run/resumed-by
     :db/valueType :db.type/uuid
     :db/cardinality :db.cardinality/one
-    :db/doc "The Run that continues this one from its savepoint; a Run is resumed once"}
+    :db/doc "On a resumed Run: the Run that continues it from its checkpoint. Set once by the claim, never retracted"}
+
+   {:db/ident :run/resumes
+    :db/valueType :db.type/uuid
+    :db/cardinality :db.cardinality/one
+    :db/doc "On a resumed Run's successor: the Run it continues (its :run/resumed-by). Immutable"}
 
    {:db/ident :run/search
     :db/valueType :db.type/string

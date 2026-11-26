@@ -170,8 +170,6 @@
   []
   {"agent.run/active" (count (run/active-runs))
    "agent.run/search-reservations" (count @@#'run/search-reservations)
-   "agent.run/resume-reservations" (count @@#'run/resume-reservations)
-   "agent.run/void-successors" (count @@#'run/void-successors)
    "agent.search/merged-worlds" (count @@#'search/merged-worlds)
    "agent.search/search-locks" (count @@#'search/search-locks)
    "agent.evaluation/held-cleanups" (count @@#'evaluation/held-cleanups)

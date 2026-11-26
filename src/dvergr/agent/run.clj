@@ -10,7 +10,6 @@
             [org.replikativ.spindel.v2.core :as v2]
             [dvergr.room.store :as store]
             [dvergr.runtime.host :as host]
-            [org.replikativ.spindel.engine.core :as ec]
             [taoensso.telemere :as tel]))
 
 (def ^:private finish-statuses #{:waiting :completed :failed :cancelled})
@@ -803,8 +802,8 @@
   (when-not (keyword? status)
     (throw (ex-info "Run settlement status must be a keyword"
                     {:type ::invalid-settlement-status :status status})))
-  ;; read and write under the Room's exclusive lock, as the resume claim and
-  ;; a search's record do, so none loses another's write
+  ;; read and write under the Room's exclusive lock, as a search's record
+  ;; does, so neither loses the other's write
   (with-room-exclusive (:id room)
     (when-let [room-store (:store room)]
       (let [room-id (store/conversation-id room)
@@ -862,35 +861,6 @@
                      merge (select-keys confirmed store/native-run-ack-attributes)))
             ack))))))
 
-(defn record-savepoint!
-  "Keep `data` (a portable savepoint, `savepoint.portable/persist`) as the live
-   Run's latest point to resume from (doc/runs.md, Resuming a Run). Durable and in the
-   live entry, so the Run's later updates carry it. nil when the Run is not
-   live in this process."
-  [run-id origin data prepared]
-  (with-run-lock run-id
-    (when-let [entry (get @active run-id)]
-      (let [room-store (:store entry)
-            current (:run entry)]
-        (when-not (and (= (:run/world current) (:id origin))
-                       (= (:fork-id (:ctx origin)) (:fork-id ec/*execution-context*))
-                       (satisfies? store/PRunSavepointStore room-store))
-          (throw (ex-info "Run has no owned conversation checkpoint publisher"
-                          {:type ::savepoint-not-durable :run/id run-id})))
-        (let [durable (store/-load-run room-store (:store-room-id entry) run-id)
-              facts (store/-record-run-savepoint!
-                     room-store (:store-room-id entry) run-id
-                     {:world (:id origin) :chat (:run/chat-id current)}
-                     (:run/savepoint durable) data prepared)]
-          (when-not (and (= (pr-str data) (:run/savepoint facts))
-                         (= (get-in data [:savepoint/payload :conversation :ref])
-                            (:run/conversation-ref facts)))
-            (throw (ex-info "Run checkpoint did not acknowledge exact publication"
-                            {:type ::savepoint-not-durable :run/id run-id})))
-          (locking lifecycle-lock
-            (swap! active update-in [run-id :run] merge facts))
-          (get-in @active [run-id :run]))))))
-
 (def ^:private search-intent
   "What a search decided for a member, written once and never changed by a
    later record of the same search (only its outcome, status and error are)."
@@ -902,7 +872,7 @@
    a member of one search: a record of another search is refused. A record of
    the same search keeps the intent already recorded (`search-intent`) and
    updates the outcome. Read and written under the Room's exclusive lock, as
-   the resume claim and settlement updates, so none loses another's write.
+   settlement updates are, so neither loses the other's write.
    Allowed on a terminal Run: it changes neither its lifecycle nor identity."
   [room run-id search]
   (when-let [room-store (:store room)]
@@ -980,142 +950,6 @@
   "The search record of durable `run` (`record-search!`), as data, or nil."
   [run]
   (some-> (:run/search run) clojure.edn/read-string))
-
-(defn savepoint
-  "The latest portable savepoint of durable `run`, as data, or nil."
-  [run]
-  (some-> (:run/savepoint run) clojure.edn/read-string))
-
-(defn load-conversation!
-  "Load one validated frozen checkpoint before successor admission. No live fallback."
-  [room run]
-  (let [room-store (:store room)]
-    (when-not (satisfies? store/PRunSavepointStore room-store)
-      (throw (ex-info "Room cannot restore frozen Run conversations"
-                      {:type ::unsupported-savepoint-store})))
-    (:messages (store/-load-run-conversation room-store (store/conversation-id room) (:run/id run)
-                                             (:run/savepoint run)))))
-
-(defonce ^:private resume-reservations
-  ;; Run ids a `resume!` in this process is resuming right now: excludes a
-  ;; second resume of the same Run before the first one's successor is admitted
-  (atom #{}))
-
-(defonce ^:private void-successors
-  ;; successor Run ids whose resume claim is withdrawn but whose withdrawal is
-  ;; not durable yet: their claims do not count while it is retried
-  (atom #{}))
-
-(def ^:private unexecuted-reasons
-  "Reasons a successor Run failed before it executed anything. Such a Run did
-   not resume its predecessor, so the predecessor can be resumed again."
-  #{:trigger-emission-failed :resource-allocation-failed :resume-claim-failed
-    :spawn-failed})
-
-(defn- resume-blocker
-  "Why stored Run `existing` of `room` cannot be resumed now, as ex-info, or nil."
-  [room run-id existing]
-  (let [successor-id (:run/resumed-by existing)
-        successor (when successor-id
-                    (store/-load-run (:store room) (store/conversation-id room) successor-id))]
-    (cond
-      (nil? existing)
-      (ex-info "No such Run" {:type ::run-not-found :run/id run-id})
-      (contains? @active run-id)
-      (ex-info "The Run is live in this process: nothing to resume"
-               {:type ::run-live :run/id run-id})
-      (nil? (:run/savepoint existing))
-      (ex-info "The Run has no savepoint to resume from"
-               {:type ::no-savepoint :run/id run-id})
-      (and successor-id
-           (not (contains? @void-successors successor-id))
-           (not (and (= :failed (:run/status successor))
-                     (contains? unexecuted-reasons (:run/reason successor)))))
-      (ex-info "The Run was resumed before"
-               {:type ::already-resumed :run/id run-id
-                :run/resumed-by successor-id}))))
-
-(defn reserve-resume!
-  "Reserve stored Run `run-id` of `room` for one resume in this process and
-   return it; throws when it has no savepoint, is live, was resumed before, or
-   is being resumed. Nothing durable changes: `claim-resume!` records the
-   successor once it is admitted, and `release-resume!` ends the reservation
-   either way."
-  [room run-id]
-  (with-room-exclusive (:id room)
-    (let [existing (some-> (:store room) (store/-load-run (store/conversation-id room) run-id))]
-      (when-let [blocker (resume-blocker room run-id existing)]
-        (throw blocker))
-      (when (contains? @resume-reservations run-id)
-        (throw (ex-info "The Run is being resumed"
-                        {:type ::resume-in-progress :run/id run-id})))
-      (swap! resume-reservations conj run-id)
-      existing)))
-
-(defn release-resume!
-  "End this process's resume reservation of `run-id`."
-  [run-id]
-  (swap! resume-reservations disj run-id)
-  nil)
-
-(defn claim-resume!
-  "Mark the stored Run `run-id` of `room` as continued by `resumed-by`, once:
-   a Run is resumed at most one time. The successor claims it once admitted,
-   holding the wallet it took over, so a failed resume leaves the Run as it
-   was. Returns the updated Run; throws when it has no savepoint, is live, or
-   was resumed before."
-  [room run-id resumed-by]
-  (with-room-exclusive (:id room)
-    (let [room-store (:store room)
-          room-id (store/conversation-id room)
-          existing (some-> room-store (store/-load-run room-id run-id))]
-      (when-let [blocker (resume-blocker room run-id existing)]
-        (throw blocker))
-      (let [updated (assoc existing :run/resumed-by resumed-by
-                           :run/updated-at (java.util.Date.))]
-        (or (store/-store-run! room-store room-id updated)
-            (throw (ex-info "Resume claim was not durable"
-                            {:type ::claim-not-durable :run/id run-id})))))))
-
-(defn release-resume-claim!
-  "Withdraw `resumed-by`'s claim on stored Run `run-id` of `room`: its
-   successor failed before it executed. A claim by another Run is left alone.
-   Returns the updated Run, or nil when there was nothing to withdraw."
-  [room run-id resumed-by]
-  (with-room-exclusive (:id room)
-    (let [room-store (:store room)
-          room-id (store/conversation-id room)
-          existing (some-> room-store (store/-load-run room-id run-id))]
-      (when (and existing (= resumed-by (:run/resumed-by existing)))
-        (let [updated (-> existing
-                          (dissoc :run/resumed-by)
-                          (assoc :run/updated-at (java.util.Date.)))]
-          (or (store/-store-run! room-store room-id updated)
-              (throw (ex-info "Resume claim release was not durable"
-                              {:type ::claim-not-durable :run/id run-id}))))))))
-
-(defn withdraw-resume-claim!
-  "Withdraw `resumed-by`'s claim on Run `run-id` of `room`, whether or not the
-   claim was written: its successor did not execute. The claim stops counting
-   at once in this process; when its durable withdrawal is refused, that is
-   retried in the background until it is durable (or another Run claimed the
-   Run since)."
-  [room run-id resumed-by]
-  (swap! void-successors conj resumed-by)
-  (let [withdraw! (fn []
-                    (release-resume-claim! room run-id resumed-by)
-                    (swap! void-successors disj resumed-by))]
-    (try
-      (withdraw!)
-      (catch Throwable t
-        (tel/log! {:level :warn :id ::claim-withdrawal-retrying
-                   :data {:run/id run-id :resumed-by resumed-by :error (ex-message t)}}
-                  "A resume claim withdrawal was refused; retrying off the caller's thread")
-        (retry-in-background! (str "dvergr-resume-claim-" run-id)
-                              #(contains? @void-successors resumed-by)
-                              withdraw!
-                              {:run/id run-id :resumed-by resumed-by}))))
-  nil)
 
 (defn cancel-requested?
   "True when targeted cancellation has been requested for this live Run. The

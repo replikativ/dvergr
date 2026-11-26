@@ -105,12 +105,29 @@
      with optional nonnegative :offset and bounded :limit. It sorts descending
      by started-at and string UUID and cannot combine with other filters."))
 
-(defprotocol PRunSavepointStore
-  "Optional fixed Run checkpoint publication; no caller callbacks or authority."
-  (-record-run-savepoint! [this room-id run-id origin expected data prepared]
-    "Publish exact typed conversation root+descriptor against expected latest checkpoint.")
-  (-load-run-conversation [this room-id run-id expected]
-    "Load and validate the conversation for one exact current checkpoint before admission."))
+(defprotocol PRunCheckpointStore
+  "Optional Run checkpoints (port step 7, `dvergr.agent.checkpoint`): one
+   record per holding row, written by its producer at a turn gap, moved onto a
+   resumed Run's successor by the claim. Each write is decided by one
+   transaction against its own database value."
+  (-record-run-checkpoint! [this room-id run-id expected-id record prepared]
+    "Publish `prepared` (the captured conversation) and make `record` the
+     checkpoint of running Run `run-id`, its producer, when the row's current
+     checkpoint id is `expected-id` (nil for none) and the record's step is
+     above the current one's. Returns the row's checkpoint facts, acknowledged
+     by the transaction report only; throws `:checkpoint-refused` when the
+     writer refused, `:checkpoint-unacknowledged` when the outcome is unknown.")
+  (-load-run-checkpoint [this room-id run-id]
+    "`{:record r :messages ms}` of the checkpoint Run `run-id` holds, validated
+     (id, Room, conversation, and the producer: the holder or one of its
+     `:run/resumes` ancestors), or nil when it holds none.")
+  (-admit-resumed-run! [this room-id run predecessor-id checkpoint-id]
+    "Admit `run`, the successor of stopped Run `predecessor-id`, and move
+     checkpoint `checkpoint-id` from the predecessor onto it, in one
+     transaction. Returns the admitted Run.")
+  (-release-run-checkpoint! [this room-id run-id checkpoint-id]
+    "Retract checkpoint `checkpoint-id` from the failed or cancelled Run
+     `run-id` that holds it. Returns true."))
 
 (defprotocol PMessageBatchStore
   "Several messages of one Room in one durable write, in order."
@@ -509,9 +526,10 @@
     :run/interpreter-version :run/agent-def-hash :run/chat-id
     ;; the part the Run plays for its parent (dvergr.agent.budget)
     :run/role
-    ;; resuming (doc/runs.md, Resuming a Run): the latest portable savepoint, as EDN,
-    ;; and the Run that continued from it
-    :run/savepoint :run/conversation-ref :run/resumed-by
+    ;; resuming (dvergr.agent.checkpoint): the checkpoint the row holds, as
+    ;; EDN, its conversation, the Run that continued from it, and on a
+    ;; successor the Run it continues
+    :run/checkpoint :run/conversation-ref :run/resumed-by :run/resumes
     ;; a search's record on each member (dvergr.agent.search), as EDN
     :run/search})
 
@@ -521,7 +539,7 @@
    :run/world :run/isolation :run/settlement-policy
    :run/roster :run/agent-version :run/program-kind
    :run/interpreter-version :run/agent-def-hash :run/chat-id :run/role
-   :run/job-offer :run/job-experiment])
+   :run/job-offer :run/job-experiment :run/resumes])
 
 (defn validate-run!
   "Validate the minimal durable Run contract and return `run`."
@@ -591,6 +609,13 @@
   (when (and (contains? run :run/search) (not (string? (:run/search run))))
     (throw (ex-info ":run/search must be an EDN string"
                     {:type :room-store/invalid-run :key :run/search :run-id (:run/id run)})))
+  (when (and (contains? run :run/checkpoint) (not (string? (:run/checkpoint run))))
+    (throw (ex-info ":run/checkpoint must be an EDN string"
+                    {:type :room-store/invalid-run :key :run/checkpoint :run-id (:run/id run)})))
+  (doseq [k [:run/resumed-by :run/resumes :run/conversation-ref]
+          :when (and (contains? run k) (not (uuid? (get run k))))]
+    (throw (ex-info (str k " must be a UUID")
+                    {:type :room-store/invalid-run :key k :run-id (:run/id run)})))
   (when (and (:run/roster run) (not (keyword? (:run/roster run))))
     (throw (ex-info ":run/roster must be a keyword"
                     {:type :room-store/invalid-run :key :run/roster :run run})))
@@ -644,6 +669,12 @@
                      :run-id (:run/id run)
                      :existing (select-keys existing immutable-run-keys)
                      :update (select-keys run immutable-run-keys)})))
+  ;; set once, by a resume's claim (`-admit-resumed-run!`); a plain write
+  ;; that omits it keeps it
+  (when (and (contains? run :run/resumed-by)
+             (not= (:run/resumed-by run) (:run/resumed-by existing)))
+    (throw (ex-info "A Run's successor is recorded by its resume's claim only"
+                    {:type :room-store/immutable-resumed-by :run-id (:run/id run)})))
   (when (and existing
              (not (every? (or (:run/caused-by run) #{})
                           (or (:run/caused-by existing) #{}))))

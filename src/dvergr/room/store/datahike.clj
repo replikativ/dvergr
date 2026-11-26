@@ -11,6 +11,7 @@
             [datahike.api :as dh]
             [dvergr.agent.attempt :as attempt]
             [dvergr.agent.attempt.governance :as attempt-governance]
+            [dvergr.agent.checkpoint :as checkpoint]
             [dvergr.agent.spend :as spend]
             [dvergr.agent.conversation-capture :as conversation]
             [dvergr.artifact :as artifact]
@@ -24,7 +25,6 @@
             [kontor.gate :as kontor-gate]
             [kontor.resource :as resource]
             [hasch.core :as hasch]
-            [org.replikativ.spindel.engine.hash :as content-hash]
             [taoensso.telemere :as tel]))
 
 (defn- validate-scorecard [value]
@@ -423,7 +423,8 @@
     :run/job-core-cleanup-ack :run/job-adapter-cleanup-ack :run/family-return-ack
     :run/job-offer :run/job-experiment :run/job-scorecard :run/job-result-state
     :run/status :run/created-at :run/started-at :run/updated-at :run/ended-at
-    :run/reason :run/error :run/savepoint :run/conversation-ref :run/resumed-by :run/search :run/role])
+    :run/reason :run/error :run/checkpoint :run/conversation-ref :run/resumed-by :run/resumes
+    :run/search :run/role])
 
 (def ^:private attempt-pull-pattern
   '[:attempt/id :attempt/content-id :attempt/payload-ref :attempt/payload-blob
@@ -512,9 +513,10 @@
     (:run/job-scorecard run) (assoc :run/job-scorecard (:run/job-scorecard run))
     (:run/job-result-state run) (assoc :run/job-result-state (:run/job-result-state run))
     (:run/ended-at run) (assoc :run/ended-at (:run/ended-at run))
-    (:run/savepoint run) (assoc :run/savepoint (:run/savepoint run))
+    (:run/checkpoint run) (assoc :run/checkpoint (:run/checkpoint run))
     (:run/conversation-ref run) (assoc :run/conversation-ref (:run/conversation-ref run))
     (:run/resumed-by run) (assoc :run/resumed-by (:run/resumed-by run))
+    (:run/resumes run) (assoc :run/resumes (:run/resumes run))
     (:run/search run) (assoc :run/search (:run/search run))
     (:run/role run) (assoc :run/role (:run/role run))
     (:run/reason run)   (assoc :run/reason (:run/reason run))
@@ -945,38 +947,159 @@
                    (when (dh/entity db [:run/id id])
                      (some-> (checkpoint-entity db chat-id id) (dissoc :db/id) entity->run)))
         existing (load-run (:run/id run))
-        run (merge (dissoc run :run/savepoint :run/conversation-ref)
-                   (select-keys existing [:run/savepoint :run/conversation-ref]))
+        ;; a plain write never writes the checkpoint attributes: it keeps them
+        ;; from this db value (`:run/resumed-by` is the claim's: a change of
+        ;; it is refused by `validate-run-update!`)
+        held [:run/checkpoint :run/conversation-ref :run/resumed-by]
+        run (merge (dissoc run :run/checkpoint :run/conversation-ref)
+                   (select-keys existing [:run/checkpoint :run/conversation-ref]))
         run (->> (store/validate-run! run)
                  (store/validate-run-update! existing)
-                 (store/validate-run-causes! existing load-run))]
-    (cond-> [(dissoc (run->entity chat-id run) :run/savepoint :run/conversation-ref)
+                 (store/validate-run-causes! existing load-run))
+        ;; D-7a, D-7w: the write that moves a Run to :completed or :waiting
+        ;; releases its checkpoint, in this same transaction
+        release? (contains? #{:completed :waiting} (:run/status run))]
+    (cond-> [(apply dissoc (run->entity chat-id run) held)
              {:db/id [:chat/id chat-id] :chat/updated-at touched-at}]
-      (and (:run/resumed-by existing) (not (:run/resumed-by run)))
-      (conj [:db/retract [:run/id (:run/id run)] :run/resumed-by (:run/resumed-by existing)]))))
+      (and release? (:run/checkpoint existing))
+      (conj [:db/retract [:run/id (:run/id run)] :run/checkpoint (:run/checkpoint existing)])
+      (and release? (:run/conversation-ref existing))
+      (conj [:db/retract [:run/id (:run/id run)] :run/conversation-ref (:run/conversation-ref existing)]))))
 
-(defn- record-run-savepoint-tx [db chat-id store-room-id run-id origin expected data ref]
+(defn- refuse-checkpoint! [message run-id & [data]]
+  (throw (ex-info message (merge {:type ::checkpoint-refused :run/id run-id} data))))
+
+(defn- held-record
+  "The checkpoint record `entity` holds, or nil."
+  [entity]
+  (some-> (:run/checkpoint entity) checkpoint/decode))
+
+(defn record-run-checkpoint-tx
+  "The writer's decision on a checkpoint record (§2.4): the row is this Room's
+   and `:running`; its current id is `expected-id`; the record is the row's
+   own (the producer records) for its Room; its step is above the current
+   one's; its id hashes; its conversation is `ref`."
+  [db chat-id store-room-id run-id expected-id encoded ref]
   (let [current (checkpoint-entity db chat-id run-id)
-        old-data (some-> (:run/savepoint current) edn/read-string)
-        step (get-in data [:savepoint/payload :step])
-        old-step (get-in old-data [:savepoint/payload :step])]
+        record (try (checkpoint/validate! (checkpoint/decode encoded))
+                    (catch Throwable t
+                      (refuse-checkpoint! "The checkpoint record is invalid" run-id {:error (ex-message t)})))
+        prior (held-record current)]
     (when-not (and current (= :running (:run/status current))
-                   (= (:run/world current) (:world origin))
-                   (= (:run/chat-id current) (:chat origin))
                    (= (store/room-id->slug store-room-id)
                       (:room/slug (dh/entity db [:chat/id chat-id])))
-                   (= expected (:run/savepoint current))
-                   (= run-id (get-in data [:savepoint/payload :run]))
-                   (= (:run/room current) (get-in data [:savepoint/payload :control-room]))
-                   (integer? step) (not (neg? step))
-                   (or (nil? old-step) (> step old-step))
-                   (= (:savepoint/id data)
-                      (content-hash/content-hash (dissoc data :savepoint/id :savepoint/address)))
-                   (= ref (get-in data [:savepoint/payload :conversation :ref])))
-      (throw (ex-info "Run checkpoint ownership or latest revision changed"
-                      {:type ::stale-savepoint :run/id run-id})))
-    [{:db/id (:db/id current) :run/savepoint (pr-str data)
+                   (= expected-id (:checkpoint/id prior))
+                   (= run-id (:checkpoint/run record))
+                   (= (:run/room current) (:checkpoint/control-room record))
+                   (or (nil? prior) (> (:checkpoint/step record) (:checkpoint/step prior)))
+                   (= ref (get-in record [:checkpoint/conversation :ref])))
+      (refuse-checkpoint! "Run checkpoint ownership or latest revision changed" run-id
+                          {:expected expected-id :current (:checkpoint/id prior)}))
+    [{:db/id (:db/id current) :run/checkpoint encoded
       :run/conversation-ref ref :run/updated-at (java.util.Date.)}]))
+
+(defn admit-resumed-run-tx
+  "The writer's decision on a resume's claim (§3.3): predecessor `pred-id` is
+   this Room's, `:failed` or `:cancelled`, not resumed, and holds
+   `checkpoint-id`; the successor `run` is new, valid, `:running`, caused by
+   it and resumes it. One transaction admits the successor with the
+   predecessor's checkpoint attributes from this db value, records the
+   successor on the predecessor, and retracts them there."
+  [db chat-id run pred-id checkpoint-id touched-at]
+  (let [pred (checkpoint-entity db chat-id pred-id)
+        record (held-record pred)
+        run-id (:run/id run)]
+    (when-not (and pred (contains? #{:failed :cancelled} (:run/status pred)))
+      (refuse-checkpoint! "Only a failed or cancelled Run is resumed" pred-id
+                          {:type ::run-not-stopped :run/status (:run/status pred)}))
+    (when (:run/resumed-by pred)
+      (refuse-checkpoint! "The Run was resumed before" pred-id
+                          {:type ::already-resumed :run/resumed-by (:run/resumed-by pred)}))
+    (when-not (and record (= checkpoint-id (:checkpoint/id record)))
+      (refuse-checkpoint! "The Run does not hold that checkpoint" pred-id
+                          {:checkpoint/id checkpoint-id :held (:checkpoint/id record)}))
+    (when (dh/entity db [:run/id run-id])
+      (refuse-checkpoint! "The successor exists already" run-id))
+    (when-not (and (= :running (:run/status run))
+                   (contains? (:run/caused-by run) pred-id)
+                   (= pred-id (:run/resumes run))
+                   (not (contains? run :run/resumed-by)))
+      (refuse-checkpoint! "A successor is running, caused by and resuming its predecessor" run-id))
+    (let [load-run (fn [id] (some-> (checkpoint-entity db chat-id id) (dissoc :db/id) entity->run))
+          run (try (->> (store/validate-run! (apply dissoc run [:run/checkpoint :run/conversation-ref]))
+                        (store/validate-run-update! nil)
+                        (store/validate-run-causes! nil load-run))
+                   (catch clojure.lang.ExceptionInfo e
+                     (refuse-checkpoint! (ex-message e) run-id {:error (ex-data e)})))
+          eid [:run/id pred-id]]
+      [(assoc (run->entity chat-id run)
+              :run/checkpoint (:run/checkpoint pred)
+              :run/conversation-ref (:run/conversation-ref pred))
+       [:db/add eid :run/resumed-by run-id]
+       [:db/retract eid :run/checkpoint (:run/checkpoint pred)]
+       [:db/retract eid :run/conversation-ref (:run/conversation-ref pred)]
+       [:db/add eid :run/updated-at touched-at]
+       {:db/id [:chat/id chat-id] :chat/updated-at touched-at}])))
+
+(defn release-run-checkpoint-tx
+  "The writer's decision on a release (§2.4): the row is this Room's,
+   `:failed` or `:cancelled`, and holds `checkpoint-id`."
+  [db chat-id run-id checkpoint-id touched-at]
+  (let [current (checkpoint-entity db chat-id run-id)]
+    (when-not (and current (contains? #{:failed :cancelled} (:run/status current))
+                   (= checkpoint-id (:checkpoint/id (held-record current))))
+      (refuse-checkpoint! "Only a stopped Run's held checkpoint is released" run-id
+                          {:checkpoint/id checkpoint-id}))
+    [[:db/retract (:db/id current) :run/checkpoint (:run/checkpoint current)]
+     [:db/retract (:db/id current) :run/conversation-ref (:run/conversation-ref current)]
+     {:db/id (:db/id current) :run/updated-at touched-at}]))
+
+(defn- refusal-of
+  "The writer's refusal `error` (a failed transaction) carries, or nil."
+  [error]
+  (loop [cause error seen #{}]
+    (when (and cause (not (contains? seen cause)))
+      (if (and (instance? clojure.lang.ExceptionInfo cause)
+               (contains? #{::checkpoint-refused ::run-not-stopped ::already-resumed}
+                          (:type (ex-data cause))))
+        cause
+        (recur (ex-cause cause) (conj seen cause))))))
+
+(defn- transact-checkpoint!
+  "Submit `tx` and return its report; a refusal by the writer rethrows that
+   refusal, any other failure is an unknown outcome (`unknown-type`). The
+   interrupt of an interrupted caller is kept."
+  [conn tx run-id unknown-type]
+  (try
+    (dh/transact conn tx)
+    (catch Throwable error
+      (loop [cause error seen #{}]
+        (when (and cause (not (contains? seen cause)))
+          (when (instance? InterruptedException cause)
+            (.interrupt (Thread/currentThread)))
+          (recur (ex-cause cause) (conj seen cause))))
+      (if-let [refusal (refusal-of error)]
+        (throw refusal)
+        (throw (ex-info "A Run checkpoint write was not acknowledged"
+                        {:type unknown-type :run/id run-id} error))))))
+
+(defn- run-chain-reaches?
+  "Whether the walk over `:run/resumes` from `holder` (an entity of `db`)
+   reaches `producer-id`, each link in chat `chat-id` with the predecessor's
+   `:run/resumed-by` naming its successor."
+  [db chat-id holder producer-id]
+  (loop [current holder seen #{}]
+    (let [pred-id (:run/resumes current)]
+      (cond
+        (or (nil? pred-id) (contains? seen pred-id)) false
+        :else
+        (let [pred (checkpoint-entity db chat-id pred-id)]
+          (cond
+            (not (and pred (= (:run/id current) (:run/resumed-by pred))
+                      (= (:run/room pred) (:run/room holder))))
+            false
+            (= producer-id pred-id) true
+            :else (recur pred (conj seen pred-id))))))))
 
 (defrecord DatahikeStore [conn artifacts]
   store/PRoomStore
@@ -1326,8 +1449,8 @@
           ;; repeats these checks against its own snapshot, which is the actual
           ;; authority if a lost-ACK or remote writer commits between them.
           (let [existing (store/-load-run this room-id (:run/id run))
-                checked (merge (dissoc run :run/savepoint :run/conversation-ref)
-                               (select-keys existing [:run/savepoint :run/conversation-ref]))
+                checked (merge (dissoc run :run/checkpoint :run/conversation-ref)
+                               (select-keys existing [:run/checkpoint :run/conversation-ref]))
                 checked (->> checked (store/validate-run-update! existing)
                              (store/validate-run-causes! existing #(store/-load-run this room-id %)))]
             (when (persist/persist-tx!
@@ -1418,33 +1541,27 @@
              vec)
         [])))
 
-  store/PRunSavepointStore
-  (-record-run-savepoint! [_ room-id run-id origin expected data prepared]
+  store/PRunCheckpointStore
+  (-record-run-checkpoint! [_ room-id run-id expected-id record prepared]
     (let [validated (conversation/prepare (get-in prepared [:value :messages])
                                           (get-in prepared [:value :tool-schemas]))
           manifest (conversation/manifest validated)
-          slug (store/room-id->slug room-id)
-          ent (room-by-slug conn slug)]
-      (when-not (and ent (= manifest (get-in data [:savepoint/payload :conversation])))
-        (throw (ex-info "Conversation and savepoint binding disagree" {:type ::invalid-savepoint})))
+          ent (room-by-slug conn (store/room-id->slug room-id))
+          record (try (checkpoint/validate! record)
+                      (catch Throwable t (refuse-checkpoint! (ex-message t) run-id)))
+          encoded (checkpoint/encode record)]
+      (when-not (and ent (= manifest (:checkpoint/conversation record)))
+        (refuse-checkpoint! "The checkpoint's conversation is not the one captured" run-id))
       (locking (run-write-lock run-id)
         (artifact/publish-value!
          artifacts (:value validated)
          (fn [ref]
            (when-not (= (:ref manifest) ref)
-             (throw (ex-info "Published conversation identity disagrees" {:type ::invalid-savepoint})))
-           (let [report (try
-                          (dh/transact conn [[:db.fn/call record-run-savepoint-tx
-                                              (:chat/id ent) room-id run-id origin expected data ref]])
-                          (catch Throwable error
-                            (loop [cause error seen #{}]
-                              (when (and cause (not (contains? seen cause)))
-                                (when (instance? InterruptedException cause)
-                                  (.interrupt (Thread/currentThread)))
-                                (recur (ex-cause cause) (conj seen cause))))
-                            (throw (ex-info "Run checkpoint submission was not acknowledged"
-                                            {:type ::savepoint-unacknowledged :run/id run-id}
-                                            error))))
+             (refuse-checkpoint! "Published conversation identity disagrees" run-id))
+           (let [report (transact-checkpoint!
+                         conn [[:db.fn/call record-run-checkpoint-tx
+                                (:chat/id ent) room-id run-id expected-id encoded ref]]
+                         run-id ::checkpoint-unacknowledged)
                  before (:db-before report)
                  after (:db-after report)
                  prior (when before (checkpoint-entity before (:chat/id ent) run-id))
@@ -1452,33 +1569,74 @@
              ;; Only ORIGINAL immutable report facts acknowledge publication.
              ;; Missing/lost reports never use @conn to fabricate this ACK.
              (when-not (and before after prior stored
-                            (= expected (:run/savepoint prior))
+                            (= expected-id (:checkpoint/id (held-record prior)))
                             (= :running (:run/status prior))
-                            (= (:world origin) (:run/world prior))
-                            (= (:chat origin) (:run/chat-id prior))
-                            (= (pr-str data) (:run/savepoint stored))
+                            (= encoded (:run/checkpoint stored))
                             (= ref (:run/conversation-ref stored)))
                (throw (ex-info "Run checkpoint publication was not acknowledged"
-                               {:type ::savepoint-unacknowledged :run/id run-id})))
-             (select-keys stored [:run/savepoint :run/conversation-ref])))))))
+                               {:type ::checkpoint-unacknowledged :run/id run-id})))
+             (select-keys stored [:run/checkpoint :run/conversation-ref])))))))
 
-  (-load-run-conversation [_ room-id run-id expected]
+  (-load-run-checkpoint [_ room-id run-id]
     (let [db @conn
           chat-id (dh/q '[:find ?id . :in $ ?slug
                           :where [?c :room/slug ?slug] [?c :chat/id ?id]]
                         db (store/room-id->slug room-id))
-          stored (when chat-id (checkpoint-entity db chat-id run-id))
-          data (some-> (:run/savepoint stored) edn/read-string)
-          manifest (get-in data [:savepoint/payload :conversation])]
-      (when-not (and stored (= expected (:run/savepoint stored))
-                     (= (:savepoint/id data)
-                        (content-hash/content-hash (dissoc data :savepoint/id :savepoint/address)))
-                     (= run-id (get-in data [:savepoint/payload :run]))
-                     (= (:run/room stored) (get-in data [:savepoint/payload :control-room]))
-                     (= (:run/conversation-ref stored) (:ref manifest)))
-        (throw (ex-info "No matching retained conversation checkpoint"
-                        {:type ::invalid-savepoint :run/id run-id})))
-      {:data data :messages (conversation/restore artifacts manifest)}))
+          stored (when chat-id (checkpoint-entity db chat-id run-id))]
+      (when (:run/checkpoint stored)
+        (let [invalid! #(throw (ex-info % {:type ::checkpoint/invalid-checkpoint :run/id run-id}))
+              record (try (checkpoint/validate! (checkpoint/decode (:run/checkpoint stored)))
+                          (catch Throwable _ (invalid! "The held checkpoint is invalid")))
+              manifest (:checkpoint/conversation record)
+              producer (:checkpoint/run record)]
+          (when-not (and (= (:run/room stored) (:checkpoint/control-room record))
+                         (= (:run/conversation-ref stored) (:ref manifest)))
+            (invalid! "The held checkpoint is not this Room's or not its conversation's"))
+          ;; producer versus holder: the holder produced it, or a resume claim
+          ;; moved it here along :run/resumes, in this one db value
+          (when-not (or (= run-id producer) (run-chain-reaches? db chat-id stored producer))
+            (invalid! "The held checkpoint's producer is not the holder or its resume ancestor"))
+          {:record record :messages (conversation/restore artifacts manifest)}))))
+
+  (-admit-resumed-run! [_ room-id run predecessor-id checkpoint-id]
+    (let [ent (room-by-slug conn (store/room-id->slug room-id))
+          run (store/validate-run! run)
+          run-id (:run/id run)]
+      (when-not ent
+        (refuse-checkpoint! "The Room has no durable conversation" run-id))
+      (let [report (transact-checkpoint!
+                    conn [[:db.fn/call admit-resumed-run-tx (:chat/id ent) run predecessor-id checkpoint-id
+                           (java.util.Date.)]]
+                    run-id ::claim-unacknowledged)
+            after (:db-after report)
+            stored (when after (checkpoint-entity after (:chat/id ent) run-id))
+            pred (when after (checkpoint-entity after (:chat/id ent) predecessor-id))]
+        (when-not (and stored pred
+                       (= checkpoint-id (:checkpoint/id (held-record stored)))
+                       (= run-id (:run/resumed-by pred))
+                       (nil? (:run/checkpoint pred)))
+          (throw (ex-info "A resume claim was not acknowledged"
+                          {:type ::claim-unacknowledged :run/id run-id})))
+        (-> stored (dissoc :db/id) entity->run))))
+
+  (-release-run-checkpoint! [_ room-id run-id checkpoint-id]
+    (let [ent (room-by-slug conn (store/room-id->slug room-id))]
+      (when-not ent
+        (refuse-checkpoint! "The Room has no durable conversation" run-id))
+      (let [report (transact-checkpoint!
+                    conn [[:db.fn/call release-run-checkpoint-tx (:chat/id ent) run-id checkpoint-id
+                           (java.util.Date.)]]
+                    run-id ::release-unacknowledged)
+            before (:db-before report)
+            after (:db-after report)
+            prior (when before (checkpoint-entity before (:chat/id ent) run-id))
+            stored (when after (checkpoint-entity after (:chat/id ent) run-id))]
+        (when-not (and prior stored
+                       (= checkpoint-id (:checkpoint/id (held-record prior)))
+                       (nil? (:run/checkpoint stored)))
+          (throw (ex-info "A checkpoint release was not acknowledged"
+                          {:type ::release-unacknowledged :run/id run-id})))
+        true)))
 
   store/PMessageBatchStore
   (-store-messages! [_ room-id msgs]

@@ -199,7 +199,7 @@
 (def ^:private delegated
   "Every store protocol DatahikeStore implements: the wrapper delegates them, so a caller that
   also needs the Room side of the store (`allocate-run!` loads the Run) is unaffected."
-  '[store/PRoomStore store/PRunSavepointStore store/PMessageBatchStore store/PResourceReadView
+  '[store/PRoomStore store/PRunCheckpointStore store/PMessageBatchStore store/PResourceReadView
     store/PAttentionStore store/PAttemptStore store/PBoundedAttemptStore store/PReviewStore
     store/PFactFeed store/PScorecardStore store/PBoundedScorecardStore])
 
