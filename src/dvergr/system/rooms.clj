@@ -22,6 +22,7 @@
    caching — yggdrasil owns resolution."
   (:require [datahike.api :as d]
             [clojure.java.io :as io]
+            [dvergr.agent.checkpoint :as checkpoint]
             [dvergr.system.db :as sdb]
             [dvergr.system.room-preparation :as preparation]
             [dvergr.system.room-intent :as room-intent]
@@ -1088,9 +1089,10 @@
 (defn gc-orphan-fork-branches!
   "Boot-time GC for abandoned virtual Geschichte workspace branches. Room forks
   are in-memory and do not survive restart, so every non-canonical Datahike
-  workspace branch is orphaned after hydration. Each room's repositories are
-  resolved in the room's own world; a room without one (not hydrated) is
-  skipped."
+  workspace branch of a repository database is orphaned after hydration, except
+  a Run checkpoint's pin (`dvergr.agent.checkpoint/pin-branch?`), which keeps a
+  checkpoint's workspace for its resume. Each room's repositories are resolved
+  in the room's own world; a room without one (not hydrated) is skipped."
   []
   (reduce
    (fn [n {:room/keys [id]}]
@@ -1100,7 +1102,7 @@
            (fn [m {:keys [path]}]
              (if-let [system (systems/system w (repo-system-name path))]
                (let [conn (geschichte/gy-connection system)
-                     branches (gworkspace/list conn)]
+                     branches (remove checkpoint/pin-branch? (gworkspace/list conn))]
                  (doseq [branch branches]
                    (try (gworkspace/remove! conn branch)
                         (catch Throwable _ nil)))

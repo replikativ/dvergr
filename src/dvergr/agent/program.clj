@@ -22,6 +22,7 @@
             [dvergr.agent.roster :as roster]
             [dvergr.agent.sci-program :as sci-program]
             [dvergr.agent.authority :as delegation]
+            [dvergr.agent.checkpoint :as checkpoint]
             [dvergr.agent.invocations :as invocations]
             [dvergr.sandbox.extensions :as extensions]
             [dvergr.agent.prompt :as prompt]
@@ -879,9 +880,24 @@
                                   :agent/id (:agent/id agent)
                                   :max-model-steps max-model-steps})))
 
-             ;; the gap after this step is where a turn savepoint goes (port
-             ;; step 7)
-             :else (recur (inc model-step)))))))))
+             ;; the gap after this step: a checkpoint to resume the Run from
+             ;; (port step 7). A failed write costs resumability, not progress
+             :else
+             (do
+               (try
+                 (host/blocking
+                  (checkpoint/write!
+                   {:control-room control-room :work-world (:ctx work-room) :run-id run-id
+                    :step model-step :agent (dissoc agent ::protocol ::resume ::limits) :task task
+                    :messages (chat-context/get-messages chat-ctx) :tools tool-map
+                    :family-quiescent? #(run/family-quiescent? run-id)}))
+                 (catch Throwable t
+                   (rethrow-cancelled t)
+                   (tel/log! {:level :warn :id ::checkpoint/checkpoint-not-written
+                              :data {:run/id run-id :model-step model-step
+                                     :type (:type (ex-data t)) :error (ex-message t)}}
+                             "A Run checkpoint was not written; the Run goes on")))
+               (recur (inc model-step))))))))))
 
 (defn- execute-protocol-program
   "Run an environment protocol as this Run's program: a task (a child of the

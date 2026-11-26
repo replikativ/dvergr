@@ -11,10 +11,29 @@
    (the producer contract the store's loader checks).
 
    The record is plain EDN on the row (`:run/checkpoint`); its conversation
-   bytes are the GC-tracked artifact under `:run/conversation-ref`."
+   bytes are the GC-tracked artifact under `:run/conversation-ref`.
+
+   `write!` is the turn gap's host work: pins first (a durable branch at each
+   writable base's commit, `pin!`), then the guarded record transaction, then
+   the superseded record's pins are deleted. A failed write costs
+   resumability, never progress."
   (:require [clojure.edn :as edn]
+            [clojure.java.shell :as shell]
+            [clojure.string :as str]
+            [datahike.api :as dh]
+            [datahike.versioning :as dv]
             [dvergr.agent.conversation-capture :as capture]
+            [dvergr.room.store :as store]
+            [dvergr.substrate.geschichte :as gs]
+            [dvergr.substrate.systems :as systems]
+            [dvergr.system.db :as sdb]
+            [dvergr.system.forks :as forks]
+            [geschichte.query :as gquery]
+            [geschichte.workspace :as gworkspace]
             [hasch.core :as hasch]
+            [org.replikativ.spindel.v2.yggdrasil :as vygg]
+            [taoensso.telemere :as tel]
+            [yggdrasil.adapters.git :as git-adapter]
             [yggdrasil.protocols :as yp]))
 
 (def version 1)
@@ -109,3 +128,300 @@
   "The checkpoint record durable `run` holds, or nil."
   [run]
   (decode (:run/checkpoint run)))
+
+;; ---------------------------------------------------------------------------
+;; Exact bases (§2.3)
+
+(defn- git
+  "Run git in `dir`: `{:exit :out :err}`."
+  [dir & args]
+  (apply shell/sh "git" "-C" (str dir) args))
+
+(defn git-clean?
+  "Whether the Git worktree `dir` is clean as §2.3 states it, all three:
+   porcelain (untracked files listed one by one, submodules never ignored,
+   also where `submodule.<n>.ignore=all` is configured) is empty; no index
+   entry is marked assume-unchanged (a lowercase `ls-files -v` tag, e.g. `h`)
+   or skip-worktree (`S`), whose edits porcelain does not report; and no
+   submodule is off its gitlink (`+`), uninitialized (`-`) or in conflict
+   (`U`). Ignored files are outside the contract. A failing git command is
+   not clean."
+  [dir]
+  (let [status (git dir "status" "--porcelain=v1" "--untracked-files=all" "--ignore-submodules=none")
+        files (git dir "ls-files" "-v")
+        subs (git dir "submodule" "status")]
+    (and (every? (comp zero? :exit) [status files subs])
+         (str/blank? (:out status))
+         (not-any? (fn [line]
+                     (let [tag (first line)]
+                       (or (= \S tag) (Character/isLowerCase (char tag)))))
+                   (remove str/blank? (str/split-lines (:out files))))
+         (not-any? #(contains? #{\+ \- \U} (first %))
+                   (remove str/blank? (str/split-lines (:out subs)))))))
+
+(defn- git-worktree
+  "The worktree of Git system handle `h` (its current branch's)."
+  [h]
+  (#'git-adapter/current-wt (:repo-path h) (:worktrees-dir h) (:current-branch h)))
+
+(defn- commit-graph?
+  "Whether the Datahike store of handle `h` keeps its commit graph (a commit
+   loads by id: what a pin and a historical overlay need). Default true."
+  [h]
+  (not (false? (get-in @(:conn h) [:config :commit-graph?]))))
+
+(defn geschichte-origin
+  "The checkpoint origin of Geschichte handle `h`: the physical Datahike
+   commit of its repository database, which holds the worktree and the index
+   (uncommitted files included), and the repository's identity."
+  [h]
+  (let [conn (gs/gy-connection h)]
+    {:version 1 :kind :datahike :commit (dh/commit-id @conn)
+     :source {:store (get-in @conn [:config :store :id])
+              :repository (:geschichte.repo/id (gquery/repository @conn))}}))
+
+(defn- branched-base
+  "`{:base b}` of system handle `h`, which the Run world branched, or
+   `{:inexact reason}`."
+  [h]
+  (case (yp/system-type h)
+    :datahike (if (commit-graph? h)
+                {:base {:snapshot (str (yp/snapshot-id h))}}
+                {:inexact :commit-graph-disabled})
+    ;; never the logical commit `snapshot-id` names: it leaves out the
+    ;; worktree and the index
+    :geschichte (let [origin (try (geschichte-origin h) (catch Throwable _ nil))]
+                  (if (yp/checkpoint-origin? origin)
+                    {:base {:checkpoint origin}}
+                    {:inexact :no-origin}))
+    :git (let [head (yp/snapshot-id h)]
+           (if (and (string? head) (seq head) (git-clean? (git-worktree h)))
+             {:base {:snapshot head}}
+             {:inexact :git-unclean}))
+    {:inexact :unsupported-system}))
+
+(defn exact-bases
+  "The bases of Run work world `w` at a turn gap, as host work:
+   `{:bases {sid base}}`, plus `:inexact {sid reason}` when a system has no
+   exact base now (that gap is then not checkpointed). A system the Run world
+   branched (`systems/held`) is read from its handle; one it did not branch
+   keeps the base the layer recorded at the fork (`vygg/snapshot-ids`). A
+   system registered in the Run world itself has no base (its parent does
+   not hold it) and is left out. `durable` (sid → the durable Room's handle,
+   or nil) checks a Datahike system's commit graph where the Run world holds
+   no handle."
+  [w durable]
+  (let [parent (systems/parent-world w)
+        held (systems/held w)]
+    (reduce-kv
+     (fn [acc sid token]
+       (cond
+         (and parent (not (systems/has? parent sid))) acc
+         (contains? held sid)
+         (let [{:keys [base inexact]} (branched-base (get held sid))]
+           (if base (assoc-in acc [:bases sid] base) (assoc-in acc [:inexact sid] inexact)))
+         (nil? token) (assoc-in acc [:inexact sid] :no-base)
+         :else
+         (let [h (durable sid)]
+           (if (and h (= :datahike (yp/system-type h)) (not (commit-graph? h)))
+             (assoc-in acc [:inexact sid] :commit-graph-disabled)
+             (assoc-in acc [:bases sid] (if (map? token) {:checkpoint token} {:snapshot (str token)}))))))
+     {:bases {}}
+     (vygg/snapshot-ids w))))
+
+;; ---------------------------------------------------------------------------
+;; Pins (§4.3)
+
+(def pin-prefix
+  "The name prefix of every pin branch (`dvergr.system.rooms`'s boot cleanup
+   keeps branches named so)."
+  "dvergr-checkpoint.")
+
+(defn pin-branch?
+  "Whether `branch` (a Datahike or Geschichte workspace branch key) is a pin.
+   On `name`: a Geschichte branch key is namespaced."
+  [branch]
+  (str/starts-with? (name branch) pin-prefix))
+
+(defn pin-name
+  "The pin name of `record`'s bases: control Room, producer, checkpoint id."
+  [record]
+  (str pin-prefix (name (:checkpoint/control-room record)) "."
+       (:checkpoint/run record) "." (:checkpoint/id record)))
+
+(defn git-pin-ref [pin] (str "refs/dvergr-checkpoint/" pin))
+
+(defn- error-types [t]
+  (loop [t t acc []] (if t (recur (ex-cause t) (conj acc (:type (ex-data t)))) acc)))
+
+(defn- already-exists? [t] (boolean (some #{:branch-already-exists} (error-types t))))
+
+(defn- branch-head
+  "The commit Datahike branch `branch` of `store` names, or nil."
+  [store branch]
+  (some-> (dv/branch-as-db store branch) dh/commit-id))
+
+(defn- conflict! [pin head wanted]
+  (throw (ex-info "A pin of that name names another commit"
+                  {:type ::pin-conflict :pin pin :head head :wanted wanted})))
+
+(defn- pin-datahike! [h pin s]
+  (let [branch (keyword pin)
+        commit (or (parse-uuid s)
+                   (throw (ex-info "A Datahike base names no commit uuid" {:type ::unpinnable :base s})))]
+    (try (yp/branch! h branch commit) :created
+         (catch Throwable t
+           (if (already-exists? t)
+             (let [head (branch-head (:store @(:conn h)) branch)]
+               (if (= head commit) :confirmed (conflict! pin head commit)))
+             (throw t))))))
+
+(defn- pin-geschichte! [h pin origin]
+  (let [conn (gs/gy-connection h)
+        db (gworkspace/resolve-checkpoint conn origin)]
+    (try (gworkspace/fork-at-checkpoint! conn pin origin db) :created
+         (catch Throwable t
+           (if (already-exists? t)
+             (let [head (branch-head (:store @conn) (gworkspace/branch-key pin))]
+               (if (= head (:commit origin)) :confirmed (conflict! pin head (:commit origin))))
+             (throw t))))))
+
+(defn- pin-git! [h pin commit]
+  (let [dir (:repo-path h)
+        ref (git-pin-ref pin)
+        ;; create-only: the old value is the zero object id
+        created (git dir "update-ref" ref commit (apply str (repeat (count commit) "0")))]
+    (if (zero? (:exit created))
+      :created
+      (let [head (str/trim (:out (git dir "rev-parse" "--verify" "--quiet" ref)))]
+        (cond (= head commit) :confirmed
+              (seq head) (conflict! pin head commit)
+              :else (throw (ex-info "A Git pin was not created"
+                                    {:type ::pin-failed :pin pin :error (:err created)})))))))
+
+(defn pin!
+  "Pin `base` as branch `pin` of the durable store handle `h`: Datahike, a
+   branch at the commit uuid; a Geschichte origin, a workspace branch of the
+   repository database at it; Git, the ref `refs/dvergr-checkpoint/<pin>`.
+   Idempotent by comparing heads: an existing pin at the wanted commit is
+   `:confirmed`, at another one `::pin-conflict` (the pin unchanged); else
+   `:created`. A Geschichte logical commit (`{:snapshot}` of a workspace the
+   Run world did not branch) is repository data, kept with the repository:
+   `:unpinned`."
+  [h base pin]
+  (case [(yp/system-type h) (if (contains? base :checkpoint) :checkpoint :snapshot)]
+    [:datahike :snapshot] (pin-datahike! h pin (:snapshot base))
+    [:geschichte :checkpoint] (pin-geschichte! h pin (:checkpoint base))
+    [:geschichte :snapshot] :unpinned
+    [:git :snapshot] (pin-git! h pin (:snapshot base))
+    (throw (ex-info "No pin for this system and base" {:type ::unpinnable :pin pin
+                                                       :system-type (yp/system-type h)}))))
+
+(defn unpin!
+  "Delete pin `pin` of `base` from the durable store handle `h`, if it is
+   there. Returns whether one was deleted."
+  [h base pin]
+  (case [(yp/system-type h) (if (contains? base :checkpoint) :checkpoint :snapshot)]
+    [:datahike :snapshot] (let [branch (keyword pin)]
+                            (when (contains? (set (yp/branches h)) branch)
+                              (yp/delete-branch! h branch)
+                              true))
+    [:geschichte :checkpoint] (let [conn (gs/gy-connection h)]
+                                (when (contains? (set (gworkspace/list conn)) (gworkspace/branch-key pin))
+                                  (gworkspace/remove! conn pin)
+                                  true))
+    [:git :snapshot] (zero? (:exit (git (:repo-path h) "update-ref" "-d" (git-pin-ref pin))))
+    false))
+
+(defn- durable-room
+  "`{:slug s :room-id id}` of the durable Room `control-room` records in."
+  [control-room]
+  (let [slug (or (some-> control-room :meta deref :origin-slug) (:slug control-room)
+                 (store/room-id->slug (:id control-room)))]
+    {:slug slug :room-id (some-> (sdb/room-by-slug slug) :room/id)}))
+
+(defn- pin-targets
+  "`[[sid base handle] …]` of `bases` to pin: those of systems the durable
+   Room may write (`system-write-check`); a base of another Room's store is
+   recorded, not pinned. A writable system without a durable handle refuses."
+  [{:keys [slug room-id]} bases]
+  (let [writable? ((requiring-resolve 'dvergr.system.rooms/system-write-check) room-id false)]
+    (into []
+          (keep (fn [[sid base]]
+                  (when (writable? sid)
+                    (let [h (first (forks/room-system slug sid))]
+                      (when-not h
+                        (throw (ex-info "A writable base has no durable store to pin it on"
+                                        {:type ::no-durable-store :sid sid})))
+                      [sid base h]))))
+          (sort-by key bases))))
+
+(defn pin-bases!
+  "Pin every writable base of `record` (§2.5 row 4). Returns `{sid result}`."
+  [durable record]
+  (let [pin (pin-name record)]
+    (into {} (map (fn [[sid base h]] [sid (pin! h base pin)]))
+          (pin-targets durable (:checkpoint/bases record)))))
+
+(defn unpin-bases!
+  "Delete the pins of `record` (§2.5 row 6). A pin whose deletion fails stays
+   for the sweep. Returns `{sid deleted?}`."
+  [durable record]
+  (let [pin (pin-name record)]
+    (into {}
+          (map (fn [[sid base h]]
+                 [sid (try (boolean (unpin! h base pin))
+                           (catch Throwable t
+                             (tel/log! {:level :warn :id ::pin-not-deleted
+                                        :data {:pin pin :sid sid :error (ex-message t)}}
+                                       "A superseded checkpoint pin was not deleted; the sweep removes it")
+                             false))]))
+          (try (pin-targets durable (:checkpoint/bases record))
+               (catch Throwable t
+                 (tel/log! {:level :warn :id ::pin-not-deleted
+                            :data {:pin pin :error (ex-message t)}}
+                           "Superseded checkpoint pins were not deleted; the sweep removes them")
+                 [])))))
+
+;; ---------------------------------------------------------------------------
+;; The write at a turn gap (§2.5)
+
+(defn write!
+  "Checkpoint the gap after model step `step` of running LLM Run `run-id`, as
+   host work of its task (§2.5): unless its family holds a child
+   (`family-quiescent?`, a thunk), capture the conversation (`messages`,
+   `tools`), read the exact bases of its work world `work-world` (an inexact
+   system skips the gap), build the record, read the row's current one, pin
+   every writable base, write the record over the current one (the store's
+   guarded transaction), and after its committed acknowledgement delete the
+   superseded record's pins. Returns `{:status :written :record r}` or
+   `{:status :skipped :reason k}`; throws when a pin or the write fails (the
+   caller logs it: the Run goes on)."
+  [{:keys [control-room work-world run-id step agent task messages tools family-quiescent?]}]
+  (let [room-store (:store control-room)]
+    (cond
+      (not (satisfies? store/PRunCheckpointStore room-store))
+      {:status :skipped :reason :unsupported-store}
+
+      (not (family-quiescent?))
+      {:status :skipped :reason :family-holds-a-child}
+
+      :else
+      (let [prepared (capture/prepare messages tools)
+            durable (delay (durable-room control-room))
+            durable-handle (fn [sid] (first (forks/room-system (:slug @durable) sid)))
+            {:keys [bases inexact]} (exact-bases work-world durable-handle)]
+        (if (seq inexact)
+          {:status :skipped :reason :inexact :systems inexact}
+          (let [record (make-record {:run run-id :control-room (:id control-room) :step step
+                                     :agent agent :task task
+                                     :conversation (capture/manifest prepared) :bases bases})
+                room-id (store/conversation-id control-room)
+                current (run-record (store/-load-run room-store room-id run-id))]
+            (when (seq bases) (pin-bases! @durable record))
+            (store/-record-run-checkpoint! room-store room-id run-id (:checkpoint/id current)
+                                           record prepared)
+            ;; committed: the superseded record was on this row only
+            (when (and current (seq (:checkpoint/bases current)))
+              (unpin-bases! @durable current))
+            {:status :written :record record}))))))

@@ -296,6 +296,17 @@
     (change-family! parent owner family/seal))
   nil)
 
+(defn family-quiescent?
+  "Whether live Run `run-id`'s family holds no child admission (no lease:
+   none reserved, preparing, admitted and not returned, or releasing), read
+   under the lifecycle lock. A turn gap is checkpointed only then (step 7,
+   §2.3): a checkpoint never names a conversation that mentions a hired child
+   whose merge its bases lack. False for a Run not live here."
+  [run-id]
+  (locking lifecycle-lock
+    (let [f (get-in @active [run-id :family])]
+      (boolean (and (family/valid? f) (empty? (:leases f)))))))
+
 (defn- family-guard! [entry]
   (when-not (family/quiescent? (:family entry))
     (throw (ex-info "Run still owns child admissions or executions"
