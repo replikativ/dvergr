@@ -19,12 +19,12 @@
             [dvergr.agent.world :as world]
             [dvergr.chat.agent :as chat-agent]
             [dvergr.chat.context :as chat-context]
+            [dvergr.discourse :as discourse]
             [dvergr.model.providers :as providers]
             [dvergr.ops :as ops]
             [dvergr.orchestration.daemon :as daemon]
             [dvergr.principal :as principal]
             [dvergr.resource :as resource]
-            [dvergr.rooms.forks :as rforks]
             [dvergr.substrate.geschichte :as gs]
             [dvergr.substrate.paths :as paths]
             [dvergr.substrate.systems :as systems]
@@ -200,7 +200,9 @@
         [ok lost-kb lost-repo] (repeatedly 3 #(stopped-run! r :discard (fn [w] (step-0-writes! r w))))
         _ (unpin! r lost-kb (:kb r))
         _ (unpin! r lost-repo (:repo r))
-        _ (with-zero-grace #(rooms/gc-stores!))
+        report (with-zero-grace #(rooms/gc-stores!))
+        _ (is (not-any? #(contains? % :error) (vals (get-in report [:systems (:rid r)])))
+              (pr-str (get-in report [:systems (:rid r)])))
         calls (atom {})
         counting (fn [k f] (fn [& args] (swap! calls update k (fnil inc 0)) (apply f args)))]
     (testing "with the pins removed by hand and GC run: refused by the preflight, before the claim"
@@ -290,11 +292,33 @@
       (let [t (stopped-run! r :automatic (fn [w]
                                            (dh/transact (kb-conn r w) [[:db/retractEntity [:ck/key "gone-2"]]])
                                            (write-kb! r w "t2-added" 1)))
-            [_ result] (with-redefs [rforks/merge-base (constantly nil)]
+            [_ result] (with-redefs [systems/merge-base (constantly nil)]
                          (resume! r t (fn [_ _ c opts] (write-kb! r (work-world opts) "s2-added" 2)
                                         (say c "done") :complete)))]
         (is (= :completed (:run/status result)))
-        (is (= [:review ::rforks/merge-base-lost]
+        (is (= [:review ::systems/merge-base-lost]
                [(:run/settlement-status result) (:run/settlement-reason result)]))
         (is (= [7 nil nil] (mapv #(kb-value r pw %) ["gone-2" "t2-added" "s2-added"]))
             "nothing reached the parent")))))
+
+(deftest every-ctx-merge-refuses-a-lost-merge-base
+  ;; client and sandbox merges call `merge-room` with no options; the
+  ;; reconciler forces past conflicts: the check is the layer precheck's,
+  ;; for all of them
+  (let [r (room! "resume-every-merge")
+        parent (:room r)
+        pw (:ctx parent)
+        fork! #(binding [v2/*world* pw] (discourse/fork-room parent {:isolation :ctx}))]
+    ;; the schema in the parent: a store's merge carries datoms, not schema
+    (write-kb! r pw "parent" 0)
+    (doseq [[label opts] [["a merge without options" {}] ["a forced merge" {:force? true}]]]
+      (testing label
+        (let [fork (fork!)]
+          (write-kb! r (:ctx fork) label 1)
+          (is (= ::systems/merge-base-lost
+                 (with-redefs [systems/merge-base (constantly nil)]
+                   (error-type #(discourse/merge-room parent fork opts)))))
+          (is (nil? (kb-value r pw label)) "nothing reached the parent")
+          (is (= :open (discourse/fork-status fork)) "the fork stays open")
+          (discourse/merge-room parent fork opts)
+          (is (= 1 (kb-value r pw label)) "with its merge base, it merges"))))))

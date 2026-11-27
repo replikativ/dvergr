@@ -2671,6 +2671,9 @@
                 ;; pinned review state), then the grants of the durable room
                 ;; the fork descends from against the fork's changes
                 :precheck (fn [_]
+                            ;; first, read-only: every branched Datahike store
+                            ;; still has its merge base (D-7m M1)
+                            (systems/assert-merge-bases! (:ctx parent) (:ctx fork))
                             (when precheck (precheck))
                             (srooms/assert-merge-permitted! origin-slug f))
                 ;; F8: rechecked at the substrate frontier, before each
@@ -2712,9 +2715,10 @@
    A `:ctx` fork settles through its layer record (F5): the fork is
    stopped without releasing it (admission fenced, its runtime owner, host
    operations and admitted Runs cancelled and joined), the precheck runs on
-   the stopped fork (`:precheck`, a thunk: e.g. the workspace commit and a
-   pinned review state; then the grants of the durable room it descends
-   from), each branched or child-only store merges in plan order (repo,
+   the stopped fork (first every branched Datahike store's merge base,
+   `systems/assert-merge-bases!`, also for a forced merge; then `:precheck`,
+   a thunk: e.g. the workspace commit and a pinned review state; then the
+   grants of the durable room it descends from), each branched or child-only store merges in plan order (repo,
    book, datahike stores) after its guard (`:guard`, `(fn [sid meta])`,
    then the current grants: F8's recheck at the substrate frontier), and
    the fork's world is closed. A refusal before any store changed restarts

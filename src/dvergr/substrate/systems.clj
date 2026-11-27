@@ -235,6 +235,37 @@
                    [sid (system w sid)])))
          (metas w))))
 
+(defn merge-base
+  "The merge base of Datahike system handle `h`'s branch `branch` and
+   `parent-ref` (the parent's branch, or the commit it is at): their common
+   ancestor through the commit graph, or nil."
+  [h branch parent-ref]
+  (yp/common-ancestor h branch parent-ref))
+
+(defn assert-merge-bases!
+  "Refuse the merge of fork world `fork-w` into its parent world `parent-w`
+   (`::merge-base-lost`, nothing written) when a Datahike store the fork
+   branched has no merge base with the parent's: the store's merge would add
+   the fork's datoms without a base and lose its retractions without a
+   signal (port step 7, D-7m M1; a history cut removes the common ancestor).
+   Read-only, host work on the stopped fork. Every `:ctx` merge runs it first
+   in its layer precheck (`dvergr.discourse/merge-room`), forced ones too:
+   Run worlds, review merges, the reconciler, client and sandbox merges.
+   Clamping a cut to the oldest ancestor an open fork or a held checkpoint
+   needs (M2) belongs to the change that allows room-history cuts."
+  [parent-w fork-w]
+  (let [parent-held (held parent-w)
+        parent-bases (delay (ygg/snapshot-ids parent-w))]
+    (doseq [[sid h] (sort-by (comp str key) (held fork-w))
+            :when (and (= :datahike (yp/system-type h)) (has? parent-w sid))]
+      (let [parent-ref (if-let [ph (get parent-held sid)]
+                         (yp/current-branch ph)
+                         (get @parent-bases sid))]
+        (when-not (merge-base h (yp/current-branch h) parent-ref)
+          (throw (ex-info (str "A store the fork branched has no merge base with its parent's (" sid
+                               "): its history was cut; the merge is refused")
+                          {:type ::merge-base-lost :sid sid})))))))
+
 (defn abandon!
   "Seam (port step 5c-2, daemon stop F11) for the layer operation
    `org.replikativ.spindel.v2.yggdrasil/abandon!`: the fork's settlement

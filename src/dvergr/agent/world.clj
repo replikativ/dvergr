@@ -10,6 +10,7 @@
   (:require [dvergr.discourse :as d]
             [dvergr.resource :as resource]
             [dvergr.rooms.forks :as forks]
+            [dvergr.substrate.systems :as systems]
             [kontor.resource :as kontor]
             [org.replikativ.spindel.v2.core :as v2]
             [taoensso.telemere :as tel]))
@@ -126,7 +127,7 @@
    stay `:open`: their runtime ends (the world is closed), unsettled and
    reviewable. An automatic merge failure is retained for review only if
    authority is still open (a merge whose Datahike merge base is lost with
-   reason `:dvergr.rooms.forks/merge-base-lost`). Partial mutation is retained as
+   reason `:dvergr.substrate.systems/merge-base-lost`). Partial mutation is retained as
    `:recovery-required`, never advertised as ordinary review."
   [world execution-status]
   (cond
@@ -164,8 +165,8 @@
                  (:in-progress? (ex-data t))
                  (not= :incomplete (d/fork-status (:work world))))
           {:status :review :reason :settlement-in-progress}
-          (let [failure (settlement-failure world (if (= ::forks/merge-base-lost (:type (ex-data t)))
-                                                    ::forks/merge-base-lost
+          (let [failure (settlement-failure world (if (= ::systems/merge-base-lost (:type (ex-data t)))
+                                                    ::systems/merge-base-lost
                                                     :automatic-merge-failed)
                                             t)]
             (when (= :review (:status failure)) (close-unsettled! world))
