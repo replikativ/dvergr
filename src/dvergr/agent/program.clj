@@ -1412,14 +1412,20 @@
 (defn- run-task-body
   "The Run's task: the pipeline, raced against the Run's deadline inside this
    task (K5): on timeout the pipeline is the loser, cancelled and joined with
-   this task. Records the outcome in `outcome`; a cancelled Run records none."
+   this task; a deadline already expired starts no pipeline. Records the
+   outcome in `outcome`; a cancelled Run records none."
   [{:keys [rc agent outcome phase prepare-world!] :as ctx}]
   (v2/task
-   (let [work (run-pipeline ctx)
-         deadline (run-deadline rc agent)
-         r (if deadline
-             (v2/await-any [work (v2/task (v2/sleep (remaining-ms deadline)) ::deadline)])
-             (v2/await work))]
+   (let [deadline (run-deadline rc agent)
+         ;; a deadline that expired before the Run's task started (a late
+         ;; admission: the deadline covers admission too) leaves no time for
+         ;; any work; started anyway, the pipeline would race a zero-length
+         ;; timer, and a short program could do its candidate work first
+         r (cond
+             (and deadline (<= (- deadline (System/nanoTime)) 0)) ::deadline
+             deadline (v2/await-any [(run-pipeline ctx)
+                                     (v2/task (v2/sleep (remaining-ms deadline)) ::deadline)])
+             :else (v2/await (run-pipeline ctx)))]
      (record-outcome!
       outcome
       (cond

@@ -954,6 +954,11 @@
         env (definition :test/admission-deadline
               {:limits {:timeout-ms 250}})]
     (try
+      ;; The late Run's deadline has expired when it starts; its timer is
+      ;; made to fire 200 ms late, so a pipeline started anyway (the echo
+      ;; program replies at once) would do its candidate work first.
+      (with-redefs [program/remaining-ms (let [remaining-ms @#'program/remaining-ms]
+                                           (fn [deadline] (+ 200 (remaining-ms deadline))))]
       (binding [v2/*world* (:ctx room)]
         (let [attempt (evaluation/evaluate room team :candidate env exact-evaluator)
               result (future (try (v2/value attempt) (catch Throwable t t)))
@@ -972,7 +977,7 @@
               "the late Run ends by the same deadline")
           (is (empty? (episode/attempts room)))
           (is (empty? (filter #(= :candidate (:from %)) (d/messages room)))
-              "a late admitted Run never performs candidate work")))
+              "a late admitted Run never performs candidate work"))))
       (finally
         (deliver release true)
         (d/close-room! room)))))
