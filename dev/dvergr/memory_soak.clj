@@ -291,18 +291,20 @@
           {}
           (range rooms)))
 
-(defn- uniform? [samples path]
-  (apply = (map #(get-in % path) samples)))
-
 (defn- gates [samples verify-rows?]
   (let [initial (first samples)
         heap (m/heap-gate samples)
-        exact-paths (into (mapv vector [:rooms :open-worlds :open-room-stores :live-runs
-                                       :datahike-connections :datahike-references])
+        must-close (mapv vector [:rooms :open-worlds :open-room-stores :live-runs])
+        other-paths (into [[:datahike-connections] [:datahike-references]]
                           (map (fn [k] [:host-tables k]) (keys (:host-tables initial))))
-        changed (into {} (keep (fn [path]
-                                (when-not (uniform? samples path)
-                                  [path (mapv #(get-in % path) samples)]))) exact-paths)
+        expected (merge (zipmap must-close (repeat 0))
+                        (into {} (map (fn [path] [path (get-in initial path)])) other-paths))
+        changed (into {}
+                      (keep (fn [[path expected]]
+                              (let [series (mapv #(get-in % path) samples)]
+                                (when-not (every? #{expected} series)
+                                  [path {:expected expected :series series}]))))
+                      expected)
         noise-paths [[:threads :platform] [:threads :virtual-estimate] [:threads :fd-count] [:files :scratch-files]]
         sustained (into {}
                         (keep (fn [path]
