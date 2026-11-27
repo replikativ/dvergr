@@ -38,8 +38,8 @@
 
 ;; world -> #{sid}: what dvergr unregistered from the world once it was
 ;; complete and the layer still lists, which the layer can no longer be told
-;; (weakly held; guarded by itself; a sid leaves once the layer no longer
-;; lists it, the world once none is left: `masked`)
+;; (weakly held; guarded by itself, the layer read included; a sid leaves once
+;; the layer no longer lists it, the world once none is left: `prune!`)
 (defonce ^:private ^Map unregistered (WeakHashMap.))
 
 ;; world -> its state as it was when its runtime closed (weakly held)
@@ -54,24 +54,36 @@
     (or (.get records w)
         (let [a (atom {})] (.put records w a) a))))
 
-(defn- masked
-  "The sids dvergr unregistered from complete world `w` that `layer` (the
-   layer's systems of `w`) still lists. Forgets the others: the layer of a
-   complete world only drops systems."
+(defn- prune!
+  "Under the `unregistered` lock: the sids dvergr unregistered from complete
+   world `w` that `layer` (the layer's systems of `w`, read under the same
+   lock) still lists, forgetting the others: the layer of a complete world
+   only drops systems."
   [w layer]
+  (when-let [sids (.get unregistered w)]
+    (let [sids (into #{} (filter #(contains? layer %)) sids)]
+      (if (empty? sids) (.remove unregistered w) (.put unregistered w sids))
+      sids)))
+
+(defn- unmasked
+  "The layer's systems of complete world `w` less what dvergr unregistered
+   there. The layer is read and the mask applied in one critical section: a
+   mask is only forgotten once the layer no longer lists its sid, so no
+   reader holds a layer view older than the mask's removal."
+  [w]
   (locking unregistered
-    (when-let [sids (.get unregistered w)]
-      (let [sids (into #{} (filter #(contains? layer %)) sids)]
-        (if (empty? sids) (.remove unregistered w) (.put unregistered w sids))
-        (not-empty sids)))))
+    (let [layer (ygg/systems w)]
+      (apply dissoc layer (prune! w layer)))))
 
 (defn- mask!
-  "Remember that `sid` was unregistered from complete world `w`, when `layer`
-   (the layer's systems of `w`) still lists it and it was not unregistered
-   before. True when it was remembered now."
-  [w sid layer]
+  "Remember that `sid` was unregistered from complete world `w`, when the
+   layer still lists it and it was not unregistered before (one critical
+   section with the layer read, as `unmasked`). True when it was remembered
+   now."
+  [w sid]
   (locking unregistered
-    (let [sids (or (masked w layer) #{})]
+    (let [layer (ygg/systems w)
+          sids (or (prune! w layer) #{})]
       (when (and (contains? layer sid) (not (contains? sids sid)))
         (.put unregistered w (conj sids sid))
         true))))
@@ -118,7 +130,7 @@
   [w sid]
   (require-world! w "unregister!")
   (let [layer? (if (complete? w)
-                 (mask! w sid (ygg/systems w))
+                 (mask! w sid)
                  (ygg/unregister! w sid))
         [before _] (swap-vals! (record-of w) dissoc sid)]
     (boolean (or layer? (contains? before sid)))))
@@ -171,9 +183,7 @@
   [w]
   (require-world! w "metas")
   (if (complete? w)
-    (let [layer (ygg/systems w)]
-      (merge (apply dissoc layer (masked w layer))
-             (update-vals @(record-of w) :meta)))
+    (merge (unmasked w) (update-vals @(record-of w) :meta))
     (ygg/systems w)))
 
 (defn has?

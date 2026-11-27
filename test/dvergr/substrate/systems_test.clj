@@ -90,3 +90,65 @@
             (run! #(%) @held)))
         (is (empty? (systems/metas w)) "nor once the layer handled the completion")
         (is (nil? (get @#'systems/unregistered w)) "and nothing is remembered once the layer dropped the world")))))
+
+(defn- stale-snapshot-race
+  "Unregister a system from a complete world whose layer entry the held
+   executor keeps; then caller A reads the layer's systems and is held right
+   after that read while the layer drops the world and caller B queries it
+   (B is let through, or found waiting for A); then A goes on. Returns A's
+   result of `(a-op w sid)`."
+  [conn a-op]
+  (let [prev @@#'ygg/executor
+        held (atom [])
+        w (rctx/world)
+        sid "room-msgs-x"
+        systems ygg/systems
+        a-thread (atom nil)
+        paused (promise)
+        gate (promise)
+        a-result (promise)]
+    (ygg/set-executor! #(swap! held conj %))
+    (try
+      (systems/register! w (dh-adapter/create conn {:system-name sid}) :msgs)
+      (v2/release-world! w)
+      (is (true? (v2/await-complete w 10000 false)))
+      (is (true? (systems/unregister! w sid)))
+      (with-redefs [ygg/systems (fn [w']
+                                  (let [r (systems w')]
+                                    (when (identical? (Thread/currentThread) @a-thread)
+                                      (deliver paused true)
+                                      (deref gate 10000 nil))
+                                    r))]
+        (let [a (Thread. #(deliver a-result (a-op w sid)))]
+          (reset! a-thread a)
+          (.start a)
+          (is (= true (deref paused 10000 ::timeout)))
+          ;; the layer drops the world while A holds its snapshot
+          (ygg/set-executor! prev)
+          (run! #(%) @held)
+          (let [b (Thread. #(systems/metas w))
+                deadline (+ (System/currentTimeMillis) 10000)]
+            (.start b)
+            (loop []
+              (when-not (or (= Thread$State/TERMINATED (.getState b))
+                            (= Thread$State/BLOCKED (.getState b))
+                            (> (System/currentTimeMillis) deadline))
+                (Thread/sleep 5)
+                (recur)))
+            (deliver gate true)
+            (.join b 10000))
+          (.join a 10000)))
+      (deref a-result 10000 ::timeout)
+      (finally
+        (deliver gate true)
+        (ygg/set-executor! prev)))))
+
+(deftest a-stale-layer-snapshot-never-shows-an-unregistered-system
+  (testing "metas: what A read of the layer is masked by what was unregistered"
+    (with-store
+      (fn [conn]
+        (is (not (contains? (stale-snapshot-race conn (fn [w _] (systems/metas w))) "room-msgs-x"))))))
+  (testing "unregister!: a second unregister finds nothing registered"
+    (with-store
+      (fn [conn]
+        (is (false? (stale-snapshot-race conn systems/unregister!)))))))
