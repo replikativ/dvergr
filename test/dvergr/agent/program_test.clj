@@ -1453,9 +1453,10 @@
   (let [[room conn] (resource-test-room :program-roles)
         team (-> (roster/make-roster {:id :role-team})
                  (roster/make-agent {:id :parent :program {:kind :scripted :reply :unused}})
-                 (roster/make-agent {:id :worker :program {:kind :scripted :delay-ms 400 :reply :done}}))
+                 (roster/make-agent {:id :worker :program {:kind :scripted :reply :done}}))
         parent-runtime (promise)
         release-parent (promise)
+        release-workers (promise)
         status-key (keyword "dvergr.agent.program" "status")
         value-key (keyword "dvergr.agent.program" "value")
         execute @#'program/execute-program
@@ -1464,10 +1465,13 @@
           (if (= :parent (:agent/id agent))
             (v2/task
              (deliver parent-runtime [rc work-room])
-             (v2/sleep 100)
-             (host/blocking (deref release-parent 10000 nil))
+             (host/blocking (when-not (deref release-parent 60000 false)
+                              (throw (ex-info "Parent release timed out" {}))))
              {status-key :completed value-key :parent-done})
-            (execute control-room work-room run-id chat-id agent task trigger rc)))
+            (v2/task
+             (host/blocking (when-not (deref release-workers 60000 false)
+                              (throw (ex-info "Worker release timed out" {}))))
+             (v2/await (execute control-room work-room run-id chat-id agent task trigger rc)))))
         consume! (fn [run-id amount]
                    (resource/consume! room run-id {:id (random-uuid)
                                                    :resources {resource/microdollars amount}}))]
@@ -1502,6 +1506,7 @@
                         :judge {resource/microdollars 30M}
                         :unassigned {resource/microdollars 7M}}
                        (budget/spend-by-role room parent-id))))
+              (deliver release-workers true)
               (binding [v2/*world* (:ctx parent-work)]
                 (deref candidate 5000 ::timeout)
                 (deref judge 5000 ::timeout))
@@ -1514,6 +1519,7 @@
                        (budget/spend-by-role room parent-id)))
                 (is (= {resource/microdollars 843M} (resource/balance room))))))))
       (finally
+        (deliver release-workers true)
         (deliver release-parent true)
         (deliver parent-runtime [::closed nil])
         (close-resource-test-room! room conn)))))
