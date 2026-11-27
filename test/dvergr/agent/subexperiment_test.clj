@@ -66,19 +66,39 @@
         allocate! resource/allocate-run!]
     (try
       (resource/mint! room {:id (random-uuid) :resources grant})
-      (with-redefs [resource/allocate-run! (fn [& args]
-                                             (apply allocate! args)
-                                             (throw (ex-info "lost allocation acknowledgement" {})))]
-        ;; the allocation is host work of the Job's task: its failure ends
-        ;; the Job, reconciled before the result is published
-        (binding [v2/*world* (:ctx room)]
-          (let [result (v2/value (subexperiment/start!
-                                  room room team definition {:resources grant}
-                                  {:experiment-capabilities {:evaluators {(evaluation/evaluator-ref scorer) scorer}
-                                                             :world-setups {}}}))]
-            (is (= :failed (:status result)))
-            (is (re-find #"lost allocation acknowledgement" (str (:error result))))
-            (is (= grant (resource/balance room)) "returned before the result was published"))))
+      ;; A Job's :before-finish asks for its wallet's close and does not wait
+      ;; for the seal (ledger-hold-return-fix-v4 §6; a Run waits, a Job does
+      ;; not): the refund lands at the seal, which may come after the result.
+      ;; The seal of the Job's wallet is held until the result is in.
+      (let [job-id (promise)
+            seal-gate (promise)
+            attempt-seal! @#'lifecycle/attempt-seal!]
+        (with-redefs [resource/allocate-run! (fn [control id & more]
+                                               (deliver job-id id)
+                                               (apply allocate! control id more)
+                                               (throw (ex-info "lost allocation acknowledgement" {})))
+                      lifecycle/attempt-seal! (fn [ledger wallet]
+                                                (when (= wallet (resource/run-wallet-id (deref job-id 0 nil)))
+                                                  (deref seal-gate 10000 nil))
+                                                (attempt-seal! ledger wallet))]
+          (try
+            ;; the allocation is host work of the Job's task: its failure ends
+            ;; the Job, whose wallet closes before the result is published
+            (binding [v2/*world* (:ctx room)]
+              (let [result (v2/value (subexperiment/start!
+                                      room room team definition {:resources grant}
+                                      {:experiment-capabilities {:evaluators {(evaluation/evaluator-ref scorer) scorer}
+                                                                 :world-setups {}}})
+                                     10000 ::timeout)
+                    wallet (resource/run-wallet-id (deref job-id 0 nil))]
+                (is (= :failed (:status result)))
+                (is (re-find #"lost allocation acknowledgement" (str (:error result))))
+                (is (contains? #{:closing :sealing} (lifecycle/closure-state wallet))
+                    "the result is published while the wallet's seal is still to come")
+                (deliver seal-gate true)
+                (is (= :sealed (:state (lifecycle/await-closed! room wallet 10000))))
+                (is (= grant (resource/balance room)) "the seal returned the allocation")))
+            (finally (deliver seal-gate true)))))
       (is (= grant (resource/balance room)))
       ;; the result is published before the Job releases its live lease
       (is (loop [n 0] (or (empty? (run/active-runs (:id room)))
