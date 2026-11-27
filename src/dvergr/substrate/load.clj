@@ -1,26 +1,35 @@
 (ns dvergr.substrate.load
-  "Thread-safe runtime namespace loading.
+  "Runtime namespace loading under Clojure's require lock.
 
-   `clojure.core/require` is not safe to call concurrently: two threads
-   loading the same namespace for the first time can each see it half
-   defined (unbound vars, spurious compile errors in its dependencies), and a
-   failed load stays broken for the process. Working contexts load sandbox
-   capability namespaces lazily, and parallel callers (benchmark episodes,
-   probes, forked agents) create their first contexts at the same moment.
-   `require!` takes the same global lock as `requiring-resolve`.")
+   An ns form records its namespace in loaded-libs before the file finishes
+   evaluating. requiring-resolve can find an interned Var during that window,
+   before its root is bound.")
+
+(defonce ^:private ready
+  ;; Only record libs after a require has returned under the lock.
+  (atom #{}))
 
 (defn require!
-  "`require` under Clojure's global require lock, which only a load needs:
-   when every lib is already loaded (and nothing asks to reload), `require`
-   loads nothing and runs without it. Contexts call this on every creation;
-   under the lock, parallel benchmark cells queued on it (28 s of 64 cells'
-   lock waits)."
+  "Require libs under Clojure's global require lock. Repeated plain requires
+   skip the lock once their libs have finished loading through this function."
   [& args]
-  (let [libs (keep #(cond (symbol? %) % (vector? %) (first %)) args)
-        loaded (loaded-libs)]
-    (if (and (seq libs)
-             (not-any? #{:reload :reload-all} args)
-             (every? #(contains? loaded %) libs))
-      (apply require args)
-      (locking clojure.lang.RT/REQUIRE_LOCK
-        (apply require args)))))
+  (let [plain? (and (seq args) (every? symbol? args))]
+    (when-not (and plain? (every? @ready args))
+      (let [lock clojure.lang.RT/REQUIRE_LOCK
+            nested? (Thread/holdsLock lock)]
+        (locking lock
+          ;; An option or libspec can request a reload, including of transitive
+          ;; dependencies. Revalidate cached libs after such calls.
+          (when-not plain? (reset! ready #{}))
+          (apply require args)
+          (when (and plain? (not nested?))
+            (swap! ready into args))
+          nil)))))
+
+(defn resolve!
+  "Return the Var for qualified sym after its namespace has finished loading."
+  [sym]
+  (when-not (qualified-symbol? sym)
+    (throw (IllegalArgumentException. (str "Not a qualified symbol: " sym))))
+  (require! (symbol (namespace sym)))
+  (resolve sym))
