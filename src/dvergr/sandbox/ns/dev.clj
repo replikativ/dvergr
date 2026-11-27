@@ -9,7 +9,8 @@
             [sci.core :as sci]
             [hiccup.compiler :as hc]
             [hiccup.util :as hu]
-            [hiccup2.core :as hiccup]))
+            [hiccup2.core :as hiccup]
+            [dvergr.sandbox.deps :as deps]))
 
 ;; ---------------------------------------------------------------------------
 ;; clojure.repl — discovery / introspection surface
@@ -326,10 +327,9 @@
    sandbox's boundary: resolving from Maven reaches the network and changes
    the host JVM's classpath."
   [sci-ctx & [effects]]
-  (load/require! 'dvergr.sandbox.deps)
-  (let [add-libs!     @(ns-resolve 'dvergr.sandbox.deps 'add-libs!)
-        sync-deps!    @(ns-resolve 'dvergr.sandbox.deps 'sync-deps!)
-        make-load-fn* @(ns-resolve 'dvergr.sandbox.deps 'make-load-fn)]
+  (let [add-libs!     deps/add-libs!
+        sync-deps!    deps/sync-deps!
+        make-load-fn* deps/make-load-fn]
     ;; Install :load-fn so SCI's `(require ...)` falls through to host
     ;; resolution + lazy namespace mirroring (gated by the denylist).
     ;; Without this, even after add-libs/sync-deps loads JARs onto the

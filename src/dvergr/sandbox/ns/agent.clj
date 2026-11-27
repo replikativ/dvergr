@@ -14,7 +14,21 @@
             [dvergr.runtime.ctx :as runtime-ctx]
             [dvergr.sandbox.ns.doc :as doc]
             [dvergr.runtime.host :as host]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.v2.core :as v2]
+            [dvergr.activity :as activity]
+            [dvergr.actors :as actors]
+            [dvergr.agent.environment :as environment]
+            [dvergr.agent.invocations :as invocations]
+            [dvergr.agent.roster :as roster]
+            [dvergr.discourse.definitions :as definitions]
+            [dvergr.orchestration.skills :as skills]
+            [dvergr.orchestration.tasks :as tasks]
+            [dvergr.resource :as resource]
+            [dvergr.room.registry :as rreg]
+            [dvergr.sandbox.workspace :as workspace]
+            [dvergr.scheduler.core :as scheduler]
+            [dvergr.substrate.geschichte :as geschichte]
+            [dvergr.system.rooms :as sys-rooms]))
 
 ;; ============================================================================
 ;; Malli shapes for the injected fns' function schemas.
@@ -488,41 +502,41 @@
    `cancel!` start or stop work and are host operations: call them at the
    top level of an evaluation, not inside a task or spin body."
   [sci-ctx room-id spindel-ctx agent-program-ceiling & [binding-resolver effects]]
-  (let [make-roster*   (requiring-resolve 'dvergr.agent.roster/make-roster)
-        make-agent*    (requiring-resolve 'dvergr.agent.roster/make-agent)
-        revise-agent*  (requiring-resolve 'dvergr.agent.roster/revise-agent)
-        lookup-agent*  (requiring-resolve 'dvergr.agent.roster/agent)
-        agent-ref*     (requiring-resolve 'dvergr.agent.roster/agent-ref)
-        agents*        (requiring-resolve 'dvergr.agent.roster/agents)
-        select-agents* (requiring-resolve 'dvergr.agent.roster/select-agents)
-        make-environment* (requiring-resolve 'dvergr.agent.environment/make-environment)
-        environment-ref* (requiring-resolve 'dvergr.agent.environment/environment-ref)
-        make-dataset*   (requiring-resolve 'dvergr.agent.experiment/make-dataset)
-        dataset-ref*    (requiring-resolve 'dvergr.agent.experiment/dataset-ref)
-        make-experiment* (requiring-resolve 'dvergr.agent.experiment/make-experiment)
-        experiment-ref* (requiring-resolve 'dvergr.agent.experiment/experiment-ref)
-        hire-in*       (requiring-resolve 'dvergr.agent.program/hire-in!)
-        observe*       (requiring-resolve 'dvergr.agent.program/observe)
-        require-scoped-run!* (requiring-resolve 'dvergr.agent.authority/require-scoped-run!)
-        snapshot*      (requiring-resolve 'dvergr.agent.observation/snapshot)
-        read-output*   (requiring-resolve 'dvergr.agent.output/read-output)
-        issue-receipt* (requiring-resolve 'dvergr.agent.observation/issue-receipt!)
-        revoke-receipt* (requiring-resolve 'dvergr.agent.observation/revoke-receipt!)
-        lifecycle-activity* (requiring-resolve 'dvergr.activity/lifecycle-activity)
-        message*       (requiring-resolve 'dvergr.discourse/message)
-        post*          (requiring-resolve 'dvergr.discourse/post!)
-        cancel*        (requiring-resolve 'dvergr.agent.program/cancel!)
-        run-id*        (requiring-resolve 'dvergr.agent.program/run-id)
+  (let [make-roster*   roster/make-roster
+        make-agent*    roster/make-agent
+        revise-agent*  roster/revise-agent
+        lookup-agent*  roster/agent
+        agent-ref*     roster/agent-ref
+        agents*        roster/agents
+        select-agents* roster/select-agents
+        make-environment* environment/make-environment
+        environment-ref* environment/environment-ref
+        make-dataset*   (load/resolve! 'dvergr.agent.experiment/make-dataset)
+        dataset-ref*    (load/resolve! 'dvergr.agent.experiment/dataset-ref)
+        make-experiment* (load/resolve! 'dvergr.agent.experiment/make-experiment)
+        experiment-ref* (load/resolve! 'dvergr.agent.experiment/experiment-ref)
+        hire-in*       (load/resolve! 'dvergr.agent.program/hire-in!)
+        observe*       (load/resolve! 'dvergr.agent.program/observe)
+        require-scoped-run!* (load/resolve! 'dvergr.agent.authority/require-scoped-run!)
+        snapshot*      (load/resolve! 'dvergr.agent.observation/snapshot)
+        read-output*   (load/resolve! 'dvergr.agent.output/read-output)
+        issue-receipt* (load/resolve! 'dvergr.agent.observation/issue-receipt!)
+        revoke-receipt* (load/resolve! 'dvergr.agent.observation/revoke-receipt!)
+        lifecycle-activity* activity/lifecycle-activity
+        message*       (load/resolve! 'dvergr.discourse/message)
+        post*          (load/resolve! 'dvergr.discourse/post!)
+        cancel*        (load/resolve! 'dvergr.agent.program/cancel!)
+        run-id*        (load/resolve! 'dvergr.agent.program/run-id)
         ;; the v2 result (a deferred) and owned result (a task); the agent
         ;; surface keeps the old names until port step 6c
-        result-spin*   (requiring-resolve 'dvergr.agent.program/result)
-        owned-result-spin* (requiring-resolve 'dvergr.agent.program/owned-result)
-        room-balance*  (requiring-resolve 'dvergr.resource/balance)
-        run-balance*   (requiring-resolve 'dvergr.resource/run-balance)
-        room-lookup*   (requiring-resolve 'dvergr.room.registry/lookup)
-        start-experiment* (requiring-resolve 'dvergr.agent.subexperiment/start!)
-        invoke-experiment* (requiring-resolve 'dvergr.agent.invocations/invoke!)
-        offered*       (requiring-resolve 'dvergr.agent.evaluators/offered)
+        result-spin*   (load/resolve! 'dvergr.agent.program/result)
+        owned-result-spin* (load/resolve! 'dvergr.agent.program/owned-result)
+        room-balance*  resource/balance
+        run-balance*   resource/run-balance
+        room-lookup*   rreg/lookup
+        start-experiment* (load/resolve! 'dvergr.agent.subexperiment/start!)
+        invoke-experiment* invocations/invoke!
+        offered*       (load/resolve! 'dvergr.agent.evaluators/offered)
         selected-ctx   #(runtime-ctx/selected-world spindel-ctx)
         current-room-id #(or (when binding-resolver
                                (:room-runtime-id (binding-resolver)))
@@ -572,7 +586,7 @@
                            (when (and allowed-kinds
                                       (not (contains? allowed-kinds kind))
                                       (not (and (contains? (:funded-program-kinds agent-program-ceiling) kind)
-                                                ((requiring-resolve 'dvergr.resource/funded-grant?)
+                                                (resource/funded-grant?
                                                  (:resources opts)))))
                              (throw (ex-info
                                      "Child program exceeds this sandbox's delegation ceiling"
@@ -712,7 +726,7 @@
                            (let [run-id (or (:parent-run agent-program-ceiling)
                                             (throw (ex-info "spend-by-role needs a current Run"
                                                             {:type ::no-current-run})))]
-                             ((requiring-resolve 'dvergr.agent.budget/spend-by-role)
+                             ((load/resolve! 'dvergr.agent.budget/spend-by-role)
                               (control-room! (room!)) run-id)))]
     (sci/add-namespace!
      sci-ctx 'dvergr.agent
@@ -758,7 +772,7 @@
                                         cancel-fn))
         'balance      balance-fn
         'split        (fn [resources shares]
-                        ((requiring-resolve 'dvergr.agent.budget/split) resources shares))
+                        ((load/resolve! 'dvergr.agent.budget/split) resources shares))
         'spend-by-role spend-by-role-fn
         'run-id       (via-var run-id*)
         'result       result-spin-fn
@@ -851,9 +865,8 @@
      (agents/online? :huginn)             ; convenience boolean
      (agents/by-tag :coding)              ; ids matching a tag"
   [sci-ctx]
-  (load/require! 'dvergr.actors)
-  (let [online-actors* @(ns-resolve 'dvergr.actors 'online-actors)
-        online?*       @(ns-resolve 'dvergr.actors 'online?)
+  (let [online-actors* actors/online-actors
+        online?*       actors/online?
         list-fn      (fn [] (online-actors*))
         lookup-fn    (fn [id] (some #(when (= id (:id %)) %) (online-actors*)))
         online?-fn   (fn [id] (online?* id))
@@ -890,27 +903,24 @@
      (dvergr.skills/rank :research)      ; ranked online providers
      (dvergr.skills/dispatch :research)  ; the single best provider (actor map or nil)"
   [sci-ctx conn & [effects]]
-  (load/require! 'dvergr.orchestration.skills)
-  (let [load-all*   @(ns-resolve 'dvergr.orchestration.skills 'load-all)
-        read-skill* @(ns-resolve 'dvergr.orchestration.skills 'read-skill)
-        find-prov   @(ns-resolve 'dvergr.orchestration.skills 'find-providers)
-        rank-prov   @(ns-resolve 'dvergr.orchestration.skills 'rank-providers)
-        dispatch    @(ns-resolve 'dvergr.orchestration.skills 'dispatch-target)
-        dispatch!*  @(ns-resolve 'dvergr.orchestration.skills 'dispatch!)
-        author*     @(requiring-resolve 'dvergr.discourse.definitions/author!)
-        promote*    @(requiring-resolve 'dvergr.discourse.definitions/promote!)
+  (let [load-all*   skills/load-all
+        read-skill* skills/read-skill
+        find-prov   skills/find-providers
+        rank-prov   skills/rank-providers
+        dispatch    skills/dispatch-target
+        dispatch!*  skills/dispatch!
+        author*     definitions/author!
+        promote*    definitions/promote!
         ;; Resolved lazily at call time: an agent runs in its ROOM's execution
         ;; context, so this returns the room's sandbox-repo path — letting
         ;; `all`/`read`/`find` see skills the room itself defines (highest
         ;; precedence). Reads fall back to the shared workspace.
-        room-dir    (fn [] (try ((requiring-resolve
-                                  'dvergr.sandbox.workspace/workspace-root))
+        room-dir    (fn [] (try (workspace/workspace-root)
                                 (catch Throwable _ nil)))
         ;; WRITES (author!/lift!/promote!) need the ROOM's own versioned repo —
         ;; never the shared fallback workspace, which `workspace-root` returns
         ;; when no room is bound. nil here means there is no room repo.
-        room-repo   (fn [] (try ((requiring-resolve
-                                  'dvergr.sandbox.workspace/room-workspace-root))
+        room-repo   (fn [] (try (workspace/room-workspace-root)
                                 (catch Throwable _ nil)))
         room-repo!  (fn [op]
                       (or (room-repo)
@@ -924,8 +934,8 @@
         skill-resource (fn [skill-name]
                          ;; step 6 names the sandbox's world; the current one until then
                          (let [workspace (some-> (v2/current-world)
-                                                 ((requiring-resolve 'dvergr.substrate.geschichte/optional-workspace)))
-                               id ((requiring-resolve 'dvergr.system.rooms/connection-system-id)
+                                                 (geschichte/optional-workspace))
+                               id (sys-rooms/connection-system-id
                                    (:world workspace) (:conn workspace))]
                            (cond-> {:path (str "skills/" skill-name ".md")}
                              id (assoc :system-id id))))
@@ -1057,17 +1067,16 @@
      (actors/add-skill! :scribe :prose)
      (actors/remove-skill! :scribe :writing)"
   [sci-ctx conn & [binding-resolver effects]]
-  (load/require! 'dvergr.actors)
   (let [acting          (acting-agent-fn binding-resolver)
-        list-fn         @(ns-resolve 'dvergr.actors 'list-actors)
-        lookup-fn       @(ns-resolve 'dvergr.actors 'lookup)
-        online?-fn      @(ns-resolve 'dvergr.actors 'online?)
-        spawn-agent-fn  @(ns-resolve 'dvergr.actors 'spawn-agent!)
-        spawn-human-fn  @(ns-resolve 'dvergr.actors 'spawn-human!)
-        dismiss-fn      @(ns-resolve 'dvergr.actors 'dismiss!)
-        update-fn       @(ns-resolve 'dvergr.actors 'update-actor!)
-        add-skill-fn    @(ns-resolve 'dvergr.actors 'add-skill!)
-        remove-skill-fn @(ns-resolve 'dvergr.actors 'remove-skill!)
+        list-fn         actors/list-actors
+        lookup-fn       actors/lookup
+        online?-fn      actors/online?
+        spawn-agent-fn  actors/spawn-agent!
+        spawn-human-fn  actors/spawn-human!
+        dismiss-fn      actors/dismiss!
+        update-fn       actors/update-actor!
+        add-skill-fn    actors/add-skill!
+        remove-skill-fn actors/remove-skill!
         ;; every write is an effect (dvergr.effects) on the system-wide registry
         write (fn [op f] (gated effects (fn [x & _] {:effect :actor/write
                                                      :resource {:op op :actor (str (if (map? x) (:id x) x))}})
@@ -1153,13 +1162,12 @@
      (tasks/complete! task-uuid \"done — here's what I found\")
      (tasks/ignore!   task-uuid)"
   [sci-ctx conn & [binding-resolver effects]]
-  (load/require! 'dvergr.orchestration.tasks)
   (let [acting      (acting-agent-fn binding-resolver)
-        list-fn     @(ns-resolve 'dvergr.orchestration.tasks 'list-tasks)
-        lookup-fn   @(ns-resolve 'dvergr.orchestration.tasks 'lookup)
-        accept-fn   @(ns-resolve 'dvergr.orchestration.tasks 'accept!)
-        complete-fn @(ns-resolve 'dvergr.orchestration.tasks 'complete!)
-        ignore-fn   @(ns-resolve 'dvergr.orchestration.tasks 'ignore!)
+        list-fn     tasks/list-tasks
+        lookup-fn   tasks/lookup
+        accept-fn   tasks/accept!
+        complete-fn tasks/complete!
+        ignore-fn   tasks/ignore!
         ;; An agent settles tasks assigned to it, dispatched by it, or posted
         ;; in the room it works in; another room's (or a person's) are not its.
         ;; settling a task writes the system-wide ledger (dvergr.effects)
@@ -1207,12 +1215,11 @@
      (scheduler/cancel schedule-id)
      (scheduler/list)"
   [sci-ctx & [effects]]
-  (load/require! 'dvergr.scheduler.core)
   ;; A raw `(fn …)` carries no metadata, so the closures below are documented
   ;; through `doc/with-docs` — otherwise an agent's only way to learn a
   ;; signature was to call it and read the error.
-  (let [create*       @(ns-resolve 'dvergr.scheduler.core 'create-schedule!)
-        cancel*       @(ns-resolve 'dvergr.scheduler.core 'cancel-schedule!)
+  (let [create*       scheduler/create-schedule!
+        cancel*       scheduler/cancel-schedule!
         ;; every schedule change is an effect (dvergr.effects)
         sched-create  (fn [room cfg]
                         (effects/perform! effects {:effect :schedule/create
@@ -1221,8 +1228,8 @@
         sched-cancel  (fn [room id]
                         (effects/perform! effects {:effect :schedule/cancel :resource {:id (str id)}}
                                           #(cancel* (room) id)))
-        sched-list    @(ns-resolve 'dvergr.scheduler.core 'list-schedules)
-        current-room  @(ns-resolve 'dvergr.scheduler.core 'current-room)
+        sched-list    scheduler/list-schedules
+        current-room  scheduler/current-room
         room!         (fn []
                         (or (current-room)
                             (throw (ex-info "No current room — schedules are per-room" {}))))

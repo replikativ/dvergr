@@ -1,7 +1,8 @@
 (ns dvergr.tools.await-child
   ;; Tool discovery can run while the sandbox is loading. Resolve the native
   ;; observer only at execution, avoiding a discovery -> program -> sandbox cycle.
-  (:require [dvergr.tools :as tools]))
+  (:require [dvergr.tools :as tools]
+            [dvergr.agent.experiment-observation :as experiment-observation]))
 
 (tools/register!
  {:name "await_child"
@@ -12,5 +13,5 @@
   :execute (fn [{:keys [job offset]} ctx]
              {:type :success
               :content (pr-str (if job
-                                 ((requiring-resolve 'dvergr.agent.experiment-observation/await!) ctx (parse-uuid job) (or offset 0))
-                                 ((requiring-resolve 'dvergr.agent.experiment-observation/children) ctx (or offset 0))))})})
+                                 (experiment-observation/await! ctx (parse-uuid job) (or offset 0))
+                                 (experiment-observation/children ctx (or offset 0))))})})

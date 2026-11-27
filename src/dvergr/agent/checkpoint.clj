@@ -37,7 +37,9 @@
             [org.replikativ.spindel.v2.yggdrasil :as vygg]
             [taoensso.telemere :as tel]
             [yggdrasil.adapters.git :as git-adapter]
-            [yggdrasil.protocols :as yp]))
+            [yggdrasil.protocols :as yp]
+            [dvergr.room.registry :as rreg]
+            [dvergr.substrate.load :as load]))
 
 (def version 1)
 
@@ -390,7 +392,7 @@
    Room may write (`system-write-check`); a base of another Room's store is
    recorded, not pinned. A writable system without a durable handle refuses."
   [{:keys [slug room-id]} bases]
-  (let [writable? ((requiring-resolve 'dvergr.system.rooms/system-write-check) room-id false)]
+  (let [writable? ((load/resolve! 'dvergr.system.rooms/system-write-check) room-id false)]
     (into []
           (keep (fn [[sid base]]
                   (when (writable? sid)
@@ -440,7 +442,7 @@
    has no inventory, and the sweep keeps all its pins."
   [room-id]
   (host/refuse-in-body! "checkpoint/room-inventory" {})
-  (let [room ((requiring-resolve 'dvergr.room.registry/lookup) room-id)
+  (let [room (rreg/lookup room-id)
         st (:store room)]
     (when (and st (satisfies? store/PRunCheckpointStore st))
       (try (store/-checkpoint-inventory st (store/conversation-id room))
@@ -452,7 +454,7 @@
 (defn- durable-rooms
   "`[room-id world]` of every hydrated durable Room."
   []
-  (let [room-ctx-for (requiring-resolve 'dvergr.system.rooms/room-ctx-for)]
+  (let [room-ctx-for (load/resolve! 'dvergr.system.rooms/room-ctx-for)]
     (keep (fn [{:room/keys [id slug]}]
             (when-let [w (try (room-ctx-for id) (catch Throwable _ nil))]
               {:id id :room (store/slug->room-id slug) :world w}))
@@ -463,7 +465,7 @@
    `room-id` holds whose Run ended before `before` (§2.6). A release a
    concurrent claim won is refused and logged. Returns the released ids."
   [room-id before]
-  (let [room ((requiring-resolve 'dvergr.room.registry/lookup) room-id)]
+  (let [room (rreg/lookup room-id)]
     (into []
           (keep (fn [[id {:keys [run status ended-at]}]]
                   (when (and (#{:failed :cancelled} status) ended-at (.before ^java.util.Date ended-at before))
@@ -481,7 +483,7 @@
    per store), parsed. Only stores a Room may write carry pins; a store that
    cannot be listed is skipped."
   [rooms]
-  (let [write-check (requiring-resolve 'dvergr.system.rooms/system-write-check)]
+  (let [write-check (load/resolve! 'dvergr.system.rooms/system-write-check)]
     (->> rooms
          (mapcat (fn [{:keys [id world]}]
                    (let [writable? (try (write-check id false) (catch Throwable _ (constantly false)))]
@@ -524,7 +526,7 @@
    (let [rooms (durable-rooms)
          released (if release-before (vec (mapcat #(release-expired! (:room %) release-before) rooms)) [])
          listed (list-pins rooms)
-         live (set (map :run/id ((requiring-resolve 'dvergr.agent.run/active-runs))))
+         live (set (map :run/id ((load/resolve! 'dvergr.agent.run/active-runs))))
          inventories (into {} (keep (fn [room] (some->> (room-inventory room) (vector room))))
                            (distinct (map :room listed)))
          deleted (into []

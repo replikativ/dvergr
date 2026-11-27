@@ -33,7 +33,8 @@
             [dvergr.rooms.forks :as forks]
             [dvergr.tools :as tools]
             [hasch.core :as hasch]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.v2.core :as v2]
+            [dvergr.substrate.load :as load]))
 
 (def max-attempts
   "Attempts per model, and models per call: bounded, since every attempt is a
@@ -74,7 +75,7 @@
         (when-not (contains? (set (map registry/resolve-alias allowed)) (:model policy))
           (throw (ex-info "Model outside caller policy" {:model (:model policy)})))))
     (when (and caller (not (principal/local? caller)))
-      ((requiring-resolve 'dvergr.ops/check!) (:daemon opts) caller
+      ((load/resolve! 'dvergr.ops/check!) (:daemon opts) caller
                                               {:op :workflow/start :action :use :resource [:model (:model policy)]
                                                :resolved (when-let [room (:room opts)]
                                                            {:room (if (keyword? room) (subs (str room) 1) (str room))})
@@ -153,7 +154,7 @@
                :state state}
         (seq uncommitted) (assoc :uncommitted uncommitted)))))
 
-(defn- review-fn [name] (requiring-resolve (symbol "dvergr.agent.review" name)))
+(defn- review-fn [name] (load/resolve! (symbol "dvergr.agent.review" name)))
 
 (defn- authority
   [room world opts run-id]
@@ -172,7 +173,7 @@
                  (some (fn [p]
                          (when p
                            (try
-                             ((requiring-resolve 'dvergr.ops/authorize!) daemon p op (merge {:room world} grant-args))
+                             ((load/resolve! 'dvergr.ops/authorize!) daemon p op (merge {:room world} grant-args))
                              p (catch Throwable _ nil))))
                        [caller delegated]))
         merge-p (choose :room/merge) discard-p (choose :room/discard)]
@@ -185,7 +186,7 @@
                          (.isInterrupted (Thread/currentThread))
                          (and (:parent-run opts) (run/cancel-requested? (:parent-run opts))))
                  (throw (ex-info "Settlement cancelled before decision" {})))
-               ((requiring-resolve 'dvergr.ops/invoke) daemon
+               ((load/resolve! 'dvergr.ops/invoke) daemon
                                                        (case op :room/merge merge-p :room/discard discard-p nil) op (merge args grant-args)))}))
 
 (defn effective-policy

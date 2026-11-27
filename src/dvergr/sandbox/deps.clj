@@ -41,7 +41,10 @@
             [muschel.fs :as mfs]
             [dvergr.runtime.peer-bus :as peer-bus]
             [org.replikativ.spindel.v2.core :as v2]
-            [taoensso.telemere :as tel]))
+            [taoensso.telemere :as tel]
+            [clojure.java.basis :as basis]
+            [clojure.repl.deps :as repl-deps]
+            [sci.core :as sci]))
 
 ;; ============================================================================
 ;; State keys
@@ -357,8 +360,7 @@
   "The classpath roots (jars or directories) the current basis records for
    `lib` — after `add-libs`, the ones it just added."
   [lib]
-  (some-> (requiring-resolve 'clojure.java.basis/current-basis)
-          (as-> current (current))
+  (some-> (basis/current-basis)
           (get-in [:libs lib :paths])))
 
 (def ^:private source-keys
@@ -369,8 +371,7 @@
    `{:local/root …}`, `{:git/url … :git/sha …}`, with any `:deps/root` — or
    nil."
   [lib]
-  (some-> (requiring-resolve 'clojure.java.basis/current-basis)
-          (as-> current (current))
+  (some-> (basis/current-basis)
           (get-in [:libs lib])
           (select-keys source-keys)
           not-empty))
@@ -638,34 +639,32 @@
    Used by both `mirror-namespaces-into-sci!` (post-add-libs walk)
    and the `:load-fn` interceptor (lazy on require)."
   [sci-ctx ns-sym]
-  (load/require! 'sci.core)
-  (let [add-namespace! @(resolve 'sci.core/add-namespace!)]
-    (cond
-      (not (namespace-mirrorable? ns-sym))
-      (do (tel/log! {:id :sandbox.deps/ns-denied
-                     :data {:ns ns-sym}}
-                    (str "Namespace mirror denied — not on the sandbox allowlist. "
-                         "If an agent legitimately needs it, add it via an approved "
-                         "add-libs! (provenance) or widen set-namespace-allowlist!."))
-          false)
+  (cond
+    (not (namespace-mirrorable? ns-sym))
+    (do (tel/log! {:id :sandbox.deps/ns-denied
+                   :data {:ns ns-sym}}
+                  (str "Namespace mirror denied — not on the sandbox allowlist. "
+                       "If an agent legitimately needs it, add it via an approved "
+                       "add-libs! (provenance) or widen set-namespace-allowlist!."))
+        false)
 
-      :else
-      (try
-        ;; Require on the host (no-op if already loaded). This needs
-        ;; to happen on a thread with normal var bindings.
-        (require ns-sym)
-        (let [ns* (find-ns ns-sym)]
-          (when ns*
-            (add-namespace! sci-ctx ns-sym (ns->sci-entries ns*))
-            (tel/log! {:id :sandbox.deps/ns-mirrored
-                       :data {:ns ns-sym
-                              :public-count (count (ns-publics ns*))}}
-                      "Namespace mirrored into SCI")
-            true))
-        (catch Throwable t
-          (tel/log! {:level :warn :id :sandbox.deps/ns-mirror-failed
-                     :data {:ns ns-sym :error (.getMessage t)}})
-          false)))))
+    :else
+    (try
+      ;; Require on the host (no-op if already loaded). This needs
+      ;; to happen on a thread with normal var bindings.
+      (load/require! ns-sym)
+      (let [ns* (find-ns ns-sym)]
+        (when ns*
+          (sci/add-namespace! sci-ctx ns-sym (ns->sci-entries ns*))
+          (tel/log! {:id :sandbox.deps/ns-mirrored
+                     :data {:ns ns-sym
+                            :public-count (count (ns-publics ns*))}}
+                    "Namespace mirrored into SCI")
+          true))
+      (catch Throwable t
+        (tel/log! {:level :warn :id :sandbox.deps/ns-mirror-failed
+                   :data {:ns ns-sym :error (.getMessage t)}})
+        false))))
 
 (defn- mirror-namespaces-into-sci!
   "After the host classpath has new JARs on it, walk every namespace
@@ -766,11 +765,7 @@
    or a vector of coords:
      '[io.foo/bar io.baz/qux]"
   [sci-ctx libs]
-  (load/require! 'clojure.repl.deps)
-  (let [host-add-libs (or (resolve 'clojure.repl.deps/add-libs)
-                          (throw (ex-info "clojure.repl.deps/add-libs not available — needs Clojure 1.12+"
-                                          {:type :dvergr/deps-arg})))
-        coords        (libs->coords libs)
+  (let [coords        (libs->coords libs)
         ;; A local root stays writable after approval: what is approved is not
         ;; what would be loaded. Libs from local roots belong in the daemon's
         ;; own deps.
@@ -802,9 +797,9 @@
             ;; the flag while we invoke. It returns the libs it ADDED: a lib
             ;; the basis already has is skipped and adds nothing.
               added (with-bindings {#'clojure.core/*repl* true}
-                      (host-add-libs (if (map? libs)
-                                       libs
-                                       (into {} (for [c coords] [c {:mvn/version "RELEASE"}])))))
+                      (repl-deps/add-libs (if (map? libs)
+                                           libs
+                                           (into {} (for [c coords] [c {:mvn/version "RELEASE"}])))))
             ;; Only now, after the load succeeded, is the agent entitled to
             ;; require what it asked for: the namespaces the requested libs'
             ;; jars newly provided when add-libs (this call, or an earlier one

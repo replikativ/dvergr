@@ -51,7 +51,10 @@
             [dvergr.system.db :as sdb]
             [hasch.core :as hasch]
             [taoensso.telemere :as tel]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.v2.core :as v2]
+            [dvergr.principal :as principal]
+            [dvergr.rooms.scheduler :as room-scheduler]
+            [dvergr.substrate.load :as load]))
 
 (def host-context-note
   "Appended to every Claude Code system prompt in an experiment."
@@ -338,9 +341,9 @@
   (let [has? #(.exists (io/file dir %))]
     (boolean (or (has? "artifacts") (and (has? "store") (has? "home"))))))
 
-(defn- current-daemon [] @@(requiring-resolve 'dvergr.orchestration.daemon/current-daemon))
+(defn- current-daemon [] @@(load/resolve! 'dvergr.orchestration.daemon/current-daemon))
 
-(defn- mcp-running? [] (:running ((requiring-resolve 'dvergr.mcp.server/status))))
+(defn- mcp-running? [] (:running ((load/resolve! 'dvergr.mcp.server/status))))
 
 (defn open-home!
   "Make `dir` the process's dvergr home and start a headless daemon on it:
@@ -367,7 +370,7 @@
         mcp-before? (mcp-running?)
         ;; the home's daemon configures Claude Code process-wide
         cc-before (cc/settings-snapshot)
-        suspend! (requiring-resolve 'dvergr.rooms.scheduler/suspend!)
+        suspend! room-scheduler/suspend!
         back! (fn []
                 (suspend! false)
                 (sdb/reset-conn!)
@@ -380,11 +383,11 @@
     (suspend! true)
     (try
       {:dir (str dir) :prev-home prev :mcp-before? mcp-before? :cc-before cc-before
-       :daemon ((requiring-resolve 'dvergr.orchestration.daemon/start!) {:agents {} :headless? true :gc false})}
+       :daemon ((load/resolve! 'dvergr.orchestration.daemon/start!) {:agents {} :headless? true :gc false})}
       (catch Throwable t
         ;; a start that failed halfway returned no daemon to stop: undo what
         ;; it began (the GC loop, the room contexts and their stores)
-        (try ((requiring-resolve 'dvergr.orchestration.daemon/abort-start!)) (catch Throwable _ nil))
+        (try ((load/resolve! 'dvergr.orchestration.daemon/abort-start!)) (catch Throwable _ nil))
         (back!)
         (throw t)))))
 
@@ -394,12 +397,12 @@
    had."
   [{:keys [daemon prev-home mcp-before? cc-before]}]
   (try
-    (when daemon ((requiring-resolve 'dvergr.orchestration.daemon/stop!) daemon))
+    (when daemon ((load/resolve! 'dvergr.orchestration.daemon/stop!) daemon))
     (finally
       (try (when (and (not mcp-before?) (mcp-running?))
-             ((requiring-resolve 'dvergr.mcp.server/stop!)))
+             ((load/resolve! 'dvergr.mcp.server/stop!)))
            (catch Throwable _ nil))
-      ((requiring-resolve 'dvergr.rooms.scheduler/suspend!) false)
+      (room-scheduler/suspend! false)
       (sdb/reset-conn!)
       (paths/set-home! prev-home)
       (when cc-before (cc/restore-settings! cc-before)))))
@@ -414,9 +417,9 @@
 (defn- op
   "Op `k` on this home's daemon, as the local principal: the runner is the process."
   [daemon k args]
-  ((requiring-resolve 'dvergr.ops/invoke) daemon @(requiring-resolve 'dvergr.principal/local-principal) k args))
+  ((load/resolve! 'dvergr.ops/invoke) daemon principal/local-principal k args))
 
-(defn- live-room [daemon slug] ((requiring-resolve 'dvergr.ops/resolve-room) daemon slug))
+(defn- live-room [daemon slug] ((load/resolve! 'dvergr.ops/resolve-room) daemon slug))
 
 (defn- slug-part [s]
   (-> (str s) str/lower-case (str/replace #"[^a-z0-9]+" "-") (str/replace #"(^-+|-+$)" "")))

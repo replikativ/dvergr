@@ -24,7 +24,8 @@
    sealed; `recover-room-work!` reopens admission after a failed teardown)."
   (:require [org.replikativ.spindel.v2.core :as v2]
             [dvergr.room.registry :as room-registry]
-            [dvergr.runtime.ctx :as runtime-ctx]))
+            [dvergr.runtime.ctx :as runtime-ctx]
+            [dvergr.substrate.load :as load]))
 
 (def default-ceiling
   {:controllers 16
@@ -154,7 +155,7 @@
   (let [state (atom {:strategy strategy :capacity capacity :queued 0 :active 0 :waiting 0
                      :completed 0 :failed 0 :cancelled 0 :dropped 0 :phase :open})
         ingress (v2/mailbox (:ctx room))
-        task ((requiring-resolve 'dvergr.discourse/spawn-in!)
+        task ((load/resolve! 'dvergr.discourse/spawn-in!)
               room #(control-task ingress state strategy concurrency work-fn))]
     (v2/on-joined task #(swap! state assoc :phase :terminal :active 0 :waiting 0))
     (Native. task ingress state)))

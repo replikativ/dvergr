@@ -14,7 +14,8 @@
   (:require [dvergr.model.chat :as model-chat]
             [dvergr.model.registry :as registry]
             [dvergr.chat.context :as chat-ctx]
-            [dvergr.tools :as tools]))
+            [dvergr.tools :as tools]
+            [dvergr.model.pricing :as pricing]))
 
 (def ^:private default-model
   "Default cheap model for llm_call. Override with LLM_CALL_MODEL env var."
@@ -60,7 +61,7 @@
           ;; its one price: carried from its settlement, else priced once
           ;; here (cached input apart, the band of the whole request)
           priced (or (:priced result)
-                     ((requiring-resolve 'dvergr.model.pricing/priced-usage) model usage))]
+                     (pricing/priced-usage model usage))]
       (chat-ctx/account-priced-usage! chat-ctx model priced
                                       {:settled? (boolean (:usage-settled result))
                                        :prompt-tokens (:input-tokens usage)}))))

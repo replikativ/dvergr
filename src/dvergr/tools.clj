@@ -21,7 +21,19 @@
             [geschichte.content]
             [geschichte.repo]
             [muschel.fs :as mfs]
-            [org.replikativ.spindel.v2.core :as v2])
+            [org.replikativ.spindel.v2.core :as v2]
+            [dvergr.agent.persona :as persona]
+            [dvergr.agent.roster :as roster]
+            [dvergr.chat.accounting :as accounting]
+            [dvergr.chat.context :as chat-ctx]
+            [dvergr.intake.bash :as bash]
+            [dvergr.model.providers :as providers]
+            [dvergr.resource :as resource]
+            [dvergr.sandbox.ns.io :as ns-io]
+            [dvergr.search.secondary :as secondary]
+            [dvergr.substrate.geschichte :as geschichte]
+            [dvergr.substrate.git :as git]
+            [dvergr.substrate.load :as load])
   (:import [java.util.concurrent TimeUnit]))
 
 ;; ---------------------------------------------------------------------------
@@ -122,7 +134,7 @@
   (doseq [n self-registering-namespaces]
     ;; optional, as where the sandbox loads them: one that cannot load
     ;; registers nothing either way
-    (try ((requiring-resolve 'dvergr.substrate.load/require!) n)
+    (try (load/require! n)
          (catch Throwable _ nil))))
 
 (defn normalize-tools
@@ -179,10 +191,9 @@
   (some-> (or execution-ctx (:ctx room)) runtime-ctx/selected-world))
 
 (defn- resolve-default-workspace [w]
-  (when-let [workspace ((requiring-resolve
-                         'dvergr.substrate.geschichte/optional-workspace) w)]
+  (when-let [workspace (geschichte/optional-workspace w)]
     {:workspace workspace
-     :filesystem ((requiring-resolve 'dvergr.substrate.geschichte/filesystem)
+     :filesystem (geschichte/filesystem
                   workspace)}))
 
 (defn- resolve-default-cwd
@@ -199,11 +210,11 @@
   [w]
   (or (when (resolve-default-workspace w) "/")
       (try
-        (when w ((requiring-resolve 'dvergr.substrate.git/current-worktree-path) w))
+        (when w (git/current-worktree-path w))
         (catch Throwable _ nil))
       ;; no git system in scope → the isolated .dvergr/workspace clone, NEVER the
       ;; host cwd (the dvergr source tree). See safe-workspace-root / security audit.
-      ((requiring-resolve 'dvergr.substrate.git/safe-workspace-root))))
+      (git/safe-workspace-root)))
 
 (defn make-context
   "Create an execution context for tool calls.
@@ -254,15 +265,15 @@
     (when-not (.startsWith (.toPath file) (.toPath base))
       (throw (ex-info (str "Path outside the workspace: " path) {:path (str path) :workspace (str base)})))
     ;; as written and as resolved
-    ((requiring-resolve 'dvergr.sandbox.ns.io/sensitive-path-policy) (str path))
-    ((requiring-resolve 'dvergr.sandbox.ns.io/sensitive-path-policy) (str file))
+    (ns-io/sensitive-path-policy (str path))
+    (ns-io/sensitive-path-policy (str file))
     (str file)))
 
 (defn- tool-path [{:keys [filesystem cwd]} path]
   (if filesystem
     ;; The same sensitive-path policy as the physical side and the SCI file
     ;; functions, on the path as given and as resolved.
-    (let [policy (requiring-resolve 'dvergr.sandbox.ns.io/sensitive-path-policy)
+    (let [policy ns-io/sensitive-path-policy
           _ (policy (str path))
           resolved (or (mfs/resolve filesystem
                                     (if (str/starts-with? (str path) "/")
@@ -1022,7 +1033,7 @@
                (let [flags (if -i java.util.regex.Pattern/CASE_INSENSITIVE 0)
                      re (java.util.regex.Pattern/compile pattern flags)
                      paths (workspace-glob ctx (or glob "**"))
-                     sensitive? #(try ((requiring-resolve 'dvergr.sandbox.ns.io/sensitive-path-policy) (str %))
+                     sensitive? #(try (ns-io/sensitive-path-policy (str %))
                                       false
                                       (catch clojure.lang.ExceptionInfo _ true))
                      lines (for [path paths
@@ -1053,7 +1064,7 @@
                      proc (.start pb)
                      stdout (slurp (.getInputStream proc))
                      _ (.waitFor proc)
-                     sensitive? #(try ((requiring-resolve 'dvergr.sandbox.ns.io/sensitive-path-policy) %)
+                     sensitive? #(try (ns-io/sensitive-path-policy %)
                                       false
                                       (catch clojure.lang.ExceptionInfo _ true))
                      ;; Each match is `<path> NUL <n>:<line> LF`. A file name may
@@ -1301,7 +1312,7 @@
              (if-not chat-ctx
                {:type :error
                 :error "shell tool requires a chat-ctx in the tool-ctx."}
-               (let [r ((requiring-resolve 'dvergr.intake.bash/run)
+               (let [r (bash/run
                         chat-ctx command :max-out 30000)]
                  (if (:error r)
                    {:type :error
@@ -1712,7 +1723,7 @@
                                    "search"
                                    (when query
                                      (let [db   @db-conn
-                                           ft   (requiring-resolve 'dvergr.search.secondary/search-eids)
+                                           ft   secondary/search-eids
                                            ;; ranked by BM25 relevance (title/summary/contexts)
                                            eids (try (ft db :room/kb-fulltext query {:limit limit})
                                                      (catch Throwable _ nil))]
@@ -1917,7 +1928,7 @@ Note: changes take effect on the next agent restart or reload."
                   ;; The prompt is managed state — stored on the actor row
                   ;; (:actor/system-prompt), not a file. Resolution is DB-first
                   ;; with the built-in resource as fallback (dvergr.agent.persona).
-                 (if ((requiring-resolve 'dvergr.agent.persona/write-prompt!)
+                 (if (persona/write-prompt!
                       (keyword agent-name) content)
                    {:type :success
                     :content (str "Updated system prompt for agent '" agent-name
@@ -1930,11 +1941,6 @@ Note: changes take effect on the next agent restart or reload."
 ;; ---------------------------------------------------------------------------
 ;; Code Linting Tools
 ;; ---------------------------------------------------------------------------
-
-;; Lazy require clj-kondo
-(defn- clj-kondo-ns []
-  (require 'clj-kondo.core)
-  (find-ns 'clj-kondo.core))
 
 (register!
  {:name "clj_kondo"
@@ -1966,8 +1972,7 @@ Note: changes take effect on the next agent restart or reload."
                :required ["lint"]}
   :execute (fn [{:keys [lint config]} {:keys [cwd]}]
              (try
-               (let [kondo-ns (clj-kondo-ns)
-                     run! (ns-resolve kondo-ns 'run!)
+               (let [run! (load/resolve! 'clj-kondo.core/run!)
                       ;; Paths under cwd only, like the file tools
                      paths (mapv #(physical-path cwd %) lint)
                      ;; no cache: linting reads, and the cache would write
@@ -2091,11 +2096,6 @@ Note: changes take effect on the next agent restart or reload."
 ;; Budget Tool
 ;; ---------------------------------------------------------------------------
 
-;; Lazy require accounting
-(defn- accounting-ns []
-  (require 'dvergr.chat.accounting)
-  (find-ns 'dvergr.chat.accounting))
-
 (register!
  {:name "budget"
   :description "Check your remaining budget and usage breakdown.
@@ -2134,34 +2134,27 @@ Note: changes take effect on the next agent restart or reload."
                 {:keys [chat-ctx]}]
              (if chat-ctx
                (try
-                 (let [acc-ns (accounting-ns)
-                       budget-status (ns-resolve acc-ns 'budget-status)
-                       format-budget (ns-resolve acc-ns 'format-budget)
-                       format-detailed-budget (ns-resolve acc-ns 'format-detailed-budget)
-                       estimate-chat-cost (ns-resolve acc-ns 'estimate-chat-cost)
-                       MICRODOLLARS-PER-DOLLAR (ns-resolve acc-ns 'MICRODOLLARS-PER-DOLLAR)
-
-                       ;; the chat context's budget, read where it is selected
-                       {:keys [total used by-type cost-by-type]} (if (:budget-signal chat-ctx)
-                                                                   ((requiring-resolve 'dvergr.chat.context/get-budget) chat-ctx)
+                 ;; The chat context's budget, read where it is selected.
+                 (let [{:keys [total used by-type cost-by-type]} (if (:budget-signal chat-ctx)
+                                                                   (chat-ctx/get-budget chat-ctx)
                                                                    {:total 0 :used 0 :by-type {}})
-                       status (budget-status total used)]
+                       status (accounting/budget-status total used)]
 
                    (case (or operation "check")
                      "check"
                      {:type :success
-                      :content (format-budget status)
+                      :content (accounting/format-budget status)
                       :metadata {:status status}}
 
                      "breakdown"
                      {:type :success
                       ;; dollars from what each resource cost, its count beside
-                      :content (format-detailed-budget status (or cost-by-type {}) by-type)
+                      :content (accounting/format-detailed-budget status (or cost-by-type {}) by-type)
                       :metadata {:status status :by-type by-type :cost-by-type cost-by-type}}
 
                      "estimate"
                      (if (and model input_tokens)
-                       (let [est (estimate-chat-cost model
+                       (let [est (accounting/estimate-chat-cost model
                                                      input_tokens
                                                      (or output_tokens 500))]
                          {:type :success
@@ -2171,7 +2164,7 @@ Note: changes take effect on the next agent restart or reload."
                                         "  Total cost:    $"
                                         (format "%.6f"
                                                 (/ (:estimated-microdollars est)
-                                                   (double @MICRODOLLARS-PER-DOLLAR)))
+                                                   (double accounting/MICRODOLLARS-PER-DOLLAR)))
                                         "\n\n"
                                         (if (> (:remaining status) (:estimated-microdollars est))
                                           "✓ Within budget"
@@ -2204,13 +2197,13 @@ Note: changes take effect on the next agent restart or reload."
 ;; ---------------------------------------------------------------------------
 
 (defn- current-daemon []
-  (some-> (requiring-resolve 'dvergr.orchestration.daemon/current-daemon) deref deref))
+  (some-> (load/resolve! 'dvergr.orchestration.daemon/current-daemon) deref deref))
 
 (defn- load-agent-profile
   "Persona markdown for `profile-name` — project-local `.dvergr/agents/<name>.md`
    first, else built-in `resources/agents/<name>.md` (dvergr.agent.persona)."
   [profile-name]
-  ((requiring-resolve 'dvergr.agent.persona/resolve-prompt) profile-name))
+  (persona/resolve-prompt profile-name))
 
 (defn- delegation-tools [profile-name]
   (if (= "developer" profile-name)
@@ -2223,7 +2216,7 @@ Note: changes take effect on the next agent restart or reload."
    (`:funded-program-kinds`, `resource/funded-grant?`)."
   [ceiling program-kind resources]
   (let [funded? (and (contains? (:funded-program-kinds ceiling) program-kind)
-                     ((requiring-resolve 'dvergr.resource/funded-grant?) resources))]
+                     (resource/funded-grant? resources))]
     (when-let [allowed (:program-kinds ceiling)]
       (when-not (or (contains? allowed program-kind) funded?)
         (throw (ex-info "Child program exceeds this execution's delegation authority"
@@ -2261,9 +2254,9 @@ Note: changes take effect on the next agent restart or reload."
         ;; inside a paid Run the child is funded from its wallet: its budget
         ;; and admissions for its model steps (`child-program-authority`)
         resources    (when (:funded-program-kinds agent-program-ceiling)
-                       {@(requiring-resolve 'dvergr.resource/microdollars)
+                       {resource/microdollars
                         (bigdec (Math/round (* 1e6 (double (or budget 0.50)))))
-                        @(requiring-resolve 'dvergr.resource/model-dispatches)
+                        resource/model-dispatches
                         (bigdec (* delegate-dispatches-per-step default-delegate-model-steps))})]
     (when-not (and room control-room)
       (throw (ex-info "Agent delegation requires a current discourse Room"
@@ -2273,16 +2266,16 @@ Note: changes take effect on the next agent restart or reload."
                       {:type ::no-delegation-context})))
     (enforce-delegation-authority! agent-program-ceiling program-kind resources)
     (let [model-policy (or model-policy
-                           ((requiring-resolve 'dvergr.model.providers/default-spec))
+                           (providers/default-spec)
                            (throw (ex-info "No LLM provider is available for delegated work"
                                            {:type ::no-delegation-provider})))
           agent-id     (keyword "delegate"
                                 (str (str/replace profile-name #"[^A-Za-z0-9_.-]" "-")
                                      "-" (random-uuid)))
-          make-roster  (requiring-resolve 'dvergr.agent.roster/make-roster)
-          make-agent   (requiring-resolve 'dvergr.agent.roster/make-agent)
-          hire-in!     (requiring-resolve 'dvergr.agent.program/hire-in!)
-          cancel!      (requiring-resolve 'dvergr.agent.program/cancel!)
+          make-roster  roster/make-roster
+          make-agent   roster/make-agent
+          hire-in!     (load/resolve! 'dvergr.agent.program/hire-in!)
+          cancel!      (load/resolve! 'dvergr.agent.program/cancel!)
           roster       (make-agent
                         (make-roster {:id :tool-delegation})
                         {:id agent-id

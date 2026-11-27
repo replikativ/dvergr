@@ -56,7 +56,12 @@
             [muschel.host.jvm :as host.jvm]
             [muschel.session :as msession]
             [org.replikativ.spindel.v2.core :as v2]
-            [taoensso.telemere :as tel]))
+            [taoensso.telemere :as tel]
+            [dvergr.chat.context :as chat-ctx]
+            [dvergr.intake.jail :as jail]
+            [dvergr.substrate.config :as cfg]
+            [dvergr.substrate.paths :as paths]
+            [muschel.builtins.git :as muschel-git]))
 
 ;; ============================================================================
 ;; Configuration
@@ -358,7 +363,7 @@
    `geschichte/workspace-lock`: a shell `git add`/`commit` cannot interleave
    with dvergr's own add-then-commit sequences (a `room_write` batch)."
   [conn]
-  (let [git ((requiring-resolve 'muschel.builtins.git/make) {})]
+  (let [git (muschel-git/make {})]
     (fn [argv filesystem env]
       (locking (geschichte/workspace-lock conn)
         (git argv filesystem env)))))
@@ -403,7 +408,7 @@
               ;; `:jail {:mirror dir :commands [...] …}`: real programs, under
               ;; bubblewrap over a mirror of the worktree (dvergr.intake.jail)
               :fallback-host (if jail
-                               ((requiring-resolve 'dvergr.intake.jail/host)
+                               (jail/host
                                 (host.jvm/make) filesystem (:mirror jail) jail)
                                (host.jvm/make))
               ;; Git over the workspace's repository: muschel's builtin, locked
@@ -477,8 +482,7 @@
 
    Stored under `[:dvergr/bash-session WORKSPACE-ID]`."
   [chat-ctx]
-  (let [world-of #((requiring-resolve
-                     'dvergr.chat.context/selected-execution-context) chat-ctx)
+  (let [world-of #(chat-ctx/selected-execution-context chat-ctx)
         world (world-of)]
     (binding [v2/*world* world]
       (let [ws (default-workspace)
@@ -495,11 +499,11 @@
   "The daemon's `:shell {:jail {...}}`, when set and bubblewrap is present,
    with the workspace's mirror under the state root."
   [workspace-key]
-  (when-let [cfg (try (get-in ((requiring-resolve 'dvergr.substrate.config/config)) [:shell :jail])
+  (when-let [cfg (try (get-in (cfg/config) [:shell :jail])
                       (catch Throwable _ nil))]
     (when (and (seq (:commands cfg))
                (try (zero? (:exit (clojure.java.shell/sh "bwrap" "--version"))) (catch Throwable _ false)))
-      (assoc cfg :mirror (java.io.File. (str ((requiring-resolve 'dvergr.substrate.paths/path) "jail")
+      (assoc cfg :mirror (java.io.File. (str (paths/path "jail")
                                              "/" (hash workspace-key)))))))
 
 (defn get-or-create-host!
@@ -507,8 +511,7 @@
    creating it on first use. See `get-or-create-session!` for why
    this is keyed by workspace path."
   [chat-ctx]
-  (let [world ((requiring-resolve
-                'dvergr.chat.context/selected-execution-context) chat-ctx)]
+  (let [world (chat-ctx/selected-execution-context chat-ctx)]
     (binding [v2/*world* world]
       (let [ws (default-workspace)
             key (if (map? ws) (:id ws) ws)

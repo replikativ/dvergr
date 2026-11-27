@@ -34,7 +34,8 @@
             [dvergr.chat.accounting :as acct]
             [dvergr.system.db :as sdb]
             [dvergr.system.rooms :as srooms]
-            [taoensso.telemere :as tel]))
+            [taoensso.telemere :as tel]
+            [dvergr.sandbox.ns.data :as ns-data]))
 
 ;; [room-id agent-id] → {:chat-ctx ChatContext :seen java.util.Set
 ;;                       :execution-ctx ExecutionContext :sandbox-opts map}
@@ -456,7 +457,7 @@
     ;; replaces the registered one; the old one retires
     (interpreters/replace! expected-interpreter interpreter (:execution-ctx entry))
     ;; its background inference jobs move with it (cancelled on its release)
-    ((requiring-resolve 'dvergr.sandbox.ns.data/adopt-foerster-session!) expected-interpreter interpreter))
+    (ns-data/adopt-foerster-session! expected-interpreter interpreter))
   (when published? (reset! published? true))
   (swap! room-agent-ctxs assoc key entry)
   (when system-prompt

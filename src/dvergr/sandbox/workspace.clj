@@ -10,7 +10,10 @@
    loading source here does not widen it."
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
-            [muschel.fs :as mfs]))
+            [muschel.fs :as mfs]
+            [dvergr.substrate.geschichte :as geschichte]
+            [dvergr.substrate.git :as git]
+            [org.replikativ.spindel.v2.core :as v2]))
 
 (def ^:dynamic *workspace-dir*
   "Explicit override for the directory the sandbox loads code from (mainly for
@@ -23,8 +26,8 @@
   "Virtual Geschichte workspace of the current world (step 6 names the
    sandbox's world explicitly)."
   []
-  ((requiring-resolve 'dvergr.substrate.geschichte/optional-workspace)
-   ((requiring-resolve 'org.replikativ.spindel.v2.core/current-world))))
+  (geschichte/optional-workspace
+   (v2/current-world)))
 
 (defn room-workspace-root
   "The workspace root of the bound ROOM (or fork), or nil when none is in scope:
@@ -37,7 +40,7 @@
       (when-let [workspace (current-virtual-workspace)]
         {:id (:id workspace)
          :root "/"
-         :fs ((requiring-resolve 'dvergr.substrate.geschichte/filesystem)
+         :fs (geschichte/filesystem
               workspace)})))
 
 (defn workspace-root
@@ -52,7 +55,7 @@
   prediction of that prompt made before the Attempt's sandbox exists."
   []
   (or (room-workspace-root)
-      (io/file ((requiring-resolve 'dvergr.substrate.git/safe-workspace-root)))))
+      (io/file (git/safe-workspace-root))))
 
 (def ^:dynamic *workspace-roots*
   "Ordered override list of roots the load-fn searches — a room's own repo first,

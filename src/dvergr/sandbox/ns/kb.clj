@@ -11,7 +11,9 @@
             [dvergr.runtime.ctx :as runtime-ctx]
             [dvergr.runtime.host :as host]
             [org.replikativ.spindel.v2.core :as v2]
-            [dvergr.sandbox.ns.doc :as doc]))
+            [dvergr.sandbox.ns.doc :as doc]
+            [dvergr.room.registry :as rreg]
+            [dvergr.room.store :as rstore]))
 
 (defn add-llm-ns!
   "Expose cheap one-shot LLM calls as 'llm namespace in SCI.
@@ -28,14 +30,13 @@
    `chat-ctx`, calls are the agent's spend: refused over budget and charged,
    as the `llm_call` tool is (`dvergr.agent.turn/rebind-working-ctx!` binds it)."
   [sci-ctx & [agent-program-ceiling chat-ctx effects]]
-  (load/require! 'dvergr.tools.llm-call)
-  (let [raw-call-fn  @(ns-resolve 'dvergr.tools.llm-call 'cheap-llm-call)
+  (let [raw-call-fn  @(load/resolve! 'dvergr.tools.llm-call/cheap-llm-call)
         call-fn      (fn [& args]
                        (when (false? (:provider-effects? agent-program-ceiling))
                          (throw (ex-info
                                  "LLM provider effects exceed this sandbox's delegation ceiling"
                                  {:type ::provider-effects-disallowed})))
-                       (when (and chat-ctx ((requiring-resolve 'dvergr.chat.context/budget-exceeded?) chat-ctx))
+                       (when (and chat-ctx ((load/resolve! 'dvergr.chat.context/budget-exceeded?) chat-ctx))
                          (throw (ex-info "Budget exceeded — llm call refused" {:type :budget-exceeded})))
                        ;; The documented 2-arity: default opts.
                        (effects/perform!
@@ -44,7 +45,7 @@
                                  :result-of :text}
                         #(let [result (apply raw-call-fn (cond-> (vec args) (= 2 (count args)) (conj {})))]
                            (when chat-ctx
-                             ((requiring-resolve 'dvergr.tools.llm-call/account-response!) chat-ctx result))
+                             ((load/resolve! 'dvergr.tools.llm-call/account-response!) chat-ctx result))
                            result)))
         summarize-fn (fn [content & [opts]]
                        (call-fn "Summarize the key points concisely:"
@@ -140,33 +141,28 @@
    namespace (mounted, merged with the DB surface, by `dvergr.sandbox.ns.room`).
    Persistent rooms + forks are behind one surface — same for agents, TUI, web."
   [spindel-ctx & [agent-program-ceiling source-room {:keys [acting-agent effects]}]]
-  (load/require! 'dvergr.discourse)
-  (load/require! 'dvergr.rooms)
-  (load/require! 'dvergr.room.registry)
-  (load/require! 'dvergr.room.store)
-  (load/require! 'dvergr.rooms.forks)
   (let [selected-ctx    #(runtime-ctx/selected-world spindel-ctx)
-        fork-diff*      @(ns-resolve 'dvergr.rooms.forks 'fork-diff)
-        fork-review*    @(ns-resolve 'dvergr.rooms.forks 'review)
-        fork-classify*  @(ns-resolve 'dvergr.rooms.forks 'classify)
-        post*           @(ns-resolve 'dvergr.discourse 'post!)
-        msg*            @(ns-resolve 'dvergr.discourse 'message)
-        join-disc*      @(ns-resolve 'dvergr.discourse 'join)
-        leave-disc*     @(ns-resolve 'dvergr.discourse 'leave)
-        messages*       @(ns-resolve 'dvergr.discourse 'messages)
-        fork-room*      @(ns-resolve 'dvergr.discourse 'fork-room)
-        merge-room*     @(ns-resolve 'dvergr.discourse 'merge-room)
-        discard-outcome* @(ns-resolve 'dvergr.discourse 'discard-outcome)
-        create-room!*   @(ns-resolve 'dvergr.rooms 'create-room!)
-        join-agent!*    @(ns-resolve 'dvergr.rooms 'join-agent!)
-        leave-agent!*   @(ns-resolve 'dvergr.rooms 'leave-agent!)
-        set-parent!*    @(ns-resolve 'dvergr.rooms 'set-parent!)
-        archive-room!*  @(ns-resolve 'dvergr.rooms 'archive-room!)
-        get-by-slug*    @(ns-resolve 'dvergr.rooms 'get-room-by-slug)
-        slug->id*       @(ns-resolve 'dvergr.room.store 'slug->room-id)
-        rreg-lookup*    @(ns-resolve 'dvergr.room.registry 'lookup)
-        rreg-list*      @(ns-resolve 'dvergr.room.registry 'list-rooms)
-        rreg-children*  @(ns-resolve 'dvergr.room.registry 'children)
+        fork-diff*      @(load/resolve! 'dvergr.rooms.forks/fork-diff)
+        fork-review*    @(load/resolve! 'dvergr.rooms.forks/review)
+        fork-classify*  @(load/resolve! 'dvergr.rooms.forks/classify)
+        post*           @(load/resolve! 'dvergr.discourse/post!)
+        msg*            @(load/resolve! 'dvergr.discourse/message)
+        join-disc*      @(load/resolve! 'dvergr.discourse/join)
+        leave-disc*     @(load/resolve! 'dvergr.discourse/leave)
+        messages*       @(load/resolve! 'dvergr.discourse/messages)
+        fork-room*      @(load/resolve! 'dvergr.discourse/fork-room)
+        merge-room*     @(load/resolve! 'dvergr.discourse/merge-room)
+        discard-outcome* @(load/resolve! 'dvergr.discourse/discard-outcome)
+        create-room!*   @(load/resolve! 'dvergr.rooms/create-room!)
+        join-agent!*    @(load/resolve! 'dvergr.rooms/join-agent!)
+        leave-agent!*   @(load/resolve! 'dvergr.rooms/leave-agent!)
+        set-parent!*    @(load/resolve! 'dvergr.rooms/set-parent!)
+        archive-room!*  @(load/resolve! 'dvergr.rooms/archive-room!)
+        get-by-slug*    @(load/resolve! 'dvergr.rooms/get-room-by-slug)
+        slug->id*       rstore/slug->room-id
+        rreg-lookup*    rreg/lookup
+        rreg-list*      rreg/list-rooms
+        rreg-children*  rreg/children
         registry*       (find-ns 'dvergr.room.registry)
         rstore-ns*      (find-ns 'dvergr.room.store)
         current-source-room (fn []
@@ -345,7 +341,7 @@
         root-fn     (fn []
                       (binding [v2/*world* (selected-ctx)]
                         (view (or (rreg-lookup* :daemon)
-                                  ((requiring-resolve 'dvergr.room.registry/discourse-root))))))]
+                                  (rreg/discourse-root)))))]
     (doc/with-docs
       (through-boundary
        effects

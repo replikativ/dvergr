@@ -36,7 +36,12 @@
             [dvergr.runtime.ctx :as runtime-ctx]
             [dvergr.runtime.allocation :as allocation]
             [dvergr.runtime.bounded-output :as output]
-            [dvergr.system.db :as sdb])
+            [dvergr.system.db :as sdb]
+            [dvergr.room.registry :as rreg]
+            [dvergr.substrate.config :as cfg]
+            [dvergr.substrate.geschichte :as geschichte]
+            [dvergr.substrate.git :as git]
+            [dvergr.system.rooms :as sys-rooms])
   (:import [java.lang.management ManagementFactory]))
 
 ;; ---------------------------------------------------------------------------
@@ -1101,14 +1106,14 @@
   [execution-ctx capability-id room-id receipts]
   (let [binding-resolver (when capability-id
                            (runtime-ctx/sandbox-binding-resolver execution-ctx capability-id))
-        relations #(authority/relations ((requiring-resolve 'dvergr.room.registry/list-rooms)))]
+        relations #(authority/relations (rreg/list-rooms))]
     (effects/boundary-resolver
      binding-resolver receipts
      {:relations relations
       :write-refusal (fn [effect]
                        ;; Database handles check their exact target themselves.
                        (when-not (= :db/transact (:effect effect))
-                         ((requiring-resolve 'dvergr.system.rooms/effect-write-refusal)
+                         (sys-rooms/effect-write-refusal
                           (runtime-ctx/selected-world execution-ctx)
                           (or (some-> binding-resolver (apply []) :room-id) room-id) effect)))
       :world #(effects/world-handlers (runtime-ctx/selected-world execution-ctx))
@@ -1161,11 +1166,11 @@
                                  spindel-ctx capability-id f args)))
         workspace-resolver
         (fn []
-          ((requiring-resolve 'dvergr.substrate.geschichte/optional-workspace)
+          (geschichte/optional-workspace
            (runtime-ctx/selected-world spindel-ctx)))
-        workspace  ((requiring-resolve 'dvergr.substrate.geschichte/optional-workspace) spindel-ctx)
+        workspace  (geschichte/optional-workspace spindel-ctx)
         filesystem (when workspace
-                     ((requiring-resolve 'dvergr.substrate.geschichte/filesystem)
+                     (geschichte/filesystem
                       workspace))
         ;; The agent's PROJECT is its room's OWN git repo (a per-room yggdrasil git
         ;; system), not the daemon's cwd. Default `fs`/`git`/`proc` (and so the
@@ -1177,7 +1182,7 @@
         ;; `.dvergr/workspace` clone — NEVER the host cwd / dvergr source tree.
         cwd        (or base-path
                        (when workspace "/")
-                       ((requiring-resolve 'dvergr.substrate.git/safe-workspace-root)))]
+                       (git/safe-workspace-root))]
     (binding [v2/*world* spindel-ctx]
       ;; The agent's DATA lives in ITS room (fork-aware) — `*room*` = the room's own
       ;; datahike (messages store), `*kb*` = its knowledge base — never system-db.
@@ -1227,8 +1232,7 @@
                         :filesystem-resolver
                         (when workspace
                           #(when-let [workspace (workspace-resolver)]
-                             ((requiring-resolve
-                               'dvergr.substrate.geschichte/filesystem)
+                             (geschichte/filesystem
                               workspace)))
                         :effects boundary)
     ;; (proc folded into the muschel-backed babashka.process — add-bash-ns! in turn.clj)
@@ -1239,14 +1243,13 @@
     ;; Boundary secret injection (doc/effects.md, section Secrets at the boundary): build the
     ;; host-side secret registry from config `:secrets` (resolved against the host
     ;; env), and share it between `env` (returns placeholders) and `http`
-    ;; (substitutes at egress + scrubs the response). requiring-resolve to avoid a
-    ;; sandbox→config compile dep; nil specs ⇒ empty registry ⇒ no-op.
+    ;; (substitutes at egress and scrubs the response).
     (let [fixture (v2/get-in-world spindel-ctx [:dvergr.sandbox.ns.io/http-fixture])
           secret-specs (when-not fixture
-                         (try ((requiring-resolve 'dvergr.substrate.config/secret-specs))
+                         (try (cfg/secret-specs)
                               (catch Throwable _ nil)))
           sandbox-env  (if fixture (:env fixture)
-                           (try ((requiring-resolve 'dvergr.substrate.config/sandbox-env))
+                           (try (cfg/sandbox-env)
                                 (catch Throwable _ nil)))
           secrets      (ns-io/build-secret-registry secret-specs)]
       (when binding-swap!

@@ -21,8 +21,7 @@
             [dvergr.sandbox :as sandbox]
             [dvergr.sandbox.extensions :as extensions]
             [dvergr.sandbox.ns.io :as ns-io]
-            ;; loaded so add-process-ns! can (find-ns 'dvergr.agent.process)
-            [dvergr.agent.process]))
+            [dvergr.sandbox.ns.kb :as ns-kb]))
 
 ;; ----------------------------------------------------------------------------
 ;; The ONE working-context factory.
@@ -87,7 +86,7 @@
           (ns-io/add-bash-ns!    sci cctx boundary)
           (ns-io/add-media-ns!   sci cctx boundary)
           ;; model calls from code are the agent's spend, charged to this chat
-          ((requiring-resolve 'dvergr.sandbox.ns.kb/add-llm-ns!) sci agent-program-ceiling cctx boundary)
+          (ns-kb/add-llm-ns! sci agent-program-ceiling cctx boundary)
           (ns-io/add-process-ns! sci cctx boundary)
           ;; the AgentDef's own extensions (:sandbox), after the standard surface
           (when-let [ids (seq (or sandbox-extensions (:sandbox-extensions cctx)))]

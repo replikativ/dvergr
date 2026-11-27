@@ -1,7 +1,7 @@
 (ns dvergr.sandbox.ns.data
   "SCI injectors — spindel sync/combinators/signals,
    and probabilistic inference. Split out of dvergr.sandbox (Phase 4)."
-  (:require [dvergr.runtime.allocation :as allocation] [dvergr.substrate.load :as load]
+  (:require [dvergr.runtime.allocation :as allocation]
             [sci.core :as sci]
             [dvergr.agent.roster :as roster]
             [dvergr.resource :as resource]
@@ -12,26 +12,31 @@
             [org.replikativ.spindel.v2.core :as v2]
             [org.replikativ.spindel.v2.combinators :as comb]
             [org.replikativ.spindel.incremental.interval :as iv]
-            [org.replikativ.spindel.v2.sci :as v2sci]))
+            [org.replikativ.spindel.v2.sci :as v2sci]
+            [org.replikativ.foerster.core :as foerster]
+            [org.replikativ.foerster.dist]
+            [org.replikativ.foerster.effects]
+            [org.replikativ.foerster.inference.steer :as steer]
+            [org.replikativ.foerster.measure :as measure]
+            [org.replikativ.foerster.sandbox :as foerster-sandbox]
+            [org.replikativ.foerster.weights :as weights]))
 
 (defn- portable-posterior
   "Project a native Spindel measure before it crosses into SCI. Execution
    contexts and their process-local executors deliberately do not survive."
   [measure]
-  (let [measure-ns  (find-ns 'org.replikativ.foerster.measure)
-        contexts    (@(ns-resolve measure-ns 'get-contexts) measure)
-        value-of    @(ns-resolve measure-ns 'get-value)
-        log-weights (vec (@(ns-resolve measure-ns 'get-log-weights) measure))
-        values      (mapv value-of contexts)
-        worlds      (@(ns-resolve measure-ns 'world-descriptors) measure)
+  (let [contexts    (measure/get-contexts measure)
+        log-weights (vec (measure/get-log-weights measure))
+        values      (mapv measure/get-value contexts)
+        worlds      (measure/world-descriptors measure)
         posterior   {:posterior/values values
                      :posterior/log-weights log-weights
                      :posterior/weights
-                     ((requiring-resolve 'org.replikativ.foerster.weights/normalize-log-weights) log-weights)
+                     (weights/normalize-log-weights log-weights)
                      :posterior/ess
-                     (@(ns-resolve measure-ns 'effective-sample-size) measure)
+                     (measure/effective-sample-size measure)
                      :posterior/log-marginal
-                     (@(ns-resolve measure-ns 'log-marginal) measure)
+                     (measure/log-marginal measure)
                      :posterior/worlds worlds}]
     (when-not (roster/data-value? posterior)
       (throw (ex-info "Inference result is not portable data"
@@ -69,7 +74,7 @@
        :type :empirical})))
 
 (defn- posterior-predict [posterior pred-fn samples]
-  (let [indices    ((requiring-resolve 'org.replikativ.foerster.weights/systematic-resample)
+  (let [indices    (weights/systematic-resample
                     (:posterior/weights posterior) samples)
         values     (:posterior/values posterior)]
     (mapv #(pred-fn (nth values %)) indices)))
@@ -311,13 +316,6 @@
 
    NOTE: needs an interpreter with v2.sci installed (`sandbox/create-interpreter`)."
   [sci-ctx]
-  ;; Load JVM-side namespaces (auto-registers effects on load)
-  (require '[org.replikativ.foerster.effects])
-  (require '[org.replikativ.foerster.core :as infer*])
-  (require '[org.replikativ.foerster.measure   :as measure*])
-  (require '[org.replikativ.foerster.dist :as dist*])
-  (require '[org.replikativ.foerster.inference.steer :as steer*])
-
   ;; Distribution constructors (foerster.dist: raster's names and
   ;; parameterizations; gamma's second parameter is the scale)
   (sci/add-namespace! sci-ctx 'dist
@@ -337,11 +335,7 @@
   ;; capability call fails there, see dvergr.runtime.ctx/selected-world),
   ;; and a fork per particle costs about three times as much. A model that
   ;; needs room state asks for :world-policy :fork.
-  (let [smc*        @(resolve 'org.replikativ.foerster.core/smc-infer)
-        importance* @(resolve 'org.replikativ.foerster.core/importance-sampling)
-        kernel*     @(resolve 'org.replikativ.foerster.core/kernel-infer)
-        steer*      @(resolve 'org.replikativ.foerster.inference.steer/model)
-        world-opts  (fn [opts]
+  (let [world-opts  (fn [opts]
                       (funded-world-opts (merge {:world-policy :fresh} (or opts {}))))
         ;; each particle calls the model in its own world (foerster on v2):
         ;; a model is a fn of no arguments returning a task (its effects
@@ -357,27 +351,27 @@
        {'smc-infer (fn
                      ([m particles]
                       (posterior-spin
-                       (smc* (model m) particles (world-opts nil))))
+                       (foerster/smc-infer (model m) particles (world-opts nil))))
                      ([m particles opts]
                       (posterior-spin
-                       (smc* (model m) particles (world-opts opts)))))
+                       (foerster/smc-infer (model m) particles (world-opts opts)))))
         'importance-sampling
         (fn
           ([m particles]
            (posterior-spin
-            (importance* (model m) particles (world-opts nil))))
+            (foerster/importance-sampling (model m) particles (world-opts nil))))
           ([m particles opts]
            (posterior-spin
-            (importance* (model m) particles (world-opts opts)))))
+            (foerster/importance-sampling (model m) particles (world-opts opts)))))
         'kernel-infer
         (fn
           ([m kernel particles]
            (posterior-spin
-            (kernel* (model m) kernel particles (world-opts nil))))
+            (foerster/kernel-infer (model m) kernel particles (world-opts nil))))
           ([m kernel particles opts]
            (posterior-spin
-            (kernel* (model m) kernel particles (world-opts opts)))))
-        'steer       (fn [opts] (fn [] (steer* opts)))
+            (foerster/kernel-infer (model m) kernel particles (world-opts opts)))))
+        'steer       (fn [opts] (fn [] (steer/model opts)))
         'query       posterior-query
         'predict     posterior-predict
         'values      :posterior/values
@@ -426,8 +420,8 @@
    run in fresh worlds."
   [sci-ctx execution-ctx]
   (add-inference-ns! sci-ctx)
-  (let [namespaces @(requiring-resolve 'org.replikativ.foerster.sandbox/namespaces)
-        docs @(requiring-resolve 'org.replikativ.foerster.sandbox/docs)
+  (let [namespaces foerster-sandbox/namespaces
+        docs foerster-sandbox/docs
         nss (locking foerster-sessions
               (:namespaces
                (or (.get foerster-sessions (:env sci-ctx))
@@ -474,7 +468,7 @@
                               (let [s (.get foerster-sessions (:env sci-ctx))]
                                 (.remove foerster-sessions (:env sci-ctx))
                                 s))]
-    (let [cancel-job! @(requiring-resolve 'org.replikativ.foerster.sandbox/cancel-job!)]
+    (let [cancel-job! foerster-sandbox/cancel-job!]
       (doseq [js (cons jobs also)
               job (locking js (vec js))]
         (try (cancel-job! job) (catch Throwable _ nil))))))

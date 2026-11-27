@@ -50,7 +50,9 @@
             [hasch.core :as hasch]
             [org.replikativ.spindel.v2.core :as v2]
             [dvergr.substrate.systems :as systems]
-            [yggdrasil.protocols :as yp]))
+            [yggdrasil.protocols :as yp]
+            [dvergr.agent.workflow :as workflow]
+            [dvergr.substrate.load :as load]))
 
 (def default-spec
   {:review/checks [:fork/review-tier]
@@ -250,10 +252,10 @@
    Callback metadata supplies review!'s ops invocation and
    token cleanup, including when checks fail before the model is asked."
   [daemon room world spec caller]
-  (let [spec ((requiring-resolve 'dvergr.agent.workflow/bounded-reviewer-spec)
+  (let [spec (workflow/bounded-reviewer-spec
               room {:daemon daemon :principal caller} spec)
-        invoke (requiring-resolve 'dvergr.ops/invoke)
-        resolve-room (requiring-resolve 'dvergr.ops/resolve-room)
+        invoke (load/resolve! 'dvergr.ops/invoke)
+        resolve-room (load/resolve! 'dvergr.ops/resolve-room)
         fork (or (resolve-room daemon (room-arg world))
                  (throw (ex-info "No retained world" {:world world})))
         world (room-arg (:id fork))
