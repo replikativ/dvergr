@@ -1236,7 +1236,9 @@
             (is (wait-until #(= :cancelled
                                 (:run/status (program/observe room handle)))
                             1000))))
-        (is (empty? (run/active-runs (:id room)))))
+        ;; the durable :cancelled is written before the live lease is
+        ;; released: no Run stays active, eventually
+        (is (wait-until #(empty? (run/active-runs (:id room))) 2000)))
       (finally
         (d/close-room! room)))))
 
