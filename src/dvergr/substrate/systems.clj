@@ -29,6 +29,7 @@
    remembers each one's parent world (`parent-world`)."
   (:require [org.replikativ.spindel.v2.core :as v2]
             [org.replikativ.spindel.v2.yggdrasil :as ygg]
+            [yggdrasil.adapters.geschichte :as gy]
             [yggdrasil.protocols :as yp])
   (:import [java.util Collections Map WeakHashMap]))
 
@@ -104,6 +105,10 @@
 
 (defn merge-rank [type] (get merge-ranks type 2))
 
+(defn- locate-geschichte-workspace [{:keys [handle]}]
+  (when-let [workspace-id (gy/workspace-id handle)]
+    {:workspace-id workspace-id}))
+
 (defn register!
   "Registers `sys` in world `w` as a system of dvergr `type` and returns its
    id. `opts`: `:id` (default the system's own id), `:policy` (the layer's
@@ -113,6 +118,9 @@
   ([w sys type {:keys [id policy meta]}]
    (require-world! w "register!")
    (let [meta (merge {:type type :merge-rank (merge-rank type)} meta)
+         policy (if (= :geschichte (yp/system-type sys))
+                  (merge {:locate locate-geschichte-workspace} policy)
+                  policy)
          sid (ygg/register! w sys (cond-> {:meta meta}
                                     id (assoc :id id)
                                     policy (assoc :policy policy)))]
