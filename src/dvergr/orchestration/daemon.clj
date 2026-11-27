@@ -616,10 +616,15 @@
 ;; ---------------------------------------------------------------------------
 (defonce ^:private gc-task (atom nil)) ; the GC loop's task, or nil
 
-(defn- run-gc-sweep! [{:keys [retention-days]}]
-  (let [remove-before (when retention-days
-                        (java.util.Date. (- (System/currentTimeMillis)
-                                            (* (long retention-days) 24 60 60 1000))))
+(defn- retention-cutoff
+  "The instant `:retention-days` of the `:gc` config reach back to, or nil
+   when none is set."
+  [{:keys [retention-days]}]
+  (when retention-days
+    (java.util.Date. (- (System/currentTimeMillis) (* (long retention-days) 24 60 60 1000)))))
+
+(defn- run-gc-sweep! [gc-cfg]
+  (let [remove-before (retention-cutoff gc-cfg)
         ;; the retention also expires the checkpoints of stopped Runs
         opts (cond-> {} remove-before (assoc :remove-before remove-before :release-before remove-before))]
     (try (let [r (srooms/gc-stores! opts)]
@@ -875,12 +880,16 @@
           (tel/log! {:level :warn :id :rooms/fork-rows-cleanup-failed :data {:error (.getMessage e)}}
                     "Fork row cleanup failed")))
         ;; Run checkpoint pins no checkpoint names (port step 7, §4.4):
-        ;; after the fork rows, before any collection
+        ;; after the fork rows, before any collection. With a configured
+        ;; `:gc :retention-days` the stopped Runs' checkpoints older than it
+        ;; are released first, whether or not storage collection is enabled
       (try
-        (let [{:keys [deleted]} (checkpoint/sweep-pins!)]
-          (when (seq deleted)
-            (tel/log! {:id :rooms/checkpoint-pins-swept :data {:deleted deleted}}
-                      (str "Deleted " (count deleted) " unneeded Run checkpoint pin(s)"))))
+        (let [cutoff (when (map? (:gc config)) (retention-cutoff (:gc config)))
+              {:keys [deleted released]} (checkpoint/sweep-pins! (cond-> {} cutoff (assoc :release-before cutoff)))]
+          (when (or (seq deleted) (seq released))
+            (tel/log! {:id :rooms/checkpoint-pins-swept :data {:deleted deleted :released released}}
+                      (str "Released " (count released) " expired Run checkpoint(s), deleted "
+                           (count deleted) " unneeded pin(s)"))))
         (catch Throwable e
           (tel/log! {:level :warn :id :rooms/checkpoint-pin-sweep-failed :data {:error (.getMessage e)}}
                     "Run checkpoint pin sweep failed")))

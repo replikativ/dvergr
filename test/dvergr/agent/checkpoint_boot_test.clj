@@ -14,6 +14,7 @@
             [datahike.versioning :as dv]
             [dvergr.agent.checkpoint :as checkpoint]
             [dvergr.agent.conversation-capture :as capture]
+            [dvergr.agent.run :as run]
             [dvergr.agent.world :as world]
             [dvergr.ops :as ops]
             [dvergr.orchestration.daemon :as daemon]
@@ -83,8 +84,9 @@
      :repo-base {:checkpoint (checkpoint/geschichte-origin (systems/system ww repo))}}))
 
 (defn- held-checkpoint!
-  "A failed Run of `room` holding a checkpoint with `bases`: its pin name."
-  [room bases]
+  "A failed Run of `room` holding a checkpoint with `bases` (that ended at
+   `ended-at`, default now): its pin name."
+  [room bases & [ended-at]]
   (let [st (:store room) rid (room-store/conversation-id room)
         id (random-uuid) now (java.util.Date.)
         row {:run/id id :run/kind :agent-task :run/room (:id room) :run/actor :worker
@@ -96,7 +98,7 @@
                                         :task "boot" :conversation (capture/manifest prepared) :bases bases})]
     (room-store/-store-run! st rid row)
     (room-store/-record-run-checkpoint! st rid id nil record prepared)
-    (room-store/-store-run! st rid (assoc row :run/status :failed :run/ended-at now))
+    (room-store/-store-run! st rid (assoc row :run/status :failed :run/ended-at (or ended-at now)))
     (checkpoint/pin-name record)))
 
 (deftest pins-survive-boot-cleanup-and-zero-grace-gc
@@ -170,4 +172,48 @@
                             (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))))
               (stop! d))
             (catch Throwable t (stop! d) (throw t)))))
+      (finally (paths/set-home! prev-home)))))
+
+(deftest boot-expires-checkpoints-by-retention-with-collection-off
+  ;; `:gc {:retention-days n}` without `:enabled? true`: no storage collection
+  ;; runs, but the boot's sweep still releases what the retention expired
+  (let [prev-home (paths/home)
+        base (str (System/getProperty "java.io.tmpdir") "/dvergr-checkpoint-boot-expiry-" (random-uuid))
+        seed (seed-repo! (str base "/seed"))
+        home (str base "/home")
+        start! (fn [config] (paths/set-home! home) (sdb/reset-conn!) (daemon/start! config))
+        stop! (fn [d] (try (daemon/stop! d) (finally (sdb/reset-conn!))))
+        slug "ckpt-boot-expiry"
+        old (java.util.Date. (- (System/currentTimeMillis) (* 10 24 3600 1000)))]
+    (try
+      (with-redefs [gs/sandbox-repo (constantly seed)]
+        (let [state
+              (let [d (start! {:agents {}})]
+                (try
+                  (let [room (ops/resolve-room d (:id (ops/invoke d principal/local-principal :room/create
+                                                                  {:title slug :slug slug})))
+                        rid (:room/id (sdb/room-by-slug slug))
+                        kb (rooms/kb-system-name (:system/scope (:system (first (sdb/systems-for-room-of-type rid :kb)))))
+                        hk (first (forks/room-system slug kb))
+                        kb-base {:snapshot (str (dh/commit-id @(:conn hk)))}
+                        expired (held-checkpoint! room {kb kb-base} old)
+                        recent (held-checkpoint! room {kb kb-base})]
+                    (is (= :created (checkpoint/pin! hk kb-base expired)))
+                    (is (= :created (checkpoint/pin! hk kb-base recent)))
+                    {:kb kb :expired expired :recent recent})
+                  (finally (stop! d))))
+              d (start! {:agents {} :gc {:retention-days 1}})]
+          (try
+            (let [room (ops/resolve-room d slug)
+                  hk (first (forks/room-system slug (:kb state)))
+                  branches (set (yp/branches hk))
+                  holders (into {} (keep (fn [r] (when-let [rec (checkpoint/run-record r)]
+                                                   [(checkpoint/pin-name rec) (:run/id r)])))
+                                (run/runs room))]
+              (is (not (rooms/storage-gc-enabled?)) "storage collection is off")
+              (is (not (contains? holders (:expired state))) "the expired checkpoint was released at boot")
+              (is (not (contains? branches (keyword (:expired state)))) "and its pin deleted")
+              (is (contains? holders (:recent state)) "a checkpoint within the retention is kept")
+              (is (contains? branches (keyword (:recent state)))))
+            (finally (stop! d)))))
       (finally (paths/set-home! prev-home)))))
