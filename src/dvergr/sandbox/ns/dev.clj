@@ -1,9 +1,8 @@
 (ns dvergr.sandbox.ns.dev
   "SCI injectors — the agent dev kit: clojure.repl, clojure.repl.deps (gated
-   add-libs via dvergr.sandbox.deps, inline-required), and hiccup HTML. Split out
+   add-libs via dvergr.sandbox.deps), and hiccup HTML. Split out
    of dvergr.sandbox (Phase 4 decomposition)."
   (:require [dvergr.runtime.host :as host]
-            [dvergr.substrate.load :as load]
             [dvergr.effects :as effects]
             [clojure.string :as str]
             [sci.core :as sci]

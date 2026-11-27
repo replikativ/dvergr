@@ -21,7 +21,9 @@
             [dvergr.sandbox :as sandbox]
             [dvergr.sandbox.extensions :as extensions]
             [dvergr.sandbox.ns.io :as ns-io]
-            [dvergr.sandbox.ns.kb :as ns-kb]))
+            [dvergr.sandbox.ns.kb :as ns-kb]
+            ;; Preload the process operations used by the SCI adapter.
+            [dvergr.agent.process]))
 
 ;; ----------------------------------------------------------------------------
 ;; The ONE working-context factory.

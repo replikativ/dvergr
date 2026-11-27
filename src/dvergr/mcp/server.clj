@@ -313,9 +313,8 @@
 
 (defn sync-registry-tools!
   "Serve every tool of the `dvergr.tools` registry as a room-scoped coding tool,
-   as the registry is now: tools register as their namespaces load (mail and
-   schedule tools when the daemon starts, after this namespace), so the list
-   follows the registry rather than a snapshot. A name an op, `repl_describe`
+   as the registry is now: tools register as their namespaces load, so the list
+   follows the live registry. A name an op, `repl_describe`
    or an explicit `register-tool!` holds is left to it. Clients hear of a
    change through tools/list_changed."
   []
