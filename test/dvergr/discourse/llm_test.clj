@@ -568,6 +568,45 @@
           (deliver gate true)
           (d/close-room! r))))))
 
+(deftest a-reply-whose-obligation-the-participant-abandoned-is-not-posted
+  (testing "leaving while the joined turn's reply is on its way: the abandonment wins the obligation and the reply is not posted"
+    (let [r (test-room-opts {:id :run-leave-reply-in-flight :store (memory/make)})
+          turn-fn (fn [chat-ctx _opts]
+                    (cc/add-message! chat-ctx {:role :assistant :content "an answer after leaving"})
+                    :complete)
+          claim! @#'d/claim-obligation!
+          paused (promise)
+          gate (promise)]
+      (binding [v2/*world* (:ctx r)]
+        (d/join r (llm/llm-agent {:id :worker :spec {:provider :mock :model "mock"} :run-turn-fn turn-fn})))
+      ;; the turn has joined and handed its reply over; the participant's
+      ;; emission is held just before it claims the reply's obligation, and
+      ;; the interrupt of the participant's cancellation does not cut it
+      ;; short (host work an interrupt does not reach, K4)
+      (with-redefs [d/claim-obligation! (fn [p token]
+                                          (deliver paused true)
+                                          (let [escape (+ (System/currentTimeMillis) wait-ms)]
+                                            (loop []
+                                              (when-not (or (true? (try (deref gate 100 nil)
+                                                                        (catch InterruptedException _ nil)))
+                                                            (> (System/currentTimeMillis) escape))
+                                                (recur))))
+                                          (claim! p token))]
+        (try
+          (d/post! r (d/message :alice :worker "go"))
+          (is (= true (deref paused wait-ms ::timeout)))
+          (let [leaving (future (d/leave r :worker))]
+            (is (await-condition #(= :cancelled (:run/status (first (run/runs r)))) wait-ms)
+                "the abandonment settled the Run while the reply waits")
+            (deliver gate true)
+            (is (nil? (deref leaving wait-ms ::timeout))))
+          (is (= :participant-left (:run/reason (first (run/runs r)))))
+          (is (not-any? #(= "an answer after leaving" (:content %)) (d/messages r {:limit 20}))
+              "no reply is posted for an abandoned obligation")
+          (finally
+            (deliver gate true)
+            (d/close-room! r)))))))
+
 (defn- refuse-terminal-writes [delegate n]
   (let [refused (atom 0)]
     (reify store/PRoomStore

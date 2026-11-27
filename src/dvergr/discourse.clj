@@ -605,36 +605,46 @@
 (defn- emit-reply!
   "Route a reply-spec from `p` into `room`, preserving the triggering Message's
    immediate-parent and thread-root identities. Non-message events start a new
-   thread if they produce conversational output."
+   thread if they produce conversational output.
+
+   A reply carrying an obligation whose obligation was settled before it
+   (the participant left: `settle-obligations!`) is not posted: claiming the
+   obligation is the one serialization point, so either the reply or the
+   abandonment holds it, never both."
   [room p reply-spec parent-message]
   (when reply-spec
-    (let [callbacks (claim-obligation! p (get reply-spec obligation-key))
-          emitted
-          (try
-            (let [[emitted done]
-                  ;; admitted under the Room's lock, so a holder that waited
-                  ;; for the posts in flight sees none appear
-                  (locking (:meta room)
-                    (ensure-reply-admitted! room)
-                    (route-and-log!
-                     room
-                     (if parent-message
-                       (reply (:id p) (:to reply-spec) (:content reply-spec)
-                              parent-message (:metadata reply-spec))
-                       (message (:id p) (:to reply-spec) (:content reply-spec)
-                                nil (:metadata reply-spec)))))]
-              (bus/await-post! (:bus room) done)
-              emitted)
-            (catch Throwable t
-              (when-let [on-failed (:on-failed callbacks)]
-                (run-callback! p ::reply-failure-callback-error on-failed t))
-              (throw t)))]
-      (when-let [on-emitted (:on-emitted callbacks)]
-        ;; The reply is already durable. A failing callback is not an emission
-        ;; failure; the lifecycle owner retained its retryable active
-        ;; projection when its terminal write failed.
-        (run-callback! p ::reply-emitted-callback-error on-emitted emitted))
-      emitted)))
+    (let [token (get reply-spec obligation-key)
+          callbacks (claim-obligation! p token)]
+      (if (and token (:obligations p) (nil? callbacks))
+        (tel/log! {:level :debug :id ::reply-after-settled-obligation
+                   :data {:participant (:id p)}}
+                  "A reply whose obligation was already settled is not posted")
+        (let [emitted
+              (try
+                (let [[emitted done]
+                      ;; admitted under the Room's lock, so a holder that waited
+                      ;; for the posts in flight sees none appear
+                      (locking (:meta room)
+                        (ensure-reply-admitted! room)
+                        (route-and-log!
+                         room
+                         (if parent-message
+                           (reply (:id p) (:to reply-spec) (:content reply-spec)
+                                  parent-message (:metadata reply-spec))
+                           (message (:id p) (:to reply-spec) (:content reply-spec)
+                                    nil (:metadata reply-spec)))))]
+                  (bus/await-post! (:bus room) done)
+                  emitted)
+                (catch Throwable t
+                  (when-let [on-failed (:on-failed callbacks)]
+                    (run-callback! p ::reply-failure-callback-error on-failed t))
+                  (throw t)))]
+          (when-let [on-emitted (:on-emitted callbacks)]
+            ;; The reply is already durable. A failing callback is not an emission
+            ;; failure; the lifecycle owner retained its retryable active
+            ;; projection when its terminal write failed.
+            (run-callback! p ::reply-emitted-callback-error on-emitted emitted))
+          emitted)))))
 
 ;; ----------------------------------------------------------------------------
 ;; Reading ahead of the participant (an active handler, e.g. the LLM arbiter)
