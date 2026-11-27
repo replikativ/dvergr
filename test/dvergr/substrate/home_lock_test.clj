@@ -91,3 +91,20 @@
                  (:type (ex-data (try (sdh/connect! cfg) nil (catch clojure.lang.ExceptionInfo e e))))))
           (is (not (.exists (java.io.File. path))) "nothing was created")
           (finally (.release lk) (.close ch)))))))
+
+(deftest concurrent-first-opens-share-one-connection
+  ;; Every first open created the store ("Database already exists") or
+  ;; connected a writer of its own, whose schema transactions conflicted.
+  (doseq [existing? [false true]]
+    (with-home
+      (fn [_]
+        (when existing? (sdb/get-conn) (sdb/reset-conn!))
+        (let [go (promise)
+              opens (vec (repeatedly 8 #(future (deref go 10000 nil)
+                                                (try (sdb/get-conn) (catch Throwable t t)))))
+              _ (deliver go true)
+              conns (mapv #(deref % 60000 ::timeout) opens)]
+          (testing (if existing? "an existing store" "a new store")
+            (is (not-any? #(or (= ::timeout %) (instance? Throwable %)) conns)
+                (pr-str (filter #(instance? Throwable %) conns)))
+            (is (= 1 (count (set (map #(System/identityHashCode %) conns)))))))))))

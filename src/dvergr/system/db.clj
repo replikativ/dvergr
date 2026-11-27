@@ -158,6 +158,12 @@
 
 (defonce ^:private conn-atom (atom nil))
 
+;; One first use at a time: concurrent first uses each created the store
+;; ("Database already exists") or connected a writer of their own, whose
+;; schema transactions then conflicted on the one store
+;; (`:datahike/head-conflict` once the retries ran out).
+(defonce ^:private conn-lock (Object.))
+
 (defn- transact!
   "`d/transact` on the system DB without the caller's bindings: a Datahike
    writer keeps the binding frame of the last transaction made through it
@@ -171,18 +177,20 @@
   "The system-DB connection, creating + migrating the store on first use."
   []
   (or @conn-atom
-      (let [c (cfg)]
-        ;; the home's single writer: this process, or the open is refused
-        (home-lock/hold!)
-        (when-not (d/database-exists? c) (d/create-database c))
-        ;; without the caller's bindings: the writer of this process-wide
-        ;; connection would keep them (`threads/call-unbound`)
-        (let [conn (try (threads/call-unbound #(d/connect c))
-                        (catch clojure.lang.ExceptionInfo e
-                          (throw (store-ids/identity-mismatch-hint (get-in c [:store :path]) e))))]
-          (transact! conn (vec (concat schema actor-schema assignment-schema
-                                       pricing-schema task-schema)))
-          (reset! conn-atom conn)))))
+      (locking conn-lock
+        (or @conn-atom
+            (let [c (cfg)]
+              ;; the home's single writer: this process, or the open is refused
+              (home-lock/hold!)
+              (when-not (d/database-exists? c) (d/create-database c))
+              ;; without the caller's bindings: the writer of this process-wide
+              ;; connection would keep them (`threads/call-unbound`)
+              (let [conn (try (threads/call-unbound #(d/connect c))
+                              (catch clojure.lang.ExceptionInfo e
+                                (throw (store-ids/identity-mismatch-hint (get-in c [:store :path]) e))))]
+                (transact! conn (vec (concat schema actor-schema assignment-schema
+                                             pricing-schema task-schema)))
+                (reset! conn-atom conn)))))))
 
 (defn reset-conn!
   "Drop the cached system-DB connection so the next `get-conn` reconnects at the
@@ -195,9 +203,10 @@
    unreleased one would be handed out again for the same id, also after the
    home was moved."
   []
-  (when-let [conn @conn-atom]
-    (try (d/release conn) (catch Throwable _ nil)))
-  (reset! conn-atom nil))
+  (locking conn-lock
+    (when-let [conn @conn-atom]
+      (try (d/release conn) (catch Throwable _ nil)))
+    (reset! conn-atom nil)))
 
 (defn- now [] (java.util.Date.))
 
