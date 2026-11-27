@@ -1671,7 +1671,8 @@
    - `:fork/owner` — the owner a transfer named, else nil
    - `:fork/room-id`, `:fork/parent-id` — the fork room and its parent room
    - `:fork/hook-status` — `:pending` `:failed` `:completed`, or nil
-   - `:fork/locators` — per system its base and branch (F6a)"
+   - `:fork/locators` — per system its base and, once materialized,
+     `:branch` or Geschichte's physical `:workspace-id` (F6a)"
   [f]
   (let [d (vygg/describe f)
         metas (systems/metas (:world f))

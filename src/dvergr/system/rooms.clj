@@ -1619,7 +1619,8 @@
       (into introduced
             (map (fn [sid] [sid (get diff sid)]))
             (into (set (keys diff))
-                  (keep (fn [[sid {:keys [branch]}]] (when branch sid)))
+                  (keep (fn [[sid {:keys [branch workspace-id]}]]
+                          (when (or branch workspace-id) sid)))
                   locators)))))
 
 (defn- refused-systems

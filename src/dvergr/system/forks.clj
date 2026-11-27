@@ -5,7 +5,8 @@
      (`dvergr.system.db/write-fork-row!`), written through the layer's
      `:journal` at creation and at every change of status, plan, done set and
      branches: parent room, the durable room its stores belong to, the
-     store locators (bases, branch names, child-only store configs), its
+     store locators (bases, branch names, Geschichte workspace branches,
+     child-only store configs), its
      wallet, plan and done set. Forks do not survive a restart and
      settlements are not resumed: `cleanup-fork-rows!` runs at boot, before
      the orphan GC, and settles every row that did not reach a terminal
@@ -201,8 +202,10 @@
 
 (def datahike-types
   "dvergr system types whose fork branches are Datahike branches in the
-   durable room's store: boot cleanup deletes exactly those. A Geschichte
-   workspace branch is collected by `gc-orphan-fork-branches!`."
+   durable room's store: boot cleanup deletes exactly those. Geschichte
+   locators use `:workspace-id`; legacy rows used the logical ref as
+   `:branch`. The physical workspaces are collected by
+   `gc-orphan-fork-branches!`."
   #{:kb :msgs :data :book :mail})
 
 (defn- delete-branch! [sys branch]

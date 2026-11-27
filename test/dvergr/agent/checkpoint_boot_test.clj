@@ -16,6 +16,7 @@
             [dvergr.agent.conversation-capture :as capture]
             [dvergr.agent.run :as run]
             [dvergr.agent.world :as world]
+            [dvergr.discourse :as discourse]
             [dvergr.ops :as ops]
             [dvergr.orchestration.daemon :as daemon]
             [dvergr.principal :as principal]
@@ -31,6 +32,7 @@
             [geschichte.repo :as repo]
             [geschichte.workspace :as gworkspace]
             [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.v2.yggdrasil :as vygg]
             [yggdrasil.protocols :as yp]))
 
 (defn- git! [dir & args]
@@ -55,12 +57,18 @@
    grace: the worst case (production spares objects younger than 15 minutes)."
   [f]
   (let [prev (rooms/storage-gc-enabled?)
-        gc-storage dh/gc-storage]
+        gc-storage dh/gc-storage
+        sweep (fn [conn cutoff opts]
+                (let [result (gc-storage conn cutoff (assoc opts :min-age-ms 0))]
+                  ;; The pinned JVM adapter reports before its sweep finishes.
+                  (when (= ::timeout (deref result 60000 ::timeout))
+                    (throw (ex-info "Storage sweep missed the test deadline" {})))
+                  result))]
     (try (rooms/enable-storage-gc! true)
          (with-redefs [dh/gc-storage (fn
-                                       ([conn] (gc-storage conn (java.util.Date. 0) {:min-age-ms 0}))
-                                       ([conn rb] (gc-storage conn rb {:min-age-ms 0}))
-                                       ([conn rb opts] (gc-storage conn rb (assoc opts :min-age-ms 0))))]
+                                       ([conn] (sweep conn (java.util.Date. 0) nil))
+                                       ([conn rb] (sweep conn rb nil))
+                                       ([conn rb opts] (sweep conn rb opts)))]
            (f))
          (finally (rooms/enable-storage-gc! prev)))))
 
@@ -110,6 +118,7 @@
         stop! (fn [d] (try (daemon/stop! d) (finally (sdb/reset-conn!))))
         slug "ckpt-boot"
         pin-of (atom nil)
+        legacy-id (random-uuid)
         orphan (str checkpoint/pin-prefix "ckpt-boot." (random-uuid) "." (random-uuid))]
     (try
       (with-redefs [gs/sandbox-repo (constantly seed)]
@@ -123,22 +132,52 @@
                               :repo (rooms/repo-system-name (:path (first (rooms/room-repos rid))))}
                         hk (first (forks/room-system slug (:kb sids)))
                         hr (first (forks/room-system slug (:repo sids)))
+                        trunk (gs/gy-connection hr)
+                        trunk-state {:commit (dh/commit-id @trunk) :refs (repo/refs trunk)
+                                     :tree (repo/tree trunk :head)}
                         pinned (run-world-writes! room sids "pinned")
                         control (run-world-writes! room sids "control")
+                        fork-room (:work (:rw pinned))
+                        fork (discourse/fork-handle fork-room)
+                        fork-id (:id fork)
+                        fork-conn (gs/gy-connection (systems/system (:ctx fork-room) (:repo sids)))
+                        branch (get-in @fork-conn [:config :branch])
+                        locator (get-in (sdb/fork-row fork-id) [:locators (:repo sids)])
                         ;; a failed Run holds the checkpoint naming the pinned
                         ;; bases: the boot sweep keeps its pins
                         pin (held-checkpoint! room {(:kb sids) (:kb-base pinned) (:repo sids) (:repo-base pinned)})]
                     (reset! pin-of pin)
+                    (is (= :main (yp/current-branch hr)))
+                    (is (contains? (set (gworkspace/list trunk)) branch))
+                    (is (= [(get-in @trunk [:config :store :id]) branch] (:workspace-id locator)))
+                    (is (not (contains? locator :branch)))
+                    (is (= locator (get-in (discourse/fork-descriptor fork-room)
+                                          [:fork/locators (:repo sids)])))
+                    (testing "a missing workspace diff still fails the merge grant check"
+                      (with-redefs [vygg/diff (constantly {})
+                                    rooms/system-write-check (fn [_ _] #(not= (:repo sids) %))]
+                        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"may not write"
+                                              (rooms/assert-merge-permitted! slug fork)))))
                     (is (= :created (checkpoint/pin! hk (:kb-base pinned) pin)))
                     (is (= :created (checkpoint/pin! hr (:repo-base pinned) pin)))
                     ;; a pin no checkpoint names: the boot sweep deletes it
                     (is (= :created (checkpoint/pin! hk (:kb-base pinned) orphan)))
                     ;; a branch boot cleanup must remove: an ordinary workspace branch
-                    (gworkspace/fork! (gs/gy-connection hr) "ckpt-boot-other")
+                    (gworkspace/fork! trunk "ckpt-boot-other")
+                    (sdb/write-fork-row! legacy-id {:status :open :origin-slug slug
+                                                   :locators {(:repo sids) {:base (:base locator) :branch :main}}})
                     (world/settle! (:rw control) :failed)
-                    ;; the pinned Run world stays open: a stop leaves it as a crash does
-                    (assoc sids :pinned (dissoc pinned :rw) :control (dissoc control :rw)))
-                  (finally (stop! d))))
+                    (is (= :open (:status (sdb/fork-row fork-id))))
+                    (assoc sids :pinned (dissoc pinned :rw) :control (dissoc control :rw)
+                           :fork-id fork-id :branch branch :trunk trunk-state))
+                  (finally
+                    ;; Retain the crash-time row and physical workspace while
+                    ;; closing this daemon's handles for the next boot.
+                    (let [write! sdb/write-fork-row!]
+                      (with-redefs [sdb/write-fork-row! (fn [id row]
+                                                         (when-not (= :abandoned (:status row))
+                                                           (write! id row)))]
+                        (stop! d))))))
               d (start!)]
           (try
             (let [pin @pin-of
@@ -147,10 +186,17 @@
                   cr (gs/gy-connection hr)
                   listed (set (gworkspace/list cr))]
               (testing "boot's orphan cleanup keeps the pin and removes the other branches"
+                (is (= :cleaned (:status (sdb/fork-row (:fork-id state)))))
+                (is (= :cleaned (:status (sdb/fork-row legacy-id))))
+                (is (not (contains? listed (:branch state))))
                 (is (contains? listed (gworkspace/branch-key pin)) (pr-str listed))
                 (is (not (contains? listed (gworkspace/branch-key "ckpt-boot-other"))))
                 (is (every? checkpoint/pin-branch? listed) (pr-str listed))
                 (is (contains? (set (yp/branches hk)) (keyword pin))))
+              (testing "boot leaves the canonical workspace and its logical refs intact"
+                (is (= gworkspace/canonical-branch (get-in @cr [:config :branch])))
+                (is (= (:trunk state) {:commit (dh/commit-id @cr) :refs (repo/refs cr)
+                                       :tree (repo/tree cr :head)})))
               (testing "the boot's pin sweep deleted the pin no checkpoint names"
                 (is (not (contains? (set (yp/branches hk)) (keyword orphan)))))
               (with-zero-grace #(rooms/gc-stores!))
