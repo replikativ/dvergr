@@ -48,7 +48,8 @@
             [org.replikativ.spindel.v2.yggdrasil :as v2-ygg]
             [taoensso.telemere :as tel]
             [yggdrasil.gc :as ygg-gc]
-            [yggdrasil.protocols :as ygg-protocols]))
+            [yggdrasil.protocols :as ygg-protocols]
+            [dvergr.substrate.load :as load]))
 
 ;; room-id → the room's OWN world (RF5 S2): an independent v2 world holding
 ;; ONLY this room's systems (msgs/kb/repo), so forking the room branches just
@@ -151,7 +152,7 @@
                                          (= (:slug room) (:room/slug row))
                                          (inst? (:room/archived-at row))
                                          (:system/repository-profile (:room/default-repository row))
-                                         ((requiring-resolve 'dvergr.discourse/room-closed?) room)
+                                         ((load/resolve! 'dvergr.discourse/room-closed?) room)
                                          (nil? (room-registry/lookup (:id room))))
                             (throw (ex-info "Room retirement lacks closed archived identity"
                                             {:type ::room-runtime-held :room/id id})))
@@ -230,7 +231,7 @@
                                   (not-any? #(rctx/descendant-world? (:ctx %) ctx)
                                             (room-registry/list-rooms))
                                   (or (nil? room)
-                                      ((requiring-resolve 'dvergr.discourse/room-closed?) room)))
+                                      ((load/resolve! 'dvergr.discourse/room-closed?) room)))
                      (throw (ex-info "Room native shutdown has no quiescent exact owner"
                                      {:type ::room-runtime-held :room/id id}))))
         release! (fn []
@@ -625,7 +626,7 @@
           ;; closeable. Mandatory messages governance is established before its
           ;; system is registered, so this fresh unpublished context has no
           ;; accounting system/capability to retain when that step fails.
-           ((requiring-resolve 'taoensso.telemere/log!)
+           (tel/log!
             {:level :error :id :rooms/hydrate-failed
              :data {:room id :error (.getMessage e)}}
             "Room hydration failed — context was withheld")))))))
@@ -805,12 +806,12 @@
     (when (and (= :fork-only (policy room-id system-id))
                (not (and w
                          (some (fn [room]
-                                 (and ((requiring-resolve 'dvergr.rooms.forks/fork?) room)
+                                 (and ((load/resolve! 'dvergr.rooms.forks/fork?) room)
                                       (not (identical? (:ctx room)
-                                                       (:ctx ((requiring-resolve 'dvergr.room.registry/lookup)
+                                                       (:ctx (room-registry/lookup
                                                               (:parent-id room)))))
                                       (rctx/descendant-world? w (:ctx room))))
-                               ((requiring-resolve 'dvergr.room.registry/list-rooms))))))
+                               (room-registry/list-rooms)))))
       "this room's workflow writes through forks")))
 
 (defn effect-write-refusal
@@ -1318,7 +1319,7 @@
                    (sdb/register-system! {:type (or type :data) :name name :scope scope :owner-id owner-id})
                    :owner)
       (catch Throwable e
-        ((requiring-resolve 'taoensso.telemere/log!)
+        (tel/log!
          {:level :warn :id :rooms/fork-grant-commit-failed
           :data {:room room-id :scope scope :error (.getMessage e)}}
          "Failed to commit a fork's deferred data-DB grant on merge")))))

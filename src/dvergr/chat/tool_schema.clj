@@ -23,7 +23,8 @@
        :tool-input.clj-kondo.config/linters (ref to component)
        ..."
   (:require [clojure.string :as str]
-            [clojure.edn :as edn]))
+            [clojure.edn :as edn]
+            [dvergr.chat.tool-schema.datahike :as datahike]))
 
 ;; ============================================================================
 ;; Name Conversion
@@ -211,10 +212,7 @@
 ;; ============================================================================
 
 (defn- install-compatible-schema! [conn schema]
-  ;; Provider history formatting only needs the pure conversion vocabulary.
-  ;; Keep schema installation at the trusted database boundary, with the same
-  ;; serialized writer claim and durable-shape checks as before.
-  ((requiring-resolve 'dvergr.chat.tool-schema.datahike/install-compatible-schema!) conn schema))
+  (datahike/install-compatible-schema! conn schema))
 
 (defn install-tool-schema!
   "Install schema for a tool into a Datahike connection.

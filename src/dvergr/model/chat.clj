@@ -15,7 +15,8 @@
             [jsonista.core :as json]
             [clojure.java.io :as io]
             [clojure.string :as str]
-            [taoensso.telemere :as log])
+            [taoensso.telemere :as log]
+            [dvergr.model.pricing :as pricing])
   (:import [java.io BufferedReader]
            [java.net SocketTimeoutException]
            [java.io IOException]))
@@ -398,7 +399,7 @@
               ;; the answer's one price, carried on it (`:priced`) so no
               ;; consumer prices the same usage again
               priced (when-let [usage (and (:usage-final? response) (:usage response))]
-                       ((requiring-resolve 'dvergr.model.pricing/priced-usage) model-id usage))
+                       (pricing/priced-usage model-id usage))
               response (cond-> response priced (assoc :priced priced))
               cost (when (:priced? priced) (:microdollars priced))]
           (dispatch/settle-dispatches! cost)

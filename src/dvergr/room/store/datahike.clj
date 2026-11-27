@@ -25,17 +25,17 @@
             [kontor.gate :as kontor-gate]
             [kontor.resource :as resource]
             [hasch.core :as hasch]
-            [taoensso.telemere :as tel]))
+            [taoensso.telemere :as tel]
+            [dvergr.substrate.load :as load]))
 
 (defn- validate-scorecard [value]
   ;; DatahikeStore is loaded below discourse, which the Experiment interpreter
   ;; itself uses. Resolve the pure validator at the store call boundary rather
   ;; than introducing that namespace cycle at load time.
-  ((requiring-resolve 'dvergr.agent.experiment/validate-scorecard) value))
+  ((load/resolve! 'dvergr.agent.experiment/validate-scorecard) value))
 
 (defn- validate-scorecard-attempts [value attempts]
-  ((requiring-resolve
-    'dvergr.agent.experiment/validate-scorecard-attempts)
+  ((load/resolve! 'dvergr.agent.experiment/validate-scorecard-attempts)
    value attempts))
 
 ;; =============================================================================

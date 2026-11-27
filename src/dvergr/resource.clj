@@ -10,7 +10,9 @@
             [dvergr.room.store :as store]
             [kontor.resource.identity :as kontor]
             [org.replikativ.spindel.v2.core :as v2]
-            [taoensso.telemere :as tel])
+            [taoensso.telemere :as tel]
+            [dvergr.model.pricing :as pricing]
+            [dvergr.substrate.load :as load])
   (:import [java.nio.charset StandardCharsets]
            [java.util UUID]))
 
@@ -65,7 +67,7 @@
    already exist so its lookup ref can own the wallet. Database initialization
    loads only at this host boot boundary, not in model/gateway clients."
   [conn room-id chat-id]
-  ((requiring-resolve 'dvergr.resource.datahike/install-connection!) conn room-id chat-id))
+  ((load/resolve! 'dvergr.resource.datahike/install-connection!) conn room-id chat-id))
 
 (defn install-unit!
   "Trusted host operation: install a resource coordinate in a Room's book."
@@ -531,7 +533,7 @@
   ([model usage] (charge-usage! model usage nil))
   ([model usage {:keys [settled? priced]}]
    (when (map? usage)
-     (let [priced (or priced ((requiring-resolve 'dvergr.model.pricing/priced-usage) model usage))]
+     (let [priced (or priced (pricing/priced-usage model usage))]
        (when-let [{:keys [calls]} *spend-wallet*]
          (swap! calls conj {:model model :usage usage :priced priced}))
        ;; charged where no scope is bound too: in a world with its own wallet

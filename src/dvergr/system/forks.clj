@@ -32,7 +32,9 @@
             [kontor.resource.identity :as kontor]
             [org.replikativ.spindel.v2.core :as v2]
             [taoensso.telemere :as tel]
-            [yggdrasil.protocols :as yp])
+            [yggdrasil.protocols :as yp]
+            [dvergr.substrate.load :as load]
+            [dvergr.substrate.systems :as systems])
   (:import [java.nio.charset StandardCharsets]
            [java.util UUID]))
 
@@ -180,7 +182,7 @@
   (fn [{:keys [meta]}]
     (when-let [grant (:grant meta)]
       (when-not (sdb/scope-registered? (:scope grant))
-        ((requiring-resolve 'dvergr.system.rooms/drop-fork-grant!) grant)))))
+        ((load/resolve! 'dvergr.system.rooms/drop-fork-grant!) grant)))))
 
 (defn settled!
   "The settlement hooks of fork `fork-id` (the layer's `:on-merge` /
@@ -193,7 +195,7 @@
   (return! fork-id)
   (when (and (= :merge operation) (not into-fork?))
     (when-let [grants (seq (keep :grant (vals (:adopted payload))))]
-      ((requiring-resolve 'dvergr.system.rooms/commit-fork-grants!) grants)))
+      ((load/resolve! 'dvergr.system.rooms/commit-fork-grants!) grants)))
   nil)
 
 ;; ---------------------------------------------------------------------------
@@ -217,9 +219,9 @@
    or nil."
   [slug sid]
   (when-let [w (some-> slug sdb/room-by-slug :room/id
-                       ((requiring-resolve 'dvergr.system.rooms/room-ctx-for)))]
-    (let [systems (requiring-resolve 'dvergr.substrate.systems/system)
-          metas (requiring-resolve 'dvergr.substrate.systems/metas)]
+                       ((load/resolve! 'dvergr.system.rooms/room-ctx-for)))]
+    (let [systems systems/system
+          metas systems/metas]
       (when-let [h (systems w sid)]
         [h (get (metas w) sid)]))))
 

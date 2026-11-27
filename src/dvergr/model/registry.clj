@@ -5,7 +5,8 @@
    Models can be loaded from EDN for runtime configuration."
   (:require [clojure.edn :as edn]
             [taoensso.telemere :as tel]
-            [clojure.java.io :as io]))
+            [clojure.java.io :as io]
+            [jsonista.core :as json]))
 
 ;; ============================================================================
 ;; Capabilities
@@ -716,8 +717,8 @@
   "Fetch + parse models.dev/api.json. Returns nil on network failure."
   []
   (try
-    (let [json-read (requiring-resolve 'jsonista.core/read-value)
-          mapper-fn (requiring-resolve 'jsonista.core/object-mapper)
+    (let [json-read json/read-value
+          mapper-fn json/object-mapper
           mapper    (mapper-fn {:decode-key-fn true})
           s         (slurp models-dev-url)]
       (json-read s mapper))

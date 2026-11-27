@@ -9,7 +9,8 @@
    defined them) and tag existing entities so they enumerate."
   (:require [datahike.api :as d]
             [katzen.acset :as ka]
-            [katzen.schema.knowledge :as k]))
+            [katzen.schema.knowledge :as k]
+            [katzen.acset.datahike :as acset-dh]))
 
 (def idents
   "Bind the abstract canonical knowledge-schema names to dvergr's datahike
@@ -134,7 +135,7 @@
    marker — existing columns like `:entity/title` are left exactly as the app
    defined them), then tag existing entities. Returns the ACSet."
   [conn]
-  (let [datahike-acset (requiring-resolve 'katzen.acset.datahike/datahike-acset)
+  (let [datahike-acset acset-dh/datahike-acset
         acset (datahike-acset kb-schema conn)]
     (ensure-object-markers! conn)
     acset))

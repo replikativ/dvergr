@@ -11,7 +11,8 @@
             [taoensso.telemere :as tel]
             [dvergr.kb.schema :as kb]
             [dvergr.io.acquisition :as acquisition]
-            [dvergr.chat.tool-schema :as tool-schema]))
+            [dvergr.chat.tool-schema :as tool-schema]
+            [dvergr.substrate.load :as load]))
 
 ;; ============================================================================
 ;; Chat Schema
@@ -1799,8 +1800,7 @@
    namespace cycle."
   []
   (try
-    (require 'dvergr.tools)
-    @(ns-resolve 'dvergr.tools 'registry)
+    @(load/resolve! 'dvergr.tools/registry)
     (catch Exception _ nil)))
 
 (defn- get-tool-registry

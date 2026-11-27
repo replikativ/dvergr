@@ -23,7 +23,8 @@
             [org.replikativ.spindel.v2.yggdrasil :as ygg]
             [taoensso.telemere :as tel]
             [yggdrasil.adapters.geschichte :as gy]
-            [yggdrasil.protocols :as p]))
+            [yggdrasil.protocols :as p]
+            [dvergr.substrate.config :as cfg]))
 
 (def sandbox-repo-url
   "Published source for the sandbox standard library."
@@ -35,7 +36,7 @@
 
 (defn sandbox-repo []
   (or (System/getenv "DVERGR_SANDBOX_REPO")
-      (try (:sandbox-repo ((requiring-resolve 'dvergr.substrate.config/config)))
+      (try (:sandbox-repo (cfg/config))
            (catch Throwable _ nil))
       (default-sandbox-repo)))
 

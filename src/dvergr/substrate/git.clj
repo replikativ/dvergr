@@ -14,7 +14,8 @@
             [dvergr.substrate.paths :as paths]
             [clojure.java.io :as io]
             [clojure.string :as str]
-            [taoensso.telemere :as tel])
+            [taoensso.telemere :as tel]
+            [dvergr.substrate.config :as cfg])
   (:import))
 
 ;; ---------------------------------------------------------------------------
@@ -86,7 +87,7 @@
 
 (defn- sandbox-repo []
   (or (System/getenv "DVERGR_SANDBOX_REPO")
-      (try (:sandbox-repo ((requiring-resolve 'dvergr.substrate.config/config)))
+      (try (:sandbox-repo (cfg/config))
            (catch Throwable _ nil))
       (default-sandbox-repo)))
 

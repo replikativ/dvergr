@@ -17,7 +17,9 @@
             [dvergr.sandbox :as sandbox]
             [dvergr.sandbox.extensions :as extensions]
             [taoensso.telemere :as tel]
-            [datahike.api :as dh]))
+            [datahike.api :as dh]
+            [dvergr.model.pricing :as pricing]
+            [dvergr.resource :as resource]))
 
 ;; ============================================================================
 ;; Chat Context Record
@@ -193,8 +195,8 @@
         ;; model spend on the one ledger: a Run with a microdollar wallet pays
         ;; from it, and has no more budget when it is empty
         exhausted? (if settled?
-                     (and (pos? cost) ((requiring-resolve 'dvergr.resource/spend-exhausted?)))
-                     (:exhausted? ((requiring-resolve 'dvergr.resource/charge-spend!) cost)))
+                     (and (pos? cost) (resource/spend-exhausted?))
+                     (:exhausted? (resource/charge-spend! cost)))
         _ (when exhausted?
             ;; the budget ends at what was used: `:used` stays the spend
             ;; (receipts and reports read it), the total comes down to it
@@ -230,7 +232,7 @@
         (for [part [:cache-read :cache-write :cache-write-1h :input :output]
               :let [{:keys [tokens microdollars]} (get-in priced [:components part])]
               :when (or (pos? (or tokens 0)) (contains? (set parts) part))]
-          [part (account-tokens! chat-ctx ((requiring-resolve 'dvergr.model.pricing/component-resource-types) part)
+          [part (account-tokens! chat-ctx (pricing/component-resource-types part)
                                  (or tokens 0)
                                  {:model model :prompt-tokens prompt-tokens :settled? settled?
                                   :cost (when (:priced? priced) microdollars)})])))

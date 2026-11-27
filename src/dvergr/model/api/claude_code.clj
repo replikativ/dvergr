@@ -31,7 +31,8 @@
             [dvergr.model.image-content :as image-content]
             [jsonista.core :as json]
             [clojure.string :as str]
-            [taoensso.telemere :as tel])
+            [taoensso.telemere :as tel]
+            [dvergr.substrate.load :as load])
   (:import [java.io BufferedReader Closeable InputStreamReader]
            [java.util.concurrent CancellationException TimeUnit]))
 
@@ -578,7 +579,7 @@
    relay asks. Nil when no relay or server is available."
   [room-id tool-names token]
   (when-let [relay (relay-command)]
-    (do ((requiring-resolve 'dvergr.mcp.server/ensure-listening!))
+    (do ((load/resolve! 'dvergr.mcp.server/ensure-listening!))
         (json/write-value-as-string
          {:mcpServers {:dvergr {:type "stdio" :command relay
                               ;; the relay reaches the server over the home's socket

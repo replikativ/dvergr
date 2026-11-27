@@ -21,7 +21,9 @@
             [dvergr.tools :as tools]
             [dvergr.sandbox.workspace :as workspace]
             [datahike.api :as dh]
-            [taoensso.telemere :as tel]))
+            [taoensso.telemere :as tel]
+            [dvergr.model.pricing :as pricing]
+            [dvergr.substrate.git :as git]))
 
 ;; ============================================================================
 ;; Convert ChatContext messages to API format
@@ -347,7 +349,7 @@
           ;; :input-tokens) and the writes kept an hour at their own rates; an
           ;; unpriced model's usage is recorded without a price
           priced (or (:priced response)
-                     ((requiring-resolve 'dvergr.model.pricing/priced-usage) model usage))
+                     (pricing/priced-usage model usage))
           results (chat-ctx/account-priced-usage!
                    chat-ctx model priced
                    {:settled? settled? :prompt-tokens (:input-tokens usage)
@@ -408,7 +410,7 @@
               ;; through so individual tools (clojure_eval, future shell)
               ;; can short-circuit; we also check between tools.
               ctx (or (some-> tool-ctx (assoc :cancel? cancel?))
-                      (tools/make-context {:cwd ((requiring-resolve 'dvergr.substrate.git/safe-workspace-root))
+                      (tools/make-context {:cwd (git/safe-workspace-root)
                                            :cancel? cancel?
                                            :actor actor}))
 

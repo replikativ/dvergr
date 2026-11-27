@@ -7,14 +7,15 @@
    IMAP sync stays daemon-side (`sync!`); sending is NOT implemented (briefkasten
    has no SMTP — a postal-based send can come later). briefkasten + clojure-mail
    are OPTIONAL deps (the :cli/:tui/:dev aliases), so everything here is lazy via
-   requiring-resolve — this namespace loads fine without them."
+   resolved at runtime — this namespace loads fine without them."
   (:require [org.replikativ.spindel.v2.core :as v2]
             [dvergr.runtime.control :as control]
             [dvergr.runtime.host :as host]
             [dvergr.substrate.config :as config]
             [dvergr.substrate.datahike :as sdh]
             [dvergr.substrate.systems :as systems]
-            [taoensso.telemere :as tel]))
+            [taoensso.telemere :as tel]
+            [dvergr.substrate.load :as load]))
 
 (def mail-system-name "mail")
 (def ^:private accounts (atom {})) ; account-id → briefkasten handle (cached)
@@ -22,7 +23,7 @@
 (defn available?
   "True when briefkasten is on the classpath."
   []
-  (try (require 'org.replikativ.briefkasten.core) true (catch Throwable _ false)))
+  (try (load/require! 'org.replikativ.briefkasten.core) true (catch Throwable _ false)))
 
 (defn open-account!
   "Open + cache the briefkasten account for `account-id` (from config.local.edn
@@ -32,7 +33,7 @@
   (or (get @accounts account-id)
       (when (available?)
         (when-let [cfg (config/mail-account account-id)]
-          (let [create! (requiring-resolve 'org.replikativ.briefkasten.core/create-account!)
+          (let [create! (load/resolve! 'org.replikativ.briefkasten.core/create-account!)
                 acct    (create! (assoc cfg :id account-id))]
             (swap! accounts assoc account-id acct)
             acct)))))
@@ -61,7 +62,7 @@
    Returns nil if mail isn't available."
   [account-id & {:keys [folders] :or {folders ["INBOX"]}}]
   (when-let [acct (open-account! account-id)]
-    ((requiring-resolve 'org.replikativ.briefkasten.core/sync!) acct :folders folders)))
+    ((load/resolve! 'org.replikativ.briefkasten.core/sync!) acct :folders folders)))
 
 ;; ---------------------------------------------------------------------------
 ;; Daemon integration: attach to a room + a background pull (a control-world task)
