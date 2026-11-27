@@ -540,10 +540,15 @@
           turn-fn (fn [_chat-ctx _opts]
                     (deliver entered true)
                     ;; a call that does not poll :cancel? and ignores the
-                    ;; interrupt cancelling the turn's task sends it (K1)
-                    (loop []
-                      (when (= ::waiting (try (deref gate 10000 nil) (catch InterruptedException _ ::waiting)))
-                        (recur)))
+                    ;; interrupt cancelling the turn's task sends it (K1):
+                    ;; it returns once the gate is delivered, never on its
+                    ;; own (the escape only ends a test that stopped)
+                    (let [escape (+ (System/currentTimeMillis) 300000)]
+                      (loop []
+                        (when-not (true? (try (deref gate 1000 nil) (catch InterruptedException _ nil)))
+                          (when (> (System/currentTimeMillis) escape)
+                            (throw (ex-info "the blocked call was never released" {})))
+                          (recur))))
                     :complete)]
       (binding [v2/*world* (:ctx r)]
         (d/join r (llm/llm-agent {:id :worker
