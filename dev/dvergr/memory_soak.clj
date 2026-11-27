@@ -198,7 +198,10 @@
                   (room-work! room conn sid options)
                   (finally
                     (let [receipt (discourse/close-room! room {:deadline-ms wait-ms})]
-                      (m/check! (nil? receipt) "Room close did not join" {:room (:id room) :receipt receipt})))))
+                      (m/check! (nil? receipt) "Room close did not join" {:room (:id room) :receipt receipt}))
+                    (when-let [ledger (lifecycle/ledger-of room)]
+                      (m/check! (nil? (lifecycle/drain! [ledger] wait-ms))
+                                "Fixture ledger did not drain before store release" {:room (:id room)})))))
               (finally
                 (v2/release-world! world)
                 (m/check! (v2/await-complete world wait-ms false) "Root world did not complete" {:room slug})
