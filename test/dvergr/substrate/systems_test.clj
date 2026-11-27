@@ -82,7 +82,11 @@
           (is (not (systems/has? w "room-msgs-x")))
           (is (empty? (systems/metas w)))
           (is (nil? (systems/system w "room-msgs-x")))
+          (is (false? (systems/unregister! w "room-msgs-x")) "a second unregister finds nothing registered")
+          (is (false? (systems/unregister! w "room-msgs-absent")) "nor one of an id never registered")
+          (is (= #{"room-msgs-x"} (get @#'systems/unregistered w)) "only what the layer still lists is remembered")
           (finally
             (ygg/set-executor! prev)
             (run! #(%) @held)))
-        (is (empty? (systems/metas w)) "nor once the layer handled the completion")))))
+        (is (empty? (systems/metas w)) "nor once the layer handled the completion")
+        (is (nil? (get @#'systems/unregistered w)) "and nothing is remembered once the layer dropped the world")))))

@@ -36,9 +36,11 @@
 ;; has not unregistered (weakly held, by identity)
 (defonce ^:private ^Map records (Collections/synchronizedMap (WeakHashMap.)))
 
-;; world -> atom #{sid}: what dvergr unregistered from the world once it was
-;; complete, which the layer can no longer be told (weakly held)
-(defonce ^:private ^Map unregistered (Collections/synchronizedMap (WeakHashMap.)))
+;; world -> #{sid}: what dvergr unregistered from the world once it was
+;; complete and the layer still lists, which the layer can no longer be told
+;; (weakly held; guarded by itself; a sid leaves once the layer no longer
+;; lists it, the world once none is left: `masked`)
+(defonce ^:private ^Map unregistered (WeakHashMap.))
 
 ;; world -> its state as it was when its runtime closed (weakly held)
 (defonce ^:private ^Map retained-states (Collections/synchronizedMap (WeakHashMap.)))
@@ -52,10 +54,27 @@
     (or (.get records w)
         (let [a (atom {})] (.put records w a) a))))
 
-(defn- unregistered-of [w]
+(defn- masked
+  "The sids dvergr unregistered from complete world `w` that `layer` (the
+   layer's systems of `w`) still lists. Forgets the others: the layer of a
+   complete world only drops systems."
+  [w layer]
   (locking unregistered
-    (or (.get unregistered w)
-        (let [a (atom #{})] (.put unregistered w a) a))))
+    (when-let [sids (.get unregistered w)]
+      (let [sids (into #{} (filter #(contains? layer %)) sids)]
+        (if (empty? sids) (.remove unregistered w) (.put unregistered w sids))
+        (not-empty sids)))))
+
+(defn- mask!
+  "Remember that `sid` was unregistered from complete world `w`, when `layer`
+   (the layer's systems of `w`) still lists it and it was not unregistered
+   before. True when it was remembered now."
+  [w sid layer]
+  (locking unregistered
+    (let [sids (or (masked w layer) #{})]
+      (when (and (contains? layer sid) (not (contains? sids sid)))
+        (.put unregistered w (conj sids sid))
+        true))))
 
 (defn- complete? [w] (v2/complete? w))
 
@@ -99,9 +118,7 @@
   [w sid]
   (require-world! w "unregister!")
   (let [layer? (if (complete? w)
-                 (let [held? (contains? (ygg/systems w) sid)]
-                   (swap! (unregistered-of w) conj sid)
-                   held?)
+                 (mask! w sid (ygg/systems w))
                  (ygg/unregister! w sid))
         [before _] (swap-vals! (record-of w) dissoc sid)]
     (boolean (or layer? (contains? before sid)))))
@@ -154,8 +171,9 @@
   [w]
   (require-world! w "metas")
   (if (complete? w)
-    (merge (apply dissoc (ygg/systems w) (some-> (.get unregistered w) deref))
-           (update-vals @(record-of w) :meta))
+    (let [layer (ygg/systems w)]
+      (merge (apply dissoc layer (masked w layer))
+             (update-vals @(record-of w) :meta)))
     (ygg/systems w)))
 
 (defn has?
