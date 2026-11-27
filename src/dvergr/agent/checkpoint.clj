@@ -26,6 +26,7 @@
             [datahike.versioning :as dv]
             [dvergr.agent.conversation-capture :as capture]
             [dvergr.room.store :as store]
+            [dvergr.runtime.host :as host]
             [dvergr.substrate.geschichte :as gs]
             [dvergr.substrate.systems :as systems]
             [dvergr.system.db :as sdb]
@@ -216,6 +217,7 @@
    or nil) checks a Datahike system's commit graph where the Run world holds
    no handle."
   [w durable]
+  (host/refuse-in-body! "checkpoint/exact-bases" {})
   (let [parent (systems/parent-world w)
         held (systems/held w)]
     (reduce-kv
@@ -314,6 +316,7 @@
    Run world did not branch) is repository data, kept with the repository:
    `:unpinned`."
   [h base pin]
+  (host/refuse-in-body! "checkpoint/pin!" {})
   (case [(yp/system-type h) (if (contains? base :checkpoint) :checkpoint :snapshot)]
     [:datahike :snapshot] (pin-datahike! h pin (:snapshot base))
     [:geschichte :checkpoint] (pin-geschichte! h pin (:checkpoint base))
@@ -342,6 +345,7 @@
   "Delete pin `pin` of `base` from the durable store handle `h`, if it is
    there. Returns whether one was deleted."
   [h base pin]
+  (host/refuse-in-body! "checkpoint/unpin!" {})
   (if (and (= :geschichte (yp/system-type h)) (contains? base :snapshot))
     false
     (delete-pin! h pin)))
@@ -400,6 +404,7 @@
 (defn pin-bases!
   "Pin every writable base of `record` (§2.5 row 4). Returns `{sid result}`."
   [durable record]
+  (host/refuse-in-body! "checkpoint/pin-bases!" {})
   (let [pin (pin-name record)]
     (into {} (map (fn [[sid base h]] [sid (pin! h base pin)]))
           (pin-targets durable (:checkpoint/bases record)))))
@@ -408,6 +413,7 @@
   "Delete the pins of `record` (§2.5 row 6). A pin whose deletion fails stays
    for the sweep. Returns `{sid deleted?}`."
   [durable record]
+  (host/refuse-in-body! "checkpoint/unpin-bases!" {})
   (let [pin (pin-name record)]
     (into {}
           (map (fn [[sid base h]]
@@ -433,6 +439,7 @@
    Room is not open, keeps no checkpoints, or the read fails: such a Room
    has no inventory, and the sweep keeps all its pins."
   [room-id]
+  (host/refuse-in-body! "checkpoint/room-inventory" {})
   (let [room ((requiring-resolve 'dvergr.room.registry/lookup) room-id)
         st (:store room)]
     (when (and st (satisfies? store/PRunCheckpointStore st))
@@ -513,6 +520,7 @@
    basis-t} :deleted [{:sid :pin} …]}`."
   ([] (sweep-pins! {}))
   ([{:keys [release-before]}]
+   (host/refuse-in-body! "checkpoint/sweep-pins!" {})
    (let [rooms (durable-rooms)
          released (if release-before (vec (mapcat #(release-expired! (:room %) release-before) rooms)) [])
          listed (list-pins rooms)
@@ -561,6 +569,7 @@
    Room's registered handle of it, where its pin lives
    (`::checkpoint-unavailable`). Returns nil."
   [control-room world-parent record]
+  (host/refuse-in-body! "checkpoint/preflight!" {})
   (let [durable (delay (durable-room control-room))]
     (doseq [[sid base] (sort-by key (:checkpoint/bases record))]
       (when-not (systems/has? (:ctx world-parent) sid)
@@ -591,6 +600,7 @@
    `{:status :skipped :reason k}`; throws when a pin or the write fails (the
    caller logs it: the Run goes on)."
   [{:keys [control-room work-world run-id step agent task limits messages tools family-quiescent?]}]
+  (host/refuse-in-body! "checkpoint/write!" {})
   (let [room-store (:store control-room)]
     (cond
       (not (satisfies? store/PRunCheckpointStore room-store))
