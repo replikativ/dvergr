@@ -51,7 +51,8 @@
    {:id :memory/exact :version 1
     :observe (fn [{:keys [default]}] default)
     :verify (fn [env evidence]
-              {:reward (if (= (:environment/task env) (:result evidence)) 1.0 0.0)})}))
+              (let [exact? (= (:environment/task env) (:result evidence))]
+                {:checks {:exact? exact?} :reward (if exact? 1.0 0.0)}))}))
 
 (def ^:private environment
   (environment/make-environment
