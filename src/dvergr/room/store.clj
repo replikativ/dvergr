@@ -127,7 +127,10 @@
      transaction. Returns the admitted Run.")
   (-release-run-checkpoint! [this room-id run-id checkpoint-id]
     "Retract checkpoint `checkpoint-id` from the failed or cancelled Run
-     `run-id` that holds it. Returns true."))
+     `run-id` that holds it. Returns true.")
+  (-checkpoint-inventory [this room-id]
+    "Every checkpoint this Room's rows hold, read from one database value:
+     `{:basis-t t :held {checkpoint-id {:run holder :status s :ended-at d}}}`."))
 
 (defprotocol PMessageBatchStore
   "Several messages of one Room in one durable write, in order."

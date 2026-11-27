@@ -1233,7 +1233,10 @@
    blobs). Safe to run live: datahike keeps every branch head + its history, and
    git prunes only unreachable objects past its grace.
      `opts` — `:remove-before <java.util.Date>` collapses the SYSTEM DB's
-       snapshots before it (default epoch = keep ALL history); `:dry-run?`
+       snapshots before it (default epoch = keep ALL history);
+       `:release-before <java.util.Date>` releases the checkpoints of failed
+       and cancelled Runs that ended before it (`checkpoint/sweep-pins!`,
+       which runs first and deletes the pins no checkpoint names); `:dry-run?`
        reports without deleting; `:timeout-ms` bounds each collection (default
        600 s).
    Room stores are collected for orphan garbage only: their collection always
@@ -1249,7 +1252,16 @@
   ([] (gc-stores! {}))
   ([opts]
    (refuse-gc-unless-enabled! opts)
-   (let [rb (or (:remove-before opts) (java.util.Date. 0))
+   (let [;; before any collection: the Run checkpoint pins no checkpoint
+         ;; names go, and with a retention the expired checkpoints first
+         ;; (port step 7, §4.4); a dry run deletes nothing
+         pins (when-not (:dry-run? opts)
+                (try (checkpoint/sweep-pins! (select-keys opts [:release-before]))
+                     (catch Throwable e
+                       (tel/log! {:level :warn :id :rooms/checkpoint-pin-sweep-failed :data {:error (ex-message e)}}
+                                 "Run checkpoint pin sweep failed; the collection goes on")
+                       {:error (ex-message e)})))
+         rb (or (:remove-before opts) (java.util.Date. 0))
          timeout-ms (or (:timeout-ms opts) 600000)
          room-opts (-> (select-keys opts [:dry-run? :grace-period-ms])
                        (assoc :remove-before (java.util.Date. 0)))
@@ -1291,7 +1303,8 @@
                                            "Room storage GC failed")
                                  {:error (or (ex-message e) (str e))}))]))
                (sdb/all-rooms))]
-     {:rooms @rooms :system-db sysdb :systems systems})))
+     (cond-> {:rooms @rooms :system-db sysdb :systems systems}
+       pins (assoc :checkpoint-pins (select-keys pins [:released :deleted :error]))))))
 
 (defn commit-fork-grants!
   "Replay a discarded-or-merged fork's PENDING data-DB grants into the GLOBAL

@@ -46,6 +46,7 @@
             [dvergr.chat.context :as chat-ctx]
             [dvergr.tools :as tools]
             [dvergr.system.forks :as forks]
+            [dvergr.agent.checkpoint :as checkpoint]
             [dvergr.system.rooms :as srooms]
             [dvergr.system.db :as sdb]
             [dvergr.system.home :as home]
@@ -619,7 +620,8 @@
   (let [remove-before (when retention-days
                         (java.util.Date. (- (System/currentTimeMillis)
                                             (* (long retention-days) 24 60 60 1000))))
-        opts (cond-> {} remove-before (assoc :remove-before remove-before))]
+        ;; the retention also expires the checkpoints of stopped Runs
+        opts (cond-> {} remove-before (assoc :remove-before remove-before :release-before remove-before))]
     (try (let [r (srooms/gc-stores! opts)]
            (tel/log! {:id :rooms/gc-sweep :data r} "Storage GC sweep complete"))
          (catch Throwable e
@@ -872,6 +874,16 @@
         (catch Throwable e
           (tel/log! {:level :warn :id :rooms/fork-rows-cleanup-failed :data {:error (.getMessage e)}}
                     "Fork row cleanup failed")))
+        ;; Run checkpoint pins no checkpoint names (port step 7, §4.4):
+        ;; after the fork rows, before any collection
+      (try
+        (let [{:keys [deleted]} (checkpoint/sweep-pins!)]
+          (when (seq deleted)
+            (tel/log! {:id :rooms/checkpoint-pins-swept :data {:deleted deleted}}
+                      (str "Deleted " (count deleted) " unneeded Run checkpoint pin(s)"))))
+        (catch Throwable e
+          (tel/log! {:level :warn :id :rooms/checkpoint-pin-sweep-failed :data {:error (.getMessage e)}}
+                    "Run checkpoint pin sweep failed")))
         ;; P3: GC abandoned fork worktrees/branches. Fork rooms are in-memory only,
         ;; so any fork branch on disk now is an orphan from a prior run — prune it.
       (try

@@ -322,21 +322,57 @@
     (throw (ex-info "No pin for this system and base" {:type ::unpinnable :pin pin
                                                        :system-type (yp/system-type h)}))))
 
+(defn- delete-pin!
+  "Delete pin `pin` from the durable store handle `h` if it is there.
+   Returns whether one was deleted."
+  [h pin]
+  (case (yp/system-type h)
+    :datahike (let [branch (keyword pin)]
+                (boolean (when (contains? (set (yp/branches h)) branch)
+                           (yp/delete-branch! h branch)
+                           true)))
+    :geschichte (let [conn (gs/gy-connection h)]
+                  (boolean (when (contains? (set (gworkspace/list conn)) (gworkspace/branch-key pin))
+                             (gworkspace/remove! conn pin)
+                             true)))
+    :git (zero? (:exit (git (:repo-path h) "update-ref" "-d" (git-pin-ref pin))))
+    false))
+
 (defn unpin!
   "Delete pin `pin` of `base` from the durable store handle `h`, if it is
    there. Returns whether one was deleted."
   [h base pin]
-  (case [(yp/system-type h) (if (contains? base :checkpoint) :checkpoint :snapshot)]
-    [:datahike :snapshot] (let [branch (keyword pin)]
-                            (when (contains? (set (yp/branches h)) branch)
-                              (yp/delete-branch! h branch)
-                              true))
-    [:geschichte :checkpoint] (let [conn (gs/gy-connection h)]
-                                (when (contains? (set (gworkspace/list conn)) (gworkspace/branch-key pin))
-                                  (gworkspace/remove! conn pin)
-                                  true))
-    [:git :snapshot] (zero? (:exit (git (:repo-path h) "update-ref" "-d" (git-pin-ref pin))))
-    false))
+  (if (and (= :geschichte (yp/system-type h)) (contains? base :snapshot))
+    false
+    (delete-pin! h pin)))
+
+(defn- listed-pins
+  "The pin names durable store handle `h` lists."
+  [h]
+  (case (yp/system-type h)
+    :datahike (keep #(when (pin-branch? %) (name %)) (yp/branches h))
+    :geschichte (keep #(when (pin-branch? %) (name %)) (gworkspace/list (gs/gy-connection h)))
+    :git (let [{:keys [exit out]} (git (:repo-path h) "for-each-ref" "--format=%(refname)"
+                                       "refs/dvergr-checkpoint/")]
+           (when (zero? exit)
+             (keep #(when-let [ref (not-empty (str/trim %))]
+                      (subs ref (count "refs/dvergr-checkpoint/")))
+                   (str/split-lines out))))
+    nil))
+
+(defn parse-pin
+  "`{:room control-room :producer run-id :id checkpoint-id}` of pin name
+   `pin` (`pin-name`), or nil when it is not one."
+  [pin]
+  (when (str/starts-with? pin pin-prefix)
+    (let [parts (str/split (subs pin (count pin-prefix)) #"\.")
+          n (count parts)]
+      (when (>= n 3)
+        (let [producer (parse-uuid (nth parts (- n 2)))
+              id (parse-uuid (nth parts (- n 1)))
+              room (str/join "." (subvec parts 0 (- n 2)))]
+          (when (and producer id (seq room))
+            {:room (keyword room) :producer producer :id id}))))))
 
 (defn- durable-room
   "`{:slug s :room-id id}` of the durable Room `control-room` records in."
@@ -387,6 +423,115 @@
                             :data {:pin pin :error (ex-message t)}}
                            "Superseded checkpoint pins were not deleted; the sweep removes them")
                  [])))))
+
+;; ---------------------------------------------------------------------------
+;; The pin sweep and expiry (§4.4)
+
+(defn room-inventory
+  "Every checkpoint id the rows of open Room `room-id` hold, read from one
+   database value of its store (`-checkpoint-inventory`), or nil when the
+   Room is not open, keeps no checkpoints, or the read fails: such a Room
+   has no inventory, and the sweep keeps all its pins."
+  [room-id]
+  (let [room ((requiring-resolve 'dvergr.room.registry/lookup) room-id)
+        st (:store room)]
+    (when (and st (satisfies? store/PRunCheckpointStore st))
+      (try (store/-checkpoint-inventory st (store/conversation-id room))
+           (catch Throwable t
+             (tel/log! {:level :warn :id ::inventory-failed :data {:room room-id :error (ex-message t)}}
+                       "A Room's checkpoint inventory could not be read; its pins are kept")
+             nil)))))
+
+(defn- durable-rooms
+  "`[room-id world]` of every hydrated durable Room."
+  []
+  (let [room-ctx-for (requiring-resolve 'dvergr.system.rooms/room-ctx-for)]
+    (keep (fn [{:room/keys [id slug]}]
+            (when-let [w (try (room-ctx-for id) (catch Throwable _ nil))]
+              {:id id :room (store/slug->room-id slug) :world w}))
+          (sdb/all-rooms))))
+
+(defn- release-expired!
+  "Release every checkpoint a `:failed` or `:cancelled` row of open Room
+   `room-id` holds whose Run ended before `before` (§2.6). A release a
+   concurrent claim won is refused and logged. Returns the released ids."
+  [room-id before]
+  (let [room ((requiring-resolve 'dvergr.room.registry/lookup) room-id)]
+    (into []
+          (keep (fn [[id {:keys [run status ended-at]}]]
+                  (when (and (#{:failed :cancelled} status) ended-at (.before ^java.util.Date ended-at before))
+                    (try (store/-release-run-checkpoint! (:store room) (store/conversation-id room) run id)
+                         id
+                         (catch Throwable t
+                           (tel/log! {:level :info :id ::release-refused
+                                      :data {:room room-id :run/id run :checkpoint/id id :error (ex-message t)}}
+                                     "An expired checkpoint was not released (it moved or changed)")
+                           nil)))))
+          (:held (room-inventory room-id)))))
+
+(defn- list-pins
+  "Every pin the durable Rooms' stores list (`[{:pin :handle :sid} …]`, once
+   per store), parsed. Only stores a Room may write carry pins; a store that
+   cannot be listed is skipped."
+  [rooms]
+  (let [write-check (requiring-resolve 'dvergr.system.rooms/system-write-check)]
+    (->> rooms
+         (mapcat (fn [{:keys [id world]}]
+                   (let [writable? (try (write-check id false) (catch Throwable _ (constantly false)))]
+                     (for [[sid h] (try (systems/registered world) (catch Throwable _ nil))
+                           :when (writable? sid)
+                           pin (try (listed-pins h)
+                                    (catch Throwable t
+                                      (tel/log! {:level :warn :id ::pins-not-listed
+                                                 :data {:sid sid :error (ex-message t)}}
+                                                "A store's pins could not be listed; it is skipped")
+                                      nil))
+                           :let [parsed (parse-pin pin)]
+                           :when parsed]
+                       (assoc parsed :pin pin :sid sid :handle h :store (yp/system-id h))))))
+         (reduce (fn [acc p] (assoc acc [(:store p) (:pin p)] p)) {})
+         vals)))
+
+(defn sweep-pins!
+  "Delete the pins no checkpoint needs any more (§4.4), as host work: at
+   boot after the fork-row cleanup, and at the start of a storage-GC sweep
+   before anything is collected. In order:
+   1. with `:release-before` (a Date: the GC's retention), release the
+      checkpoints of `:failed`/`:cancelled` Runs that ended before it;
+   2. list the pins of every durable Room's writable stores;
+   3. snapshot the live Runs;
+   4. read, per control Room a listed pin names, its inventory from one
+      database value (`room-inventory`; none for a Room that is not open or
+      whose read fails);
+   5. delete a listed pin only when its control Room has an inventory that
+      does not hold its checkpoint id and its producer was not live.
+   A pin listed at 2 was made by a producer admitted before 2; a record it
+   committed before 4's database value is in that inventory on whichever row
+   holds it (a claim moves it within one transaction), one committed after
+   was made by a producer live at 3. So no needed pin is deleted.
+   Returns `{:released [id …] :listed n :live #{run-id …} :inventories {room
+   basis-t} :deleted [{:sid :pin} …]}`."
+  ([] (sweep-pins! {}))
+  ([{:keys [release-before]}]
+   (let [rooms (durable-rooms)
+         released (if release-before (vec (mapcat #(release-expired! (:room %) release-before) rooms)) [])
+         listed (list-pins rooms)
+         live (set (map :run/id ((requiring-resolve 'dvergr.agent.run/active-runs))))
+         inventories (into {} (keep (fn [room] (some->> (room-inventory room) (vector room))))
+                           (distinct (map :room listed)))
+         deleted (into []
+                       (keep (fn [{:keys [room producer id handle pin sid]}]
+                               (when-let [{:keys [held]} (get inventories room)]
+                                 (when-not (or (contains? held id) (contains? live producer))
+                                   (try (when (delete-pin! handle pin) {:sid sid :pin pin})
+                                        (catch Throwable t
+                                          (tel/log! {:level :warn :id ::pin-not-deleted
+                                                     :data {:pin pin :sid sid :error (ex-message t)}}
+                                                    "An unneeded checkpoint pin was not deleted; the next sweep tries again")
+                                          nil))))))
+                       listed)]
+     {:released released :listed (count listed) :live live
+      :inventories (update-vals inventories :basis-t) :deleted deleted})))
 
 ;; ---------------------------------------------------------------------------
 ;; The resume preflight (§3.2 step 4b)

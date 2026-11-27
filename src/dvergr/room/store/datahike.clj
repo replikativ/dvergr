@@ -1619,6 +1619,25 @@
                           {:type ::claim-unacknowledged :run/id run-id})))
         (-> stored (dissoc :db/id) entity->run))))
 
+  (-checkpoint-inventory [_ room-id]
+    (let [db @conn
+          chat-id (dh/q '[:find ?id . :in $ ?slug
+                          :where [?c :room/slug ?slug] [?c :chat/id ?id]]
+                        db (store/room-id->slug room-id))]
+      {:basis-t (:max-tx db)
+       :held (into {}
+                   (map (fn [[r run-id encoded status]]
+                          (let [ended-at (:run/ended-at (dh/entity db r))]
+                            [(:checkpoint/id (checkpoint/decode encoded))
+                             (cond-> {:run run-id :status status}
+                               ended-at (assoc :ended-at ended-at))])))
+                   (when chat-id
+                     (dh/q '[:find ?r ?id ?cp ?status
+                             :in $ ?chat
+                             :where [?c :chat/id ?chat] [?r :run/chat ?c] [?r :run/id ?id]
+                             [?r :run/checkpoint ?cp] [?r :run/status ?status]]
+                           db chat-id)))}))
+
   (-release-run-checkpoint! [_ room-id run-id checkpoint-id]
     (let [ent (room-by-slug conn (store/room-id->slug room-id))]
       (when-not ent
