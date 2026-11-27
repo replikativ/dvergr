@@ -171,7 +171,11 @@ the host (`on-joined`), not from a finalizer in the body [Q9].
 **R10 Lost receipts.** A lost receipt is recovered by retrying the frozen command under the same
 identity, never by re-running a callback.
 
-**R11 Resume.** Resume reserves, then claims once; the remainder is granted from the old wallet.
+**R11 Resume.** A stopped (`:failed`/`:cancelled`) LLM Run's checkpoint is resumed claim-first: one
+transaction admits the successor and moves the checkpoint onto it; each Run has at most one committed
+successor. Nothing is reserved or withdrawn. The old wallet sealed at its end; the successor is an
+ordinary allocation from the same grant source, by default asking for the sealed return
+(`doc/runs.md`, "Resuming a Run").
 
 **J1 Jobs.** A job is a durable Run plus a process-local owner; finishing order and the two
 append-only acknowledgement witnesses of `doc/jobs-lifecycle.md` hold; recovery is a host
@@ -250,8 +254,9 @@ process. Hooks run once and are retryable.
 parent room, store locators (branch names, bases, child-only store configs), wallet, and later the
 settlement plan and done set. At boot, before GC, the rows of forks that did not reach a terminal
 state are used to report interrupted settlements to the parent room (which stores landed), delete
-exactly the listed branches and stores, and return the listed wallet remainders. Settlements are not
-resumed across a restart; forks do not survive one.
+exactly the listed branches and stores. Their wallets are the ledger's: its cold-start recovery seals
+them before the Room is admitted. Settlements are not resumed across a restart; forks do not survive
+one. Run checkpoint pins are not fork branches: no row lists them, and they are swept separately.
 
 **F7 What merges.** Stores merge through the layer (per store, with its policy). Engine world state
 does not merge (law 7 kept); data that must survive a merge lives in a store. Engine `merge!` (with a
@@ -301,7 +306,8 @@ names the world and Run that spent it.
 **B4 Who grants.** Whoever creates a funded world grants: dvergr's fork, discard and resume
 wrappers; foerster's inference when given an authority. A world nobody funded spends nothing.
 
-**B5 Escrow.** A savepoint leaving the process escrows its world's remainder; arrival claims it once.
+**B5 Escrow.** Dropped: dvergr opens no savepoint session; a resumed Run is funded by an ordinary
+allocation (R11).
 
 ---
 

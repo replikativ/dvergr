@@ -1,8 +1,7 @@
 # Resuming Runs from savepoints: the proposal
 
-Status: **history**. Built 2026-09-27; what was built, and where it differs from this
-proposal (the wallet moves by a grant from the old Run's wallet, not by escrow), is in
-[runs.md, "Resuming a Run"](../runs.md#resuming-a-run). Builds on spindel savepoints
+Status: **history**. Built 2026-09-27 and replaced in port step 7 by dvergr Run checkpoints and
+claim-first resume, described in [runs.md, "Resuming a Run"](../runs.md#resuming-a-run). Builds on spindel savepoints
 (spindel#56: `effects.savepoint`, `savepoint.portable`) and on the effect logs with
 idempotency classes ([effects.md](../effects.md)).
 
