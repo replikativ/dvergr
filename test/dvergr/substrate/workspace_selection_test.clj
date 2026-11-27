@@ -202,8 +202,11 @@
           (is (= "room-repo-owned" (g/selected-system-id cw) (current-id cw)))
           (is (some? (g/current-workspace cw)))
           (is (= #{"room-repo-owned"} (set (keys (systems/held cw)))))
-          (is (contains? (get (ygg/locators child) "room-repo-owned") :branch))
-          (is (not (contains? (get (ygg/locators child) "room-repo-attached") :branch)))
+          (let [locators (ygg/locators child)
+                workspace-id (gy/workspace-id (g/current-system cw))]
+            (is (some? workspace-id))
+            (is (= workspace-id (get-in locators ["room-repo-owned" :workspace-id])))
+            (is (= #{:base} (set (keys (get locators "room-repo-attached"))))))
           (finally (ygg/discard! child {})))))))
 
 (deftest substrate-merge-does-not-publish-the-childs-computation-selection
