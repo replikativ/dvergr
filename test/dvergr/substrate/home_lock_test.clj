@@ -8,6 +8,7 @@
             [dvergr.substrate.paths :as paths]
             [dvergr.system.db :as sdb])
   (:import [java.nio ByteBuffer]
+           [java.util.concurrent CountDownLatch TimeUnit]
            [java.nio.channels FileChannel]
            [java.nio.charset StandardCharsets]
            [java.nio.file OpenOption StandardOpenOption]))
@@ -95,15 +96,20 @@
 (deftest concurrent-first-opens-share-one-connection
   ;; Every first open created the store ("Database already exists") or
   ;; connected a writer of its own, whose schema transactions conflicted.
+  ;; The gate holds each opener at the home's lock until all 8 are past the
+  ;; connection cache (or 2 s pass, when the opens are serialized).
   (doseq [existing? [false true]]
     (with-home
       (fn [_]
         (when existing? (sdb/get-conn) (sdb/reset-conn!))
-        (let [go (promise)
-              opens (vec (repeatedly 8 #(future (deref go 10000 nil)
-                                                (try (sdb/get-conn) (catch Throwable t t)))))
-              _ (deliver go true)
-              conns (mapv #(deref % 60000 ::timeout) opens)]
+        (let [arrived (CountDownLatch. 8)
+              hold! home-lock/hold!
+              conns (with-redefs [home-lock/hold! (fn []
+                                                    (.countDown arrived)
+                                                    (.await arrived 2 TimeUnit/SECONDS)
+                                                    (hold!))]
+                      (let [opens (vec (repeatedly 8 #(future (try (sdb/get-conn) (catch Throwable t t)))))]
+                        (mapv #(deref % 60000 ::timeout) opens)))]
           (testing (if existing? "an existing store" "a new store")
             (is (not-any? #(or (= ::timeout %) (instance? Throwable %)) conns)
                 (pr-str (filter #(instance? Throwable %) conns)))
