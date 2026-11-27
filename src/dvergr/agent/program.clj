@@ -902,6 +902,8 @@
                   (checkpoint/write!
                    {:control-room control-room :work-world (:ctx work-room) :run-id run-id
                     :step model-step :agent (dissoc agent ::protocol ::resume ::limits) :task task
+                    ;; the hire's limits bound this loop, and so its successors'
+                    :limits (::limits agent)
                     :messages (chat-context/get-messages chat-ctx) :tools tool-map
                     :family-quiescent? #(run/family-quiescent? run-id)}))
                  (catch Throwable t
@@ -1773,7 +1775,9 @@
    `:failed` or `:cancelled` LLM agent-task Run holding a checkpoint. Its
    successor forks `world-parent` at the checkpoint's bases, starts with the
    checkpoint's conversation and counts its model steps on from it; it keeps
-   the predecessor's structural parent, settlement policy and role.
+   the predecessor's structural parent, settlement policy, role and the
+   limits its original hire set (`:limits`: the step bound counts the whole
+   chain's steps, the dollar bound applies to each Run as for any hire).
 
    Nothing is written before the checks: the chain tail, the checkpoint
    (loaded and validated), the funding, and every base, read-only on the
@@ -1813,6 +1817,8 @@
                :settlement (:run/settlement-policy tail :automatic)}
         (:run/parent tail) (assoc :parent-run (:run/parent tail))
         (:run/role tail) (assoc :role (:run/role tail))
+        ;; the limits the original hire set bind the whole chain
+        (seq (:checkpoint/limits record)) (assoc :limits (:checkpoint/limits record))
         (seq resources) (assoc :resources resources))
       nil nil
       (cond-> {:resume {:from tail-id :checkpoint (:checkpoint/id record)

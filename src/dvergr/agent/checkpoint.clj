@@ -3,7 +3,8 @@
    that holds it, written at each gap between an LLM Run's model steps.
 
    The record names the step, the AgentDef the loop runs, the task, the
-   captured conversation (`dvergr.agent.conversation-capture`) and one exact
+   limits its hire set (`:limits`, which bound the loop and so bind its
+   successors too), the captured conversation (`dvergr.agent.conversation-capture`) and one exact
    base per store. Its id is the content hash of the record without the id.
    `:checkpoint/run` is the Run that produced it and never changes; the row
    that holds it changes only through a resume's claim, so a holder's record
@@ -41,8 +42,8 @@
 
 (def record-keys
   #{:checkpoint/version :checkpoint/run :checkpoint/control-room :checkpoint/step
-    :checkpoint/agent :checkpoint/task :checkpoint/conversation :checkpoint/bases
-    :checkpoint/id})
+    :checkpoint/agent :checkpoint/task :checkpoint/limits :checkpoint/conversation
+    :checkpoint/bases :checkpoint/id})
 
 (defn- invalid! [message data]
   (throw (ex-info message (assoc data :type ::invalid-checkpoint))))
@@ -78,7 +79,7 @@
   [record]
   (when-not (and (map? record) (= record-keys (set (keys record))))
     (invalid! "Checkpoint record keys" {:keys (when (map? record) (set (keys record)))}))
-  (let [{:checkpoint/keys [run control-room step agent task conversation bases id]} record]
+  (let [{:checkpoint/keys [run control-room step agent task limits conversation bases id]} record]
     (when-not (= version (:checkpoint/version record))
       (invalid! "Unsupported checkpoint version" {:version (:checkpoint/version record)}))
     (when-not (and (uuid? run) (keyword? control-room) (uuid? id))
@@ -89,6 +90,8 @@
       (invalid! "Checkpoint AgentDef must be plain data" {}))
     (when-not (data-value? task)
       (invalid! "Checkpoint task must be plain data" {}))
+    (when-not (and (map? limits) (data-value? limits))
+      (invalid! "Checkpoint limits must be a plain map" {}))
     (try (capture/validate-manifest! conversation)
          (catch Throwable t (invalid! "Checkpoint conversation manifest" {:error (ex-message t)})))
     (when-not (and (map? bases) (every? (fn [[sid b]] (and (string? sid) (base? b))) bases))
@@ -100,13 +103,14 @@
 (defn make-record
   "A validated checkpoint record of the gap after model step `step` (0-based)
    of Run `run`, recorded by `control-room`."
-  [{:keys [run control-room step agent task conversation bases]}]
+  [{:keys [run control-room step agent task limits conversation bases]}]
   (let [record {:checkpoint/version version
                 :checkpoint/run run
                 :checkpoint/control-room control-room
                 :checkpoint/step step
                 :checkpoint/agent agent
                 :checkpoint/task task
+                :checkpoint/limits (or limits {})
                 :checkpoint/conversation conversation
                 :checkpoint/bases bases}
         record (assoc record :checkpoint/id (record-id record))]
@@ -441,7 +445,7 @@
    superseded record's pins. Returns `{:status :written :record r}` or
    `{:status :skipped :reason k}`; throws when a pin or the write fails (the
    caller logs it: the Run goes on)."
-  [{:keys [control-room work-world run-id step agent task messages tools family-quiescent?]}]
+  [{:keys [control-room work-world run-id step agent task limits messages tools family-quiescent?]}]
   (let [room-store (:store control-room)]
     (cond
       (not (satisfies? store/PRunCheckpointStore room-store))
@@ -458,7 +462,7 @@
         (if (seq inexact)
           {:status :skipped :reason :inexact :systems inexact}
           (let [record (make-record {:run run-id :control-room (:id control-room) :step step
-                                     :agent agent :task task
+                                     :agent agent :task task :limits limits
                                      :conversation (capture/manifest prepared) :bases bases})
                 room-id (store/conversation-id control-room)
                 current (run-record (store/-load-run room-store room-id run-id))]

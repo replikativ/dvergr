@@ -262,3 +262,35 @@
       (finally
         (kontor-governance/ungovern! conn)
         (d/close-room! room)))))
+
+(deftest a-resumed-run-keeps-the-limits-its-original-hire-set
+  (let [room (durable-room :resume-limits-room)
+        seen (atom [])]
+    (try
+      (let [first-run
+            (with-redefs [providers/ensure-initialized! (constantly nil)
+                          chat-agent/run-agent-turn!
+                          (fn [chat-ctx opts]
+                            (if (zero? (:turn-number opts))
+                              (tool-step! chat-ctx 0)
+                              (throw (ex-info "the process stopped" {}))))]
+              ;; the AgentDef allows 6 steps and $1; this hire allows 3 and $0.5
+              (let [h (in-world room #(program/hire! room team :worker
+                                                     {:task "calculate"
+                                                      :limits {:max-model-steps 3 :budget-dollars 0.5}}))]
+                (is (= :failed (:run/status (await-handle room h))))
+                (program/run-id h)))]
+        (is (= {:max-model-steps 3 :budget-dollars 0.5}
+               (:checkpoint/limits (checkpoint/run-record (run/run room first-run))))
+            "the checkpoint records the hire's limits")
+        (with-redefs [providers/ensure-initialized! (constantly nil)
+                      chat-agent/run-agent-turn!
+                      (fn [chat-ctx opts]
+                        (swap! seen conj {:step (:turn-number opts)
+                                          :budget (:total (chat-context/get-budget chat-ctx))})
+                        (tool-step! chat-ctx (:turn-number opts)))]
+          (let [result (await-handle room (resume! room first-run))]
+            (is (= :failed (:run/status result)) "it never completes: it keeps taking steps")
+            (is (= [1 2] (mapv :step @seen)) "the step bound counts the chain's steps: 3 in all")
+            (is (= 500000 (:budget (first @seen))) "the hire's dollar bound, not the AgentDef's"))))
+      (finally (d/close-room! room)))))
