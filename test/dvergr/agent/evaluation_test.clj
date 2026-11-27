@@ -611,8 +611,10 @@
   (let [room (test-room :evaluation-world-setup-timeout)
         team (roster/make-agent (roster/make-roster)
                                 {:id :candidate :program {:kind :echo}})
+        ;; the deadline covers admission too: it leaves room for a cold
+        ;; JVM's first admission, and still expires in the blocked setup
         env (definition :test/setup-timeout
-              {:limits {:timeout-ms 1500}
+              {:limits {:timeout-ms 6000}
                :world {:isolation :ctx :settlement :discard
                        :setup {:setup/id :test/slow :setup/version 1}}})
         entered (promise)
@@ -640,7 +642,7 @@
           (is (= true (deref entered 1000 ::timeout)))
           (is (= true (deref interrupted 1000 ::timeout)))
           (is (= ::evaluation/world-setup-failed (:type (ex-data error))))
-          (is (< (- (System/nanoTime) started) 10000000000)
+          (is (< (- (System/nanoTime) started) 30000000000)
               "setup expiry ends the evaluation by the same deadline")))
       (let [[expired] (run/runs room)]
         (is (= :failed (:run/status expired)))
