@@ -19,7 +19,8 @@
             [dvergr.resource.lifecycle :as lifecycle]
             [dvergr.room.store :as store]
             [konserve.core :as k]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.v2.core :as v2]
+            [dvergr.agent.wait-support :refer [await!]]))
 
 (deftest partial-next-step-input-does-not-replace-the-completed-prefix
   (let [phase (atom :initial) expected (atom nil) actual (atom nil)
@@ -88,11 +89,15 @@
                     (deliver entered {:active-run (v2/active-run)})
                     (try
                       (let [interrupted? (volatile! false)]
+                        ;; held until the test releases it; an interrupt (the
+                        ;; Run's cancellation) does not end the hold
                         (loop []
-                          (when-not (try (.await release 60 java.util.concurrent.TimeUnit/SECONDS) true
-                                         (catch InterruptedException _
-                                           (vreset! interrupted? true) false))
-                            (recur)))
+                          (case (try (if (.await release 60 java.util.concurrent.TimeUnit/SECONDS) :released :timed-out)
+                                     (catch InterruptedException _
+                                       (vreset! interrupted? true) :interrupted))
+                            :released nil
+                            :interrupted (recur)
+                            :timed-out (throw (ex-info "The held capture was never released" {}))))
                         (when @interrupted? (.interrupt (Thread/currentThread)))
                         (apply write! args))
                       (finally (.countDown exited))))]
@@ -104,7 +109,7 @@
              (let [entry (deref entered 30000 ::timeout)]
                (is (map? entry))
                (is (nil? (:active-run entry)) "the capture is host work, not engine work")
-               (discourse/spawn-in! (deref work-room 1000 nil)
+               (discourse/spawn-in! (await! work-room 1000 "the Run's work room")
                                     #(v2/task (deliver engine-progress :ran))))
              (is (= :ran (deref engine-progress 30000 ::timeout))
                  "The Run world's engine remains available while the capture is held")
@@ -115,7 +120,7 @@
              (finally
                (.countDown release)
                ;; Real RunHandle completion: the Run ends once its task joined.
-               (deref handle 60000 ::timeout)))
+               (is (not= ::timeout (deref handle 60000 ::timeout)) "the Run ended")))
            (is (zero? (.getCount exited)))
            (is (= :cancelled (:run/status (run/run room id))))
            (is (contains? #{nil 0} (:checkpoint/step (checkpoint/run-record (run/run room id))))

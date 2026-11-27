@@ -171,7 +171,7 @@
           (into {} (map (fn [[tag w]] [tag (deref w 30000 {:error ::timeout})])) workers)
           (finally
             (doseq [[_ g] gates] (deliver g true))
-            (doseq [[_ w] workers] (deref w 30000 nil))))))))
+            (doseq [[_ w] workers] (is (not= ::timeout (deref w 30000 ::timeout)) "the worker joined"))))))))
 
 (deftest two-admissions-of-one-predecessor-commit-one-successor
   (doseq [order [[:a :b] [:b :a]]]

@@ -28,7 +28,8 @@
             [dvergr.runtime.ctx :as rctx]
             [kontor.governance :as kontor-governance]
             [kontor.resource :as kontor]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.v2.core :as v2]
+            [dvergr.agent.wait-support :refer [await!]]))
 
 (def ^:private team
   (roster/make-agent
@@ -179,7 +180,7 @@
       (resource/mint! room {:id (random-uuid) :resources (md 1000M)})
       (with-redefs [lifecycle/*close-await-ms* 300
                     lifecycle/attempt-seal! (fn [ledger wallet]
-                                              (when (= wallet @held) (deref gate 60000 nil))
+                                              (when (= wallet @held) (await! gate 60000 "the test's release of the seal"))
                                               (attempt-seal! ledger wallet))]
         (let [t (with-model (fn [r step c _]
                               (reset! held (resource/run-wallet-id r))

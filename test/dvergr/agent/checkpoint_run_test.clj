@@ -34,7 +34,8 @@
             [org.replikativ.spindel.v2.core :as v2]
             [yggdrasil.adapters.datahike :as dh-adapter]
             [yggdrasil.adapters.git :as git-adapter]
-            [yggdrasil.protocols :as yp]))
+            [yggdrasil.protocols :as yp]
+            [dvergr.agent.wait-support :refer [await!]]))
 
 (def ^:dynamic *daemon* nil)
 (def ^:dynamic *base* nil)
@@ -260,13 +261,6 @@
         (dh/release conn)
         (dh/delete-database cfg)))))
 
-(defn- await-until [pred]
-  (let [deadline (+ (System/currentTimeMillis) 60000)]
-    (loop []
-      (cond (pred) true
-            (> (System/currentTimeMillis) deadline) false
-            :else (do (Thread/sleep 10) (recur))))))
-
 (deftest a-gap-while-a-child-run-is-out-is-not-checkpointed
   (let [r (room! "ckpt-child")
         room (:room r)
@@ -285,7 +279,10 @@
                (fn [c opts]
                  (reset! at-1 (held r (:run-id opts)))
                  (deliver child-gate true)
-                 (reset! returned? (await-until #(run/family-quiescent? (:run-id opts))))
+                 ;; the child's end is published under the lifecycle lock that
+                 ;; also records its return to the family
+                 (binding [v2/*world* (:ctx room)] (await! @child 60000 "the child Run's end"))
+                 (reset! returned? (run/family-quiescent? (:run-id opts)))
                  (say c "child returned")
                  :continue)
                (fn [c opts]
@@ -297,16 +294,18 @@
                     (compare-and-set! parent nil (:run-id opts))
                     (if (= @parent (:run-id opts))
                       ((nth steps (:turn-number opts)) chat-ctx opts)
-                      (do (deref child-gate 60000 nil) (say chat-ctx "child done") :complete)))]
-      (let [handle (binding [v2/*world* (:ctx room)]
-                     (program/hire! room team :worker {:task "parent" :settlement :discard}))
-            result (binding [v2/*world* (:ctx room)] (deref handle 120000 ::timeout))]
-        (deliver child-gate true)
+                      (do (await! child-gate 60000 "the parent's release of the child")
+                          (say chat-ctx "child done") :complete)))]
+      (try
+       (let [handle (binding [v2/*world* (:ctx room)]
+                      (program/hire! room team :worker {:task "parent" :settlement :discard}))
+             result (binding [v2/*world* (:ctx room)] (deref handle 120000 ::timeout))]
         (is (= :completed (:run/status result)) (pr-str (select-keys result [:run/status :run/error])))
         (is (true? @returned?) "the child returned")
         (is (nil? @at-1) "no checkpoint while the child was out")
         (is (= 1 (:checkpoint/step @at-2)) "the next gap, with the child returned, is checkpointed")
-        (is (= :completed (:run/status (run/run room (program/run-id @child)))))))))
+        (is (= :completed (:run/status (run/run room (program/run-id @child))))))
+       (finally (deliver child-gate true))))))
 
 (deftest a-failing-pin-or-record-write-keeps-the-previous-checkpoint-and-its-pins
   (let [r (room! "ckpt-fail")

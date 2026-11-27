@@ -22,12 +22,15 @@
             [dvergr.room.registry :as rreg]
             [dvergr.room.store :as room-store]
             [dvergr.room.store.datahike :as datahike-store]
+            [dvergr.runtime.host :as host]
             [dvergr.substrate.geschichte :as gs]
             [dvergr.substrate.paths :as paths]
             [dvergr.system.db :as sdb]
             [dvergr.system.forks :as forks]
             [dvergr.system.rooms :as rooms]
-            [yggdrasil.protocols :as yp]))
+            [org.replikativ.spindel.v2.core :as v2]
+            [yggdrasil.protocols :as yp]
+            [dvergr.agent.wait-support :refer [await!]]))
 
 (def ^:dynamic *daemon* nil)
 
@@ -158,7 +161,7 @@
         (let [w (with-redefs [dh/transact (fn [& args]
                                             (when (record-tx? args)
                                               (deliver held-at-writer true)
-                                              (deref gate 60000 nil))
+                                              (await! gate 60000 "the test's release of the held write"))
                                             (apply transact args))]
                   (let [w (future (write! r p nil r1))]
                     (is (true? (deref held-at-writer 30000 false)))
@@ -212,6 +215,48 @@
           (is (= rec (held r @s)) "the successor holds it")
           (is (pinned? r rec) "and its pins are kept"))))))
 
+(defn- release-tx-run
+  "The Run of a release transaction `d/transact` is given, or nil."
+  [args]
+  (let [tx (second args)]
+    (when (and (sequential? tx) (sequential? (first tx)) (= :db.fn/call (ffirst tx))
+               (identical? datahike-store/release-run-checkpoint-tx (second (first tx))))
+      (nth (first tx) 3))))
+
+(defn- with-sweep-hooks
+  "Run `body` with the sweep's reads of `r`'s inventory numbered (1 is the
+   expiry's, 2 the deletion's): `(get-in steps [:after n])` runs right after
+   read n, `(get-in steps [:before n])` right before it.
+   Each release transaction's outcome is recorded in `releases` by its Run:
+   `:committed` or the refusal's type."
+  [{:keys [room]} releases steps body]
+  (let [inventory checkpoint/room-inventory
+        transact dh/transact
+        n (atom 0)]
+    (with-redefs [checkpoint/room-inventory (fn [room-id]
+                                              (if (= room-id (:id room))
+                                                (let [k (swap! n inc)
+                                                      _ (when-let [f (get-in steps [:before k])] (f))
+                                                      inv (inventory room-id)]
+                                                  (when-let [f (get-in steps [:after k])] (f))
+                                                  inv)
+                                                (inventory room-id)))
+                  dh/transact (fn [& args]
+                                (if-let [run-id (release-tx-run args)]
+                                  (try (let [report (apply transact args)]
+                                         (swap! releases assoc run-id :committed)
+                                         report)
+                                       (catch Throwable t
+                                         (swap! releases assoc run-id
+                                                (or (some (fn [e] (let [k (:type (ex-data e))]
+                                                                    (when (and (keyword? k) (= "dvergr.room.store.datahike" (namespace k)))
+                                                                      k)))
+                                                          (take-while some? (iterate ex-cause t)))
+                                                    :failed))
+                                         (throw t)))
+                                  (apply transact args)))]
+      (body))))
+
 (deftest expiry-releases-then-sweeps-in-one-pass-and-races-a-resume
   (let [r (room! "sweep-expiry")
         old (java.util.Date. (- (System/currentTimeMillis) (* 10 24 3600 1000)))
@@ -231,17 +276,31 @@
         (is (not-any? #{(:checkpoint/id rec)} released))
         (is (= rec (held r t)))
         (is (pinned? r rec))))
-    (testing "a resume's claim first: the release is refused, the successor holds it, the pins stay"
+    (testing (str "through the sweep: its expiry reads the holder as eligible, a resume's claim moves "
+                  "the checkpoint, the stale release is refused, and the inventory then protects the "
+                  "successor's pins")
       (let [[t rec] (stopped-holder!)
-            s (claim! r t rec)
-            {:keys [released]} (checkpoint/sweep-pins! {:release-before (java.util.Date.)})]
-        (is (not-any? #{(:checkpoint/id rec)} released))
-        (is (= rec (held r s)))
-        (is (pinned? r rec))))
-    (testing "the release first: the resume's claim is refused, the pins go"
-      (let [[t rec] (stopped-holder!)]
-        (checkpoint/sweep-pins! {:release-before (java.util.Date.)})
-        (is (= ::datahike-store/checkpoint-refused (error-type #(claim! r t rec))))
+            s (atom nil)
+            releases (atom {})]
+        (with-sweep-hooks r releases
+          {:after {1 #(reset! s (claim! r t rec))}}
+          #(let [{:keys [released]} (checkpoint/sweep-pins! {:release-before (java.util.Date.)})]
+             (is (not-any? #{(:checkpoint/id rec)} released))))
+        (is (= ::datahike-store/checkpoint-refused (get @releases t)) "the stale release was submitted and refused")
+        (is (= rec (held r @s)) "the successor holds it")
+        (is (pinned? r rec) "and its pins are kept")))
+    (testing (str "through the sweep, the other order: the release commits, then the claim, before the "
+                  "inventory, is refused, and the pins go")
+      (let [[t rec] (stopped-holder!)
+            claim (atom nil)
+            releases (atom {})]
+        (with-sweep-hooks r releases
+          {:before {2 #(reset! claim (error-type (fn [] (claim! r t rec))))}}
+          #(let [{:keys [released deleted]} (checkpoint/sweep-pins! {:release-before (java.util.Date.)})]
+             (is (some #{(:checkpoint/id rec)} released))
+             (is (some #{(checkpoint/pin-name rec)} (map :pin deleted)))))
+        (is (= :committed (get @releases t)))
+        (is (= ::datahike-store/checkpoint-refused @claim) "the claim after the release is refused")
         (is (nil? (held r t)))
         (is (not (pinned? r rec)))))))
 
@@ -284,3 +343,42 @@
       (is (not (pinned? r rec)))
       (is (not (pinned? r orphan)))
       (finally (rooms/enable-storage-gc! prev)))))
+
+(defn- in-body
+  "Run `f` inside a body in `r`'s Room world: `:ran`, or the type of what it
+   threw."
+  [{:keys [room]} f]
+  (binding [v2/*world* (:ctx room)]
+    (await! (future (v2/value (binding [v2/*world* (:ctx room)]
+                                (v2/task (try (f) :ran
+                                              (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))))
+                              30000 ::timeout))
+            60000 "the body")))
+
+(deftest checkpoint-host-operations-refuse-inside-a-body-and-change-nothing
+  (let [r (room! "sweep-in-body")
+        old (java.util.Date. (- (System/currentTimeMillis) (* 10 24 3600 1000)))
+        t (row! r)
+        rec (write! r t nil (record r t 0))
+        _ (stopped! r t old)
+        orphan (first (record r (random-uuid) 0))
+        fresh (str checkpoint/pin-prefix (name (:id (:room r))) "." (random-uuid) "." (random-uuid))
+        refused? #(= ::host/requires-host (in-body r %))]
+    (testing "the sweep, with an expiry due and an orphan pin"
+      (is (refused? #(checkpoint/sweep-pins! {:release-before (java.util.Date.)})))
+      (is (= rec (held r t)) "nothing released")
+      (is (pinned? r orphan) "nothing deleted"))
+    (testing "pins"
+      (is (refused? #(checkpoint/pin! (:hk r) (:base r) fresh)))
+      (is (not (contains? (set (yp/branches (:hk r))) (keyword fresh))) "no pin made")
+      (is (refused? #(checkpoint/unpin! (:hk r) (:base r) (checkpoint/pin-name orphan))))
+      (is (pinned? r orphan) "no pin deleted")
+      (is (refused? #(checkpoint/pin-bases! {:slug "sweep-in-body"} rec)))
+      (is (refused? #(checkpoint/unpin-bases! {:slug "sweep-in-body"} rec)))
+      (is (pinned? r rec)))
+    (testing "the reads and writes a resume and a gap make"
+      (is (refused? #(checkpoint/room-inventory (:id (:room r)))))
+      (is (refused? #(checkpoint/preflight! (:room r) (:room r) rec)))
+      (is (refused? #(checkpoint/exact-bases (:ctx (:room r)) (constantly nil))))
+      (is (refused? #(checkpoint/write! {:control-room (:room r) :run-id t})))
+      (is (= rec (held r t)) "no record written"))))

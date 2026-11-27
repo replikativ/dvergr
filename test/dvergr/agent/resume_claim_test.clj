@@ -22,7 +22,8 @@
             [dvergr.room.store.datahike :as datahike-store]
             [dvergr.runtime.ctx :as rctx]
             [kontor.governance :as kontor-governance]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.v2.core :as v2]
+            [dvergr.agent.wait-support :refer [await! await-latch!]]))
 
 (def ^:private team
   (roster/make-agent
@@ -138,13 +139,13 @@
                           (fn [& args]
                             ;; both resumes passed every check before either claims
                             (.countDown checked)
-                            (.await checked 30 java.util.concurrent.TimeUnit/SECONDS)
+                            (await-latch! checked 30000 "both resumes past their checks")
                             (apply preflight! args))
                           run/admit-durable!
                           (fn [entry r resume]
                             (if (= first-claim *caller*)
                               (try (admit! entry r resume) (finally (deliver first-done true)))
-                              (do (deref first-done 30000 nil) (admit! entry r resume))))]
+                              (do (await! first-done 30000 "the first claim") (admit! entry r resume))))]
               (let [outcomes {:a (race :a) :b (race :b)}
                     results (update-vals outcomes #(deref % 60000 ::timeout))
                     winner (get results first-claim)
@@ -205,18 +206,18 @@
                     (dotimes [_ 2]
                       (let [h (in-world room #(program/hire-in! room (get-in opts [:tool-ctx :room]) team :worker
                                                                 {:task "child" :parent-run run-id :settlement :discard}))]
-                        (in-world room #(deref h 60000 ::timeout))
+                        (in-world room #(await! h 60000 "the child's end"))
                         (swap! children conj (program/run-id h))))
                     (deliver hired true)
                     (say c "hired") :continue)
-              (do (deref hold 60000 nil) (say c "done") :complete))
+              (do (await! hold 60000 "the test's release of the parent") (say c "done") :complete))
             ;; a resumed child completes
             (run/run room run-id) (if (:run/resumes (run/run room run-id))
                                     (completes run-id step c opts)
                                     (if (zero? step) (do (say c "child step 0") :continue)
                                         (throw (ex-info "the child failed" {}))))))
         (let [ph (in-world room #(program/hire! room team :worker {:task "parent" :settlement :discard}))
-              wp (deref work-room 30000 nil)]
+              wp (await! work-room 30000 "the parent's work room")]
           (is (true? (deref hired 60000 false)))
           (let [[c1 c2] @children
                 runs #(count (run/runs room))]
@@ -265,7 +266,7 @@
       (testing "a Run live in this process"
         (let [entered (promise) hold (promise)]
           (with-model (fn [_ s c _] (if (zero? s) (do (say c "step 0") :continue)
-                                        (do (deliver entered true) (deref hold 30000 nil) (say c "done") :complete)))
+                                        (do (deliver entered true) (await! hold 30000 "the test's release") (say c "done") :complete)))
             (let [h (in-world room #(program/hire! room team :worker {:task "x" :settlement :discard}))]
               (is (true? (deref entered 30000 false)))
               (is (= ::program/run-live (error-type #(resume! room (program/run-id h)))))
