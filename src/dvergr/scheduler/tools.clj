@@ -5,19 +5,15 @@
    (`:room`, set by the turn handler) and operates on its store. The room's
    reactive scheduler spin (`dvergr.rooms.scheduler`) does the firing."
   (:require [clojure.string :as str]
-            [dvergr.tools :as tools]))
-
-;; Lazy require to avoid a compile-time cycle.
-(defn- scheduler-ns []
-  (require 'dvergr.scheduler.core)
-  (find-ns 'dvergr.scheduler.core))
+            [dvergr.tools :as tools]
+            [dvergr.scheduler.core :as scheduler]))
 
 (defn- resolve-room
   "The room a tool acts on: the `:room` from the tool ctx, else the room of the
    bound execution context (SCI sandbox), else nil."
   [ctx]
   (or (:room ctx)
-      ((ns-resolve (scheduler-ns) 'current-room))))
+      (scheduler/current-room)))
 
 (tools/register!
  {:name "schedule_create"
@@ -51,7 +47,7 @@
                (when (< interval_minutes 1)
                  (throw (ex-info "Interval must be at least 1 minute" {})))
                (if-let [room (resolve-room ctx)]
-                 (let [create! (ns-resolve (scheduler-ns) 'create-schedule!)
+                 (let [create! scheduler/create-schedule!
                        sid (create! room
                                     {:agent-id (keyword agent_id)
                                      :task task
@@ -76,7 +72,7 @@
   :execute (fn [_input ctx]
              (try
                (if-let [room (resolve-room ctx)]
-                 (let [list-fn (ns-resolve (scheduler-ns) 'list-schedules)
+                 (let [list-fn scheduler/list-schedules
                        schedules (list-fn room)]
                    {:type :success
                     :content (if (seq schedules)
@@ -105,7 +101,7 @@
   :execute (fn [{:keys [id]} ctx]
              (try
                (if-let [room (resolve-room ctx)]
-                 (let [cancel! (ns-resolve (scheduler-ns) 'cancel-schedule!)
+                 (let [cancel! scheduler/cancel-schedule!
                        sid (parse-uuid id)]
                    (cond
                      (nil? sid)         {:type :error :error (str "Invalid UUID: " id)}

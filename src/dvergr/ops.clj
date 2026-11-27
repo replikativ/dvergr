@@ -66,7 +66,9 @@
             [dvergr.runtime.host-lifetime :as host-lifetime]
             [org.replikativ.spindel.v2.core :as v2]
             [org.replikativ.spindel.yggdrasil :as ygg]
-            [taoensso.telemere :as tel]))
+            [taoensso.telemere :as tel]
+            [dvergr.scheduler.core :as scheduler]
+            [dvergr.substrate.load :as load]))
 
 ;; ============================================================================
 ;; Context + handle resolution
@@ -1114,7 +1116,7 @@
     :impl (fn [daemon {:keys [room name agent every at on params]}]
             (when-let [r (resolve-room daemon room)]
               (let [b (room-wf/read-bundle r name)
-                    create! (requiring-resolve 'dvergr.scheduler.core/create-schedule!)
+                    create! scheduler/create-schedule!
                     id (create! r {:agent-id (keyword agent)
                                    :task (room-wf/task b params)
                                    :schedule (cond-> {:every (keyword every)}
@@ -1844,7 +1846,7 @@
                     fields (fields/normalize (dissoc args :id))]
                 (do (when (aops/get-agent kid)
                       (op-error! (str "Agent " id " already exists") ::agent-exists 409 {:id id}))
-                    (when-not ((requiring-resolve 'dvergr.orchestration.daemon/provision-agent!)
+                    (when-not ((load/resolve! 'dvergr.orchestration.daemon/provision-agent!)
                                daemon (assoc fields :id kid))
                       (op-error! (str "Could not create agent " id ": no system database")
                                  ::create-failed 500 {:id id}))
@@ -1881,7 +1883,7 @@
                               (subs (str (java.util.UUID/nameUUIDFromBytes (.getBytes (creator-of p) "UTF-8"))) 0 8)))
                   ;; claimed before the room exists: nobody else's room by that name
                   _ (when own? (creation slug))
-                  open! #((requiring-resolve 'dvergr.orchestration.daemon/ensure-agent-room!)
+                  open! #((load/resolve! 'dvergr.orchestration.daemon/ensure-agent-room!)
                           daemon (keyword id) (when own? {:slug slug}))
                   r (room-result daemon (if own? (provisioned! slug open!) (open!)))]
               (when (and r own?)
@@ -1898,10 +1900,10 @@
             (let [r (or (resolve-room daemon room)
                         (op-error! (str "No room " room) ::no-room 404 {:room room}))]
               (let [aid (keyword agent)
-                    cfg (or ((requiring-resolve 'dvergr.orchestration.daemon/agent-join-config) daemon aid)
+                    cfg (or ((load/resolve! 'dvergr.orchestration.daemon/agent-join-config) daemon aid)
                             (op-error! (str "Unknown agent: " agent) ::no-agent 404 {:agent agent}))
-                    safe ((requiring-resolve 'dvergr.orchestration.daemon/resolve-safe-config) cfg)]
-                ((requiring-resolve 'dvergr.orchestration.daemon/join-agent-to-room!) daemon safe r)
+                    safe ((load/resolve! 'dvergr.orchestration.daemon/resolve-safe-config) cfg)]
+                ((load/resolve! 'dvergr.orchestration.daemon/join-agent-to-room!) daemon safe r)
                 {:invited agent :room (id->str (:id r))})))}
 
    :agent/delete
@@ -1911,7 +1913,7 @@
     :kind :write
     :schema [:map [:id AgentId]]
     :impl (fn [daemon {:keys [id]}]
-            (do (try ((requiring-resolve 'dvergr.orchestration.daemon/stop-agent!) daemon (keyword id))
+            (do (try ((load/resolve! 'dvergr.orchestration.daemon/stop-agent!) daemon (keyword id))
                      (catch Throwable _ nil))
                 (aops/delete-agent! (keyword id))
                 {:deleted id}))}})

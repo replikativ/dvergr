@@ -51,7 +51,9 @@
             [dvergr.system.db :as sdb]
             [dvergr.system.forks :as forks]
             [dvergr.system.rooms :as srooms]
-            [taoensso.telemere :as tel]))
+            [taoensso.telemere :as tel]
+            [dvergr.resource.recovery :as recovery]
+            [dvergr.substrate.load :as load]))
 
 ;; ============================================================================
 ;; Records
@@ -392,7 +394,7 @@
   ;; anything of the Room starts or admits work: a failure throws, and the
   ;; Room is not built (the next attempt recovers again)
   (when store
-    ((requiring-resolve 'dvergr.resource.recovery/ensure-ledger-recovered!) {:id id :store store}))
+    (recovery/ensure-ledger-recovered! {:id id :store store}))
   (let [slug  (or slug (name id))
         title (or title slug)
         ;; Durability-first (durable-cursor bus): the bus persists each
@@ -2004,8 +2006,8 @@
    (`room-context/fork-ctx!`), onto the interpreter forked for it at the
    fork's birth (`ctx-fork-room!`)."
   [parent child sci?]
-  (let [working? (when sci? (requiring-resolve 'dvergr.agent.room-context/working-context?))
-        fork-ctx! (when sci? (requiring-resolve 'dvergr.agent.room-context/fork-ctx!))]
+  (let [working? (when sci? (load/resolve! 'dvergr.agent.room-context/working-context?))
+        fork-ctx! (when sci? (load/resolve! 'dvergr.agent.room-context/fork-ctx!))]
     (doseq [[id p] @(:participants parent)]
       (when-let [fac (:factory p)]
         (when (and working? (working? parent id))
@@ -2077,7 +2079,7 @@
         sci-plan (with-room-lock room
                    (ensure-room-work-admitted! room :fork-room)
                    (preparation/assert-quiescent! room)
-                   ((requiring-resolve 'dvergr.agent.room-context/fork-plan)
+                   ((load/resolve! 'dvergr.agent.room-context/fork-plan)
                     room (cond (= :empty plan) :empty clone-participants? :copy :else :share-only)))
         _ (host-call-uninterruptibly (:ctx room) #(interpreters/fork-batch! (:ctx room) sci-plan token))
         _ (when *after-fork-copies* (*after-fork-copies* room))
@@ -2171,7 +2173,7 @@
           (when-let [constructed @room*]
             (try (leave-all! constructed)
                  (catch Throwable cleanup-error (.addSuppressed error cleanup-error)))
-            (try (when-let [drop-room! (requiring-resolve 'dvergr.agent.room-context/drop-room!)]
+            (try (when-let [drop-room! (load/resolve! 'dvergr.agent.room-context/drop-room!)]
                    (drop-room! new-id))
                  (catch Throwable cleanup-error (.addSuppressed error cleanup-error))))
           ;; the empty fork's world closes with its discard
@@ -2194,7 +2196,7 @@
                         (close-owner! owner)))
       (phase! :projections
               #(when child
-                 ((requiring-resolve 'dvergr.agent.room-context/drop-unpublished-room!) parent child)))
+                 ((load/resolve! 'dvergr.agent.room-context/drop-unpublished-room!) parent child)))
       (phase! :registry
               #(when child
                  (when (rreg/lookup (:id child))
@@ -2302,7 +2304,7 @@
                         (.addSuppressed error cleanup-error)))
                  (try
                    (when-let [drop-room!
-                              (requiring-resolve 'dvergr.agent.room-context/drop-room!)]
+                              (load/resolve! 'dvergr.agent.room-context/drop-room!)]
                      (drop-room! new-id))
                    (catch Throwable cleanup-error
                      (.addSuppressed error cleanup-error)))
@@ -2626,7 +2628,7 @@
         (seal-room-quiescence! fork :merge)
         (when-let [entries (seq (fork-new-entries fork))]
           (bus/append-log! (:bus parent) (vec entries)))
-        (try ((requiring-resolve 'dvergr.rooms.messages/refresh!) parent)
+        (try ((load/resolve! 'dvergr.rooms.messages/refresh!) parent)
              (catch Throwable _ nil))
         (leave-all! fork)
         (some-> (:scope fork) close-owner!)
@@ -2648,7 +2650,7 @@
   [parent fork payload entries]
   (when (and (nil? (:store fork)) (seq entries))
     (bus/append-log! (:bus parent) (vec entries)))
-  (try ((requiring-resolve 'dvergr.rooms.messages/refresh!) parent)
+  (try ((load/resolve! 'dvergr.rooms.messages/refresh!) parent)
        (catch Throwable _ nil))
   (try (settlement-hooks! :merge fork payload)
        (finally

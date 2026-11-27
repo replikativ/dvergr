@@ -22,7 +22,9 @@
             [dvergr.agent.workflow :as workflow]
             [dvergr.catalog.wiki-gen :as gen]
             [dvergr.catalog.workspace :as ws]
-            [hasch.core :as hasch]))
+            [hasch.core :as hasch]
+            [dvergr.agent.experiment.runner :as experiment-runner]
+            [dvergr.substrate.load :as load]))
 
 (def params {:source "/docs" :target "/wiki"})
 
@@ -643,7 +645,7 @@
    with its own task and checker and takes the same options."
   [{:keys [models budget-dollars timeout-ms prompt version] :or {version 1} :as opts}]
   (cond
-    (= 4 version) ((requiring-resolve 'dvergr.catalog.wiki-v4/experiment-plan) opts)
+    (= 4 version) ((load/resolve! 'dvergr.catalog.wiki-v4/experiment-plan) opts)
     (= 3 version)
     (let [setup (world-setup-v3)
           ev (evaluator-v3 params)
@@ -685,7 +687,7 @@
    JVM or REPL; `:daemon` runs it in a running daemon's home instead). The
    `catalog/benchmark` op runs the same plan in a daemon room as a job."
   [{:keys [dir repetitions parallelism] :or {repetitions 1} :as opts}]
-  ((requiring-resolve 'dvergr.agent.experiment.runner/run!)
+  (experiment-runner/run!
    (merge (assoc (experiment-plan opts)
                  :dir dir
                  :repetitions repetitions

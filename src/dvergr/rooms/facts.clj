@@ -21,7 +21,8 @@
             [org.replikativ.spindel.v2.core :as v2]
             [dvergr.runtime.host :as host]
             [org.replikativ.spindel.incremental.interval :as iv]
-            [taoensso.telemere :as tel]))
+            [taoensso.telemere :as tel]
+            [dvergr.discourse :as discourse]))
 
 ;; room-id -> {:incarnation uuid :signal handle :store store :key listener-key
 ;;             :watchers {key watcher-task}}
@@ -139,7 +140,7 @@
                       %))
       ;; part of the room's runtime: a rebuilt runtime (a fork whose merge
       ;; was refused) watches again
-      ((requiring-resolve 'dvergr.discourse/add-runtime-restart!)
+      (discourse/add-runtime-restart!
        room [::watch key] #(watch! % key f :min-interval-ms min-interval-ms))
       key)))
 
@@ -147,7 +148,7 @@
   "Stop the watcher `key` of `room-id`."
   [room-id key]
   (when-let [room (rreg/lookup room-id)]
-    ((requiring-resolve 'dvergr.discourse/remove-runtime-restart!) room [::watch key]))
+    (discourse/remove-runtime-restart! room [::watch key]))
   (when-let [w (get-in @feeds [room-id :watchers key])]
     (stop-watcher! w)
     (swap! feeds update-in [room-id :watchers] dissoc key))

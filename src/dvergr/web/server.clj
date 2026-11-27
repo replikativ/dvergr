@@ -37,7 +37,14 @@
             [clojure.java.io :as io]
             [hiccup2.core :as h]
             [hiccup.util :as hu]
-            [taoensso.telemere :as tel]))
+            [taoensso.telemere :as tel]
+            [dvergr.audio.stt :as stt]
+            [dvergr.discourse :as discourse]
+            [dvergr.discourse.commands :as commands]
+            [dvergr.room.registry :as rreg]
+            [dvergr.room.store :as rstore]
+            [dvergr.scheduler.core :as scheduler]
+            [dvergr.tools :as tools]))
 
 ;; ============================================================================
 ;; State
@@ -114,12 +121,9 @@
       (json-response 404 {:error (str "Agent not found: " agent-id-str)}))))
 
 (defn- api-schedules [req daemon]
-  ;; Lazy-load scheduler to avoid circular deps. RF5: schedules are per-room, so
-  ;; this is a fan-out aggregation across every room's store.
+  ;; Schedules are per-room. Aggregate them across the room stores.
   (try
-    (require 'dvergr.scheduler.core)
-    (let [list-all (ns-resolve (find-ns 'dvergr.scheduler.core) 'list-all-schedules)
-          schedules (list-all)]
+    (let [schedules (scheduler/list-all-schedules)]
       (if (wants-html? req)
         (html-response 200
                        (str (h/html
@@ -521,8 +525,8 @@
       ;; posted as a 🎤-prefixed user message, same addressing as /post.
       (re-matches #"/rooms/.+/voice" uri)
       (let [slug (subs uri (count "/rooms/") (- (count uri) (count "/voice")))
-            room ((requiring-resolve 'dvergr.room.registry/lookup)
-                  ((requiring-resolve 'dvergr.room.store/slug->room-id) slug))]
+            room (rreg/lookup
+                  (rstore/slug->room-id slug))]
         (cond
             ;; Bodyless hit (browser GET, prefetch, crawler — the room-page
             ;; regex excludes /voice so those land here): not a voice upload.
@@ -537,13 +541,13 @@
           :else
           (let [bytes (.readAllBytes ^java.io.InputStream (:body req))
                 mime (get-in req [:headers "content-type"] "audio/webm")
-                text ((requiring-resolve 'dvergr.audio.stt/transcribe)
+                text (stt/transcribe
                       {:bytes bytes :mime mime})]
             (if (nil? text)
               (json-response 422 {:error "no speech recognized"})
-              (let [post!   (requiring-resolve 'dvergr.discourse/post!)
-                    message (requiring-resolve 'dvergr.discourse/message)
-                    target  ((requiring-resolve 'dvergr.discourse/room-target) room)]
+              (let [post!   discourse/post!
+                    message discourse/message
+                    target  (discourse/room-target room)]
                 (post! room (message :web target (str "🎤 " text) nil
                                      {:role :user :source-user "web"}))
                 (json-response 200 {:text text}))))))
@@ -556,15 +560,13 @@
       (let [slug (subs uri (count "/rooms/") (- (count uri) (count "/post")))
             params (if (:body req) (parse-form-params req) {})
             content (some-> (get params "content") str/trim)]
-        (require 'dvergr.discourse 'dvergr.room.registry 'dvergr.room.store
-                 'dvergr.discourse.commands)
-        (let [post!   (requiring-resolve 'dvergr.discourse/post!)
-              message (requiring-resolve 'dvergr.discourse/message)
-              execute! (requiring-resolve 'dvergr.discourse.commands/execute!)
-              cmd?    (requiring-resolve 'dvergr.discourse.commands/command-input?)
+        (let [post!   discourse/post!
+              message discourse/message
+              execute! commands/execute!
+              cmd?    commands/command-input?
               room    (when (seq content)
-                        ((requiring-resolve 'dvergr.room.registry/lookup)
-                         ((requiring-resolve 'dvergr.room.store/slug->room-id) slug)))
+                        (rreg/lookup
+                         (rstore/slug->room-id slug)))
               ;; /fork etc. switch rooms — capture the target for the redirect.
               dest    (atom slug)
               ;; Canonical addressing — the SAME rule the TUI + REPL use
@@ -572,7 +574,7 @@
               ;; one) addresses its agent so it REPLIES; a group/empty room
               ;; broadcasts (:to nil, display-only).
               target  (when room
-                        ((requiring-resolve 'dvergr.discourse/room-target) room))]
+                        (discourse/room-target room))]
           (when (and room (cmd? content))
             (execute! content
                       {:room room
@@ -582,7 +584,7 @@
                        :tool-exec? true
                        ;; the dashboard is the local principal's (`local-only`)
                        :principal principal/local-principal
-                       :available-tools (keys @@(requiring-resolve 'dvergr.tools/registry))
+                       :available-tools (keys @tools/registry)
                        :post-user!   (fn [t] (post! room (message :web target t nil {:role :user})))
                        :notify!      (fn [t] (post! room (message :system :_activity
                                                                   (str "⌘ " t) nil {:role :assistant})))

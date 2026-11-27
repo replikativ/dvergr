@@ -15,7 +15,8 @@
             [muschel.fs.geschichte :as primary-fs]
             [org.replikativ.spindel.v2.core :as v2]
             [dvergr.substrate.systems :as systems]
-            [yggdrasil.adapters.geschichte :as gy])
+            [yggdrasil.adapters.geschichte :as gy]
+            [dvergr.rooms.files :as files])
   (:import [java.nio CharBuffer]
            [java.nio.charset CharacterCodingException CodingErrorAction StandardCharsets]))
 
@@ -114,7 +115,7 @@
     (refuse-seed! :invalid-limits-or-files))
   ;; Share the existing canonical path gate without introducing a namespace
   ;; load cycle through the Room's operation surface. No alternative resolver.
-  (let [path! (requiring-resolve 'dvergr.rooms.files/workspace-path)
+  (let [path! files/workspace-path
         entries (into (sorted-map)
                       (for [[path text] files]
                         (do

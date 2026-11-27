@@ -78,7 +78,15 @@
             [clojure.string :as str]
             [clojure.set]
             [clojure.java.io :as io]
-            [taoensso.telemere :as tel]))
+            [taoensso.telemere :as tel]
+            [dvergr.agent.experiment.runner :as experiment-runner]
+            [dvergr.agent.review :as review]
+            [dvergr.agent.tool-commands :as tool-commands]
+            [dvergr.audio.stt :as stt]
+            [dvergr.mcp.http :as http]
+            [dvergr.mcp.server :as server]
+            [dvergr.scheduler.tools]
+            [dvergr.substrate.load :as load]))
 
 ;; ============================================================================
 ;; Daemon State
@@ -542,7 +550,7 @@
    ;; as a 🎤 message with the audio blob referenced; nil when no speech.
    :transcribe-fn (fn [{:keys [bytes mime]}]
                     (let [blob (blobs/store! bytes (or mime "audio/ogg"))]
-                      (when-let [t ((requiring-resolve 'dvergr.audio.stt/transcribe)
+                      (when-let [t (stt/transcribe
                                     {:bytes bytes :mime mime})]
                         {:text t :attachment {:blob-id (:blob/id blob)
                                               :mime (or mime "audio/ogg")}})))
@@ -680,7 +688,7 @@
   [daemon mcp-config]
   (if-not mcp-config
     daemon
-    (let [start-fn (requiring-resolve 'dvergr.mcp.server/start!)
+    (let [start-fn server/start!
           ;; the owner's credential, before any listener: clients read it
           _ (principal/local-token)
           {:keys [port bind profile toolsets] :or {port 17888 bind "127.0.0.1"}} mcp-config]
@@ -700,7 +708,7 @@
               (let [{hport :port hbind :bind origins :allowed-origins
                      :or {hport 17889 hbind "127.0.0.1"}} (:http mcp-config)]
                 (try
-                  (let [h ((requiring-resolve 'dvergr.mcp.http/start!)
+                  (let [h (http/start!
                            {:port hport :bind hbind :allowed-origins origins
                             :profile profile :toolsets toolsets
                             :authenticate (principal/authenticator (:config daemon))})]
@@ -727,7 +735,7 @@
                        (str (System/getProperty "user.home") "/.dvergr/secrets/claude-oauth-token")))]
     (if (.isFile f)
       (do (cc/configure! (cond-> {:env (cc/token-env (paths/path "claude-config") (slurp f))
-                                  :system-note @(requiring-resolve 'dvergr.agent.experiment.runner/host-context-note)}
+                                  :system-note experiment-runner/host-context-note}
                            cli (assoc :cli cli)))
           (tel/log! {:level :info :id :daemon/claude-code-isolated :data {:token-file (.getPath f)}}
                     "Claude Code runs isolated on its setup token"))
@@ -783,15 +791,10 @@
   (tel/log! {:id :daemon/starting} "Starting dvergr daemon")
   ;; Optional mail intake: register its tool only if clojure-mail is on the
   ;; classpath (it isn't for a library consumer that didn't add the mail deps).
-  (try (require 'dvergr.intake.mail)
+  (try (load/require! 'dvergr.intake.mail)
        (catch Throwable _
          (tel/log! {:level :info :id :daemon/mail-intake-unavailable}
                    "mail intake unavailable (clojure-mail not on classpath)")))
-  ;; Register the agent-facing schedule_* tools (schedule_create/list/cancel).
-  ;; Schedules are rows in each room's store, fired by the room's scheduler
-  ;; spin (see below); requiring this ns registers the tools so an agent can set up its own
-  ;; recurring tasks — agents opt in by listing them in their :tools.
-  (require 'dvergr.scheduler.tools)
   ;; Load the model registry from models.edn (the configured Fireworks set +
   ;; pricing/defaults). Without this the registry holds only the built-in
   ;; Anthropic defaults, so cost tracking and the model dropdowns are wrong.
@@ -843,7 +846,7 @@
         ;; Derive the agent-scoped tool commands (/clojure_eval <agent> …,
         ;; /shell, /knowledge_search) into the unified slash-command registry,
         ;; now that the tool registry is populated. Idempotent.
-      ((requiring-resolve 'dvergr.agent.tool-commands/register!))
+      (tool-commands/register!)
 
         ;; (Config-declared agents are materialized into the durable :actor/*
         ;; table lazily by the create-agent! loop below — its ensure-agent! call
@@ -865,7 +868,7 @@
       (rooms/hydrate-registry!)
       (rooms-tree/refresh!)
       (doseq [room (dvergr.room.registry/list-rooms :where #(some? (:store %)))]
-        ((requiring-resolve 'dvergr.agent.review/recover-interrupted!) room))
+        (review/recover-interrupted! room))
 
         ;; F6a: fork rows a crash or a stop left non-terminal: report
         ;; interrupted settlements to their parent rooms, delete exactly their
@@ -1059,11 +1062,11 @@
             (if-let [http-config (:http config)]
               (let [port (or (:port http-config) 17880)
                     ip   (or (:ip http-config) "127.0.0.1")
-                    start-fn (try (requiring-resolve 'dvergr.web.server/start!)
+                    start-fn (try (load/resolve! 'dvergr.web.server/start!)
                                   (catch Throwable _ nil))
                     server-state-var
                     (when start-fn
-                      (try (requiring-resolve 'dvergr.web.server/server-state)
+                      (try (load/resolve! 'dvergr.web.server/server-state)
                            (catch Throwable _ nil)))]
                 (cond
                   (nil? start-fn)
@@ -1178,14 +1181,14 @@
 
   ;; Stop HTTP server (only if dvergr.web.server is on the classpath)
   (when (:http-server daemon)
-    (when-let [stop-fn (try (requiring-resolve 'dvergr.web.server/stop!)
+    (when-let [stop-fn (try (load/resolve! 'dvergr.web.server/stop!)
                             (catch Throwable _ nil))]
       (stop-fn)))
 
   (when-let [stop (get-in daemon [:mcp-http :stop])]
     (try (stop) (catch Throwable _ nil)))
   (when (:mcp-server daemon)
-    (try ((requiring-resolve 'dvergr.mcp.server/stop!)) (catch Throwable _ nil)))
+    (try (server/stop!) (catch Throwable _ nil)))
 
   ;; Stop the mail IMAP sync loop (if running)
   (mail/stop-sync!)
@@ -1287,10 +1290,10 @@
   {:status @(:status daemon)
    :agents (count (actors/online-actors))
    :telegram-connected? (some? (:telegram-ch daemon))
-   :http-running? (if-let [f (try (requiring-resolve 'dvergr.web.server/running?)
+   :http-running? (if-let [f (try (load/resolve! 'dvergr.web.server/running?)
                                   (catch Throwable _ nil))]
                     (f) false)
-   :http-port     (when-let [f (try (requiring-resolve 'dvergr.web.server/server-port)
+   :http-port     (when-let [f (try (load/resolve! 'dvergr.web.server/server-port)
                                     (catch Throwable _ nil))]
                     (f))
    :schedules (count (scheduler/list-all-schedules))})

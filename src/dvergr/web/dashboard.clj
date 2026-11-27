@@ -13,7 +13,17 @@
             [nextjournal.markdown.transform :as mdt]
             [dvergr.activity :as activity]
             [dvergr.rooms.tree :as rooms-tree]
-            [dvergr.rooms.stats :as rstats]))
+            [dvergr.rooms.stats :as rstats]
+            [dvergr.agent.room-context :as room-context]
+            [dvergr.chat.context :as chat-ctx]
+            [dvergr.discourse :as discourse]
+            [dvergr.room.registry :as rreg]
+            [dvergr.room.store :as rstore]
+            [dvergr.rooms.forks :as forks]
+            [dvergr.rooms.theme :as theme]
+            [dvergr.sandbox :as sandbox]
+            [dvergr.system.db :as sdb]
+            [dvergr.web.apps :as apps]))
 
 (def ^:private css
   "body {
@@ -271,9 +281,9 @@
   "forks/detail for a tree node by slug. Call with ctx bound (the fragment is)."
   [slug]
   (try
-    (when-let [room ((requiring-resolve 'dvergr.room.registry/lookup)
-                     ((requiring-resolve 'dvergr.room.store/slug->room-id) slug))]
-      ((requiring-resolve 'dvergr.rooms.forks/detail) room))
+    (when-let [room (rreg/lookup
+                     (rstore/slug->room-id slug))]
+      (forks/detail room))
     (catch Throwable _ nil)))
 
 (defn- fork-node-hiccup
@@ -304,8 +314,8 @@
   "room-stats for a tree node, by slug. Call with ctx bound (the fragment does)."
   [slug]
   (try
-    (when-let [room ((requiring-resolve 'dvergr.room.registry/lookup)
-                     ((requiring-resolve 'dvergr.room.store/slug->room-id) slug))]
+    (when-let [room (rreg/lookup
+                     (rstore/slug->room-id slug))]
       (rstats/room-stats room))
     (catch Throwable _ nil)))
 
@@ -385,8 +395,8 @@
    window is shown per-agent in the expandable Context panel below, not as a
    single room-wide bar here."
   [slug]
-  (if-let [room ((requiring-resolve 'dvergr.room.registry/lookup)
-                 ((requiring-resolve 'dvergr.room.store/slug->room-id) slug))]
+  (if-let [room (rreg/lookup
+                 (rstore/slug->room-id slug))]
     (let [st (rstats/room-stats room)]
       (str (h/html
             [:div (stats-strip-hiccup st)])))
@@ -425,13 +435,13 @@
   "HTMX fragment: one context bar PER active agent in the room (polled live),
    each with a compact sandbox summary. Body of the expandable Context panel."
   [slug]
-  (if-let [room ((requiring-resolve 'dvergr.room.registry/lookup)
-                 ((requiring-resolve 'dvergr.room.store/slug->room-id) slug))]
+  (if-let [room (rreg/lookup
+                 (rstore/slug->room-id slug))]
     (let [rid    (:id room)
           cs     (rstats/room-agent-contexts room)
-          lookup (requiring-resolve 'dvergr.agent.room-context/lookup)
-          sbstat (requiring-resolve 'dvergr.sandbox/sandbox-status)
-          sci-in (requiring-resolve 'dvergr.chat.context/sci-context-in)
+          lookup room-context/lookup
+          sbstat sandbox/sandbox-status
+          sci-in chat-ctx/sci-context-in
           sb-of  (fn [aid]
                    (try (sbstat (sci-in (lookup rid aid) (:ctx room)))
                         (catch Throwable _ nil)))]
@@ -551,7 +561,7 @@
   (let [name-str (or (some-> from name) "—")
         ;; Per-speaker colour from the SHARED role→colour table — same hues the
         ;; TUI uses (dvergr.rooms.theme); was hardcoded green for every post.
-        color    ((requiring-resolve 'dvergr.rooms.theme/hex) role)]
+        color    (theme/hex role)]
     [:div {:style (str "margin:8px 0;padding:6px 10px;background:#18181b;"
                        "border-radius:6px;border-left:3px solid " color ";")}
      [:div {:style (str "display:flex;align-items:baseline;gap:8px;"
@@ -567,8 +577,8 @@
 (defn room-page
   "Full HTML page for a single Room: header, message list, send form."
   [slug]
-  (let [room ((requiring-resolve 'dvergr.room.registry/lookup)
-              ((requiring-resolve 'dvergr.room.store/slug->room-id) slug))]
+  (let [room (rreg/lookup
+              (rstore/slug->room-id slug))]
     (shell
      {:title slug
       :extra-css
@@ -633,9 +643,9 @@
         [:span {:style "font-size:0.45em;color:#888;margin-left:12px;"}
          "participants: " (str/join ", " (map name (keys @(:participants room))))])
         ;; The room's served app (worktree app/index.html) — see dvergr.web.apps.
-      (when (some-> ((requiring-resolve 'dvergr.system.db/room-by-slug) slug)
+      (when (some-> (sdb/room-by-slug slug)
                     :room/id
-                    ((requiring-resolve 'dvergr.web.apps/app-exists?)))
+                    (apps/app-exists?))
           ;; a capability link, minted per click (the app is sandboxed and
           ;; cannot carry the session header): `dvergr.web.server`
         [:a {:href "#" :data-app slug
@@ -644,7 +654,7 @@
                         text-decoration:none;"}
          "▶ app"])]
      (when-let [fd (when room
-                     ((requiring-resolve 'dvergr.rooms.forks/detail) room))]
+                     (forks/detail room))]
        [:div.fork-banner
         [:div.fb-head "⎘ fork of " (or (:parent-slug fd) "?")
          " · " (name (:isolation fd))
@@ -727,9 +737,9 @@
 (defn room-messages-fragment
   "HTMX-friendly hiccup for a Room's message log."
   [slug]
-  (when-let [room ((requiring-resolve 'dvergr.room.registry/lookup)
-                   ((requiring-resolve 'dvergr.room.store/slug->room-id) slug))]
-    (let [msgs ((requiring-resolve 'dvergr.discourse/messages) room {:limit 200})]
+  (when-let [room (rreg/lookup
+                   (rstore/slug->room-id slug))]
+    (let [msgs (discourse/messages room {:limit 200})]
       (str
        (h/html
         [:div

@@ -43,7 +43,10 @@
             [dvergr.orchestration.skills :as skills]
             [dvergr.orchestration.tasks :as tasks]
             [dvergr.system.db :as sdb]
-            [org.replikativ.spindel.yggdrasil :as ygg]))
+            [org.replikativ.spindel.yggdrasil :as ygg]
+            [dvergr.audio.stt :as stt]
+            [dvergr.rooms.messages :as messages]
+            [dvergr.substrate.geschichte :as geschichte]))
 
 ;; ============================================================================
 ;; Daemon attach
@@ -96,7 +99,7 @@
       ;; resumes (the rooms, the stores, the control plane, this client)
       (if-let [stuck (daemon/release-rooms! {})]
         {:status :stuck :rooms stuck}
-        (do (try ((requiring-resolve 'dvergr.rooms.messages/clear-all!)) (catch Throwable _))
+        (do (try (messages/clear-all!) (catch Throwable _))
             (control/stop! control)
             (reset! !lite nil)
             (daemon/release-home!)
@@ -191,7 +194,7 @@
       (read-line)
       (let [bytes (rec/stop! handle)
             text  (when bytes
-                    ((requiring-resolve 'dvergr.audio.stt/transcribe)
+                    (stt/transcribe
                      {:bytes bytes :mime "audio/wav"}))]
         (if text
           (do (println (str "→ 🎤 " text))
@@ -236,7 +239,7 @@
   "The workspace diff this fork has accumulated over its parent — {:branch :parent-branch
    :commits :stat}."
   [fork]
-  ((requiring-resolve 'dvergr.substrate.geschichte/diff-since-fork) (:ctx fork)))
+  (geschichte/diff-since-fork (:ctx fork)))
 
 (defn merge!
   "Merge the fork into its parent (derived from the fork's :parent-id) — land it."

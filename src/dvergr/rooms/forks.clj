@@ -23,7 +23,10 @@
             [clojure.string :as str]
             [hasch.core :as hasch]
             [dvergr.substrate.systems :as systems]
-            [org.replikativ.spindel.v2.yggdrasil :as vygg]))
+            [org.replikativ.spindel.v2.yggdrasil :as vygg]
+            [datahike.api :as datahike-api]
+            [dvergr.rooms.messages :as messages]
+            [dvergr.tools.llm-call :as llm-call]))
 
 (declare fork-diff)
 
@@ -587,7 +590,7 @@
    agent's chosen values. THEIRS picks already won the force-merge, so only
    non-THEIRS need a write."
   [parent resolutions]
-  (let [tx (requiring-resolve 'datahike.api/transact)]
+  (let [tx datahike-api/transact]
     (doseq [{:keys [system entity attr resolved theirs]} resolutions
             :when (not= resolved theirs)]
       (when-let [conn (:conn (systems/system (:ctx parent) system))]
@@ -622,12 +625,12 @@
       (if-let [parent (rreg/lookup (:parent-id fork))]
         (try
           (when expect-state (assert-state! fork expect-state))
-          (let [call        (requiring-resolve 'dvergr.tools.llm-call/cheap-llm-call)
+          (let [call        llm-call/cheap-llm-call
                 resp        (call reconcile-instruction (reconcile-prompt conflicts) {})
                 resolutions (parse-resolutions (:text resp) conflicts)]
             (d/merge-room parent fork (assoc (merge-opts parent fork expect-state) :force? true))
             (apply-resolutions! parent resolutions)
-            (try ((requiring-resolve 'dvergr.rooms.messages/refresh!) parent)
+            (try (messages/refresh! parent)
                  (catch Throwable _ nil))
             {:ok? true :reconciled (count resolutions) :resolutions resolutions
              :parent-slug (:slug parent) :rationale (:text resp)})

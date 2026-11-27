@@ -30,7 +30,8 @@
             [dvergr.orchestration.daemon :as daemon]
             [dvergr.substrate.config :as config]
             [dvergr.substrate.log :as dvergr-log]
-            [nrepl.server :as nrepl])
+            [nrepl.server :as nrepl]
+            [dvergr.substrate.load :as load])
   ;; AOT-compiled to a real Java entry class so the harness uberjar runs as
   ;; `java -jar dvergr-…-harness.jar` (see build.clj `harness`).
   (:gen-class))
@@ -60,11 +61,11 @@
    pulls reitit (the web's only non-core dep), so this is nil unless reitit is on
    the classpath (the :cli alias provides it)."
   []
-  (try (requiring-resolve 'dvergr.web.server/start!)
+  (try (load/resolve! 'dvergr.web.server/start!)
        (catch Throwable _ nil)))
 
 (defn- resolve-web-stop []
-  (try (requiring-resolve 'dvergr.web.server/stop!)
+  (try (load/resolve! 'dvergr.web.server/stop!)
        (catch Throwable _ nil)))
 
 (defn- resolve-tui-run
@@ -73,8 +74,7 @@
    from a library context that doesn't pull in spindel-tui."
   []
   (try
-    (require 'dvergr.tui.app)
-    (some-> (ns-resolve 'dvergr.tui.app 'run) deref)
+    (some-> (load/resolve! 'dvergr.tui.app/run) deref)
     (catch Throwable _ nil)))
 
 (defn- write-nrepl-port-file!

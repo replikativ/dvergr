@@ -25,7 +25,8 @@
             [dvergr.agent.experiment :as experiment]
             [dvergr.agent.experiment.stats :as xstats]
             [dvergr.agent.spend :as spend]
-            [dvergr.room.store :as store]))
+            [dvergr.room.store :as store]
+            [dvergr.catalog.room :as room]))
 
 (defn- money [microdollars] (format "$%.4f" (/ (double microdollars) 1e6)))
 
@@ -313,7 +314,7 @@
   [room exp]
   (let [{:dataset/keys [id metadata]} (:experiment/dataset exp)]
     (when (= "room-workflow" (some-> id namespace))
-      (try (let [b ((requiring-resolve 'dvergr.catalog.room/read-bundle) room (name id))]
+      (try (let [b (room/read-bundle room (name id))]
              (when (= (str (:id b)) (:bundle metadata))
                (:certification b)))
            (catch Exception _ nil)))))

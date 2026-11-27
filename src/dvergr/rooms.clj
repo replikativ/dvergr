@@ -27,7 +27,8 @@
             [org.replikativ.spindel.v2.core :as v2]
             [dvergr.agent.run :as agent-run]
             [dvergr.chat.schema :as chat-schema]
-            [taoensso.telemere :as tel]))
+            [taoensso.telemere :as tel]
+            [dvergr.resource.recovery :as recovery]))
 
 ;; create-room! / join-agent! both call into discourse-join!, defined
 ;; further down. Declare it here so create-room! can resolve it at
@@ -305,7 +306,7 @@
   (let [report (reduce
                 (fn [report {:room/keys [slug]}]
                   (if-let [store (some-> (sdb/room-by-slug slug) :room/id srooms/room-ctx-for (room-store slug))]
-                    (try ((requiring-resolve 'dvergr.resource.recovery/ensure-ledger-recovered!)
+                    (try (recovery/ensure-ledger-recovered!
                           {:id (rstore/slug->room-id slug) :store store})
                          (update report :recovered conj slug)
                          (catch Throwable _ (update report :failed conj slug)))

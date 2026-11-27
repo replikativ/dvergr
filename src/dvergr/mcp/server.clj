@@ -33,7 +33,11 @@
             [dvergr.chat.context :as chat-context]
             [dvergr.substrate.paths :as paths]
             [malli.json-schema :as mjs]
-            [jsonista.core :as json])
+            [jsonista.core :as json]
+            [dvergr.agent.room-context :as room-context]
+            [dvergr.substrate.load :as load]
+            [dvergr.tools :as tools]
+            [sci.core :as sci])
   (:import (java.net ServerSocket Socket)
            (java.io BufferedReader InputStreamReader BufferedWriter OutputStreamWriter)))
 
@@ -80,7 +84,7 @@
 
 (defn- current-daemon []
   (or @embedded-host
-      (some-> (requiring-resolve 'dvergr.orchestration.daemon/current-daemon) deref deref)))
+      (some-> (load/resolve! 'dvergr.orchestration.daemon/current-daemon) deref deref)))
 
 (defn- keywordize [m]
   (reduce-kv (fn [a k v] (assoc a (keyword k) v)) {} (or m {})))
@@ -161,10 +165,10 @@
    and principal, which gets the ops that selection shows as the `dvergr.ops`
    namespace (`dvergr.mcp.repl`)."
   [dmn principal selection room tname input]
-  (let [execute      (requiring-resolve 'dvergr.tools/execute)
-        make-context (requiring-resolve 'dvergr.tools/make-context)
-        authz-request (requiring-resolve 'dvergr.tools/authz-request)
-        ensure-ctx!  (requiring-resolve 'dvergr.agent.room-context/ensure-ctx!)
+  (let [execute      tools/execute
+        make-context tools/make-context
+        authz-request tools/authz-request
+        ensure-ctx!  room-context/ensure-ctx!
         repl?        (and selection (= "clojure_eval" tname))]
     (ops/check! dmn principal (authz-request tname nil input room))
     (let [cctx (ensure-ctx! room (cond repl? (repl/session-actor selection principal)
@@ -244,9 +248,9 @@
             vec)))")
 
 (defn- repl-describe [dmn principal selection room query]
-  (let [ensure-ctx! (requiring-resolve 'dvergr.agent.room-context/ensure-ctx!)
-        eval-string* (requiring-resolve 'sci.core/eval-string*)
-        authz-request (requiring-resolve 'dvergr.tools/authz-request)]
+  (let [ensure-ctx! room-context/ensure-ctx!
+        eval-string* sci/eval-string*
+        authz-request tools/authz-request]
     (ops/check! dmn principal (authz-request "repl_describe" nil {} room))
     (let [cctx (ensure-ctx! room (repl/session-actor selection principal) {})
           sci-ctx (repl/install! (chat-context/sci-context-in cctx (:ctx room)) dmn selection room)]
@@ -305,7 +309,7 @@
 
 (declare broadcast-notification!)
 
-(defn- tools-registry [] (deref (requiring-resolve 'dvergr.tools/registry)))
+(defn- tools-registry [] tools/registry)
 
 (defn sync-registry-tools!
   "Serve every tool of the `dvergr.tools` registry as a room-scoped coding tool,

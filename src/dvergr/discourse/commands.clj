@@ -45,7 +45,13 @@
   (:require [clojure.string :as str]
             [dvergr.orchestration.skills :as skills]
             [dvergr.principal :as principal]
-            [dvergr.room.registry :as rreg]))
+            [dvergr.room.registry :as rreg]
+            [dvergr.agent.room-context :as room-context]
+            [dvergr.chat.context :as chat-ctx]
+            [dvergr.discourse :as discourse]
+            [dvergr.model.registry :as registry]
+            [dvergr.sandbox :as sandbox]
+            [dvergr.substrate.load :as load]))
 
 ;; ============================================================================
 ;; Registry
@@ -335,9 +341,8 @@
   :description "Show or set this agent's model in this room"
   :argument-hint "[model-id]"
   :run (fn [{:keys [argv room agent-id notify!]}]
-         (require 'dvergr.model.registry)
-         (let [get-model   (ns-resolve 'dvergr.model.registry 'get-model)
-               list-models (ns-resolve 'dvergr.model.registry 'list-models)
+         (let [get-model   registry/get-model
+               list-models registry/list-models
                target      (first argv)
                k           [(:id room) agent-id]
                ids         (delay (sort (map :id (list-models))))
@@ -362,11 +367,10 @@
    back into the parent (or discarded). The fork is registered in the parent ctx
    so the tree shows it; navigate in, work, then merge/discard from the tree."
   [{:keys [room switch-room! notify!]}]
-  (require 'dvergr.discourse)
   (if-not room
     (do (when notify! (notify! "No room to fork here."))
         {:handled? true :no-turn? true})
-    (let [fork-room (ns-resolve 'dvergr.discourse 'fork-room)
+    (let [fork-room discourse/fork-room
           forked    (fork-room room {:isolation :ctx})]
       (when (and switch-room! forked) (switch-room! forked))
       (when notify! (notify! (str "Forked → " (:slug forked)
@@ -395,7 +399,6 @@
   :description "Add an agent to this room (so you can chat with it here)"
   :argument-hint "<agent-id>"
   :run (fn [{:keys [argv room daemon notify! select-agent!]}]
-         (require 'dvergr.orchestration.daemon)
          (let [aid (some-> (first argv) str/trim not-empty keyword)
                say (fn [m] (when notify! (notify! m)) {:handled? true :no-turn? true})]
            (cond
@@ -406,12 +409,12 @@
               ;; actor-row-first (durable rows, incl. runtime-created agents) with
               ;; a fallback to the boot config — same rule the daemon's room-join
               ;; path uses, so any real agent is invitable, not just config ones.
-             (let [join-cfg (ns-resolve 'dvergr.orchestration.daemon 'agent-join-config)
+             (let [join-cfg (load/resolve! 'dvergr.orchestration.daemon/agent-join-config)
                    cfg      (join-cfg daemon aid)]
                (if-not cfg
                  (say (str "Unknown agent '" (name aid) "'."))
-                 (let [resolve-safe (ns-resolve 'dvergr.orchestration.daemon 'resolve-safe-config)
-                       join!        (ns-resolve 'dvergr.orchestration.daemon 'join-agent-to-room!)]
+                 (let [resolve-safe (load/resolve! 'dvergr.orchestration.daemon/resolve-safe-config)
+                       join!        (load/resolve! 'dvergr.orchestration.daemon/join-agent-to-room!)]
                    (join! daemon (resolve-safe cfg) room)
                     ;; Address future posts in this room to the invited agent so
                     ;; it actually replies (participants listen on [:to id]).
@@ -478,9 +481,8 @@
   :description "Inspect an agent's SCI sandbox — its defined vars + namespaces"
   :argument-hint "<agent>"
   :run (fn [{:keys [room args-str agent-id notify!]}]
-         (require 'dvergr.agent.room-context 'dvergr.sandbox)
-         (let [lookup (resolve 'dvergr.agent.room-context/lookup)
-               status (resolve 'dvergr.sandbox/sandbox-status)
+         (let [lookup room-context/lookup
+               status sandbox/sandbox-status
                say    (fn [m] (when notify! (notify! m))
                         {:handled? true :no-turn? true :reply m})
                aid    (or (some-> args-str str/trim (str/split #"\s+") first
@@ -491,7 +493,7 @@
              (nil? aid)  (say "Usage: /sandbox <agent> — e.g. /sandbox var")
              :else
              (if-let [cc (lookup (:id room) aid)]
-               (let [resolve-sci (resolve 'dvergr.chat.context/sci-context-in)]
+               (let [resolve-sci chat-ctx/sci-context-in]
                  (say (format-sandbox-report
                        aid (status (resolve-sci cc (:ctx room))))))
                (say (str "@" (name aid) " has no active sandbox yet "

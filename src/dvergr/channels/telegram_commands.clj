@@ -14,10 +14,11 @@
    capability/auth layer lands — that's the one knob this overlay gates."
   (:require [clojure.string :as str]
             [dvergr.ops :as ops]
-            [dvergr.principal :as principal]))
+            [dvergr.principal :as principal]
+            [dvergr.substrate.load :as load]))
 
 (defn- current-daemon []
-  (some-> (requiring-resolve 'dvergr.orchestration.daemon/current-daemon) deref deref))
+  (some-> (load/resolve! 'dvergr.orchestration.daemon/current-daemon) deref deref))
 
 ;; ---------------------------------------------------------------------------
 ;; Reply formatters — plain text (no Markdown escaping headaches), tolerant of

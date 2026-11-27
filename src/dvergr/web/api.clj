@@ -24,13 +24,15 @@
             [reitit.ring.middleware.exception :as exception]
             [reitit.ring.middleware.muuntaja :as muuntaja]
             [reitit.ring.middleware.parameters :as parameters]
-            [reitit.swagger :as swagger]))
+            [reitit.swagger :as swagger]
+            [dvergr.orchestration.daemon :as daemon]
+            [dvergr.substrate.load :as load]))
 ;; NOTE: reitit.swagger-ui (the interactive /docs page + its 2.6 MB asset jar) is
 ;; OPTIONAL — loaded lazily in `handler` below. swagger.json + all routes work
 ;; without it; add `metosin/reitit-swagger-ui` to get the browseable docs page.
 
 (defn- current-daemon []
-  (some-> (requiring-resolve 'dvergr.orchestration.daemon/current-daemon) deref deref))
+  @daemon/current-daemon)
 
 ;; JSON encoder that tolerates the values ops return — keyword map keys → names,
 ;; and anything Jackson doesn't know (java.time instants, UUIDs, keyword *values*)
@@ -92,7 +94,7 @@
    classpath; else nil (swagger.json + all routes still work, just no /docs page)."
   []
   (try
-    (when-let [mk (requiring-resolve 'reitit.swagger-ui/create-swagger-ui-handler)]
+    (when-let [mk (load/resolve! 'reitit.swagger-ui/create-swagger-ui-handler)]
       (mk {:path "/api/v1/docs" :url "/api/v1/swagger.json"}))
     (catch Throwable _ nil)))
 

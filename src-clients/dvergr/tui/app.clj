@@ -59,7 +59,9 @@
             [org.replikativ.spindel.v2.core :as v2]
             [org.replikativ.spindel.engine.core :as ec]
             [org.replikativ.spindel.yggdrasil :as ygg]
-            [clojure.string :as str]))
+            [clojure.string :as str]
+            [dvergr.rooms :as rooms]
+            [dvergr.tools :as tools]))
 
 ;; ============================================================================
 ;; View Helpers
@@ -162,7 +164,7 @@
      :tool-exec?      true
      ;; the operator at the terminal is the process
      :principal       dvergr.principal/local-principal
-     :available-tools (keys @@(requiring-resolve 'dvergr.tools/registry))
+     :available-tools (keys @tools/registry)
      :post-user!
      (fn [text]
        (binding [ec/*execution-context* ec*]
@@ -200,7 +202,7 @@
       (reset! cmd-list-cache
               {:at now
                :items (try (commands/all-commands
-                            {:available-tools (keys @@(requiring-resolve 'dvergr.tools/registry))})
+                            {:available-tools (keys @tools/registry)})
                            (catch Throwable _ []))}))
     (:items @cmd-list-cache)))
 
@@ -1214,7 +1216,7 @@
           (when (and sel (or (= :room (:kind sel)) (= :fork (:kind sel))))
             (let [room (or (:room sel) (:fork sel))]
               (binding [ec/*execution-context* @tui-ctx-ref]
-                ((requiring-resolve 'dvergr.rooms/archive-room!) room))
+                (rooms/archive-room! room))
               (reset! room-stats-cache {}))))
 
         :else
@@ -1254,7 +1256,7 @@
           (when (seq slug)
             (binding [ec/*execution-context* @tui-ctx-ref]
               (when-let [dh-sys (ygg/system "dvergr-chat-db")]
-                ((requiring-resolve 'dvergr.rooms/create-room!)
+                (rooms/create-room!
                  (:conn dh-sys)
                  {:title slug :slug slug :type :internal}))))
           (reset! (:input signals) (ti/text-input-state :prompt "" :placeholder ""))

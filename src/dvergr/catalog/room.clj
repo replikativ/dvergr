@@ -39,7 +39,10 @@
             [dvergr.sandbox.ns.io :as sandbox-io]
             [hasch.core :as hasch]
             [malli.core :as m]
-            [malli.error :as me]))
+            [malli.error :as me]
+            [dvergr.substrate.load :as load]
+            [dvergr.substrate.paths :as paths]
+            [dvergr.tools.llm-call :as llm-call]))
 
 (def Definition
   "workflow.edn"
@@ -270,7 +273,7 @@
         {:ok? (empty? problems) :bundle (str id) :reference reference :damaged damaged :problems problems}))))
 
 (defn- promotions-file []
-  (java.io.File. (str ((requiring-resolve 'dvergr.substrate.paths/home))) "workflow-promotions.edn"))
+  (java.io.File. (str (paths/home)) "workflow-promotions.edn"))
 
 (defn- promotions []
   (let [f (promotions-file)]
@@ -406,7 +409,7 @@
   [model]
   (fn [prompt]
     (let [{:keys [text error usage] :as answer}
-          ((requiring-resolve 'dvergr.tools.llm-call/cheap-llm-call)
+          (llm-call/cheap-llm-call
            "Answer the question exactly as it asks, briefly." prompt
            {:model model :max-tokens 200})]
       (if error
@@ -530,7 +533,7 @@
    resumes. A Claude Code CLI candidate works in the attempt's world through
    the home's daemon's MCP tools."
   [b opts]
-  ((requiring-resolve 'dvergr.catalog.room-run/benchmark!) b opts))
+  ((load/resolve! 'dvergr.catalog.room-run/benchmark!) b opts))
 
 ;; ---------------------------------------------------------------------------
 ;; Export and import: a bundle travels as its files and a manifest
