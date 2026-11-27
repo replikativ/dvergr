@@ -91,8 +91,11 @@
       (do
         (when (and (zero? turn-number) (pos-int? @phase))
           ;; The fork must actually change a store before automatic settlement.
-          (let [db (:conn (systems/system (:execution-ctx tool-ctx) sid))]
-            (dh/transact db [{:db/id :memory/marker :db/doc (str "written by Run " @phase)}])))
+          (let [db (:conn (systems/system (:execution-ctx tool-ctx) sid))
+                n @phase]
+            (dh/transact db [{:memory/key "merge-marker" :memory/value n}])
+            (m/check! (= n (:memory/value (dh/entity @db [:memory/key "merge-marker"])))
+                      "Scripted fork write was not visible" {:step turn-number})))
         (tool-step! chat-ctx turn-number)
         (swap! counts update :steps inc)
         :continue)
@@ -133,7 +136,8 @@
         (let [result (await! room (hire! room :automatic))]
           (status! result :completed)
           (m/check! (= :merged (:run/settlement-status result)) "Run did not merge" {:result result})))
-      (m/check! (= (str "written by Run " runs) (:db/doc (dh/entity @conn :memory/marker))) "No merge write landed" {})
+      (let [value (:memory/value (dh/entity @conn [:memory/key "merge-marker"]))]
+        (m/check! (= runs value) "No merge write landed" {:expected runs :actual value}))
       (eval! room)
       (reset! phase :stop)
       (let [h (hire! room :discard)
@@ -176,7 +180,9 @@
       (with-db
         (fn [conn]
           (chat-schema/ensure-full-schema! messages)
-          (dh/transact conn [{:db/ident :memory/marker :db/valueType :db.type/string
+          (dh/transact conn [{:db/ident :memory/key :db/valueType :db.type/string
+                              :db/cardinality :db.cardinality/one :db/unique :db.unique/identity}
+                             {:db/ident :memory/value :db/valueType :db.type/long
                               :db/cardinality :db.cardinality/one}])
           (let [room-id (system-db/create-room! {:slug slug :name slug :type :internal})
                 scope (paths/path "systems" (str slug "-kb"))
