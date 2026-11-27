@@ -1,0 +1,824 @@
+{:allocation-spread
+ {:ns
+  {:min 4.988786362307692E8,
+   :median 6.218448977692307E8,
+   :max 7.813512618461539E8},
+  :caller-bytes
+  {:min 1038698.4615384615,
+   :median 1044175.3846153846,
+   :max 1060043.6923076923},
+  :jvm-bytes
+  {:min 1.2667176738461539E8,
+   :median 1.2874817292307693E8,
+   :max 1.3068719384615384E8}},
+ :samples
+ [{:rooms 0,
+   :heap-bytes 153502144,
+   :survivors
+   {:memory--1-0
+    {:world
+     {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil},
+     :world-tables
+     #{"agent.run/admissions (weak)"
+       "runtime.ctx/lineages (weak)"
+       "substrate.systems/records (weak)"
+       "substrate.systems/retained-states (weak)"},
+     :store? true,
+     :room? true,
+     :room-tables #{}},
+    :memory--1-0_fork_fork-6a9325a3
+    {:world
+     {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil},
+     :world-tables
+     #{"agent.run/admissions (weak)"
+       "runtime.ctx/lineages (weak)"
+       "substrate.systems/retained-states (weak)"},
+     :room? true,
+     :room-tables #{}},
+    :memory--1-0_fork_fork-574d3d5e
+    {:world
+     {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil},
+     :world-tables
+     #{"agent.run/admissions (weak)"
+       "runtime.ctx/lineages (weak)"
+       "substrate.systems/retained-states (weak)"},
+     :room? true,
+     :room-tables #{}},
+    :memory--1-0_fork_fork-3d4b6a7a
+    {:world
+     {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil},
+     :world-tables
+     #{"agent.run/admissions (weak)"
+       "runtime.ctx/lineages (weak)"
+       "substrate.systems/retained-states (weak)"},
+     :room? true,
+     :room-tables #{}},
+    :memory--1-0_fork_fork-eaea78e6
+    {:world
+     {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil},
+     :world-tables
+     #{"agent.run/admissions (weak)"
+       "effects/world-sinks (weak)"
+       "runtime.ctx/lineages (weak)"
+       "substrate.systems/retained-states (weak)"}}},
+   :host-tables
+   {"agent.room-context/room-agent-ctxs" 0,
+    "room.registry" 0,
+    "agent.search/search-locks" 0,
+    "rooms.scheduler/room-schedulers" 0,
+    "agent.search/merged-worlds" 0,
+    "agent.evaluation/held-cleanups" 0,
+    "resource.lifecycle/ledgers" 0,
+    "principal/run-tokens" 0,
+    "agent.run/search-reservations" 0,
+    "rooms.facts/feeds" 0,
+    "rooms.messages/room-signals" 0,
+    "sandbox.interpreters/registry :entries" 0,
+    "jobs/live" 0,
+    "discourse/runtime-restarts" 0,
+    "sandbox.interpreters/registry :worlds" 0,
+    "resource/ledger-rooms" 0,
+    "agent.observation/issued-receipts" 0,
+    "agent.run/active" 0},
+   :open-room-stores 0,
+   :open-worlds 0,
+   :datahike-references 1,
+   :datahike-connections 1,
+   :round 0,
+   :host
+   {:loadavg "18.04 23.89 23.58 12/2760 167",
+    :mem-available-kib 10932648},
+   :threads
+   {:platform 40,
+    :os 65,
+    :dump-thread-count 40,
+    :virtual-estimate 0,
+    :fd-count 270},
+   :files
+   {:system-db-files 245, :scratch-files 266, :file-bytes 2436795},
+   :persisted-fork-rows 6,
+   :live-runs 0,
+   :live-worlds {}}
+  {:rooms 0,
+   :heap-bytes 152026952,
+   :unregistered
+   {:memory-1-0_fork_fork-b4cf01d9
+    {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil},
+    :memory-1-0_fork_fork-c8f2617a
+    {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil},
+    :memory-1-0_fork_fork-0c9ccbac
+    {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil},
+    :memory-1-0_fork_fork-2555981f
+    {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil},
+    :memory-1-0_fork_fork-9ad97229
+    {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil},
+    :memory-1-0_fork_fork-2af5809e
+    {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil},
+    :memory-1-0
+    {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil}},
+   :survivors
+   {:memory--1-0
+    {:world
+     {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil},
+     :world-tables
+     #{"agent.run/admissions (weak)"
+       "runtime.ctx/lineages (weak)"
+       "substrate.systems/records (weak)"
+       "substrate.systems/retained-states (weak)"},
+     :store? true,
+     :room? true,
+     :room-tables #{}},
+    :memory--1-0_fork_fork-3d4b6a7a
+    {:world
+     {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil},
+     :world-tables
+     #{"agent.run/admissions (weak)"
+       "runtime.ctx/lineages (weak)"
+       "substrate.systems/retained-states (weak)"},
+     :room? true,
+     :room-tables #{}},
+    :memory--1-0_fork_fork-eaea78e6
+    {:world
+     {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil},
+     :world-tables
+     #{"agent.run/admissions (weak)"
+       "effects/world-sinks (weak)"
+       "runtime.ctx/lineages (weak)"
+       "substrate.systems/retained-states (weak)"}},
+    :memory--1-0_fork_fork-574d3d5e
+    {:world
+     {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil},
+     :world-tables
+     #{"agent.run/admissions (weak)"
+       "runtime.ctx/lineages (weak)"
+       "substrate.systems/retained-states (weak)"},
+     :room? true,
+     :room-tables #{}},
+    :memory--1-0_fork_fork-6a9325a3
+    {:world
+     {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil},
+     :world-tables
+     #{"agent.run/admissions (weak)"
+       "runtime.ctx/lineages (weak)"
+       "substrate.systems/retained-states (weak)"},
+     :room? true,
+     :room-tables #{}}},
+   :per-step
+   {:ns 6.624559803846154E8,
+    :caller-bytes 1044175.3846153846,
+    :jvm-bytes 1.2667176738461539E8},
+   :work
+   {:steps 13,
+    :provider-entries 13,
+    :runs 6,
+    :pins-held-at-stop 4,
+    :pins-before-sweep 4,
+    :pins-swept 4,
+    :pins-after-sweep 0},
+   :host-tables
+   {"agent.room-context/room-agent-ctxs" 0,
+    "room.registry" 0,
+    "agent.search/search-locks" 0,
+    "rooms.scheduler/room-schedulers" 0,
+    "agent.search/merged-worlds" 0,
+    "agent.evaluation/held-cleanups" 0,
+    "resource.lifecycle/ledgers" 0,
+    "principal/run-tokens" 0,
+    "agent.run/search-reservations" 0,
+    "rooms.facts/feeds" 0,
+    "rooms.messages/room-signals" 0,
+    "sandbox.interpreters/registry :entries" 0,
+    "jobs/live" 0,
+    "discourse/runtime-restarts" 0,
+    "sandbox.interpreters/registry :worlds" 0,
+    "resource/ledger-rooms" 0,
+    "agent.observation/issued-receipts" 0,
+    "agent.run/active" 0},
+   :open-room-stores 0,
+   :open-worlds 0,
+   :datahike-references 1,
+   :datahike-connections 1,
+   :round 1,
+   :host
+   {:loadavg "17.05 23.49 23.45 18/2787 178",
+    :mem-available-kib 9910752},
+   :threads
+   {:platform 46,
+    :os 70,
+    :dump-thread-count 46,
+    :virtual-estimate 0,
+    :fd-count 270},
+   :files
+   {:system-db-files 566, :scratch-files 266, :file-bytes 4728381},
+   :persisted-fork-rows 12,
+   :allocation
+   {:platform-threads-before 40,
+    :platform-ids-left 0,
+    :platform-ids-entered 6,
+    :ns 8611927745,
+    :window
+    ["2026-11-27T09:44:46.410744549Z"
+     "2026-11-27T09:44:55.022728523Z"],
+    :jvm-bytes 1646732976,
+    :caller-bytes 13574280,
+    :platform-threads-after 46},
+   :live-runs 0,
+   :live-worlds {}}
+  {:rooms 0,
+   :heap-bytes 152566712,
+   :unregistered
+   {:memory-2-0_fork_fork-cd97edb0
+    {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil},
+    :memory-2-0_fork_fork-932138e4
+    {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil},
+    :memory-2-0_fork_fork-f1085be6
+    {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil},
+    :memory-2-0_fork_fork-7d769150
+    {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil},
+    :memory-2-0_fork_fork-ef91d650
+    {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil},
+    :memory-2-0_fork_fork-4e5b72da
+    {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil},
+    :memory-2-0
+    {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil}},
+   :survivors
+   {:memory--1-0
+    {:world
+     {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil},
+     :world-tables
+     #{"agent.run/admissions (weak)"
+       "runtime.ctx/lineages (weak)"
+       "substrate.systems/records (weak)"
+       "substrate.systems/retained-states (weak)"},
+     :store? true,
+     :room? true,
+     :room-tables #{}},
+    :memory--1-0_fork_fork-3d4b6a7a
+    {:world
+     {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil},
+     :world-tables
+     #{"agent.run/admissions (weak)"
+       "runtime.ctx/lineages (weak)"
+       "substrate.systems/retained-states (weak)"},
+     :room? true,
+     :room-tables #{}},
+    :memory--1-0_fork_fork-eaea78e6
+    {:world
+     {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil},
+     :world-tables
+     #{"agent.run/admissions (weak)"
+       "effects/world-sinks (weak)"
+       "runtime.ctx/lineages (weak)"
+       "substrate.systems/retained-states (weak)"}},
+    :memory--1-0_fork_fork-574d3d5e
+    {:world
+     {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil},
+     :world-tables
+     #{"agent.run/admissions (weak)"
+       "runtime.ctx/lineages (weak)"
+       "substrate.systems/retained-states (weak)"},
+     :room? true,
+     :room-tables #{}},
+    :memory--1-0_fork_fork-6a9325a3
+    {:world
+     {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil},
+     :world-tables
+     #{"agent.run/admissions (weak)"
+       "runtime.ctx/lineages (weak)"
+       "substrate.systems/retained-states (weak)"},
+     :room? true,
+     :room-tables #{}}},
+   :per-step
+   {:ns 6.218448977692307E8,
+    :caller-bytes 1038698.4615384615,
+    :jvm-bytes 1.2720005723076923E8},
+   :work
+   {:steps 13,
+    :provider-entries 13,
+    :runs 6,
+    :pins-held-at-stop 4,
+    :pins-before-sweep 4,
+    :pins-swept 4,
+    :pins-after-sweep 0},
+   :host-tables
+   {"agent.room-context/room-agent-ctxs" 0,
+    "room.registry" 0,
+    "agent.search/search-locks" 0,
+    "rooms.scheduler/room-schedulers" 0,
+    "agent.search/merged-worlds" 0,
+    "agent.evaluation/held-cleanups" 0,
+    "resource.lifecycle/ledgers" 0,
+    "principal/run-tokens" 0,
+    "agent.run/search-reservations" 0,
+    "rooms.facts/feeds" 0,
+    "rooms.messages/room-signals" 0,
+    "sandbox.interpreters/registry :entries" 0,
+    "jobs/live" 0,
+    "discourse/runtime-restarts" 0,
+    "sandbox.interpreters/registry :worlds" 0,
+    "resource/ledger-rooms" 0,
+    "agent.observation/issued-receipts" 0,
+    "agent.run/active" 0},
+   :open-room-stores 0,
+   :open-worlds 0,
+   :datahike-references 1,
+   :datahike-connections 1,
+   :round 2,
+   :host
+   {:loadavg "16.97 23.26 23.37 12/2756 184",
+    :mem-available-kib 9861548},
+   :threads
+   {:platform 47,
+    :os 70,
+    :dump-thread-count 47,
+    :virtual-estimate 0,
+    :fd-count 270},
+   :files
+   {:system-db-files 981, :scratch-files 266, :file-bytes 7057001},
+   :persisted-fork-rows 18,
+   :allocation
+   {:platform-threads-before 46,
+    :platform-ids-left 0,
+    :platform-ids-entered 1,
+    :ns 8083983671,
+    :window
+    ["2026-11-27T09:44:56.595899055Z"
+     "2026-11-27T09:45:04.679943550Z"],
+    :jvm-bytes 1653600744,
+    :caller-bytes 13503080,
+    :platform-threads-after 47},
+   :live-runs 0,
+   :live-worlds {}}
+  {:rooms 0,
+   :heap-bytes 152830096,
+   :unregistered
+   {:memory-3-0_fork_fork-a1a42956
+    {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil},
+    :memory-3-0_fork_fork-ad8bb988
+    {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil},
+    :memory-3-0_fork_fork-00970449
+    {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil},
+    :memory-3-0_fork_fork-8127dec2
+    {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil},
+    :memory-3-0_fork_fork-72a6d2e8
+    {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil},
+    :memory-3-0_fork_fork-213d3b77
+    {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil},
+    :memory-3-0
+    {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil}},
+   :survivors
+   {:memory--1-0
+    {:world
+     {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil},
+     :world-tables
+     #{"agent.run/admissions (weak)"
+       "runtime.ctx/lineages (weak)"
+       "substrate.systems/records (weak)"
+       "substrate.systems/retained-states (weak)"},
+     :store? true,
+     :room? true,
+     :room-tables #{}},
+    :memory--1-0_fork_fork-3d4b6a7a
+    {:world
+     {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil},
+     :world-tables
+     #{"agent.run/admissions (weak)"
+       "runtime.ctx/lineages (weak)"
+       "substrate.systems/retained-states (weak)"},
+     :room? true,
+     :room-tables #{}},
+    :memory--1-0_fork_fork-eaea78e6
+    {:world
+     {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil},
+     :world-tables
+     #{"agent.run/admissions (weak)"
+       "effects/world-sinks (weak)"
+       "runtime.ctx/lineages (weak)"
+       "substrate.systems/retained-states (weak)"}},
+    :memory--1-0_fork_fork-574d3d5e
+    {:world
+     {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil},
+     :world-tables
+     #{"agent.run/admissions (weak)"
+       "runtime.ctx/lineages (weak)"
+       "substrate.systems/retained-states (weak)"},
+     :room? true,
+     :room-tables #{}},
+    :memory--1-0_fork_fork-6a9325a3
+    {:world
+     {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil},
+     :world-tables
+     #{"agent.run/admissions (weak)"
+       "runtime.ctx/lineages (weak)"
+       "substrate.systems/retained-states (weak)"},
+     :room? true,
+     :room-tables #{}}},
+   :per-step
+   {:ns 7.813512618461539E8,
+    :caller-bytes 1060043.6923076923,
+    :jvm-bytes 1.2874817292307693E8},
+   :work
+   {:steps 13,
+    :provider-entries 13,
+    :runs 6,
+    :pins-held-at-stop 4,
+    :pins-before-sweep 4,
+    :pins-swept 4,
+    :pins-after-sweep 0},
+   :host-tables
+   {"agent.room-context/room-agent-ctxs" 0,
+    "room.registry" 0,
+    "agent.search/search-locks" 0,
+    "rooms.scheduler/room-schedulers" 0,
+    "agent.search/merged-worlds" 0,
+    "agent.evaluation/held-cleanups" 0,
+    "resource.lifecycle/ledgers" 0,
+    "principal/run-tokens" 0,
+    "agent.run/search-reservations" 0,
+    "rooms.facts/feeds" 0,
+    "rooms.messages/room-signals" 0,
+    "sandbox.interpreters/registry :entries" 0,
+    "jobs/live" 0,
+    "discourse/runtime-restarts" 0,
+    "sandbox.interpreters/registry :worlds" 0,
+    "resource/ledger-rooms" 0,
+    "agent.observation/issued-receipts" 0,
+    "agent.run/active" 0},
+   :open-room-stores 0,
+   :open-worlds 0,
+   :datahike-references 1,
+   :datahike-connections 1,
+   :round 3,
+   :host
+   {:loadavg "16.68 22.88 23.25 13/2733 195",
+    :mem-available-kib 10223664},
+   :threads
+   {:platform 47,
+    :os 70,
+    :dump-thread-count 47,
+    :virtual-estimate 0,
+    :fd-count 270},
+   :files
+   {:system-db-files 1399, :scratch-files 266, :file-bytes 9848648},
+   :persisted-fork-rows 24,
+   :allocation
+   {:platform-threads-before 47,
+    :platform-ids-left 0,
+    :platform-ids-entered 0,
+    :ns 10157566404,
+    :window
+    ["2026-11-27T09:45:06.167461842Z"
+     "2026-11-27T09:45:16.325085648Z"],
+    :jvm-bytes 1673726248,
+    :caller-bytes 13780568,
+    :platform-threads-after 47},
+   :live-runs 0,
+   :live-worlds {}}
+  {:rooms 0,
+   :heap-bytes 152921328,
+   :unregistered
+   {:memory-4-0_fork_fork-494c697b
+    {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil},
+    :memory-4-0_fork_fork-46c62662
+    {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil},
+    :memory-4-0_fork_fork-e2118d62
+    {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil},
+    :memory-4-0_fork_fork-56eb7ee0
+    {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil},
+    :memory-4-0_fork_fork-dfa5361c
+    {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil},
+    :memory-4-0_fork_fork-a257324d
+    {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil},
+    :memory-4-0
+    {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil}},
+   :survivors
+   {:memory--1-0
+    {:world
+     {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil},
+     :world-tables
+     #{"agent.run/admissions (weak)"
+       "runtime.ctx/lineages (weak)"
+       "substrate.systems/records (weak)"
+       "substrate.systems/retained-states (weak)"},
+     :store? true,
+     :room? true,
+     :room-tables #{}},
+    :memory--1-0_fork_fork-3d4b6a7a
+    {:world
+     {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil},
+     :world-tables
+     #{"agent.run/admissions (weak)"
+       "runtime.ctx/lineages (weak)"
+       "substrate.systems/retained-states (weak)"},
+     :room? true,
+     :room-tables #{}},
+    :memory--1-0_fork_fork-eaea78e6
+    {:world
+     {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil},
+     :world-tables
+     #{"agent.run/admissions (weak)"
+       "effects/world-sinks (weak)"
+       "runtime.ctx/lineages (weak)"
+       "substrate.systems/retained-states (weak)"}},
+    :memory--1-0_fork_fork-574d3d5e
+    {:world
+     {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil},
+     :world-tables
+     #{"agent.run/admissions (weak)"
+       "runtime.ctx/lineages (weak)"
+       "substrate.systems/retained-states (weak)"},
+     :room? true,
+     :room-tables #{}},
+    :memory--1-0_fork_fork-6a9325a3
+    {:world
+     {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil},
+     :world-tables
+     #{"agent.run/admissions (weak)"
+       "runtime.ctx/lineages (weak)"
+       "substrate.systems/retained-states (weak)"},
+     :room? true,
+     :room-tables #{}}},
+   :per-step
+   {:ns 5.395491063076923E8,
+    :caller-bytes 1054246.1538461538,
+    :jvm-bytes 1.298157243076923E8},
+   :work
+   {:steps 13,
+    :provider-entries 13,
+    :runs 6,
+    :pins-held-at-stop 4,
+    :pins-before-sweep 4,
+    :pins-swept 4,
+    :pins-after-sweep 0},
+   :host-tables
+   {"agent.room-context/room-agent-ctxs" 0,
+    "room.registry" 0,
+    "agent.search/search-locks" 0,
+    "rooms.scheduler/room-schedulers" 0,
+    "agent.search/merged-worlds" 0,
+    "agent.evaluation/held-cleanups" 0,
+    "resource.lifecycle/ledgers" 0,
+    "principal/run-tokens" 0,
+    "agent.run/search-reservations" 0,
+    "rooms.facts/feeds" 0,
+    "rooms.messages/room-signals" 0,
+    "sandbox.interpreters/registry :entries" 0,
+    "jobs/live" 0,
+    "discourse/runtime-restarts" 0,
+    "sandbox.interpreters/registry :worlds" 0,
+    "resource/ledger-rooms" 0,
+    "agent.observation/issued-receipts" 0,
+    "agent.run/active" 0},
+   :open-room-stores 0,
+   :open-worlds 0,
+   :datahike-references 1,
+   :datahike-connections 1,
+   :round 4,
+   :host
+   {:loadavg "16.78 22.80 23.22 15/2759 199",
+    :mem-available-kib 10667016},
+   :threads
+   {:platform 48,
+    :os 71,
+    :dump-thread-count 48,
+    :virtual-estimate 0,
+    :fd-count 270},
+   :files
+   {:system-db-files 1858, :scratch-files 266, :file-bytes 12888827},
+   :persisted-fork-rows 30,
+   :allocation
+   {:platform-threads-before 47,
+    :platform-ids-left 0,
+    :platform-ids-entered 1,
+    :ns 7014138382,
+    :window
+    ["2026-11-27T09:45:17.398749359Z"
+     "2026-11-27T09:45:24.412932936Z"],
+    :jvm-bytes 1687604416,
+    :caller-bytes 13705200,
+    :platform-threads-after 48},
+   :live-runs 0,
+   :live-worlds {}}
+  {:rooms 0,
+   :heap-bytes 153028736,
+   :unregistered
+   {:memory-5-0_fork_fork-9974146a
+    {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil},
+    :memory-5-0_fork_fork-01ed7654
+    {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil},
+    :memory-5-0_fork_fork-73700120
+    {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil},
+    :memory-5-0_fork_fork-0b84dac6
+    {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil},
+    :memory-5-0_fork_fork-ea4ed1ed
+    {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil},
+    :memory-5-0_fork_fork-2c0e5540
+    {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil},
+    :memory-5-0
+    {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil}},
+   :survivors
+   {:memory--1-0
+    {:world
+     {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil},
+     :world-tables
+     #{"agent.run/admissions (weak)"
+       "runtime.ctx/lineages (weak)"
+       "substrate.systems/records (weak)"
+       "substrate.systems/retained-states (weak)"},
+     :store? true,
+     :room? true,
+     :room-tables #{}},
+    :memory--1-0_fork_fork-3d4b6a7a
+    {:world
+     {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil},
+     :world-tables
+     #{"agent.run/admissions (weak)"
+       "runtime.ctx/lineages (weak)"
+       "substrate.systems/retained-states (weak)"},
+     :room? true,
+     :room-tables #{}},
+    :memory--1-0_fork_fork-eaea78e6
+    {:world
+     {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil},
+     :world-tables
+     #{"agent.run/admissions (weak)"
+       "effects/world-sinks (weak)"
+       "runtime.ctx/lineages (weak)"
+       "substrate.systems/retained-states (weak)"}},
+    :memory--1-0_fork_fork-574d3d5e
+    {:world
+     {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil},
+     :world-tables
+     #{"agent.run/admissions (weak)"
+       "runtime.ctx/lineages (weak)"
+       "substrate.systems/retained-states (weak)"},
+     :room? true,
+     :room-tables #{}},
+    :memory--1-0_fork_fork-6a9325a3
+    {:world
+     {:complete? true, :unretired-runs 0, :engine-pins 0, :rows nil},
+     :world-tables
+     #{"agent.run/admissions (weak)"
+       "runtime.ctx/lineages (weak)"
+       "substrate.systems/retained-states (weak)"},
+     :room? true,
+     :room-tables #{}}},
+   :per-step
+   {:ns 4.988786362307692E8,
+    :caller-bytes 1041186.4615384615,
+    :jvm-bytes 1.3068719384615384E8},
+   :work
+   {:steps 13,
+    :provider-entries 13,
+    :runs 6,
+    :pins-held-at-stop 4,
+    :pins-before-sweep 4,
+    :pins-swept 4,
+    :pins-after-sweep 0},
+   :host-tables
+   {"agent.room-context/room-agent-ctxs" 0,
+    "room.registry" 0,
+    "agent.search/search-locks" 0,
+    "rooms.scheduler/room-schedulers" 0,
+    "agent.search/merged-worlds" 0,
+    "agent.evaluation/held-cleanups" 0,
+    "resource.lifecycle/ledgers" 0,
+    "principal/run-tokens" 0,
+    "agent.run/search-reservations" 0,
+    "rooms.facts/feeds" 0,
+    "rooms.messages/room-signals" 0,
+    "sandbox.interpreters/registry :entries" 0,
+    "jobs/live" 0,
+    "discourse/runtime-restarts" 0,
+    "sandbox.interpreters/registry :worlds" 0,
+    "resource/ledger-rooms" 0,
+    "agent.observation/issued-receipts" 0,
+    "agent.run/active" 0},
+   :open-room-stores 0,
+   :open-worlds 0,
+   :datahike-references 1,
+   :datahike-connections 1,
+   :round 5,
+   :host
+   {:loadavg "16.52 22.54 23.13 15/2792 202",
+    :mem-available-kib 10169228},
+   :threads
+   {:platform 50,
+    :os 73,
+    :dump-thread-count 50,
+    :virtual-estimate 0,
+    :fd-count 270},
+   :files
+   {:system-db-files 2339, :scratch-files 266, :file-bytes 16073061},
+   :persisted-fork-rows 36,
+   :allocation
+   {:platform-threads-before 48,
+    :platform-ids-left 0,
+    :platform-ids-entered 2,
+    :ns 6485422271,
+    :window
+    ["2026-11-27T09:45:25.211958878Z"
+     "2026-11-27T09:45:31.697429824Z"],
+    :jvm-bytes 1698933520,
+    :caller-bytes 13535424,
+    :platform-threads-after 50},
+   :live-runs 0,
+   :live-worlds {}}],
+ :end-host
+ {:loadavg "16.52 22.54 23.13 15/2796 206",
+  :mem-available-kib 10067236},
+ :idle-100ms
+ {:platform-threads-before 25,
+  :platform-ids-left 0,
+  :platform-ids-entered 0,
+  :ns 100155921,
+  :window
+  ["2026-11-27T09:44:30.471452956Z" "2026-11-27T09:44:30.571729878Z"],
+  :jvm-bytes 408,
+  :caller-bytes 184,
+  :platform-threads-after 25},
+ :gates
+ {:heap
+  {:pass? true,
+   :bytes-per-round 16556.342857142856,
+   :endpoint-bytes -473408,
+   :endpoint-limit-bytes 3070042,
+   :slope-limit-bytes-per-round 262144},
+  :resource-growth {},
+  :sustained-excess {[:threads :platform] [40 46 47 47 48 50]},
+  :terminal-worlds-sampled 35,
+  :row-failures [],
+  :weak-survivors [5 5 5 5 5 5],
+  :pins-after-sweep [0 0 0 0 0],
+  :pass? false},
+ :histogram-growth
+ [{:class "[Ljava.lang.Object;", :instances 10371, :bytes 974216}
+  {:class "clojure.lang.PersistentHashMap$BitmapIndexedNode",
+   :instances 5083,
+   :bytes 121992}
+  {:class "clojure.lang.PersistentVector",
+   :instances 2480,
+   :bytes 99200}
+  {:class "[Ljdk.internal.vm.FillerElement;",
+   :instances 249,
+   :bytes 92792}
+  {:class "java.util.UUID", :instances 2082, :bytes 66624}
+  {:class "datahike.datom.Datom", :instances 1540, :bytes 61600}
+  {:class "java.lang.Long", :instances 2375, :bytes 57000}
+  {:class "java.util.Date", :instances 2281, :bytes 54744}
+  {:class "[B", :instances 814, :bytes 53656}
+  {:class "[Ljava.nio.ByteBuffer;", :instances 12, :bytes 49344}
+  {:class "clojure.lang.PersistentHashMap",
+   :instances 1185,
+   :bytes 47400}
+  {:class "clojure.lang.PersistentHashSet",
+   :instances 1047,
+   :bytes 33504}
+  {:class "clojure.lang.PersistentArrayMap",
+   :instances 893,
+   :bytes 28576}
+  {:class "java.lang.ref.SoftReference", :instances 579, :bytes 23160}
+  {:class "[Lclojure.lang.PersistentHashMap$INode;",
+   :instances 151,
+   :bytes 21744}
+  {:class "java.util.concurrent.atomic.AtomicReference",
+   :instances 1304,
+   :bytes 20864}
+  {:class "java.lang.String", :instances 812, :bytes 19488}
+  {:class "org.replikativ.persistent_sorted_set.Branch",
+   :instances 387,
+   :bytes 18576}
+  {:class "clojure.lang.PersistentTreeMap$BlackBranchVal",
+   :instances 426,
+   :bytes 17040}
+  {:class "org.replikativ.persistent_sorted_set.Leaf",
+   :instances 420,
+   :bytes 13440}],
+ :options
+ {:rounds 5,
+  :warmup-rounds 1,
+  :rooms 1,
+  :runs 3,
+  :steps 3,
+  :verify-rows? false},
+ :histograms ["baseline-b-start.histo" "baseline-b-end.histo"],
+ :metadata
+ {:processors 8,
+  :arch "amd64",
+  :measurement-commit "ead827236d5d9a27214d5120fcd32c686d1700aa",
+  :jvm-options
+  ["-Xmx1g"
+   "-Djava.io.tmpdir=/home/christian-weilbach/Development/dvergr-v2-memory/.internal/memory/results/baseline-b-tmp"
+   "-Dspindel.missing-state=throw"],
+  :jdk "25.0.5.1+2-1-26.04.1-Ubuntu",
+  :harness-commit "3a076049bb50a7e270e8ea1d60d884afd4c99b7f",
+  :product-commit "01a013bda6ee910c252a75cb70b24986182e1271",
+  :recorded-at "2026-11-27T09:44:29.664615006Z",
+  :host
+  {:loadavg "17.92 24.17 23.66 9/2706 128",
+   :mem-available-kib 11332520},
+  :os "7.0.0-43-generic",
+  :jvm-admission-kib 11832920,
+  :cpu "Intel(R) Core(TM) Ultra 7 258V",
+  :spindel-commit "186f923d89dc27b78b48abbc6edad34a85ed7bbc"},
+ :profile nil}
