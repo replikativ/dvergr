@@ -24,12 +24,15 @@
             [org.replikativ.spindel.v2.core :as v2])
   (:import [java.util.concurrent CountDownLatch TimeUnit]))
 
-(def ^:private wait-ms 15000)
+(def ^:private wait-ms
+  ;; every wait here is for something that happens: generous, so a loaded
+  ;; machine (admitting a burst of Runs, forking their worlds) only slows it
+  120000)
 
 (def ^:private hold-ms
   ;; host work blocks until its cancellation interrupts it; this bound only
   ;; keeps a work item its cancellation missed from outliving the test run
-  300000)
+  900000)
 
 (defn- hold!
   "Block until interrupted (a cancellation) or `release` is delivered (the
@@ -95,11 +98,15 @@
                                           [(:id job) [:cancelled nil]]]))
                                by-room)]
             (testing "cancel through the Run, a directive, leave, jobs/cancel!"
-              (doseq [{:keys [room job]} by-room]
-                (run/cancel-run! (run-of room :by-run))
-                (d/post! room {:to :by-directive :type :directive/cancel})
-                (d/leave room :by-leave)
-                (is (= :cancelled (:status (jobs/cancel! (:id job)))))))
+              ;; jobs/cancel! returns once the cancellation settled, or after
+              ;; its client bound (25 s) with the job still `:running`: the
+              ;; bound sized to this test, so it is the settled status
+              (with-redefs [jobs/max-wait-ms wait-ms]
+                (doseq [{:keys [room job]} by-room]
+                  (run/cancel-run! (run-of room :by-run))
+                  (d/post! room {:to :by-directive :type :directive/cancel})
+                  (d/leave room :by-leave)
+                  (is (= :cancelled (:status (jobs/cancel! (:id job))))))))
             (testing "the rooms close; their close cancels the rest"
               (is (every? nil? (mapv #(d/close-room! % {:deadline-ms wait-ms}) rooms))))
             (testing "nothing is live"
@@ -122,14 +129,16 @@
         early (atom [])
         watch-key (Object.)
         n 2
-        started (CountDownLatch. (* n 4))
+        ;; the Runs stopped by the test; the deadline's Run counts down apart
+        started (CountDownLatch. (* n 3))
+        deadline-started (CountDownLatch. n)
         release (promise)
         protocol (evaluation/make-protocol
                   {:id :census/blocked
                    :run (fn [{id :run/id room :control-room task :task}]
                           (swap! run-ids assoc [(:id room) task] id)
                           (swap! running conj id)
-                          (.countDown started)
+                          (.countDown (if (= :by-deadline task) deadline-started started))
                           (try (hold! release) {:done true}
                                (finally (Thread/sleep 20) (swap! running disj id))))})
         evaluator (evaluation/make-evaluator
@@ -154,25 +163,32 @@
                        (binding [v2/*world* (:ctx room)]
                          (evaluation/evaluate room team :candidate (env task timeout-ms) evaluator
                                               {:protocol protocol})))
+            ;; the limits of the Runs the test stops never expire in it
             by-room (mapv (fn [r]
                             (binding [v2/*world* (:ctx r)] (registry/register! r))
                             {:room r
-                             :by-evaluation (evaluate r :by-evaluation 60000)
-                             :by-run (evaluate r :by-run 60000)
-                             ;; long enough for a cold JVM to admit eight Runs
-                             :by-deadline (evaluate r :by-deadline 20000)
-                             :by-close (evaluate r :by-close 60000)})
+                             :by-evaluation (evaluate r :by-evaluation hold-ms)
+                             :by-run (evaluate r :by-run hold-ms)
+                             :by-close (evaluate r :by-close hold-ms)})
                           rooms)
-            run-of (fn [r task] (get @run-ids [(:id r) task]))]
-        ;; a cold JVM forks eight Run worlds and loads the evaluation path
-        (is (.await started 60000 TimeUnit/MILLISECONDS) "every evaluation's Run has host work in flight")
+            run-of (fn [r task] (get @run-ids [(:id r) task]))
+            ;; a cold JVM forks six Run worlds and loads the evaluation path
+            _ (is (.await started wait-ms TimeUnit/MILLISECONDS) "every evaluation's Run has host work in flight")
+            ;; The deadline counts from the evaluation's start, admission
+            ;; included: started once the burst is in flight, it admits one
+            ;; Run per room, so its limit stays short and still expires with
+            ;; the Run blocked in its protocol.
+            deadline-ms 30000
+            by-room (mapv #(assoc % :by-deadline (evaluate (:room %) :by-deadline deadline-ms)) by-room)]
+        (is (.await deadline-started deadline-ms TimeUnit/MILLISECONDS)
+            "the deadline's Runs have host work in flight before their deadline")
         (testing "cancel an evaluation, cancel a Run, let one time out"
           (doseq [{:keys [room by-evaluation by-run by-deadline]} by-room]
             (v2/cancel-task! by-evaluation)
             (is (true? (v2/await-joined by-evaluation wait-ms false)))
             (run/cancel-run! (run-of room :by-run))
             (is (map? (settled by-run)) "an evaluation certifies its cancelled Run")
-            (is (map? (try (v2/value by-deadline 60000 ::timeout) (catch Throwable e e)))
+            (is (map? (try (v2/value by-deadline (+ deadline-ms wait-ms) ::timeout) (catch Throwable e e)))
                 "and its timed-out Run")))
         (testing "the rooms close; their close cancels the rest"
           (is (every? nil? (mapv #(d/close-room! % {:deadline-ms wait-ms}) rooms)))
