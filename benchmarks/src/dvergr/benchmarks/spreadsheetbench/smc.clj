@@ -24,30 +24,20 @@
   (:require [dvergr.benchmarks.spreadsheetbench.core :as sb]
             [dvergr.benchmarks.spreadsheetbench.oracle :as oracle]
             [dvergr.benchmarks.spreadsheetbench.provider :as provider]
-            [is.simm.partial-cps.async :as pcps-async]
+            [dvergr.runtime.ctx :as ctx]
+            [dvergr.runtime.host :as host]
             [org.replikativ.foerster.core :as infer]
-            [org.replikativ.foerster.learn :as learn]
+            [org.replikativ.foerster.amortized.learn :as learn]
             [org.replikativ.foerster.measure :as m]
-            [org.replikativ.foerster.steer :as steer]
-            [org.replikativ.spindel.effects.await :refer [await]]
-            [org.replikativ.spindel.engine.context :as context]
-            [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.spin.core :as spin-core]
-            [org.replikativ.spindel.spin.cps :refer [spin]]
+            [org.replikativ.foerster.inference.steer :as steer]
+            [org.replikativ.foerster.weights :as weights]
+            [org.replikativ.spindel.v2.core :as v2]
             [clojure.string :as str]))
 
 (defn- off-thread
-  "A spin of `(f)` computed on a future — a model call blocks — and resumed
-  in the world that awaited it."
+  "A task that owns a blocking model call in its particle world."
   [f]
-  (spin
-   (await (fn [resolve reject]
-            (let [ctx (ec/current-execution-context)]
-              (future
-                (let [[ok? v] (try [true (f)] (catch Throwable t [false t]))]
-                  (binding [ec/*execution-context* ctx
-                            pcps-async/*in-trampoline* false]
-                    (spin-core/resume (if ok? resolve reject) v)))))))))
+  (v2/task (host/blocking (f))))
 
 (defn- gold-of
   "The gold answer cells and the sheet names of `task`, read once."
@@ -147,7 +137,7 @@
     :cancelled?          (fn []) -> true once the runner gives up: every
                          particle ends at its next turn
     :on-trajectories     (fn [trajectories]) receives every final particle's
-                         trajectory (`foerster.learn/trajectories`: states,
+                         trajectory (`foerster.amortized.learn/trajectories`: states,
                          reward, weight), e.g. for `training-records`
 
   Returns the provider's outcome of the selected episode, with its usage the
@@ -158,7 +148,7 @@
          :or {particles 4 twist :oracle reward :oracle resample-threshold 1.0
               select :max-reward max-turns 30}
          :as opts}]
-  (let [ctx (context/create-execution-context)
+  (let [world (ctx/world)
         usage (atom {})
         steps (atom 0)
         counted (fn [request]
@@ -172,8 +162,9 @@
         value (kinds twist)
         final (kinds reward)
         ;; a potential may be a spin: the judge's, for a state it has not seen
-        score (fn [state] (let [v (final state)]
-                            (if (number? v) v (binding [ec/*execution-context* ctx] @v))))
+        score (fn [state]
+                (binding [v2/*world* world]
+                  (let [v (final state)] (if (number? v) v (v2/value v)))))
         model (fn []
                 (steer/model (cond-> {:init (provider/initial-state task)
                                       :step (fn [state]
@@ -185,11 +176,11 @@
                                value (assoc :value value)
                                final (assoc :reward final))))]
     (try
-      (let [measure (binding [ec/*execution-context* ctx]
-                      (deref (spin (await (infer/smc-infer (model) particles
-                                                           {:resample-threshold resample-threshold
-                                                            :resampling :stratified})))
-                             (* 30 60 1000) ::timeout))
+      (let [measure (binding [v2/*world* world]
+                      (v2/value (infer/smc-infer model particles
+                                                {:resample-threshold resample-threshold
+                                                 :resampling :stratified})
+                                (* 30 60 1000) ::timeout))
             _ (when (= ::timeout measure) (throw (ex-info "SMC search timed out" {:type ::timeout})))
             _ (when on-trajectories (on-trajectories (learn/trajectories measure)))
             ps (m/get-particles measure)
@@ -197,7 +188,7 @@
             chosen (case (if (and (= :max-reward select) (nil? final)) :sample select)
                      :max-reward (apply max-key (comp score m/get-value) (map first ps))
                      :max-weight (first (apply max-key second ps))
-                     :sample (first (nth ps (m/sample-categorical (m/normalize-log-weights weights)))))
+                     :sample (first (nth ps (weights/sample-categorical (weights/normalize-log-weights weights)))))
             state (m/get-value chosen)
             state (cond-> state (not (provider/done? state)) (assoc :termination :max-turns))]
         (assoc (provider/outcome state)
@@ -208,7 +199,7 @@
                         :weights weights
                         :judge-calls (:n @judge-calls 0)
                         :judge-usage (:usage @judge-calls {})}))
-      (finally (context/stop-context! ctx)))))
+      (finally (v2/release-world! world) (v2/await-complete world)))))
 
 (def success-question
   {:type :noul

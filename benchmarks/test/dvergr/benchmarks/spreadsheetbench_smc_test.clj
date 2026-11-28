@@ -115,3 +115,18 @@
       (is (some #(get-in % [:gold :success :label]) records) "the steered search ends correct somewhere")
       (is (< (Math/abs (- 1.0 (reduce + (map :weight @seen)))) 1e-9))
       (is (= :submitted (:termination out))))))
+
+(deftest local-workbook-runs-through-the-packaged-particle-runtime
+  (let [file (java.io.File/createTempFile "smc-workbook" ".xlsx")]
+    (try
+      (with-open [book (org.apache.poi.xssf.usermodel.XSSFWorkbook.)
+                  output (clojure.java.io/output-stream file)]
+        (.createSheet book "Sheet1")
+        (.write book output))
+      (let [task {:id ::blank-workbook :init file :answer-position "A1" :instruction "Submit the workbook"}
+            out (smc/run task {:particles 2 :twist :none :reward :none
+                               :generate (constantly {:content "Done" :tool-calls []})})]
+        (is (= :submitted (:termination out)))
+        (is (= 2 (get-in out [:search :model-steps])))
+        (is (= 2 (count (get-in out [:search :weights])))))
+      (finally (java.nio.file.Files/delete (.toPath file))))))
