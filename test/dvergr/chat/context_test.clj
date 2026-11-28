@@ -2,40 +2,40 @@
   "Integration tests for ChatContext budget tracking."
   (:require [clojure.test :refer [deftest is testing]]
             [dvergr.chat.context :as ctx]
-            [dvergr.chat.accounting :as acct]
+            [datahike.api :as dh]
+            [dvergr.agent.room-context :as rc]
+            [dvergr.discourse :as d]
+            [dvergr.test-support :as ts]
             [dvergr.runtime.ctx :as runtime-ctx]
             [dvergr.sandbox :as sandbox]
-            [org.replikativ.spindel.engine.component :as component]
-            [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.engine.context :as execution-context]))
+            [org.replikativ.spindel.v2.core :as v2]))
 
 (deftest ambient-selection-only-refines-into-descendants
-  (let [parent (execution-context/create-execution-context)
-        owner (execution-context/fork-context parent :mode :frozen)
-        sibling (execution-context/fork-context parent :mode :frozen)
-        descendant (execution-context/fork-context owner :mode :frozen)]
+  (let [parent (runtime-ctx/world)
+        owner (runtime-ctx/fork-world! parent)
+        sibling (runtime-ctx/fork-world! parent)
+        descendant (runtime-ctx/fork-world! owner)]
     (try
       (is (identical? owner (runtime-ctx/selected-world owner)))
-      (binding [ec/*execution-context* parent]
+      (binding [v2/*world* parent]
         (is (identical? owner (runtime-ctx/selected-world owner))))
-      (binding [ec/*execution-context* sibling]
+      (binding [v2/*world* sibling]
         (is (identical? owner (runtime-ctx/selected-world owner))))
-      (binding [ec/*execution-context* descendant]
+      (binding [v2/*world* descendant]
         (is (identical? descendant (runtime-ctx/selected-world owner))))
       (finally
-        (execution-context/close-context! descendant)
-        (execution-context/close-context! sibling)
-        (execution-context/close-context! owner)
-        (execution-context/close-context! parent)))))
+        (v2/release-world! descendant)
+        (v2/release-world! sibling)
+        (v2/release-world! owner)
+        (v2/release-world! parent)))))
 
 (deftest sci-interpreter-is-selected-by-world
   (testing "one stable ChatContext ref resolves independent SCI heaps after fork"
-    (let [parent (execution-context/create-execution-context)
-          chat   (ctx/create-chat-context
-                  {:title "forkable repl"
-                   :execution-context parent})]
+    (let [parent (runtime-ctx/world)
+          room (d/room (keyword (str (random-uuid))) parent)]
       (try
-        (let [ref (:sci-component chat)
+        (let [chat (rc/ensure-ctx! room :agent {})
+              ref (:sci-component chat)
               parent-sci (ctx/sci-context-in chat parent)
               ;; the eval's meter (CPU and wall time) is not part of what it returned
               eval-in (fn [world interpreter source]
@@ -51,7 +51,8 @@
                  (eval-in
                   parent parent-sci
                   "(def observations (atom [:parent])) @observations")))
-          (let [child (execution-context/fork-context parent :mode :frozen)]
+          (let [fork (d/fork-room room {:isolation :ctx})
+                child (:ctx fork)]
             (try
               (let [child-sci (ctx/sci-context-in chat child)]
                 (is (not (identical? parent-sci child-sci)))
@@ -80,26 +81,28 @@
                          parent parent-sci
                          "(boolean (find-ns 'child-only-test))"))))))
               (ctx/release-sci-in! chat child)
-              (is (thrown-with-msg?
-                   clojure.lang.ExceptionInfo
-                   #"not available"
-                   (ctx/sci-context-in chat child)))
-              (is (contains?
-                   (binding [ec/*execution-context* parent]
-                     (component/registered))
-                   (:id ref))
+              (is (nil? (ctx/sci-context-in chat child)))
+              (is (identical? parent-sci (ctx/sci-context-in chat parent))
                   "releasing a child interpreter preserves its parent")
               (finally
-                (execution-context/close-context! child)))))
+                (d/discard fork)))))
         (finally
-          (ctx/close-chat! chat)
-          (execution-context/close-context! parent))))))
+          (d/close-room! room))))))
+
+(defmacro ^:private with-chat [[chat opts] & body]
+  `(ts/with-room-world [world#]
+     (let [id# (random-uuid)]
+       (try
+         (let [~chat (ctx/create-chat-context
+                      (assoc ~opts :chat-id id# :execution-context world#))]
+           (try ~@body (finally (ctx/close-chat! ~chat))))
+         (finally (dh/delete-database {:store {:backend :memory :id id#}}))))))
 
 (deftest create-chat-context-test
   (testing "Create chat with dollar budget"
-    (let [chat (ctx/create-chat-context {:title "Test"
+    (with-chat [chat {:title "Test"
                                          :budget-dollars 1.0
-                                         :with-sci? false})]
+                                         :with-sci? false}]
       (is (some? chat))
       (is (= "Test" (:title chat)))
       (let [budget (ctx/get-budget chat)]
@@ -108,7 +111,7 @@
 
 (deftest account-usage-test
   (testing "Basic token accounting"
-    (let [chat (ctx/create-chat-context {:budget-dollars 0.01 :with-sci? false})]
+    (with-chat [chat {:budget-dollars 0.01 :with-sci? false}]
       ;; Account for 1000 input tokens (Claude Sonnet: 3 microdollars per token)
       (ctx/account-usage! chat :input-tokens 1000
                           :model "claude-sonnet-4-5")
@@ -117,7 +120,7 @@
         (is (= 1000 (get-in budget [:by-type :input-tokens]))))))
 
   (testing "Multiple accountings accumulate"
-    (let [chat (ctx/create-chat-context {:budget-dollars 0.01 :with-sci? false})]
+    (with-chat [chat {:budget-dollars 0.01 :with-sci? false}]
       (ctx/account-usage! chat :input-tokens 500
                           :model "claude-sonnet-4-5")
       (ctx/account-usage! chat :output-tokens 300
@@ -130,7 +133,7 @@
 
 (deftest threshold-crossing-test
   (testing "50% threshold crossing"
-    (let [chat (ctx/create-chat-context {:budget-dollars 0.01 :with-sci? false})]
+    (with-chat [chat {:budget-dollars 0.01 :with-sci? false}]
       ;; Cross 50% (need 5000 microdollars, 1667 tokens @ $3/MTok)
       (let [result (ctx/account-usage! chat :input-tokens 1667
                                        :model "claude-sonnet-4-5")]
@@ -141,7 +144,7 @@
         (is (contains? (:crossed-thresholds (ctx/get-budget chat)) 0.5)))))
 
   (testing "Multiple threshold crossings"
-    (let [chat (ctx/create-chat-context {:budget-dollars 0.01 :with-sci? false})]
+    (with-chat [chat {:budget-dollars 0.01 :with-sci? false}]
       ;; Cross 50%
       (ctx/account-usage! chat :input-tokens 1667
                           :model "claude-sonnet-4-5")
@@ -156,7 +159,7 @@
         (is (contains? crossed 0.75)))))
 
   (testing "Same threshold doesn't trigger twice"
-    (let [chat (ctx/create-chat-context {:budget-dollars 0.01 :with-sci? false})]
+    (with-chat [chat {:budget-dollars 0.01 :with-sci? false}]
       ;; Cross 50%
       (ctx/account-usage! chat :input-tokens 1667
                           :model "claude-sonnet-4-5")
@@ -167,14 +170,14 @@
 
 (deftest budget-checking-test
   (testing "Budget remaining calculation"
-    (let [chat (ctx/create-chat-context {:budget-dollars 1.0 :with-sci? false})]
+    (with-chat [chat {:budget-dollars 1.0 :with-sci? false}]
       (is (= 1000000 (ctx/budget-remaining chat)))
       (ctx/account-usage! chat :input-tokens 1000
                           :model "claude-sonnet-4-5")
       (is (= 997000 (ctx/budget-remaining chat)))))
 
   (testing "Budget exceeded detection"
-    (let [chat (ctx/create-chat-context {:budget-dollars 0.001 :with-sci? false})]
+    (with-chat [chat {:budget-dollars 0.001 :with-sci? false}]
       (is (not (ctx/budget-exceeded? chat)))
       ;; Use more than budget (1000 microdollars)
       (ctx/account-usage! chat :input-tokens 500
@@ -183,7 +186,7 @@
 
 (deftest add-message-test
   (testing "Message addition"
-    (let [chat (ctx/create-chat-context {:budget-dollars 1.0 :with-sci? false})]
+    (with-chat [chat {:budget-dollars 1.0 :with-sci? false}]
       (ctx/add-message! chat {:role :user :content "Hello"})
       (let [messages (ctx/get-messages chat)]
         (is (= 1 (count messages)))
@@ -191,7 +194,7 @@
         (is (= "Hello" (:message/content (first messages)))))))
 
   (testing "Important messages marked"
-    (let [chat (ctx/create-chat-context {:budget-dollars 1.0 :with-sci? false})]
+    (with-chat [chat {:budget-dollars 1.0 :with-sci? false}]
       (ctx/add-message! chat {:role :system
                               :content "Important!"
                               :important? true})
@@ -200,11 +203,11 @@
 
 (deftest status-management-test
   (testing "Initial status is active"
-    (let [chat (ctx/create-chat-context {:budget-dollars 1.0 :with-sci? false})]
+    (with-chat [chat {:budget-dollars 1.0 :with-sci? false}]
       (is (= :active (ctx/get-status chat)))))
 
   (testing "Status can be changed"
-    (let [chat (ctx/create-chat-context {:budget-dollars 1.0 :with-sci? false})]
+    (with-chat [chat {:budget-dollars 1.0 :with-sci? false}]
       (ctx/set-status! chat :paused)
       (is (= :paused (ctx/get-status chat)))
       (ctx/set-status! chat :completed)
@@ -213,7 +216,7 @@
 (deftest add-system-note-test
   (testing "add-system-note! is the single seam for out-of-band notes: an
             :system message, optionally protected from pruning"
-    (let [chat (ctx/create-chat-context {:budget-dollars 1.0 :with-sci? false})]
+    (with-chat [chat {:budget-dollars 1.0 :with-sci? false}]
       (ctx/add-system-note! chat "plain")
       (ctx/add-system-note! chat "urgent" :important? true)
       (let [[m1 m2] (ctx/get-messages chat)]
