@@ -13,6 +13,8 @@
             [dvergr.substrate.systems :as systems]
             [dvergr.substrate.paths :as paths]
             [clojure.java.io :as io]
+            [clojure.java.shell :as shell]
+            [dvergr.runtime.threads :as threads]
             [clojure.string :as str]
             [taoensso.telemere :as tel]
             [dvergr.substrate.config :as cfg])
@@ -97,6 +99,12 @@
   (.computeIfAbsent ^java.util.concurrent.ConcurrentHashMap seed-locks (.getCanonicalPath (io/file root))
                     (reify java.util.function.Function (apply [_ _] (Object.)))))
 
+(defn- seed-git [& args]
+  ;; shell/sh conveys dynamic bindings to its pipe-reader futures. Forward
+  ;; the caller's shell options explicitly so those workers can release the room.
+  (let [args (concat ["git"] args [:dir shell/*sh-dir* :env shell/*sh-env*])]
+    (threads/call-unbound #(apply shell/sh args))))
+
 (defn ensure-repo!
   "Ensure `root` is a git repo seeded with the dvergr sandbox stdlib by CLONING it
    from `(sandbox-repo)` — a local path in dev, the github URL in production (git
@@ -113,10 +121,10 @@
   (locking (seed-lock root)
     (when-not (.exists (io/file root ".git"))
       (let [src (sandbox-repo)
-            res (clojure.java.shell/sh "git" "clone" "--quiet" (str src) (str root))]
+            res (seed-git "clone" "--quiet" (str src) (str root))]
         (if (zero? (:exit res))
-          (clojure.java.shell/sh "git" "-C" (str root) "remote" "rename" "origin" "upstream")
-          (let [sh (fn [& args] (apply clojure.java.shell/sh "git" "-C" (str root) args))]
+          (seed-git "-C" (str root) "remote" "rename" "origin" "upstream")
+          (let [sh (fn [& args] (apply seed-git "-C" (str root) args))]
             (tel/log! {:level :warn :id :workspace/seed-clone-failed
                        :data {:source src :err (:err res)}}
                       "Sandbox stdlib clone failed — creating an empty workspace repo")

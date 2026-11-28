@@ -3,7 +3,8 @@
    composite must not share a worktrees-dir, or a fork (which branches every
    system to the SAME `main-fork-<id>` name) collides on `<dir>/<branch>` —
    the 2nd `git worktree add` fails 'already exists'."
-  (:require [clojure.test :refer [deftest is testing]]
+  (:require [clojure.java.shell :as shell]
+            [clojure.test :refer [deftest is testing]]
             [dvergr.substrate.git :as git]
             [dvergr.substrate.paths :as paths]))
 
@@ -28,3 +29,24 @@
                 b2 (str (:worktrees-dir s2) "/main-fork-X")]
             (is (not= b1 b2)))))
       (finally (paths/set-home! saved)))))
+
+(deftest workspace-seeding-conveys-only-shell-options
+  (let [calls (atom [])
+        dir (System/getProperty "java.io.tmpdir")
+        env {"GIT_CONFIG_NOSYSTEM" "1"}]
+    (doseq [clone-status [0 1]]
+      (let [root (.toFile (java.nio.file.Files/createTempDirectory
+                           "seed-git" (make-array java.nio.file.attribute.FileAttribute 0)))]
+        (try
+          (reset! calls [])
+          (binding [shell/*sh-dir* dir shell/*sh-env* env *print-length* 37]
+            (with-redefs [shell/sh (fn [& args]
+                                     (swap! calls conj [(vec args) *print-length*])
+                                     {:exit (if (= "clone" (second args)) clone-status 0)})]
+              (git/ensure-repo! root)))
+          (is (= (if (zero? clone-status) 2 4) (count @calls)))
+          (doseq [[args limit] @calls]
+            (is (nil? limit))
+            (is (= [:dir dir :env env] (take-last 4 args))))
+          (finally
+            (doseq [file (reverse (file-seq root))] (.delete file))))))))
