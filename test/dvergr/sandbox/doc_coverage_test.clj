@@ -21,7 +21,8 @@
   (:require [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [dvergr.sandbox :as sandbox]
-            [org.replikativ.spindel.engine.context :as ctx]))
+            [dvergr.runtime.ctx :as ctx]
+            [org.replikativ.spindel.v2.core :as v2]))
 
 (def ^:private agent-facing-namespaces
   "dvergr's own vocabulary — the namespaces an agent is pointed at that we
@@ -43,7 +44,7 @@
       (str ns-sym "/" sym))))
 
 (deftest every-injected-fn-documents-itself
-  (let [ec      (ctx/create-execution-context)
+  (let [ec      (ctx/world)
         sci-ctx (sandbox/fork-for-session ec)]
     (try
       (sandbox/setup-agent-namespaces! sci-ctx ec)
@@ -54,10 +55,10 @@
                    "(clojure.repl/doc …) and (find-doc …) answer nothing for "
                    "them. Document them with dvergr.sandbox.ns.doc/with-docs:\n  "
                    (str/join "\n  " missing)))))
-      (finally (ctx/stop-context! ec)))))
+      (finally (v2/release-world! ec)))))
 
 (deftest documentation-is-actually-reachable-from-inside
-  (let [ec      (ctx/create-execution-context)
+  (let [ec      (ctx/world)
         sci-ctx (sandbox/fork-for-session ec)]
     (try
       (sandbox/setup-agent-namespaces! sci-ctx ec)
@@ -67,8 +68,9 @@
         (let [doc-out (sandbox/eval-code
                        sci-ctx "(clojure.repl/doc dvergr.scheduler/create)")]
           (is (:success doc-out))
+          (is (str/includes? (str (:value doc-out)) "dvergr.scheduler/create\n"))
           (is (not (re-find #"arity unknown" (str (:value doc-out))))
               "a documented fn must not render as the hollow fallback")
           (is (not (re-find #"no docstring" (str (:value doc-out))))
               "…nor claim it has no docstring")))
-      (finally (ctx/stop-context! ec)))))
+      (finally (v2/release-world! ec)))))
