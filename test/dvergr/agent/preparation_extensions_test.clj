@@ -252,6 +252,62 @@
                 (is (every? #(= 1 (:releases %)) (vals @resources))))))
           (finally (.countDown gate)))))))
 
+(deftest blocked-preparation-allows-progress-and-leave-joins-before-reuse
+  (let [room (d/room :blocked-agent-preparation (ctx/world))
+        world (:ctx room)
+        staged (promise)
+        interrupted (promise)
+        gate (CountDownLatch. 1)
+        cleaned (promise)
+        model-calls (atom 0)
+        stage! room-context/stage-ctx!]
+    (try
+      (let [original (d/join room (llm/llm-agent
+                                   {:id :agent :spec {:provider :test :model "fixture"}
+                                    :run-turn-fn (fn [_ _] (swap! model-calls inc) :complete)}))]
+        (d/join room (d/echo :sibling world))
+        (with-redefs [room-context/stage-ctx!
+                      (fn [target agent opts lease own!]
+                        (let [stage (stage! target agent opts lease own!)]
+                          (own! #(deliver cleaned true))
+                          (deliver staged {:world (:ctx target) :run (v2/active-run)})
+                          (loop []
+                            (when-not (try (.await gate) true
+                                           (catch InterruptedException _
+                                             (deliver interrupted true)
+                                             false))
+                              (recur)))
+                          stage))]
+          (d/post! room (d/message :human :agent "prepare"))
+          (is (= {:world world :run nil} (deref staged 30000 ::timeout)))
+          (binding [v2/*world* world]
+            (is (= "echo: progress"
+                   (:content (v2/value (d/ask room :sibling {:content "progress"}) 5000 nil))))
+            (is (= ::preparation/not-quiescent
+                   (try (d/fork-room room {:clone-participants? false}) nil
+                        (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))))
+          (let [left (future (d/leave room :agent (:participant/incarnation original)))]
+            (try
+              (is (true? (deref interrupted 5000 false)))
+              (is (not (realized? left)))
+              (is (not (realized? cleaned)))
+              (is (seq (preparation/open-leases room)))
+              (is (nil? (room-context/lookup (:id room) :agent)))
+              (let [fresh (d/join room (d/echo :agent world))]
+                (.countDown gate)
+                (is (nil? (deref left 5000 ::timeout)))
+                (is (true? (deref cleaned 5000 false)))
+                (d/leave room :agent (:participant/incarnation original))
+                (is (= (:participant/incarnation fresh)
+                       (:participant/incarnation (get @(:participants room) :agent))))
+                (binding [v2/*world* world]
+                  (is (= "echo: replacement"
+                         (:content (v2/value (d/ask room :agent {:content "replacement"}) 5000 nil)))))
+                (is (zero? @model-calls))
+                (is (nil? (room-context/lookup (:id room) :agent))))
+              (finally (.countDown gate) (deref left 5000 nil))))))
+      (finally (.countDown gate) (d/close-room! room)))))
+
 (deftest failed-native-release-fences-model-and-survives-close-timeout
   (let [room (d/room :release-ack (ctx/world))
         calls (atom [])
