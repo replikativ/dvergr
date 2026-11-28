@@ -54,36 +54,11 @@ any mutation of Attempts and Scorecards.
 
 So `evaluate` is most of `attempt!`.
 
-Hosts that own a job or close a room join its physical cleanup off the engine
-drain. `dvergr.agent.evaluation/cleanup-group` identifies one operation;
-pass it as `:cleanup-group` to `evaluate`, settle or cancel the owning
-evaluation, then join
-`dvergr.agent.evaluation/await-cleanups-for!` before returning the parent
-wallet or tearing down its resources. The group covers queued admission,
-late-admitted Runs and their physical completion, as well as detached
-certification. Cancelling the evaluation Spin does not close this boundary:
-admission finishes without interruption, its arriving Run is cancelled, and
-the barrier remains until Run cleanup and resource return complete. A completed
-Run is not yet a settlement handoff: admission keeps responsibility for its
-uncertified deferred world until a registered certification worker accepts it.
-Cancellation before that transfer joins the Run and discards that exact world;
-after transfer, the certification worker alone owns compensation or settlement.
-Both paths remain registered until physical cleanup is acknowledged. A timeout
-or cleanup error throws; it is not evidence that resources are safe to release.
-An ordinary structured refusal during world construction is different from a
-failed cleanup. The original HOST constructor first invokes its retained,
-idempotent disposer and acknowledges the family obligation. Only after both
-acknowledgments may the admission monitor complete its cleanup gate normally
-while returning the original refusal to the evaluation. A busy source therefore
-fails without leaving a phantom child or requiring manual resource recovery.
-Failed disposal, failed family acknowledgment, engine-thread cleanup attempts,
-and errors after a Run handle exists keep their original recovery obligations.
-The room quiescence guard is unchanged; this never retries admission or inference.
-Experiments also register their admission controller before submitting cells.
-The barrier joins its actual completion, not merely its posted cancellation
-request, then includes any evaluation cleanup tasks the controller started late.
-The group identifies an operation, not a permanently closed scope: do not
-start another evaluation in that group concurrently with its final join.
+Each evaluation returns a task owned by its caller or by the host-selected
+room. An experiment admits at most `:parallelism` cells at once. Each cell is
+a child of the experiment task. A host that cancels the experiment can observe
+the task's join before releasing its resources. A bounded room close reports
+any work still outstanding so the host can resume the close.
 
 ### Two planes
 

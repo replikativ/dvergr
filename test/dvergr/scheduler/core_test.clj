@@ -10,38 +10,34 @@
             [dvergr.scheduler.schema :as sched-schema]
             [dvergr.scheduler.core :as scheduler]
             [dvergr.scheduler.cron :as cron]
-            [dvergr.rooms.scheduler :as rsched]
-            [dvergr.rooms.messages :as rmsg]
             [dvergr.discourse :as d]
             [dvergr.room.store.datahike :as store-dh]
             [dvergr.tools :as tools]
-            [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.engine.context :as ectx]
+            [dvergr.runtime.ctx :as ctx]
             [sci.core :as sci]))
 
 (def ^:dynamic *room* nil)
-(def ^:dynamic *cleanup* nil)
+(defn- with-schedule-room [slug schema f]
+  (let [cfg {:store {:backend :memory :id (random-uuid)} :schema-flexibility :write}]
+    (dh/create-database cfg)
+    (try
+      (let [conn (dh/connect cfg)]
+        (try
+          (dh/transact conn cschema/full-schema)
+          (dh/transact conn schema)
+          (dh/transact conn [(merge (cschema/create-chat-entity {:id (random-uuid) :title slug})
+                                    {:room/slug slug :room/type :internal})])
+          (let [room (d/make-room {:id (keyword slug) :slug slug :ctx (ctx/world)
+                                   :store (store-dh/make conn)})]
+            (try (f room)
+                 (finally (is (nil? (d/close-room! room))))))
+          (finally (dh/release conn))))
+      (finally (dh/delete-database cfg)))))
 
 (use-fixtures :each
   (fn [f]
-    (let [ctx  (ectx/create-execution-context)]
-      (binding [ec/*execution-context* ctx]
-        (let [cfg  {:store {:backend :memory :id (random-uuid)} :schema-flexibility :write}
-              _    (dh/create-database cfg)
-              conn (dh/connect cfg)]
-          (dh/transact conn cschema/full-schema)
-          (dh/transact conn sched-schema/schema)
-          (dh/transact conn [(merge (cschema/create-chat-entity {:id (random-uuid) :title "sched-core"})
-                                    {:room/slug "sched-core" :room/type :internal})])
-          (let [room (d/make-room {:id :sched-core :slug "sched-core" :ctx ctx
-                                   :store (store-dh/make conn)})]
-            (binding [*room* room]
-              (try (f)
-                   (finally
-                     (rsched/stop-room-scheduler! :sched-core)
-                     (rmsg/drop-room! :sched-core)
-                     (dh/release conn) (dh/delete-database cfg)
-                     (ectx/stop-context! ctx))))))))))
+    (with-schedule-room "sched-core" sched-schema/schema
+      (fn [room] (binding [*room* room] (f))))))
 
 (deftest create-and-list
   (testing "create returns a uuid, list shows the active schedule"
@@ -87,21 +83,12 @@
         (is (= "00:15" (:at (first (scheduler/list-schedules *room*)))))))))
 
 (deftest a-room-without-the-seconds-attribute-installs-it
-  (let [cfg {:store {:backend :memory :id (random-uuid)} :schema-flexibility :write}
-        _ (dh/create-database cfg)
-        conn (dh/connect cfg)]
-    (try
-      (dh/transact conn cschema/full-schema)
-      (dh/transact conn (vec (remove #(= :schedule/second (:db/ident %)) sched-schema/schema)))
-      (let [room (d/make-room {:id :sched-legacy :slug "sched-legacy" :ctx ec/*execution-context*
-                               :store (store-dh/make conn)})
-            id (scheduler/create-schedule! room {:agent-id :a :task "t"
+  (with-schedule-room "sched-legacy" (vec (remove #(= :schedule/second (:db/ident %)) sched-schema/schema))
+    (fn [room]
+      (let [id (scheduler/create-schedule! room {:agent-id :a :task "t"
                                                  :schedule {:every :hour :at "00:15:30"}})]
-        (is (= 30 (:schedule/second (dh/pull @conn '[:schedule/second] [:schedule/id id])))))
-      (finally
-        (rsched/stop-room-scheduler! :sched-legacy)
-        (rmsg/drop-room! :sched-legacy)
-        (dh/release conn) (dh/delete-database cfg)))))
+        (is (= 30 (:schedule/second (dh/pull @(get-in room [:store :conn])
+                                             '[:schedule/second] [:schedule/id id]))))))))
 
 (deftest cancel-deactivates
   (testing "cancel flips active? false → drops from the active list"

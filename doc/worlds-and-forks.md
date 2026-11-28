@@ -163,33 +163,17 @@ fresh per interpreter, and retiring a user Var does not make it readable again.
 
 ### Owned native SCI invocations
 
-Trusted application adapters use `dvergr.sandbox/start-evaluation!` with a
-synchronous `:with-interpreter` callback. On the actual native worker that
-callback acquires the original application lifetime, actual Room lease and
-interpreter monitor, rechecks authority, then invokes its sealed `evaluate!`
-callback once with the selected interpreter. The callback cannot be reused on
-another thread or after the wrapper returns. No Room tools or permissions are
-implicitly injected. The raw synchronous `dvergr.sandbox/eval-code` API remains
-available; its timed facade alone does not own application or Room resources.
+Trusted hosts call `dvergr.sandbox/eval-code` with an interpreter and its
+execution world. From a task body, call it inside `dvergr.runtime.host/blocking`
+so the task owns the host work. Cancelling the task interrupts evaluation.
+Joining the task acknowledges physical exit, including native work that took
+time to respond to the interrupt.
 
-`dvergr.sandbox/await-evaluation!` returns a bounded receipt. A timeout or explicit
-`dvergr.sandbox/cancel-evaluation!` can produce that receipt before actual worker
-exit. `dvergr.sandbox/join-evaluation!` acknowledges the worker's physical
-completion, including its ownership wrapper; Future cancellation is never that
-acknowledgement. A single monotonic deadline includes queued admission, and the
-actual body checks it again before entry. A cancelled admission waiter never
-enters SCI. Normal result delivery follows physical completion.
-
-Output and requested printed values are bounded while written, with truncation
-flags; printing happens inside the interpreter scope. Deadline control never
-accesses Room/application handles. Interrupted Spin dereferences cancel pending
-work in their selected world on the evaluator thread before SCI can catch the
-interruption. Ordinary timed dereference fallback and already-cached nodes are
-preserved. Cancellation remains cooperative: inline native work or user cleanup
-ignoring interruption can retain ownership after receipt delivery. Detached work
-is not an implicitly joined task tree. Hosts must quarantine affected interpreters
-until actual work exits and retirement succeeds, and retain both Room and outer
-application recovery ownership if retirement fails.
+The evaluator checks `:timeout-ms` at interpreted function entries and sandbox
+dereferences. Its timer also interrupts blocking host calls. Output is bounded
+as it is written. A stopped evaluation returns its partial output and error
+after the code exits. Hosts that own an interpreter retain it through this
+boundary.
 
 To publish to that exact resolved system without changing a Room's execution
 selection, trusted hosts can use `dvergr.rooms.files/write-to!` with the Room,
@@ -686,7 +670,7 @@ Inference worlds follow this. The sandbox's `infer/smc-infer`,
 `infer/importance-sampling` and `infer/kernel-infer` (foerster's inference on
 Spindel worlds) run in fresh worlds by default (`:world-policy :fresh`): a fresh
 world has no room state, and a stable handle called from an inference world
-outside its owner's lineage throws (`dvergr.runtime.ctx/selected-context`). A
+outside its owner's lineage throws (`dvergr.runtime.ctx/selected-world`). A
 model that needs room state passes `{:world-policy :fork}`: each particle and
 resampling descendant then owns a frozen canonical Yggdrasil fork, discarded
 once the particle results are captured ([agent-programs.md](agent-programs.md)).
@@ -699,34 +683,18 @@ open fork to a durable owner (a Simmis ForkSet, a long-lived child Room) through
 prospective descriptor and owner before Spindel transfers authority. A
 successful transfer detaches the transient Room and returns the adopter's sole
 process-local `ForkHandle`; a preparation failure leaves the review world open.
-If the affine CAS loses a race after preparation, the required `:abort!`
-compensates the prepared durable row. The handle is never persisted. The
-prepared descriptor includes `:dvergr/room-id`, `:dvergr/parent-room-id`, and
-(for a nested isolated world) `:dvergr/parent-fork-id`; the durable owner must
-retain that ancestry until the child settles.
+If durable preparation succeeds but transfer fails, `adopt!` returns
+`:prepared? true` and the receipt. The adopter owns compensation in its
+durable store. Persist the descriptor and the fork ancestry needed for
+settlement. The handle is process-local.
 
-Adoption starts as whole-world authority. `partition-adoption!` can then consume
-that aggregate handle into an exhaustive tree of disjoint system capabilities.
-Each leaf settles exactly once; Dvergr releases the retained structural ancestry
-only after every leaf is terminal and the supplied tree proves that no partition
-was omitted. A durable adopter prepares the intended plan before partitioning
-and commits the exact child descriptors afterward. If that commit fails, the
-API returns the error together with all live child handles so recovery cannot
-silently lose authority (`retry-partition-commit!`). No proposal layer may
-accept or dismiss systems by mutating raw branches outside this capability tree.
-
-Each durable leaf decision goes through `settle-adoption!`: governance prepares
-the intent, Spindel consumes the affine capability, and governance commits the
-terminal descriptor as Spindel's single-execution post-commit callback. A
-failed durable commit leaves terminal authority and its receipt available to
-`retry-settlement-commit!`; it never recreates an actionable review. Structural
-release rejects failed partition persistence, duplicate or substituted handles,
-and any durable leaf whose terminal commit is incomplete. Commit callbacks see
-only portable operation/descriptor data, never execution contexts or live
-systems from Spindel's internal settlement payload. Failed compensation is
-returned as explicit recovery state with the durable receipt still attached;
-`dvergr.discourse/retry-settlement-abort!` repairs that durable intent before
-the still-open capability can receive a new decision.
+`dvergr.rooms.forks/partition-adoption!` divides the adopted fork into named,
+disjoint sets of systems covering the whole fork. The owner can derive the
+leaf ids before partitioning. Repeating the same split returns the same leaves.
+For each leaf, `dvergr.rooms.forks/settle-adoption!` runs the host's preparation
+and settlement callbacks. If the post-commit hook fails after a decision lands,
+`dvergr.rooms.forks/retry-settlement-commit!` retries that hook. Release the
+adoption with `dvergr.rooms.forks/release-adoption!` once the whole tree settles.
 
 Affine possession is not a current grant on the merge targets. Product adopters
 must check human decision authority and current originating-room grants before

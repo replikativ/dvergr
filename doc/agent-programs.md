@@ -388,7 +388,7 @@ children, and `:llm` children only when their `:resources` fund their provider
 calls: microdollars and model dispatch admissions
 (`dvergr.resource/funded-grant?`), split from the hiring Run's wallet. Such a
 child's calls are admitted from its own grant and each dispatch reserves a bound
-of its cost before it leaves (`dvergr.resource/reserve-dispatch!`), so the
+of its cost before it leaves (`dvergr.resource.dispatch/reserve-dispatch!`), so the
 parent's grant bounds what the child can spend; what it leaves returns to the
 parent. A child may be hired with a `:role` (`:candidate`, `:judge`, ...): `split`
 divides a grant among roles, and `spend-by-role` sums what the current Run's
@@ -556,24 +556,16 @@ repetition count:
                    :dataset dataset
                    :candidates [(agent/lookup team :codex)
                                 (agent/lookup team :claude)]
-                   :repetitions 5})
-      ;; Allocate operation-scoped cleanup authority before realization so it
-      ;; remains available when the Experiment fails or is cancelled.
-      cleanup-group (evaluation/cleanup-group)]
-  (try
-    ;; Host code supplies exact trusted Evaluator capabilities.
-    @(experiment/run room team experiment evaluator-map
-                     {:parallelism 2 :max-attempts 100
-                      :cleanup-group cleanup-group})
-    (finally
-      (evaluation/await-cleanups-for! room cleanup-group))))
+                   :repetitions 5})]
+  (org.replikativ.spindel.v2.core/value
+   (experiment/run room team experiment evaluator-map
+                   {:parallelism 2 :max-attempts 100})))
 ```
 
-Omitting `:cleanup-group` deliberately makes detached evaluation cleanup
-Room-owned. This is convenient for a single-operation ephemeral Room, whose
-owner joins all work with `evaluation/await-cleanups!` before teardown. Shared
-Rooms should allocate a group before starting each operation and join that exact
-group in `finally`, so another operation's work or failure is never consumed.
+The host supplies the evaluator map. For asynchronous use, keep the task
+returned by `experiment/run`. Cancelling that task cancels its child cells.
+Use `org.replikativ.spindel.v2.core/on-joined` to observe physical completion
+before releasing resources that those cells use.
 
 Dataset and experiment construction is pure and available inside SCI. Execution
 and reward certification are host-only: an agent can propose the benchmark it
