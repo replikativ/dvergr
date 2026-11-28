@@ -82,3 +82,29 @@
         (.countDown gate)
         (when (identical? ctl (control/current)) (control/stop! ctl))
         (d/close-registered-rooms!)))))
+
+(deftest stop-reports-a-room-registered-by-an-in-flight-close
+  (let [ctl (control/create!)
+        original (d/room :late-at-stop (rctx/world))
+        late (atom nil)
+        close! d/close-room!]
+    (try
+      (let [result (with-redefs [d/close-room!
+                                 (fn [room opts]
+                                   (let [result (close! room opts)]
+                                     (when (and (identical? room original)
+                                                (d/room-closed? original)
+                                                (nil? @late))
+                                       (reset! late (d/room (:id room) (rctx/world))))
+                                     result))]
+                     (daemon/abort-start! {:deadline-ms 5000}))]
+        (is (= :stuck (:status result)))
+        (is (contains? (:rooms result) (:id original)))
+        (is (identical? @late (rreg/lookup (:id original))))
+        (is (identical? ctl (control/current)))
+        (is (= :aborted (daemon/abort-start! {:deadline-ms 5000})))
+        (is (nil? (rreg/lookup (:id original)))))
+      (finally
+        (when @late (close! @late))
+        (close! original)
+        (when (identical? ctl (control/current)) (control/stop! ctl))))))

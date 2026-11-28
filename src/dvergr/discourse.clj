@@ -1493,14 +1493,24 @@
      (doseq [room rooms]
        (when-not (room-closed? room)
          (close-room! room {:deadline-ms 0})))
-     (reduce (fn [acc room]
-               (let [result (when-not (room-closed? room)
-                              (close-room! room {:deadline-ms (max 0 (quot (- deadline (System/nanoTime)) 1000000))}))]
-                 (if (= :stuck (:status result))
-                   (assoc-in acc [:stuck (:id room)] (:open result))
-                   (update acc :closed conj (:id room)))))
-             {:closed [] :stuck {}}
-             rooms))))
+     (let [result
+           (reduce (fn [acc room]
+                     (let [result (when-not (room-closed? room)
+                                    (close-room! room {:deadline-ms (max 0 (quot (- deadline (System/nanoTime)) 1000000))}))]
+                       (if (= :stuck (:status result))
+                         (assoc-in acc [:stuck (:id room)] (:open result))
+                         (update acc :closed conj (:id room)))))
+                   {:closed [] :stuck {}}
+                   rooms)
+           ;; Ingress has stopped, but admitted work may have registered another
+           ;; room while joining, including a replacement with the same id.
+           late (into #{} (comp (remove room-closed?) (map :id)
+                                (remove #(contains? (:stuck result) %)))
+                      (rreg/list-rooms))]
+       (if (seq late)
+         {:closed (filterv #(not (contains? late %)) (:closed result))
+          :stuck (merge (:stuck result) (zipmap late (repeat {:registered-during-shutdown true})))}
+         result)))))
 
 ;; ============================================================================
 ;; Drivers — §5.5 (multi-channel event sources alongside the inbox)
