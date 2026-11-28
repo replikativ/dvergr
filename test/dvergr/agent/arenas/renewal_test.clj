@@ -5,9 +5,7 @@
             [clojure.test :refer [deftest is testing]]
             [datahike.api :as dh]
             [dvergr.agent.arenas.renewal :as renewal]
-            [dvergr.agent.evaluation :as evaluation]
             [dvergr.agent.experiment :as experiment]
-            [dvergr.agent.program :as program]
             [dvergr.agent.roster :as roster]
             [dvergr.agent.run :as run]
             [dvergr.agent.world :as world]
@@ -15,7 +13,6 @@
             [dvergr.discourse :as discourse]
             [dvergr.model.chat :as model-chat]
             [dvergr.model.providers :as providers]
-            [dvergr.orchestration.daemon :as daemon]
             [dvergr.resource :as resource]
             [dvergr.room.registry :as registry]
             [dvergr.room.store :as store]
@@ -25,8 +22,7 @@
             [dvergr.system.rooms :as system-rooms]
             [dvergr.tools :as tools]
             [kontor.governance :as kontor-governance]
-            [org.replikativ.spindel.engine.context :as context]
-            [org.replikativ.spindel.engine.core :as ec]))
+            [org.replikativ.spindel.v2.core :as v2]))
 
 (defn- delete-tree! [path]
   (when (.exists (io/file path))
@@ -36,36 +32,22 @@
   (let [original-home (paths/home)
         test-home (str (io/file (System/getProperty "java.io.tmpdir")
                                 (str "dvergr-renewal-arena-" (random-uuid))))
-        root (atom nil)
         room (atom nil)]
     (try
       (paths/set-home! test-home)
       (system-db/reset-conn!)
       (system-rooms/clear-room-ctxs!)
-      (let [root-ctx (daemon/create-shared-context :with-git? false)]
-        (reset! root root-ctx)
-        (binding [ec/*execution-context* root-ctx]
-          (let [slug (str "renewal-arena-" (random-uuid))
-                room-id (rooms/create-room! {:slug slug :title "Renewal arena"
-                                             :parent-id false})
-                live (registry/lookup room-id)]
-            (when-not live
-              (throw (ex-info "Production renewal test Room was not provisioned"
-                              {:room/id room-id})))
-            (reset! room live)
-            (binding [ec/*execution-context* (:ctx live)]
-              (f live)))))
+      (let [slug (str "renewal-arena-" (random-uuid))
+            room-id (rooms/create-room! {:slug slug :title "Renewal arena" :parent-id false})
+            live (registry/lookup room-id)]
+        (reset! room live)
+        (binding [v2/*world* (:ctx live)] (f live)))
       (finally
         (when-let [live @room]
-          (try
-            (binding [ec/*execution-context* (:ctx live)]
-              (kontor-governance/ungovern! (:conn (:store live)))
-              (discourse/close-room! live))
-            (catch Throwable _)))
+          (try (kontor-governance/ungovern! (:conn (:store live)))
+               (finally (discourse/close-room! live))))
         (system-rooms/clear-room-ctxs!)
         (system-db/reset-conn!)
-        (when-let [root-ctx @root]
-          (try (context/close-context! root-ctx) (catch Throwable _)))
         (paths/set-home! original-home)
         (delete-tree! test-home)))))
 
@@ -229,10 +211,7 @@
 (def recursive-evidence-program
   (str
    "(require '[datahike.api :as d] '[dvergr.room :as room] "
-   "         '[dvergr.agent :as agent] "
-   "         '[org.replikativ.spindel.spin.cps :refer [spin]] "
-   "         '[org.replikativ.spindel.effects.await :refer [await]] "
-   "         '[spindel.comb :as comb]) "
+   "         '[dvergr.agent :as agent]) "
    "(let [signals (d/q '[:find [(pull ?e [:renewal.signal/id "
    "                                      :renewal.signal/source "
    "                                      :renewal.signal/kind "
@@ -247,8 +226,7 @@
    "               (agent/make-agent {:id :support :program {:kind :scripted :reply support}})) "
    "      a (agent/hire! team :sales {:task :report-sales-evidence}) "
    "      b (agent/hire! team :support {:task :report-support-evidence}) "
-   "      [ra rb] @(spin (await (comb/parallel (agent/result-spin a) "
-   "                                           (agent/result-spin b))))] "
+   "      ra @(agent/result a) rb @(agent/result b)] "
    "  {:sales (:run/value ra) :support (:run/value rb)})"))
 
 (defn- tool-result [messages id]
@@ -322,11 +300,11 @@
                   (throw (ex-info "deterministic model called too often"
                                   {:calls @calls}))))]
               (let [{:keys [attempts scorecard]}
-                    @(experiment/run
+                    (v2/value (experiment/run
                       room team definition
                       {renewal/verifier-ref (renewal/evaluator)}
                       {:parallelism 1
-                       :world-setups {renewal/setup-ref (renewal/world-setup)}})
+                       :world-setups {renewal/setup-ref (renewal/world-setup)}}))
                     attempt (first attempts)
                     checks (get-in attempt [:attempt/receipt :attempt/checks])
                     evidence (:attempt/evidence attempt)
@@ -362,7 +340,6 @@
                 (is (= {} (resource/balance room))
                     "the review unit is consumed even though speculative state is discarded"))))
           (finally
-            (evaluation/await-cleanups! room 5000)
             (if previous-tool
               (tools/register! previous-tool)
               (swap! tools/registry dissoc "renewal_plan"))))))))
