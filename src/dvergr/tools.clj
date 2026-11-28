@@ -33,6 +33,7 @@
             [dvergr.search.secondary :as secondary]
             [dvergr.substrate.geschichte :as geschichte]
             [dvergr.substrate.git :as git]
+            [dvergr.intake :as intake]
             [dvergr.substrate.load :as load])
   (:import [java.util.concurrent TimeUnit]))
 
@@ -121,20 +122,20 @@
    :knowledge-worker minimal-readonly-tools   ; read + shell + clojure_eval (inspect + program, no mutation)
    :readonly         minimal-readonly-tools})
 
-(def ^:private self-registering-namespaces
+(def ^:private self-registering-lib-groups
   "Namespaces that register tools when they load and that an agent's sandbox
    loads as it is built (`dvergr.sandbox.ns.kb` loads `llm_call`, the intake
    namespace loads the mail tools). Resolving tool names loads them first, so
    what a name resolves to never depends on whether a sandbox happened to be
    built before: an LLM Run resolves its tools after building its sandbox,
    the prediction of its inputs before."
-  '[dvergr.tools.llm-call dvergr.intake.mail dvergr.tools.await-child])
+  ['[dvergr.tools.llm-call] intake/mail-libs '[dvergr.tools.await-child]])
 
 (defn- ensure-self-registered! []
-  (doseq [n self-registering-namespaces]
+  (doseq [libs self-registering-lib-groups]
     ;; optional, as where the sandbox loads them: one that cannot load
     ;; registers nothing either way
-    (try (load/require! n)
+    (try (apply load/require! libs)
          (catch Throwable _ nil))))
 
 (defn normalize-tools

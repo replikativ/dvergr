@@ -189,7 +189,9 @@
                         (swap! dvergr.tools/registry assoc "llm_call" saved))
                       (apply require! args))]
         (is (= {"llm_call" saved} (dvergr.tools/normalize-tools #{:llm_call})))
-        (is (= #{'dvergr.tools.llm-call 'dvergr.intake.mail 'dvergr.tools.await-child} (set @required))))
+        (is (= '[dvergr.tools.llm-call clojure-mail.message org.replikativ.briefkasten.core
+                 dvergr.intake.mail dvergr.tools.await-child]
+               @required)))
       (finally (swap! dvergr.tools/registry assoc "llm_call" saved)))))
 
 (deftest a-cold-model-registry-is-read-only-once-loaded

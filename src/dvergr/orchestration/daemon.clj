@@ -86,6 +86,7 @@
             [dvergr.mcp.http :as http]
             [dvergr.mcp.server :as server]
             [dvergr.scheduler.tools]
+            [dvergr.intake :as intake]
             [dvergr.substrate.load :as load]))
 
 ;; ============================================================================
@@ -791,7 +792,7 @@
   (tel/log! {:id :daemon/starting} "Starting dvergr daemon")
   ;; Optional mail intake: register its tool only if clojure-mail is on the
   ;; classpath (it isn't for a library consumer that didn't add the mail deps).
-  (try (load/require! 'dvergr.intake.mail)
+  (try (apply load/require! intake/mail-libs)
        (catch Throwable _
          (tel/log! {:level :info :id :daemon/mail-intake-unavailable}
                    "mail intake unavailable (clojure-mail not on classpath)")))

@@ -11,6 +11,7 @@
    here — currently just `intake.mail` (briefkasten + javax.mail are too heavy)."
   (:require [dvergr.runtime.host :as host]
             [dvergr.effects :as effects]
+            [dvergr.intake :as intake]
             [dvergr.substrate.load :as load]
             [sci.core :as sci]))
 
@@ -36,7 +37,7 @@
 
 (defn- load-mail-bindings []
   (try
-    (load/require! 'dvergr.intake.mail)
+    (apply load/require! intake/mail-libs)
     (let [mail-ns (find-ns 'dvergr.intake.mail)]
       (some-> (resolve-mail-bindings mail-ns)
               ;; host-side, not mounted: whether a read must open the store
