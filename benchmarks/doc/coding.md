@@ -130,14 +130,9 @@ any outcome to structured editing.
 (def comparison
   (coding-tool-comparison/plan
    {:provider :codex-subscription :model "codex-subscription-luna"}))
-(def group (evaluation/cleanup-group))
-(def done (promise))
-(binding [ec/*execution-context* (:ctx room)]
-  (let [workflow (coding-tool-comparison/run room comparison group)]
-    (workflow #(deliver done {:result %}) #(deliver done {:error %}))))
-(deref done 0 nil)
-;; Once finished/cancelled, join detached cleanup before closing the Room:
-;; (evaluation/await-cleanups-for! room group)
+(require '[org.replikativ.spindel.v2.core :as v2]
+         '[org.replikativ.spindel.blocking])
+(def results (v2/value (coding-tool-comparison/run room comparison)))
 ```
 
 The order is REPL → editing → editing → REPL, implemented as two serial ordinary

@@ -1,11 +1,11 @@
 (ns coding-tool-comparison
   "A four-attempt, counterbalanced RSS smoke comparison; not a model ranking.
    Load this file at the host REPL. The caller owns the initialized Room."
-  (:require [dvergr.agent.evaluation :as evaluation]
+  (:require [dvergr.discourse :as d]
             [dvergr.agent.experiment :as experiment]
             [dvergr.agent.roster :as roster]
             [dvergr.benchmarks.rss :as rss]
-            [org.replikativ.spindel.core :as sp]))
+            [org.replikativ.spindel.v2.core :as v2]))
 
 (defn plan [model-policy]
   (let [base {:model-policy model-policy
@@ -31,16 +31,17 @@
   "Compose two ordinary experiments serially: REPL, editing, editing, REPL.
    Each Run has the unchanged RSS 180-second deadline. Token usage is measured,
    not capped by this API. No retry, successful-only filtering, or world merge.
-   Pass an evaluation cleanup-group and join it at the host operation boundary."
-  [room {:keys [team blocks]} cleanup-group]
-  (sp/spin
-   (loop [remaining blocks results []]
-     (if-let [block (first remaining)]
-       (let [result (sp/await
-                     (experiment/run
-                      room team block {rss/verifier-ref (rss/evaluator)}
-                      {:parallelism 1 :max-parallelism 1 :max-attempts 2
-                       :cleanup-group cleanup-group
-                       :world-setups {rss/setup-ref (rss/world-setup)}}))]
-         (recur (next remaining) (conj results result)))
-       results))))
+   The returned task owns both blocks and joins their work."
+  [room {:keys [team blocks]}]
+  (d/owned-task
+   room
+   #(v2/task
+     (loop [remaining blocks results []]
+       (if-let [block (first remaining)]
+         (let [result (v2/await
+                       (experiment/run
+                        room team block {rss/verifier-ref (rss/evaluator)}
+                        {:parallelism 1 :max-parallelism 1 :max-attempts 2
+                         :world-setups {rss/setup-ref (rss/world-setup)}}))]
+           (recur (next remaining) (conj results result)))
+         results)))))

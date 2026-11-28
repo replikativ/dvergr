@@ -2,6 +2,8 @@
   (:require [clojure.test :refer [deftest is]]
             [clojure.string :as str]
             [dvergr.agent.evaluation :as evaluation]
+            [datahike.api :as db]
+            [dvergr.room.run-traces :as traces]
             [dvergr.agent.roster :as roster]
             [dvergr.benchmarks.rss :as rss]
             [dvergr.chat.agent :as chat-agent]
@@ -13,11 +15,10 @@
             [dvergr.room.store.memory :as memory]
             [dvergr.substrate.geschichte :as g]
             [muschel.fs :as fs]
-            [muschel.fs.geschichte :as gfs]
-            [org.replikativ.spindel.engine.context :as ctx]
-            [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.yggdrasil :as ygg]
-            [yggdrasil.adapters.geschichte :as gy]))
+            [dvergr.catalog.workspace :as workspace]
+            [dvergr.runtime.ctx :as ctx]
+            [org.replikativ.spindel.blocking]
+            [org.replikativ.spindel.v2.core :as v2]))
 
 (def repaired-source
   (str/replace rss/original-source
@@ -39,13 +40,13 @@
   (is (= {:source? false} (rss/check-source nil))))
 
 (deftest standalone-setup-requires-a-workspace
-  (let [runtime (ctx/create-execution-context)]
+  (let [runtime (ctx/world)]
     (try
-      (binding [ec/*execution-context* runtime]
+      (binding [v2/*world* runtime]
         (with-redefs [g/filesystem (constantly nil)]
           (is (thrown-with-msg? clojure.lang.ExceptionInfo #"registered Geschichte workspace"
                                 ((:prepare (rss/world-setup)) {:room {:ctx runtime}})))))
-      (finally (ctx/close-context! runtime)))))
+      (finally (v2/release-world! runtime)))))
 
 (def regression-source
   (str "(ns rss-repair-test (:require [clojure.test :refer [deftest is]] "
@@ -57,8 +58,8 @@
 
 (deftest rss-repair-through-real-sci-tools-and-disposal
   (doseq [variant [:unchanged :repaired :failed :scaffold-changed]]
-    (let [{:keys [conn close!]} (gfs/memory-repository! {:name "rss-coding-run"})
-          room (d/make-room {:id :rss-coding-run :store (memory/make)})
+    (let [room (d/make-room {:id :rss-coding-run :ctx (ctx/world) :store (memory/make)})
+          _ (workspace/open-memory-workspace! room)
           source (if (= :unchanged variant) rss/original-source repaired-source)
           team (roster/make-agent (roster/make-roster)
                                   {:id :coder :tools #{:clojure_eval}
@@ -75,10 +76,12 @@
                       (str "(spit " (pr-str rss/dependency-path) " \"restored upstream dependency\") "))
                     "result)")]
       (try
-        (binding [ec/*execution-context* (:ctx room)]
-          (ygg/register! (gy/create conn {:system-name "room-repo-rss-test"}))
+        (binding [v2/*world* (:ctx room)]
           ;; Parent has a different dependency; setup must replace only the fork.
-          (fs/write-string! (g/filesystem) rss/dependency-path "parent sentinel" false)
+          (fs/write-string! (g/filesystem (g/current-workspace (:ctx room))) rss/dependency-path "parent sentinel" false)
+          (let [ws (g/current-workspace (:ctx room))]
+            (doseq [argv [["add" "."] ["commit" "-m" "Parent fixture"]]]
+              (is (zero? (:exit (g/execute-git ws argv))))))
           (with-redefs [providers/ensure-initialized! (constantly nil)
                         chat-agent/messages->api-format (fn [messages _ _] messages)
                         model-chat/chat
@@ -94,14 +97,9 @@
                                 (throw (ex-info "Provider failed after RSS repair" {}))
                                 {:content "Saved source and tests." :tool-calls nil
                                  :usage {:input-tokens 0 :output-tokens 0} :stop-reason :end-turn}))))]
-            (let [done (promise)
-                  computation (evaluation/evaluate room team :coder (rss/definition) (rss/evaluator)
-                                                   {:world-setup (rss/world-setup)})
-                  _ (computation #(deliver done {:result %}) #(deliver done {:error %}))
-                  outcome (deref done 60000 ::timeout)]
-              (is (not= ::timeout outcome))
-              (when-let [error (:error outcome)] (throw error))
-              (let [result (:result outcome)
+            (let [computation (evaluation/evaluate room team :coder (rss/definition) (rss/evaluator)
+                                                   {:world-setup (rss/world-setup)})]
+              (let [result (v2/value computation)
                     receipt (:attempt-receipt result)
                     persisted (first (store/-list-attempts (:store room) (:id room) {}))]
                 (is (= (if (= :failed variant) :failed :completed) (:attempt/status receipt)))
@@ -116,14 +114,15 @@
                 (is (= (if (= :scaffold-changed variant) "restored upstream dependency" rss/dependency-source)
                        (get-in persisted [:attempt/evidence :artifacts :files rss/dependency-path :source])))
                 (is (nil? (registry/lookup (get-in result [:run/result :run/world]))))
-                (is (nil? (fs/stat (g/filesystem) rss/source-path)))
-                (is (nil? (fs/stat (g/filesystem) rss/test-path)))
-                (is (= "parent sentinel" (fs/read-file (g/filesystem) rss/dependency-path)))
+                (is (nil? (fs/stat (g/filesystem (g/current-workspace (:ctx room))) rss/source-path)))
+                (is (nil? (fs/stat (g/filesystem (g/current-workspace (:ctx room))) rss/test-path)))
+                (is (= "parent sentinel" (fs/read-file (g/filesystem (g/current-workspace (:ctx room))) rss/dependency-path)))
+                (is (= (pr-str {:code code})
+                       (db/q '[:find ?input . :where [?call :tool-call/tool-use-id "repair"]
+                              [?call :tool-call/input ?input]] @(traces/connection room))))
                 (is (= 2 @calls))))))
         (finally
-          (evaluation/await-cleanups! room)
-          (d/close-room! room)
-          (close!))))))
+          (d/close-room! room))))))
 
 (deftest scaffold-capture-fails-closed
   (let [verify (:verify (rss/evaluator))]
