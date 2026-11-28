@@ -45,8 +45,8 @@
 (defn world-setup []
   (evaluation/make-world-setup
    {:id (:setup/id setup-ref) :version 1 :basis basis
-    :prepare (fn [_]
-               (io/install-http-fixture!
+    :prepare (fn [{:keys [room]}]
+               (io/install-http-fixture! (:ctx room)
                 {:id fixture-id :transport (web/transport pages)
                  :env {"BRAVE_API_KEY" "offline-fixture"}})
                {:fixture-id fixture-id})}))
