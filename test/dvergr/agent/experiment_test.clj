@@ -33,7 +33,9 @@
      :version version
      :task task
      :verifier {:id :test/exact :version 1 :basis "experiment-test:v1"}
-     :limits {:timeout-ms 2000 :cancel-timeout-ms 1000}
+     ;; Allow cold database admission to finish before testing verifier and
+     ;; settlement outcomes. Deadline behavior has dedicated evaluation tests.
+     :limits {:timeout-ms 10000 :cancel-timeout-ms 1000}
      :world {:isolation :ctx :settlement :discard}})))
 
 (def exact-evaluator
@@ -215,9 +217,9 @@
       (binding [v2/*world* (:ctx room)]
         (let [{:keys [attempts scorecard execution]}
               (v2/value (experiment/run room team definition
-                               {(:ref exact-evaluator) exact-evaluator}
-                               {:parallelism 2
-                                :world-setups {setup-ref setup}}))]
+                                        {(:ref exact-evaluator) exact-evaluator}
+                                        {:parallelism 2
+                                         :world-setups {setup-ref setup}}))]
           (is (= 4 (count attempts)))
           (is (= 4 (count @prepared)))
           (is (= (set (map :attempt/run-id attempts)) (set @prepared)))
@@ -255,7 +257,7 @@
         (is (thrown-with-msg?
              clojure.lang.ExceptionInfo #"aggregates must be finite"
              (v2/value (experiment/run room team definition
-                              {(:ref evaluator) evaluator})))))
+                                       {(:ref evaluator) evaluator})))))
       (is (= 2 (count (store/-list-attempts (:store room) (:id room) {})))
           "every finite cell Attempt remains certified for diagnosis")
       (is (empty? (store/-list-scorecards (:store room) (:id room) {}))
@@ -508,14 +510,14 @@
     (try
       (binding [v2/*world* (:ctx room)]
         (let [first-pass (v2/value (experiment/run room team definition evaluators
-                                          {:resume? true :complete-only? true :admit admit}))]
+                                                   {:resume? true :complete-only? true :admit admit}))]
           (is (= {:reason :allowance-used} (:refused first-pass)))
           (is (= 3 (count (remove nil? (:attempts first-pass))))
               (str "refused cells do not run " (pr-str (keep :error (:results first-pass)))))
           (is (= {:cells 5 :refused 5} (select-keys (:incomplete (:scorecard first-pass)) [:cells :refused]))
               "and no Scorecard is persisted"))
         (let [second-pass (v2/value (experiment/run room team definition evaluators
-                                           {:resume? true :complete-only? true}))]
+                                                    {:resume? true :complete-only? true}))]
           (is (nil? (:refused second-pass)))
           (is (= 8 (count (:attempts second-pass))))
           (is (= 8 (count (:scorecard/entries (:scorecard second-pass)))))
