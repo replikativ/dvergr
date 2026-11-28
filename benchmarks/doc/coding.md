@@ -123,7 +123,8 @@ the other also receives `clojure_edit` and `write_file`. The treatment includes
 their descriptions/context overhead and optional use, not just editor speed.
 The fixture's instruction to use the REPL is unchanged; the common AgentDef
 prompt permits all granted tools. Inspect actual tool usage before attributing
-any outcome to structured editing.
+any outcome to structured editing. Supply a room with a registered Geschichte
+workspace and at least one commit. Each candidate forks that revision.
 
 ```clojure
 (load-file "examples/coding_tool_comparison.clj")
