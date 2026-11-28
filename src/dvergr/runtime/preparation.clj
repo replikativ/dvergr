@@ -130,6 +130,13 @@
                      (live-participant? lease))
         (throw (ex-info "Participant preparation admission is closed"
                         {:type ::admission-closed :room-id (:id room)})))
+      ;; Rejoining under the same agent id still selects its cached context.
+      ;; Keep its failed retirement visible to requests until close recovers it.
+      (when-let [error (some (fn [held]
+                               (when (= (:agent-id held) (:id participant))
+                                 (when-let [cleanup-error (:cleanup-error held)] (cleanup-error))))
+                             (vals leases))]
+        (throw error))
       (when (or (>= (count leases) max-room-preparations)
                 (some #(and (identical? (:active participant)
                                         (:active (:participant %)))

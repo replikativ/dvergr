@@ -91,6 +91,24 @@
       (assoc spec :provider provider)
       spec)))
 
+(defn- release-preparation! [cleanups participant completion]
+  ;; A single owner runs each pass. Keep only unacknowledged releases, in
+  ;; their original unwind order, before waking the caller or a close retry.
+  (let [failed (reduce (fn [failed release!]
+                         (try (release!) failed
+                              (catch Throwable error
+                                (tel/log! {:level :warn :id ::preparation-cleanup-failed
+                                           :data {:participant (:id participant) :error (ex-message error)}})
+                                (conj failed [release! error]))))
+                       [] @cleanups)]
+    (reset! cleanups (mapv first failed))
+    (deliver completion
+             (if (seq failed)
+               (ex-info "Participant preparation cleanup failed"
+                        {:type ::preparation/cleanup-failed :participant (:id participant)}
+                        (second (first failed)))
+               true))))
+
 (defn- prepare-participant
   "One owned preparation of `participant`'s working context: a task (a child
    of the handler that creates it) whose host work constructs the context
@@ -98,31 +116,22 @@
    it (`publish`). The Room lease is the room's handle on it: cancelling the
    lease cancels the task (K1), joining it waits for the task's join and then
    for the registered cleanups, which run on the host after the join (K3) in
-   reverse order. A room-less participant has no lease."
+   reverse order. The turn continues once all releases succeed. A room keeps
+   failed releases for its next explicit close. A room-less participant has no lease."
   [participant construct publish]
   (let [room (:room participant)
         lease-d (v2/deferred (v2/current-world))
         cleanups (atom ())
-        published (promise)
-        finished (promise)
+        initial (promise)
+        current (atom initial)
         prepared (v2/task
                   (let [lease (v2/await lease-d)]
                     (host/blocking
                      (let [value (construct lease (fn [f] (swap! cleanups conj f) nil))]
-                       (try (if lease
-                              (preparation/with-current! lease #(publish value))
-                              (publish value))
-                            (finally (deliver published true)))))))
-        run-cleanups! (fn []
-                        (try
-                          (doseq [f @cleanups]
-                            (try (f)
-                                 (catch Throwable t
-                                   (tel/log! {:level :warn :id ::preparation-cleanup-failed
-                                              :data {:participant (:id participant) :error (ex-message t)}}
-                                             "Participant preparation cleanup failed"))))
-                          (finally (deliver finished true))))]
-    (host/after-join! prepared run-cleanups!)
+                       (if lease
+                         (preparation/with-current! lease #(publish value))
+                         (publish value))))))]
+    (host/after-join! prepared #(release-preparation! cleanups participant initial))
     (v2/task
      (let [lease (when room
                    (try
@@ -130,19 +139,29 @@
                       (preparation/admit!
                        room participant
                        {:cancel! #(v2/cancel-task! prepared)
+                        :cleanup-error #(let [result (deref initial 0 nil)]
+                                          (when (instance? Throwable result) result))
+                        :retry-cleanup!
+                        (fn []
+                          (let [previous @current]
+                            (when (instance? Throwable (deref previous 0 nil))
+                              (let [next-pass (promise)]
+                                (when (compare-and-set! current previous next-pass)
+                                  (host/settle! #(release-preparation! cleanups participant next-pass)))))))
                         :join! (fn [timeout-ms]
-                                 (when-not (true? (deref finished timeout-ms nil))
-                                   (throw (ex-info "Participant preparation has not physically exited"
-                                                   {:type ::preparation-not-joined}))))
-                        ;; the next preparation of the participant may start
-                        ;; once this one published (its cleanups may follow)
-                        :admission-ready? #(or (realized? published) (realized? finished))
-                        :finished? #(realized? finished)}))
+                                 (let [result (deref @current timeout-ms nil)]
+                                   (cond (instance? Throwable result) (throw result)
+                                         (nil? result) (throw (ex-info "Participant preparation has not physically exited"
+                                                                       {:type ::preparation-not-joined})))))
+                        :finished? #(true? (deref @current 0 nil))}))
                      (catch Throwable t
                        (v2/cancel-task! prepared)
                        (throw t))))]
        (v2/deliver! lease-d lease)
-       (v2/await prepared)))))
+       (let [value (v2/await prepared)
+             acknowledgement (host/blocking @initial)]
+         (when (instance? Throwable acknowledgement) (throw acknowledgement))
+         value)))))
 
 (defn- turn-runtime
   [room chat-ctx configured-tool-ctx configured-tools spec actor db-conn interpreter]

@@ -229,3 +229,49 @@
                 (d/close-room! room)
                 (is (every? #(= 1 (:releases %)) (vals @resources))))))
           (finally (.countDown gate)))))))
+
+(deftest failed-native-release-fences-model-and-survives-close-timeout
+  (let [room (d/room :release-ack (ctx/world))
+        calls (atom [])
+        retry-entered (promise)
+        allow-release (promise)
+        model-calls (atom 0)
+        stage! room-context/stage-ctx!]
+    (try
+      (d/join room (llm/llm-agent {:id :agent :spec {:provider :test :model "fixture"}
+                                   :run-turn-fn (fn [_ _] (swap! model-calls inc) :complete)}))
+      (with-redefs [room-context/stage-ctx!
+                    (fn [room agent opts lease own!]
+                      (own! #(swap! calls conj :first))
+                      (own! (fn []
+                              (let [[before _] (swap-vals! calls conj :retryable)]
+                                (if (some #{:retryable} before)
+                                  (do (deliver retry-entered true) @allow-release)
+                                  (throw (ex-info "release failed" {}))))))
+                      (own! #(swap! calls conj :last))
+                      (stage! room agent opts lease own!))]
+        (binding [v2/*world* (:ctx room)]
+          (is (= ::preparation/cleanup-failed
+                 (try (v2/value (d/ask room :agent {:content "prepare"}) 30000 ::timeout)
+                      (catch clojure.lang.ExceptionInfo error (:type (ex-data error))))))))
+      (is (zero? @model-calls))
+      (is (= [:last :retryable :first] @calls))
+      (is (= 1 (count (preparation/join-room! room 100))))
+      (binding [v2/*world* (:ctx room)]
+        (is (= ::preparation/cleanup-failed
+               (try (v2/value (d/ask room :agent {:content "retry too early"}) 5000 ::timeout)
+                    (catch clojure.lang.ExceptionInfo error (:type (ex-data error)))))))
+      (is (zero? @model-calls))
+      (is (= [:last :retryable :first] @calls))
+      (let [result (d/close-room! room {:deadline-ms 100})]
+        (is (= :stuck (:status result)))
+        (is (= [:agent] (mapv :agent-id (get-in result [:open :host-operations])))))
+      (is (true? (deref retry-entered 5000 nil)))
+      (is (= :stuck (:status (d/close-room! room {:deadline-ms 50}))))
+      (deliver allow-release true)
+      (is (nil? (d/close-room! room)))
+      (is (= [:last :retryable :first :retryable] @calls))
+      (is (empty? (preparation/open-leases room)))
+      (finally
+        (deliver allow-release true)
+        (d/close-room! room)))))

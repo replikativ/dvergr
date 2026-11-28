@@ -764,6 +764,10 @@
                    {})
                  reply-spec (:reply outcome)
                  error (:error outcome)]
+             (when (= ::preparation/cleanup-failed (:type (ex-data error)))
+               (let [asker (get @(:participants room) (:from env))]
+                 (when (and (:failure asker) (= (:request-id asker) (:id env)) (= (:id p) (:to env)))
+                   (v2/deliver! (:failure asker) error))))
              (when reply-spec
                (try (host/blocking (emit-reply! room p reply-spec parent-message))
                     (catch Throwable t
@@ -1433,6 +1437,8 @@
                                                                               {:status :stuck}
                                                                               (throw e)))))))
                                          (ctx-forks-of room))
+                       _ (doseq [lease (preparation/open-leases room)]
+                           (when-let [retry! (:retry-cleanup! lease)] (retry!)))
                        _ (cancel-room! room admitted-run-ids)
                        open (join-room! room admitted-run-ids deadline)
                        ;; still stuck: reported, and they stay registered
@@ -1524,19 +1530,21 @@
   "Host side of `ask`: a position on [:to asker-id] at the log's tail, and the
    stub registered under the Room's lock (transfer either sees it or fences
    the ask first)."
-  [room asker-id]
+  [room request failure]
   (with-room-lock room
     (ensure-room-work-admitted! room :ask)
-    (let [sub (bus/subscribe! (:bus room) [:to asker-id])]
+    (let [asker-id (:from request)
+          sub (bus/subscribe! (:bus room) [:to asker-id])]
       (swap! (:participants room) assoc asker-id
-             {:id asker-id :inbox-sub sub})
+             {:id asker-id :inbox-sub sub :request-id (:id request) :failure failure})
       sub)))
 
 (defn ask
   "Send a message to target-id and await their reply. Returns a computation
    (`v2/spin`) of the reply Message. The asker reads a position on
    [:to asker-id] taken before the message is posted, so the reply cannot be
-   missed.
+   missed. A native preparation cleanup failure in the target fails the ask
+   with :dvergr.runtime.preparation/cleanup-failed before model execution.
 
    `msg-spec` is `{:content str & opts}` where `:metadata` (optional) is
    attached to the dispatched Message — used by agent handlers that pull
@@ -1544,16 +1552,16 @@
   [room target-id msg-spec]
   (v2/spin
    (let [asker-id (keyword (str "ask-" (random-uuid)))
-         asker-sub (host/blocking (register-asker! room asker-id))]
+         request (message asker-id target-id (:content msg-spec) nil (:metadata msg-spec))
+         failure (v2/deferred (v2/current-world))
+         asker-sub (host/blocking (register-asker! room request failure))]
      ;; try/finally so the stub is reclaimed on BOTH a normal reply AND
      ;; cancellation (a race loser, a timeout): cancellation unwinds the run
      ;; suspended at the await through the finally.
      (try
-       (post room (message asker-id target-id (:content msg-spec) nil
-                           (:metadata msg-spec)))
-       ;; The first message on the asker's position.
-       (let [[reply _] (v2/await (:position asker-sub))]
-         reply)
+       (post room request)
+       (let [result (v2/await-any [(:position asker-sub) failure])]
+         (if (instance? Throwable result) (throw result) (first result)))
        (finally
          (swap! (:participants room) dissoc asker-id))))))
 
