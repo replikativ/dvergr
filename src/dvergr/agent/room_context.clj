@@ -27,6 +27,7 @@
             [dvergr.agent.turn :as turn]
             [dvergr.chat.context :as chat-ctx]
             [dvergr.chat.schema :as schema]
+            [dvergr.room.run-traces :as run-traces]
             [dvergr.room.registry :as rreg]
             [dvergr.runtime.preparation :as preparation]
             [dvergr.room.store :as rstore]
@@ -429,7 +430,8 @@
                  (chat-ctx/release-sci-in! old-cctx (:ctx room)))
                (when-let [cctx @owned]
                  (chat-ctx/release-sci-in! cctx (:ctx room))))))
-          (let [cctx (turn/new-working-ctx (assoc opts :own-cleanup! (fn [cctx] (reset! owned cctx) true)))
+          (let [cctx (turn/new-working-ctx (assoc opts :trace-conn (run-traces/ensure-connection! room (:chat-id opts))
+                                                  :own-cleanup! (fn [cctx] (reset! owned cctx) true)))
                 seen (java.util.Collections/synchronizedSet (java.util.HashSet.))]
             (when system-prompt
               (append-signal-only! cctx {:role :system :content system-prompt}))
@@ -509,10 +511,8 @@
                      :title          (str (name agent-id) "-" (name room-id))
                      :agent-id       agent-id
                      :budget-dollars budget-dollars
-                        ;; RF5 S4: the cost ledger (account-usage!) writes to THIS
-                        ;; room's own msgs store — per-room, fork-aware — not the
-                        ;; legacy chat-db. nil ⇒ create-chat-context auto-resolves
-                        ;; (room-less fallback only).
+                     ;; A storeless room owns its chat ledger. Only an actual
+                     ;; room database is exposed as the agent's room capability.
                      :db-conn        (some-> room :store :conn)
                         ;; The agent's sandbox reaches its room's OWN knowledge base
                         ;; (fork-aware) through `dvergr.room/*kb*` — resolved here
@@ -551,7 +551,8 @@
                      room k acquisition cleanups
                      (fn [entry] (when-not @published? (release-entry! entry))))
                     cctx (turn/new-working-ctx
-                          (assoc sandbox-opts :own-cleanup!
+                          (assoc sandbox-opts :trace-conn (run-traces/ensure-connection! room (:chat-id sandbox-opts))
+                                 :own-cleanup!
                                  (fn [cctx] (vreset! acquired cctx) true)))
                     bound-sandbox-opts (assoc sandbox-opts
                                               :capability-id (:capability-id cctx))

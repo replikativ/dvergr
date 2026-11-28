@@ -2,6 +2,8 @@
   (:require [clojure.test :refer [deftest is]]
             [sci.core :as sci]
             [dvergr.runtime.ctx :as ctx]
+            [dvergr.room.run-traces :as run-traces]
+            [konserve.memory :as memory]
             [dvergr.agent.turn :as turn]
             [dvergr.agent.room-context :as room-context]
             [dvergr.actors :as actors]
@@ -275,3 +277,17 @@
       (finally
         (deliver allow-release true)
         (d/close-room! room)))))
+
+(deftest storeless-participants-have-private-room-owned-chat-connections
+  (with-fixture
+    (fn [room participant _ _]
+      (let [plain (room-context/ensure-ctx! room :sync-agent {})
+            prepared (prepare! room participant #{} nil)
+            run-conn (run-traces/ensure-connection! room)
+            store-ids (mapv #(get-in @% [:config :store :id])
+                            [(:db-conn plain) (:db-conn prepared) run-conn])]
+        (is (= 3 (count (set store-ids))))
+        (is (identical? (:db-conn prepared) (:db-conn (prepare! room participant #{} nil))))
+        (is (every? #(contains? @memory/memory-store-registry %) store-ids))
+        (d/close-room! room)
+        (is (not-any? #(contains? @memory/memory-store-registry %) store-ids))))))
