@@ -22,6 +22,7 @@
 
    (Discovery + by-name access to the room's MANAGED databases — KB, messages,
    created data DBs — is dvergr-specific and lives in `dvergr.room`, not here.)"
+  (:refer-clojure :exclude [sorted?])
   (:require [clojure.edn :as edn]
             [datahike.api :as d]
             [datahike.datom]

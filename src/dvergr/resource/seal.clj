@@ -16,6 +16,7 @@
    is posted to a sealed member afterwards, no refund edge points into a
    sealed wallet, and seal facts never change. A stale sample makes the
    post-state non-zero and the whole transaction aborts."
+  (:refer-clojure :exclude [vector-of])
   (:require [datahike.api :as d]
             [kontor.gate :as gate]
             [kontor.resource :as kontor])

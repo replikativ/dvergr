@@ -3,6 +3,7 @@
    refunds; its seal consumes what its reservations have and returns what it
    has in one transaction; one writer-side predicate keeps the seal true for
    every later transaction."
+  (:refer-clojure :exclude [ref])
   (:require [clojure.string]
             [clojure.test :refer [deftest is testing]]
             [datahike.api :as d]

@@ -7,6 +7,7 @@
    The working context is a SCI-free chat context: building the room's SCI
    working context needs the sandbox on v2 (port step 6), so `stage-ctx!` is
    replaced by one that hands out a plain chat context per room and agent."
+  (:refer-clojure :exclude [agent])
   (:require [clojure.test :refer [deftest is testing use-fixtures]]
             [dvergr.agent.room-context :as room-context]
             [dvergr.agent.run :as run]

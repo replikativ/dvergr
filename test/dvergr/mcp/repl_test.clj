@@ -1,6 +1,7 @@
 (ns dvergr.mcp.repl-test
   "The ops a connection may call, in its room REPL: the same authority as its
    tools, validated, and never closing the room the REPL runs in."
+  (:refer-clojure :exclude [ns-map])
   (:require [clojure.test :refer [deftest is testing use-fixtures]]
             [dvergr.mcp.repl :as repl]
             [dvergr.mcp.surface :as surface]

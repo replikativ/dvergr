@@ -2,6 +2,7 @@
   "Resume keeps a cell only while its candidate would be presented with the
    same inputs: the assembled system prompt, the tools offered, the resolved
    model (`program/run-inputs`)."
+  (:refer-clojure :exclude [run!])
   (:require [clojure.java.shell]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]

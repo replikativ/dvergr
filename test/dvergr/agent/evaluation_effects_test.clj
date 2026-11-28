@@ -1,6 +1,7 @@
 (ns dvergr.agent.evaluation-effects-test
   "An environment's `:world :effects` configures the Attempt's isolated world:
    everything that runs there performs under those handlers (doc/effects.md)."
+  (:refer-clojure :exclude [run!])
   (:require [clojure.test :refer [deftest is testing]]
             [dvergr.agent.environment :as environment]
             [dvergr.agent.evaluation :as evaluation]

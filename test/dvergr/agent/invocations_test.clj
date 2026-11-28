@@ -1,4 +1,5 @@
 (ns dvergr.agent.invocations-test
+  (:refer-clojure :exclude [ref])
   (:require [clojure.test :refer [deftest is]]
             [dvergr.agent.invocations :as invocations]
             [dvergr.room.registry :as registry]

@@ -34,6 +34,7 @@
    injects the operator's account email and the wall-clock date, which cannot
    be disabled). The CLI version and the note are part of the ExperimentDef,
    so changing either never resumes into old cells."
+  (:refer-clojure :exclude [run!])
   (:require [clojure.java.basis :as basis]
             [clojure.java.io :as io]
             [clojure.string :as str]
