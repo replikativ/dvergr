@@ -433,14 +433,16 @@
                 (doseq [cfg (vals configs) :when (dh/database-exists? cfg)]
                   (sdh/delete-database! cfg))))))))))
 
-(deftest parent-close-retains-an-unpublished-child-until-cleanup-succeeds
+(defn- check-unpublished-child-cleanup [discard?]
   (with-registry
     (fn []
       (with-room
         (fn [_ root]
-          (let [room (discourse/fork-room root {:isolation :ctx})
+          (let [ancestor (discourse/fork-room root {:isolation :ctx})
+                room (discourse/fork-room ancestor {:isolation :ctx})
                 runtime (:ctx room)
                 child (atom nil)
+                child-world (atom nil)
                 fail? (atom true)
                 calls (atom [])
                 project room-context/fork-ctx!]
@@ -456,18 +458,31 @@
                 (with-redefs [room-context/fork-ctx!
                               (fn [p c id]
                                 (let [chat (project p c id)]
+                                  (reset! child-world (:ctx c))
                                   (reset! child (chat/sci-context-in chat (:ctx c)))
                                   chat))]
                   (is (thrown-with-msg? Exception #"Clone factory refused"
                                         (discourse/fork-room room {:isolation :ctx}))))
-                (is (= :stuck (:status (discourse/close-room! root {:deadline-ms 100}))))
-                (is (= [@child @child] @calls))
+                (if discard?
+                  (is (thrown? clojure.lang.ExceptionInfo (discourse/discard ancestor)))
+                  (is (= :stuck (:status (discourse/close-room! root {:deadline-ms 100})))))
+                (is (= 2 (count @calls)))
+                (is (false? (v2/complete? @child-world)))
                 (is (not (v2/complete? runtime)))
                 (is (some? (chat/sci-context-in parent runtime)))
                 (reset! fail? false)
-                (is (nil? (discourse/close-room! root)))
-                (is (= [@child @child @child] @calls)))
+                (if discard?
+                  (is (= :discarded (:outcome (discourse/discard-outcome ancestor))))
+                  (is (nil? (discourse/close-room! root))))
+                (is (= 3 (count @calls)))
+                (is (v2/complete? @child-world)))
               (finally (reset! fail? false)))))))))
+
+(deftest parent-close-retains-an-unpublished-child-until-cleanup-succeeds
+  (check-unpublished-child-cleanup false))
+
+(deftest published-ancestor-discard-retains-an-unpublished-child-until-cleanup-succeeds
+  (check-unpublished-child-cleanup true))
 
 (deftest sibling-constructors-can-clone-at-the-same-time
   (with-room
@@ -491,4 +506,57 @@
                      (try (is (not= (:id b) (:id first-child)))
                           (finally (discourse/discard first-child))))
                    (finally (discourse/discard b))))
+            (finally (deliver resume true))))))))
+
+(deftest discard-claim-fences-descendant-construction-only
+  (with-room
+    (fn [_ root]
+      (let [owner (discourse/fork-room root {:isolation :ctx})
+            descendant (discourse/fork-room owner {:isolation :ctx})
+            claimed (promise)
+            resume (promise)
+            journal! forks/journal!]
+        (with-redefs [forks/journal!
+                      (fn [d]
+                        (when (and (= (:id owner) (get-in d [:meta :room-id]))
+                                   (= :claimed (:event d)) (= :discard (:operation d)))
+                          (deliver claimed true)
+                          (when-not (deref resume 10000 false)
+                            (throw (ex-info "Timed out waiting to finish discard" {}))))
+                        (journal! d))]
+          (let [settled (future (discourse/discard-outcome owner))]
+            (try
+              (is (true? (deref claimed 10000 false)))
+              (is (= :dvergr.discourse/ancestor-discard
+                     (try (discourse/fork-room descendant {:isolation :ctx}) nil
+                          (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))))
+              (let [sibling (discourse/fork-room root {:isolation :ctx})]
+                (is (= :discarded (:outcome (discourse/discard-outcome sibling)))))
+              (finally (deliver resume true)))
+            (is (= :discarded (:outcome (deref settled 10000 nil))))))))))
+
+(deftest discard-joins-an-already-admitted-descendant-constructor
+  (with-room
+    (fn [_ root]
+      (let [owner (discourse/fork-room root {:isolation :ctx})
+            room (discourse/fork-room owner {:isolation :ctx})
+            entered (promise) resume (promise) exited (promise)]
+        (discourse/join room
+                        (assoc (discourse/echo :agent)
+                               :factory (fn [world]
+                                          (deliver entered world)
+                                          (try
+                                            (deref resume 10000 nil)
+                                            (discourse/echo :agent world)
+                                            (finally (deliver exited true))))))
+        (let [construct (future
+                          (try (discourse/fork-room room {:isolation :ctx}) :published
+                               (catch InterruptedException _ :interrupted)))]
+          (try
+            (let [world (deref entered 10000 nil)]
+              (is (some? world))
+              (is (= :discarded (:outcome (discourse/discard-outcome owner))))
+              (is (realized? exited))
+              (is (= :interrupted (deref construct 10000 nil)))
+              (when world (is (v2/complete? world))))
             (finally (deliver resume true))))))))

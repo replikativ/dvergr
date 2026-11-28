@@ -2142,6 +2142,33 @@
       (throw (ex-info "Unpublished fork discard is unconfirmed"
                       {:fork/id (:id fork) :settlement result})))))
 
+(defn- fork-world-ancestry [room]
+  (take-while some? (iterate systems/parent-world (:ctx room))))
+
+(defn- assert-no-ancestor-discard! [room]
+  ;; Our construction lease is already visible. Either the claim's drain
+  ;; sees it, or this check sees the claim before any resource is acquired.
+  (doseq [world (fork-world-ancestry room)
+          :let [owner (locking world-owners (.get world-owners world))
+                f (some-> owner rreg/lookup fork-handle)]
+          :when f]
+    (let [{:keys [operation status]} (vygg/status f)]
+      (when (and (= :discard operation) (#{:settling :discarded :incomplete} status))
+        (throw (ex-info "Ancestor discard holds fork construction"
+                        {:type ::ancestor-discard :room-id (:id room)
+                         :ancestor-id owner}))))))
+
+(defn- journal-room-fork! [descriptor]
+  ;; :claimed is after the layer checks authority and before its first
+  ;; descendant discard. Throwing here returns the claim for a later retry.
+  (when (and (= :claimed (:event descriptor)) (= :discard (:operation descriptor)))
+    (when-let [owner (rreg/lookup (get-in descriptor [:meta :room-id]))]
+      (when (= (:fork/id descriptor) (:id (fork-handle owner)))
+        (doseq [room (rreg/list-rooms)
+                :when (some #(identical? % (:ctx owner)) (fork-world-ancestry room))]
+          (preparation/drain-fork-constructions! room)))))
+  (forks/journal! descriptor))
+
 (defn- construct-ctx-fork!
   "A `:ctx` fork of `room` (spec F1, note §3.1):
    1. admission under the parent's lock, released before the child's
@@ -2190,7 +2217,7 @@
           (let [fork (systems/fork! (:ctx room)
                                     (cond-> {:meta {:room-id new-id :parent-id (:id room)
                                                     :origin-slug (or (:origin-slug @(:meta room)) (:slug room))}
-                                             :journal forks/journal!
+                                             :journal journal-room-fork!
                                              :on-discard (fn [payload]
                                                            (when-let [r @child] (fork-discarded! r @published? payload)))
                                              :init-state (rctx/birth-init token birth)}
@@ -2263,6 +2290,7 @@
   (preparation/with-fork-construction!
    room
    (fn [lease]
+     (assert-no-ancestor-discard! room)
      (let [token (random-uuid)
            acquisition {:parent room :child (volatile! nil) :owner (volatile! nil)
                         :published? (volatile! false) :state (atom {:done #{}})

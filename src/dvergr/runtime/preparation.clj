@@ -246,6 +246,9 @@
            (catch Throwable _ nil)))
     (open-leases room)))
 
+(defn drain-fork-constructions! [room]
+  (drain! room (filterv :fork-construction? (open-leases room))))
+
 (defn drain-room! [room]
   (drain! room (locking (:meta room)
                  (vec (vals (get @(:meta room) leases-key))))))
