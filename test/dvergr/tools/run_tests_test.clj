@@ -18,29 +18,29 @@
             [clojure.string :as str]
             [dvergr.sandbox :as sandbox]
             [dvergr.tools :as tools]
-            [org.replikativ.spindel.engine.core :as rtc]
-            [org.replikativ.spindel.engine.context :as ctx]))
+            [org.replikativ.spindel.v2.core :as v2]
+            [dvergr.runtime.ctx :as ctx]))
 
 (defn- run-tests-tool []
   (first (filter #(= "run_tests" (:name %)) (vals @@#'tools/registry))))
 
 (defn- with-sandbox [f]
-  (let [ec      (ctx/create-execution-context)
-        sci-ctx (sandbox/fork-for-session ec)]
+  (let [ec (ctx/world)]
     (try
-      (sandbox/setup-agent-namespaces! sci-ctx ec)
-      (f sci-ctx ec)
-      (finally (ctx/stop-context! ec)))))
+      (let [sci-ctx (sandbox/fork-for-session ec)]
+        (sandbox/setup-agent-namespaces! sci-ctx ec)
+        (f sci-ctx ec))
+      (finally (v2/release-world! ec)))))
 
 (defn- define! [sci-ctx ec code]
-  (binding [rtc/*execution-context* ec]
+  (binding [v2/*world* ec]
     (let [r (sandbox/eval-code sci-ctx code)]
       (when-not (:success r)
         (throw (ex-info (str "setup eval failed: " (get-in r [:error :message])) {})))
       r)))
 
 (defn- invoke [sci-ctx ec args]
-  (binding [rtc/*execution-context* ec]
+  (binding [v2/*world* ec]
     ((:execute (run-tests-tool)) args {:sci-ctx sci-ctx})))
 
 (deftest runs-the-sessions-own-passing-tests

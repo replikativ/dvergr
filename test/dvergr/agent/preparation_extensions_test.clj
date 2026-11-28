@@ -63,6 +63,26 @@
             (f room participant resources fail?))
           (finally (d/close-room! room)))))))
 
+(deftest failed-cleanup-transfer-keeps-lexical-constructor-ownership
+  (with-fixture
+    (fn [room _ _ _]
+      (let [world (:ctx room)
+            conn (run-traces/ensure-connection! room)
+            release! chat-context/release-sci-in!]
+        (doseq [transfer [(fn [_] (throw (ex-info "transfer failed" {})))
+                          (constantly nil)]]
+          (let [releases (atom 0)
+                before (interpreters/in-world world)]
+            (with-redefs [chat-context/release-sci-in!
+                          (fn [chat execution-world]
+                            (swap! releases inc)
+                            (release! chat execution-world))]
+              (is (thrown? clojure.lang.ExceptionInfo
+                           (turn/new-working-ctx {:execution-ctx world :db-conn conn
+                                                  :own-cleanup! transfer})))
+              (is (= 1 @releases))
+              (is (= before (interpreters/in-world world))))))))))
+
 (deftest expansion-retains-user-state-and-releases-original-and-added-envs
   (with-fixture
     (fn [room participant resources _]

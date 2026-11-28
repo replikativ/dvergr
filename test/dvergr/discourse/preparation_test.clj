@@ -3,7 +3,6 @@
             [dvergr.agent.room-context :as room-context]
             [dvergr.agent.run :as run]
             [dvergr.agent.program :as program]
-            [dvergr.agent.turn :as turn]
             [dvergr.chat.context :as chat-context]
             [dvergr.discourse :as d]
             [dvergr.discourse.llm :as llm]
@@ -132,25 +131,6 @@
         (.countDown gate)
         (remove-watch (:meta room) ::closing)
         (d/close-room! room)))))
-
-(deftest failed-cleanup-transfer-keeps-lexical-constructor-ownership
-  (doseq [transfer [(fn [_] (throw (ex-info "transfer failed" {})))
-                    (constantly nil)]]
-    (let [room (d/make-room {:id (keyword (str "transfer-" (random-uuid)))})
-          releases (atom 0)
-          release! chat-context/release-sci-in!]
-      (try
-        (with-redefs [chat-context/release-sci-in!
-                      (fn [ctx execution-ctx]
-                        (swap! releases inc)
-                        (release! ctx execution-ctx))]
-          (is (thrown? clojure.lang.ExceptionInfo
-                       (turn/new-working-ctx {:execution-ctx (:ctx room)
-                                              :own-cleanup! transfer})))
-          (is (= 1 @releases))
-          (is (empty? (binding [ec/*execution-context* (:ctx room)]
-                        (component/registered)))))
-        (finally (d/close-room! room))))))
 
 (deftest failed-preparation-cleanup-cannot-advance-to-model-execution
   (let [room (d/make-room {:id :preparation-cleanup-failure})
