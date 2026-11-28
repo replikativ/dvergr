@@ -16,6 +16,7 @@
             [org.replikativ.spindel.v2.core :as v2]
             [dvergr.substrate.systems :as systems]
             [yggdrasil.adapters.geschichte :as gy]
+            [yggdrasil.protocols :as yp]
             [dvergr.rooms.files :as files])
   (:import [java.nio CharBuffer]
            [java.nio.charset CharacterCodingException CodingErrorAction StandardCharsets]))
@@ -200,9 +201,8 @@
 (defn ensure-workspace!
   "`room`'s workspace: the one it has (a daemon room's forked repository), or
    a fresh in-memory one registered in its context when its store has none
-   (an experiment store). The in-memory repository is not deleted afterwards:
-   the evaluator's capture reads it after the Run's cleanups, so a cleanup
-   cannot release it; it is the size of the fixtures."
+   (an experiment store). Fork settlement disposes of a discarded workspace
+   after the evaluator has captured its files."
   [room]
   (or (gs/current-workspace (:ctx room))
       (do (open-memory-workspace! room)
@@ -214,8 +214,22 @@
   [room]
   (let [cfg (assoc gs/repository-options :store {:backend :memory :id (random-uuid)})]
     (d/create-database cfg)
-    (let [conn (d/connect cfg)]
-      (repo/init! conn {:name "attempt workspace"})
-      (systems/register! (:ctx room) (gy/create conn {:system-name (str "room-repo-attempt-" (random-uuid))})
-                         :repo)
-      conn)))
+    (try
+      (let [conn (d/connect cfg)]
+        (try
+          (repo/init! conn {:name "attempt workspace"})
+          (let [system (gy/create conn {:system-name (str "room-repo-attempt-" (random-uuid))})
+                cleanup (fn [{:keys [handle]}]
+                          ;; The policy follows the repository on adoption. A
+                          ;; descendant using it owns only its overlay.
+                          (if (identical? handle system)
+                            (do (d/release conn) (d/delete-database cfg))
+                            (yp/discard! handle)))]
+            (systems/register! (:ctx room) system :repo {:policy {:cleanup cleanup}})
+            conn)
+          (catch Throwable error
+            (d/release conn)
+            (throw error))))
+      (catch Throwable error
+        (d/delete-database cfg)
+        (throw error)))))
