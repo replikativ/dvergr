@@ -58,7 +58,6 @@
             [org.replikativ.spindel.engine.context :as ctx]
             [org.replikativ.spindel.v2.core :as v2]
             [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.yggdrasil :as ygg]
             [clojure.string :as str]
             [dvergr.rooms :as rooms]
             [dvergr.tools :as tools]))
@@ -150,7 +149,7 @@
    but not consumed); `post-user!` routes a user turn the same way Enter does;
    `switch-room!` re-focuses the (forked) room; `sci-eval` is the local REPL."
   [daemon signals]
-  (let [ec*      @tui-ctx-ref
+  (let [ec*      (:tui-ctx signals)
         room-id  @(:current-room signals)
         room     (when room-id (rreg/lookup room-id))
         ;; The room's agent (room-target) — addressing derives from the room,
@@ -1169,7 +1168,7 @@
         ;; so it can be merged or discarded later.
         (= key "f")
         (when-let [room (selected-room daemon (tree-c/selected-node @(:tree signals)))]
-          (binding [ec/*execution-context* @tui-ctx-ref]
+          (binding [ec/*execution-context* (:tui-ctx signals)]
             (forks/fork! room))
           (reset! room-stats-cache {}))
 
@@ -1187,7 +1186,7 @@
               (do
                 (reset! (:fork-confirm signals) {:msg (str "⟳ merging " (:slug room) "…")})
                 (future
-                  (binding [ec/*execution-context* @tui-ctx-ref]
+                  (binding [ec/*execution-context* (:tui-ctx signals)]
                     (let [res (try (forks/reconcile-merge! room)
                                    (catch Throwable t {:ok? false :error (.getMessage t)}))
                           msg (cond
@@ -1215,7 +1214,7 @@
         (let [sel (tree-c/selected-node @(:tree signals))]
           (when (and sel (or (= :room (:kind sel)) (= :fork (:kind sel))))
             (let [room (or (:room sel) (:fork sel))]
-              (binding [ec/*execution-context* @tui-ctx-ref]
+              (binding [ec/*execution-context* (:tui-ctx signals)]
                 (rooms/archive-room! room))
               (reset! room-stats-cache {}))))
 
@@ -1254,11 +1253,7 @@
         (= key "enter")
         (let [slug (str/trim (ti/value @(:input signals)))]
           (when (seq slug)
-            (binding [ec/*execution-context* @tui-ctx-ref]
-              (when-let [dh-sys (ygg/system "dvergr-chat-db")]
-                (rooms/create-room!
-                 (:conn dh-sys)
-                 {:title slug :slug slug :type :internal}))))
+            (rooms/create-room! {:title slug :slug slug :type :internal}))
           (reset! (:input signals) (ti/text-input-state :prompt "" :placeholder ""))
           (reset! (:view-mode signals) :tree))
 
@@ -1311,7 +1306,7 @@
           ;; editing a field — pickers (model/provider) vs free-text
           editing?
           (let [{:keys [k]} (nth agent-cfg-fields idx)
-                a    (binding [ec/*execution-context* @tui-ctx-ref] (ops/get-agent id))
+                a    (binding [ec/*execution-context* (:tui-ctx signals)] (ops/get-agent id))
                 opts (field-options a k)]
             (if opts
               ;; picker keys
@@ -1322,7 +1317,7 @@
                   (or (= key "k") (= key :up))   (reset! (:config-pick-idx signals) (max 0 (dec p)))
                   (= key "enter")
                   (let [v (:value (nth opts (max 0 (min (dec n) p))))]
-                    (binding [ec/*execution-context* @tui-ctx-ref]
+                    (binding [ec/*execution-context* (:tui-ctx signals)]
                       (ops/update-agent! id {k v}))
                     (reset! (:config-editing? signals) false))
                   :else nil))
@@ -1330,7 +1325,7 @@
               (cond
                 (= key "escape") (reset! (:config-editing? signals) false)
                 (= key "enter")
-                (do (binding [ec/*execution-context* @tui-ctx-ref]
+                (do (binding [ec/*execution-context* (:tui-ctx signals)]
                       (ops/update-agent! id {k (parse-cfg-field k (ti/value @(:input signals)))}))
                     (reset! (:config-editing? signals) false))
                 :else (swap! (:input signals) #(ti/handle-key % event)))))
@@ -1344,7 +1339,7 @@
             (or (= key "j") (= key :down)) (reset! (:config-field-idx signals) (mod (inc idx) nf))
             (or (= key "k") (= key :up))   (reset! (:config-field-idx signals) (mod (dec idx) nf))
             (or (= key "e") (= key "enter"))
-            (let [a   (binding [ec/*execution-context* @tui-ctx-ref] (ops/get-agent id))
+            (let [a   (binding [ec/*execution-context* (:tui-ctx signals)] (ops/get-agent id))
                   {:keys [k]} (nth agent-cfg-fields idx)
                   opts (field-options a k)]
               (if opts
@@ -1376,7 +1371,7 @@
             ;; A turn is in flight → Esc cancels it (stay in the room). The
             ;; turn loop bails at the next boundary + the in-flight SSE aborts;
             ;; the agent posts "[cancelled by user]" which the watcher renders.
-            (binding [ec/*execution-context* @tui-ctx-ref]
+            (binding [ec/*execution-context* (:tui-ctx signals)]
               (daemon/cancel-room-turn! daemon room-id))
             ;; Idle → Esc leaves the room (the mirror clears :room-messages
             ;; when :current-room becomes nil).
@@ -1428,7 +1423,7 @@
                         text  (when bytes (stt/transcribe {:bytes bytes :mime "audio/wav"}))]
                     (cond
                       (and text room)
-                      (do (binding [ec/*execution-context* @tui-ctx-ref]
+                      (do (binding [ec/*execution-context* (:tui-ctx signals)]
                             (room-post! signals room (str "🎤 " text)))
                           (reset! rsig nil))
                       ;; Empty capture (bad mic / device) vs captured-but-silent
@@ -1444,7 +1439,7 @@
         (= key "enter")
         (let [text (str/trim (ti/value @(:input signals)))]
           (when (seq text)
-            (binding [ec/*execution-context* @tui-ctx-ref]
+            (binding [ec/*execution-context* (:tui-ctx signals)]
               (cond
                 ;; Slash command — dispatch through the unified registry. If it
                 ;; handles the input, we don't post it as a normal message.
@@ -1483,16 +1478,16 @@
           (swap! (:proc-idx signals) #(max 0 (dec %)))
 
           (and focused (= key "a"))
-          (binding [ec/*execution-context* @tui-ctx-ref]
+          (binding [ec/*execution-context* (:tui-ctx signals)]
             (proc/directive! cctx (:id focused)
                              {:type :abort :reason "user aborted via TUI"}))
 
           (and focused (= key "c"))
-          (binding [ec/*execution-context* @tui-ctx-ref]
+          (binding [ec/*execution-context* (:tui-ctx signals)]
             (proc/directive! cctx (:id focused) {:type :continue}))
 
           (and focused (= key "e"))
-          (binding [ec/*execution-context* @tui-ctx-ref]
+          (binding [ec/*execution-context* (:tui-ctx signals)]
             (proc/directive! cctx (:id focused)
                              {:type :extend-budget :dollars 0.10}))))
 
@@ -1563,14 +1558,9 @@
   ;; Clear the optimistic spinner when the addressed agent's TURN ENDS — drive
   ;; it off the turn lifecycle, not reply-arrival, so a silent ([SKIP]) turn
   ;; (which posts no message) still clears it instead of spinning forever.
-  (turn/watch-room-turns! ::spinner
-                          (fn [rid running?]
-                            (when (and (not running?)
-                                       (= rid (some-> (:current-room signals) deref))
-                                       (:status signals))
-                              (binding [ec/*execution-context* ctx]
-                                (reset! (:status signals) :idle)))))
-  (let [unobserve (atom nil)
+  (let [watch-key (random-uuid)
+        unobserve (atom nil)
+        stopped? (atom false)
         show! (fn [msgs]
                 (binding [ec/*execution-context* ctx]
                   (reset! (:room-messages signals) msgs)
@@ -1579,12 +1569,22 @@
                       (when (and (not= :local (:from m)) (not= :tool (:role m)))
                         (reset! (:status signals) :idle))))))
         retarget! (fn [rid]
-                    (when-let [u @unobserve] (u) (reset! unobserve nil))
-                    (if-let [room (when rid (rreg/lookup rid))]
-                      (reset! unobserve
-                              (v2/observe! (rmsg/messages-signal room)
-                                           (fn [msgs err?] (when-not err? (show! (vec msgs))))))
-                      (show! [])))]
+                    (locking unobserve
+                      (when-not @stopped?
+                        (when-let [u @unobserve] (u) (reset! unobserve nil))
+                        (if-let [room (when rid (rreg/lookup rid))]
+                          (reset! unobserve
+                                  (v2/observe! (rmsg/messages-signal room)
+                                               (fn [msgs err?]
+                                                 (when-not err? (show! (vec msgs))))))
+                          (show! [])))))]
+    (turn/watch-room-turns!
+     watch-key
+     (fn [rid running?]
+       (binding [ec/*execution-context* ctx]
+         (when (and (not running?) (:status signals)
+                    (= rid @(:current-room signals)))
+           (reset! (:status signals) :idle)))))
     (binding [ec/*execution-context* ctx]
       (let [s (spin
                (let [rid (iv/get-new (track (:current-room signals)))]
@@ -1594,7 +1594,11 @@
            (fn [err]
              (binding [*out* *err*]
                (println "room-mirror error:" err))))))
-    unobserve))
+    (fn []
+      (turn/unwatch-room-turns! watch-key)
+      (locking unobserve
+        (reset! stopped? true)
+        (when-let [u @unobserve] (u) (reset! unobserve nil))))))
 
 (defn run
   "Start the TUI dashboard. Returns the controller and blocks until the
@@ -1657,9 +1661,11 @@
           ;; with the web dashboard.
           tree-unobserve (start-tree-adapter! controller)]
       ;; Block until the user quits.
-      ((:await-quit controller))
-      (when tree-unobserve (tree-unobserve))
-      (some-> @room-unobserve (apply [])))
-    (ctx/close-context! ctx)
-    (reset! tui-ctx-ref nil)
+      (try
+        ((:await-quit controller))
+        (finally
+          (room-unobserve)
+          (when tree-unobserve (tree-unobserve))
+          (ctx/close-context! ctx)
+          (reset! tui-ctx-ref nil))))
     controller))
