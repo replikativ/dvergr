@@ -43,15 +43,17 @@
         cleaning (promise)
         gate (CountDownLatch. 1)
         discarded (promise)
-        discard! d/discard]
+        discard! d/discard-outcome]
     (try
-      (with-redefs [d/discard (fn [fork]
-                                (deliver cleaning fork)
-                                (try
-                                  (loop []
-                                    (when-not (try (.await gate) true (catch InterruptedException _ false))
-                                      (recur)))
-                                  (finally (discard! fork) (deliver discarded true))))]
+      (with-redefs [d/discard-outcome
+                    (fn [fork]
+                      (deliver cleaning fork)
+                      (loop []
+                        (when-not (try (.await gate) true (catch InterruptedException _ false))
+                          (recur)))
+                      (let [outcome (discard! fork)]
+                        (deliver discarded (= :discarded (:outcome outcome)))
+                        outcome))]
         (binding [v2/*world* (:ctx room)]
           (let [work (d/imagine-conversation
                       room (fn [fork]
@@ -68,6 +70,24 @@
               (is (true? (deref discarded 10000 false)))
               (is (nil? (registry/lookup (:id fork))))))))
       (finally (.countDown gate) (d/close-room! room)))))
+
+(deftest an-unacknowledged-discard-cannot-return-a-successful-simulation
+  (let [room (d/room :unconfirmed-simulation (ctx/world))
+        child (promise)
+        held {:outcome :lost :settlement {:op :merged} :in-progress? true}]
+    (try
+      (with-redefs [d/discard-outcome (constantly held)]
+        (binding [v2/*world* (:ctx room)]
+          (let [work (d/imagine-conversation
+                      room (fn [fork] (deliver child fork) (v2/task :complete)))
+                error (try (v2/value work 10000 ::timeout) nil
+                           (catch clojure.lang.ExceptionInfo e (ex-data e)))]
+            (is (= ::d/speculative-discard-unconfirmed (:type error)))
+            (is (= held (:settlement error)))
+            (is (identical? (deref child 0 nil) (registry/lookup (:room-id error)))))))
+      (when-let [fork (deref child 0 nil)]
+        (is (= {:outcome :discarded} (d/discard-outcome fork))))
+      (finally (d/close-room! room)))))
 
 (deftest failed-speculative-cleanup-keeps-its-room-and-retries-only-failed-entries
   (let [room (d/room :failed-imagination (ctx/world))

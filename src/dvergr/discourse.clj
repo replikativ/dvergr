@@ -369,32 +369,19 @@
                    :relay-tag {:dvergr/origin room-id
                                :dvergr/scope  scope})))))
 
-(defn make-room
-  "Create a Room from an opts map. The unified Room constructor.
+;; The registry of rooms is keyed by id. World ownership must also cover
+;; construction, before a room is published, and outlive raw unregistration.
+;; World arrays compare by identity; the ids held here never retain a world.
+(defonce ^:private ^java.util.WeakHashMap world-owners (java.util.WeakHashMap.))
 
-   Opts:
-     :id        — keyword identity (required)
-     :slug      — string slug (default: (name id))
-     :title     — display title (default: slug)
-     :parent-id — parent room id keyword (default: nil)
-     :ctx       — the room's world (required): a v2 world from
-                  `dvergr.runtime.ctx/world`, or a fork of one
-     :store     — optional PRoomStore for durability. When provided,
-                  every Message posted on the room's bus is appended
-                  to the store inside `post!`; consumers reading via
-                  `room/messages` get the persisted log instead of
-                  the in-memory bus log.
-     :meta      — arbitrary metadata map (telegram-chat-id, room
-                  type, etc.). Stored on the Room and persisted to
-                  the store on creation."
-  [{:keys [id slug title parent-id ctx store meta]}]
-  (assert id ":id is required")
-  (assert ctx ":ctx (the room's world) is required")
-  ;; the ledger's cold-start recovery, once per ledger per process, before
-  ;; anything of the Room starts or admits work: a failure throws, and the
-  ;; Room is not built (the next attempt recovers again)
-  (when store
-    (recovery/ensure-ledger-recovered! {:id id :store store}))
+(defn- claim-room-world! [world room-id]
+  (locking world-owners
+    (when-let [owner (.get world-owners world)]
+      (throw (ex-info "A Room already owns this world"
+                      {:type ::world-already-owned :owner owner :room-id room-id})))
+    (.put world-owners world room-id)))
+
+(defn- build-room! [{:keys [id slug title parent-id ctx store meta]} owner]
   (let [slug  (or slug (name id))
         title (or title slug)
         ;; Durability-first (durable-cursor bus): the bus persists each
@@ -426,7 +413,6 @@
                                                    [[] statuses] msgs)))))
         ;; the room's runtime (F9): fork-local, so a fork of this world never
         ;; runs it; the bus's relay is its first task
-        owner (room-scope/start! ctx)
         b     (bus-with-peer-relay ctx id :room owner
                                    (when durable-append!
                                      {:durable-append! durable-append!
@@ -442,6 +428,44 @@
     ;; Auto-register so every Room is discoverable via the registry.
     (rreg/register! room)
     room))
+
+(defn make-room
+  "Create a Room from an opts map. The unified Room constructor.
+
+   Opts:
+     :id        — keyword identity (required)
+     :slug      — string slug (default: (name id))
+     :title     — display title (default: slug)
+     :parent-id — parent room id keyword (default: nil)
+     :ctx       — the room's world (required): a v2 world from
+                  `dvergr.runtime.ctx/world`, or a fork of one. Exactly one
+                  Room owns it. Use a :none fork for a child sharing its world.
+     :store     — optional PRoomStore for durability. When provided,
+                  every Message posted on the room's bus is appended
+                  to the store inside `post!`; consumers reading via
+                  `room/messages` get the persisted log instead of
+                  the in-memory bus log.
+     :meta      — arbitrary metadata map (telegram-chat-id, room
+                  type, etc.). Stored on the Room and persisted to
+                  the store on creation."
+  [{:keys [id ctx store] :as opts}]
+  (assert id ":id is required")
+  (assert ctx ":ctx (the room's world) is required")
+  (let [owner (volatile! nil)]
+    (claim-room-world! ctx id)
+    (try
+      (when store
+        (recovery/ensure-ledger-recovered! {:id id :store store}))
+      (vreset! owner (room-scope/start! ctx))
+      (build-room! opts @owner)
+      (catch Throwable error
+        (try
+          (when-let [task (:task @owner)]
+            (v2/cancel-task! task)
+            (v2/await-joined task))
+          (locking world-owners (.remove world-owners ctx))
+          (catch Throwable cleanup-error (.addSuppressed error cleanup-error)))
+        (throw error)))))
 
 (defn room
   "Backwards-compatible Room constructor. Prefer `make-room` for new
@@ -1319,7 +1343,7 @@
     (world-owner? room) (do (systems/retain-world-state! (:ctx room))
                             ;; and its message log (a store-less room's history)
                             (try (bus/log (:bus room)) (catch Throwable _ nil))
-                            (v2/release-world! (:ctx room))))
+                            (interpreters/release-room-world! (:ctx room))))
   nil)
 
 (defn- open-obligations
@@ -1466,10 +1490,13 @@
                      ;; stays registered and addressable (review, merge,
                      ;; discard); its settlement unregisters it
                      (unsettled-fork? room)
-                     (mark-closed! room)
+                     (do (interpreters/finish-room-cleanup! room)
+                         (mark-closed! room))
 
                      :else
-                     (do (try (unregister!)
+                     (do (when (world-owner? room)
+                           (interpreters/finish-room-cleanup! room))
+                         (try (unregister!)
                               (finally
                                 (when (removal-committed?)
                                   (swap! (:meta room) update fork-transfer-state-key assoc
@@ -2005,7 +2032,9 @@
       (begin-room-quiescence! fork operation))
     (let [admitted (get-in @(:meta fork) [fork-transfer-state-key :admitted-run-ids])]
       (cancel-room! fork admitted)
-      (join-room! fork admitted deadline))))
+      (if-let [open (join-room! fork admitted deadline)]
+        open
+        (do (interpreters/finish-room-cleanup! fork) nil)))))
 
 (defn- fork-new-entries
   "What a fork's bus logged after the fork point (host data, read before
@@ -2139,6 +2168,7 @@
             ;; the fork's messages persist under the conversation of the fork
             ;; chain's root, on the messages store branched in the child
             fork-store (some-> (srooms/msgs-conn-for-slug child origin-slug) store-dh/make)
+            _ (claim-room-world! child new-id)
             owner (room-scope/start! child)
             child-bus (bus-with-peer-relay child new-id :fork owner
                                            (cond-> {:history parent-log}
@@ -2922,7 +2952,12 @@
    (host/blocking
     (let [fork (fork-room room)]
       (try (binding [v2/*world* (:ctx fork)] (f fork))
-           (finally (discard fork)))))))
+           (finally
+             (let [result (discard-outcome fork)]
+               (when-not (= :discarded (:outcome result))
+                 (throw (ex-info "Speculative fork discard was not acknowledged"
+                                 {:type ::speculative-discard-unconfirmed
+                                  :room-id (:id fork) :settlement result}))))))))))
 
 (defn simulate-reply
   "Fork the room, ask `other-id` a hypothetical message, capture their reply,
@@ -2931,7 +2966,9 @@
 
    Cheap: O(1) fork + one LLM call. Composes with every other combinator —
    e.g. inside an iterative-refinement step a participant can simulate the
-   critic's response before committing."
+   critic's response before committing. Callers can share the computation.
+   A failed discard keeps the child registered for explicit retry. Use an
+   experiment to record a durable evaluation."
   [room other-id hypothetical-msg]
   (speculative-extent
    room
@@ -2942,8 +2979,9 @@
 
 (defn imagine-conversation
   "Fork, run a workflow function (Room → v2 handle) in the fork, capture the
-   imagined log, discard. Returns a computation of
-     {:outcome any :imagined-log [Message]}."
+   imagined log, discard. Returns a shared computation of
+   {:outcome any :imagined-log [Message]}. A failed discard keeps the child
+   registered for explicit retry."
   [room workflow-fn]
   (speculative-extent
    room

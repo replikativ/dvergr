@@ -788,6 +788,7 @@
 ;; transaction prevents stale scheduler/MCP callers from recreating a component
 ;; after a post-unregister key snapshot.
 (rreg/add-pre-unregister-hook! ::close-room-contexts close-room-contexts!)
+(interpreters/set-room-cleanup! close-room-contexts!)
 
 ;; A world's completion signals this owner (port step 6d slice 1): the
 ;; working contexts realized in that world clean their extensions and

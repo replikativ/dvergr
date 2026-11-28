@@ -354,6 +354,35 @@
         (deliver allow-release true)
         (d/close-room! room)))))
 
+(deftest room-close-retains-the-failed-native-callback-and-its-interpreter
+  (doseq [isolation [:root :none :ctx]]
+    (with-fixture
+      (fn [parent _ _ _]
+        (let [room (if (= :root isolation) parent
+                       (d/fork-room parent {:isolation isolation :clone-participants? false}))
+              calls (atom 0)]
+          (try
+            (extensions/register! :test/close-retry
+                                  {:version 1 :install (fn [_ _])
+                                   :release (fn [_]
+                                              (when (= 1 (swap! calls inc))
+                                                (throw (ex-info "native release failed" {}))))})
+            (let [cctx (room-context/ensure-ctx! room :agent {:sandbox #{:test/close-retry}})
+                  key (:sci-component cctx)
+                  world (:ctx room)
+                  heap (interpreters/own key world)]
+              (is (some? heap))
+              (is (thrown? clojure.lang.ExceptionInfo (d/close-room! room)))
+              (is (= 1 @calls))
+              (is (identical? heap (interpreters/own key world)))
+              (is (false? (d/room-closed? room)))
+              (is (nil? (d/close-room! room)))
+              (is (= 2 @calls))
+              (is (nil? (interpreters/own key world))))
+            (finally
+              (d/close-room! room)
+              (when (= :ctx isolation) (d/discard room)))))))))
+
 (deftest storeless-participants-have-private-room-owned-chat-connections
   (with-fixture
     (fn [room participant _ _]

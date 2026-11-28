@@ -148,6 +148,26 @@
   [f]
   (reset! cleanup-owner f))
 
+(defonce ^:private room-worlds-closing
+  (java.util.Collections/synchronizedMap (java.util.WeakHashMap.)))
+
+(defonce ^:private room-cleanup (atom nil))
+
+(defn set-room-cleanup! [f]
+  (reset! room-cleanup f))
+
+(defn release-room-world! [w]
+  ;; Claim before release can schedule the standalone world's cleanup.
+  ;; A queued callback may run even after the Room's entire close finished.
+  (.put ^java.util.Map room-worlds-closing w true)
+  (v2/release-world! w))
+
+(defn finish-room-cleanup! [room]
+  ;; Called after physical join. Keep the heaps if native cleanup fails;
+  ;; the registered Room holds the receipt for the next explicit close.
+  (when-let [f @room-cleanup] (f room))
+  (release-world-entries! (:ctx room)))
+
 (defn- watch-world!
   "Subscribe `w`'s completion once: it signals the cleanup owner off-gate.
    The slot is claimed before the subscription: a world already complete
@@ -163,7 +183,8 @@
                        (v2/on-complete
                         w (fn []
                             (host/settle!
-                             #(try (@cleanup-owner w)
+                             #(try (when-not (.containsKey ^java.util.Map room-worlds-closing w)
+                                     (@cleanup-owner w))
                                    (catch Throwable t
                                      (tel/log! {:level :warn :id ::world-cleanup-failed
                                                 :data {:error (ex-message t)}}

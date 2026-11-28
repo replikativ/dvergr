@@ -2,7 +2,6 @@
   (:require [clojure.test :refer [deftest is]]
             [dvergr.agent.room-context :as room-context]
             [dvergr.agent.run :as run]
-            [dvergr.agent.program :as program]
             [dvergr.chat.context :as chat-context]
             [dvergr.discourse :as d]
             [dvergr.discourse.llm :as llm]
@@ -11,11 +10,9 @@
             [dvergr.room.store.memory :as memory]
             [dvergr.room.registry :as registry]
             [dvergr.substrate.load :as load]
-            [org.replikativ.spindel.core :as sp]
-            [org.replikativ.spindel.engine.component :as component]
-            [org.replikativ.spindel.engine.context :as context]
-            [org.replikativ.spindel.spin.core :as spin-core]
-            [org.replikativ.spindel.engine.core :as ec])
+            [dvergr.runtime.ctx :as ctx]
+            [dvergr.sandbox.interpreters :as interpreters]
+            [org.replikativ.spindel.v2.core :as v2])
   (:import [java.util.concurrent CountDownLatch]))
 
 (defn- wait-for-release! [^CountDownLatch gate]
@@ -26,14 +23,12 @@
                    (catch InterruptedException _ false))
       (recur))))
 
-(defn- ask! [room actor text]
-  (let [result (promise)]
-    (binding [ec/*execution-context* (:ctx room)]
-      (sp/spawn! (sp/spin (deliver result (sp/await (d/ask room actor {:content text}))))))
-    result))
+(defn- ask! [room actor text timeout-ms]
+  (binding [v2/*world* (:ctx room)]
+    (v2/value (d/ask room actor {:content text}) timeout-ms ::timeout)))
 
 (deftest namespace-preparation-does-not-own-the-engine-drain
-  (let [room (d/make-room {:id :preparation-progress :store (memory/make)})
+  (let [room (d/make-room {:id :preparation-progress :ctx (ctx/world) :store (memory/make)})
         entered (promise)
         gate (CountDownLatch. 1)
         require! load/require!
@@ -42,7 +37,7 @@
       (with-redefs [load/require!
                     (fn [symbol]
                       (when (= 'dvergr.intake.bash symbol)
-                        (deliver entered {:ctx ec/*execution-context* :spin ec/*spin-id*})
+                        (deliver entered {:ctx v2/*world* :run (v2/active-run)})
                         (wait-for-release! gate))
                       (require! symbol))]
         (d/join room (d/echo :sibling (:ctx room)))
@@ -58,8 +53,8 @@
         (let [worker (deref entered 30000 ::timeout)]
           (is (not= ::timeout worker))
           (is (identical? (:ctx room) (:ctx worker)))
-          (is (nil? (:spin worker)) "native setup never inherits the engine spin identity")
-          (is (not= ::timeout (deref (ask! room :sibling "progress") 3000 ::timeout))
+          (is (nil? (:run worker)) "native setup never inherits the engine spin identity")
+          (is (not= ::timeout (ask! room :sibling "progress" 3000))
               "same-room routing and a sibling reactive handler progress while the loader is blocked")
           (is (zero? @calls))
           (is (= ::preparation/not-quiescent
@@ -67,34 +62,35 @@
                       (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))
               "a partially installed world is never snapshotted"))
         (.countDown gate)
-        (let [answer (deref (ask! room :agent "continue") 30000 ::timeout)]
+        (let [answer (ask! room :agent "continue" 30000)]
           (is (not= ::timeout answer))))
       (finally
         (.countDown gate)
         (d/close-room! room)))))
 
 (deftest departed-participant-retains-preparation-until-physical-cleanup
-  (let [room (d/make-room {:id :preparation-cancel :store (memory/make)})
+  (let [room (d/make-room {:id :preparation-cancel :ctx (ctx/world) :store (memory/make)})
         entered (promise)
         gate (CountDownLatch. 1)
         release-observed (promise)
-        close-started (promise)
+        loader-exited (promise)
+        left-routing (promise)
+        left (atom nil)
         require! load/require!
         release! chat-context/release-sci-in!
         model-calls (atom 0)
-        baseline (binding [ec/*execution-context* (:ctx room)]
-                   (count (component/registered)))]
+        baseline (count (interpreters/in-world (:ctx room)))]
     (try
       (with-redefs [load/require!
                     (fn [symbol]
                       (when (= 'dvergr.intake.bash symbol)
                         (deliver entered true)
-                        (wait-for-release! gate))
+                        (try (wait-for-release! gate) (finally (deliver loader-exited true))))
                       (require! symbol))
                     chat-context/release-sci-in!
                     (fn [ctx execution-ctx]
                       (deliver release-observed
-                               (set (map :kind (vals (:workers @(:state program/*worker-supervisor*))))))
+                               (realized? loader-exited))
                       (release! ctx execution-ctx))]
         (d/join room
                 (llm/llm-agent {:id :agent :tools #{}
@@ -102,85 +98,81 @@
                                 :run-turn-fn (fn [_ _] (swap! model-calls inc) :complete)}))
         (d/post! room (d/message :human :agent "prepare"))
         (is (= true (deref entered 30000 ::timeout)))
-        (d/leave room :agent)
+        (add-watch (:participants room) ::departed
+                   (fn [_ _ _ ps] (when-not (contains? ps :agent) (deliver left-routing true))))
+        (reset! left (future (d/leave room :agent)))
+        (is (true? (deref left-routing 5000 false)))
+        (is (not (realized? @left)))
         (is (nil? (get @(:participants room) :agent)))
         (is (nil? (room-context/lookup (:id room) :agent)))
         (is (not (realized? release-observed))
             "abandonment cannot release an interpreter a live loader still holds")
         (is (= (inc baseline)
-               (binding [ec/*execution-context* (:ctx room)]
-                 (count (component/registered)))))
+               (count (interpreters/in-world (:ctx room)))))
         (is (seq (get @(:meta room) preparation/leases-key))
             "leaving routing does not drop physical resource ownership")
-        (add-watch (:meta room) ::closing
-                   (fn [_ _ _ state]
-                     (when (= :tearing-down (get-in state [:dvergr/fork-transfer-state :state]))
-                       (deliver close-started true))))
-        (let [closed (future (d/close-room! room) :closed)]
-          (is (= true (deref close-started 3000 ::timeout)))
-          (is (not (realized? closed)))
-          (.countDown gate)
-          (is (= :closed (deref closed 30000 ::timeout)))
-          (is (= #{:cleanup} (deref release-observed 3000 ::timeout))
-              "SCI release runs only after the normal preparation worker acknowledged exit"))
+        (is (= :stuck (:status (d/close-room! room {:deadline-ms 100}))))
+        (is (identical? room (registry/lookup (:id room))))
+        (.countDown gate)
+        (is (nil? (deref @left 5000 ::timeout)))
+        (is (true? (deref release-observed 5000 false))
+            "SCI release follows physical exit from the loader")
+        (is (empty? (filter #(= :agent (:from %)) (d/messages room))))
+        (is (nil? (d/close-room! room)))
         (is (zero? @model-calls))
         (is (nil? (room-context/lookup (:id room) :agent)))
         (is (empty? (run/active-runs (:id room))))
-        (is (empty? (filter #(= :agent (:from %)) (d/messages room)))))
+        (is (empty? (preparation/open-leases room))))
       (finally
         (.countDown gate)
-        (remove-watch (:meta room) ::closing)
+        (remove-watch (:participants room) ::departed)
+        (when @left (deref @left 5000 nil))
         (d/close-room! room)))))
 
 (deftest failed-preparation-cleanup-cannot-advance-to-model-execution
-  (let [room (d/make-room {:id :preparation-cleanup-failure})
-        model-calls (atom 0)]
+  (let [room (d/room :preparation-cleanup-failure (ctx/world))
+        model-calls (atom 0)
+        fail? (atom true)
+        stage! room-context/stage-ctx!]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
-        (let [scope (program/preparation-scope (:ctx room))
-              worker (program/start-preparation!
-                      scope
-                      (fn []
-                        ;; Synthetic cleanup owns no external resource. Its
-                        ;; failed acknowledgement must still fail closed.
-                        (program/register-preparation-cleanup!
-                         scope #(throw (ex-info "cleanup failed" {})))
-                        :prepared))]
-          (is (= :prepared @(program/preparation-result worker)))
-          (program/complete-preparation! scope)
-          (is (= ::program/preparation-cleanup-failed
-                 (try @(sp/spin
-                        (sp/await (program/preparation-completion scope))
-                        (swap! model-calls inc))
-                      nil
+      (d/join room (llm/llm-agent {:id :agent :spec {:provider :test :model "fixture"}
+                                   :run-turn-fn (fn [_ _] (swap! model-calls inc) :complete)}))
+      (with-redefs [room-context/stage-ctx!
+                    (fn [target agent opts lease own!]
+                      (own! #(when @fail? (throw (ex-info "injected cleanup failure" {}))))
+                      (stage! target agent opts lease own!))]
+        (doseq [text ["prepare" "retry before recovery"]]
+          (is (= ::preparation/cleanup-failed
+                 (try (ask! room :agent text 30000)
                       (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))))
-          (is (zero? @model-calls))
-          (is (not (program/preparation-finished? scope)))
-          (is (not (program/preparation-admission-ready? scope)))
-          (is (= ::program/preparation-cleanup-failed
-                 (try (program/await-preparation! scope 3000) nil
+          (is (zero? @model-calls)))
+        (let [[lease :as leases] (preparation/open-leases room)]
+          (is (= 1 (count leases)))
+          (is (false? ((:finished? lease))))
+          (is (= ::preparation/cleanup-failed
+                 (try ((:join! lease) 100) nil
                       (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))))))
-      (finally (d/close-room! room)))))
+      (finally (reset! fail? false) (d/close-room! room)))))
 
 (deftest delayed-leave-never-removes-a-replacement-participant
-  (let [room (d/make-room {:id :preparation-leave-generation})
+  (let [room (d/room :preparation-leave-generation (ctx/world))
         original (d/join room (d/echo :agent (:ctx room)))
         entered (promise)
         gate (CountDownLatch. 1)
-        cleanup @#'d/cleanup-owned-spin!]
+        cancel preparation/cancel-participant!]
     (try
       (with-redefs-fn
-        {#'d/cleanup-owned-spin!
-         (fn [target spin]
-           (when (identical? spin (:process original))
+        {#'preparation/cancel-participant!
+         (fn [target participant]
+           (when (identical? (:active participant) (:active original))
              (deliver entered true)
              (.await gate))
-           (cleanup target spin))}
+           (cancel target participant))}
         (fn []
           (let [left (future (d/leave room :agent (:participant/incarnation original)))]
             (is (= true (deref entered 3000 ::timeout)))
             (let [replacement (d/join room original)]
-              (doseq [field [:active :pumps :subs :obligations :deferred-inbox]]
+              (doseq [field [:active :topics :cursor :arbitration :obligations]]
                 (is (not (identical? (field original) (field replacement)))))
               (.countDown gate)
               (is (nil? (deref left 3000 ::timeout)))
@@ -194,7 +186,7 @@
         (d/close-room! room)))))
 
 (deftest failed-close-drain-is-retained-and-exclusively-retryable
-  (let [room (d/make-room {:id :preparation-close-recovery})
+  (let [room (d/room :preparation-close-recovery (ctx/world))
         calls (atom 0)
         retry-entered (promise)
         gate (CountDownLatch. 1)
@@ -210,7 +202,7 @@
         (is (thrown? clojure.lang.ExceptionInfo (d/close-room! room)))
         (let [token (get-in @(:meta room) [:dvergr/fork-transfer-state :token])]
           (is (= :recovery-required (get-in @(:meta room) [:dvergr/fork-transfer-state :state])))
-          (is (identical? room (binding [ec/*execution-context* (:ctx room)] (registry/lookup (:id room)))))
+          (is (identical? room (registry/lookup (:id room))))
           (reset! retrying (future (d/close-room! room)))
           (is (= true (deref retry-entered 3000 ::timeout)))
           (is (= token (get-in @(:meta room) [:dvergr/fork-transfer-state :token])))
@@ -226,112 +218,97 @@
         (d/close-room! room)))))
 
 (deftest shared-root-shutdown-waits-for-pre-cache-preparation
-  (let [root (context/create-execution-context)
-        first-room (d/make-room {:id :shutdown-first :ctx root})
-        room (d/make-room {:id :shutdown-pending :ctx root})
-        participant (d/join room (d/echo :agent root))
-        scope (binding [ec/*execution-context* root] (program/preparation-scope root))
+  (let [parent (d/room :shutdown-parent (ctx/world))
+        child (d/fork-room parent {:isolation :none :clone-participants? false})
         entered (promise)
-        closing (promise)
+        interrupted (promise)
         gate (CountDownLatch. 1)
-        stopped (atom nil)]
+        model-calls (atom 0)
+        stage! room-context/stage-ctx!]
     (try
-      (preparation/admit! room participant
-                          {:cancel! #(program/cancel-preparation! scope)
-                           :join! #(program/await-preparation! scope %)
-                           :finished? #(program/preparation-finished? scope)})
-      (program/start-preparation! scope #(do (deliver entered true) (wait-for-release! gate)))
-      (is (= true (deref entered 3000 ::timeout)))
-      (is (nil? (room-context/lookup (:id room) :agent)))
-      (add-watch (:meta room) ::shutdown
-                 (fn [_ _ _ state]
-                   (when (= :tearing-down (get-in state [:dvergr/fork-transfer-state :state]))
-                     (deliver closing true))))
-      (reset! stopped (future (d/close-registered-rooms! root)))
-      (is (= true (deref closing 3000 ::timeout)))
-      (is (not (realized? @stopped)))
-      (let [alive (promise)]
-        (binding [ec/*execution-context* root]
-          (sp/spawn! (sp/spin (deliver alive :alive))))
-        (is (= :alive (deref alive 3000 ::timeout))
-            "closing one Room must not close the executor a sibling still needs"))
-      (.countDown gate)
-      (let [shutdown (deref @stopped 3000 ::timeout)]
-        (is (not= ::timeout shutdown))
-        (is (= 1 (count (:contexts shutdown))))
-        (is (identical? root (first (:contexts shutdown))))
-        (is (empty? (binding [ec/*execution-context* root] (registry/list-rooms)))))
-      (finally
+      (d/join child (llm/llm-agent {:id :agent :spec {:provider :test :model "fixture"}
+                                    :run-turn-fn (fn [_ _] (swap! model-calls inc) :complete)}))
+      (with-redefs [room-context/stage-ctx!
+                    (fn [& args]
+                      (deliver entered true)
+                      (try (.await gate)
+                           (catch InterruptedException _
+                             (deliver interrupted true)
+                             (wait-for-release! gate)))
+                      (apply stage! args))]
+        (d/post! child (d/message :human :agent "prepare"))
+        (is (true? (deref entered 30000 false)))
+        (is (nil? (room-context/lookup (:id child) :agent)))
+        (is (identical? (:ctx parent) (:ctx child)))
+        (let [result (d/close-registered-rooms! {:deadline-ms 200})]
+          (is (contains? (:stuck result) (:id parent)))
+          (is (contains? (:stuck result) (:id child)))
+          (is (true? (deref interrupted 5000 false)))
+          (is (identical? child (registry/lookup (:id child))))
+          (is (identical? parent (registry/lookup (:id parent)))))
         (.countDown gate)
-        (when @stopped (deref @stopped 3000 nil))
-        (remove-watch (:meta room) ::shutdown)
-        (d/close-room! first-room {:close-context? false})
-        (d/close-room! room {:close-context? false})
-        (context/close-context! root)))))
+        (is (empty? (:stuck (d/close-registered-rooms! {:deadline-ms 5000}))))
+        (is (empty? (registry/list-rooms)))
+        (is (v2/complete? (:ctx parent)))
+        (is (zero? @model-calls)))
+      (finally (.countDown gate) (d/close-room! child) (d/close-room! parent)))))
 
 (deftest shutdown-refuses-an-unexpected-late-room-before-releasing-contexts
-  (let [root (context/create-execution-context)
-        room (d/make-room {:id :shutdown-original :ctx root})
+  (let [room (d/room :shutdown-original (ctx/world))
         late (atom nil)
-        close d/close-room!]
+        close! d/close-room!]
     (try
       (with-redefs [d/close-room!
                     (fn [target opts]
-                      (close target opts)
-                      (when (= (:id room) (:id target))
-                        (reset! late (d/make-room {:id :shutdown-late :ctx root}))))]
-        (is (= ::d/shutdown-not-quiescent
-               (try (d/close-registered-rooms! root) nil
-                    (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))))
-      (is (identical? @late (binding [ec/*execution-context* root] (registry/lookup :shutdown-late))))
-      (is (= 1 (count (:contexts (d/close-registered-rooms! root)))))
+                      (let [result (close! target opts)]
+                        (when (and (identical? room target) (d/room-closed? room) (nil? @late))
+                          (reset! late (d/room :shutdown-late (ctx/world))))
+                        result))]
+        (let [result (d/close-registered-rooms!)]
+          (is (= [:shutdown-original] (:closed result)))
+          (is (= {:shutdown-late {:registered-during-shutdown true}} (:stuck result)))))
+      (is (identical? @late (registry/lookup :shutdown-late)))
+      (d/join @late (d/echo :agent (:ctx @late)))
+      (is (= "echo: alive" (:content (ask! @late :agent "alive" 3000))))
+      (is (= {:closed [:shutdown-late] :stuck {}} (d/close-registered-rooms!)))
       (finally
-        (when @late (d/close-room! @late {:close-context? false}))
-        (context/close-context! root)))))
+        (when @late (d/close-room! @late))
+        (d/close-room! room)))))
 
-(deftest shutdown-receipt-retains-unregistered-contexts-across-failures
-  (let [root (context/create-execution-context)
-        first-ctx (context/fork-context root :mode :frozen)
-        second-ctx (context/fork-context root :mode :frozen)
-        first-room (d/make-room {:id :shutdown-receipt-first :ctx first-ctx})
-        second-room (d/make-room {:id :shutdown-receipt-second :ctx second-ctx})
-        close-room d/close-room!
-        attempts (atom 0)]
+(deftest shutdown-retry-preserves-physical-acknowledgements
+  (let [rooms (mapv #(d/room % (ctx/world)) [:shutdown-first :shutdown-second])
+        completed (atom #{})
+        close! d/close-room!
+        first-closed (atom nil)]
     (try
+      (doseq [room rooms]
+        (v2/on-complete (:ctx room) #(swap! completed conj (:id room))))
       (with-redefs [d/close-room!
                     (fn [room opts]
-                      (if (= 2 (swap! attempts inc))
-                        (throw (ex-info "injected Room drain failure" {}))
-                        (close-room room opts)))]
-        (is (thrown? clojure.lang.ExceptionInfo (d/close-registered-rooms! root))))
-      (let [receipt (binding [ec/*execution-context* root] (registry/shutdown-context-receipt!))]
-        (is (= #{(:fork-id root) (:fork-id first-ctx) (:fork-id second-ctx)} (set (keys @receipt))))
-        (is (= 1 (count (binding [ec/*execution-context* root] (registry/list-rooms)))))
-        (let [shutdown (d/close-registered-rooms! root)
-              closed (atom [])
-              fail? (atom true)]
-          (is (identical? root (last (:contexts shutdown))))
-          (is (= 3 (count (:contexts shutdown))))
-          (with-redefs [context/close-context!
-                        (fn [execution-context]
-                          (swap! closed conj (:fork-id execution-context))
-                          (when (compare-and-set! fail? true false)
-                            (throw (ex-info "injected physical close failure" {}))))]
-            (is (thrown? clojure.lang.ExceptionInfo (d/close-shutdown-contexts! shutdown)))
-            (is (= 3 (count @receipt)) "a failed physical close acknowledges nothing")
-            (d/close-registered-rooms!)
-            (is (= (:fork-id root) (last @closed))))
-          (is (empty? @receipt))))
-      (finally
-        (d/close-room! first-room {:close-context? false})
-        (d/close-room! second-room {:close-context? false})
-        (context/close-context! first-ctx)
-        (context/close-context! second-ctx)
-        (context/close-context! root)))))
+                      (when (and @first-closed (not (identical? room @first-closed)))
+                        (throw (ex-info "injected shutdown interruption" {})))
+                      ;; Complete the first room before injecting the failure.
+                      (let [result (close! room (assoc opts :deadline-ms 5000))]
+                        (reset! first-closed room)
+                        result))]
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"shutdown interruption"
+                              (d/close-registered-rooms!))))
+      (let [closed @first-closed
+            pending (first (registry/list-rooms))]
+        (is (some? pending))
+        (is (v2/complete? (:ctx closed)))
+        (is (d/room-closed? closed))
+        (is (nil? (registry/lookup (:id closed))))
+        (d/join pending (d/echo :agent (:ctx pending)))
+        (is (= "echo: still open" (:content (ask! pending :agent "still open" 5000))))
+        (is (= {:closed [(:id pending)] :stuck {}} (d/close-registered-rooms!)))
+        (is (every? #(v2/complete? (:ctx %)) rooms))
+        (is (= (set (map :id rooms)) @completed)))
+      (finally (doseq [room rooms] (close! room))))))
 
 (deftest room-cache-cleanup-retains-failed-entries-until-explicit-close-retry
   (doseq [failed-agent [:first :second]]
-    (let [room (d/make-room {:id (keyword (str "cache-cleanup-retry-" (random-uuid)))})
+    (let [room (d/room (keyword (str "cache-cleanup-retry-" (random-uuid))) (ctx/world))
           first-ctx (room-context/ensure-ctx! room :first {:sandbox #{}})
           second-ctx (room-context/ensure-ctx! room :second {:sandbox #{}})
           failed-ctx (if (= :first failed-agent) first-ctx second-ctx)
@@ -339,24 +316,20 @@
           other-capability (:capability-id (if (= :first failed-agent) second-ctx first-ctx))
           fail? (atom true)
           released (atom [])
-          closed (atom [])
-          release! chat-context/release-sci-in!
-          close! context/close-context!]
+          complete (promise)
+          release! chat-context/release-sci-in!]
+      (v2/on-complete (:ctx room) #(deliver complete true))
       (try
         (with-redefs [chat-context/release-sci-in!
                       (fn [cctx execution-ctx]
                         (swap! released conj (:capability-id cctx))
                         (when (and @fail? (= failed-capability (:capability-id cctx)))
                           (throw (ex-info "injected cache release failure" {})))
-                        (release! cctx execution-ctx))
-                      context/close-context!
-                      (fn [execution-ctx]
-                        (swap! closed conj execution-ctx)
-                        (close! execution-ctx))]
+                        (release! cctx execution-ctx))]
           (is (thrown? clojure.lang.ExceptionInfo (d/close-room! room)))
           (is (= {failed-capability 1 other-capability 1} (frequencies @released))
               "a failed entry does not skip releasing other detached entries")
-          (is (empty? @closed) "an incomplete receipt prevents context closure")
+          (is (true? (deref complete 5000 false)) "native cleanup stays reachable after its world completes")
           (is (nil? (room-context/lookup (:id room) :first)))
           (is (nil? (room-context/lookup (:id room) :second)))
           (let [leases (vals (get @(:meta room) preparation/leases-key))
@@ -365,17 +338,13 @@
             (is (= 1 (count retained)))
             (is (identical? failed-ctx (:chat-ctx (first retained)))
                 "the exact failed owner survives after cache detachment"))
-          (is (identical? room (binding [ec/*execution-context* (:ctx room)]
-                                 (registry/lookup (:id room)))))
-          (let [alive (promise)]
-            (binding [ec/*execution-context* (:ctx room)]
-              (sp/spawn! (sp/spin (deliver alive :alive))))
-            (is (= :alive (deref alive 3000 ::timeout))))
+          (is (identical? room (registry/lookup (:id room))))
+          (is (false? (d/room-closed? room)))
           (reset! fail? false)
           (d/close-room! room)
           (is (= {failed-capability 2 other-capability 1} (frequencies @released))
               "only failed owners are retried")
-          (is (= 1 (count @closed)))
+          (is (nil? (registry/lookup (:id room))))
           (is (empty? (get @(:meta room) preparation/leases-key)))
           (is (= :closed (get-in @(:meta room) [:dvergr/fork-transfer-state :state]))))
         (finally
@@ -383,7 +352,7 @@
           (d/close-room! room))))))
 
 (deftest raw-room-replacement-requires-its-old-cache-owner-to-close-first
-  (let [root (context/create-execution-context)
+  (let [root (ctx/world)
         room (d/make-room {:id :replacement-cache-owner :ctx root})
         original (room-context/ensure-ctx! room :agent {:sandbox #{}})
         replacement (assoc room :incarnation (random-uuid)
@@ -396,79 +365,111 @@
                       (swap! releases conj cctx)
                       (release! cctx execution-ctx))]
         (is (= ::sandbox-work/room-incarnation-conflict
-               (try (binding [ec/*execution-context* root]
-                      (registry/register! replacement))
+               (try (registry/register! replacement)
                     nil
                     (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))))
-        (is (identical? room (binding [ec/*execution-context* root]
-                               (registry/lookup (:id room)))))
+        (is (identical? room (registry/lookup (:id room))))
         (is (identical? original (room-context/ensure-ctx! room :agent {:sandbox #{}})))
         (is (empty? @releases))
-        (d/close-room! room {:close-context? false})
+        (d/close-room! room)
         (is (= 1 (count @releases)))
         (is (identical? original (first @releases)))
-        (binding [ec/*execution-context* root] (registry/register! replacement))
-        (let [fresh (room-context/ensure-ctx! replacement :agent {:sandbox #{}})]
-          (is (not (identical? original fresh)))
-          (is (not= (:capability-id original) (:capability-id fresh))))
-        (d/close-room! replacement {:close-context? false})
-        (is (= 2 (count @releases))))
-      (finally
-        (binding [ec/*execution-context* root]
-          (when-let [current (registry/lookup (:id room))]
-            (d/close-room! current {:close-context? false})))
-        (context/close-context! root)))))
+        (let [new-room (d/room (:id room) (ctx/world))]
+          (try
+            (let [fresh (room-context/ensure-ctx! new-room :agent {:sandbox #{}})]
+              (is (not (identical? original fresh)))
+              (is (not= (:capability-id original) (:capability-id fresh)))
+              (d/close-room! new-room)
+              (is (= [original fresh] @releases)))
+            (finally (d/close-room! new-room)))))
+      (finally (d/close-room! room)))))
 
-(defn- watch-settlement-finish! [room finished]
-  (run/watch-runs!
-   (keyword (str "settlement-finish-" (random-uuid)))
-   (fn [{:keys [type run]}]
-     (when (and (= :run/finished type) (= (:id room) (:run/room run))
-                (= :settlement (:run/kind run)))
-       (deliver finished run)))))
+(defn- record-discard [discard! finished]
+  (fn [child]
+    (try (let [result (discard! child)]
+           (deliver finished (:outcome result))
+           result)
+         (catch Throwable error
+           (deliver finished error)
+           (throw error)))))
 
-(deftest root-context-close-preserves-distinct-fork-context-owners
-  (let [room (d/make-room {:id :root-executor-coowner})
+(deftest distinct-fork-world-close-preserves-its-parent
+  (let [room (d/room :root-owner (ctx/world))
         child (d/fork-room room {:isolation :ctx :clone-participants? false})]
     (try
       (is (not (identical? (:ctx room) (:ctx child))))
-      (is (identical? (:executor (:ctx room)) (:executor (:ctx child))))
-      (is (= ::d/context-still-owned
-             (try (d/close-room! room) nil
-                  (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))))
-      (is (identical? room (binding [ec/*execution-context* (:ctx room)] (registry/lookup (:id room)))))
-      (is (identical? child (binding [ec/*execution-context* (:ctx room)] (registry/lookup (:id child)))))
-      (let [alive (promise)]
-        (binding [ec/*execution-context* (:ctx child)]
-          (sp/spawn! (sp/spin (deliver alive :alive))))
-        (is (= :alive (deref alive 3000 ::timeout))))
+      (is (nil? (d/close-room! child)))
+      (is (v2/complete? (:ctx child)))
+      (is (identical? child (registry/lookup (:id child))) "an unsettled fork remains reviewable")
+      (is (identical? room (registry/lookup (:id room))))
+      (d/join room (d/echo :agent (:ctx room)))
+      (is (= "echo: alive" (:content (ask! room :agent "alive" 5000))))
       (d/discard child)
-      (d/close-room! room)
-      (is (= :closed (get-in @(:meta room) [:dvergr/fork-transfer-state :state])))
+      (is (nil? (registry/lookup (:id child))))
+      (is (nil? (d/close-room! room)))
+      (is (v2/complete? (:ctx room)))
       (finally
-        (when-not (= :closed (get-in @(:meta room) [:dvergr/fork-transfer-state :state]))
-          (d/discard child)
-          (d/close-room! room))))))
-
-(deftest root-context-close-recognizes-a-same-world-root-facade
-  (let [root (context/create-execution-context)
-        facade (assoc root :metadata (assoc (:metadata root) :test/facade true))
-        room (d/make-room {:id :root-facade-owner :ctx root})
-        coowner (d/make-room {:id :root-facade-coowner :ctx facade})]
-    (try
-      (is (not (identical? root facade)))
-      (is (= (:fork-id root) (:fork-id facade)))
-      (is (identical? (:executor root) (:executor facade)))
-      (is (= ::d/context-still-owned
-             (try (d/close-room! room) nil
-                  (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))))
-      (is (identical? room (binding [ec/*execution-context* root] (registry/lookup (:id room)))))
-      (d/close-room! coowner {:close-context? false})
-      (d/close-room! room)
-      (is (= :closed (get-in @(:meta room) [:dvergr/fork-transfer-state :state])))
-      (finally
-        (d/close-room! coowner {:close-context? false})
+        (when (registry/lookup (:id child)) (d/discard child))
         (d/close-room! room)))))
+
+(deftest top-level-room-constructors-exclusively-claim-their-world
+  (let [world (ctx/world)
+        ready (CountDownLatch. 2)
+        start (CountDownLatch. 1)
+        contenders (mapv (fn [id]
+                           (future
+                             (.countDown ready)
+                             (.await start)
+                             (try {:room (d/room id world)}
+                                  (catch clojure.lang.ExceptionInfo e {:error (ex-data e)}))))
+                         [:owner-a :owner-b])]
+    (try
+      (is (.await ready 5 java.util.concurrent.TimeUnit/SECONDS))
+      (.countDown start)
+      (let [outcomes (mapv #(deref % 5000 {}) contenders)
+            owners (keep :room outcomes)
+            [room] owners
+            [error] (keep :error outcomes)]
+        (is (= 1 (count owners)))
+        (is (= ::d/world-already-owned (:type error)))
+        (is (= (:id room) (:owner error)))
+        (is (nil? (registry/lookup (:room-id error))))
+        (d/join room (d/echo :agent world))
+        (let [child (d/fork-room room {:isolation :none :clone-participants? false})]
+          (is (identical? world (:ctx child)))
+          (d/close-room! child))
+        (is (= "echo: still open" (:content (ask! room :agent "still open" 5000))))
+        (let [child (d/fork-room room {:isolation :ctx :clone-participants? false})]
+          (try
+            (is (not (identical? world (:ctx child))))
+            (is (= ::d/world-already-owned
+                   (try (d/room :third-owner (:ctx child)) nil
+                        (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))))
+            (finally (d/discard child)))))
+      (finally
+        (.countDown start)
+        (doseq [result contenders]
+          (when-let [room (:room (deref result 5000 {}))] (d/close-room! room)))
+        (v2/release-world! world)))))
+
+(deftest failed-room-construction-releases-the-unpublished-world-claim
+  (let [world (ctx/world)
+        register! registry/register!]
+    (try
+      (with-redefs [registry/register!
+                    (fn [room]
+                      (if (= :refused (:id room))
+                        (throw (ex-info "fixture refused publication" {}))
+                        (register! room)))]
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"refused publication"
+                              (d/room :refused world)))
+        (is (nil? (registry/lookup :refused)))
+        (let [room (d/room :retry world)]
+          (try
+            (d/join room (d/echo :agent world))
+            (is (= "echo: retry" (:content (ask! room :agent "retry" 5000))))
+            (finally (d/close-room! room)))))
+      (finally (v2/release-world! world)))))
 
 (defn- fork-recorder [fork! child finalizing]
   (fn
@@ -483,54 +484,46 @@
        fork))))
 
 (deftest cancelled-speculation-before-owned-admission-never-creates-a-fork
-  (let [room (d/make-room {:id :cancelled-before-speculation})
+  (let [room (d/room :cancelled-before-speculation (ctx/world))
         entered (promise)
         exited (promise)
         gate (CountDownLatch. 1)
         fork-calls (atom 0)
-        fork! d/fork-room
-        on-worker! program/on-worker!]
+        fork! d/fork-room]
     (try
-      (with-redefs [program/on-worker!
-                    (fn [target owner f]
+      (with-redefs [d/fork-room
+                    (fn [& args]
                       (deliver entered true)
                       (try
                         (.await gate)
-                        (on-worker! target owner f)
-                        (finally (deliver exited true))))
-                    d/fork-room
-                    (fn
-                      ([target] (swap! fork-calls inc) (fork! target {}))
-                      ([target opts] (swap! fork-calls inc) (fork! target opts)))]
-        (let [task (d/simulate-reply room :unused {:content "must not start"})]
-          (binding [ec/*execution-context* (:ctx room)]
-            (sp/spawn! task {:on-error (fn [_])}))
-          (is (= true (deref entered 3000 ::timeout)))
-          (binding [ec/*execution-context* (:ctx room)] (spin-core/cancel-spin! task))
-          (is (= true (deref exited 3000 ::timeout)))
-          (is (zero? @fork-calls))
-          (is (empty? (run/active-runs (:id room))))))
-      (finally
-        (.countDown gate)
-        (d/close-room! room)))))
+                        (swap! fork-calls inc)
+                        (apply fork! args)
+                        (finally (deliver exited true))))]
+        (binding [v2/*world* (:ctx room)]
+          (let [work (d/simulate-reply room :unused {:content "must not start"})
+                waiter (v2/task (v2/await work))]
+            (is (true? (deref entered 5000 false)))
+            (v2/cancel-task! waiter)
+            (is (true? (deref exited 5000 false)))
+            (is (zero? @fork-calls))
+            (is (= [(:id room)] (mapv :id (registry/list-rooms))))
+            (is (empty? (run/active-runs (:id room)))))))
+      (finally (.countDown gate) (d/close-room! room)))))
 
 (defn- check-concurrent-speculative-extents! [shared-task?]
   (let [expected-extents (if shared-task? 1 2)
-        room (d/make-room {:id :shared-speculative-extent})
+        room (d/room :shared-speculative-extent (ctx/world))
         entered (promise)
         second-entered (promise)
         second-awaiting (promise)
         attached (promise)
-        first-result (promise)
-        second-result (promise)
         gate (CountDownLatch. 1)
         extent-exited (CountDownLatch. expected-extents)
         forks (atom [])
         bodies (atom 0)
         discards (atom [])
         fork! d/fork-room
-        discard! d/discard
-        owned-worker! program/on-worker!
+        discard! d/discard-outcome
         record-fork! (fn [target opts]
                        (let [fork (fork! target opts)]
                          (swap! forks conj (:id fork))
@@ -540,14 +533,11 @@
                     (fn
                       ([target] (record-fork! target {}))
                       ([target opts] (record-fork! target opts)))
-                    d/discard (fn [fork]
+                    d/discard-outcome (fn [fork]
                                 (let [result (discard! fork)]
                                   (swap! discards conj (:id fork))
-                                  result))
-                    program/on-worker!
-                    (fn [target owner f]
-                      (try (owned-worker! target owner f)
-                           (finally (.countDown extent-exited))))]
+                                  (.countDown extent-exited)
+                                  result))]
         (let [new-task #(d/imagine-conversation
                          room
                          (fn [_]
@@ -555,48 +545,35 @@
                              (deliver second-entered true))
                            (deliver entered true)
                            (.await gate)
-                           (sp/spin :shared)))
-              task (new-task)
-              second-task (if shared-task? task (new-task))
-              first-waiter (binding [ec/*execution-context* (:ctx room)]
-                             (sp/spin (sp/await task)))
-              second-waiter (binding [ec/*execution-context* (:ctx room)]
-                              (sp/spin
-                               (deliver second-awaiting true)
-                               (sp/await second-task)))]
-          (binding [ec/*execution-context* (:ctx room)]
-            (sp/spawn! first-waiter {:on-success #(deliver first-result %)
-                                     :on-error #(deliver first-result {:error %})}))
-          (is (= true (deref entered 30000 ::timeout)))
-          (binding [ec/*execution-context* (:ctx room)]
-            (sp/spawn! second-waiter {:on-success #(deliver second-result %)
-                                      :on-error #(deliver second-result {:error %})}))
-          (is (= true (deref second-awaiting 3000 ::timeout)))
-          ;; This engine event runs after the second body has parked at await,
-          ;; while the first native extent remains physically blocked.
-          (binding [ec/*execution-context* (:ctx room)]
-            (sp/spawn! (sp/spin (deliver attached true))))
-          (is (= true (deref attached 3000 ::timeout)))
-          (if shared-task?
-            (do
-              (is (= 1 @bodies) "both awaiters join one running computation")
-              (is (= 1 (count @forks))))
-            (do
-              (is (= true (deref second-entered 30000 ::timeout)))
-              (is (= 2 @bodies) "independent tasks own overlapping native extents")
-              (is (= 2 (count (set @forks))))))
-          (.countDown gate)
-          (let [a (deref first-result 30000 ::timeout)
-                b (deref second-result 30000 ::timeout)]
-            (is (= :shared (:outcome a)))
-            (is (= a b)))
-          ;; A result does not prove physical exit. Join every admitted owned
-          ;; worker boundary, whose return follows durable Run retirement.
+                           (v2/task :shared)))
+              world (:ctx room)]
+          (binding [v2/*world* world]
+            (let [task (new-task)
+                  second-task (if shared-task? task (new-task))
+                  first-waiter (v2/task (v2/await task))]
+              (is (true? (deref entered 30000 false)))
+              (let [second-waiter (v2/task
+                                   (deliver second-awaiting true)
+                                   (v2/await second-task))]
+                (is (true? (deref second-awaiting 3000 false)))
+                (v2/value (v2/task (deliver attached true)))
+                (is (realized? attached))
+                (if shared-task?
+                  (do (is (= 1 @bodies)) (is (= 1 (count @forks))))
+                  (do (is (true? (deref second-entered 30000 false)))
+                      (is (= 2 @bodies))
+                      (is (= 2 (count (set @forks))))))
+                (.countDown gate)
+                (let [a (v2/value first-waiter 30000 ::timeout)
+                      b (v2/value second-waiter 30000 ::timeout)]
+                  (is (= :shared (:outcome a)))
+                  (is (= a b))))))
           (is (.await extent-exited 30 java.util.concurrent.TimeUnit/SECONDS))
           (is (= expected-extents (count @forks)))
           (is (= expected-extents @bodies))
           (is (= (frequencies @forks) (frequencies @discards)))
           (is (every? #{1} (vals (frequencies @discards))))
+          (is (every? #(nil? (registry/lookup %)) @forks))
           (is (empty? (d/log room)))
           (is (empty? (run/active-runs (:id room))))))
       (finally
@@ -609,19 +586,17 @@
 (deftest independent-speculations-clean-every-overlapping-native-extent
   (check-concurrent-speculative-extents! false))
 
-(deftest cancelled-speculation-retains-its-run-through-physical-child-cleanup
-  (let [room (d/make-room {:id :cancelled-speculative-extent :store (memory/make)})
+(deftest cancelled-speculation-retains-its-fork-through-physical-child-cleanup
+  (let [room (d/make-room {:id :cancelled-speculative-extent :ctx (ctx/world) :store (memory/make)})
         entered (promise)
         finalizing (promise)
         finished (promise)
         outer (promise)
-        outer-returned (promise)
         child (atom nil)
         gate (CountDownLatch. 1)
         require! load/require!
         fork! d/fork-room
-        on-worker! program/on-worker!
-        watcher (watch-settlement-finish! room finished)]
+        discard! (record-discard d/discard-outcome finished)]
     (try
       (with-redefs [load/require!
                     (fn [symbol]
@@ -630,41 +605,38 @@
                         (wait-for-release! gate))
                       (require! symbol))
                     d/fork-room (fork-recorder fork! child finalizing)
-                    program/on-worker!
-                    (fn [target owner f]
-                      (deliver outer {:thread (Thread/currentThread) :spin ec/*spin-id*})
-                      (try (on-worker! target owner f)
-                           (finally
-                             (deliver outer-returned (.isInterrupted (Thread/currentThread))))))]
+                    d/discard-outcome
+                    (fn [fork]
+                      (deliver outer {:thread (Thread/currentThread) :spin (v2/active-run)})
+                      (discard! fork))]
         (d/join room (llm/llm-agent {:id :agent :tools #{}
                                      :spec {:provider :test :model "fixture"}
                                      :run-turn-fn (fn [_ _] :complete)}))
-        (let [task (d/simulate-reply room :agent {:content "hypothetical"})]
-          (binding [ec/*execution-context* (:ctx room)]
-            (sp/spawn! task {:on-error (fn [_])}))
+        (let [waiter (binding [v2/*world* (:ctx room)]
+                       (v2/task (v2/await (d/simulate-reply room :agent {:content "hypothetical"}))))]
           (is (= true (deref entered 30000 ::timeout)))
-          (is (= 1 (count (run/active-runs (:id room)))))
-          (binding [ec/*execution-context* (:ctx room)] (spin-core/cancel-spin! task))
+          (is (identical? @child (registry/lookup (:id @child))))
+          (v2/cancel-task! waiter)
           (is (= true (deref finalizing 3000 ::timeout)))
           (let [{:keys [thread spin]} (deref outer 3000 ::timeout)]
             (is (nil? spin) "only a native host waiter can be interrupted")
             (.interrupt ^Thread thread)
             (.interrupt ^Thread thread))
-          (is (not (realized? finished)) "cancellation is not physical cleanup acknowledgement")
-          (is (= 1 (count (run/active-runs (:id room)))))
-          (let [alive (promise)]
-            (binding [ec/*execution-context* (:ctx room)]
-              (sp/spawn! (sp/spin (deliver alive :alive))))
-            (is (= :alive (deref alive 3000 ::timeout))))
+          (is (not= :discarded (deref finished 0 nil)) "interruption cannot acknowledge a live fork")
+          (is (identical? @child (registry/lookup (:id @child))))
+          (is (seq (preparation/open-leases @child)))
+          (binding [v2/*world* (:ctx room)]
+            (is (= :alive (v2/value (v2/task :alive) 3000 ::timeout))))
           (.countDown gate)
-          (is (= :cancelled (:run/status (deref finished 30000 ::timeout))))
-          (is (= true (deref outer-returned 3000 ::timeout)) "restore the host interrupt after Run retirement")
+          (let [result (deref finished 30000 ::timeout)]
+            (if (instance? Throwable result)
+              (is (= {:outcome :discarded} (d/discard-outcome @child)))
+              (is (= :discarded result))))
           (is (empty? (run/active-runs (:id room))))
-          (is (nil? (binding [ec/*execution-context* (:ctx room)] (registry/lookup (:id @child)))))))
+          (is (nil? (registry/lookup (:id @child))))))
       (finally
         (.countDown gate)
         (when @child (remove-watch (:meta @child) ::extent-finalizing))
-        (run/unwatch-runs! watcher)
         (when @child
           (doseq [lease (vals (get @(:meta @child) preparation/leases-key))]
             ((:join! lease) 30000))
@@ -672,7 +644,7 @@
         (d/close-room! room)))))
 
 (deftest failed-speculative-discard-retains-canonical-shared-context-owners
-  (let [room (d/make-room {:id :failed-speculative-discard :store (memory/make)})
+  (let [room (d/make-room {:id :failed-speculative-discard :ctx (ctx/world) :store (memory/make)})
         entered (promise)
         finalizing (promise)
         finished (promise)
@@ -681,7 +653,7 @@
         gate (CountDownLatch. 1)
         require! load/require!
         fork! d/fork-room
-        watcher (watch-settlement-finish! room finished)]
+        discard! (record-discard d/discard-outcome finished)]
     (try
       (with-redefs [load/require!
                     (fn [symbol]
@@ -689,11 +661,13 @@
                         (deliver entered true)
                         (wait-for-release! gate))
                       (require! symbol))
-                    d/fork-room (fork-recorder fork! child finalizing)]
+                    d/fork-room (fork-recorder fork! child finalizing)
+                    d/discard-outcome discard!]
         (d/join room (llm/llm-agent {:id :agent :tools #{}
                                      :spec {:provider :test :model "fixture"}
                                      :run-turn-fn (fn [_ _] :complete)}))
-        (let [task (d/imagine-conversation
+        (binding [v2/*world* (:ctx room)]
+          (let [task (d/imagine-conversation
                     room
                     (fn [fork]
                       (d/post! fork (d/message :human :agent "prepare"))
@@ -702,37 +676,31 @@
                       ;; actually owns a noninterruptible preparation worker.
                       (when-not (= true (deref entered 30000 ::timeout))
                         (throw (ex-info "child did not enter setup" {})))
-                      (sp/spin (throw (ex-info "synthetic workflow failure" {})))))]
-          (binding [ec/*execution-context* (:ctx room)]
-            (sp/spawn! task {:on-success #(deliver outcome {:value %})
-                             :on-error #(deliver outcome {:error %})}))
+                      (v2/task (throw (ex-info "synthetic workflow failure" {})))))]
+          (future
+            (try (deliver outcome {:value (v2/value task)})
+                 (catch Throwable error (deliver outcome {:error error}))))
           (is (= true (deref finalizing 30000 ::timeout)))
           ;; Do not lift the gate: exercise the actual existing five-second
           ;; physical drain deadline, rather than injecting a fake early error.
-          (is (= :failed (:run/status (deref finished 15000 ::timeout))))
+          (is (= ::preparation/drain-failed (:type (ex-data (deref finished 15000 nil)))))
           (is (instance? Throwable (:error (deref outcome 3000 ::timeout))))
           (is (identical? (:ctx room) (:ctx @child)))
-          (is (= ::d/context-still-owned
-                 (try (d/close-room! room) nil
-                      (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))))
-          (is (identical? room (binding [ec/*execution-context* (:ctx room)] (registry/lookup (:id room)))))
-          (is (identical? @child (binding [ec/*execution-context* (:ctx room)] (registry/lookup (:id @child)))))
-          (let [alive (promise)]
-            (binding [ec/*execution-context* (:ctx room)]
-              (sp/spawn! (sp/spin (deliver alive :alive))))
-            (is (= :alive (deref alive 3000 ::timeout))))
+          (is (false? (d/room-closed? room)))
+          (is (identical? room (registry/lookup (:id room))))
+          (is (identical? @child (registry/lookup (:id @child))))
+          (is (= :alive (v2/value (v2/task :alive) 3000 ::timeout)))
           (let [leases (vals (get @(:meta @child) preparation/leases-key))]
             (is (seq leases))
             (.countDown gate)
             (doseq [lease leases] ((:join! lease) 30000)))
           (d/discard @child)
-          (is (nil? (binding [ec/*execution-context* (:ctx room)] (registry/lookup (:id @child)))))
+          (is (nil? (registry/lookup (:id @child))))
           (d/close-room! room)
-          (is (= :closed (get-in @(:meta room) [:dvergr/fork-transfer-state :state])))))
+          (is (= :closed (get-in @(:meta room) [:dvergr/fork-transfer-state :state]))))))
       (finally
         (.countDown gate)
         (when @child (remove-watch (:meta @child) ::extent-finalizing))
-        (run/unwatch-runs! watcher)
         (when-not (= :closed (get-in @(:meta room) [:dvergr/fork-transfer-state :state]))
           (when @child
             (doseq [lease (vals (get @(:meta @child) preparation/leases-key))]
