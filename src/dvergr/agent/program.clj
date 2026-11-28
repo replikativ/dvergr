@@ -27,6 +27,7 @@
             [dvergr.sandbox.extensions :as extensions]
             [dvergr.agent.prompt :as prompt]
             [dvergr.agent.room-context :as room-context]
+            [dvergr.room.run-traces :as run-traces]
             [dvergr.agent.run :as run]
             [dvergr.agent.turn :as turn]
             [dvergr.agent.world :as world]
@@ -554,7 +555,8 @@
         ;; Model messages, tool results, authorization receipts, and costs are
         ;; control-plane evidence. Keep that trace in the parent even when the
         ;; work plane is later discarded.
-        trace-db (some-> control-room :store :conn)
+        work-db (run-traces/ensure-connection! work-room)
+        trace-db (run-traces/ensure-connection! control-room)
         chat-ctx (turn/new-working-ctx
                   {:execution-ctx (:ctx work-room)
                    :chat-id chat-id
@@ -562,7 +564,8 @@
                    :agent-id (:agent/id agent)
                    :sandbox-extensions (:agent/sandbox agent)
                    :budget-dollars budget-dollars
-                   :db-conn trace-db
+                   :db-conn work-db
+                   :trace-conn trace-db
                    :kb-conn (when system-id (system-rooms/room-kb-conn (:ctx work-room) system-id))
                    :room-id system-id
                    :room-runtime-id (:id work-room)
@@ -570,18 +573,12 @@
                    ;; provider-free children, or children whose grant funds
                    ;; their provider calls (`child-program-authority`)
                    :agent-program-ceiling (child-program-authority run-id rc)})]
-    {:chat-ctx chat-ctx
-     :owned-db? (nil? trace-db)}))
+    chat-ctx))
 
 (defn- llm-tool-context [control-room room chat-ctx agent run-id rc]
   (let [system-id (room-context/room-system-id room)
         tool-map (tools/normalize-tools (or (:agent/tools agent) #{}))
-        ;; Ordinary room/task effects target the branched work store. A
-        ;; store-less Room uses the per-Run ephemeral DB, which is itself owned
-        ;; by the work context and closed before settlement.
-        work-db (or (some-> room :store :conn)
-                    (when-not (some-> control-room :store :conn)
-                      (:db-conn chat-ctx)))]
+        work-db (run-traces/connection room)]
     {:tool-map tool-map
      :tool-ctx
      (-> (tools/make-context
@@ -642,10 +639,9 @@
     (resource/consume! control-room run-id
                        {:id (resource/cli-admission-id run-id)
                         :resources {resource/cli-run-admissions 1M}}))
-  (let [{:keys [chat-ctx owned-db?]}
+  (let [chat-ctx
         (new-program-context control-room work-room run-id agent budget-dollars chat-id rc)
-        _ (when owned-db?
-            (register-cleanup! rc #(chat-context/close-chat! chat-ctx)))
+        _ (register-cleanup! rc #(chat-context/release-sci-in! chat-ctx (:ctx work-room)))
         {:keys [tool-map tool-ctx]}
         (llm-tool-context control-room work-room chat-ctx agent run-id rc)
         ;; every model step calls the model the inputs id names: an alias
@@ -1010,13 +1006,11 @@
     (v2/task
      (let [outcome
            (host/blocking
-            (let [{:keys [chat-ctx owned-db?]}
+            (let [chat-ctx
                   (new-program-context control-room work-room run-id agent 0.0 chat-id rc)]
               (register-cleanup!
                rc
-               #(if owned-db?
-                  (chat-context/close-chat! chat-ctx)
-                  (chat-context/release-sci-in! chat-ctx (:ctx work-room))))
+               #(chat-context/release-sci-in! chat-ctx (:ctx work-room)))
               (let [inputs (run-inputs agent nil rc)
                     _ (update-llm-metrics! rc merge {:inputs-id (inputs-id inputs)})
                     ;; the program's code acts in the Run's world: a `(task …)`

@@ -2216,8 +2216,8 @@
                       (chat-context/add-message!
                        chat-ctx {:role :assistant :content "done"})
                       :complete)
-                    chat-context/close-chat!
-                    (fn [_] (throw (ex-info "cleanup exploded" {})))]
+                    chat-context/release-sci-in!
+                    (fn [_ _] (throw (ex-info "cleanup exploded" {})))]
         (binding [v2/*world* (:ctx room)]
           (let [result @(program/hire! room team :worker {:task "clean up"})]
             (is (= :failed (:run/status result)))

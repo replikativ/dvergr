@@ -13,6 +13,7 @@
             [jsonista.core :as j]
             [dvergr.agent.episode :as episode]
             [dvergr.agent.grounds :as grounds]
+            [dvergr.room.run-traces :as run-traces]
             [dvergr.agent.program :as program]
             [dvergr.chat.context :as chat-context]))
 
@@ -35,7 +36,7 @@
         metrics (:attempt/metrics receipt*)
         run-id (:attempt/run-id attempt)
         messages (when run-id
-                   (chat-context/load-messages (some-> room :store :conn) (program/run-chat-id run-id)))]
+                   (chat-context/load-messages (run-traces/connection room) (program/run-chat-id run-id)))]
     {:attempt (str (:attempt/id attempt))
      :environment {:id (some-> (:environment/id env) str (subs 1))
                    :content-id (some-> (:environment/content-id env) str)

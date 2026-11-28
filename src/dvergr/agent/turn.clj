@@ -102,7 +102,7 @@
    transient/standalone ctx). `durable?` (when supplied) overrides the chat-ctx's
    datahike-write behaviour (room folds pass false: the room store is the durable
    writer). Returns the ChatContext."
-  [{:keys [execution-ctx chat-id title budget-dollars db-conn kb-conn room-id
+  [{:keys [execution-ctx chat-id title budget-dollars db-conn trace-conn kb-conn room-id
            room-runtime-id room-incarnation capability-id agent-program-ceiling
            durable? allowed-domains agent-id effects sandbox-extensions own-cleanup!]}]
   (binding [rtc/*execution-context* execution-ctx]
@@ -111,7 +111,7 @@
           cctx (assoc (cond-> (chat-ctx/create-chat-context
                                (cond-> {:budget-dollars (or budget-dollars 1.0)
                                         :execution-context execution-ctx
-                                        :db-conn        db-conn
+                                        :db-conn        (or trace-conn db-conn)
                                         :with-sci?      true
                                         :title          (or title "agent")}
                                  chat-id (assoc :chat-id chat-id)))

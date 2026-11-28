@@ -126,7 +126,7 @@
   ;;                 `scope` Owner of a `:none` fork). A `:ctx` fork whose
   ;;                 merge was refused gets a new one (F5 restart).
            [id slug title parent-id participants bus ctx forked-at-len store meta fork-handle
-            incarnation scope runtime])
+            incarnation scope runtime run-traces])
 
 ;; A Room's bus + participants reference back to the Room, so the default record
 ;; printer recurses forever and StackOverflows at the REPL (e.g. when `(d/room …)`
@@ -432,7 +432,7 @@
                                      {:durable-append! durable-append!
                                       :durable-append-batch! durable-append-batch!}))
         room  (->Room id slug title parent-id (atom {}) b ctx 0 store
-                      (atom (or meta {})) nil (random-uuid) nil (atom owner))]
+                      (atom (or meta {})) nil (random-uuid) nil (atom owner) (atom nil))]
     (agent-run/open-room-admission! id ctx)
     ;; Persist metadata on creation so the store has it for re-hydration.
     (when store
@@ -2148,7 +2148,7 @@
                              fork
                              (random-uuid)
                              nil
-                             (atom owner))]
+                             (atom owner) (atom nil))]
         (vreset! room* new-room)
         ;; B2: a granted fork's wallet is funded before anything runs in it;
         ;; a refused grant discards the fresh fork (below)
@@ -2266,7 +2266,7 @@
                                  nil
                                  (random-uuid)
                                  owner
-                                 (atom owner))
+                                 (atom owner) (atom nil))
                ;; The child is not registered or otherwise visible yet.
                _ (vreset! room* new-room)
                _ (when acquisition (vreset! (:child acquisition) new-room))
