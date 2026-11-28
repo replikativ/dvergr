@@ -1,6 +1,11 @@
 (ns dvergr.sandbox.extension-cleanup-test
   (:require [clojure.test :refer [deftest is]]
-            [sci.core :as sci]
+            [datahike.api :as dh]
+            [dvergr.sandbox :as sandbox]
+            [dvergr.runtime.ctx :as ctx]
+            [dvergr.substrate.datahike :as sdh]
+            [dvergr.system.forks :as forks]
+            [dvergr.runtime.host :as host]
             [dvergr.agent.room-context :as room-context]
             [dvergr.chat.context :as chat]
             [dvergr.discourse :as discourse]
@@ -8,24 +13,18 @@
             [dvergr.runtime.preparation :as preparation]
             [dvergr.sandbox.extensions :as extensions]
             [dvergr.system.rooms :as rooms]
-            [org.replikativ.spindel.core :as sp]
-            [org.replikativ.spindel.engine.context :as context]
-            [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.yggdrasil :as ygg]
-            [org.replikativ.spindel.sci.world :as sci-world]))
+            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.v2.yggdrasil :as ygg]))
 
 (defn- with-registry [f]
   (with-redefs-fn {#'extensions/registry (atom {})} f))
 
 (defn- with-room [f]
-  (let [runtime (context/create-execution-context)]
-    (try
-      (binding [ec/*execution-context* runtime]
-        (let [room (discourse/make-room {:id (keyword (str "cleanup-" (random-uuid)))
-                                         :ctx runtime :store (memory/make)})]
-          (try (f runtime room)
-               (finally (discourse/close-room! room)))))
-      (finally (context/close-context! runtime)))))
+  (let [runtime (ctx/world)
+        room (discourse/make-room {:id (keyword (str "cleanup-" (random-uuid)))
+                                   :ctx runtime :store (memory/make)})]
+    (try (binding [v2/*world* runtime] (f runtime room))
+         (finally (discourse/close-room! room)))))
 
 (deftest extension-release-keeps-per-id-acks-and-original-functions
   (with-registry
@@ -68,9 +67,9 @@
 (deftest failed-extension-cleanup-keeps-the-selected-interpreter
   (with-registry
     (fn []
-      (let [runtime (context/create-execution-context)
-            ref (sci-world/create! runtime {:spindel-primitives? false})
-            interpreter (sci-world/context-in runtime ref)
+      (let [runtime (ctx/world)
+            ref (sandbox/register-interpreter! runtime)
+            interpreter (sandbox/sci-context-in runtime ref)
             fail? (atom true)]
         (try
           (extensions/register! :test/a {:version 1 :install (fn [& _])
@@ -78,14 +77,13 @@
           (let [owner (chat/extension-owner runtime interpreter (extensions/snapshot #{:test/a}))
                 cctx {:spindel-ctx runtime :sci-component ref :extension-owners [owner]}]
             (is (thrown-with-msg? Exception #"Release failed" (chat/release-sci-in! cctx runtime)))
-            (is (identical? interpreter (sci-world/context-in runtime ref)))
+            (is (identical? interpreter (sandbox/sci-context-in runtime ref)))
             (is (= #{:test/a} @(:pending owner)))
             (reset! fail? false)
             (chat/release-sci-in! cctx runtime)
-            (is (thrown-with-msg? Exception #"not available" (sci-world/context-in runtime ref))))
+            (is (nil? (sandbox/sci-context-in runtime ref))))
           (finally
-            (sci/retire! interpreter)
-            (context/close-context! runtime)))))))
+            (v2/release-world! runtime)))))))
 
 (deftest synchronous-cache-rebuild-releases-outside-the-room-monitor
   (with-registry
@@ -234,7 +232,7 @@
       (with-room
         (fn [_ room]
           (let [child (atom nil) events (atom []) parent-interpreter (atom nil)
-                project room-context/fork-ctx! discard ygg/discard-fork!]
+                project room-context/fork-ctx! discard ygg/discard!]
             (extensions/register! :test/a {:version 1 :install (fn [& _])
                                            :release (fn [interpreter]
                                                       (when-not (identical? interpreter @parent-interpreter)
@@ -246,7 +244,7 @@
               (throwing-clone! room)
               (with-redefs [room-context/fork-ctx! (fn [parent fork agent]
                                                      (reset! child fork) (project parent fork agent))
-                            ygg/discard-fork! (fn [handle & [opts]]
+                            ygg/discard! (fn [handle & [opts]]
                                                 (swap! events conj :discard) (discard handle (or opts {})))]
                 (is (:clone-failure
                      (try (discourse/fork-room room {:isolation :ctx}) nil
@@ -261,7 +259,7 @@
       (with-room
         (fn [_ room]
           (let [child (atom nil) fail? (atom true) events (atom []) parent-interpreter (atom nil)
-                project room-context/fork-ctx! discard ygg/discard-fork!]
+                project room-context/fork-ctx! discard ygg/discard!]
             (try
               (extensions/register! :test/a {:version 1 :install (fn [& _])
                                              :release (fn [interpreter]
@@ -273,7 +271,7 @@
                 (throwing-clone! room)
                 (with-redefs [room-context/fork-ctx! (fn [parent fork agent]
                                                        (reset! child fork) (project parent fork agent))
-                              ygg/discard-fork! (fn [handle & [opts]]
+                              ygg/discard! (fn [handle & [opts]]
                                                   (swap! events conj :discard) (discard handle (or opts {})))]
                   (let [error (try (discourse/fork-room room {:isolation :ctx}) nil
                                    (catch Exception error error))
@@ -282,12 +280,12 @@
                     (is (= 1 (count (.getSuppressed ^Throwable error))))
                     (is (= [:release] @events))
                     (is (some? (room-context/lookup (:id @child) :agent)))
-                    (is (= :open (:status (ygg/fork-disposition handle))))
+                    (is (= :open (:status (ygg/status handle))))
                     (reset! fail? false)
                     (preparation/drain-room! room)
                     (is (= [:release :release :discard] @events))
                     (is (nil? (room-context/lookup (:id @child) :agent)))
-                    (is (= :discarded (:status (ygg/fork-disposition handle))))))
+                    (is (= :discarded (:status (ygg/status handle))))))
                 (is (identical? @parent-interpreter (chat/sci-context parent))))
               (finally (reset! fail? false)))))))))
 
@@ -297,7 +295,7 @@
       (with-room
         (fn [_ room]
           (let [fail? (atom true) releases (atom 0) discards (atom 0) parent-interpreter (atom nil)
-                discard ygg/discard-fork!]
+                discard ygg/discard!]
             (try
               (extensions/register! :test/a {:version 1 :install (fn [& _])
                                              :release (fn [interpreter]
@@ -306,7 +304,7 @@
               (reset! parent-interpreter
                       (chat/sci-context (room-context/ensure-ctx! room :agent {:sandbox #{:test/a}})))
               (throwing-clone! room)
-              (with-redefs [ygg/discard-fork! (fn [handle & [opts]]
+              (with-redefs [ygg/discard! (fn [handle & [opts]]
                                                 (swap! discards inc)
                                                 (when @fail? (throw (ex-info "Discard refused before mutation" {})))
                                                 (discard handle (or opts {})))]
@@ -344,14 +342,13 @@
 (deftest cloning-on-the-drain-refuses-before-fork-acquisition
   (with-room
     (fn [_ room]
-      (let [result (promise) forks (atom 0)]
+      (let [forks (atom 0)]
         (with-redefs [ygg/fork! (fn [& _] (swap! forks inc))]
-          (sp/spawn! (sp/spin
-                      (sp/await (sp/sleep 1))
-                      (deliver result
-                               (try (discourse/fork-room room) nil
-                                    (catch Exception error (:type (ex-data error)))))))
-          (is (= ::preparation/blocking-cleanup (deref result 5000 ::timeout)))
+          (is (= ::host/requires-host
+                 (v2/value (v2/task
+                            (try (discourse/fork-room room {:isolation :ctx}) nil
+                                 (catch Exception error (:type (ex-data error)))))
+                           5000 ::timeout)))
           (is (zero? @forks)))))))
 
 (deftest unpublished-cleanup-refuses-a-registered-owner-before-release
@@ -371,15 +368,15 @@
       (with-room
         (fn [_ room]
           (let [fail? (atom true) incomplete? (atom false) discards (atom 0)
-                discard ygg/discard-fork! disposition ygg/fork-disposition]
+                discard ygg/discard! disposition ygg/status]
             (try
               (room-context/ensure-ctx! room :agent {:sandbox #{}})
               (throwing-clone! room)
-              (with-redefs [ygg/discard-fork! (fn [handle & [opts]]
+              (with-redefs [ygg/discard! (fn [handle & [opts]]
                                                 (swap! discards inc)
                                                 (when @fail? (throw (ex-info "Ambiguous disposal" {})))
                                                 (discard handle (or opts {})))
-                            ygg/fork-disposition (fn [handle]
+                            ygg/status (fn [handle]
                                                    (if @incomplete? {:status :incomplete} (disposition handle)))]
                 (is (thrown? Exception (discourse/fork-room room {:isolation :ctx})))
                 (reset! fail? false)
@@ -398,24 +395,100 @@
       (with-room
         (fn [_ room]
           (let [fail? (atom true) deleted (atom []) discards (atom 0)
-                read-state ec/get-state discard ygg/discard-fork!
-                pending [{:scope :first-store} {:scope :second-store}]]
+                discard ygg/discard!
+                drop! rooms/drop-fork-grant!
+                configs (into {} (for [scope [:first-store :second-store]]
+                                   [scope {:store {:backend :memory :id (random-uuid)}
+                                           :schema-flexibility :read}]))
+                bad (assoc (discourse/echo :agent)
+                           :factory (fn [world]
+                                      (doseq [scope [:first-store :second-store]]
+                                        (sdh/provision! world
+                                                        {:cfg (configs scope)
+                                                         :schema? false :system-name (name scope)
+                                                         :system-type :data :meta {:grant {:scope scope}}
+                                                         :policy {:cleanup forks/child-only-cleanup}}))
+                                      (throw (ex-info "Clone refused after acquiring stores" {}))))]
             (try
-              (room-context/ensure-ctx! room :agent {:sandbox #{}})
-              (throwing-clone! room)
-              (with-redefs [ec/get-state (fn [& args]
-                                           (if (= [:dvergr/pending-grants] (first args))
-                                             pending (apply read-state args)))
-                            ygg/discard-fork! (fn [handle & [opts]]
+              (discourse/join room bad)
+              (with-redefs [rooms/data-cfg configs
+                            ygg/discard! (fn [handle & [opts]]
                                                 (swap! discards inc) (discard handle (or opts {})))
-                            rooms/drop-fork-grant! (fn [{:keys [scope]}]
+                            rooms/drop-fork-grant! (fn [{:keys [scope] :as grant}]
                                                      (swap! deleted conj scope)
                                                      (when (and (= scope :second-store) @fail?)
-                                                       (throw (ex-info "Deletion refused" {}))))]
+                                                       (throw (ex-info "Deletion refused" {})))
+                                                     (drop! grant))]
                 (is (thrown? Exception (discourse/fork-room room {:isolation :ctx})))
                 (is (= [:first-store :second-store] @deleted))
+                (is (not (dh/database-exists? (:first-store configs))))
+                (is (dh/database-exists? (:second-store configs)))
                 (reset! fail? false)
                 (preparation/drain-room! room)
                 (is (= [:first-store :second-store :second-store] @deleted))
+                (is (not (dh/database-exists? (:second-store configs))))
                 (is (= 1 @discards)))
+              (finally
+                (reset! fail? false)
+                (doseq [cfg (vals configs) :when (dh/database-exists? cfg)]
+                  (sdh/delete-database! cfg))))))))))
+
+(deftest parent-close-retains-an-unpublished-child-until-cleanup-succeeds
+  (with-registry
+    (fn []
+      (with-room
+        (fn [_ root]
+          (let [room (discourse/fork-room root {:isolation :ctx})
+                runtime (:ctx room)
+                child (atom nil)
+                fail? (atom true)
+                calls (atom [])
+                project room-context/fork-ctx!]
+            (extensions/register! :test/retry
+                                  {:version 1 :install (fn [& _])
+                                   :release (fn [interp]
+                                              (when (identical? interp @child)
+                                                (swap! calls conj interp)
+                                                (when @fail? (throw (ex-info "Busy" {})))))})
+            (try
+              (let [parent (room-context/ensure-ctx! room :agent {:sandbox #{:test/retry}})]
+                (throwing-clone! room)
+                (with-redefs [room-context/fork-ctx!
+                              (fn [p c id]
+                                (let [chat (project p c id)]
+                                  (reset! child (chat/sci-context-in chat (:ctx c)))
+                                  chat))]
+                  (is (thrown-with-msg? Exception #"Clone factory refused"
+                                        (discourse/fork-room room {:isolation :ctx}))))
+                (is (= :stuck (:status (discourse/close-room! root {:deadline-ms 100}))))
+                (is (= [@child @child] @calls))
+                (is (not (v2/complete? runtime)))
+                (is (some? (chat/sci-context-in parent runtime)))
+                (reset! fail? false)
+                (is (nil? (discourse/close-room! root)))
+                (is (= [@child @child @child] @calls)))
               (finally (reset! fail? false)))))))))
+
+(deftest sibling-constructors-can-clone-at-the-same-time
+  (with-room
+    (fn [_ room]
+      (let [first? (atom true) entered (promise) resume (promise)
+            create #(discourse/fork-room room {:isolation :ctx})]
+        (discourse/join room
+                        (assoc (discourse/echo :agent)
+                               :factory (fn [w]
+                                          (when (compare-and-set! first? true false)
+                                            (deliver entered true)
+                                            (when-not (deref resume 10000 false)
+                                              (throw (ex-info "First clone timed out" {}))))
+                                          (discourse/echo :agent w))))
+        (let [a (future (create))]
+          (try
+            (is (true? (deref entered 10000 false)))
+            (let [b (create)]
+              (try (deliver resume true)
+                   (let [first-child @a]
+                     (try (is (not= (:id b) (:id first-child)))
+                          (finally (discourse/discard first-child))))
+                   (finally (discourse/discard b))))
+            (finally (deliver resume true))))))))

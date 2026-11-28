@@ -1322,10 +1322,7 @@
 (declare ctx-forks-of fork-handle fork-status unsettled-fork? fork-settled!)
 
 (defn- cancel-room!
-  "Ask everything `room` runs to stop, without waiting: participants leave,
-   host operations are interrupted, the Runs admitted before the fence are
-   cancelled, and its scope is closed — its world released (a top-level room)
-   or its owner cancelled (a `:none` fork). Idempotent."
+  "Request cancellation before joining the Room's host and runtime work."
   [room admitted-runs]
   ;; the admitted Runs first: a turn the close stops reads :cancel-requested,
   ;; not :participant-left from its agent's leave below
@@ -1336,6 +1333,9 @@
                       :data {:room (:id room) :run run-id :error (ex-message t)}}))))
   (leave-all! room)
   (preparation/cancel-room! room)
+  nil)
+
+(defn- cancel-room-scope! [room]
   (cond
     (:scope room) (cancel-task! (:task (:scope room)))
     ;; what a closed fork is reviewed by (its workspace selection) stays
@@ -1359,6 +1359,7 @@
         live (into #{} (map :run/id) (agent-run/active-runs (:id room)))
         runs (set/intersection (set admitted-runs) live)]
     (cond-> {}
+      (some :fork-construction? leases) (assoc :unpublished-fork true)
       scope-open? (assoc :world (if (:scope room) :fork-owner-running :running))
       (seq leases) (assoc :host-operations
                           (mapv #(select-keys % [:id :kind :agent-id]) leases))
@@ -1372,10 +1373,18 @@
    joined, else what is still open."
   [room admitted-runs deadline-ns]
   (let [remaining #(max 0 (quot (- deadline-ns (System/nanoTime)) 1000000))
+        ;; Releasing the parent world cascades discard through every layer
+        ;; fork, including unpublished children with unacknowledged cleanup.
+        constructions #(filter :fork-construction? (preparation/open-leases room))
+        _ (doseq [lease (constructions)]
+            (try ((:join! lease) (remaining)) (catch Exception _ nil)))
+        blocked? (seq (constructions))
+        _ (when-not blocked? (cancel-room-scope! room))
         scope-joined? (cond
+                        blocked? false
                         (:scope room) (room-scope/close! (:scope room) (remaining))
                         (world-owner? room) (v2/await-complete (:ctx room) (remaining) false))]
-    (preparation/join-room! room (remaining))
+    (when-not blocked? (preparation/join-room! room (remaining)))
     ;; the admitted Runs end once their work joined (R9): wait on the Run
     ;; lifecycle for the last of them, not a poll
     (let [admitted (set admitted-runs)
@@ -1461,19 +1470,26 @@
                                                                               {:status :stuck}
                                                                               (throw e)))))))
                                          (ctx-forks-of room))
+                       ;; Ending an ancestor world would cascade through the
+                       ;; still-live substrate of an unpublished descendant.
+                       held (into {} (keep (fn [fork]
+                                             (let [open (get-in @(:meta fork) [fork-transfer-state-key :open])]
+                                               (when (:unpublished-fork open) [(:id fork) open]))))
+                                  stuck-forks)
                        _ (doseq [lease (preparation/open-leases room)]
                            (when-let [retry! (:retry-cleanup! lease)] (retry!)))
                        _ (cancel-room! room admitted-run-ids)
-                       open (join-room! room admitted-run-ids deadline)
+                       open (if (seq held) {:unpublished-fork true}
+                                (join-room! room admitted-run-ids deadline))
                        ;; still stuck: reported, and they stay registered
-                       open-forks (into {} (keep (fn [fork]
+                       open-forks (into held (keep (fn [fork]
                                                    (let [r (try (close-room! fork {:deadline-ms (remaining)})
                                                                 (catch clojure.lang.ExceptionInfo e
                                                                   (if (= ::room-lifecycle-in-progress (:type (ex-data e)))
                                                                     {:status :stuck :open {:settling true}}
                                                                     (throw e))))]
                                                      (when (= :stuck (:status r)) [(:id fork) (:open r)]))))
-                                        stuck-forks)
+                                        (remove #(contains? held (:id %)) stuck-forks))
                        open (cond-> open (seq open-forks) (assoc :forks open-forks))]
                    (cond
                      open
@@ -2090,146 +2106,6 @@
       (when @interrupted? (.interrupt (Thread/currentThread)))
       (if (= :ok (first r)) (second r) (throw (second r))))))
 
-(defn- ctx-fork-room!
-  "A `:ctx` fork of `room` (spec F1, note §3.1):
-   1. admission under the parent's lock, released before the child's
-      participants start;
-   2. the layer fork of the parent's world (`:bases` from `fork-opts`),
-      owned by the parent's root scope, journaled (F6a: 5c-2 makes the row
-      durable);
-   3. nothing for F9: the parent's runtime is fork-local and retired in the
-      child at its first gate entry;
-   4–6. the fork Room on the child world: a bus of its own whose log starts
-      with the parent's, durable to the messages store resolved in the child
-      (which branches it);
-   7. its own runtime owner, participants cloned from their factories (not
-      SCI ones: step 6);
-   8. registered with its topology edge, then `:dvergr/fork-created`.
-   A failure before publication discards the fork."
-  [room {:keys [clone-participants? fork-opts plan birth] :or {clone-participants? true}}]
-  (host/refuse-in-body! "fork-room" {:room-id (:id room)})
-  (when (v2/cw)
-    (throw (ex-info "A Room fork is constructed off every world's gate" {:type ::gate-held})))
-  (let [short-uuid (subs (str (random-uuid)) 0 8)
-        new-slug (str (:slug room) "/fork-" short-uuid)
-        new-id (rstore/slug->room-id new-slug)
-        room* (volatile! nil)
-        published? (volatile! false)
-        ;; port step 6d slice 1. The child's token, minted now: its SCI batch
-        ;; (heap copies, share pointers) is registered under it in a host item
-        ;; of the parent BEFORE the world fork, and the fork's `:init-state`
-        ;; gives the child that token and its boundary from its first slice,
-        ;; so inherited code never runs on the parent's heap. Interim until
-        ;; the layer's affine plan (slice 2) puts both cuts in one item: parent
-        ;; slices between the copy item and the world fork are in the child's
-        ;; world state but not in its heap (the heap is behind the world).
-        token (random-uuid)
-        sci-plan (with-room-lock room
-                   (ensure-room-work-admitted! room :fork-room)
-                   (preparation/assert-quiescent! room)
-                   ((load/resolve! 'dvergr.agent.room-context/fork-plan)
-                    room (cond (= :empty plan) :empty clone-participants? :copy :else :share-only)))
-        _ (host-call-uninterruptibly (:ctx room) #(interpreters/fork-batch! (:ctx room) sci-plan token))
-        _ (when *after-fork-copies* (*after-fork-copies* room))
-        ;; until the child is stamped and attached, any failure drops the
-        ;; batch and, once the world fork exists, discards it: the world fork
-        ;; and the parent's log under the room lock, then the stamp (it reads
-        ;; the child's state in a host item of the child and throws when the
-        ;; child was released meanwhile) and the attach
-        forked (volatile! nil)
-        [fork parent-log child]
-        (try
-          (let [[fork parent-log]
-                (with-room-lock room
-                  (ensure-room-work-admitted! room :fork-room)
-                  (preparation/assert-quiescent! room)
-                  (let [fork (systems/fork! (:ctx room)
-                                            (cond-> {:meta {:room-id new-id :parent-id (:id room)
-                                                            :origin-slug (or (:origin-slug @(:meta room)) (:slug room))}
-                                                     :journal forks/journal!
-                                                     :on-discard (fn [payload]
-                                                                   (when-let [r @room*] (fork-discarded! r @published? payload)))
-                                                     :init-state (rctx/birth-init token birth)}
-                                              (:bases fork-opts) (assoc :bases (:bases fork-opts))))]
-                    (vreset! forked fork)
-                    [fork (log room)]))
-                child (rctx/stamp-born! (:world fork))]
-            (interpreters/attach-batch! token child)
-            [fork parent-log child])
-          (catch Throwable t
-            (interpreters/drop-batch! token)
-            (when-let [fork @forked]
-              (try (vygg/discard! fork {})
-                   (catch Throwable cleanup-error (.addSuppressed t cleanup-error))))
-            (throw t)))]
-    (try
-      (let [conv-id (conversation-id room)
-            origin-slug (or (:origin-slug @(:meta room)) (:slug room))
-            ;; the fork's messages persist under the conversation of the fork
-            ;; chain's root, on the messages store branched in the child
-            fork-store (some-> (srooms/msgs-conn-for-slug child origin-slug) store-dh/make)
-            _ (claim-room-world! child new-id)
-            owner (room-scope/start! child)
-            child-bus (bus-with-peer-relay child new-id :fork owner
-                                           (cond-> {:history parent-log}
-                                             fork-store
-                                             (assoc :durable-append!
-                                                    (fn [msg]
-                                                      (when (rstore/message-shape? msg)
-                                                        (rstore/-store-message! fork-store conv-id msg))))))
-            new-room (->Room new-id new-slug
-                             (str (:title room) " · fork " short-uuid)
-                             (:id room)
-                             (atom {})
-                             child-bus
-                             child
-                             (count parent-log)
-                             fork-store
-                             (atom (assoc (dissoc @(:meta room) :dvergr/owned-listeners
-                                                  preparation/leases-key fork-transfer-state-key
-                                                  none-claim-key ::stopped)
-                                          :forked-from (:id room)
-                                          ;; the durable room whose grants govern
-                                          ;; every fork below it
-                                          :origin-slug origin-slug
-                                          :conversation-id conv-id))
-                             fork
-                             (random-uuid)
-                             nil
-                             (atom owner) (atom nil))]
-        (vreset! room* new-room)
-        ;; B2: a granted fork's wallet is funded before anything runs in it;
-        ;; a refused grant discards the fresh fork (below)
-        (when-let [resources (not-empty (:grant fork-opts))]
-          (forks/grant! (or (rreg/lookup (rstore/slug->room-id origin-slug))
-                            (throw (ex-info "A fork's grant needs its durable room's ledger"
-                                            {:type ::no-ledger :origin-slug origin-slug})))
-                        (:id fork) (:ctx room) child resources))
-        (agent-run/initialize-unpublished-room-admission! new-id child)
-        (when clone-participants?
-          (clone-participants! room new-room true))
-        (with-room-lock new-room
-          (rreg/register-fork! new-room (:id room) (:id fork))
-          (vreset! published? true))
-        (post-event! {:type :dvergr/fork-created
-                      :dvergr/origin new-id
-                      :dvergr/parent (:id room)
-                      :isolation :ctx
-                      :fork/id (:id fork)})
-        new-room)
-      (catch Throwable error
-        (when-not @published?
-          (when-let [constructed @room*]
-            (try (leave-all! constructed)
-                 (catch Throwable cleanup-error (.addSuppressed error cleanup-error)))
-            (try (when-let [drop-room! (load/resolve! 'dvergr.agent.room-context/drop-room!)]
-                   (drop-room! new-id))
-                 (catch Throwable cleanup-error (.addSuppressed error cleanup-error))))
-          ;; the empty fork's world closes with its discard
-          (try (vygg/discard! fork {})
-               (catch Throwable cleanup-error (.addSuppressed error cleanup-error))))
-        (throw error)))))
-
 (defn- rollback-fork-construction!
   [{:keys [parent child state published? owner]}]
   (when-not @published?
@@ -2252,6 +2128,157 @@
                    (throw (ex-info "Constructor rollback refuses a published Room"
                                    {:type ::published-construction :room-id (:id child)})))))))
   nil)
+
+(defn- discard-unpublished-fork! [fork]
+  (let [{:keys [status operation cleanup hook-status] :as current} (vygg/status fork)
+        result (cond
+                 (= :open status) (vygg/discard! fork {})
+                 (and (= :incomplete status) (= :discard operation)) (vygg/recover! fork)
+                 (and (= :discarded status) (or (= :failed cleanup) (= :failed hook-status)))
+                 (vygg/recover! fork)
+                 :else current)]
+    (when-not (and (= :discarded (:status result)) (= :done (:cleanup result))
+                   (not (#{:failed :pending} (:hook-status result))))
+      (throw (ex-info "Unpublished fork discard is unconfirmed"
+                      {:fork/id (:id fork) :settlement result})))))
+
+(defn- construct-ctx-fork!
+  "A `:ctx` fork of `room` (spec F1, note §3.1):
+   1. admission under the parent's lock, released before the child's
+      participants start;
+   2. the layer fork of the parent's world (`:bases` from `fork-opts`),
+      owned by the parent's root scope, journaled (F6a: 5c-2 makes the row
+      durable);
+   3. nothing for F9: the parent's runtime is fork-local and retired in the
+      child at its first gate entry;
+   4–6. the fork Room on the child world: a bus of its own whose log starts
+      with the parent's, durable to the messages store resolved in the child
+      (which branches it);
+   7. its own runtime owner, participants cloned from their factories (not
+      SCI ones: step 6);
+   8. registered with its topology edge, then `:dvergr/fork-created`.
+   A failure before publication discards the fork."
+  [room {:keys [clone-participants? fork-opts plan birth] :or {clone-participants? true}}
+   lease {:keys [token forked child owner published?]}]
+  (let [short-uuid (subs (str (random-uuid)) 0 8)
+        new-slug (str (:slug room) "/fork-" short-uuid)
+        new-id (rstore/slug->room-id new-slug)
+        ;; port step 6d slice 1. The child's token, minted now: its SCI batch
+        ;; (heap copies, share pointers) is registered under it in a host item
+        ;; of the parent BEFORE the world fork, and the fork's `:init-state`
+        ;; gives the child that token and its boundary from its first slice,
+        ;; so inherited code never runs on the parent's heap. Interim until
+        ;; the layer's affine plan (slice 2) puts both cuts in one item: parent
+        ;; slices between the copy item and the world fork are in the child's
+        ;; world state but not in its heap (the heap is behind the world).
+        sci-plan (with-room-lock room
+                   (ensure-room-work-admitted! room :fork-room)
+                   (preparation/assert-quiescent! room true)
+                   ((load/resolve! 'dvergr.agent.room-context/fork-plan)
+                    room (cond (= :empty plan) :empty clone-participants? :copy :else :share-only)))
+        _ (host-call-uninterruptibly (:ctx room) #(interpreters/fork-batch! (:ctx room) sci-plan token))
+        _ (when *after-fork-copies* (*after-fork-copies* room))
+        ;; until the child is stamped and attached, any failure drops the
+        ;; batch and, once the world fork exists, discards it: the world fork
+        ;; and the parent's log under the room lock, then the stamp (it reads
+        ;; the child's state in a host item of the child and throws when the
+        ;; child was released meanwhile) and the attach
+        [fork parent-log]
+        (with-room-lock room
+          (ensure-room-work-admitted! room :fork-room)
+          (preparation/assert-quiescent! room true)
+          (let [fork (systems/fork! (:ctx room)
+                                    (cond-> {:meta {:room-id new-id :parent-id (:id room)
+                                                    :origin-slug (or (:origin-slug @(:meta room)) (:slug room))}
+                                             :journal forks/journal!
+                                             :on-discard (fn [payload]
+                                                           (when-let [r @child] (fork-discarded! r @published? payload)))
+                                             :init-state (rctx/birth-init token birth)}
+                                      (:bases fork-opts) (assoc :bases (:bases fork-opts))))]
+            (vreset! forked fork)
+            [fork (log room)]))
+        child-world (rctx/stamp-born! (:world fork))]
+    (interpreters/attach-batch! token child-world)
+    (let [conv-id (conversation-id room)
+          origin-slug (or (:origin-slug @(:meta room)) (:slug room))
+          ;; the fork's messages persist under the conversation of the fork
+          ;; chain's root, on the messages store branched in the child
+          fork-store (some-> (srooms/msgs-conn-for-slug child-world origin-slug) store-dh/make)
+          _ (claim-room-world! child-world new-id)
+          runtime-owner (room-scope/start! child-world)
+          _ (vreset! owner runtime-owner)
+          child-bus (bus-with-peer-relay child-world new-id :fork runtime-owner
+                                         (cond-> {:history parent-log}
+                                           fork-store
+                                           (assoc :durable-append!
+                                                  (fn [msg]
+                                                    (when (rstore/message-shape? msg)
+                                                      (rstore/-store-message! fork-store conv-id msg))))))
+          new-room (->Room new-id new-slug
+                           (str (:title room) " · fork " short-uuid)
+                           (:id room)
+                           (atom {})
+                           child-bus
+                           child-world
+                           (count parent-log)
+                           fork-store
+                           (atom (assoc (dissoc @(:meta room) :dvergr/owned-listeners
+                                                preparation/leases-key fork-transfer-state-key
+                                                none-claim-key ::stopped)
+                                        :forked-from (:id room)
+                                        ;; the durable room whose grants govern
+                                        ;; every fork below it
+                                        :origin-slug origin-slug
+                                        :conversation-id conv-id))
+                           fork
+                           (random-uuid)
+                           nil
+                           (atom runtime-owner) (atom nil))]
+      (vreset! child new-room)
+      ;; B2: a granted fork's wallet is funded before anything runs in it;
+      ;; a refused grant discards the fresh fork (below)
+      (when-let [resources (not-empty (:grant fork-opts))]
+        (forks/grant! (or (rreg/lookup (rstore/slug->room-id origin-slug))
+                          (throw (ex-info "A fork's grant needs its durable room's ledger"
+                                          {:type ::no-ledger :origin-slug origin-slug})))
+                      (:id fork) (:ctx room) child-world resources))
+      (agent-run/initialize-unpublished-room-admission! new-id child-world)
+      (when clone-participants?
+        (clone-participants! room new-room true))
+      (preparation/with-host-current!
+       lease #(with-room-lock new-room
+                (rreg/register-fork! new-room (:id room) (:id fork))
+                (vreset! published? true)))
+      (post-event! {:type :dvergr/fork-created
+                    :dvergr/origin new-id
+                    :dvergr/parent (:id room)
+                    :isolation :ctx
+                    :fork/id (:id fork)})
+      new-room)))
+
+(defn- ctx-fork-room! [room opts]
+  (host/refuse-in-body! "fork-room" {:room-id (:id room)})
+  (when (v2/cw)
+    (throw (ex-info "A Room fork is constructed off every world's gate" {:type ::gate-held})))
+  (preparation/with-fork-construction!
+   room
+   (fn [lease]
+     (let [token (random-uuid)
+           acquisition {:parent room :child (volatile! nil) :owner (volatile! nil)
+                        :published? (volatile! false) :state (atom {:done #{}})
+                        :token token :forked (volatile! nil)}
+           rollback! (fn [a]
+                       (rollback-fork-construction! a)
+                       (when-let [fork @(:forked a)] (discard-unpublished-fork! fork))
+                       (interpreters/drop-batch! token))]
+       (try (construct-ctx-fork! room opts lease acquisition)
+            (catch Throwable error
+              (when-not @(:published? acquisition)
+                (try (rollback! acquisition)
+                     (catch Throwable cleanup-error
+                       (preparation/retain-host-cleanup! lease {token acquisition} rollback!)
+                       (.addSuppressed error cleanup-error))))
+              (throw error)))))))
 
 (defn- fork-room-locked
   "A `:none` fork of `room`: it shares the parent's world. Participants are
