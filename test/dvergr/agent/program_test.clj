@@ -408,7 +408,7 @@
                           {:task :coordinate
                            :resources {resource/microdollars 10M}})
                   [rc parent-work] (deref parent-runtime 2000
-                                                  [::timeout nil])
+                                          [::timeout nil])
                   child (binding [v2/*world* (:ctx parent-work)]
                           (#'program/own-child!
                            rc
@@ -472,7 +472,7 @@
                           {:task :coordinate
                            :resources {resource/microdollars 10M}})
                   [rc parent-work] (deref parent-runtime 2000
-                                                  [::timeout nil])
+                                          [::timeout nil])
                   child-future
                   (future
                     (binding [v2/*world* (:ctx parent-work)]
@@ -2612,7 +2612,6 @@
         (deliver parent-runtime [::closed nil])
         (close-resource-test-room! room conn)))))
 
-
 (deftest a-sandbox-reads-spend-of-its-own-subtree-only
   (let [[room conn] (resource-test-room :budget-sandbox)
         [r a b] (repeatedly 3 random-uuid)
@@ -2643,8 +2642,6 @@
       (finally
         (doseq [id [a b r]] (run/finish! id :completed))
         (close-resource-test-room! room conn)))))
-
-
 
 (deftest a-run-its-program-ended-waits-for-its-children-a-stopped-one-cancels-them
   ;; R6 as the supervisor had it: a program that ended (here: its own
