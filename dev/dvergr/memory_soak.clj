@@ -39,7 +39,7 @@
            [java.util Map]))
 
 (def ^:private wait-ms 60000)
-(def ^:private defaults {:rounds 5 :warmup-rounds 2 :rooms 2 :runs 3 :steps 3 :verify-rows? false})
+(def ^:private defaults {:rounds 5 :warmup-rounds 2 :rooms 2 :runs 3 :steps 3 :verify-rows? false :storage? false})
 
 (def ^:private team
   (-> (roster/make-roster {:id :memory/soak})
