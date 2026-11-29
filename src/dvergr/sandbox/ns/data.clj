@@ -212,20 +212,38 @@
                             'next-event sandbox-work/not-ported
                             'untap!     sandbox-work/not-ported}
                              task-var (assoc 'task task-var))
-                           (cond-> '{latest      [([work-fn] [opts work-fn]) "Switch-to-latest admission: a new value cancels the running item; the replacement starts once it has ended."]
-                             serial      [([work-fn] [opts work-fn]) "FIFO admission, one item at a time, bounded waiting :capacity."]
-                             busy        [([work-fn] [opts work-fn]) "Exhaust admission: a value arriving while an item runs or waits is dropped."]
-                             parallel    [([work-fn] [opts work-fn]) "FIFO admission with up to :concurrency items at a time."]
-                             controller  [([work-fn] [opts work-fn]) "Admission with explicit :strategy (:latest :serial :busy :parallel)."]
+                           (cond-> '{latest      [([work-fn] [opts work-fn]) "Switch-to-latest admission: a new value cancels the running item; the replacement starts once it has ended."
+                                                  [:function [:=> [:cat ifn?] :any] [:=> [:cat :map ifn?] :any]]]
+                             serial      [([work-fn] [opts work-fn]) "FIFO admission, one item at a time, bounded waiting :capacity."
+                                          [:function [:=> [:cat ifn?] :any] [:=> [:cat :map ifn?] :any]]]
+                             busy        [([work-fn] [opts work-fn]) "Exhaust admission: a value arriving while an item runs or waits is dropped."
+                                          [:function [:=> [:cat ifn?] :any] [:=> [:cat :map ifn?] :any]]]
+                             parallel    [([work-fn] [opts work-fn]) "FIFO admission with up to :concurrency items at a time."
+                                          [:function [:=> [:cat ifn?] :any] [:=> [:cat :map ifn?] :any]]]
+                             controller  [([work-fn] [opts work-fn]) "Admission with explicit :strategy (:latest :serial :busy :parallel)."
+                                          [:function [:=> [:cat ifn?] :any] [:=> [:cat :map ifn?] :any]]]
                              task        [([& body]) "org.replikativ.spindel.v2.core/task: the work fn returns a task (or computation, or a plain value) per item."]
-                             submit!     [([controller value] [controller id value]) "Hand a value to the controller without waiting; its id, or nil when closed or full."]
-                             snapshot    [([controller]) "Counters and lifecycle (:work/active :work/queued … :terminal?), no live handles."]
-                             completion  [([controller]) "The controller's task: await it to join its end (passive)."]
-                             close!      [([controller]) "Stop admission; accepted values still run, then it ends."]
-                             cancel!     [([controller]) "Stop admission, drop waiting values, cancel running items."]
-                             events      [([controller]) "Not available on this engine (event taps); use completion and snapshot."]
-                             next-event  [([source]) "Not available on this engine."]
-                             untap!      [([controller source]) "Not available on this engine."]}
+                             submit!     [([controller value] [controller id value]) "Hand a value to the controller without waiting; its id, or nil when closed or full."
+                                          [:function [:=> [:cat :any :any] [:maybe :uuid]]
+                                           [:=> [:cat :any :any :any] :any]]]
+                             snapshot    [([controller]) "Counters and lifecycle (:work/active :work/queued … :terminal?), no live handles."
+                                          [:=> [:cat :any]
+                                           [:map [:work/active :int] [:work/queued :int]
+                                            [:work/strategy [:enum :latest :serial :busy :parallel]]
+                                            [:work/completed :int] [:work/failed :int] [:work/cancelled :int]
+                                            [:work/dropped :int] [:phase :keyword] [:terminal? :boolean]]]]
+                             completion  [([controller]) "The controller's task: await it to join its end (passive)."
+                                          [:=> [:cat :any] :any]]
+                             close!      [([controller]) "Stop admission; accepted values still run, then it ends."
+                                          [:=> [:cat :any] :nil]]
+                             cancel!     [([controller]) "Stop admission, drop waiting values, cancel running items."
+                                          [:=> [:cat :any] :nil]]
+                             events      [([controller]) "Not available on this engine (event taps); use completion and snapshot."
+                                          [:=> [:cat :any] :nil]]
+                             next-event  [([source]) "Not available on this engine."
+                                          [:=> [:cat :any] :nil]]
+                             untap!      [([controller source]) "Not available on this engine."
+                                          [:=> [:cat :any :any] :nil]]}
                              (not task-var) (dissoc 'task)))))))
 
 (defn- funded-world-opts
