@@ -135,7 +135,9 @@
       (is (= 2 (ts/install-tool-schema! conn extended)))
       ;; An older compatible process may race after the extension. Its subset
       ;; must neither fail nor retract the already-installed field.
-      (is (= 1 (ts/install-tool-schema! conn base)))
+      (let [before (d/commit-id @conn)]
+        (is (= 1 (ts/install-tool-schema! conn base)))
+        (is (= before (d/commit-id @conn))))
       (is (= :db.type/string
              (:db/valueType
               (d/entity @conn :tool-input.schema-extension/value))))
