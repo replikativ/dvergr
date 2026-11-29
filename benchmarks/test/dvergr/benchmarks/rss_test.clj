@@ -59,7 +59,8 @@
 (deftest rss-repair-through-real-sci-tools-and-disposal
   (doseq [variant [:unchanged :repaired :failed :scaffold-changed]]
     (let [room (d/make-room {:id :rss-coding-run :ctx (ctx/world) :store (memory/make)})
-          _ (workspace/open-memory-workspace! room)
+          repo (workspace/open-memory-workspace! room)
+          repo-cfg (:config @repo)
           source (if (= :unchanged variant) rss/original-source repaired-source)
           team (roster/make-agent (roster/make-roster)
                                   {:id :coder :tools #{:clojure_eval}
@@ -122,7 +123,10 @@
                               [?call :tool-call/input ?input]] @(traces/connection room))))
                 (is (= 2 @calls))))))
         (finally
-          (d/close-room! room))))))
+          (try (d/close-room! room)
+               (finally
+                 (try (db/release repo)
+                      (finally (db/delete-database repo-cfg))))))))))
 
 (deftest scaffold-capture-fails-closed
   (let [verify (:verify (rss/evaluator))]
