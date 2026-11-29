@@ -65,7 +65,6 @@
             [dvergr.principal :as principal]
             [dvergr.runtime.host-lifetime :as host-lifetime]
             [org.replikativ.spindel.v2.core :as v2]
-            [org.replikativ.spindel.yggdrasil :as ygg]
             [taoensso.telemere :as tel]
             [dvergr.scheduler.core :as scheduler]
             [dvergr.substrate.load :as load]))

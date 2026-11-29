@@ -43,7 +43,6 @@
             [dvergr.orchestration.skills :as skills]
             [dvergr.orchestration.tasks :as tasks]
             [dvergr.system.db :as sdb]
-            [org.replikativ.spindel.yggdrasil :as ygg]
             [dvergr.audio.stt :as stt]
             [dvergr.rooms.messages :as messages]
             [dvergr.substrate.geschichte :as geschichte]))

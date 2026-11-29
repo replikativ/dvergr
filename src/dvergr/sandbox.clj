@@ -17,7 +17,6 @@
             [clojure.string :as str]
             [datahike.api :as dh]
             [org.replikativ.spindel.v2.core :as v2]
-            [org.replikativ.spindel.yggdrasil :as ygg]
             [dvergr.sci.clojure-test :as sci-test]
             [dvergr.sandbox.ns.intake :as ns-intake]
             [dvergr.sandbox.ns.codec :as ns-codec]
