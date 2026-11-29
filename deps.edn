@@ -47,8 +47,9 @@
         ;; is.simm.partial-cps.*). Every released dependency now depends on it;
         ;; only the :local checkouts below still exclude the old is.simm jar,
         ;; for checkouts that predate the move.
-        ;; 0.1.72: what the pinned engine-v2 spindel needs (binding restorers).
-        org.replikativ/partial-cps {:mvn/version "0.1.72"}
+        ;; 0.1.74: bounded continuation nesting (sibling helpers), so AOT
+        ;; class file names stay under the 255-byte limit (build-harness).
+        org.replikativ/partial-cps {:mvn/version "0.1.74"}
 
         ;; Spindel — Reactive runtime with CoW forking.
         ;; 0.1.35 (#27 lost-wakeup redesign + follow-ups): continuation
