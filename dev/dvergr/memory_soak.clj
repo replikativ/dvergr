@@ -293,7 +293,7 @@
           {}
           (range rooms)))
 
-(defn- gates [samples verify-rows?]
+(defn- gates [samples idle-threads verify-rows?]
   (let [initial (first samples)
         heap (m/heap-gate samples)
         must-close (mapv vector [:rooms :open-worlds :open-room-stores :live-runs])
@@ -307,7 +307,12 @@
                                 (when-not (every? #{expected} series)
                                   [path {:expected expected :series series}]))))
                       expected)
-        noise-paths [[:threads :platform] [:threads :virtual-estimate] [:threads :fd-count] [:files :scratch-files]]
+        platform-series (mapv #(get-in % [:threads :platform]) samples)
+        warm-threads (get-in initial [:threads :platform-threads])
+        new-threads (into (sorted-map)
+                          (remove (fn [[id _]] (contains? warm-threads id)))
+                          (:platform-threads idle-threads))
+        noise-paths [[:threads :virtual-estimate] [:threads :fd-count] [:files :scratch-files]]
         sustained (into {}
                         (keep (fn [path]
                                 (let [series (mapv #(get-in % path) samples)]
@@ -321,9 +326,11 @@
         survivors (mapv #(count (:survivors %)) samples)
         pins (mapv #(get-in % [:work :pins-after-sweep]) (rest samples))]
     {:heap heap :resource-growth changed :sustained-excess sustained
+     :platform-threads {:during-load platform-series :after-cooldown (:platform idle-threads)
+                        :new-after-cooldown new-threads}
      :terminal-worlds-sampled (count terminal) :row-failures row-failures
      :weak-survivors survivors :pins-after-sweep pins
-     :pass? (and (:pass? heap) (empty? changed) (empty? sustained) (empty? row-failures)
+     :pass? (and (:pass? heap) (empty? changed) (empty? sustained) (empty? new-threads) (empty? row-failures)
                  (pos? (count terminal)) (every? zero? survivors) (every? zero? pins))}))
 
 (defn- soak [stem {:keys [warmup-rounds rounds verify-rows?] :as options}]
@@ -346,10 +353,15 @@
                                {:round round :work value :unregistered @closed
                                 :allocation (dissoc measurement :value)
                                 :per-step (m/per-unit measurement (:steps value))}))))
-              hist-end (m/histogram! stem :end)]
+              hist-end (m/histogram! stem :end)
+              ;; Sample before shutting down process-wide services, after cached workers can expire.
+              cooldown-ms 75000
+              _ (Thread/sleep cooldown-ms)
+              idle-threads (m/thread-census stem)]
           {:samples samples :histograms [hist-start hist-end]
            :histogram-growth (m/histogram-growth stem [hist-start hist-end])
-           :gates (gates samples verify-rows?)
+           :cooldown-ms cooldown-ms :idle-threads idle-threads
+           :gates (gates samples idle-threads verify-rows?)
            :allocation-spread (m/summarize (map :per-step (rest samples)))}))
       (finally
         (swap! @#'registry/pre-register-hooks dissoc ::world)
