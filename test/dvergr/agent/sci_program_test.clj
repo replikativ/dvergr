@@ -242,7 +242,7 @@
 
 (deftest cancellation-retains-the-wallet-until-native-work-acknowledges
   (let [[room conn] (#'fixtures/resource-test-room :sci-physical-cancel-test)
-        entered (promise) release (promise)
+        entered (promise) release (promise) interrupted (promise) checked (promise)
         resources {"microUSD" 100M "model-dispatch" 2M}]
     (try
       (binding [v2/*world* (:ctx room)]
@@ -253,19 +253,24 @@
                       (fn [_ _ _ check!]
                         (deliver entered true)
                         (loop []
-                          (when-not (try @release (catch InterruptedException _ false)) (recur)))
-                        (check!)
+                          (when-not (try @release (catch InterruptedException _ (deliver interrupted true) false))
+                            (recur)))
+                        ;; The native wait consumed the worker interrupt.
+                        (try (check!) (deliver checked :continued)
+                             (catch Exception e (deliver checked :stopped) (throw e)))
                         {:value :late})]
           (let [h (program/hire! room (team (definition "(defn main [_] :unused)"))
                                  :coordinator {:task nil :resources resources :settlement :discard})
                 result (future @h)]
             (is (= true (deref entered 10000 :not-entered)))
             (program/cancel! room h)
+            (is (= true (deref interrupted 5000 :missing)))
             (is (not (realized? result)))
             (is (every? zero? (vals (resource/balance room))))
             (is (= resources (resource/run-wallet-balance room (program/run-id h))))
             (deliver release true)
             (is (= :cancelled (:run/status (deref result 25000 {}))))
+            (is (= :stopped (deref checked 1000 :missing)))
             (is (= resources (resource/balance room))))))
       (finally
         (deliver release true)

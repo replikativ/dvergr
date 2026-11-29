@@ -48,6 +48,7 @@
             [dvergr.tools :as tools]
             [hasch.core :as hasch]
             [org.replikativ.spindel.v2.core :as v2]
+            [sci.interrupt :as interrupt]
             [taoensso.telemere :as tel])
   (:import [java.nio.charset StandardCharsets]
            [java.util UUID]))
@@ -990,7 +991,7 @@
 
 (defn- execute-sci-program
   "Run a pinned SCI program as a task (a child of the Run's task): its
-   evaluation is host work (`blocking`), interrupted when the Run is
+   evaluation is cancellable host work, interrupted when the Run is
    cancelled. Its `:timeout-ms` bounds it inside the Run's own deadline: the
    Run has one deadline (K5), so the program's is the earlier of the two,
    raced by the Run's task. The SCI working context comes with port step 6."
@@ -998,8 +999,12 @@
   (let [program (:agent/program agent)]
     (v2/task
      (let [outcome
-           (host/blocking
-            (let [chat-ctx
+           (host/cancellable
+            (let [stopped? (volatile! false)
+                  ;; Setup or native work can consume the worker interrupt.
+                  ;; Keep the Run cancellation visible to later SCI checkpoints.
+                  _ (host/on-cancel! #(vreset! stopped? true))
+                  chat-ctx
                   (new-program-context control-room work-room run-id agent 0.0 chat-id rc)]
               (register-cleanup!
                rc
@@ -1012,8 +1017,8 @@
                              (sci-program/execute!
                               (chat-context/sci-context-in chat-ctx (:ctx work-room))
                               program task
-                              #(when (Thread/interrupted)
-                                 (throw (InterruptedException. "SCI program interrupted")))))]
+                              #(when (or @stopped? (.isInterrupted (Thread/currentThread)))
+                                 (interrupt/interrupt! "SCI program interrupted"))))]
                 (select-keys result [:value]))))]
        (program-result :completed (:value outcome))))))
 
