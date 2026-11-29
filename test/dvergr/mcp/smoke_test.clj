@@ -326,7 +326,7 @@
                  (.bind (java.net.UnixDomainSocketAddress/of (str home "/mcp.sock"))))
           accepted (promise)
           _ (future (try (deliver accepted (.accept sock)) (catch Exception _ nil)))
-          p (.start (doto (ProcessBuilder. ["bb" "bin/dvergr-mcp" "--no-start" "--wait-s" "15"])
+          p (.start (doto (ProcessBuilder. ["bb" "bin/dvergr-mcp" "--no-start"])
                       (-> .environment (.put "DVERGR_HOME" home))))
           out (BufferedWriter. (OutputStreamWriter. (.getOutputStream p)))
           in (BufferedReader. (InputStreamReader. (.getInputStream p)))
