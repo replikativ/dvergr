@@ -364,21 +364,24 @@
         orphan (first (record r (random-uuid) 0))
         fresh (str checkpoint/pin-prefix (name (:id (:room r))) "." (random-uuid) "." (random-uuid))
         refused? #(= ::host/requires-host (in-body r %))]
-    (testing "the sweep, with an expiry due and an orphan pin"
-      (is (refused? #(checkpoint/sweep-pins! {:release-before (java.util.Date.)})))
-      (is (= rec (held r t)) "nothing released")
-      (is (pinned? r orphan) "nothing deleted"))
-    (testing "pins"
-      (is (refused? #(checkpoint/pin! (:hk r) (:base r) fresh)))
-      (is (not (contains? (set (yp/branches (:hk r))) (keyword fresh))) "no pin made")
-      (is (refused? #(checkpoint/unpin! (:hk r) (:base r) (checkpoint/pin-name orphan))))
-      (is (pinned? r orphan) "no pin deleted")
-      (is (refused? #(checkpoint/pin-bases! {:slug "sweep-in-body"} rec)))
-      (is (refused? #(checkpoint/unpin-bases! {:slug "sweep-in-body"} rec)))
-      (is (pinned? r rec)))
-    (testing "the reads and writes a resume and a gap make"
-      (is (refused? #(checkpoint/room-inventory (:id (:room r)))))
-      (is (refused? #(checkpoint/preflight! (:room r) (:room r) rec)))
-      (is (refused? #(checkpoint/exact-bases (:ctx (:room r)) (constantly nil))))
-      (is (refused? #(checkpoint/write! {:control-room (:room r) :run-id t})))
-      (is (= rec (held r t)) "no record written"))))
+    (try
+      (testing "the sweep, with an expiry due and an orphan pin"
+        (is (refused? #(checkpoint/sweep-pins! {:release-before (java.util.Date.)})))
+        (is (= rec (held r t)) "nothing released")
+        (is (pinned? r orphan) "nothing deleted"))
+      (testing "pins"
+        (is (refused? #(checkpoint/pin! (:hk r) (:base r) fresh)))
+        (is (not (contains? (set (yp/branches (:hk r))) (keyword fresh))) "no pin made")
+        (is (refused? #(checkpoint/unpin! (:hk r) (:base r) (checkpoint/pin-name orphan))))
+        (is (pinned? r orphan) "no pin deleted")
+        (is (refused? #(checkpoint/pin-bases! {:slug "sweep-in-body"} rec)))
+        (is (refused? #(checkpoint/unpin-bases! {:slug "sweep-in-body"} rec)))
+        (is (pinned? r rec)))
+      (testing "the reads and writes a resume and a gap make"
+        (is (refused? #(checkpoint/room-inventory (:id (:room r)))))
+        (is (refused? #(checkpoint/preflight! (:room r) (:room r) rec)))
+        (is (refused? #(checkpoint/exact-bases (:ctx (:room r)) (constantly nil))))
+        (is (refused? #(checkpoint/write! {:control-room (:room r) :run-id t})))
+        (is (= rec (held r t)) "no record written"))
+      (finally
+        (checkpoint/unpin! (:hk r) (:base r) (checkpoint/pin-name orphan))))))

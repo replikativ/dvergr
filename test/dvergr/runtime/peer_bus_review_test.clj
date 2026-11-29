@@ -31,12 +31,15 @@
 ;; tree) for one test; rooms are worlds of their own, `:ctx` forks are layer
 ;; forks of them.
 (defn- with-control [test-fn]
-  (let [control (control/create!)]
+  (let [preexisting (set (registry/list-rooms))
+        control (control/create!)]
     (try
       (test-fn)
       (finally
-        (doseq [room (registry/list-rooms)] (d/close-room! room))
-        (control/stop! control)))))
+        (try
+          (doseq [room (remove preexisting (registry/list-rooms))]
+            (d/close-room! room))
+          (finally (control/stop! control)))))))
 
 (use-fixtures :each with-control)
 

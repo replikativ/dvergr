@@ -18,7 +18,8 @@
             [dvergr.rooms.forks :as forks]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.substrate.datahike :as substrate]
-            [dvergr.substrate.systems :as systems]))
+            [dvergr.substrate.systems :as systems]
+            [org.replikativ.spindel.v2.yggdrasil :as ygg]))
 
 (defn- with-world [f]
   (let [room (d/make-room {:id (keyword (str "settlement-truth-" (random-uuid))) :ctx (rctx/world)
@@ -39,13 +40,24 @@
                                      :db/cardinality :db.cardinality/one}]})]
           (swap! connections conj conn)
           (dh/transact conn [{:datum/id :entry :datum/text "parent"}])))
-      (let [w (world/open! room (random-uuid) :automatic)]
-        (doseq [sid sids]
-          (dh/transact (:conn (systems/system (:ctx (:work w)) sid)) [{:datum/id :entry :datum/text "child"}]))
-        (f room w sids @connections))
+      (let [w (world/open! room (random-uuid) :automatic)
+            fork (:work w)]
+        (try
+          (doseq [sid sids]
+            (dh/transact (:conn (systems/system (:ctx fork) sid))
+                         [{:datum/id :entry :datum/text "child"}]))
+          (f room w sids @connections)
+          (finally
+            ;; A partial merge owns its structural recovery root. Resolve the
+            ;; injected fault before closing its parent or releasing its stores.
+            (when (= :incomplete (d/fork-status fork))
+              (let [result (ygg/recover! (d/fork-handle fork))]
+                (when-not (and (= :merged (:status result))
+                               (nil? (registry/lookup (:id fork))))
+                  (throw (ex-info "Settlement fixture did not recover its fork" result))))))))
       (finally
-        ;; the parent's close ends the world; its end discards what is left
-        (d/close-room! room)
+        (when-let [result (d/close-room! room)]
+          (throw (ex-info "Settlement fixture did not close its room" result)))
         (doseq [conn @connections] (dh/release conn))
         (doseq [cfg configs] (dh/delete-database cfg))))))
 
@@ -54,17 +66,23 @@
    frontier guard), after the first landed."
   [f]
   (let [merge-room d/merge-room
-        landed (atom nil)]
-    (with-redefs [d/merge-room
-                  (fn ([p fork] (merge-room p fork {}))
-                    ([p fork opts]
-                     (merge-room p fork (assoc opts :guard (fn [sid _]
-                                                             (if @landed
-                                                               (when (not= sid @landed)
-                                                                 (throw (ex-info "Second system cannot finish settlement"
-                                                                                 {:test/failure :partial-merge})))
-                                                               (reset! landed sid)))))))]
-      (f landed))))
+        landed (atom nil)
+        failing? (atom true)]
+    (try
+      (with-redefs [d/merge-room
+                    (fn ([p fork] (merge-room p fork {}))
+                      ([p fork opts]
+                       (merge-room p fork
+                                   (assoc opts :guard
+                                          (fn [sid _]
+                                            (when @failing?
+                                              (if-let [first-system @landed]
+                                                (when (not= sid first-system)
+                                                  (throw (ex-info "Second system cannot finish settlement"
+                                                                  {:test/failure :partial-merge})))
+                                                (reset! landed sid))))))))]
+        (f landed))
+      (finally (reset! failing? false)))))
 
 (deftest partial-mutation-is-recovery-not-review-or-success
   (with-world
