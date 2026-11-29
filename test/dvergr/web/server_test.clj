@@ -5,8 +5,7 @@
             [dvergr.principal]
             [dvergr.tools :as tools]
             [hato.client :as http]
-            [jsonista.core :as json]
-            [org.replikativ.spindel.engine.context :as ctx]))
+            [jsonista.core :as json]))
 
 (def ^:private json-mapper
   (json/object-mapper {:decode-key-fn keyword}))
@@ -18,12 +17,7 @@
 ;; ============================================================================
 
 (defn- make-mock-daemon []
-  ;; :execution-ctx must satisfy spindel's PState protocol — the
-  ;; handler binds it as *execution-context* and registry/* calls
-  ;; ec/get-state on it. A bare atom doesn't implement PState; use
-  ;; a real (empty) execution context instead.
   {:config {}
-   :execution-ctx (ctx/create-execution-context)
    :discourse-room nil
    :telegram-ch nil
    :http-server nil

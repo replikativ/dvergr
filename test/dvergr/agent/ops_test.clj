@@ -14,9 +14,7 @@
             [dvergr.agent.persona :as persona]
             [dvergr.chat.schema :as schema]
             [dvergr.substrate.paths :as paths]
-            [dvergr.system.db :as sdb]
-            [org.replikativ.spindel.engine.context :as sctx]
-            [org.replikativ.spindel.engine.core :as ec]))
+            [dvergr.system.db :as sdb]))
 
 (def ^:dynamic *conn* nil)
 
@@ -27,18 +25,14 @@
         tmp-home (str (io/file (System/getProperty "java.io.tmpdir")
                                (str "dvergr-ops-test-" (random-uuid))))]
     (dh/create-database cfg)
-    (let [conn (dh/connect cfg)
-          ctx  (sctx/create-execution-context)]
+    (let [conn (dh/connect cfg)]
       (schema/install-schema! conn)
       (paths/set-home! tmp-home)
       ;; RF5 S3: ops actor reads now resolve the global system-db. Reset its
       ;; cached conn so it rebuilds against THIS test's tmp home (the prior
       ;; test's home was deleted in teardown — a stale conn would hang).
       (reset! @#'sdb/conn-atom nil)
-      (binding [*conn* conn
-                ec/*execution-context* ctx]
-        (ec/swap-state! [:external-refs "dvergr-chat-db"]
-                        (constantly {:conn conn}))
+      (binding [*conn* conn]
         (try (f)
              (finally
                (reset! @#'sdb/conn-atom nil)

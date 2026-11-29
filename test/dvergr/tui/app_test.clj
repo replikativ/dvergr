@@ -15,7 +15,7 @@
             [dvergr.agent.turn :as turn]
             [dvergr.agent.room-context :as room-context]
             [dvergr.chat.context :as cctx]
-            [org.replikativ.spindel.engine.context :as ctx]
+            [org.replikativ.spindel.engine.context :as render-ctx]
             [org.replikativ.spindel.engine.impl.simple :as engine]
             [org.replikativ.spindel-tui.components.text-input :as ti]
             [org.replikativ.spindel-tui.components.spinner :as spinner]
@@ -119,10 +119,13 @@
     (is (str/includes? text "invoke · clojure_eval"))
     (is (str/includes? text "run 12345678"))))
 
-(defn- room-harness [c room-id extra-signals]
-  (h/harness
-   {:execution-context c
-    :signals (merge {:view-mode :room :current-room room-id
+(defn- render-harness [opts]
+  (let [{:keys [stop! ctx] :as harness} (h/harness opts)]
+    (assoc harness :stop! #(try (stop!) (finally (render-ctx/close-context! ctx))))))
+
+(defn- room-harness [room-id extra-signals]
+  (render-harness
+   {:signals (merge {:view-mode :room :current-room room-id
                      :scroll 0 :room-messages []
                      :input (ti/text-input-state :prompt "» ")}
                     extra-signals)
@@ -132,12 +135,11 @@
 
 (deftest room-view-renders-conversation-and-activity
   (testing "the :room view (mirror) shows chat + tool activity, reactively"
-    (let [c    (ctx/create-execution-context)
-          room (d/room :tg-view (runtime/world))
+    (let [room (d/room :tg-view (runtime/world))
           _ (d/post! room (d/message :alice :var "search please"))
           _ (d/post! room (d/message :var :_activity "🔧 grep" nil {:role :tool}))
           _ (d/post! room (d/message :var :alice "found it"))
-          hh   (room-harness c :tg-view nil)
+          hh   (room-harness :tg-view nil)
           stop-mirror! (start-mirror! hh)]
       (try
         (is (wait-frame hh #(and (str/includes? % "search please")
@@ -147,15 +149,13 @@
         (finally
           (stop-mirror!)
           ((:stop! hh))
-          (ctx/close-context! c)
           (d/close-room! room))))))
 
 (deftest room-mirror-rerenders-on-new-message
   (testing "a new bus message re-renders the :room view with no keypress/resize"
-    (let [c    (ctx/create-execution-context)
-          room (d/room :tg-watch (runtime/world))
+    (let [room (d/room :tg-watch (runtime/world))
           _ (d/post! room (d/message :alice :var "first message"))
-          hh   (room-harness c :tg-watch nil)
+          hh   (room-harness :tg-watch nil)
           stop-mirror! (start-mirror! hh)]
       (try
         (is (wait-frame hh #(str/includes? % "first message")))
@@ -166,15 +166,13 @@
         (finally
           (stop-mirror!)
           ((:stop! hh))
-          (ctx/close-context! c)
           (d/close-room! room))))))
 
 (deftest room-mirror-clears-status-on-agent-reply
   (testing "the mirror flips :status :idle when an agent reply becomes the
             latest message; tool activity keeps it running"
-    (let [c    (ctx/create-execution-context)
-          room (d/room :dm-st (runtime/world))
-          hh   (room-harness c :dm-st {:status :running
+    (let [room (d/room :dm-st (runtime/world))
+          hh   (room-harness :dm-st {:status :running
                                        :spinner (spinner/spinner-state :dots)})
           stop-mirror! (start-mirror! hh)]
       (try
@@ -183,14 +181,11 @@
         (is (wait-frame hh #(str/includes? % "grep")))
         (is (= :running ((:get hh) :status)) "tool activity keeps it running")
         (d/post! room (d/message :bot :alice "done" nil {:role :assistant}))
-        (is (loop [n 0] (cond (= :idle ((:get hh) :status)) true
-                              (>= n 200) false
-                              :else (do (Thread/sleep 20) (recur (inc n)))))
+        (is (wait-frame hh (fn [_] (= :idle ((:get hh) :status))))
             ":status cleared to :idle when the reply landed")
         (finally
           (stop-mirror!)
           ((:stop! hh))
-          (ctx/close-context! c)
           (d/close-room! room))))))
 
 (def ^:private register-room-turn!   turn/register-room-turn!)
@@ -200,8 +195,7 @@
   (let [room (d/room :silent-turn (runtime/world))
         chat (room-context/ensure-ctx! room :bot {})
         open-dashboard (fn []
-                         (let [ctx (ctx/create-execution-context)
-                               h (room-harness ctx (:id room) {:status :running})]
+                         (let [h (room-harness (:id room) {:status :running})]
                            (assoc h :stop-mirror! (start-mirror! h))))
         first-view (open-dashboard)
         second-view (open-dashboard)]
@@ -219,8 +213,7 @@
         (unregister-room-turn! (:id room) :bot)
         (doseq [h [first-view second-view]]
           ((:stop-mirror! h))
-          ((:stop! h))
-          (ctx/close-context! (:ctx h)))
+          ((:stop! h)))
         (d/close-room! room)))))
 
 (deftest daemon-room-turn-registry-cancels
@@ -247,17 +240,15 @@
 (deftest room-escape-cancels-running-turn-else-leaves
   (testing "Esc in :room cancels an in-flight turn (stays in room); when idle
             it leaves to :tree"
-    (let [c    (ctx/create-execution-context)
-          world (runtime/world)
+    (let [world (runtime/world)
           id (random-uuid)
           turn (cctx/create-chat-context {:execution-context world :chat-id id :budget-dollars 0.01 :with-sci? false})
-          hh   (h/harness
-                {:execution-context c
-                 :signals {:view-mode :room :current-room :dm-esc
+          hh   (render-harness
+                {:signals {:view-mode :room :current-room :dm-esc
                            :scroll 0 :room-messages []
                            :input (ti/text-input-state :prompt "» ")}
                  :render (fn [sm w ht] (dashboard-view sm w ht))
-                 :on-key (fn [sm ev] (dashboard-on-key {:execution-ctx c} sm ev (atom nil)))
+                 :on-key (fn [sm ev] (dashboard-on-key {} sm ev (atom nil)))
                  :size   {:width 80 :height 30}})]
       (try
         (let [run-id (register-room-turn! :dm-esc :bot turn)]
@@ -270,42 +261,36 @@
         (finally
           (unregister-room-turn! :dm-esc :bot)
           ((:stop! hh))
-          (ctx/close-context! c)
           (cctx/close-chat! turn)
           (dh/delete-database {:store {:backend :memory :id id}})
           (v2/release-world! world))))))
 
 (deftest create-room-from-dashboard
-  (let [c (ctx/create-execution-context)
-        requests (atom [])
-        hh (h/harness {:execution-context c
-                       :signals {:view-mode :create-room
-                                 :input (ti/text-input-state :value "  demo  ")}
-                       :render (fn [_ _ _] [])
-                       :on-key (fn [signals event] (dashboard-on-key {} signals event (atom nil)))})]
+  (let [requests (atom [])
+        hh (render-harness {:signals {:view-mode :create-room
+                                      :input (ti/text-input-state :value "  demo  ")}
+                            :render (fn [_ _ _] [])
+                            :on-key (fn [signals event] (dashboard-on-key {} signals event (atom nil)))})]
     (try
       (with-redefs [rooms/create-room! (fn [opts] (swap! requests conj opts) :demo)]
         ((:send-key hh) {:key "enter"}))
       (is (= [{:title "demo" :slug "demo" :type :internal}] @requests))
       (is (= :tree ((:get hh) :view-mode)))
       (finally
-        ((:stop! hh))
-        (ctx/close-context! c)))))
+        ((:stop! hh))))))
 
 (deftest room-input-routes-to-agent-and-reply-renders
   (testing "typing in a 1-agent room addresses that agent via room-target (no
             UI selection, no adapter); the agent's reply lands in the room and
             the mirror renders it — no daemon, no LLM"
-    (let [c    (ctx/create-execution-context)
-          room (d/room :dm-bot (runtime/world))
+    (let [room (d/room :dm-bot (runtime/world))
           _ (d/join room (d/scripted :bot ["reply from bot"] (:ctx room)))
-          hh   (h/harness
-                {:execution-context c
-                 :signals {:view-mode :room :current-room :dm-bot
+          hh   (render-harness
+                {:signals {:view-mode :room :current-room :dm-bot
                            :scroll 0 :room-messages []
                            :input (ti/text-input-state :prompt "» " :value "ping")}
                  :render (fn [sm w ht] (dashboard-view sm w ht))
-                 :on-key (fn [sm ev] (dashboard-on-key {:execution-ctx c} sm ev (atom nil)))
+                 :on-key (fn [sm ev] (dashboard-on-key {} sm ev (atom nil)))
                  :size   {:width 80 :height 30}})
           stop-mirror! (start-mirror! hh)]
       (try
@@ -320,5 +305,4 @@
         (finally
           (stop-mirror!)
           ((:stop! hh))
-          (ctx/close-context! c)
           (d/close-room! room))))))

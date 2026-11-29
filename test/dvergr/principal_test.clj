@@ -19,9 +19,8 @@
             [dvergr.substrate.paths]
             [dvergr.security.allowlist :as allowlist]
             [dvergr.tools :as tools]
-            [org.replikativ.spindel.engine.context :as ctx]
-            [org.replikativ.spindel.core :as sp]
-            [org.replikativ.spindel.engine.core :as ec]))
+            [dvergr.runtime.ctx :as runtime]
+            [org.replikativ.spindel.v2.core :as v2]))
 
 (def alice {:principal/id "party/alice" :principal/kind :human :principal/scopes #{:dvergr/admin}})
 (def bob {:principal/id "party/bob" :principal/kind :human :principal/scopes #{:dvergr/admin}})
@@ -98,18 +97,11 @@
 
 (use-fixtures :each
   (fn [f]
-    (let [c (ctx/create-execution-context)
-          rooms [(d/make-room {:id :authz-open :ctx c :store (memory/make)})
-                 (d/make-room {:id :authz-closed :ctx c :store (memory/make)})]]
-      (try
-        (binding [ec/*execution-context* c]
-          (run! rreg/register! rooms))
-        (binding [*rooms* rooms] (f))
-        (finally
-          ;; These Rooms share one root executor: drain every owner first,
-          ;; then release the context once, rather than closing the first
-          ;; Room's root underneath its still-registered sibling.
-          (ts/close-registered-rooms!))))))
+    (try
+      (let [rooms (mapv #(d/make-room {:id % :ctx (runtime/world) :store (memory/make)})
+                        [:authz-open :authz-closed])]
+        (binding [*rooms* rooms] (f)))
+      (finally (ts/close-registered-rooms!)))))
 
 (defn- only-open
   "Anyone may list; only Alice reads and writes a room, the open one."
@@ -340,10 +332,9 @@
     [seen (fn [_ r] (swap! seen conj [(:action r) (:resource r) (:resolved r)]) (allow? r))]))
 
 (deftest a-merge-needs-a-merge-on-the-parent-and-a-read-of-the-fork
-  (let [fork (d/make-room {:id :authz-fork :parent-id :authz-open :ctx (:execution-ctx (daemon nil))
+  (let [fork (d/make-room {:id :authz-fork :parent-id :authz-open :ctx (runtime/world)
                            :store (memory/make)})]
     (try
-      (binding [ec/*execution-context* (:execution-ctx (daemon nil))] (rreg/register! fork))
       (let [[seen authz] (recorder (constantly true))]
         (ops/authorize! (daemon authz) alice :room/merge {:room "authz-fork"})
         (is (= [[:read [:room "authz-fork"] {:room "authz-fork"}]
@@ -407,7 +398,7 @@
   (let [seen (atom [])
         asked (promise)
         calls (atom 0)
-        r (d/make-room {:id :authz-turn :store (memory/make)})
+        r (d/make-room {:id :authz-turn :ctx (runtime/world) :store (memory/make)})
         tool-call {:id "t1" :name "read_file" :input {:path "/nothing-here"}}]
     (try
       (principal/configure! {:authorize (fn [p req]
@@ -419,12 +410,12 @@
                                              (if (= 1 (swap! calls inc))
                                                {:content "" :tool-calls [tool-call] :usage {} :stop-reason :tool-use}
                                                {:content "done" :tool-calls [] :usage {} :stop-reason :stop}))]
-        (binding [ec/*execution-context* (:ctx r)]
+        (binding [v2/*world* (:ctx r)]
           (d/join r ((requiring-resolve 'dvergr.discourse.llm/llm-agent)
                      {:id :worker :spec {:provider :test :model "stub"}
                       :tools {"read_file" (tools/get-tool "read_file")}})))
-        (binding [ec/*execution-context* (:ctx r)]
-          (sp/spawn! (sp/spin (sp/await (d/ask r :worker {:content "read it"})))))
+        (binding [v2/*world* (:ctx r)]
+          (v2/task (v2/await (d/ask r :worker {:content "read it"}))))
         (do
           (is (true? (deref asked 30000 ::timeout)) "the turn reached the authorizer")))
       (let [[p req] (first @seen)]
@@ -451,7 +442,6 @@
   (with-system-db
     (let [granted (atom [])
           fail? (atom false)
-          c (:execution-ctx (daemon nil))
           dmn (assoc-in (daemon (constantly true)) [:config :auth :on-created]
                         (fn [p r] (when @fail? (throw (ex-info "grant store down" {})))
                           (swap! granted conj [(:principal/id p) r])))
@@ -460,7 +450,7 @@
                                          (swap! made inc)
                                          (dvergr.system.db/create-room! {:slug slug :name title})
                                          (when-not (rreg/lookup (keyword slug))
-                                           (rreg/register! (d/make-room {:id (keyword slug) :ctx c :store (memory/make)})))
+                                           (d/make-room {:id (keyword slug) :ctx (runtime/world) :store (memory/make)}))
                                          (keyword slug))]
         (try
           (testing "a failed grant fails the create; the same call again grants it"
@@ -487,21 +477,19 @@
               (is (= #{[:write [:global] nil] [:write [:agent "var"] nil] [:write [:agent "huginn"] nil]}
                      (set @seen)))))
           (finally
-            (binding [ec/*execution-context* c]
-              (doseq [k [:authz-a :authz-l]]
-                (when-let [r (rreg/lookup k)] (d/close-room! r {:close-context? false}))))))))))
+            (doseq [k [:authz-a :authz-l]]
+              (when-let [r (rreg/lookup k)] (d/close-room! r)))))))))
 
 (deftest a-principal-opens-its-own-dm-with-an-agent
   (with-system-db
-    (let [opened (atom [])
-          c (:execution-ctx (daemon nil))]
+    (let [opened (atom [])]
       (with-redefs [dvergr.orchestration.daemon/ensure-agent-room!
                     (fn [_ agent-id & [{:keys [slug]}]]
                       (let [slug (or slug (str "dm-" (name agent-id)))]
                         (swap! opened conj slug)
                         (dvergr.system.db/create-room! {:slug slug :name slug})
                         (or (rreg/lookup (keyword slug))
-                            (doto (d/make-room {:id (keyword slug) :ctx c :store (memory/make)}) rreg/register!))))]
+                            (d/make-room {:id (keyword slug) :ctx (runtime/world) :store (memory/make)}))))]
         (try
           (let [dmn (daemon (constantly true))]
             (ops/invoke dmn alice :agent/open {:id "var"})
@@ -512,9 +500,8 @@
               (is (not= a b) "each principal its own")
               (is (every? #(re-matches #"dm-var-[0-9a-f]{8}" %) [a b]))))
           (finally
-            (binding [ec/*execution-context* c]
-              (doseq [s @opened]
-                (when-let [r (rreg/lookup (keyword s))] (d/close-room! r {:close-context? false}))))))))))
+            (doseq [s @opened]
+              (when-let [r (rreg/lookup (keyword s))] (d/close-room! r)))))))))
 
 (deftest a-forged-local-is-refused-by-decide-itself
   (is (false? (:allow? (principal/decide {:config {:auth {:authorize (constantly true)}}}
@@ -588,14 +575,13 @@
 
 (deftest a-claim-holds-only-the-room-its-create-made
   (with-system-db
-    (let [c (:execution-ctx (daemon nil))
-          dmn (daemon (constantly true))
+    (let [dmn (daemon (constantly true))
           fail? (atom false)]
       (with-redefs [rooms/create-room! (fn [{:keys [slug title]}]
                                          (when @fail? (throw (ex-info "provisioning failed" {})))
                                          (dvergr.system.db/create-room! {:slug slug :name title})
                                          (when-not (rreg/lookup (keyword slug))
-                                           (rreg/register! (d/make-room {:id (keyword slug) :ctx c :store (memory/make)})))
+                                           (d/make-room {:id (keyword slug) :ctx (runtime/world) :store (memory/make)}))
                                          (keyword slug))]
         (try
           (testing "a create that fails to provision releases its claim"
@@ -615,9 +601,8 @@
             (is (= 409 (ops/error-status (try (ops/invoke dmn bob :room/create {:title "C" :slug "authz-c"}) nil
                                               (catch clojure.lang.ExceptionInfo e e))))))
           (finally
-            (binding [ec/*execution-context* c]
-              (doseq [k [:authz-b :authz-c]]
-                (when-let [r (rreg/lookup k)] (d/close-room! r {:close-context? false}))))))))))
+            (doseq [k [:authz-b :authz-c]]
+              (when-let [r (rreg/lookup k)] (d/close-room! r)))))))))
 
 (deftest telegram-owners-are-numeric-ids
   (is (nil? (dvergr.orchestration.daemon/check-telegram-owners! {:owners [12345]})))
@@ -633,8 +618,7 @@
 
 (deftest a-slug-taken-over-mid-create-is-not-granted
   (with-system-db
-    (let [c (:execution-ctx (daemon nil))
-          granted (atom [])
+    (let [granted (atom [])
           dmn (assoc-in (daemon (constantly true)) [:config :auth :on-created] (fn [p r] (swap! granted conj r)))]
       (with-redefs [rooms/create-room! (fn [{:keys [slug title]}]
                                          ;; the process takes the slug over while this create provisions

@@ -15,8 +15,7 @@
             [dvergr.room.registry :as rreg]
             [dvergr.room.store.memory :as memory]
             [jsonista.core :as json]
-            [org.replikativ.spindel.engine.context :as ctx]
-            [org.replikativ.spindel.engine.core :as ec])
+            [dvergr.runtime.ctx :as runtime])
   (:import (java.net URI)
            (java.net.http HttpClient HttpRequest HttpRequest$BodyPublishers HttpResponse$BodyHandlers)))
 
@@ -30,21 +29,15 @@
           (or (= [:global] resource)
               (and (= "party/alice" (:principal/id p)) (= {:room "mcp-authz-open"} resolved))))))
 
-(def ^:dynamic *ctx* nil)
-
-(defn- daemon [c] {:execution-ctx c :config {:auth {:authorize (fn [p r] (@authorize p r))}}})
+(defn- daemon [] {:config {:auth {:authorize (fn [p r] (@authorize p r))}}})
 
 (use-fixtures :each
   (fn [f]
-    (let [c (ctx/create-execution-context)
-          rooms [(d/make-room {:id :mcp-authz-open :ctx c :store (memory/make)})
-                 (d/make-room {:id :mcp-authz-closed :ctx c :store (memory/make)})]
-          policy @authorize]
+    (let [policy @authorize]
       (try
-        (binding [ec/*execution-context* c] (run! rreg/register! rooms))
-        (binding [*ctx* c]
-          ;; a value, not the binding: HTTP requests run on other threads
-          (with-redefs [server/current-daemon (constantly (daemon c))] (f)))
+        (doseq [id [:mcp-authz-open :mcp-authz-closed]]
+          (d/make-room {:id id :ctx (runtime/world) :store (memory/make)}))
+        (with-redefs [server/current-daemon (constantly (daemon))] (f))
         (finally
           (reset! authorize policy)
           (ts/close-registered-rooms!))))))
@@ -124,9 +117,8 @@
         notified (promise)
         dropped (promise)
         subs @#'server/resource-subs
-        room (binding [ec/*execution-context* *ctx*] (rreg/lookup :mcp-authz-open))
-        change! #(binding [ec/*execution-context* *ctx*]
-                   (run/finish! (:run/id (run/start! room :worker (random-uuid) nil)) :completed))]
+        room (rreg/lookup :mcp-authz-open)
+        change! #(run/finish! (:run/id (run/start! room :worker (random-uuid) nil)) :completed)]
     (testing "bob may not subscribe at all"
       (is (= -32002 (get-in (json-rpc/handle-message (session bob {:dvergr/profile "admin"})
                                                      {:jsonrpc "2.0" :id 7 :method "resources/subscribe"
