@@ -77,8 +77,7 @@
   (let [calls (atom [])
         principal {:principal/id "party/test" :principal/kind :human
                    :principal/scopes #{:toolset/rooms}}
-        host {:execution-ctx (Object.)
-              :config {:auth {:authorize (fn [p request]
+        host {:config {:auth {:authorize (fn [p request]
                                            (swap! calls conj [p (:op request)])
                                            false)}}}
         c (init! (server/session-context (fn [_]) (surface/selection {}) principal))
@@ -90,9 +89,9 @@
         (is (true? (:isError result)))
         (is (re-find #"(?i)not authorized|denied" (-> result :content first :text)))
         (is (= [[principal :room/list]] @calls)))
+      (is (thrown? clojure.lang.ExceptionInfo (server/set-host! :invalid-host)))
       (finally (server/set-host! nil)))
-    (is (true? (get-in (call) [:result :isError])) "clearing restores no-host refusal")
-    (is (thrown? clojure.lang.ExceptionInfo (server/set-host! {})))))
+    (is (true? (get-in (call) [:result :isError])) "clearing restores no-host refusal")))
 
 ;; ============================================================================
 ;; Profiles, annotations, schemas, results
