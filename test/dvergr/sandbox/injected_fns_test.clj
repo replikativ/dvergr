@@ -2,6 +2,7 @@
   "Regression tests for behavior of individual fns injected into the agent SCI
    sandbox: room fork/merge/discard/participants, git/log, codec entity
    decoding, env/keys, skills authoring/promotion/find, scheduler/create."
+  (:refer-clojure :exclude [await])
   (:require [clojure.java.io :as jio]
             [clojure.java.shell :as shell]
             [clojure.string :as str]
