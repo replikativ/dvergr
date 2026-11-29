@@ -325,39 +325,44 @@
 
 (deftest an-agent-acts-on-its-own-rooms-and-those-it-takes-part-in
   (let [ec (runtime-ctx/world)
+        home (d/make-room {:id :authority-home :ctx ec :store (memory/make)})
         sink (effects/make-sink)]
     (try
-      (binding [v2/*world* ec]
-        (let [home (d/make-room {:id :authority-home :ctx ec :store (memory/make)})
-              other (d/make-room {:id :authority-other :ctx ec :store (memory/make)})
-              fx (effects/boundary-resolver (constantly {:agent-id :var :room-runtime-id (:id home)})
-                                            sink
-                                            {:relations #(authority/relations (rreg/list-rooms))})
-              ops (ns-kb/room-ops-map ec nil (select-keys home [:id :incarnation])
-                                      {:acting-agent (constantly :var) :effects fx})
-              post! ('post! ops)]
-          (testing "its own room"
-            (is (:posted-to (post! (:id home) {:content "here"}))))
-          (testing "another room it takes no part in: refused, and receipted as authority's"
-            (is (thrown-with-msg? Exception #"may not write" (post! (:id other) {:content "there"})))
-            (is (empty? (d/messages other {})))
-            (is (= [:denied :authority] ((juxt :decision :by) (last @sink)))))
-          (testing "a fork of its room"
-            (let [fork (('fork! ops) (:id home))]
-              (is (:posted-to (post! (:id fork) {:content "in the fork"})))
-              (is (some? (('discard! ops) (:id fork))) "and it may discard it")))
-          (testing "a room it joins"
-            (d/join other (d/participant {:id :var :on-message (constantly nil)}))
-            (is (:posted-to (post! (:id other) {:content "now a participant"})))
-            (is (thrown-with-msg? Exception #"may not admin" (('delete! ops) (:id other)))
-                "but it does not own it"))
-          (testing "an MCP connection keeps its reach"
-            (let [mcp (ns-kb/room-ops-map ec nil (select-keys home [:id :incarnation])
-                                          {:effects (effects/boundary-resolver
-                                                     (constantly {:agent-id :mcp/code}) sink
-                                                     {:relations #(authority/relations (rreg/list-rooms))})})]
-              (is (some? (('get mcp) (:id other))))))))
-      (finally (v2/release-world! ec)))))
+      (let [other (d/make-room {:id :authority-other :ctx (runtime-ctx/world)
+                                :store (memory/make)})]
+        (try
+          (binding [v2/*world* ec]
+            (let [fx (effects/boundary-resolver (constantly {:agent-id :var :room-runtime-id (:id home)})
+                                                sink
+                                                {:relations #(authority/relations (rreg/list-rooms))})
+                  ops (ns-kb/room-ops-map ec nil (select-keys home [:id :incarnation])
+                                          {:acting-agent (constantly :var) :effects fx})
+                  post! ('post! ops)]
+              (testing "its own room"
+                (is (:posted-to (post! (:id home) {:content "here"}))))
+              (testing "another room it takes no part in: refused, and receipted as authority's"
+                (is (thrown-with-msg? Exception #"may not write" (post! (:id other) {:content "there"})))
+                (is (empty? (d/messages other {})))
+                (is (= [:denied :authority] ((juxt :decision :by) (last @sink)))))
+              (testing "a fork of its room"
+                (let [fork (('fork! ops) (:id home))]
+                  (is (:posted-to (post! (:id fork) {:content "in the fork"})))
+                  (is (some? (('discard! ops) (:id fork))) "and it may discard it")))
+              (testing "a room it joins"
+                (d/join other (d/participant {:id :var :on-message (constantly nil)}))
+                (is (:posted-to (post! (:id other) {:content "now a participant"})))
+                (is (thrown-with-msg? Exception #"may not admin" (('delete! ops) (:id other)))
+                    "but it does not own it"))
+              (testing "an MCP connection keeps its reach"
+                (let [mcp (ns-kb/room-ops-map ec nil (select-keys home [:id :incarnation])
+                                              {:effects (effects/boundary-resolver
+                                                         (constantly {:agent-id :mcp/code}) sink
+                                                         {:relations #(authority/relations (rreg/list-rooms))})})]
+                  (is (some? (('get mcp) (:id other))))))))
+          (finally
+            (is (nil? (d/close-room! other))))))
+      (finally
+        (is (nil? (d/close-room! home)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Answering handlers: record, replay, faults
