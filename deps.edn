@@ -121,7 +121,8 @@
         ;; 0.1.150 fixes await/mult lost wakeups and untap cancellation races.
         ;; The engine-v2 revision verified with the Dvergr integration candidate.
         org.replikativ/spindel     {:git/url "https://github.com/replikativ/spindel"
-                                    :git/sha "65db53857e35eb16717ca2b892dad0b0601bb036"}
+                                    :git/sha "65db53857e35eb16717ca2b892dad0b0601bb036"
+                                    :exclusions [org.replikativ/yggdrasil]}
         ;; probabilistic inference in forkable worlds, split out of spindel:
         ;; the sandbox's infer/ and dist/ namespaces (foerster.core, .dist).
         ;; 0.1.45: savepoint inference throughout, resample-move, tempering,
@@ -132,7 +133,8 @@
         ;; re-exported effects, the current distributions; MIT licence.
         ;; The engine-v2 Foerster port joins inference work on sandbox cancellation.
         org.replikativ/foerster    {:git/url "https://github.com/replikativ/foerster"
-                                    :git/sha "047110f2c23b5454cc800de046f85973494e6451"}
+                                    :git/sha "047110f2c23b5454cc800de046f85973494e6451"
+                                    :exclusions [org.replikativ/spindel]}
 
         ;; muschel — bash → AST → safely runnable shell.
         ;; muschel.session.spindel is fork-aware via spindel/fork-context
@@ -182,7 +184,8 @@
                                     :exclusions  [org.babashka/sci]}
 
         ;; Scriptum — CoW Lucene indices for fulltext search
-        org.replikativ/scriptum    {:mvn/version "0.1.32"}
+        org.replikativ/scriptum    {:mvn/version "0.1.32"
+                                    :exclusions [org.replikativ/yggdrasil]}
 
         ;; Briefkasten (local IMAP mirror) is OPTIONAL — it backs dvergr.intake.mail
         ;; only, and pulls the jakarta-mail tree, so it lives in the
