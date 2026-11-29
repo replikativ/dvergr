@@ -60,17 +60,20 @@
     (let [prev-home (paths/home)
           base (str (System/getProperty "java.io.tmpdir") "/dvergr-checkpoint-run-" (random-uuid))
           seed (seed-repo! (str base "/seed"))]
-      (paths/set-home! (str base "/home"))
-      (sdb/reset-conn!)
-      (with-redefs [gs/sandbox-repo (constantly seed)
-                    providers/ensure-initialized! (constantly nil)]
-        (let [dmn (daemon/start! {:agents {}})]
-          (try
-            (binding [*daemon* dmn *base* base] (f))
-            (finally
-              (try (daemon/stop! dmn) (catch Exception _))
-              (sdb/reset-conn!)
-              (paths/set-home! prev-home))))))))
+      (try
+        (paths/set-home! (str base "/home"))
+        (sdb/reset-conn!)
+        (with-redefs [gs/sandbox-repo (constantly seed)
+                      providers/ensure-initialized! (constantly nil)]
+          (let [dmn (daemon/start! {:agents {}})]
+            (try
+              (binding [*daemon* dmn *base* base] (f))
+              (finally
+                (is (= :stopped (daemon/stop! dmn))
+                    "the checkpoint fixture releases its daemon")))))
+        (finally
+          (sdb/reset-conn!)
+          (paths/set-home! prev-home))))))
 
 (defn- op [k args] (ops/invoke *daemon* principal/local-principal k args))
 
