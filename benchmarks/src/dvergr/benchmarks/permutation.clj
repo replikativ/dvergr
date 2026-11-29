@@ -91,8 +91,8 @@
 
 (defn- offline! [world]
   (sandbox-io/install-http-fixture! world
-   {:id offline-id :env {}
-    :transport (fn [_] {:status 404 :headers {} :body "Offline coding fixture"})}))
+                                    {:id offline-id :env {}
+                                     :transport (fn [_] {:status 404 :headers {} :body "Offline coding fixture"})}))
 
 (defn definition []
   (environment/make-environment

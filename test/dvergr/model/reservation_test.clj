@@ -622,7 +622,7 @@
     3M 10000000M
     (fn [room run-id]
       (let [ctx (chat-ctx/create-chat-context {:title "funded successor" :with-sci? false
-                                                :execution-context (:ctx room)})
+                                               :execution-context (:ctx room)})
             old "accounts/fireworks/models/kimi-k2p5"
             successor "accounts/fireworks/models/kimi-k3"
             sent (atom nil)

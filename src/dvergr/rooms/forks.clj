@@ -872,20 +872,20 @@
                 (when room (d/adoption-settled! room op payload root-id))
                 (when commit! (commit! (d/settlement-descriptor h))))]
      (with-settling
-      (:fork/id descriptor)
-      #(translating {}
-                  (case operation
-                    :merge
-                    (vygg/merge! h {:owner owner
-                                    :precheck (fn [_] (when prepare! (prepare! descriptor)))
-                                    :guard (fn [sid _]
-                                             (if origin-slug
-                                               (srooms/assert-system-merge-permitted! origin-slug h sid)
-                                               true))
-                                    :on-merge (fn [p] (hook :merge p))})
-                    :discard
-                    (do (when prepare! (prepare! descriptor))
-                        (vygg/discard! h {:owner owner :on-discard (fn [p] (hook :discard p))})))))
+       (:fork/id descriptor)
+       #(translating {}
+                     (case operation
+                       :merge
+                       (vygg/merge! h {:owner owner
+                                       :precheck (fn [_] (when prepare! (prepare! descriptor)))
+                                       :guard (fn [sid _]
+                                                (if origin-slug
+                                                  (srooms/assert-system-merge-permitted! origin-slug h sid)
+                                                  true))
+                                       :on-merge (fn [p] (hook :merge p))})
+                       :discard
+                       (do (when prepare! (prepare! descriptor))
+                           (vygg/discard! h {:owner owner :on-discard (fn [p] (hook :discard p))})))))
      (settled-node node h operation))))
 
 (defn retry-settlement-commit!

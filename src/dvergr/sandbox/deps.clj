@@ -798,8 +798,8 @@
             ;; the basis already has is skipped and adds nothing.
               added (with-bindings {#'clojure.core/*repl* true}
                       (repl-deps/add-libs (if (map? libs)
-                                           libs
-                                           (into {} (for [c coords] [c {:mvn/version "RELEASE"}])))))
+                                            libs
+                                            (into {} (for [c coords] [c {:mvn/version "RELEASE"}])))))
             ;; Only now, after the load succeeded, is the agent entitled to
             ;; require what it asked for: the namespaces the requested libs'
             ;; jars newly provided when add-libs (this call, or an earlier one

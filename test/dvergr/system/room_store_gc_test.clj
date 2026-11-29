@@ -103,26 +103,26 @@
     (rooms/ensure-granted-kb! (:id a) (:kb b))
     (with-gc true
       (fn []
-       (let [a-before (current-and-history a) b-before (current-and-history b)]
+        (let [a-before (current-and-history a) b-before (current-and-history b)]
         ;; what the daemon passes for `:retention-days 1`
-        (let [report (rooms/gc-stores! {:remove-before (java.util.Date.)})
-              a-reports (get-in report [:systems (:id a)])]
-          (is (= (count (sdb/all-rooms)) (:rooms report)) (pr-str report))
-          (is (contains? (:system-db report) :reclaimed) (pr-str (:system-db report)))
-          (testing "a room KB's orphaned blobs (a dead branch's) are reclaimed: the collection ran and was awaited"
-            (is (pos? (long (or (:reclaimed (get a-reports (:kb-sid a))) 0)))
-                (pr-str (get a-reports (:kb-sid a)))))
-          (testing "every collected system reports its outcome, none merely started"
-            (is (seq a-reports))
-            (is (every? #(and (map? %) (not (contains? % :error))) (vals a-reports)) (pr-str a-reports)))
-          (testing "a KB attached :read from another room is not collected by it"
-            (is (not (contains? a-reports (:kb-sid b))) (pr-str (keys a-reports)))
-            (is (contains? (get-in report [:systems (:id b)]) (:kb-sid b)) "only by its owner"))
-          (testing "the data is intact and its history kept despite the retention"
-            (is (= [39 (set (range 40))] (pop a-before)))
-            (is (< 40 (peek a-before)) "a's 40 overwrites are commits")
-            (is (= a-before (current-and-history a)))
-            (is (= b-before (current-and-history b))))))))))
+          (let [report (rooms/gc-stores! {:remove-before (java.util.Date.)})
+                a-reports (get-in report [:systems (:id a)])]
+            (is (= (count (sdb/all-rooms)) (:rooms report)) (pr-str report))
+            (is (contains? (:system-db report) :reclaimed) (pr-str (:system-db report)))
+            (testing "a room KB's orphaned blobs (a dead branch's) are reclaimed: the collection ran and was awaited"
+              (is (pos? (long (or (:reclaimed (get a-reports (:kb-sid a))) 0)))
+                  (pr-str (get a-reports (:kb-sid a)))))
+            (testing "every collected system reports its outcome, none merely started"
+              (is (seq a-reports))
+              (is (every? #(and (map? %) (not (contains? % :error))) (vals a-reports)) (pr-str a-reports)))
+            (testing "a KB attached :read from another room is not collected by it"
+              (is (not (contains? a-reports (:kb-sid b))) (pr-str (keys a-reports)))
+              (is (contains? (get-in report [:systems (:id b)]) (:kb-sid b)) "only by its owner"))
+            (testing "the data is intact and its history kept despite the retention"
+              (is (= [39 (set (range 40))] (pop a-before)))
+              (is (< 40 (peek a-before)) "a's 40 overwrites are commits")
+              (is (= a-before (current-and-history a)))
+              (is (= b-before (current-and-history b))))))))))
 
 (deftest a-disabled-gc-still-refuses
   (with-gc false

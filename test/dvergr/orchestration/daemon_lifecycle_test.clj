@@ -145,7 +145,6 @@
             "var autostarts from its definition file even with no :agents config")
         (finally (daemon/stop! d))))))
 
-
 (deftest a-start-recovers-every-ledger-before-any-room-admits
   ;; the home lock is the process's from start to stop, and a restart in the
   ;; same process takes it again; at the restart every hydrated Room's ledger
@@ -170,11 +169,11 @@
           admit agent-run/open-room-admission!
           recover droom/recover-ledgers!]
       (with-redefs [recovery/ensure-ledger-recovered! (fn [room]
-                                                       (ensure room)
+                                                        (ensure room)
                                                        ;; its first completion (later calls find it done)
-                                                       (swap! events #(cond-> %
-                                                                        (not (some #{[:recovered (:id room)]} %))
-                                                                        (conj [:recovered (:id room)]))))
+                                                        (swap! events #(cond-> %
+                                                                         (not (some #{[:recovered (:id room)]} %))
+                                                                         (conj [:recovered (:id room)]))))
                     agent-run/reconcile-orphaned-runs! (fn [room]
                                                          (swap! events conj [:reconciled (:id room)])
                                                          (reconcile room))

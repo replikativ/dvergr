@@ -1497,12 +1497,12 @@
                                 (join-room! room admitted-run-ids deadline))
                        ;; still stuck: reported, and they stay registered
                        open-forks (into held (keep (fn [fork]
-                                                   (let [r (try (close-room! fork {:deadline-ms (remaining)})
-                                                                (catch clojure.lang.ExceptionInfo e
-                                                                  (if (= ::room-lifecycle-in-progress (:type (ex-data e)))
-                                                                    {:status :stuck :open {:settling true}}
-                                                                    (throw e))))]
-                                                     (when (= :stuck (:status r)) [(:id fork) (:open r)]))))
+                                                     (let [r (try (close-room! fork {:deadline-ms (remaining)})
+                                                                  (catch clojure.lang.ExceptionInfo e
+                                                                    (if (= ::room-lifecycle-in-progress (:type (ex-data e)))
+                                                                      {:status :stuck :open {:settling true}}
+                                                                      (throw e))))]
+                                                       (when (= :stuck (:status r)) [(:id fork) (:open r)]))))
                                         (remove #(contains? held (:id %)) stuck-forks))
                        open (cond-> open (seq open-forks) (assoc :forks open-forks))]
                    (cond
@@ -1858,34 +1858,34 @@
                                                  (systems/abandon! (fork-handle f)))])))
                          forks)]
      (reduce
-          (fn [acc fork]
-            (let [r (try (close-room! fork {:deadline-ms deadline-ms})
-                         (catch clojure.lang.ExceptionInfo e
-                           (if (= ::room-lifecycle-in-progress (:type (ex-data e)))
-                             {:status :stuck :open {:settling true}}
-                             (throw e))))
-                  acc (if (get abandoned (:id (root-of fork)))
-                        (update acc :abandoned conj (:id fork))
-                        (update acc :not-abandoned conj (:id fork)))]
-              (if (= :stuck (:status r))
-                (assoc-in acc [:stuck (:id fork)] (:open r))
-                (do
+      (fn [acc fork]
+        (let [r (try (close-room! fork {:deadline-ms deadline-ms})
+                     (catch clojure.lang.ExceptionInfo e
+                       (if (= ::room-lifecycle-in-progress (:type (ex-data e)))
+                         {:status :stuck :open {:settling true}}
+                         (throw e))))
+              acc (if (get abandoned (:id (root-of fork)))
+                    (update acc :abandoned conj (:id fork))
+                    (update acc :not-abandoned conj (:id fork)))]
+          (if (= :stuck (:status r))
+            (assoc-in acc [:stuck (:id fork)] (:open r))
+            (do
                   ;; its wallet's close is only asked for here: the daemon's
                   ;; drain (`dvergr.resource.lifecycle/drain!`) waits for all
                   ;; of them at once
-                  (try (forks/return! (:id (fork-handle fork)))
-                       (catch Throwable t
-                         (tel/log! {:level :warn :id ::fork-wallet-not-returned
-                                    :data {:room (:id fork) :error (ex-message t)}}
-                                   "A fork's wallet could not be closed at stop; boot recovery seals it")))
+              (try (forks/return! (:id (fork-handle fork)))
+                   (catch Throwable t
+                     (tel/log! {:level :warn :id ::fork-wallet-not-returned
+                                :data {:room (:id fork) :error (ex-message t)}}
+                               "A fork's wallet could not be closed at stop; boot recovery seals it")))
                   ;; its record left the process (boot cleanup owns it now):
                   ;; the closed fork room leaves the registry with its daemon
-                  (when (get abandoned (:id (root-of fork)))
-                    (rreg/unregister! (:id fork)))
-                  acc))))
-          {:abandoned [] :not-abandoned [] :stuck {}}
+              (when (get abandoned (:id (root-of fork)))
+                (rreg/unregister! (:id fork)))
+              acc))))
+      {:abandoned [] :not-abandoned [] :stuck {}}
           ;; children before their parents
-          (sort-by #(- (count (str (:slug %)))) forks)))))
+      (sort-by #(- (count (str (:slug %)))) forks)))))
 
 (defn- post-event! [room event]
   ;; A settlement callback can finish after its daemon's plane has stopped.
@@ -2288,9 +2288,9 @@
       (when clone-participants?
         (clone-participants! room new-room true))
       (preparation/with-host-current!
-       lease #(with-room-lock new-room
-                (rreg/register-fork! new-room (:id room) (:id fork))
-                (vreset! published? true)))
+        lease #(with-room-lock new-room
+                 (rreg/register-fork! new-room (:id room) (:id fork))
+                 (vreset! published? true)))
       (post-event! new-room
                    {:type :dvergr/fork-created
                     :dvergr/origin new-id
@@ -2304,25 +2304,25 @@
   (when (v2/cw)
     (throw (ex-info "A Room fork is constructed off every world's gate" {:type ::gate-held})))
   (preparation/with-fork-construction!
-   room
-   (fn [lease]
-     (assert-no-ancestor-discard! room)
-     (let [token (random-uuid)
-           acquisition {:parent room :child (volatile! nil) :owner (volatile! nil)
-                        :published? (volatile! false) :state (atom {:done #{}})
-                        :token token :forked (volatile! nil)}
-           rollback! (fn [a]
-                       (rollback-fork-construction! a)
-                       (when-let [fork @(:forked a)] (discard-unpublished-fork! fork))
-                       (interpreters/drop-batch! token))]
-       (try (construct-ctx-fork! room opts lease acquisition)
-            (catch Throwable error
-              (when-not @(:published? acquisition)
-                (try (rollback! acquisition)
-                     (catch Throwable cleanup-error
-                       (preparation/retain-host-cleanup! lease {token acquisition} rollback!)
-                       (.addSuppressed error cleanup-error))))
-              (throw error)))))))
+    room
+    (fn [lease]
+      (assert-no-ancestor-discard! room)
+      (let [token (random-uuid)
+            acquisition {:parent room :child (volatile! nil) :owner (volatile! nil)
+                         :published? (volatile! false) :state (atom {:done #{}})
+                         :token token :forked (volatile! nil)}
+            rollback! (fn [a]
+                        (rollback-fork-construction! a)
+                        (when-let [fork @(:forked a)] (discard-unpublished-fork! fork))
+                        (interpreters/drop-batch! token))]
+        (try (construct-ctx-fork! room opts lease acquisition)
+             (catch Throwable error
+               (when-not @(:published? acquisition)
+                 (try (rollback! acquisition)
+                      (catch Throwable cleanup-error
+                        (preparation/retain-host-cleanup! lease {token acquisition} rollback!)
+                        (.addSuppressed error cleanup-error))))
+               (throw error)))))))
 
 (defn- fork-room-locked
   "A `:none` fork of `room`: it shares the parent's world. Participants are

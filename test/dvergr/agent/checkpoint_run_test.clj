@@ -300,15 +300,15 @@
                       (do (await! child-gate 60000 "the parent's release of the child")
                           (say chat-ctx "child done") :complete)))]
       (try
-       (let [handle (binding [v2/*world* (:ctx room)]
-                      (program/hire! room team :worker {:task "parent" :settlement :discard}))
-             result (binding [v2/*world* (:ctx room)] (deref handle 120000 ::timeout))]
-        (is (= :completed (:run/status result)) (pr-str (select-keys result [:run/status :run/error])))
-        (is (true? @returned?) "the child returned")
-        (is (nil? @at-1) "no checkpoint while the child was out")
-        (is (= 1 (:checkpoint/step @at-2)) "the next gap, with the child returned, is checkpointed")
-        (is (= :completed (:run/status (run/run room (program/run-id @child))))))
-       (finally (deliver child-gate true))))))
+        (let [handle (binding [v2/*world* (:ctx room)]
+                       (program/hire! room team :worker {:task "parent" :settlement :discard}))
+              result (binding [v2/*world* (:ctx room)] (deref handle 120000 ::timeout))]
+          (is (= :completed (:run/status result)) (pr-str (select-keys result [:run/status :run/error])))
+          (is (true? @returned?) "the child returned")
+          (is (nil? @at-1) "no checkpoint while the child was out")
+          (is (= 1 (:checkpoint/step @at-2)) "the next gap, with the child returned, is checkpointed")
+          (is (= :completed (:run/status (run/run room (program/run-id @child))))))
+        (finally (deliver child-gate true))))))
 
 (deftest a-failing-pin-or-record-write-keeps-the-previous-checkpoint-and-its-pins
   (let [r (room! "ckpt-fail")
@@ -358,7 +358,7 @@
         pin #(str checkpoint/pin-prefix "ckpt-pins." (random-uuid) "." %)
         type-of (fn [f] (try (f) nil (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))
         head (fn [h p] (some-> (dv/branch-as-db (:store @(if (= :geschichte (yp/system-type h))
-                                                            (gs/gy-connection h) (:conn h))) p)
+                                                           (gs/gy-connection h) (:conn h))) p)
                                dh/commit-id))]
     (try
       (testing "a replay at the same commit is confirmed"

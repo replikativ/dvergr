@@ -80,7 +80,7 @@
           (refused-for #"names where it refunds" (ledger/open-account! conn {:id (random-uuid) :purpose p})))
         (testing "to a wallet that does not exist"
           (refused-for #"Nothing found for entity id" (ledger/open-account! conn {:id (random-uuid) :purpose :world
-                                                                           :refund-to (random-uuid)})))
+                                                                                  :refund-to (random-uuid)})))
         (refused-for #"No pooled hold is opened" (ledger/open-account! conn {:id (random-uuid) :purpose :hold}))
         (testing "a refund edge points to a Room root or a closable wallet, not the sink or a reservation"
           (refused-for #"points to a Room root or a closable wallet"

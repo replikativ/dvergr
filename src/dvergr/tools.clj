@@ -2156,8 +2156,8 @@ Note: changes take effect on the next agent restart or reload."
                      "estimate"
                      (if (and model input_tokens)
                        (let [est (accounting/estimate-chat-cost model
-                                                     input_tokens
-                                                     (or output_tokens 500))]
+                                                                input_tokens
+                                                                (or output_tokens 500))]
                          {:type :success
                           :content (str "Estimated cost for " model ":\n"
                                         "  Input tokens:  " input_tokens "\n"

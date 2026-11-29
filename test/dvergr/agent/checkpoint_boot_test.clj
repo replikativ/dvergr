@@ -152,7 +152,7 @@
                     (is (= [(get-in @trunk [:config :store :id]) branch] (:workspace-id locator)))
                     (is (not (contains? locator :branch)))
                     (is (= locator (get-in (discourse/fork-descriptor fork-room)
-                                          [:fork/locators (:repo sids)])))
+                                           [:fork/locators (:repo sids)])))
                     (testing "a missing workspace diff still fails the merge grant check"
                       (with-redefs [vygg/diff (constantly {})
                                     rooms/system-write-check (fn [_ _] #(not= (:repo sids) %))]
@@ -165,7 +165,7 @@
                     ;; a branch boot cleanup must remove: an ordinary workspace branch
                     (gworkspace/fork! trunk "ckpt-boot-other")
                     (sdb/write-fork-row! legacy-id {:status :open :origin-slug slug
-                                                   :locators {(:repo sids) {:base (:base locator) :branch :main}}})
+                                                    :locators {(:repo sids) {:base (:base locator) :branch :main}}})
                     (world/settle! (:rw control) :failed)
                     (is (= :open (:status (sdb/fork-row fork-id))))
                     (assoc sids :pinned (dissoc pinned :rw) :control (dissoc control :rw)
@@ -175,8 +175,8 @@
                     ;; closing this daemon's handles for the next boot.
                     (let [write! sdb/write-fork-row!]
                       (with-redefs [sdb/write-fork-row! (fn [id row]
-                                                         (when-not (= :abandoned (:status row))
-                                                           (write! id row)))]
+                                                          (when-not (= :abandoned (:status row))
+                                                            (write! id row)))]
                         (stop! d))))))
               d (start!)]
           (try

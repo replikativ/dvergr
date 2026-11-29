@@ -48,8 +48,8 @@
         env (provider/environment-def (get tasks task-id) caps {:timeout-ms 60000})]
     (binding [v2/*world* (:ctx room)]
       (v2/value (evaluation/evaluate room (team) :scripted env (:evaluator caps)
-                            {:world-setup (:world-setup caps)
-                             :protocol (:protocol caps)})))))
+                                     {:world-setup (:world-setup caps)
+                                      :protocol (:protocol caps)})))))
 
 (deftest a-task-through-evaluate
   (if-not checkout?
@@ -166,8 +166,8 @@
                                               (get responses action-space))]
                 (binding [v2/*world* (:ctx room)]
                   (let [result (v2/value (evaluation/evaluate room team :dv env (:evaluator caps)
-                                                     {:world-setup (:world-setup caps)
-                                                      :protocol (:protocol caps)}))
+                                                              {:world-setup (:world-setup caps)
+                                                               :protocol (:protocol caps)}))
                         receipt (:attempt-receipt result)
                         attempt (first (attempts/attempts room {:limit 10}))]
                     (is (= :completed (:attempt/status receipt)) (pr-str (:run/result result)))
@@ -219,8 +219,8 @@
       (with-redefs [model-chat/chat (fn [_ _] (swap! calls inc) (throw (ex-info "HTTP 503 unavailable" {})))]
         (binding [v2/*world* (:ctx room)]
           (let [result (v2/value (evaluation/evaluate room team :dv env (:evaluator caps)
-                                             {:world-setup (:world-setup caps)
-                                              :protocol (:protocol caps)}))
+                                                      {:world-setup (:world-setup caps)
+                                                       :protocol (:protocol caps)}))
                 attempt (first (attempts/attempts room {:limit 10}))]
             (is (pos? @calls) "the scripted provider outage was reached")
             (is (= :failed (get-in attempt [:attempt/receipt :attempt/status])))

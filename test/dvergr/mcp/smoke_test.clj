@@ -286,7 +286,7 @@
             home (str (System/getProperty "java.io.tmpdir") "/dvergr-squat-" (random-uuid))
             _ (dvergr.principal/local-token home)       ; a home with a token, and no daemon
             p (.start (doto (ProcessBuilder. ["bb" "bin/dvergr-mcp" "--no-start" "--wait-s" "1"
-                                               "--port" (str (.getLocalPort squatter))])
+                                              "--port" (str (.getLocalPort squatter))])
                         (-> .environment (.put "DVERGR_HOME" home))))
             out (BufferedWriter. (OutputStreamWriter. (.getOutputStream p)))
             in (BufferedReader. (InputStreamReader. (.getInputStream p)))

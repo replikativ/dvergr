@@ -460,7 +460,7 @@
        ;; Re-bind high-level test runners to close over the forked ctx, not the base.
        ;; Without this, run-tests would look up vars in the base context and find none.
        (sci/merge-opts forked {:namespaces {'clojure.test (sci-test/ctx-aware-test-namespace forked)}
-                            :fork-fns sci-test/clojure-test-fork-fns})
+                               :fork-fns sci-test/clojure-test-fork-fns})
        forked))))
 
 ;; ---------------------------------------------------------------------------
@@ -595,14 +595,14 @@
         stop (fn
                ([kind t] (when (= :interrupted kind) (observe! t)))
                ([]
-               (let [now (System/nanoTime)]
-                 (cond
-                   (and deadline (not (pos? (- deadline now)))) (stop! :timeout)
+                (let [now (System/nanoTime)]
+                  (cond
+                    (and deadline (not (pos? (- deadline now)))) (stop! :timeout)
                    ;; the predicate reads world state: at most every 50 ms
-                   (and cancel? (> (- now @polled) 50000000))
-                   (do (vreset! polled now) (when (cancel?) (stop! :cancelled)))))
-               (when @reason
-                 (throw (ex-info "Evaluation stopped" {:type ::stopped :cause @reason})))))
+                    (and cancel? (> (- now @polled) 50000000))
+                    (do (vreset! polled now) (when (cancel?) (stop! :cancelled)))))
+                (when @reason
+                  (throw (ex-info "Evaluation stopped" {:type ::stopped :cause @reason})))))
         ;; sticky states, each recorded before its own interrupt: the host
         ;; deadline timer's, the release watcher's; `sent` counts the
         ;; interrupts this evaluation sent its own thread (interrupts coalesce,

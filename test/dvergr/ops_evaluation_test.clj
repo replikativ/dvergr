@@ -113,8 +113,8 @@
       (binding [v2/*world* (:ctx room)]
         (rreg/register! room)
         (let [{:keys [scorecard]} (v2/value (experiment/run room team definition
-                                                   {(:ref exact-evaluator) exact-evaluator}
-                                                   {:parallelism 1}))]
+                                                            {(:ref exact-evaluator) exact-evaluator}
+                                                            {:parallelism 1}))]
           (is (some? scorecard))
           (testing "the spec classifies the read model as reads, named for every binding"
             (doseq [op [:run/list :run/detail :attempt/list :attempt/detail

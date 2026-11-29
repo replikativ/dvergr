@@ -901,7 +901,7 @@
   [w room effect]
   (when (and room @trunk-write-policy-hook)
     (effect-write-refusal w (:room/id (sdb/room-by-slug
-                                     (or (some-> room :meta deref :origin-slug) (:slug room))))
+                                       (or (some-> room :meta deref :origin-slug) (:slug room))))
                           effect)))
 
 (defn grant-permits?
@@ -970,23 +970,23 @@
      (let [expected (repo-system-name (:system/scope registered))
            matches (filterv #(= expected (str (ygg-protocols/system-id %)))
                             (vals (systems/registered ctx #{:repo})))]
-         (when-not (and (= 1 (count matches))
-                        (= :geschichte (ygg-protocols/system-type (first matches))))
-           (throw (ex-info "Default repository runtime identity is missing or ambiguous"
-                           {:type ::default-workspace-unavailable :room/id room-id})))
-         (let [system (first matches) conn (geschichte/gy-connection system)
-               config (when conn (:config @conn))
-               path (get-in config [:store :path])
-               expected-path (.getCanonicalPath (io/file (:system/scope registered) "datahike"))]
-           (when-not (and (= :file (get-in config [:store :backend]))
-                          (uuid? (get-in config [:store :id]))
-                          (keyword? (:branch config)) (string? path)
-                          (= expected-path (.getCanonicalPath (io/file path))))
-             (throw (ex-info "Default workspace does not match its registered repository"
-                             {:type ::default-workspace-mismatch :room/id room-id})))
-           {:registry-system (:system/id registered) :runtime-system expected
-            :system system :conn conn :id (geschichte/gy-workspace-id system)
-            :repository {:conn conn :config config :workspace-branch (:branch config)}})))))
+       (when-not (and (= 1 (count matches))
+                      (= :geschichte (ygg-protocols/system-type (first matches))))
+         (throw (ex-info "Default repository runtime identity is missing or ambiguous"
+                         {:type ::default-workspace-unavailable :room/id room-id})))
+       (let [system (first matches) conn (geschichte/gy-connection system)
+             config (when conn (:config @conn))
+             path (get-in config [:store :path])
+             expected-path (.getCanonicalPath (io/file (:system/scope registered) "datahike"))]
+         (when-not (and (= :file (get-in config [:store :backend]))
+                        (uuid? (get-in config [:store :id]))
+                        (keyword? (:branch config)) (string? path)
+                        (= expected-path (.getCanonicalPath (io/file path))))
+           (throw (ex-info "Default workspace does not match its registered repository"
+                           {:type ::default-workspace-mismatch :room/id room-id})))
+         {:registry-system (:system/id registered) :runtime-system expected
+          :system system :conn conn :id (geschichte/gy-workspace-id system)
+          :repository {:conn conn :config config :workspace-branch (:branch config)}})))))
 
 (defn room-kbs
   "Ordered KBs attached to a room (own first), each `{:slug :path :permission}`."
@@ -1352,8 +1352,8 @@
                                                            (when (and (may-write? sid)
                                                                       (satisfies? ygg-protocols/GarbageCollectable sys))
                                                              [sid (await-system-gc id sid (try (ygg-gc/gc-system! sys room-opts)
-                                                                                        (catch Throwable e
-                                                                                          (fn [_ reject] (reject e))))
+                                                                                               (catch Throwable e
+                                                                                                 (fn [_ reject] (reject e))))
                                                                                    timeout-ms)])))
                                                    (systems/registered w))]
                                  (swap! rooms inc)

@@ -245,7 +245,7 @@
               (with-redefs [room-context/fork-ctx! (fn [parent fork agent]
                                                      (reset! child fork) (project parent fork agent))
                             ygg/discard! (fn [handle & [opts]]
-                                                (swap! events conj :discard) (discard handle (or opts {})))]
+                                           (swap! events conj :discard) (discard handle (or opts {})))]
                 (is (:clone-failure
                      (try (discourse/fork-room room {:isolation :ctx}) nil
                           (catch Exception error (ex-data error))))))
@@ -272,7 +272,7 @@
                 (with-redefs [room-context/fork-ctx! (fn [parent fork agent]
                                                        (reset! child fork) (project parent fork agent))
                               ygg/discard! (fn [handle & [opts]]
-                                                  (swap! events conj :discard) (discard handle (or opts {})))]
+                                             (swap! events conj :discard) (discard handle (or opts {})))]
                   (let [error (try (discourse/fork-room room {:isolation :ctx}) nil
                                    (catch Exception error error))
                         handle (discourse/fork-handle @child)]
@@ -305,9 +305,9 @@
                       (chat/sci-context (room-context/ensure-ctx! room :agent {:sandbox #{:test/a}})))
               (throwing-clone! room)
               (with-redefs [ygg/discard! (fn [handle & [opts]]
-                                                (swap! discards inc)
-                                                (when @fail? (throw (ex-info "Discard refused before mutation" {})))
-                                                (discard handle (or opts {})))]
+                                           (swap! discards inc)
+                                           (when @fail? (throw (ex-info "Discard refused before mutation" {})))
+                                           (discard handle (or opts {})))]
                 (is (thrown? Exception (discourse/fork-room room {:isolation :ctx})))
                 (is (= 1 @releases @discards))
                 (reset! fail? false)
@@ -373,11 +373,11 @@
               (room-context/ensure-ctx! room :agent {:sandbox #{}})
               (throwing-clone! room)
               (with-redefs [ygg/discard! (fn [handle & [opts]]
-                                                (swap! discards inc)
-                                                (when @fail? (throw (ex-info "Ambiguous disposal" {})))
-                                                (discard handle (or opts {})))
+                                           (swap! discards inc)
+                                           (when @fail? (throw (ex-info "Ambiguous disposal" {})))
+                                           (discard handle (or opts {})))
                             ygg/status (fn [handle]
-                                                   (if @incomplete? {:status :incomplete} (disposition handle)))]
+                                         (if @incomplete? {:status :incomplete} (disposition handle)))]
                 (is (thrown? Exception (discourse/fork-room room {:isolation :ctx})))
                 (reset! fail? false)
                 (reset! incomplete? true)
@@ -413,7 +413,7 @@
               (discourse/join room bad)
               (with-redefs [rooms/data-cfg configs
                             ygg/discard! (fn [handle & [opts]]
-                                                (swap! discards inc) (discard handle (or opts {})))
+                                           (swap! discards inc) (discard handle (or opts {})))
                             rooms/drop-fork-grant! (fn [{:keys [scope] :as grant}]
                                                      (swap! deleted conj scope)
                                                      (when (and (= scope :second-store) @fail?)

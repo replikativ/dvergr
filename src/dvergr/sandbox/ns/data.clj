@@ -197,53 +197,53 @@
                          (doc/with-docs
                            (cond->
                             {'latest     (work-fns :latest)
-                            'serial     (work-fns :serial)
-                            'busy       (work-fns :busy)
-                            'parallel   (work-fns :parallel)
-                            'controller (fn ([work-fn] (create-work :serial {} work-fn))
-                                          ([opts work-fn] (create-work (:strategy opts :serial) (dissoc opts :strategy) work-fn)))
-                            'submit!    (fn ([c v] (sandbox-work/submit! (sandbox-work/acting! c "submit!") v))
-                                          ([c id v] (sandbox-work/submit! (sandbox-work/acting! c "submit!") id v)))
-                            'snapshot   sandbox-work/snapshot
-                            'completion sandbox-work/completion
-                            'close!     (fn [c] (sandbox-work/close! (sandbox-work/acting! c "close!")))
-                            'cancel!    (fn [c] (sandbox-work/cancel! (sandbox-work/acting! c "cancel!")))
-                            'events     sandbox-work/not-ported
-                            'next-event sandbox-work/not-ported
-                            'untap!     sandbox-work/not-ported}
+                             'serial     (work-fns :serial)
+                             'busy       (work-fns :busy)
+                             'parallel   (work-fns :parallel)
+                             'controller (fn ([work-fn] (create-work :serial {} work-fn))
+                                           ([opts work-fn] (create-work (:strategy opts :serial) (dissoc opts :strategy) work-fn)))
+                             'submit!    (fn ([c v] (sandbox-work/submit! (sandbox-work/acting! c "submit!") v))
+                                           ([c id v] (sandbox-work/submit! (sandbox-work/acting! c "submit!") id v)))
+                             'snapshot   sandbox-work/snapshot
+                             'completion sandbox-work/completion
+                             'close!     (fn [c] (sandbox-work/close! (sandbox-work/acting! c "close!")))
+                             'cancel!    (fn [c] (sandbox-work/cancel! (sandbox-work/acting! c "cancel!")))
+                             'events     sandbox-work/not-ported
+                             'next-event sandbox-work/not-ported
+                             'untap!     sandbox-work/not-ported}
                              task-var (assoc 'task task-var))
                            (cond-> '{latest      [([work-fn] [opts work-fn]) "Switch-to-latest admission: a new value cancels the running item; the replacement starts once it has ended."
                                                   [:function [:=> [:cat ifn?] :any] [:=> [:cat :map ifn?] :any]]]
-                             serial      [([work-fn] [opts work-fn]) "FIFO admission, one item at a time, bounded waiting :capacity."
-                                          [:function [:=> [:cat ifn?] :any] [:=> [:cat :map ifn?] :any]]]
-                             busy        [([work-fn] [opts work-fn]) "Exhaust admission: a value arriving while an item runs or waits is dropped."
-                                          [:function [:=> [:cat ifn?] :any] [:=> [:cat :map ifn?] :any]]]
-                             parallel    [([work-fn] [opts work-fn]) "FIFO admission with up to :concurrency items at a time."
-                                          [:function [:=> [:cat ifn?] :any] [:=> [:cat :map ifn?] :any]]]
-                             controller  [([work-fn] [opts work-fn]) "Admission with explicit :strategy (:latest :serial :busy :parallel)."
-                                          [:function [:=> [:cat ifn?] :any] [:=> [:cat :map ifn?] :any]]]
-                             task        [([& body]) "org.replikativ.spindel.v2.core/task: the work fn returns a task (or computation, or a plain value) per item."]
-                             submit!     [([controller value] [controller id value]) "Hand a value to the controller without waiting; its id, or nil when closed or full."
-                                          [:function [:=> [:cat :any :any] [:maybe :uuid]]
-                                           [:=> [:cat :any :any :any] :any]]]
-                             snapshot    [([controller]) "Counters and lifecycle (:work/active :work/queued … :terminal?), no live handles."
-                                          [:=> [:cat :any]
-                                           [:map [:work/active :int] [:work/queued :int]
-                                            [:work/strategy [:enum :latest :serial :busy :parallel]]
-                                            [:work/completed :int] [:work/failed :int] [:work/cancelled :int]
-                                            [:work/dropped :int] [:phase :keyword] [:terminal? :boolean]]]]
-                             completion  [([controller]) "The controller's task: await it to join its end (passive)."
-                                          [:=> [:cat :any] :any]]
-                             close!      [([controller]) "Stop admission; accepted values still run, then it ends."
-                                          [:=> [:cat :any] :nil]]
-                             cancel!     [([controller]) "Stop admission, drop waiting values, cancel running items."
-                                          [:=> [:cat :any] :nil]]
-                             events      [([controller]) "Not available on this engine (event taps); use completion and snapshot."
-                                          [:=> [:cat :any] :nil]]
-                             next-event  [([source]) "Not available on this engine."
-                                          [:=> [:cat :any] :nil]]
-                             untap!      [([controller source]) "Not available on this engine."
-                                          [:=> [:cat :any :any] :nil]]}
+                                     serial      [([work-fn] [opts work-fn]) "FIFO admission, one item at a time, bounded waiting :capacity."
+                                                  [:function [:=> [:cat ifn?] :any] [:=> [:cat :map ifn?] :any]]]
+                                     busy        [([work-fn] [opts work-fn]) "Exhaust admission: a value arriving while an item runs or waits is dropped."
+                                                  [:function [:=> [:cat ifn?] :any] [:=> [:cat :map ifn?] :any]]]
+                                     parallel    [([work-fn] [opts work-fn]) "FIFO admission with up to :concurrency items at a time."
+                                                  [:function [:=> [:cat ifn?] :any] [:=> [:cat :map ifn?] :any]]]
+                                     controller  [([work-fn] [opts work-fn]) "Admission with explicit :strategy (:latest :serial :busy :parallel)."
+                                                  [:function [:=> [:cat ifn?] :any] [:=> [:cat :map ifn?] :any]]]
+                                     task        [([& body]) "org.replikativ.spindel.v2.core/task: the work fn returns a task (or computation, or a plain value) per item."]
+                                     submit!     [([controller value] [controller id value]) "Hand a value to the controller without waiting; its id, or nil when closed or full."
+                                                  [:function [:=> [:cat :any :any] [:maybe :uuid]]
+                                                   [:=> [:cat :any :any :any] :any]]]
+                                     snapshot    [([controller]) "Counters and lifecycle (:work/active :work/queued … :terminal?), no live handles."
+                                                  [:=> [:cat :any]
+                                                   [:map [:work/active :int] [:work/queued :int]
+                                                    [:work/strategy [:enum :latest :serial :busy :parallel]]
+                                                    [:work/completed :int] [:work/failed :int] [:work/cancelled :int]
+                                                    [:work/dropped :int] [:phase :keyword] [:terminal? :boolean]]]]
+                                     completion  [([controller]) "The controller's task: await it to join its end (passive)."
+                                                  [:=> [:cat :any] :any]]
+                                     close!      [([controller]) "Stop admission; accepted values still run, then it ends."
+                                                  [:=> [:cat :any] :nil]]
+                                     cancel!     [([controller]) "Stop admission, drop waiting values, cancel running items."
+                                                  [:=> [:cat :any] :nil]]
+                                     events      [([controller]) "Not available on this engine (event taps); use completion and snapshot."
+                                                  [:=> [:cat :any] :nil]]
+                                     next-event  [([source]) "Not available on this engine."
+                                                  [:=> [:cat :any] :nil]]
+                                     untap!      [([controller source]) "Not available on this engine."
+                                                  [:=> [:cat :any :any] :nil]]}
                              (not task-var) (dissoc 'task)))))))
 
 (defn- funded-world-opts
@@ -483,9 +483,9 @@
   "Cancel the background inference jobs `sci-ctx` started (its release)."
   [sci-ctx]
   (when-let [{:keys [jobs also]} (locking foerster-sessions
-                              (let [s (.get foerster-sessions (:env sci-ctx))]
-                                (.remove foerster-sessions (:env sci-ctx))
-                                s))]
+                                   (let [s (.get foerster-sessions (:env sci-ctx))]
+                                     (.remove foerster-sessions (:env sci-ctx))
+                                     s))]
     (let [cancel-job! foerster-sandbox/cancel-job!]
       (doseq [js (cons jobs also)
               job (locking js (vec js))]

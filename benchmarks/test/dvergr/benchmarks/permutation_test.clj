@@ -66,7 +66,7 @@
                              [{:type :dir :size 0} :not-file]
                              [{:type :file :size 5} :size-rejected]]]
         (with-redefs [g/current-workspace (constantly {})
-                    g/filesystem (constantly :virtual)
+                      g/filesystem (constantly :virtual)
                       fs/stat (fn [& _] stat)
                       fs/read-file (fn [& _] (throw (ex-info "Must not read" {})))]
           (is (= status (get-in (workspace/capture {:ctx runtime} ["/file"] 4)
@@ -146,4 +146,4 @@
                 (is (nil? (fs/stat (g/filesystem (g/current-workspace (:ctx room))) p/test-path)))
                 (is (= 2 @calls))))))
         (finally
-            (d/close-room! room))))))
+          (d/close-room! room))))))

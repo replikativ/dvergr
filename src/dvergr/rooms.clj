@@ -394,21 +394,21 @@
                                 :data {:slug slug :runs (count orphans)}}
                                "Failed Runs the previous process left running"))
                    (try
-                                 (d/make-room {:id        id
-                                               :slug      slug
-                                               :title     (or name slug)
-                                               :parent-id (some-> parent-slug rstore/slug->room-id)
-                                               :ctx       room-ctx
-                                               :store     store
-                                               :meta      (cond-> {:chat-id (srooms/msgs-chat-id slug)}
-                                                            type             (assoc :type type)
-                                                            (seq agent-ids)  (assoc :agent-ids (set agent-ids))
-                                                            telegram-chat-id (assoc :telegram-chat-id telegram-chat-id))})
-                                 (catch Throwable t
+                     (d/make-room {:id        id
+                                   :slug      slug
+                                   :title     (or name slug)
+                                   :parent-id (some-> parent-slug rstore/slug->room-id)
+                                   :ctx       room-ctx
+                                   :store     store
+                                   :meta      (cond-> {:chat-id (srooms/msgs-chat-id slug)}
+                                                type             (assoc :type type)
+                                                (seq agent-ids)  (assoc :agent-ids (set agent-ids))
+                                                telegram-chat-id (assoc :telegram-chat-id telegram-chat-id))})
+                     (catch Throwable t
                                    ;; its ledger did not recover: not admitted
-                                   (tel/log! {:level :error :id :rooms/not-loaded
-                                              :data {:slug slug :error (ex-message t)}}
-                                             "Room not loaded: its ledger did not recover")))
+                       (tel/log! {:level :error :id :rooms/not-loaded
+                                  :data {:slug slug :error (ex-message t)}}
+                                 "Room not loaded: its ledger did not recover")))
                    nil))))))
        (tel/log! {:id :rooms/registry-hydrated :data {:count (count rooms)}}
                  "Hydrated room registry")))))

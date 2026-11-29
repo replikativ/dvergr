@@ -178,8 +178,8 @@
     (try
       (let [measure (binding [v2/*world* world]
                       (v2/value (infer/smc-infer model particles
-                                                {:resample-threshold resample-threshold
-                                                 :resampling :stratified})
+                                                 {:resample-threshold resample-threshold
+                                                  :resampling :stratified})
                                 (* 30 60 1000) ::timeout))
             _ (when (= ::timeout measure) (throw (ex-info "SMC search timed out" {:type ::timeout})))
             _ (when on-trajectories (on-trajectories (learn/trajectories measure)))

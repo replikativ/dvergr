@@ -534,10 +534,10 @@
                       ([target] (record-fork! target {}))
                       ([target opts] (record-fork! target opts)))
                     d/discard-outcome (fn [fork]
-                                (let [result (discard! fork)]
-                                  (swap! discards conj (:id fork))
-                                  (.countDown extent-exited)
-                                  result))]
+                                        (let [result (discard! fork)]
+                                          (swap! discards conj (:id fork))
+                                          (.countDown extent-exited)
+                                          result))]
         (let [new-task #(d/imagine-conversation
                          room
                          (fn [_]
@@ -668,36 +668,36 @@
                                      :run-turn-fn (fn [_ _] :complete)}))
         (binding [v2/*world* (:ctx room)]
           (let [task (d/imagine-conversation
-                    room
-                    (fn [fork]
-                      (d/post! fork (d/message :human :agent "prepare"))
+                      room
+                      (fn [fork]
+                        (d/post! fork (d/message :human :agent "prepare"))
                       ;; This workflow constructor now runs at the native host
                       ;; boundary, not on the engine. Fail only after the child
                       ;; actually owns a noninterruptible preparation worker.
-                      (when-not (= true (deref entered 30000 ::timeout))
-                        (throw (ex-info "child did not enter setup" {})))
-                      (v2/task (throw (ex-info "synthetic workflow failure" {})))))]
-          (future
-            (try (deliver outcome {:value (v2/value task)})
-                 (catch Throwable error (deliver outcome {:error error}))))
-          (is (= true (deref finalizing 30000 ::timeout)))
+                        (when-not (= true (deref entered 30000 ::timeout))
+                          (throw (ex-info "child did not enter setup" {})))
+                        (v2/task (throw (ex-info "synthetic workflow failure" {})))))]
+            (future
+              (try (deliver outcome {:value (v2/value task)})
+                   (catch Throwable error (deliver outcome {:error error}))))
+            (is (= true (deref finalizing 30000 ::timeout)))
           ;; Do not lift the gate: exercise the actual existing five-second
           ;; physical drain deadline, rather than injecting a fake early error.
-          (is (= ::preparation/drain-failed (:type (ex-data (deref finished 15000 nil)))))
-          (is (instance? Throwable (:error (deref outcome 3000 ::timeout))))
-          (is (identical? (:ctx room) (:ctx @child)))
-          (is (false? (d/room-closed? room)))
-          (is (identical? room (registry/lookup (:id room))))
-          (is (identical? @child (registry/lookup (:id @child))))
-          (is (= :alive (v2/value (v2/task :alive) 3000 ::timeout)))
-          (let [leases (vals (get @(:meta @child) preparation/leases-key))]
-            (is (seq leases))
-            (.countDown gate)
-            (doseq [lease leases] ((:join! lease) 30000)))
-          (d/discard @child)
-          (is (nil? (registry/lookup (:id @child))))
-          (d/close-room! room)
-          (is (= :closed (get-in @(:meta room) [:dvergr/fork-transfer-state :state]))))))
+            (is (= ::preparation/drain-failed (:type (ex-data (deref finished 15000 nil)))))
+            (is (instance? Throwable (:error (deref outcome 3000 ::timeout))))
+            (is (identical? (:ctx room) (:ctx @child)))
+            (is (false? (d/room-closed? room)))
+            (is (identical? room (registry/lookup (:id room))))
+            (is (identical? @child (registry/lookup (:id @child))))
+            (is (= :alive (v2/value (v2/task :alive) 3000 ::timeout)))
+            (let [leases (vals (get @(:meta @child) preparation/leases-key))]
+              (is (seq leases))
+              (.countDown gate)
+              (doseq [lease leases] ((:join! lease) 30000)))
+            (d/discard @child)
+            (is (nil? (registry/lookup (:id @child))))
+            (d/close-room! room)
+            (is (= :closed (get-in @(:meta room) [:dvergr/fork-transfer-state :state]))))))
       (finally
         (.countDown gate)
         (when @child (remove-watch (:meta @child) ::extent-finalizing))

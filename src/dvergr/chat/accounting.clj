@@ -195,17 +195,17 @@
    Returns: Formatted string"
   ([status by-cost] (format-detailed-budget status by-cost nil))
   ([{:keys [total used remaining pct-used] :as status} by-cost by-units]
-  (let [fmt-dollars (fn [micros]
-                      (format "$%.6f" (/ micros (double MICRODOLLARS-PER-DOLLAR))))
-        resource-lines (->> by-cost
-                            (sort-by val >)
-                            (take 5)
-                            (map (fn [[k v]]
-                                   (str "  " (name k) ": " (fmt-dollars v)
-                                        (when-let [n (get by-units k)] (str " (" n ")"))))))]
-    (str (format-budget status)
-         (when (seq resource-lines)
-           (str "\n\nTop Resources:\n" (str/join "\n" resource-lines)))))))
+   (let [fmt-dollars (fn [micros]
+                       (format "$%.6f" (/ micros (double MICRODOLLARS-PER-DOLLAR))))
+         resource-lines (->> by-cost
+                             (sort-by val >)
+                             (take 5)
+                             (map (fn [[k v]]
+                                    (str "  " (name k) ": " (fmt-dollars v)
+                                         (when-let [n (get by-units k)] (str " (" n ")"))))))]
+     (str (format-budget status)
+          (when (seq resource-lines)
+            (str "\n\nTop Resources:\n" (str/join "\n" resource-lines)))))))
 
 ;; ============================================================================
 ;; Cost Estimation (Pre-execution)

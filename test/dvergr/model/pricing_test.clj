@@ -32,7 +32,7 @@
              (pricing/components {:input-tokens 200 :cache-creation-tokens 200 :cache-write-tokens 200}))))
     (testing "two different counts: the larger"
       (is (= 300 (:cache-write (pricing/components {:input-tokens 300 :cache-creation-tokens 300
-                                                   :cache-write-tokens 100})))))
+                                                    :cache-write-tokens 100})))))
     (testing "cached input is inside the input count, billed at its own rate"
       (is (= (+ (* 50 2) (* 30 0.5) (* 20 2.5))
              (double (:microdollars (pricing/priced-usage "m" {:input-tokens 100 :cache-read-tokens 30
@@ -52,7 +52,7 @@
 (deftest the-turn-records-the-carried-price-and-an-unpriced-one-as-nil
   (with-rates
     (let [ctx (chat-ctx/create-chat-context {:title "pricing" :with-sci? false
-                                              :execution-context (rctx/world)})]
+                                             :execution-context (rctx/world)})]
       (try
         (testing "a priced answer: each part at the price it carries"
           (let [priced (pricing/priced-usage "m" {:input-tokens 100 :cache-read-tokens 40 :output-tokens 10})]

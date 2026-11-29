@@ -301,10 +301,10 @@
                                   {:calls @calls}))))]
               (let [{:keys [attempts scorecard]}
                     (v2/value (experiment/run
-                      room team definition
-                      {renewal/verifier-ref (renewal/evaluator)}
-                      {:parallelism 1
-                       :world-setups {renewal/setup-ref (renewal/world-setup)}}))
+                               room team definition
+                               {renewal/verifier-ref (renewal/evaluator)}
+                               {:parallelism 1
+                                :world-setups {renewal/setup-ref (renewal/world-setup)}}))
                     attempt (first attempts)
                     checks (get-in attempt [:attempt/receipt :attempt/checks])
                     evidence (:attempt/evidence attempt)

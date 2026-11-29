@@ -48,16 +48,16 @@
          (v2/task
           (host/blocking
            (let [world (:ctx (second args))
-                specs (effects/world-handlers world)
+                 specs (effects/world-handlers world)
                 ;; what a sandbox in this world would perform under
-                boundary (effects/boundary-resolver nil nil {:world #(effects/world-handlers world)
-                                                             :world-sink #(effects/world-sink world)})]
-            (reset! seen {:specs specs
-                          :write (try (effects/perform! boundary {:effect :fs/write :resource {:path "a"}}
-                                                        (constantly "a"))
-                                      (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))
-                          :read (effects/perform! boundary {:effect :fs/read :resource {:path "a"}}
-                                                  (constantly "content"))})))
+                 boundary (effects/boundary-resolver nil nil {:world #(effects/world-handlers world)
+                                                              :world-sink #(effects/world-sink world)})]
+             (reset! seen {:specs specs
+                           :write (try (effects/perform! boundary {:effect :fs/write :resource {:path "a"}}
+                                                         (constantly "a"))
+                                       (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))
+                           :read (effects/perform! boundary {:effect :fs/read :resource {:path "a"}}
+                                                   (constantly "content"))})))
           (v2/await (apply original args))))}
       (fn []
         (let [result (run! room definition)]

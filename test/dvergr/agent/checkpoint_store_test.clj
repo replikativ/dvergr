@@ -162,7 +162,7 @@
                                                         (catch clojure.lang.ExceptionInfo e
                                                           {:error (or (:type (ex-data e)) :refused)})
                                                         (finally (deliver (done tag) true)))))]))
-                         writes)]
+                          writes)]
         (try
           (is (.await arrived 30 java.util.concurrent.TimeUnit/SECONDS) "both writes reached the writer")
           (doseq [tag order]
