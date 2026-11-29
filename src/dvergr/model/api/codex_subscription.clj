@@ -84,7 +84,7 @@
            not-empty)))
 
 (defn- tools-instructions [tools]
-  (when (seq tools)
+  (if (seq tools)
     (str "\n\nAvailable dvergr tools:\n"
          (json/write-value-as-string
           (mapv (fn [{:keys [name description parameters]}]
@@ -92,15 +92,21 @@
                    :description description
                    :input_schema (or parameters {:type "object" :properties {}})})
                 tools))
-         "\n\nWhen a tool is needed, return it in tool_calls and stop. "
-         "Encode each tool call's input object as JSON in its input string. "
-         "Do not execute, simulate, or predict tool results. The host dvergr "
-         "runtime executes the calls and supplies their results on the next turn.")))
+         "\n\nRequest a listed Dvergr tool in the tool_calls array of your JSON answer. "
+         "Encode its arguments as a JSON string in input. Dvergr executes each request in your "
+         "workspace. A transcript entry labeled Tool result followed by the call ID is "
+         "Dvergr's reply. Return another request when more work is needed."
+         (when (some #(= "clojure_eval" (:name %)) tools)
+           (str "\nExample response: "
+                (json/write-value-as-string
+                 {:content "" :tool_calls [{:id "call1" :name "clojure_eval"
+                                            :input (json/write-value-as-string {:code "(+ 1 2)"})}]}))))
+    "\n\nDvergr has no tools for this turn. Return your answer in content with an empty tool_calls array."))
 
 (defn- build-prompt [messages opts]
   (str "You are acting as the model inside the dvergr agent harness. "
        "Dvergr owns the conversation, tools, sandbox, and workflow. "
-       "Do not use any Codex-native tools or inspect the local environment.\n\n"
+       "Use the Dvergr tool list below for workspace actions. Do not use any Codex-native tools or inspect the local environment.\n\n"
        (when-let [system (extract-system messages opts)]
          (str "System instructions:\n" system "\n\n"))
        "Conversation:\n"

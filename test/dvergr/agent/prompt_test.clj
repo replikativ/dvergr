@@ -48,3 +48,9 @@
       (is (str/includes? assembled "parent Run"))
       (is (str/includes? assembled "model-step limit"))
       (is (not (str/includes? assembled "You are never capped"))))))
+
+(deftest workflow-names-the-granted-tools
+  (doseq [[tools expected] [[#{:write-file :clojure_eval} "Use only these Dvergr tools for this Run: clojure_eval, write_file."]
+                            [{} "This Run has no tools. Answer directly."]]]
+    (is (str/includes? (prompt/assemble-system-prompt "Work." {:profile :workflow :tools tools})
+                       expected))))

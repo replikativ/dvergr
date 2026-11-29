@@ -370,13 +370,6 @@
       (:model spec) (update :model registry/resolve-candidate
                             (get-in agent [:agent/program :effort])))))
 
-(def ^:private llm-base-prompt
-  (str "You are a model inside the Dvergr harness. Dvergr owns "
-       "tools and the sandbox. Call only tools explicitly supplied "
-       "in this request; when none are supplied, answer directly. "
-       "Never request shell, grep, file, web, or other native "
-       "Codex tools unless Dvergr explicitly supplied that exact tool."))
-
 (defn llm-instructions
   "The system prompt an LLM Run of `agent` starts with, assembled the way the
    Run assembles it (`prompt/assemble-system-prompt`) for its `tool-map`: the
@@ -385,7 +378,7 @@
    workspace. Reads that workspace (skills, AGENTS.md), so blocking work."
   [agent tool-map]
   (prompt/assemble-system-prompt
-   (str llm-base-prompt
+   (str "You are a model inside the Dvergr harness. Dvergr owns the tools and sandbox."
         (when-let [agent-prompt (:agent/prompt agent)]
           (str "\n\n" agent-prompt)))
    {:tools tool-map :isolation :sci :profile :workflow}))

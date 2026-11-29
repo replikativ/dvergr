@@ -166,7 +166,10 @@
                           (catch Throwable _ nil)))]
     (cond-> (skills/inject-skills
              (if workflow?
-               base-prompt
+               (str base-prompt "\n\n"
+                    (if (seq nameset)
+                      (str "Use only these Dvergr tools for this Run: " (str/join ", " (sort nameset)) ".")
+                      "This Run has no tools. Answer directly."))
                (str discourse-preamble "\n\n---\n\n" base-prompt))
              names room-dir (or env-lookup #(System/getenv (name %))))
       isolation     (str "\n\n## Runtime\n\nIsolation: " (name isolation)
