@@ -1873,8 +1873,9 @@
           ;; children before their parents
           (sort-by #(- (count (str (:slug %)))) forks)))))
 
-(defn- post-event! [event]
-  (try (peer-bus/post! event)
+(defn- post-event! [room event]
+  ;; A settlement callback can finish after its daemon's plane has stopped.
+  (try (peer-bus/post! (bus/relay-target (:bus room)) event)
        (catch Throwable t
          (tel/log! {:level :error :id ::fork-event-failed :error t
                     :data {:type (:type event) :room (:dvergr/origin event)}}))))
@@ -1889,7 +1890,7 @@
   (when (identical? fork (rreg/lookup (:id fork)))
     (rreg/unregister! (:id fork)))
   (mark-closed! fork)
-  (post-event! event))
+  (post-event! fork event))
 
 (defn- settlement-hooks!
   "What a settled fork owes beyond the layer (`dvergr.system.forks/settled!`):
@@ -2276,7 +2277,8 @@
        lease #(with-room-lock new-room
                 (rreg/register-fork! new-room (:id room) (:id fork))
                 (vreset! published? true)))
-      (post-event! {:type :dvergr/fork-created
+      (post-event! new-room
+                   {:type :dvergr/fork-created
                     :dvergr/origin new-id
                     :dvergr/parent (:id room)
                     :isolation :ctx
@@ -2391,7 +2393,8 @@
                  (preparation/transfer-room-cleanup-entry!
                   @(:lease acquisition) new-id acquisition)))
              ;; observability only: never turns construction into rollback
-             (post-event! {:type          :dvergr/fork-created
+             (post-event! new-room
+                          {:type          :dvergr/fork-created
                            :dvergr/origin new-id
                            :dvergr/parent (:id room)
                            :isolation     :none}))
@@ -2608,7 +2611,7 @@
           (leave-all! fork)
           (some-> (:scope fork) close-owner!)
           (rreg/unregister! (:id fork))
-          (post-event! {:type :dvergr/fork-discarded :dvergr/origin (:id fork)})
+          (post-event! fork {:type :dvergr/fork-discarded :dvergr/origin (:id fork)})
           (catch Throwable error
             (recover-room-quiescence! fork callbacks @work-fence-token* error))))
       (end-none! fork true)
@@ -2737,7 +2740,7 @@
         (leave-all! fork)
         (some-> (:scope fork) close-owner!)
         (rreg/unregister! (:id fork))
-        (post-event! {:type :dvergr/fork-merged :dvergr/origin (:id fork) :dvergr/parent (:id parent)})
+        (post-event! fork {:type :dvergr/fork-merged :dvergr/origin (:id fork) :dvergr/parent (:id parent)})
         (catch Throwable error
           (recover-room-quiescence! fork callbacks @work-fence-token* error))))
     (end-none! fork true)
@@ -2809,7 +2812,8 @@
             (tel/log! {:level :error :id :dvergr/merge-failed
                        :data {:fork (:id fork) :parent (:id parent) :error (ex-message ex)}}
                       "merge-room: the fork's settlement failed")
-            (post-event! {:type :dvergr/merge-failed :dvergr/origin (:id fork)
+            (post-event! fork
+                         {:type :dvergr/merge-failed :dvergr/origin (:id fork)
                           :dvergr/parent (:id parent) :error (ex-message ex)}))
           (throw ex))))))
 
@@ -2885,9 +2889,10 @@
                                          (when (seq note) (str " " note)))
                    :dvergr/proposal proposal}]
     (post! fork msg)
-    (peer-bus/post! {:type            :dvergr/merge-proposed
-                     :dvergr/origin   (:id fork)
-                     :proposal        proposal})
+    (peer-bus/post! (bus/relay-target (:bus fork))
+                    {:type          :dvergr/merge-proposed
+                     :dvergr/origin (:id fork)
+                     :proposal      proposal})
     proposal))
 
 (defn pending-proposals

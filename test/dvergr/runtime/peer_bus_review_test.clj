@@ -148,7 +148,7 @@
 (deftest fork-created-observability-failure-does-not-roll-back-publication
   (let [parent (d/room :event-failure-parent (rctx/world))
         discarded (atom 0)
-        fork (with-redefs [peer-bus/post! (fn [_]
+        fork (with-redefs [peer-bus/post! (fn [_ _]
                                             (throw (ex-info "observer unavailable" {})))
                            vygg/discard! (fn [& _] (swap! discarded inc))]
                (d/fork-room parent {:isolation :ctx}))]
@@ -196,13 +196,22 @@
 (deftest discard-emits-fork-discarded
   (let [parent (d/room :p (rctx/world))
         fork   (d/fork-room parent {:isolation :ctx})
-        handle (d/fork-handle fork)]
-    (d/discard fork)
-    (is (= :discarded (:status (vygg/status handle))))
-    (Thread/sleep 50)
-    (let [evts (peer-events-of-type :dvergr/fork-discarded)]
-      (is (= 1 (count evts)))
-      (is (= (:id fork) (:dvergr/origin (first evts)))))))
+        handle (d/fork-handle fork)
+        later-world (rctx/world)
+        later-bus (bus/create-bus {:ctx later-world})]
+    (try
+      (with-redefs [peer-bus/current (constantly later-bus)]
+        (d/discard fork))
+      (is (= :discarded (:status (vygg/status handle))))
+      (let [evts (peer-events-of-type :dvergr/fork-discarded)]
+        (is (= 1 (count evts)))
+        (is (= (:id fork) (:dvergr/origin (first evts)))))
+      (is (empty? (bus/log later-bus)) "a later peer bus never receives the old fork's event")
+      (finally
+        (v2/release-world! later-world)
+        (is (true? (v2/await-complete later-world 5000 false)))))
+    (is (nil? (peer-bus/post! later-bus {:type :dvergr/fork-discarded}))
+        "a retired peer bus has no live destination")))
 
 ;; ---------------------------------------------------------------------------
 ;; Adoption (D1): a retained fork's settlement moves to a durable owner,

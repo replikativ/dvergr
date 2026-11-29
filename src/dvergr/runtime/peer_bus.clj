@@ -39,17 +39,21 @@
 ;; ============================================================================
 
 (defn post!
-  "Post a control-plane event to the peer-bus. `msg` should at minimum
-   carry `:type` (so `[:type …]` subscribers see it). Adds nothing
-   else — callers attach `:dvergr/origin`, `:dvergr/scope`, etc.
-   themselves as needed.
+  "Post a control-plane event. The one-argument form uses the current
+   daemon, and the two-argument form uses an explicitly supplied peer bus.
+   `msg` should carry `:type` so `[:type …]` subscribers see it. Callers
+   attach `:dvergr/origin` and `:dvergr/scope` as needed.
 
-   No-op (logs a warning via the bus layer's own telemetry) when no
-   peer-bus is registered, so library callers don't have to guard."
-  [msg]
-  (when-let [b (current)]
-    (bus/post! b msg))
-  nil)
+   With no peer bus, or after its world is released, the event has no
+   live destination."
+  ([msg] (post! (current) msg))
+  ([peer msg]
+   (when peer
+     (try (bus/post! peer msg)
+          (catch clojure.lang.ExceptionInfo error
+            (when-not (:spindel/released (ex-data error))
+              (throw error)))))
+   nil))
 
 (defn subscribe!
   "Subscribe to peer-bus events. Topic forms and opts are the same as
