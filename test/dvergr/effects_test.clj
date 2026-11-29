@@ -250,15 +250,17 @@
         ro (boundary sink [[:read-only]])
         touched (atom [])]
     (testing "rooms: posting, forking, creating are refused; reading is not"
-      (let [room (d/make-room {:id :effects-rooms :ctx (runtime-ctx/world) :store (memory/make)})
-            ops (ns-kb/room-ops-map (:ctx room) nil (select-keys room [:id :incarnation])
-                                    {:effects ro})]
-        (is (thrown-with-msg? Exception #"read-only" (('post! ops) (:id room) {:content "x"})))
-        (is (empty? (d/messages room {})) "nothing was posted")
-        (is (thrown-with-msg? Exception #"read-only" (('fork! ops) (:id room))))
-        (is (thrown-with-msg? Exception #"read-only" (('create! ops) {:slug "new-room"})))
-        (is (= (:id room) (:id (('get ops) (:id room)))) "a read runs")
-        (is (= [:room/post :denied] ((juxt :effect :decision) (first (filter #(= :room/post (:effect %)) @sink)))))))
+      (let [room (d/make-room {:id :effects-rooms :ctx (runtime-ctx/world) :store (memory/make)})]
+        (try
+          (let [ops (ns-kb/room-ops-map (:ctx room) nil (select-keys room [:id :incarnation])
+                                        {:effects ro})]
+            (is (thrown-with-msg? Exception #"read-only" (('post! ops) (:id room) {:content "x"})))
+            (is (empty? (d/messages room {})) "nothing was posted")
+            (is (thrown-with-msg? Exception #"read-only" (('fork! ops) (:id room))))
+            (is (thrown-with-msg? Exception #"read-only" (('create! ops) {:slug "new-room"})))
+            (is (= (:id room) (:id (('get ops) (:id room)))) "a read runs")
+            (is (= [:room/post :denied] ((juxt :effect :decision) (first (filter #(= :room/post (:effect %)) @sink))))))
+          (finally (is (nil? (d/close-room! room)))))))
     (testing "schedules"
       (let [sci-ctx (sci/init {})]
         (agent-ns/add-scheduler-ns! sci-ctx ro)
@@ -325,39 +327,44 @@
 
 (deftest an-agent-acts-on-its-own-rooms-and-those-it-takes-part-in
   (let [ec (runtime-ctx/world)
+        home (d/make-room {:id :authority-home :ctx ec :store (memory/make)})
         sink (effects/make-sink)]
     (try
-      (binding [v2/*world* ec]
-        (let [home (d/make-room {:id :authority-home :ctx ec :store (memory/make)})
-              other (d/make-room {:id :authority-other :ctx ec :store (memory/make)})
-              fx (effects/boundary-resolver (constantly {:agent-id :var :room-runtime-id (:id home)})
-                                            sink
-                                            {:relations #(authority/relations (rreg/list-rooms))})
-              ops (ns-kb/room-ops-map ec nil (select-keys home [:id :incarnation])
-                                      {:acting-agent (constantly :var) :effects fx})
-              post! ('post! ops)]
-          (testing "its own room"
-            (is (:posted-to (post! (:id home) {:content "here"}))))
-          (testing "another room it takes no part in: refused, and receipted as authority's"
-            (is (thrown-with-msg? Exception #"may not write" (post! (:id other) {:content "there"})))
-            (is (empty? (d/messages other {})))
-            (is (= [:denied :authority] ((juxt :decision :by) (last @sink)))))
-          (testing "a fork of its room"
-            (let [fork (('fork! ops) (:id home))]
-              (is (:posted-to (post! (:id fork) {:content "in the fork"})))
-              (is (some? (('discard! ops) (:id fork))) "and it may discard it")))
-          (testing "a room it joins"
-            (d/join other (d/participant {:id :var :on-message (constantly nil)}))
-            (is (:posted-to (post! (:id other) {:content "now a participant"})))
-            (is (thrown-with-msg? Exception #"may not admin" (('delete! ops) (:id other)))
-                "but it does not own it"))
-          (testing "an MCP connection keeps its reach"
-            (let [mcp (ns-kb/room-ops-map ec nil (select-keys home [:id :incarnation])
-                                          {:effects (effects/boundary-resolver
-                                                     (constantly {:agent-id :mcp/code}) sink
-                                                     {:relations #(authority/relations (rreg/list-rooms))})})]
-              (is (some? (('get mcp) (:id other))))))))
-      (finally (v2/release-world! ec)))))
+      (let [other (d/make-room {:id :authority-other :ctx (runtime-ctx/world)
+                                :store (memory/make)})]
+        (try
+          (binding [v2/*world* ec]
+            (let [fx (effects/boundary-resolver (constantly {:agent-id :var :room-runtime-id (:id home)})
+                                                sink
+                                                {:relations #(authority/relations (rreg/list-rooms))})
+                  ops (ns-kb/room-ops-map ec nil (select-keys home [:id :incarnation])
+                                          {:acting-agent (constantly :var) :effects fx})
+                  post! ('post! ops)]
+              (testing "its own room"
+                (is (:posted-to (post! (:id home) {:content "here"}))))
+              (testing "another room it takes no part in: refused, and receipted as authority's"
+                (is (thrown-with-msg? Exception #"may not write" (post! (:id other) {:content "there"})))
+                (is (empty? (d/messages other {})))
+                (is (= [:denied :authority] ((juxt :decision :by) (last @sink)))))
+              (testing "a fork of its room"
+                (let [fork (('fork! ops) (:id home))]
+                  (is (:posted-to (post! (:id fork) {:content "in the fork"})))
+                  (is (some? (('discard! ops) (:id fork))) "and it may discard it")))
+              (testing "a room it joins"
+                (d/join other (d/participant {:id :var :on-message (constantly nil)}))
+                (is (:posted-to (post! (:id other) {:content "now a participant"})))
+                (is (thrown-with-msg? Exception #"may not admin" (('delete! ops) (:id other)))
+                    "but it does not own it"))
+              (testing "an MCP connection keeps its reach"
+                (let [mcp (ns-kb/room-ops-map ec nil (select-keys home [:id :incarnation])
+                                              {:effects (effects/boundary-resolver
+                                                         (constantly {:agent-id :mcp/code}) sink
+                                                         {:relations #(authority/relations (rreg/list-rooms))})})]
+                  (is (some? (('get mcp) (:id other))))))))
+          (finally
+            (is (nil? (d/close-room! other))))))
+      (finally
+        (is (nil? (d/close-room! home)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Answering handlers: record, replay, faults
@@ -460,19 +467,22 @@
           (is (re-find #"read-only" (str (get-in (sandbox/eval-code sci-ctx "(spit \"x\" \"y\")") [:error :message])))))
         (finally (v2/release-world! ec) (doseq [f (reverse (file-seq root))] (.delete f))))))
   (testing "a fork inherits its world's handlers and adds its own without touching the parent"
-    (let [ec (runtime-ctx/world)]
+    (let [home (d/make-room {:id :world-effects-home :ctx (runtime-ctx/world) :store (memory/make)})
+          ec (:ctx home)]
       (try
         (binding [v2/*world* ec]
-          (let [home (d/make-room {:id :world-effects-home :ctx ec :store (memory/make)})
-                _ (effects/install-world! (:ctx home) [[:admit #{:read :write}]])
-                ops (ns-kb/room-ops-map ec nil (select-keys home [:id :incarnation]))
+          (effects/install-world! ec [[:admit #{:read :write}]])
+          (let [ops (ns-kb/room-ops-map ec nil (select-keys home [:id :incarnation]))
                 fork (rreg/lookup (:id (('fork! ops) (:id home))))]
-            (is (= [[:admit #{:read :write}]] (effects/world-handlers (:ctx fork))))
-            (effects/install-world! (:ctx fork) [[:read-only]])
-            (is (= [[:admit #{:read}]] (effects/world-handlers (:ctx fork))))
-            (is (= [[:admit #{:read :write}]] (effects/world-handlers (:ctx home))) "the parent is unchanged")
-            (('discard! ops) (:id fork))))
-        (finally (v2/release-world! ec)))))
+            (try
+              (is (= [[:admit #{:read :write}]] (effects/world-handlers (:ctx fork))))
+              (effects/install-world! (:ctx fork) [[:read-only]])
+              (is (= [[:admit #{:read}]] (effects/world-handlers (:ctx fork))))
+              (is (= [[:admit #{:read :write}]] (effects/world-handlers ec)) "the parent is unchanged")
+              (finally
+                (('discard! ops) (:id fork))
+                (is (nil? (rreg/lookup (:id fork))))))))
+        (finally (is (nil? (d/close-room! home)))))))
   (testing "an environment's :effects become specs and host state"
     (let [{:keys [specs recording release]} (effects/environment-handlers!
                                              {:faults {:seed 3 :rate 0.2} :record true :read-only true})]

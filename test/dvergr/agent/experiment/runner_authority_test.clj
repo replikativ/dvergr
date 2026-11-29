@@ -86,7 +86,7 @@
                                          (reset! captured {:evaluators evaluators :options options})
                                          (execute room team definition evaluators options))]
             (let [result (v2/value (subexperiment/start! room room team experiment {} authority
-                                                (if explicit? {:candidate-options child-options} {})))]
+                                                         (if explicit? {:candidate-options child-options} {})))]
               (is (= :completed (:status result)))
               (is (= 1.0 (:reward (first (get-in result [:scorecard :scorecard/entries])))))
               (is (= (:evaluators scoring) (:evaluators @captured)))

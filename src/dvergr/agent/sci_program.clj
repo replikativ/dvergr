@@ -106,31 +106,31 @@
   ;; no inline turns (spec H2, Z#79): no other task's slice runs on the
   ;; program's thread
   (v2/no-inline
-  (allocation/call-with-scope
-   (fn []
-     (validate! program)
-     (let [failure (atom nil)
-           memory-check! (sandbox/make-resource-limits)
+   (allocation/call-with-scope
+    (fn []
+      (validate! program)
+      (let [failure (atom nil)
+            memory-check! (sandbox/make-resource-limits)
            ;; the program's own code only: inside a run's slice (one of its
            ;; tasks) only the slice budget applies (`make-resource-limits`)
-           check! #(if (v2/active-run)
-                     (memory-check!)
-                     (do (when-let [e @failure] (throw e)) (check-run!) (memory-check!)))
-           out (diagnostic-writer failure)
-           err (diagnostic-writer failure)
-           interpreter (sci/merge-opts interpreter {:interrupt-fn check!})
-           task (portable-value! task)
-           args (portable-value! (or args []))
+            check! #(if (v2/active-run)
+                      (memory-check!)
+                      (do (when-let [e @failure] (throw e)) (check-run!) (memory-check!)))
+            out (diagnostic-writer failure)
+            err (diagnostic-writer failure)
+            interpreter (sci/merge-opts interpreter {:interrupt-fn check!})
+            task (portable-value! task)
+            args (portable-value! (or args []))
         ;; Inputs are data, never source text. Reader-delimiter symbols are
         ;; legal Clojure values; pr-str/reparse is NOT a safe quoting boundary.
-           invocation (list 'clojure.core/apply (with-meta entrypoint nil)
-                            (list 'quote task) (list 'quote args))]
-       (ctx-store/with-ctx interpreter
-         (sci/binding [sci/out (:writer out) sci/err (:writer err)]
-           (check!)
-           (sci/eval-string* interpreter source)
-           (check!)
-           (let [value (sci/eval-form interpreter invocation)
-                 value (portable-value! value true check!)]
-             (check!)
-             {:value value :stdout ((:text out)) :stderr ((:text err))}))))))))
+            invocation (list 'clojure.core/apply (with-meta entrypoint nil)
+                             (list 'quote task) (list 'quote args))]
+        (ctx-store/with-ctx interpreter
+          (sci/binding [sci/out (:writer out) sci/err (:writer err)]
+            (check!)
+            (sci/eval-string* interpreter source)
+            (check!)
+            (let [value (sci/eval-form interpreter invocation)
+                  value (portable-value! value true check!)]
+              (check!)
+              {:value value :stdout ((:text out)) :stderr ((:text err))}))))))))

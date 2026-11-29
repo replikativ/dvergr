@@ -24,7 +24,7 @@
             [dvergr.model.providers :as providers]
             [dvergr.sandbox :as sandbox]
             [dvergr.sandbox.ns.doc :as ns-doc]
-            [org.replikativ.spindel.engine.core :as ec]))
+            [org.replikativ.spindel.v2.core :as v2]))
 
 (def ^:private recorded-reply "Recorded.")
 
@@ -144,7 +144,7 @@
         (chat-context/add-message! chat-ctx {:role :system :content system}))
       (doseq [{:keys [role content]} messages]
         (chat-context/add-message! chat-ctx {:role role :content content}))
-      (let [outcome (binding [ec/*execution-context* (:ctx room)]
+      (let [outcome (binding [v2/*world* (:ctx room)]
                       (chat-agent/run-agent-turn!
                        chat-ctx {:provider provider :model model
                                  :tools tool-map

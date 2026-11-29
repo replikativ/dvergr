@@ -19,45 +19,45 @@
 ;; These tests must not abandon live stores to exercise that fault boundary.
 (defn- with-publication-fixture [f]
   (test-support/with-room-world [ctx]
-  (let [cfg {:store {:backend :memory :id (random-uuid)} :schema-flexibility :write :keep-history? false}]
-    (d/create-database cfg)
-    (let [control (d/connect cfg) connection? connector/connection?
-          lease (Object.)
-          systems (atom {}) contexts (atom {}) errors (atom {}) events (atom [])
-          spec (fn [system]
-                 {:id (str "fixture-repo-" (:system/id system))
-                  :acquire! (constantly lease)
-                  :prepare! (fn [conn] {:id (str "fixture-repo-" (:system/id system)) :conn conn})})]
-      (try
-        (d/transact control db/schema)
-        (with-redefs-fn
-          (merge
-           (test-support/system-map-redefs
-            ctx systems
-            :unregister (fn [_ id] (swap! events conj [:unregister id]) (swap! systems dissoc id) true))
-          {#'db/get-conn (constantly control)
-           #'paths/systems-dir (constantly "/virtual/publication-test")
-           #'rooms/fork-room-ctx (constantly ctx)
-           #'rooms/room-ctxs contexts
-           #'rooms/room-hydration-errors errors
-           #'rooms/msgs-cfg (fn [scope] {:fixture/scope scope})
-           #'rooms/kb-cfg (fn [scope] {:fixture/scope scope})
-           #'rooms/mandatory-system-spec (fn [system & _] (spec system))
-           #'rooms/ensure-msgs-resources! identity
-           #'geschichte/ensure-repository! (fn [& _] nil)
-           #'d/database-exists? (constantly false)
-           #'sdh/connect! (constantly lease)
-           #'sdh/provision! (fn [& args] (:conn (last args)))
-           #'connector/connection? #(or (identical? lease %) (connection? %))
-           #'registry/list-rooms (constantly [])
-           #'dh-adapter/create (fn [conn options] {:id (:system-name options) :conn conn})
-           #'p/system-id :id
-           #'d/release (fn [conn] (is (identical? lease conn)) (swap! events conj :release))
-           #'d/delete-database (fn [& _] (swap! events conj :delete))})
-          #(f {:control control :contexts contexts :errors errors :events events :systems systems}))
-        (finally
-          (d/release control)
-          (d/delete-database cfg)))))))
+    (let [cfg {:store {:backend :memory :id (random-uuid)} :schema-flexibility :write :keep-history? false}]
+      (d/create-database cfg)
+      (let [control (d/connect cfg) connection? connector/connection?
+            lease (Object.)
+            systems (atom {}) contexts (atom {}) errors (atom {}) events (atom [])
+            spec (fn [system]
+                   {:id (str "fixture-repo-" (:system/id system))
+                    :acquire! (constantly lease)
+                    :prepare! (fn [conn] {:id (str "fixture-repo-" (:system/id system)) :conn conn})})]
+        (try
+          (d/transact control db/schema)
+          (with-redefs-fn
+            (merge
+             (test-support/system-map-redefs
+              ctx systems
+              :unregister (fn [_ id] (swap! events conj [:unregister id]) (swap! systems dissoc id) true))
+             {#'db/get-conn (constantly control)
+              #'paths/systems-dir (constantly "/virtual/publication-test")
+              #'rooms/fork-room-ctx (constantly ctx)
+              #'rooms/room-ctxs contexts
+              #'rooms/room-hydration-errors errors
+              #'rooms/msgs-cfg (fn [scope] {:fixture/scope scope})
+              #'rooms/kb-cfg (fn [scope] {:fixture/scope scope})
+              #'rooms/mandatory-system-spec (fn [system & _] (spec system))
+              #'rooms/ensure-msgs-resources! identity
+              #'geschichte/ensure-repository! (fn [& _] nil)
+              #'d/database-exists? (constantly false)
+              #'sdh/connect! (constantly lease)
+              #'sdh/provision! (fn [& args] (:conn (last args)))
+              #'connector/connection? #(or (identical? lease %) (connection? %))
+              #'registry/list-rooms (constantly [])
+              #'dh-adapter/create (fn [conn options] {:id (:system-name options) :conn conn})
+              #'p/system-id :id
+              #'d/release (fn [conn] (is (identical? lease conn)) (swap! events conj :release))
+              #'d/delete-database (fn [& _] (swap! events conj :delete))})
+            #(f {:control control :contexts contexts :errors errors :events events :systems systems}))
+          (finally
+            (d/release control)
+            (d/delete-database cfg)))))))
 
 (deftest grant-change-during-publication-retains-owner-with-pending-intent
   (with-publication-fixture

@@ -201,8 +201,7 @@
   [{:keys [state description]}]
   (if-let [process *current-process*]
     (let [chat-ctx  (:chat-ctx process)
-          grace-ms  (:grace-ms process 5000)
-          ]
+          grace-ms  (:grace-ms process 5000)]
       (do
         (reset! (:progress-signal process)
                 (cond-> (or state {})

@@ -390,7 +390,6 @@
         (is (= {usd 1000M} (resource/balance room))))
       (finally (close! room conn)))))
 
-
 ;; ---------------------------------------------------------------------------
 ;; Races, forced deterministically
 
@@ -796,14 +795,14 @@
         ;; what an earlier dvergr left: a pooled hold on the root, a wallet
         ;; without refund-to
         (without-seal-guard conn
-          #(do (ledger/open-account! conn {:id (seal/legacy-hold-id root) :purpose :hold})
-               (kontor.resource/transfer! conn {:id (random-uuid) :kind :grant :source (kontor/account-ref root)
-                                       :destination (kontor/account-ref (seal/legacy-hold-id root))
-                                       :resources {usd 300M}})
-               (ledger/open-account! conn {:id historical :purpose :world})
-               (kontor.resource/transfer! conn {:id (random-uuid) :kind :grant :source (kontor/account-ref root)
-                                       :destination (kontor/account-ref historical)
-                                       :resources {usd 700M}})))
+                            #(do (ledger/open-account! conn {:id (seal/legacy-hold-id root) :purpose :hold})
+                                 (kontor.resource/transfer! conn {:id (random-uuid) :kind :grant :source (kontor/account-ref root)
+                                                                  :destination (kontor/account-ref (seal/legacy-hold-id root))
+                                                                  :resources {usd 300M}})
+                                 (ledger/open-account! conn {:id historical :purpose :world})
+                                 (kontor.resource/transfer! conn {:id (random-uuid) :kind :grant :source (kontor/account-ref root)
+                                                                  :destination (kontor/account-ref historical)
+                                                                  :resources {usd 700M}})))
         ;; the restart: no custody of anything
         (support/restart!)
         (with-redefs-fn {#'seal/recover! (let [recover seal/recover!]
@@ -1086,11 +1085,11 @@
     (try
       (resource/mint! other {:id (random-uuid) :resources {usd 500M}})
       (without-seal-guard conn
-        #(do (ledger/open-account! conn {:id historical :purpose :world})
-             (kontor.resource/transfer! conn {:id (random-uuid) :kind :grant
-                                              :source (kontor/account-ref (resource/room-wallet-id (:id other)))
-                                              :destination (kontor/account-ref historical)
-                                              :resources {usd 200M}})))
+                          #(do (ledger/open-account! conn {:id historical :purpose :world})
+                               (kontor.resource/transfer! conn {:id (random-uuid) :kind :grant
+                                                                :source (kontor/account-ref (resource/room-wallet-id (:id other)))
+                                                                :destination (kontor/account-ref historical)
+                                                                :resources {usd 200M}})))
       (support/restart!)
       (recovery/ensure-ledger-recovered! room)
       (is (= (resource/room-wallet-id (:id room))

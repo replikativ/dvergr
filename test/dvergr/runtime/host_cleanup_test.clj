@@ -1,5 +1,6 @@
 (ns dvergr.runtime.host-cleanup-test
   (:require [clojure.test :refer [deftest is]]
+            [dvergr.runtime.ctx :as runtime]
             [dvergr.discourse :as d]
             [dvergr.runtime.preparation :as preparation])
   (:import [java.util.concurrent CountDownLatch TimeUnit]))
@@ -20,7 +21,7 @@
                 (throw (ex-info "Test latch expired" {}))))))))
 
 (deftest a-drain-follows-cleanup-transferred-after-its-old-host-snapshot
-  (let [room (d/make-room {:id :host-transfer-snapshot})
+  (let [room (d/make-room {:ctx (runtime/world) :id :host-transfer-snapshot})
         entered (promise) snapshotted (promise) transferred (promise)
         transfer (CountDownLatch. 1) resume-drain (CountDownLatch. 1)
         fail? (atom true) calls (atom 0) draining (atom nil)
@@ -63,7 +64,7 @@
         (d/close-room! room)))))
 
 (deftest exclusive-host-ownership-survives-transfer-and-cleanup-retry
-  (let [room (d/make-room {:id :exclusive-host-cleanup})
+  (let [room (d/make-room {:ctx (runtime/world) :id :exclusive-host-cleanup})
         key [:human-sci (random-uuid)] calls (atom {}) fail? (atom true) recovery (atom nil)]
     (try
       (doseq [options [{:exclusive-key nil} {:exclusive-key key :unknown true}]]
@@ -97,7 +98,7 @@
       (finally (reset! fail? false) (d/close-room! room)))))
 
 (deftest transfer-reuses-the-slot-at-full-capacity-and-allows-cancelled-recovery
-  (let [room (d/make-room {:id :full-host-cleanup}) key [:human-sci (random-uuid)]
+  (let [room (d/make-room {:ctx (runtime/world) :id :full-host-cleanup}) key [:human-sci (random-uuid)]
         releases (atom 0)]
     (try
       (dotimes [i 63] (preparation/retain-room-cleanup! room {i (Object.)} (fn [_] (swap! releases inc))))
@@ -124,7 +125,7 @@
         (d/close-room! room)))))
 
 (deftest transferred-cleanup-waits-for-physical-exit-and-cannot-interrupt-reused-thread
-  (let [room (d/make-room {:id :physical-host-cleanup})
+  (let [room (d/make-room {:ctx (runtime/world) :id :physical-host-cleanup})
         handoff (promise) interrupted (promise) original-exited (promise) result (promise)
         release-original (CountDownLatch. 1) release-reused (CountDownLatch. 1)
         releases (atom 0)
@@ -172,7 +173,7 @@
         (d/close-room! room)))))
 
 (deftest stale-and-foreign-thread-transfers-cannot-replace-an-owner
-  (let [room (d/make-room {:id :host-cleanup-identity}) previous (atom nil)]
+  (let [room (d/make-room {:ctx (runtime/world) :id :host-cleanup-identity}) previous (atom nil)]
     (try
       (preparation/with-host-operation!
         room

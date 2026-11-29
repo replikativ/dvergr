@@ -8,6 +8,7 @@
             [datahike.api :as dh]
             [dvergr.chat.schema :as chat-schema]
             [dvergr.discourse :as d]
+            [dvergr.model.registry :as registry]
             [dvergr.resource :as resource]
             [dvergr.room.store :as room-store]
             [dvergr.room.store.datahike :as datahike-store]
@@ -265,7 +266,7 @@
           (is (= 725M (left))))
         (testing "provider usage is priced, recorded and charged"
           (let [s (resource/spending payer [:judge :r])]
-            (with-redefs [dvergr.chat.accounting/get-model-pricing (fn [_] {:input 1 :output 2})]
+            (with-redefs [registry/pricing-of (fn [_] {:input 1 :output 2})]
               (binding [resource/*spend-wallet* s]
                 (resource/charge-usage! "m" {:input-tokens 10 :output-tokens 5})))
             (is (= [{:model "m" :usage {:input-tokens 10 :output-tokens 5}}]

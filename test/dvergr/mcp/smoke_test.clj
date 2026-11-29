@@ -12,7 +12,9 @@
             [dvergr.test-support :as support]
             [jsonista.core :as j])
   (:import (java.io BufferedReader BufferedWriter InputStreamReader OutputStreamWriter)
-           (java.net Socket)))
+           (java.net InetSocketAddress Socket)
+           (java.time Duration)
+           (java.util.concurrent TimeUnit)))
 
 (def ^:dynamic *daemon* nil)
 
@@ -29,11 +31,24 @@
             (sdb/reset-conn!)
             (paths/set-home! prev-home)))))))
 
+(defn- relay-reply [^Process relay ^BufferedReader reader]
+  (let [line (deref (future (.readLine reader)) 30000 ::timeout)]
+    (when (= ::timeout line)
+      ;; Closing the pipe by terminating its owner wakes the pending reader.
+      (.destroyForcibly relay)
+      (.waitFor relay 5 TimeUnit/SECONDS)
+      (throw (ex-info "Timed out waiting for MCP relay stdout" {})))
+    (when-not line
+      (throw (ex-info "MCP relay closed stdout before replying" {})))
+    (j/read-value line j/keyword-keys-object-mapper)))
+
 (defn- connect
   "An MCP session over the daemon's socket, initialized with `meta` as
    `_meta` (what the relay sends): a fn from [method params] to the result."
   [meta]
-  (let [s (Socket. "127.0.0.1" (int (get-in *daemon* [:mcp-server :port])))
+  (let [s (doto (Socket.)
+            (.connect (InetSocketAddress. "127.0.0.1" (int (get-in *daemon* [:mcp-server :port]))) 5000)
+            (.setSoTimeout 30000))
         in (BufferedReader. (InputStreamReader. (.getInputStream s)))
         out (BufferedWriter. (OutputStreamWriter. (.getOutputStream s)))
         n (atom 0)
@@ -46,10 +61,14 @@
                 (loop []
                   (let [r (j/read-value (.readLine in) j/keyword-keys-object-mapper)]
                     (if (= id (:id r)) r (recur))))))]
-    (rpc "initialize" {:protocolVersion "2025-06-18" :capabilities {}
-                       :clientInfo {:name "smoke" :version "0"} :_meta meta})
-    (send! {:jsonrpc "2.0" :method "notifications/initialized"})
-    {:rpc rpc :close #(.close s)}))
+    (try
+      (rpc "initialize" {:protocolVersion "2025-06-18" :capabilities {}
+                         :clientInfo {:name "smoke" :version "0"} :_meta meta})
+      (send! {:jsonrpc "2.0" :method "notifications/initialized"})
+      {:rpc rpc :close #(.close s)}
+      (catch Throwable error
+        (.close s)
+        (throw error)))))
 
 (defn- text [r] (apply str (map :text (get-in r [:result :content]))))
 
@@ -93,7 +112,7 @@
     (support/skip! "the-relay-serves-a-stateless-client-with-its-pins: no bb on PATH")
     (do
       (ops/invoke *daemon* dvergr.principal/local-principal :room/create {:slug "relayed" :title "Relayed room"})
-      (let [p (.start (doto (ProcessBuilder. ["bb" "bin/dvergr-mcp" "--no-start"
+      (let [p (.start (doto (ProcessBuilder. ["bb" "bin/dvergr-mcp" "--no-start" "--wait-s" "15"
                                               "--port" (str (get-in *daemon* [:mcp-server :port]))
                                               "--room" "relayed" "--tools" "read_file,write_file"])
                         (-> .environment (.put "DVERGR_HOME" (paths/home)))))
@@ -103,7 +122,7 @@
                   :io.modelcontextprotocol/clientInfo {:name "relay-test" :version "0"}
                   :io.modelcontextprotocol/clientCapabilities {}}
             send! (fn [m] (.write out (j/write-value-as-string m)) (.write out "\n") (.flush out))
-            read! (fn [] (j/read-value (.readLine in) j/keyword-keys-object-mapper))
+            read! #(relay-reply p in)
             await (fn [pred] (loop [n 0] (let [m (read!)] (if (or (pred m) (> n 50)) m (recur (inc n))))))]
         (try
           (send! {:jsonrpc "2.0" :id 1 :method "server/discover" :params {:_meta meta}})
@@ -130,7 +149,7 @@
     (do
       (ops/invoke *daemon* dvergr.principal/local-principal :room/create {:slug "run-room" :title "Run room"})
       (let [t (dvergr.principal/mint-run-token! {:actor :candidate :room "run-room" :tools ["read_file"]})
-            start #(.start (doto (ProcessBuilder. ["bb" "bin/dvergr-mcp" "--no-start"
+            start #(.start (doto (ProcessBuilder. ["bb" "bin/dvergr-mcp" "--no-start" "--wait-s" "15"
                                                    "--port" (str (get-in *daemon* [:mcp-server :port]))])
                              (-> .environment (doto (.put "DVERGR_HOME" (paths/home))
                                                 (.put "DVERGR_MCP_TOKEN" t)))))
@@ -146,7 +165,7 @@
                                                                 :params (assoc params :_meta meta)}))
                           (.write out "\n") (.flush out)
                           (loop [n 0]
-                            (let [m (j/read-value (.readLine in) j/keyword-keys-object-mapper)]
+                            (let [m (relay-reply p in)]
                               (if (or (= id (:id m)) (> n 50)) m (recur (inc n))))))))
             p (start)]
         (try
@@ -169,6 +188,7 @@
                                :io.modelcontextprotocol/clientInfo {:name "smoke" :version "0"}
                                :io.modelcontextprotocol/clientCapabilities {}}}}
         req (-> (java.net.http.HttpRequest/newBuilder (java.net.URI. (str "http://127.0.0.1:" port "/mcp")))
+                (.timeout (Duration/ofSeconds 30))
                 (.header "Authorization" (str "Bearer " token))
                 (.header "Content-Type" "application/json")
                 (.header "MCP-Protocol-Version" "2026-07-28")
@@ -188,13 +208,13 @@
     (support/skip! "the-relay-refuses-a-daemon-of-another-home: no bb on PATH")
     (let [other (str (System/getProperty "java.io.tmpdir") "/dvergr-mcp-other-" (random-uuid))
           ;; --tcp: over its socket this relay would never even reach that daemon
-          p (.start (doto (ProcessBuilder. ["bb" "bin/dvergr-mcp" "--no-start" "--tcp"
+          p (.start (doto (ProcessBuilder. ["bb" "bin/dvergr-mcp" "--no-start" "--wait-s" "15" "--tcp"
                                             "--port" (str (get-in *daemon* [:mcp-server :port]))])
                       (-> .environment (.put "DVERGR_HOME" other))))
           out (BufferedWriter. (OutputStreamWriter. (.getOutputStream p)))
           in (BufferedReader. (InputStreamReader. (.getInputStream p)))
           send! (fn [m] (.write out (j/write-value-as-string m)) (.write out "\n") (.flush out))
-          read! (fn [] (j/read-value (.readLine in) j/keyword-keys-object-mapper))
+          read! #(relay-reply p in)
           await (fn [pred] (loop [n 0] (let [m (read!)] (if (or (pred m) (> n 50)) m (recur (inc n))))))]
       (try
         (send! {:jsonrpc "2.0" :id 1 :method "initialize"
@@ -237,12 +257,12 @@
                   (catch Exception _ nil)))
               (recur)))
           (catch Exception _ nil)))
-      (let [p (.start (doto (ProcessBuilder. ["bb" "bin/dvergr-mcp" "--no-start" "--tcp" "--port" (str (.getLocalPort server))])
+      (let [p (.start (doto (ProcessBuilder. ["bb" "bin/dvergr-mcp" "--no-start" "--wait-s" "15" "--tcp" "--port" (str (.getLocalPort server))])
                         (-> .environment (.put "DVERGR_HOME" (paths/home)))))
             out (BufferedWriter. (OutputStreamWriter. (.getOutputStream p)))
             in (BufferedReader. (InputStreamReader. (.getInputStream p)))
             send! (fn [m] (.write out (j/write-value-as-string m)) (.write out "\n") (.flush out))
-            read! (fn [] (j/read-value (.readLine in) j/keyword-keys-object-mapper))
+            read! #(relay-reply p in)
             await (fn [pred] (loop [n 0] (let [m (read!)] (if (or (pred m) (> n 50)) m (recur (inc n))))))]
         (try
           (send! {:jsonrpc "2.0" :id 1 :method "initialize"
@@ -266,7 +286,7 @@
             home (str (System/getProperty "java.io.tmpdir") "/dvergr-squat-" (random-uuid))
             _ (dvergr.principal/local-token home)       ; a home with a token, and no daemon
             p (.start (doto (ProcessBuilder. ["bb" "bin/dvergr-mcp" "--no-start" "--wait-s" "1"
-                                               "--port" (str (.getLocalPort squatter))])
+                                              "--port" (str (.getLocalPort squatter))])
                         (-> .environment (.put "DVERGR_HOME" home))))
             out (BufferedWriter. (OutputStreamWriter. (.getOutputStream p)))
             in (BufferedReader. (InputStreamReader. (.getInputStream p)))
@@ -290,7 +310,7 @@
           (let [r (reply! 2)]
             (is (re-find #"not reachable on .*\.sock" (str (get-in r [:result :content 0 :text]))) (pr-str r)))
           (is (= ::none (deref seen 1000 ::none)) "the port's holder never got a connection")
-          (finally (.destroyForcibly p) (.waitFor p)))))))
+          (finally (.destroyForcibly p) (.waitFor p 5 TimeUnit/SECONDS)))))))
 
 (deftest the-relay-trusts-only-a-socket-in-a-private-directory
   ;; a socket in a directory others may enter (or own) could be anyone's:
@@ -311,7 +331,7 @@
           out (BufferedWriter. (OutputStreamWriter. (.getOutputStream p)))
           in (BufferedReader. (InputStreamReader. (.getInputStream p)))
           send! (fn [m] (.write out (j/write-value-as-string m)) (.write out "\n") (.flush out))
-          read! (fn [] (j/read-value (.readLine in) j/keyword-keys-object-mapper))]
+          read! #(relay-reply p in)]
       (try
         (send! {:jsonrpc "2.0" :id 1 :method "initialize"
                 :params {:protocolVersion "2025-06-18" :capabilities {} :clientInfo {:name "t" :version "0"}}})

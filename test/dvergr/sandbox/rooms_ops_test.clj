@@ -30,7 +30,7 @@
           (is (= :ok tag) (pr-str view))
           (is (:fork? view))
           (is (= [:ok (dissoc view :forked-from)] (update (ev i (str "(dvergr.room/discard! " (pr-str (:id view)) ")"))
-                                                         1 dissoc :forked-from)))))
+                                                          1 dissoc :forked-from)))))
       (testing "an isolated fork of a room without SCI participants, then its merge"
         (let [[tag view] (ev i (str "(dvergr.room/fork! " (pr-str (:id parent)) ")"))]
           (is (= :ok tag) (pr-str view))

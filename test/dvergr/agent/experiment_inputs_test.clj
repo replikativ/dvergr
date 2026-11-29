@@ -90,7 +90,7 @@
 (defn- run! [room team definition & [opts]]
   (binding [v2/*world* (:ctx room)]
     (v2/value (experiment/run room team definition evaluators
-                     (merge {:resume? true :complete-only? true} opts)))))
+                              (merge {:resume? true :complete-only? true} opts)))))
 
 (defn- with-room [id f]
   (let [room (d/make-room {:id id :ctx (rctx/world) :store (memory/make)})

@@ -4,6 +4,7 @@
    JSON-RPC protocol shape in-process (no live daemon, no network). Live tool/
    resource round-trips against a running daemon are exercised from the REPL."
   (:require [clojure.test :refer [deftest is testing]]
+            [dvergr.runtime.ctx :as runtime]
             [dvergr.agent.run :as run]
             [dvergr.discourse :as d]
             [dvergr.mcp.server :as server]
@@ -17,8 +18,7 @@
             [dvergr.tools :as tools]
             [dvergr.agent.ops]
             [dvergr.orchestration.daemon]
-            [jsonista.core]
-            [org.replikativ.spindel.engine.core :as ec]))
+            [jsonista.core]))
 
 (defn- ctx []
   (server/session-context (fn [_] nil) (surface/selection {:profile "admin"}) dvergr.principal/local-principal))
@@ -77,8 +77,7 @@
   (let [calls (atom [])
         principal {:principal/id "party/test" :principal/kind :human
                    :principal/scopes #{:toolset/rooms}}
-        host {:execution-ctx (Object.)
-              :config {:auth {:authorize (fn [p request]
+        host {:config {:auth {:authorize (fn [p request]
                                            (swap! calls conj [p (:op request)])
                                            false)}}}
         c (init! (server/session-context (fn [_]) (surface/selection {}) principal))
@@ -90,9 +89,9 @@
         (is (true? (:isError result)))
         (is (re-find #"(?i)not authorized|denied" (-> result :content first :text)))
         (is (= [[principal :room/list]] @calls)))
+      (is (thrown? clojure.lang.ExceptionInfo (server/set-host! :invalid-host)))
       (finally (server/set-host! nil)))
-    (is (true? (get-in (call) [:result :isError])) "clearing restores no-host refusal")
-    (is (thrown? clojure.lang.ExceptionInfo (server/set-host! {})))))
+    (is (true? (get-in (call) [:result :isError])) "clearing restores no-host refusal")))
 
 ;; ============================================================================
 ;; Profiles, annotations, schemas, results
@@ -232,27 +231,26 @@
       (is (re-find #"needs a room" (-> resp :result :content first :text))))))
 
 (deftest an-op-round-trips-through-the-protocol
-  (let [room (d/make-room {:id :mcp-server-test :store (memory/make)})]
+  (let [room (d/make-room {:ctx (runtime/world) :id :mcp-server-test :store (memory/make)})]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
-        (rreg/register! room)
-        (with-redefs [server/current-daemon (fn [] {:execution-ctx (:ctx room)})]
-          (let [resp (json-rpc/handle-message (session) {:jsonrpc "2.0" :id 3 :method "tools/call"
-                                                         :params {:name "room_detail"
-                                                                  :arguments {:room "mcp-server-test"}}})
-                result (:result resp)]
-            (is (false? (:isError result)) (pr-str result))
-            (is (map? (:structuredContent result)))
-            (is (= (:structuredContent result)
-                   (jsonista.core/read-value (-> result :content first :text)))
-                "text and structuredContent carry the same value"))))
+      (rreg/register! room)
+      (with-redefs [server/current-daemon (fn [] {:execution-ctx (:ctx room)})]
+        (let [resp (json-rpc/handle-message (session) {:jsonrpc "2.0" :id 3 :method "tools/call"
+                                                       :params {:name "room_detail"
+                                                                :arguments {:room "mcp-server-test"}}})
+              result (:result resp)]
+          (is (false? (:isError result)) (pr-str result))
+          (is (map? (:structuredContent result)))
+          (is (= (:structuredContent result)
+                 (jsonista.core/read-value (-> result :content first :text)))
+              "text and structuredContent carry the same value")))
       (finally
         (d/close-room! room)))))
 
 (deftest a-subscribed-room-resource-is-notified-on-every-kind-of-change
   ;; Not just messages: a Run (like an Attempt or a tool call) is a durable
   ;; change of the room, and experiment progress is a read of the room.
-  (let [room (d/make-room {:id :mcp-sub-test :store (memory/make)})
+  (let [room (d/make-room {:ctx (runtime/world) :id :mcp-sub-test :store (memory/make)})
         sent (atom [])
         c (server/session-context #(swap! sent conj %) (surface/selection {:profile "admin"}) dvergr.principal/local-principal)
         uri "experiment://mcp-sub-test/progress"
@@ -260,22 +258,21 @@
                                       (= uri (get-in m [:params :uri]))))
                          @sent)]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
-        (rreg/register! room)
-        (with-redefs [server/current-daemon (fn [] {:execution-ctx (:ctx room)})]
-          (init! c)
-          (json-rpc/handle-message c {:jsonrpc "2.0" :id 7 :method "resources/subscribe"
-                                      :params {:uri uri}})
+      (rreg/register! room)
+      (with-redefs [server/current-daemon (fn [] {:execution-ctx (:ctx room)})]
+        (init! c)
+        (json-rpc/handle-message c {:jsonrpc "2.0" :id 7 :method "resources/subscribe"
+                                    :params {:uri uri}})
+        (run/finish! (:run/id (run/start! room :worker (random-uuid) nil)) :completed)
+        (is (loop [n 0] (cond (seq (updates)) true (< n 100) (do (Thread/sleep 20) (recur (inc n))) :else false))
+            "a Run notifies the progress resource")
+        (json-rpc/handle-message c {:jsonrpc "2.0" :id 8 :method "resources/unsubscribe"
+                                    :params {:uri uri}})
+        (Thread/sleep 400)
+        (let [n (count (updates))]
           (run/finish! (:run/id (run/start! room :worker (random-uuid) nil)) :completed)
-          (is (loop [n 0] (cond (seq (updates)) true (< n 100) (do (Thread/sleep 20) (recur (inc n))) :else false))
-              "a Run notifies the progress resource")
-          (json-rpc/handle-message c {:jsonrpc "2.0" :id 8 :method "resources/unsubscribe"
-                                      :params {:uri uri}})
           (Thread/sleep 400)
-          (let [n (count (updates))]
-            (run/finish! (:run/id (run/start! room :worker (random-uuid) nil)) :completed)
-            (Thread/sleep 400)
-            (is (= n (count (updates))) "nothing after the last unsubscribe"))))
+          (is (= n (count (updates))) "nothing after the last unsubscribe")))
       (finally
         (d/close-room! room)))))
 

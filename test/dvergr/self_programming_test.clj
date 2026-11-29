@@ -9,17 +9,7 @@
             [clojure.string :as str]
             [dvergr.orchestration.daemon :as daemon]
             [dvergr.tools :as tools]
-            [dvergr.test-registries :as test-registries]
-            [org.replikativ.spindel.engine.core :as ec]))
-
-(defn- with-daemon-ctx
-  "Run thunk with the daemon's execution-context bound — needed for
-   ctx-scoped state lookups (sessions, registry, …) to see what the
-   daemon's dispatch path wrote."
-  [d thunk]
-  (binding [ec/*execution-context* (or (:execution-ctx d)
-                                       ec/*execution-context*)]
-    (thunk)))
+            [dvergr.test-registries :as test-registries]))
 
 ;; ============================================================================
 ;; Fixtures
@@ -118,13 +108,13 @@
                                               :model "test"
                                               :tags #{:worker}
                                               :description "Test worker"}}})]
-      (with-daemon-ctx d
-        (fn []
-          (let [text (format-agent-list)]
-            (is (str/includes? text "worker"))
-            (is (str/includes? text "Test worker"))
-            (is (str/includes? text "#worker")))))
-      (daemon/stop! d))))
+      (try
+        (let [text (format-agent-list)]
+          (is (str/includes? text "worker"))
+          (is (str/includes? text "Test worker"))
+          (is (str/includes? text "#worker")))
+        (finally
+          (is (= :stopped (daemon/stop! d))))))))
 
 ;; ============================================================================
 ;; Unit Tests — spawn_agent tool registration

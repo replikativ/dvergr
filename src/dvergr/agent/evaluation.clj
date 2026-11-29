@@ -787,47 +787,47 @@
    uses."
   [room team agent-ref definition evaluator
    {:keys [world-setup protocol metrics] :as opts}]
-   (environment/validate-environment definition)
-   (require-matching-evaluator! definition evaluator)
-   (when-not (or (nil? metrics) (and (map? metrics) (roster/data-value? metrics)))
-     (throw (ex-info "Evaluation :metrics must be a portable map"
-                     {:type ::invalid-metrics :metrics metrics})))
+  (environment/validate-environment definition)
+  (require-matching-evaluator! definition evaluator)
+  (when-not (or (nil? metrics) (and (map? metrics) (roster/data-value? metrics)))
+    (throw (ex-info "Evaluation :metrics must be a portable map"
+                    {:type ::invalid-metrics :metrics metrics})))
   (let [world-setup (require-matching-setup! definition world-setup)
-         protocol (require-matching-protocol! definition protocol)
-         agent (roster/agent team agent-ref)
-         {:keys [timeout-ms cancel-timeout-ms]
-          :or {timeout-ms 120000 cancel-timeout-ms 10000}}
-         (:environment/limits definition)
-         {:keys [settlement resources]
-          :or {settlement :review}}
-         (:environment/world definition)
-         model-limits (when agent (require-supported-policy! definition agent protocol))]
-     (when-let [unknown (seq (remove #{:from :parent-run :world-setup
-                                       :protocol :metrics :world-parent
-                                       :hold? :experiment-capabilities :delegation-policy}
-                                     (keys opts)))]
-       (throw (ex-info "Evaluation contains unknown options"
-                       {:type ::unknown-evaluation-options
-                        :unknown (set unknown)})))
-     (when-not agent
-       (throw (ex-info "Evaluation AgentDef does not exist in the Roster"
-                       {:type ::unknown-agent :agent-ref agent-ref})))
-     (positive-timeout! "Environment :timeout-ms" timeout-ms)
-     (positive-timeout! "Environment :cancel-timeout-ms" cancel-timeout-ms)
-     (when-not (contains? #{nil :ctx}
-                          (get-in definition [:environment/world :isolation]))
-       (throw (ex-info "Evaluation environments currently require :ctx isolation"
-                       {:type ::unsupported-evaluation-isolation
-                        :isolation (get-in definition
-                                           [:environment/world :isolation])})))
-     (when-not (#{:review :discard} settlement)
-       (throw (ex-info
-               "Evaluations must retain successful worlds for review or discard them"
-               {:type ::unsafe-evaluation-settlement
-                :settlement settlement
-                :allowed #{:review :discard}})))
-     {:world-setup world-setup :protocol protocol :agent agent :timeout-ms timeout-ms
-      :settlement settlement :resources resources :model-limits model-limits}))
+        protocol (require-matching-protocol! definition protocol)
+        agent (roster/agent team agent-ref)
+        {:keys [timeout-ms cancel-timeout-ms]
+         :or {timeout-ms 120000 cancel-timeout-ms 10000}}
+        (:environment/limits definition)
+        {:keys [settlement resources]
+         :or {settlement :review}}
+        (:environment/world definition)
+        model-limits (when agent (require-supported-policy! definition agent protocol))]
+    (when-let [unknown (seq (remove #{:from :parent-run :world-setup
+                                      :protocol :metrics :world-parent
+                                      :hold? :experiment-capabilities :delegation-policy}
+                                    (keys opts)))]
+      (throw (ex-info "Evaluation contains unknown options"
+                      {:type ::unknown-evaluation-options
+                       :unknown (set unknown)})))
+    (when-not agent
+      (throw (ex-info "Evaluation AgentDef does not exist in the Roster"
+                      {:type ::unknown-agent :agent-ref agent-ref})))
+    (positive-timeout! "Environment :timeout-ms" timeout-ms)
+    (positive-timeout! "Environment :cancel-timeout-ms" cancel-timeout-ms)
+    (when-not (contains? #{nil :ctx}
+                         (get-in definition [:environment/world :isolation]))
+      (throw (ex-info "Evaluation environments currently require :ctx isolation"
+                      {:type ::unsupported-evaluation-isolation
+                       :isolation (get-in definition
+                                          [:environment/world :isolation])})))
+    (when-not (#{:review :discard} settlement)
+      (throw (ex-info
+              "Evaluations must retain successful worlds for review or discard them"
+              {:type ::unsafe-evaluation-settlement
+               :settlement settlement
+               :allowed #{:review :discard}})))
+    {:world-setup world-setup :protocol protocol :agent agent :timeout-ms timeout-ms
+     :settlement settlement :resources resources :model-limits model-limits}))
 
 (defn validate-evaluation
   "Throw when `evaluate` would refuse these arguments; nil otherwise. Starts
@@ -891,29 +891,29 @@
            (d/owned-task
             owner-room
             (fn [] (v2/task
-            (let [started-at (System/currentTimeMillis)
-                  started-nanos (System/nanoTime)
-                  deadline-nanos (+ started-nanos (* 1000000 timeout-ms))
-                  hire-opts (cond-> {:task (:environment/task definition)
-                                     :from from
+                    (let [started-at (System/currentTimeMillis)
+                          started-nanos (System/nanoTime)
+                          deadline-nanos (+ started-nanos (* 1000000 timeout-ms))
+                          hire-opts (cond-> {:task (:environment/task definition)
+                                             :from from
                                      ;; Verification is a two-phase gate over
                                      ;; this same RunWorld. Existing merge/adoption
                                      ;; operations reject it until trusted scoring.
-                                     :settlement :deferred}
-                              parent-run (assoc :parent-run parent-run)
-                              (seq resources) (assoc :resources resources)
-                              (seq model-limits) (assoc :limits model-limits))
-                  setup-evidence (atom nil)
+                                             :settlement :deferred}
+                                      parent-run (assoc :parent-run parent-run)
+                                      (seq resources) (assoc :resources resources)
+                                      (seq model-limits) (assoc :limits model-limits))
+                          setup-evidence (atom nil)
                   ;; Per-invocation host handoff, not another world-state store.
                   ;; Portable captured evidence enters the durable Attempt.
-                  captured (atom ::pending)
-                  world-effects (get-in definition [:environment/world :effects])
+                          captured (atom ::pending)
+                          world-effects (get-in definition [:environment/world :effects])
                   ;; every Attempt world keeps its receipts: what the candidate's
                   ;; effects were, kept with the Attempt (durable, content-addressed)
-                  world-sink (effects/make-sink)
-                  prepare-world!
-                  (fn [context]
-                    (effects/set-world-sink! (:ctx (:room context)) world-sink)
+                          world-sink (effects/make-sink)
+                          prepare-world!
+                          (fn [context]
+                            (effects/set-world-sink! (:ctx (:room context)) world-sink)
                     ;; The environment's effect handlers (faults, recording,
                     ;; read-only) apply to everything that runs in the isolated
                     ;; world, the candidate's sandbox and an external agent's MCP
@@ -921,100 +921,100 @@
                     ;; meet the same faults, so comparisons stay paired.
                     ;; Registered before the capture below, so released after it
                     ;; (cleanup is LIFO): a capture may read the world's recording.
-                    (when world-effects
-                      (let [{:keys [specs release recording]} (effects/environment-handlers! world-effects)
-                            world (:ctx (:room context))]
-                        ((:register-cleanup! context) (fn [] (release) nil))
-                        (effects/install-world! world specs)
-                        (when recording (effects/set-world-recording! world recording))))
-                    (when-let [capture (:capture evaluator)]
+                            (when world-effects
+                              (let [{:keys [specs release recording]} (effects/environment-handlers! world-effects)
+                                    world (:ctx (:room context))]
+                                ((:register-cleanup! context) (fn [] (release) nil))
+                                (effects/install-world! world specs)
+                                (when recording (effects/set-world-recording! world recording))))
+                            (when-let [capture (:capture evaluator)]
                       ;; Register first: cleanup is LIFO, so capture sees the
                       ;; final substrate after other resource cleanup.
-                      ((:register-cleanup! context)
-                       (fn []
-                         (reset! captured
-                                 (try
-                                   (let [evidence
-                                         (capture {:room room
-                                                   :world/room (:room context)
-                                                   :run-id (:run/id context)
-                                                   :environment definition})]
-                                     (when-not (roster/data-value? evidence)
-                                       (throw (ex-info "Captured evidence must be portable"
-                                                       {:type ::invalid-captured-evidence})))
-                                     {:ok evidence})
-                                   (catch Throwable error {:error error})))
-                         nil)))
-                    (when world-setup
-                      (let [evidence ((:prepare world-setup)
-                                      (assoc context :environment definition))]
-                        (when-not (roster/data-value? evidence)
-                          (throw (ex-info "World setup evidence must be portable"
-                                          {:type ::non-portable-setup-evidence
-                                           :setup (:ref world-setup)})))
-                        (reset! setup-evidence evidence))))
+                              ((:register-cleanup! context)
+                               (fn []
+                                 (reset! captured
+                                         (try
+                                           (let [evidence
+                                                 (capture {:room room
+                                                           :world/room (:room context)
+                                                           :run-id (:run/id context)
+                                                           :environment definition})]
+                                             (when-not (roster/data-value? evidence)
+                                               (throw (ex-info "Captured evidence must be portable"
+                                                               {:type ::invalid-captured-evidence})))
+                                             {:ok evidence})
+                                           (catch Throwable error {:error error})))
+                                 nil)))
+                            (when world-setup
+                              (let [evidence ((:prepare world-setup)
+                                              (assoc context :environment definition))]
+                                (when-not (roster/data-value? evidence)
+                                  (throw (ex-info "World setup evidence must be portable"
+                                                  {:type ::non-portable-setup-evidence
+                                                   :setup (:ref world-setup)})))
+                                (reset! setup-evidence evidence))))
                   ;; Like the world setup, the protocol is told which exact
                   ;; environment it is hosting.
-                  hosted-protocol
-                  (when protocol
-                    (update protocol :run
-                            (fn [run] (fn [context]
-                                        (run (assoc context :environment definition))))))
-                  admit! (fn []
-                           (let [handle (program/hire-prepared-in!
-                                         room (or world-parent room) team agent-ref
-                                         hire-opts prepare-world! hosted-protocol
-                                         (cond-> (assoc (select-keys opts [:experiment-capabilities :delegation-policy])
-                                                        :deadline-nanos deadline-nanos)
-                                           (seq (:checkpoints world-setup))
-                                           (assoc :checkpoints (:checkpoints world-setup))))]
+                          hosted-protocol
+                          (when protocol
+                            (update protocol :run
+                                    (fn [run] (fn [context]
+                                                (run (assoc context :environment definition))))))
+                          admit! (fn []
+                                   (let [handle (program/hire-prepared-in!
+                                                 room (or world-parent room) team agent-ref
+                                                 hire-opts prepare-world! hosted-protocol
+                                                 (cond-> (assoc (select-keys opts [:experiment-capabilities :delegation-policy])
+                                                                :deadline-nanos deadline-nanos)
+                                                   (seq (:checkpoints world-setup))
+                                                   (assoc :checkpoints (:checkpoints world-setup))))]
                              ;; owned from here on, even when the evaluation
                              ;; lost its admission race (settle-abandoned!)
-                             (swap! state assoc :handle handle :phase :running)
-                             handle))
+                                     (swap! state assoc :handle handle :phase :running)
+                                     handle))
                   ;; Admission (fork the world, the Run's durable start) blocks
                   ;; on the store: host work, raced against the deadline (K5).
                   ;; It is not interrupted half way: a lost race joins once it
                   ;; finished, and a late Run is cancelled (settle-abandoned!).
-                  left (remaining-ms deadline-nanos)
-                  handle (if (pos? left)
-                           (v2/await-any [(v2/task (host/uninterrupted (admit!)))
-                                          (v2/task (v2/sleep left) ::admission-timeout)])
-                           ::admission-timeout)
-                  _ (when (= ::admission-timeout handle)
-                      (throw (ex-info "Environment deadline expired during admission; late Run cleanup remains owned"
-                                      {:type ::admission-timeout :timeout-ms timeout-ms
-                                       :phase :admission})))
+                          left (remaining-ms deadline-nanos)
+                          handle (if (pos? left)
+                                   (v2/await-any [(v2/task (host/uninterrupted (admit!)))
+                                                  (v2/task (v2/sleep left) ::admission-timeout)])
+                                   ::admission-timeout)
+                          _ (when (= ::admission-timeout handle)
+                              (throw (ex-info "Environment deadline expired during admission; late Run cleanup remains owned"
+                                              {:type ::admission-timeout :timeout-ms timeout-ms
+                                               :phase :admission})))
                   ;; the evaluation owns the Run: cancelling it cancels the Run
-                  result (v2/await (program/owned-result handle))
-                  _ (swap! state assoc :result result)
-                  run-id (program/run-id handle)
-                  durable (host/blocking (program/observe room handle))
+                          result (v2/await (program/owned-result handle))
+                          _ (swap! state assoc :result result)
+                          run-id (program/run-id handle)
+                          durable (host/blocking (program/observe room handle))
                   ;; the Run's deadline stopped it; a Run someone else cancelled
                   ;; before its deadline is not timed out
-                  timeout? (= :deadline (:run/reason durable))
-                  fork (host/blocking (some-> (:run/world result) registry/lookup))]
-              (when (contains? #{:world-setup-failed :world-setup-cancelled} (:run/reason durable))
+                          timeout? (= :deadline (:run/reason durable))
+                          fork (host/blocking (some-> (:run/world result) registry/lookup))]
+                      (when (contains? #{:world-setup-failed :world-setup-cancelled} (:run/reason durable))
                 ;; Setup is trusted environment construction, not candidate
                 ;; work. It has an auditable Run and settled world but must
                 ;; never produce a reward-bearing Attempt or enter the evaluator.
-                (throw
-                 (ex-info (or (:run/error durable)
-                              "Environment world setup did not complete")
-                          {:type ::world-setup-failed
-                           :run/id run-id
-                           :run/world (:run/world result)
-                           :run/status (:run/status durable)
-                           :run/reason (:run/reason durable)})))
-              (swap! state assoc :phase :scoring)
-              (host/cancellable
+                        (throw
+                         (ex-info (or (:run/error durable)
+                                      "Environment world setup did not complete")
+                                  {:type ::world-setup-failed
+                                   :run/id run-id
+                                   :run/world (:run/world result)
+                                   :run/status (:run/status durable)
+                                   :run/reason (:run/reason durable)})))
+                      (swap! state assoc :phase :scoring)
+                      (host/cancellable
                ;; a cancelled certification can no longer claim the world
-               (host/on-cancel! #(swap! state (fn [s] (cond-> s (= :scoring (:phase s)) (assoc :phase :cancelled)))))
-               (certify! {:room room :definition definition :evaluator evaluator :agent agent
-                          :result result :durable durable :fork fork :run-id run-id
-                          :handle handle :timeout? timeout?
-                          :setup-evidence setup-evidence :captured captured :world-sink world-sink
-                          :started-at started-at :started-nanos started-nanos :metrics metrics
-                          :settlement settlement :hold? hold? :state state}))))))]
+                       (host/on-cancel! #(swap! state (fn [s] (cond-> s (= :scoring (:phase s)) (assoc :phase :cancelled)))))
+                       (certify! {:room room :definition definition :evaluator evaluator :agent agent
+                                  :result result :durable durable :fork fork :run-id run-id
+                                  :handle handle :timeout? timeout?
+                                  :setup-evidence setup-evidence :captured captured :world-sink world-sink
+                                  :started-at started-at :started-nanos started-nanos :metrics metrics
+                                  :settlement settlement :hold? hold? :state state}))))))]
        (host/after-join! task #(settle-abandoned! w state))
        task))))

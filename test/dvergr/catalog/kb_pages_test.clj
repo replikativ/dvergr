@@ -4,7 +4,8 @@
             [datahike.api :as d]
             [dvergr.catalog.wiki-v4 :as v4]
             [dvergr.agent.review :as review]
-            [dvergr.kb.wiki :as kb-wiki]))
+            [dvergr.kb.wiki :as kb-wiki]
+            [dvergr.substrate.load :as load]))
 
 (def schema
   (vec (for [[attr type many?] [[:S.Page/kind :db.type/keyword]
@@ -157,8 +158,8 @@
                         {:db/ident :entity/title :db/valueType :db.type/string :db/cardinality :db.cardinality/one}])
       (d/transact conn [{:entity/name "S/Page/title" :morphism/storage-attr :entity/title}
                         {:db/id 100 :entity/title "Reflected"}])
-      (let [resolve-var requiring-resolve]
-        (with-redefs [clojure.core/requiring-resolve
+      (let [resolve-var load/resolve!]
+        (with-redefs [load/resolve!
                       (fn [sym]
                         (if (= sym 'is.simm.model.morphism/attr-of)
                           (fn [morphism]

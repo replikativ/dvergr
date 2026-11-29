@@ -270,7 +270,8 @@
 (defn- try-connect
   "A connection to the daemon, `{:in :out :close}`: TCP with --tcp (the
    credential then goes to whatever holds the port), else its Unix domain
-   socket; nil when none answers."
+   socket. Returns `{:refused reason}` for an unsafe socket and nil when
+   none answers."
   []
   (try
     (cond
@@ -281,12 +282,12 @@
 
       (fs/exists? socket-path)
       (if-let [why (socket-refusal)]
-        (do (log "refusing the socket:" why) (swap! state assoc :refused (str "refusing the daemon's socket: " why)) nil)
-      (let [ch (java.nio.channels.SocketChannel/open java.net.StandardProtocolFamily/UNIX)]
-        (.connect ch (java.net.UnixDomainSocketAddress/of ^String socket-path))
-        {:in (java.nio.channels.Channels/newInputStream ch)
-         :out (java.nio.channels.Channels/newOutputStream ch)
-         :close #(.close ch)})))
+        {:refused (str "refusing the daemon's socket: " why)}
+        (let [ch (java.nio.channels.SocketChannel/open java.net.StandardProtocolFamily/UNIX)]
+          (.connect ch (java.net.UnixDomainSocketAddress/of ^String socket-path))
+          {:in (java.nio.channels.Channels/newInputStream ch)
+           :out (java.nio.channels.Channels/newOutputStream ch)
+           :close #(.close ch)})))
     (catch Exception _ nil)))
 
 (defn- running-daemon-pid
@@ -395,42 +396,55 @@
            ", not in this relay's home " state-root " (DVERGR_HOME). Refusing to attach to it: "
            "give this relay another --port (DVERGR_MCP_PORT), or set DVERGR_HOME to that daemon's home."))))
 
+(defn- refuse-socket! [why]
+  (when-not (= why (:refused @state))
+    (log why))
+  (swap! state assoc :refused why :start-failed? true)
+  nil)
+
 (defn connect!
   "Connect (starting the daemon when none listens) and replay the handshake.
    `changed?` tells the client to re-list tools and resources afterwards.
    A daemon of another home on the port is refused: nil, and `:refused`
    says why."
   [changed?]
-  (loop [started-at (System/currentTimeMillis) kicked? false]
-    (if-let [s (try-connect)]
-      (let [conn {:socket s
-                  :writer (BufferedWriter. (OutputStreamWriter. ^java.io.OutputStream (:out s) "UTF-8"))}
-            reader (BufferedReader. (InputStreamReader. ^java.io.InputStream (:in s) "UTF-8"))
-            ;; the connection's credential, its first line
-            _ (send! conn {:jsonrpc "2.0" :method "dvergr/authenticate" :params {:token (token)}})]
-        (if-let [why (home-refusal conn s reader)]
-          (do (log why)
-              (try ((:close s)) (catch Exception _ nil))
-              (swap! state assoc :refused why :starting? false :daemon nil :start-failed? true)
-              nil)
-          (do (swap! state assoc :refused nil)
-              (handshake! conn)
-              (swap! state assoc :conn conn :starting? false :daemon nil)
-              (future (read-loop conn reader))
-              (log "connected to daemon" (where))
-              ;; a handshake client asked for list changes in initialize; a
-              ;; stateless one only gets what it subscribed to
-              (when (and changed? (:init @state))
-                (to-client! {:jsonrpc "2.0" :method "notifications/tools/list_changed"})
-                (to-client! {:jsonrpc "2.0" :method "notifications/resources/list_changed"}))
-              conn)))
-      (if (daemon-died?)
+  (loop [kicked? false]
+    (let [s (try-connect)]
+      (cond
+        (:refused s) (refuse-socket! (:refused s))
+
+        s
+        (let [conn {:socket s
+                    :writer (BufferedWriter. (OutputStreamWriter. ^java.io.OutputStream (:out s) "UTF-8"))}
+              reader (BufferedReader. (InputStreamReader. ^java.io.InputStream (:in s) "UTF-8"))
+              ;; the connection's credential, its first line
+              _ (send! conn {:jsonrpc "2.0" :method "dvergr/authenticate" :params {:token (token)}})]
+          (if-let [why (home-refusal conn s reader)]
+            (do (log why)
+                (try ((:close s)) (catch Exception _ nil))
+                (swap! state assoc :refused why :starting? false :daemon nil :start-failed? true)
+                nil)
+            (do (swap! state assoc :refused nil)
+                (handshake! conn)
+                (swap! state assoc :conn conn :starting? false :daemon nil)
+                (future (read-loop conn reader))
+                (log "connected to daemon" (where))
+                ;; a handshake client asked for list changes in initialize; a
+                ;; stateless one only gets what it subscribed to
+                (when (and changed? (:init @state))
+                  (to-client! {:jsonrpc "2.0" :method "notifications/tools/list_changed"})
+                  (to-client! {:jsonrpc "2.0" :method "notifications/resources/list_changed"}))
+                conn)))
+
+        (daemon-died?)
         (do (log "the daemon exited while starting; see" log-file)
             (swap! state assoc :daemon nil :starting? false :start-failed? true)
             nil)
+
+        :else
         (do (when-not kicked? (start-daemon!))
             (Thread/sleep 1000)
-            (recur started-at true))))))
+            (recur true))))))
 
 (defn- reconnect!
   "Connect in the background, logging a failure (a future would swallow it)."
@@ -479,7 +493,10 @@
   "The live connection, opening one when a daemon listens; nil without one."
   []
   (or (:conn @state)
-      (when-let [s (try-connect)] ((:close s)) (connect! false))))
+      (when-let [s (try-connect)]
+        (if-let [why (:refused s)]
+          (refuse-socket! why)
+          (do ((:close s)) (connect! false))))))
 
 (defn- forward! [msg]
   (when (:start-failed? @state)             ; try again on the next request
@@ -510,8 +527,7 @@
     "initialize"
     ;; Connect before recording the request, so a fresh connection does not
     ;; replay it; without a daemon, record it for the replay and answer here.
-    (if-let [conn (or (:conn @state)
-                      (when-let [s (try-connect)] ((:close s)) (connect! false)))]
+    (if-let [conn (ensure-conn!)]
       (do (swap! state #(-> % (assoc :init msg) (update :pending assoc (:id msg) msg)))
           (send! conn (with-meta-selection msg)))
       (do (swap! state assoc :init msg)

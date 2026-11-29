@@ -217,6 +217,14 @@
         (when @retrying (deref @retrying 3000 nil))
         (d/close-room! room)))))
 
+(defn- close-fixture-rooms! [ids & [opts]]
+  (let [list-rooms registry/list-rooms]
+    (with-redefs [registry/list-rooms
+                  (fn [& {:keys [where]}]
+                    (list-rooms :where #(and (contains? ids (:id %))
+                                             (or (nil? where) (where %)))))]
+      (d/close-registered-rooms! (or opts {})))))
+
 (deftest shared-root-shutdown-waits-for-pre-cache-preparation
   (let [parent (d/room :shutdown-parent (ctx/world))
         child (d/fork-room parent {:isolation :none :clone-participants? false})
@@ -240,15 +248,15 @@
         (is (true? (deref entered 30000 false)))
         (is (nil? (room-context/lookup (:id child) :agent)))
         (is (identical? (:ctx parent) (:ctx child)))
-        (let [result (d/close-registered-rooms! {:deadline-ms 200})]
+        (let [result (close-fixture-rooms! #{(:id parent) (:id child)} {:deadline-ms 200})]
           (is (contains? (:stuck result) (:id parent)))
           (is (contains? (:stuck result) (:id child)))
           (is (true? (deref interrupted 5000 false)))
           (is (identical? child (registry/lookup (:id child))))
           (is (identical? parent (registry/lookup (:id parent)))))
         (.countDown gate)
-        (is (empty? (:stuck (d/close-registered-rooms! {:deadline-ms 5000}))))
-        (is (empty? (registry/list-rooms)))
+        (is (empty? (:stuck (close-fixture-rooms! #{(:id parent) (:id child)} {:deadline-ms 5000}))))
+        (is (every? #(nil? (registry/lookup (:id %))) [parent child]))
         (is (v2/complete? (:ctx parent)))
         (is (zero? @model-calls)))
       (finally (.countDown gate) (d/close-room! child) (d/close-room! parent)))))
@@ -264,19 +272,21 @@
                         (when (and (identical? room target) (d/room-closed? room) (nil? @late))
                           (reset! late (d/room :shutdown-late (ctx/world))))
                         result))]
-        (let [result (d/close-registered-rooms!)]
+        (let [result (close-fixture-rooms! #{:shutdown-original :shutdown-late})]
           (is (= [:shutdown-original] (:closed result)))
           (is (= {:shutdown-late {:registered-during-shutdown true}} (:stuck result)))))
       (is (identical? @late (registry/lookup :shutdown-late)))
       (d/join @late (d/echo :agent (:ctx @late)))
       (is (= "echo: alive" (:content (ask! @late :agent "alive" 3000))))
-      (is (= {:closed [:shutdown-late] :stuck {}} (d/close-registered-rooms!)))
+      (is (= {:closed [:shutdown-late] :stuck {}} (close-fixture-rooms! #{:shutdown-original :shutdown-late})))
       (finally
         (when @late (d/close-room! @late))
         (d/close-room! room)))))
 
 (deftest shutdown-retry-preserves-physical-acknowledgements
-  (let [rooms (mapv #(d/room % (ctx/world)) [:shutdown-first :shutdown-second])
+  (let [ids [:shutdown-first :shutdown-second]
+        rooms (mapv #(d/room % (ctx/world)) ids)
+        shutdown! #(close-fixture-rooms! (set ids))
         completed (atom #{})
         close! d/close-room!
         first-closed (atom nil)]
@@ -292,16 +302,16 @@
                         (reset! first-closed room)
                         result))]
         (is (thrown-with-msg? clojure.lang.ExceptionInfo #"shutdown interruption"
-                              (d/close-registered-rooms!))))
+                              (shutdown!))))
       (let [closed @first-closed
-            pending (first (registry/list-rooms))]
+            pending (some registry/lookup ids)]
         (is (some? pending))
         (is (v2/complete? (:ctx closed)))
         (is (d/room-closed? closed))
         (is (nil? (registry/lookup (:id closed))))
         (d/join pending (d/echo :agent (:ctx pending)))
         (is (= "echo: still open" (:content (ask! pending :agent "still open" 5000))))
-        (is (= {:closed [(:id pending)] :stuck {}} (d/close-registered-rooms!)))
+        (is (= {:closed [(:id pending)] :stuck {}} (shutdown!)))
         (is (every? #(v2/complete? (:ctx %)) rooms))
         (is (= (set (map :id rooms)) @completed)))
       (finally (doseq [room rooms] (close! room))))))
@@ -506,7 +516,8 @@
             (v2/cancel-task! waiter)
             (is (true? (deref exited 5000 false)))
             (is (zero? @fork-calls))
-            (is (= [(:id room)] (mapv :id (registry/list-rooms))))
+            (is (identical? room (registry/lookup (:id room))))
+            (is (empty? (registry/children (:id room))))
             (is (empty? (run/active-runs (:id room)))))))
       (finally (.countDown gate) (d/close-room! room)))))
 
@@ -534,10 +545,10 @@
                       ([target] (record-fork! target {}))
                       ([target opts] (record-fork! target opts)))
                     d/discard-outcome (fn [fork]
-                                (let [result (discard! fork)]
-                                  (swap! discards conj (:id fork))
-                                  (.countDown extent-exited)
-                                  result))]
+                                        (let [result (discard! fork)]
+                                          (swap! discards conj (:id fork))
+                                          (.countDown extent-exited)
+                                          result))]
         (let [new-task #(d/imagine-conversation
                          room
                          (fn [_]
@@ -668,36 +679,36 @@
                                      :run-turn-fn (fn [_ _] :complete)}))
         (binding [v2/*world* (:ctx room)]
           (let [task (d/imagine-conversation
-                    room
-                    (fn [fork]
-                      (d/post! fork (d/message :human :agent "prepare"))
+                      room
+                      (fn [fork]
+                        (d/post! fork (d/message :human :agent "prepare"))
                       ;; This workflow constructor now runs at the native host
                       ;; boundary, not on the engine. Fail only after the child
                       ;; actually owns a noninterruptible preparation worker.
-                      (when-not (= true (deref entered 30000 ::timeout))
-                        (throw (ex-info "child did not enter setup" {})))
-                      (v2/task (throw (ex-info "synthetic workflow failure" {})))))]
-          (future
-            (try (deliver outcome {:value (v2/value task)})
-                 (catch Throwable error (deliver outcome {:error error}))))
-          (is (= true (deref finalizing 30000 ::timeout)))
+                        (when-not (= true (deref entered 30000 ::timeout))
+                          (throw (ex-info "child did not enter setup" {})))
+                        (v2/task (throw (ex-info "synthetic workflow failure" {})))))]
+            (future
+              (try (deliver outcome {:value (v2/value task)})
+                   (catch Throwable error (deliver outcome {:error error}))))
+            (is (= true (deref finalizing 30000 ::timeout)))
           ;; Do not lift the gate: exercise the actual existing five-second
           ;; physical drain deadline, rather than injecting a fake early error.
-          (is (= ::preparation/drain-failed (:type (ex-data (deref finished 15000 nil)))))
-          (is (instance? Throwable (:error (deref outcome 3000 ::timeout))))
-          (is (identical? (:ctx room) (:ctx @child)))
-          (is (false? (d/room-closed? room)))
-          (is (identical? room (registry/lookup (:id room))))
-          (is (identical? @child (registry/lookup (:id @child))))
-          (is (= :alive (v2/value (v2/task :alive) 3000 ::timeout)))
-          (let [leases (vals (get @(:meta @child) preparation/leases-key))]
-            (is (seq leases))
-            (.countDown gate)
-            (doseq [lease leases] ((:join! lease) 30000)))
-          (d/discard @child)
-          (is (nil? (registry/lookup (:id @child))))
-          (d/close-room! room)
-          (is (= :closed (get-in @(:meta room) [:dvergr/fork-transfer-state :state]))))))
+            (is (= ::preparation/drain-failed (:type (ex-data (deref finished 15000 nil)))))
+            (is (instance? Throwable (:error (deref outcome 3000 ::timeout))))
+            (is (identical? (:ctx room) (:ctx @child)))
+            (is (false? (d/room-closed? room)))
+            (is (identical? room (registry/lookup (:id room))))
+            (is (identical? @child (registry/lookup (:id @child))))
+            (is (= :alive (v2/value (v2/task :alive) 3000 ::timeout)))
+            (let [leases (vals (get @(:meta @child) preparation/leases-key))]
+              (is (seq leases))
+              (.countDown gate)
+              (doseq [lease leases] ((:join! lease) 30000)))
+            (d/discard @child)
+            (is (nil? (registry/lookup (:id @child))))
+            (d/close-room! room)
+            (is (= :closed (get-in @(:meta room) [:dvergr/fork-transfer-state :state]))))))
       (finally
         (.countDown gate)
         (when @child (remove-watch (:meta @child) ::extent-finalizing))

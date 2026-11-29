@@ -34,7 +34,6 @@
             [dvergr.system.db :as sdb]
             [datahike.api :as dh]
             [dvergr.orchestration.skills :as skills]
-            [org.replikativ.spindel.yggdrasil :as ygg]
             [dvergr.sandbox :as sandbox]
             [dvergr.sandbox.deps :as deps]
             [dvergr.runtime.ctx :as rctx]
@@ -46,13 +45,14 @@
   "Build a production-faithful sandbox and run `(f sci-ctx ec)`, tearing the
    context down after. `setup-agent-namespaces!` wires the full agent surface."
   [f]
-  (let [ec      (rctx/world)
-        sci-ctx (sandbox/fork-for-session ec)]
+  (let [ec (rctx/world)]
     (try
-      (sandbox/setup-agent-namespaces! sci-ctx ec)
-      (f sci-ctx ec)
+      (let [sci-ctx (sandbox/fork-for-session ec)]
+        (sandbox/setup-agent-namespaces! sci-ctx ec)
+        (f sci-ctx ec))
       (finally
-        (ts/close-registered-rooms!)))))
+        (try (ts/close-registered-rooms!)
+             (finally (v2/release-world! ec)))))))
 
 (defn- eval-in
   "Evaluate `code` the way production does: execution context bound (as
@@ -119,23 +119,24 @@
                   (is (= (:id room) (get-in r [:ok :merge! :id])))
                   (is (get-in r [:ok :create! :room :id]))
                   (testing "root: the :daemon room, else the discourse root"
-                    (rreg/set-discourse-root! room)
-                    (let [r (eval-in sci-ctx ec "(dvergr.room/root)")]
-                      (is (= :escape-room (get-in r [:ok :id])) (pr-str r))
-                      (is (plain? (:ok r))))
-                    (let [daemon (binding [v2/*world* ec]
-                                   (d/make-room {:id :daemon :ctx ec :store (mem/make)}))]
+                    (let [previous (rreg/discourse-root)]
                       (try
+                        (rreg/set-discourse-root! room)
                         (let [r (eval-in sci-ctx ec "(dvergr.room/root)")]
-                          (is (= :daemon (get-in r [:ok :id])) (pr-str r))
+                          (is (= :escape-room (get-in r [:ok :id])) (pr-str r))
                           (is (plain? (:ok r))))
-                        (finally (d/close-room! daemon {:close-context? false})
-                                 (rreg/set-discourse-root! nil)))))))
+                        (let [daemon (d/make-room {:id :daemon :ctx (rctx/world) :store (mem/make)})]
+                          (try
+                            (let [r (eval-in sci-ctx ec "(dvergr.room/root)")]
+                              (is (= :daemon (get-in r [:ok :id])) (pr-str r))
+                              (is (plain? (:ok r))))
+                            (finally (d/close-room! daemon))))
+                        (finally
+                          (rreg/set-discourse-root! previous)))))))
               (finally
                 (binding [v2/*world* ec]
                   (some-> (rreg/lookup (rstore/slug->room-id created)) d/close-room!))
-                ;; with-sandbox owns this exact shared root's final release.
-                (d/close-room! room {:close-context? false}))))))
+                (d/close-room! room))))))
       (finally
         (paths/set-home! prev)
         (sdb/reset-conn!)))))

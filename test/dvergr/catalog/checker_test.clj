@@ -3,7 +3,8 @@
             [dvergr.catalog.checker :as checker]
             [dvergr.catalog.room :as catalog]
             [dvergr.sandbox :as sandbox]
-            [org.replikativ.spindel.engine.impl.simple :as simple]
+            [dvergr.test-support :as support]
+            [org.replikativ.spindel.v2.core :as v2]
             [sci.core :as sci])
   (:import [java.util.concurrent CountDownLatch TimeUnit]))
 
@@ -151,8 +152,9 @@
         (is (instance? Throwable (deref result 1000 ::missing)))))))
 
 (deftest checker-entry-refuses-the-engine-drain
-  (with-redefs [simple/on-drain-thread? (constantly true)]
-    (is (= :engine-drain (:reason (ex-data (exception #(checker/run-checker answer {}))))))))
+  (support/with-room-world [_]
+    (let [attempt (v2/task (:reason (ex-data (exception #(checker/run-checker answer {})))))]
+      (is (= :engine-drain (v2/value attempt 5000 ::timeout))))))
 
 (deftest judge-requests-are-bounded-before-truncation-or-formatting
   (is (= [{:id "a" :prompt "A?"}]

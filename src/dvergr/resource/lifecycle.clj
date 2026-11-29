@@ -424,7 +424,7 @@
            (finally
              (update-ledger! ledger (fn [l]
                                       [(cond-> l (get-in l [:entries wallet])
-                                         (update-in [:entries wallet :waiters] disj p))
+                                               (update-in [:entries wallet :waiters] disj p))
                                        nil]))))
       (nil? ledger) {:state :absent}
       :else
@@ -728,7 +728,7 @@
   [ids deadline-ms]
   (let [until (+ (System/currentTimeMillis) deadline-ms)
         stop! #(transact! (fn [m] [(reduce (fn [m id] (cond-> m (= :open (get-in m [id :state]))
-                                                        (assoc-in [id :state] :stopping)))
+                                                              (assoc-in [id :state] :stopping)))
                                            m ids)
                                    nil]))
         busy? #(some (fn [id] (let [l (get @ledgers id)]

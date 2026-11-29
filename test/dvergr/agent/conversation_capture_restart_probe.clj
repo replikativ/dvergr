@@ -30,7 +30,7 @@
                            :task "retained across actual process exit"
                            :conversation (capture/manifest (capture/prepare (expected-messages id)))
                            :bases {"room-kb-probe" {:snapshot (str (java.util.UUID/nameUUIDFromBytes
-                                                                     (.getBytes (str id "/base") "UTF-8")))}}}))
+                                                                    (.getBytes (str id "/base") "UTF-8")))}}}))
 
 (defn -main [mode config-edn run-uuid]
   (let [cfg (edn/read-string config-edn)

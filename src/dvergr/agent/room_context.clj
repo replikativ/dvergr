@@ -180,8 +180,8 @@
        ;; observing an absent/partial entry and dropping a durable attention fact.
        (locking room-meta
          (binding [v2/*world* (if room?
-                                            (:ctx room-or-id)
-                                            v2/*world*)]
+                                (:ctx room-or-id)
+                                v2/*world*)]
            (when (or (not room?) (rreg/admitted-incarnation? room-or-id))
              (when-let [{:keys [chat-ctx seen]} (get @room-agent-ctxs k)]
                ;; `reasoning` (the agent's OWN prior <think> trace) rides along so

@@ -12,16 +12,18 @@
             [clojure.repl.deps]
             [sci.core :as sci]
             [dvergr.sandbox.deps :as deps]
-            [org.replikativ.spindel.engine.context :as ctx]
-            [org.replikativ.spindel.engine.core :as rtc]))
+            [dvergr.runtime.ctx :as runtime]
+            [org.replikativ.spindel.v2.core :as v2]))
 
 (defmacro with-ctx
   "Policy WRITES go through the spindel execution context (so a forked room
    carries its own policy), which needs one bound. Reads deliberately do not —
    they fall back to the built-in defaults, which deny."
   [& body]
-  `(binding [rtc/*execution-context* (ctx/create-execution-context)]
-     ~@body))
+  `(let [world# (runtime/world)]
+     (try
+       (binding [v2/*world* world#] ~@body)
+       (finally (v2/release-world! world#)))))
 
 (deftest denies-by-default
   (testing "a namespace nobody enumerated is NOT mirrorable"
@@ -259,20 +261,20 @@
                (testing "a context that did not request it cannot reach it through the allowlist"
                  ;; `^medley` is allowlisted for the launch classpath; this
                  ;; namespace came with another context's approved jar.
-                 (binding [rtc/*execution-context* (ctx/create-execution-context)]
+                 (with-ctx
                    (is (not (deps/namespace-mirrorable? 'medley.dvergr-probe)))
                    (is (not (deps/namespace-mirrorable? 'dvergr-probe-lib.core))))
                  (is (deps/namespace-mirrorable? 'medley.dvergr-probe) "the requesting context keeps it"))
                (testing "another context requesting the same source later is granted it too"
                  ;; The jar is on the classpath now, so the host add-libs adds nothing.
-                 (binding [rtc/*execution-context* (ctx/create-execution-context)]
+                 (with-ctx
                    (deps/install-policy! (fn [_ _] :approve))
                    (with-redefs [clojure.repl.deps/add-libs (fn [_] nil)]
                      (is (= granted
                             (set (:provenance (deps/add-libs! nil '{probe/lib {:mvn/version "1.0"}}))))))
                    (is (deps/namespace-mirrorable? 'dvergr-probe-lib.core))))
                (testing "a later RELEASE request, which loads nothing, is granted nothing"
-                 (binding [rtc/*execution-context* (ctx/create-execution-context)]
+                 (with-ctx
                    (deps/install-policy! (fn [_ _] :approve))
                    (with-redefs [clojure.repl.deps/add-libs (fn [_] nil)]
                      (is (= [] (:provenance (deps/add-libs! nil '{probe/lib {:mvn/version "RELEASE"}})))))))
@@ -282,7 +284,7 @@
                  (doseq [spec [{:git/url "https://example.com/other.git"
                                 :git/sha "0123456789abcdef0123456789abcdef01234567"}
                                {:mvn/version "2.0"}]]
-                   (binding [rtc/*execution-context* (ctx/create-execution-context)]
+                   (with-ctx
                      (deps/install-policy! (fn [_ _] :approve))
                      (with-redefs [clojure.repl.deps/add-libs (fn [_] nil)]
                        (is (= [] (:provenance (deps/add-libs! nil {'probe/lib spec}))) (pr-str spec)))
@@ -373,7 +375,7 @@
                  (do (deliver b-in true) nil)))
         run (fn [libs]
               (future
-                (binding [rtc/*execution-context* (ctx/create-execution-context)]
+                (with-ctx
                   (deps/install-policy! (fn [_ _] :approve))
                   (deps/add-libs! nil libs))))]
     (with-redefs [clojure.repl.deps/add-libs stub]

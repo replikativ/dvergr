@@ -338,7 +338,6 @@
                         :kind kind
                         :agent/id (:agent/id agent)}))))))
 
-
 (defn- result-content [value]
   (if (string? value) value (pr-str value)))
 
@@ -1182,7 +1181,6 @@
                        :limits limits})))
     agent))
 
-
 (defn- publish-result-and-release!
   "Write the finished Run's terminal state, then deliver its result and
    release its live lease (host, after the Run's task joined).
@@ -1267,7 +1265,7 @@
   [room id allocation-state]
   (when (wallet-requested? allocation-state)
     (let [{:keys [state]} (lifecycle/await-closed! room (resource/run-wallet-id id)
-                                                  lifecycle/*close-await-ms*)]
+                                                   lifecycle/*close-await-ms*)]
       (when (= :pending state)
         (tel/log! {:level :warn :id ::run-wallet-unsealed :data {:run/id id}}
                   "A Run's wallet was not sealed in time; the Run publishes without waiting longer"))
@@ -1729,7 +1727,7 @@
   [tail]
   (let [id (:run/id tail)
         refuse! (fn [message type] (throw (ex-info message {:type type :run/id id
-                                                             :run/status (:run/status tail)})))
+                                                            :run/status (:run/status tail)})))
         record (checkpoint/run-record tail)]
     (cond
       (run/live? id) (refuse! "The Run is live in this process: nothing to resume" ::run-live)

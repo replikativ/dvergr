@@ -121,5 +121,5 @@
        (d/transact conn (vec seed-tx)))
      (when register?
        (systems/register! world (dh-adapter/create conn {:system-name system-name}) system-type
-                         (cond-> {:meta meta} policy (assoc :policy policy))))
+                          (cond-> {:meta meta} policy (assoc :policy policy))))
      conn)))

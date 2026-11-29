@@ -298,22 +298,22 @@
         ;; of the room's world
         task (try
                (room-scope/spawn!
-                 (:ctx room) (some-> (:runtime room) deref)
-                 #(v2/task
-                   (let [h (try (work id)
-                                (catch Throwable t
-                                  (swap! state assoc :work {:error t})
-                                  (deliver constructed t)
-                                  (throw t)))]
-                     (deliver constructed nil)
-                     (try
-                       (let [value (v2/await h)]
-                         (swap! state assoc :work {:value value})
-                         value)
-                       (catch Throwable t
+                (:ctx room) (some-> (:runtime room) deref)
+                #(v2/task
+                  (let [h (try (work id)
+                               (catch Throwable t
+                                 (swap! state assoc :work {:error t})
+                                 (deliver constructed t)
+                                 (throw t)))]
+                    (deliver constructed nil)
+                    (try
+                      (let [value (v2/await h)]
+                        (swap! state assoc :work {:value value})
+                        value)
+                      (catch Throwable t
                          ;; a cancellation records nothing: the work was stopped
-                         (when-not (v2/cancelled? t) (swap! state assoc :work {:error t}))
-                         (throw t))))))
+                        (when-not (v2/cancelled? t) (swap! state assoc :work {:error t}))
+                        (throw t))))))
                (catch Throwable t
                  ;; the durable Run exists: the job finishes `:failed` (its
                  ;; cleanup stages, then the Run's end) before this throws.

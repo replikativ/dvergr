@@ -120,7 +120,7 @@
                 (is (= "parent sentinel" (fs/read-file (g/filesystem (g/current-workspace (:ctx room))) rss/dependency-path)))
                 (is (= (pr-str {:code code})
                        (db/q '[:find ?input . :where [?call :tool-call/tool-use-id "repair"]
-                              [?call :tool-call/input ?input]] @(traces/connection room))))
+                               [?call :tool-call/input ?input]] @(traces/connection room))))
                 (is (= 2 @calls))))))
         (finally
           (try (d/close-room! room)

@@ -40,10 +40,10 @@
             conn (traces/connection room)]
         (is (= "attempt 0" (answer conn (first ids))))
         (is (= "attempt 39" (answer conn (peek ids))))
-        (is (= (conj before (get-in @conn [:config :store :id]))
-               (set (keys @k/memory-store-registry)))))
+        (is (= #{(get-in @conn [:config :store :id])}
+               (set (remove before (keys @k/memory-store-registry))))))
       (finally (d/close-room! room)))
-    (is (= before (set (keys @k/memory-store-registry))))))
+    (is (empty? (remove before (keys @k/memory-store-registry))))))
 
 (deftest host-can-reopen-borrowed-traces
   (let [cfg {:store {:backend :memory :id (random-uuid)}

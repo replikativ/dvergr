@@ -961,62 +961,62 @@
      (d/owned-task
       (or (:world-parent opts) room)
       (fn [] (v2/task
-      (let [{:keys [current done stale]} (host/blocking (plan!))
-            resumed (keep (fn [job]
-                            (when-let [a (get done (cell-key job))]
-                              {:attempt a :experiment/job (experiment-job job)
-                               :resumed? true}))
-                          all-jobs)
+              (let [{:keys [current done stale]} (host/blocking (plan!))
+                    resumed (keep (fn [job]
+                                    (when-let [a (get done (cell-key job))]
+                                      {:attempt a :experiment/job (experiment-job job)
+                                       :resumed? true}))
+                                  all-jobs)
             ;; constructors: a cell's task (and its Run) exists only once
             ;; `run-admitted` starts it
-            cell-fns (mapv (fn [job]
-                             #(cell-task room team evaluators capabilities
-                                         base-evaluation-opts experiment job on-result
-                                         (boolean complete-only?) admit
-                                         (get current [(get-in job [:candidate :candidate/id])
-                                                       (get-in job [:environment :environment/content-id])])))
-                           (remove #(contains? done (cell-key %)) all-jobs))
-            results (into (vec resumed)
+                    cell-fns (mapv (fn [job]
+                                     #(cell-task room team evaluators capabilities
+                                                 base-evaluation-opts experiment job on-result
+                                                 (boolean complete-only?) admit
+                                                 (get current [(get-in job [:candidate :candidate/id])
+                                                               (get-in job [:environment :environment/content-id])])))
+                                   (remove #(contains? done (cell-key %)) all-jobs))
+                    results (into (vec resumed)
                           ;; complete-only cells contain their failures, so
                           ;; every cell runs; a fail-fast experiment stops at
                           ;; the first cell that fails, cancelling the rest
-                          (v2/await (run-admitted cell-fns parallelism)))
-            errors (filterv :error results)
-            refused (filterv :refused results)]
-        (when (and (seq errors) (not complete-only?))
-          (throw (ex-info (str "Experiment cell failed: " (:error (first errors)))
-                          {:type ::cell-failed :errors (mapv #(select-keys % [:experiment/job :error]) errors)})))
-        (let [unfinished (count (remove #(and (:attempt %) (verdict? (:attempt %))) results))
+                                  (v2/await (run-admitted cell-fns parallelism)))
+                    errors (filterv :error results)
+                    refused (filterv :refused results)]
+                (when (and (seq errors) (not complete-only?))
+                  (throw (ex-info (str "Experiment cell failed: " (:error (first errors)))
+                                  {:type ::cell-failed :errors (mapv #(select-keys % [:experiment/job :error]) errors)})))
+                (let [unfinished (count (remove #(and (:attempt %) (verdict? (:attempt %))) results))
               ;; Attempts made with other inputs than their cell's predicted
-              unpredicted (count (filter :unpredicted? results))
-              scorecard (if (or (and (or complete-only? (seq refused)) (pos? unfinished))
-                                (pos? unpredicted))
-                          {:incomplete {:cells (count (filter #(or (:unpredicted? %)
-                                                                   (not (and (:attempt %) (verdict? (:attempt %)))))
-                                                              results))
-                                        :unpredicted unpredicted
-                                        :refused (count refused)
-                                        :errors (mapv (fn [{:keys [error] job :experiment/job}]
-                                                        {:candidate (get-in job [:candidate/id])
-                                                         :repetition (:repetition job)
-                                                         :error error})
-                                                      errors)
-                                        :faults (count (filter #(and (:attempt %) (not (verdict? (:attempt %))))
-                                                               results))}}
+                      unpredicted (count (filter :unpredicted? results))
+                      scorecard (if (or (and (or complete-only? (seq refused)) (pos? unfinished))
+                                        (pos? unpredicted))
+                                  {:incomplete {:cells (count (filter #(or (:unpredicted? %)
+                                                                           (not (and (:attempt %) (verdict? (:attempt %)))))
+                                                                      results))
+                                                :unpredicted unpredicted
+                                                :refused (count refused)
+                                                :errors (mapv (fn [{:keys [error] job :experiment/job}]
+                                                                {:candidate (get-in job [:candidate/id])
+                                                                 :repetition (:repetition job)
+                                                                 :error error})
+                                                              errors)
+                                                :faults (count (filter #(and (:attempt %) (not (verdict? (:attempt %))))
+                                                                       results))}}
                           ;; a durable write: host work
-                          (host/blocking
-                           (->> results
-                                (make-scorecard experiment)
-                                (persist-scorecard! room))))]
-          {:experiment experiment
-           :execution {:parallelism parallelism
-                       :attempt-count attempt-count}
+                                  (host/blocking
+                                   (->> results
+                                        (make-scorecard experiment)
+                                        (persist-scorecard! room))))]
+                  {:experiment experiment
+                   :execution {:parallelism parallelism
+                               :attempt-count attempt-count}
            ;; cells whose verdicts were made with other inputs: run again
-           :stale-cells (count stale)
-           :results results
-           :refused (first (map :refused refused))
-           :attempts (mapv :attempt results)
-           :scorecard scorecard}))))))))
+                   :stale-cells (count stale)
+                   :results results
+                   :refused (first (map :refused refused))
+                   :attempts (mapv :attempt results)
+                   :scorecard scorecard}))))))))
 
 ;; ============================================================================
 ;; Progress: derived from the Room's store

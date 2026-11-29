@@ -142,7 +142,7 @@
         dir (tmp)]
     (let [closed (atom [])
           close! dvergr.discourse/close-room!]
-      (with-redefs [dvergr.rooms/hydrate-registry! (fn [_] (throw (ex-info "hydration broke" {})))
+      (with-redefs [dvergr.rooms/hydrate-registry! (fn [] (throw (ex-info "hydration broke" {})))
                     dvergr.discourse/close-room!
                     (fn
                       ([r] (swap! closed conj (:id r)) (close! r))

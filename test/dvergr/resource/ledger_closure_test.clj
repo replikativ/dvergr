@@ -28,7 +28,8 @@
             [dvergr.runtime.ctx :as rctx]
             [dvergr.system.forks :as forks]
             [kontor.governance :as kontor-governance]
-            [org.replikativ.spindel.v2.core :as v2])
+            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.v2.yggdrasil :as v2-ygg])
   (:import [java.io IOException]))
 
 (def ^:private usd resource/microdollars)
@@ -201,8 +202,9 @@
 
 (deftest a-fork-discarded-before-its-grant-still-closes-its-wallet
   ;; the fork's construction pauses after its room exists and before its
-  ;; grant; its parent's end discards it meanwhile (the settlement hook finds
-  ;; no wallet yet); then the grant runs against a world that completed
+  ;; grant. Settle the unpublished child at the layer while its parent's
+  ;; constructor is still active. An ordinary Room discard joins the
+  ;; constructor first, so it cannot exercise a grant after settlement.
   (let [[room conn] (ledger-room {usd 10000M dispatch 2M})]
     (try
       (let [parent (d/fork-room room {:isolation :ctx})
@@ -211,7 +213,8 @@
             settled forks/settled!]
         (with-redefs-fn {#'forks/grant! (fn [ledger fork-id parent-world child resources]
                                           (deliver entered [fork-id child])
-                                          (deref go 10000 nil)
+                                          (when-not (deref go 10000 false)
+                                            (throw (ex-info "Late grant was not released" {})))
                                           (grant ledger fork-id parent-world child resources))
                          #'forks/settled! (fn [operation fork-id & more]
                                             (let [r (apply settled operation fork-id more)]
@@ -221,14 +224,16 @@
             (let [built (future (try (d/fork-room parent {:isolation :ctx :fork-opts {:grant {usd 3000M}}})
                                      (catch Throwable t t)))
                   [fork-id child] (deref entered 10000 nil)
-                  discarded (future (try (d/discard parent) :discarded (catch Throwable t t)))]
-              (is (true? (v2/await-complete child 10000 false))
-                  "the fork's world completed before its wallet's custody began")
-              (is (= fork-id (deref hooked 10000 nil))
-                  "its settlement hook ran before the grant, and found no wallet to close")
-              (deliver go true)
-              (deref built 10000 nil)
-              (deref discarded 10000 nil)
+                  discarded (future (v2-ygg/discard! (v2-ygg/fork-of child) {:deadline-ms 10000}))]
+              (try
+                (is (true? (v2/await-complete child 10000 false))
+                    "the fork's world completed before its wallet's custody began")
+                (is (= fork-id (deref hooked 10000 nil))
+                    "its settlement hook ran before the grant, and found no wallet to close")
+                (deliver go true)
+                (finally (deliver go false)))
+              (is (instance? Throwable (deref built 10000 ::timeout)) "a closed fork is never published")
+              (is (= :discarded (:status (deref discarded 10000 nil))))
               (is (= :sealed (:state (lifecycle/await-closed! room (forks/wallet-id fork-id) 10000))))
               (is (nil? (lifecycle/closure-state (forks/wallet-id fork-id))) "nothing is retained")))))
       (is (= {} (stranded room)))

@@ -31,8 +31,9 @@
 ;; Git
 
 (defn- tmp-dir [prefix]
-  (str (java.nio.file.Files/createTempDirectory
-        prefix (make-array java.nio.file.attribute.FileAttribute 0))))
+  (str (.toAbsolutePath
+        (java.nio.file.Files/createTempDirectory
+         prefix (make-array java.nio.file.attribute.FileAttribute 0)))))
 
 (defn- git [dir & args]
   (let [r (apply shell/sh "git" "-C" dir "-c" "user.email=t@t" "-c" "user.name=checkpoint-test"
@@ -316,46 +317,46 @@
               wait (fn [p] (await! p 30000 "the held submission"))
               landed (fn [] (let [f (wait submission)] (if (future? f) (wait f) f)))]
           (try
-           (with-redefs [dh/transact (fn [& args]
-                                      (if (and *held* (record-tx? args))
+            (with-redefs [dh/transact (fn [& args]
+                                        (if (and *held* (record-tx? args))
                                         ;; in flight to the writer: the caller waits for it
-                                        (let [f (future (await! gate 60000 "the test's release of the held write")
-                                                        (try (apply transact args) (catch Throwable t t)))]
-                                          (deliver submission f)
-                                          (deliver submitted true)
-                                          (let [v (deref f 120000 ::timeout)]
-                                            (if (instance? Throwable v) (throw v) v)))
-                                        (apply transact args)))]
-            (.start caller)
-            (is (true? (deref submitted 30000 false)))
-            (.interrupt caller)
-            (let [error (wait outcome)]
-              (is (= ::datahike-store/checkpoint-unacknowledged (:type (ex-data error))) (pr-str error)))
-            (case order
-              :writer-commits
-              (do (deliver gate true)
-                  (is (some? (landed)))
-                  (is (= (wait made) (held room (:run/id r))) "the writer committed the interrupted caller's record")
-                  (testing "the next gap's compare-and-set reads the row"
-                    (let [[r2 p2] (record-of r 2)]
-                      (is (thrown? Exception (room-store/-record-run-checkpoint! s (:id room) (:run/id r)
-                                                                                 (:checkpoint/id r0) r2 p2)))
-                      (room-store/-record-run-checkpoint! s (:id room) (:run/id r) (:checkpoint/id (wait made)) r2 p2)
-                      (is (= r2 (held room (:run/id r))))))
-                  (room-store/-store-run! s (:id room) (assoc r :run/status :failed :run/ended-at (java.util.Date.)))
-                  (is (= 2 (:checkpoint/step (held room (:run/id r))))))
-              :terminal-first
-              (do (room-store/-store-run! s (:id room) (assoc r :run/status :failed :run/ended-at (java.util.Date.)))
-                  (deliver gate true)
-                  (is (instance? Throwable (landed)) "the late transaction is refused")
-                  (is (= r0 (held room (:run/id r))) "never a commit after the terminal write"))))
-           (finally
+                                          (let [f (future (await! gate 60000 "the test's release of the held write")
+                                                          (try (apply transact args) (catch Throwable t t)))]
+                                            (deliver submission f)
+                                            (deliver submitted true)
+                                            (let [v (deref f 120000 ::timeout)]
+                                              (if (instance? Throwable v) (throw v) v)))
+                                          (apply transact args)))]
+              (.start caller)
+              (is (true? (deref submitted 30000 false)))
+              (.interrupt caller)
+              (let [error (wait outcome)]
+                (is (= ::datahike-store/checkpoint-unacknowledged (:type (ex-data error))) (pr-str error)))
+              (case order
+                :writer-commits
+                (do (deliver gate true)
+                    (is (some? (landed)))
+                    (is (= (wait made) (held room (:run/id r))) "the writer committed the interrupted caller's record")
+                    (testing "the next gap's compare-and-set reads the row"
+                      (let [[r2 p2] (record-of r 2)]
+                        (is (thrown? Exception (room-store/-record-run-checkpoint! s (:id room) (:run/id r)
+                                                                                   (:checkpoint/id r0) r2 p2)))
+                        (room-store/-record-run-checkpoint! s (:id room) (:run/id r) (:checkpoint/id (wait made)) r2 p2)
+                        (is (= r2 (held room (:run/id r))))))
+                    (room-store/-store-run! s (:id room) (assoc r :run/status :failed :run/ended-at (java.util.Date.)))
+                    (is (= 2 (:checkpoint/step (held room (:run/id r))))))
+                :terminal-first
+                (do (room-store/-store-run! s (:id room) (assoc r :run/status :failed :run/ended-at (java.util.Date.)))
+                    (deliver gate true)
+                    (is (instance? Throwable (landed)) "the late transaction is refused")
+                    (is (= r0 (held room (:run/id r))) "never a commit after the terminal write"))))
+            (finally
              ;; never leave a write queued past the redefinitions or the store
-             (deliver gate true)
-             (let [f (deref submission 0 nil)]
-               (when (future? f) (is (not= ::timeout (deref f 30000 ::timeout)) "the held write landed")))
-             (.join caller 30000)
-             (is (not (.isAlive caller)) "the caller joined"))))
+              (deliver gate true)
+              (let [f (deref submission 0 nil)]
+                (when (future? f) (is (not= ::timeout (deref f 30000 ::timeout)) "the held write landed")))
+              (.join caller 30000)
+              (is (not (.isAlive caller)) "the caller joined"))))
         (finally (d/close-room! room) (dh/release conn))))))
 
 (deftest cancellation-while-the-record-write-is-held
@@ -370,41 +371,41 @@
               landed (fn [] (let [f (await! submission 30000 "the held submission")]
                               (if (future? f) (await! f 30000 "the held write") f)))]
           (try
-           (with-redefs [providers/ensure-initialized! (constantly nil)
-                        chat-agent/run-agent-turn! (fn [c _] (say c "step 0") :continue)
-                        dh/transact (fn [& args]
-                                      (cond
-                                        (record-tx? args)
-                                        (let [f (future (await! gate 60000 "the test's release of the held write")
-                                                        (try (apply transact args) (catch Throwable t t)))]
-                                          (deliver submission f)
-                                          (deliver held-at-writer true)
-                                          (let [v (deref f 120000 ::timeout)]
-                                            (if (instance? Throwable v) (throw v) v)))
+            (with-redefs [providers/ensure-initialized! (constantly nil)
+                          chat-agent/run-agent-turn! (fn [c _] (say c "step 0") :continue)
+                          dh/transact (fn [& args]
+                                        (cond
+                                          (record-tx? args)
+                                          (let [f (future (await! gate 60000 "the test's release of the held write")
+                                                          (try (apply transact args) (catch Throwable t t)))]
+                                            (deliver submission f)
+                                            (deliver held-at-writer true)
+                                            (let [v (deref f 120000 ::timeout)]
+                                              (if (instance? Throwable v) (throw v) v)))
                                         ;; force the order: the held record transaction
                                         ;; reaches the writer before the terminal write
-                                        (and (= :commit-before-terminal order) (terminal-tx? args)
-                                             (realized? submission))
-                                        (do (deliver gate true)
-                                            (landed)
-                                            (apply transact args))
-                                        :else (apply transact args)))]
-            (reset! handle (binding [v2/*world* (:ctx room)]
-                             (program/hire! room team :worker {:task "checkpoint" :settlement :discard})))
-            (is (true? (deref held-at-writer 30000 false)) "the gap's record write is held")
-            (binding [v2/*world* (:ctx room)] (program/cancel! @handle))
-            (let [result (binding [v2/*world* (:ctx room)] (deref @handle 60000 ::timeout))
-                  id (program/run-id @handle)]
-              (is (= :cancelled (:run/status result)) "it ends cancelled, after the join")
-              (case order
-                :commit-before-terminal
-                (is (= 0 (:checkpoint/step (held room id))) "committed before the terminal write")
-                :absent
-                (do (deliver gate true)
-                    (is (instance? Throwable (landed)) "the late write is refused")
-                    (is (nil? (held room id)) "no commit after the terminal write")))))
-           (finally
-             (deliver gate true)
-             (let [f (deref submission 0 nil)]
-               (when (future? f) (is (not= ::timeout (deref f 30000 ::timeout)) "the held write landed"))))))
+                                          (and (= :commit-before-terminal order) (terminal-tx? args)
+                                               (realized? submission))
+                                          (do (deliver gate true)
+                                              (landed)
+                                              (apply transact args))
+                                          :else (apply transact args)))]
+              (reset! handle (binding [v2/*world* (:ctx room)]
+                               (program/hire! room team :worker {:task "checkpoint" :settlement :discard})))
+              (is (true? (deref held-at-writer 30000 false)) "the gap's record write is held")
+              (binding [v2/*world* (:ctx room)] (program/cancel! @handle))
+              (let [result (binding [v2/*world* (:ctx room)] (deref @handle 60000 ::timeout))
+                    id (program/run-id @handle)]
+                (is (= :cancelled (:run/status result)) "it ends cancelled, after the join")
+                (case order
+                  :commit-before-terminal
+                  (is (= 0 (:checkpoint/step (held room id))) "committed before the terminal write")
+                  :absent
+                  (do (deliver gate true)
+                      (is (instance? Throwable (landed)) "the late write is refused")
+                      (is (nil? (held room id)) "no commit after the terminal write")))))
+            (finally
+              (deliver gate true)
+              (let [f (deref submission 0 nil)]
+                (when (future? f) (is (not= ::timeout (deref f 30000 ::timeout)) "the held write landed"))))))
         (finally (d/close-room! room) (dh/release conn))))))

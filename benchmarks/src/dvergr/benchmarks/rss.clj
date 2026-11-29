@@ -104,8 +104,8 @@
 
 (defn- offline! [world]
   (sandbox-io/install-http-fixture! world
-   {:id (hasch/uuid [:coding/rss-offline-v1]) :env {}
-    :transport (fn [_] {:status 404 :headers {} :body "Offline RSS fixture"})}))
+                                    {:id (hasch/uuid [:coding/rss-offline-v1]) :env {}
+                                     :transport (fn [_] {:status 404 :headers {} :body "Offline RSS fixture"})}))
 
 (defn definition []
   (environment/make-environment

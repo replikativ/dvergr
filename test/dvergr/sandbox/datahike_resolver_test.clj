@@ -8,7 +8,7 @@
 
 (defn- sandbox-ctx []
   (doto (sandbox/create-base-ctx :load-fn (constantly nil))
-    (sdh/add-datahike-ns! :resolver-test nil)))
+    (sdh/add-datahike-ns! :resolver-test nil nil)))
 
 (deftest a-query-clause-cannot-reach-the-host
   (let [ctx (sandbox-ctx)]

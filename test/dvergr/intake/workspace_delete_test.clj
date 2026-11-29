@@ -16,25 +16,32 @@
    the system-path refusal that must survive it, since the rules are
    last-match-wins and an over-broad allow would silently undo it."
   (:require [clojure.test :refer [deftest is testing]]
-            [clojure.string :as str]
+            [datahike.api :as dh]
+            [dvergr.agent.turn :as turn]
+            [dvergr.chat.context :as chat]
             [dvergr.sandbox :as sandbox]
-            [dvergr.sandbox.ns.io :as ns-io]
-            [org.replikativ.spindel.engine.core :as rtc]
-            [org.replikativ.spindel.engine.context :as ctx]))
+            [dvergr.substrate.systems :as systems]
+            [dvergr.test-support :as support]))
 
 (defn- with-shell [f]
-  (let [ec      (ctx/create-execution-context)
-        sci-ctx (sandbox/fork-for-session ec)]
-    (try
-      (sandbox/setup-agent-namespaces! sci-ctx ec)
-      (ns-io/add-bash-ns! sci-ctx {:spindel-ctx ec})
-      (f sci-ctx ec)
-      (finally (ctx/stop-context! ec)))))
+  (support/with-room-world [world]
+    (let [repo (support/register-repository! world "workspace")
+          repo-config (:config @repo)
+          chat-id (random-uuid)]
+      (try
+        (let [context (turn/new-working-ctx {:execution-ctx world :chat-id chat-id})]
+          (try
+            (f (chat/sci-context-in context world) world)
+            (finally (chat/close-chat! context))))
+        (finally
+          (dh/delete-database {:store {:backend :memory :id chat-id}})
+          (systems/unregister! world "workspace")
+          (dh/release repo)
+          (dh/delete-database repo-config))))))
 
 (defn- ev [sci-ctx ec code]
-  (binding [rtc/*execution-context* ec]
-    (let [r (sandbox/eval-code sci-ctx code)]
-      (if (:success r) (:value r) {:err (get-in r [:error :message])}))))
+  (let [r (sandbox/eval-code sci-ctx code :execution-context ec :timeout-ms 10000)]
+    (if (:success r) (:value r) {:err (get-in r [:error :message])})))
 
 (defn- sh [sci-ctx ec cmd]
   (ev sci-ctx ec (str "(let [r (babashka.process/shell " (pr-str cmd) ")] "

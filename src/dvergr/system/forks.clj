@@ -136,12 +136,12 @@
       (try (sdb/write-fork-row! fork-id {:wallet (assoc wallet :funding :pending)})
            (catch Throwable t (lifecycle/release-lease! funding) (throw t)))
       (lifecycle/fund! funding
-                      #(do (store/-open-resource-wallet! (ledger-store ledger-room)
-                                                         {:id wid :purpose :world :name (str "fork " fork-id)
-                                                          :refund-to source-id})
-                           (store/-transfer-resources! (ledger-store ledger-room)
-                                                       {:id (grant-transfer-id fork-id) :kind :grant :source source
-                                                        :destination account :resources resources}))))
+                       #(do (store/-open-resource-wallet! (ledger-store ledger-room)
+                                                          {:id wid :purpose :world :name (str "fork " fork-id)
+                                                           :refund-to source-id})
+                            (store/-transfer-resources! (ledger-store ledger-room)
+                                                        {:id (grant-transfer-id fork-id) :kind :grant :source source
+                                                         :destination account :resources resources}))))
     (v2/swap-world! child assoc :dvergr/wallet (assoc wallet :funding :funded))
     (sdb/write-fork-row! fork-id {:wallet (assoc wallet :funding :funded)})
     wallet))

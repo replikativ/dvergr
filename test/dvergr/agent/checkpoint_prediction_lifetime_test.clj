@@ -64,33 +64,33 @@
 
 (deftest failed-computation-and-failed-discard-hold-one-recoverable-token
   (with-failing-cleanup-workspace
-   (fn [room conn]
-     (#'fixture/commit! conn "C1")
-     (let [branches (db/branches conn) selected (selected conn)
-           computation-error (ex-info "Prediction body failed" {})
-           cleanup-error (ex-info "Injected cleanup refusal" {})
-           failure (do (reset! cleanup-refusal cleanup-error)
-                       (error #(evaluation/with-checkpoint-world!
-                                 room room selected (fn [] (branch!) (throw computation-error)))))
-           token (:cleanup/token (ex-data failure))]
-       (is (= ::evaluation/checkpoint-prediction-cleanup-required (:type (ex-data failure))))
-       (is (= "Prediction body failed" (get-in (ex-data failure) [:prediction-error :message])))
-       (is (some? (:cleanup-error (ex-data failure))))
-       (is (roster/data-value? (ex-data failure)))
-       (is (nil? (ex-cause failure)))
-       (is (uuid? token))
-       (is (= (inc (count branches)) (count (db/branches conn))) "the fork's branch is held")
-       (let [retry (error #(evaluation/recover-native-cleanup! room token))]
-         (is (= ::evaluation/native-cleanup-recovery-required (:type (ex-data retry))))
-         (is (roster/data-value? (ex-data retry)))
-         (is (nil? (ex-cause retry))))
-       (reset! cleanup-refusal nil)
-       (is (true? (evaluation/recover-native-cleanup! room token)))
-       (is (= branches (db/branches conn)))
-       (is (= ::evaluation/unknown-native-cleanup
-              (:type (ex-data (error #(evaluation/recover-native-cleanup! room token)))))
-           "a recovered token is gone")
-       (is (empty? (run/runs room)))))))
+    (fn [room conn]
+      (#'fixture/commit! conn "C1")
+      (let [branches (db/branches conn) selected (selected conn)
+            computation-error (ex-info "Prediction body failed" {})
+            cleanup-error (ex-info "Injected cleanup refusal" {})
+            failure (do (reset! cleanup-refusal cleanup-error)
+                        (error #(evaluation/with-checkpoint-world!
+                                  room room selected (fn [] (branch!) (throw computation-error)))))
+            token (:cleanup/token (ex-data failure))]
+        (is (= ::evaluation/checkpoint-prediction-cleanup-required (:type (ex-data failure))))
+        (is (= "Prediction body failed" (get-in (ex-data failure) [:prediction-error :message])))
+        (is (some? (:cleanup-error (ex-data failure))))
+        (is (roster/data-value? (ex-data failure)))
+        (is (nil? (ex-cause failure)))
+        (is (uuid? token))
+        (is (= (inc (count branches)) (count (db/branches conn))) "the fork's branch is held")
+        (let [retry (error #(evaluation/recover-native-cleanup! room token))]
+          (is (= ::evaluation/native-cleanup-recovery-required (:type (ex-data retry))))
+          (is (roster/data-value? (ex-data retry)))
+          (is (nil? (ex-cause retry))))
+        (reset! cleanup-refusal nil)
+        (is (true? (evaluation/recover-native-cleanup! room token)))
+        (is (= branches (db/branches conn)))
+        (is (= ::evaluation/unknown-native-cleanup
+               (:type (ex-data (error #(evaluation/recover-native-cleanup! room token)))))
+            "a recovered token is gone")
+        (is (empty? (run/runs room)))))))
 
 (deftest a-prediction-reads-the-checkpoint-and-leaves-nothing
   (#'fixture/with-room-workspace

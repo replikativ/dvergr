@@ -288,8 +288,12 @@
                ;; the room's close missed its deadline: it stays live and unarchived
                {:ok? false :error (str "Room " (:slug room) " did not stop in time; retry")
                 :open (:open stuck)}
-               (do (when-let [row (some->> room :slug sdb/room-by-slug)]
-                     (sdb/archive-room! (:room/id row)))
+               (do (locking prepared-registration-lock
+                     (when-let [row (some->> room :slug sdb/room-by-slug)]
+                       (when (rreg/lookup (:id room))
+                         (throw (ex-info "Room was replaced during archive" {:slug (:slug room)})))
+                       (sdb/archive-room! (:room/id row))
+                       (srooms/release-archived-room! (:room/id row) room d/default-close-deadline-ms)))
                    {:ok? true})))))
      (catch Throwable t {:ok? false :error (.getMessage t)}))))
 
@@ -390,21 +394,21 @@
                                 :data {:slug slug :runs (count orphans)}}
                                "Failed Runs the previous process left running"))
                    (try
-                                 (d/make-room {:id        id
-                                               :slug      slug
-                                               :title     (or name slug)
-                                               :parent-id (some-> parent-slug rstore/slug->room-id)
-                                               :ctx       room-ctx
-                                               :store     store
-                                               :meta      (cond-> {:chat-id (srooms/msgs-chat-id slug)}
-                                                            type             (assoc :type type)
-                                                            (seq agent-ids)  (assoc :agent-ids (set agent-ids))
-                                                            telegram-chat-id (assoc :telegram-chat-id telegram-chat-id))})
-                                 (catch Throwable t
+                     (d/make-room {:id        id
+                                   :slug      slug
+                                   :title     (or name slug)
+                                   :parent-id (some-> parent-slug rstore/slug->room-id)
+                                   :ctx       room-ctx
+                                   :store     store
+                                   :meta      (cond-> {:chat-id (srooms/msgs-chat-id slug)}
+                                                type             (assoc :type type)
+                                                (seq agent-ids)  (assoc :agent-ids (set agent-ids))
+                                                telegram-chat-id (assoc :telegram-chat-id telegram-chat-id))})
+                     (catch Throwable t
                                    ;; its ledger did not recover: not admitted
-                                   (tel/log! {:level :error :id :rooms/not-loaded
-                                              :data {:slug slug :error (ex-message t)}}
-                                             "Room not loaded: its ledger did not recover")))
+                       (tel/log! {:level :error :id :rooms/not-loaded
+                                  :data {:slug slug :error (ex-message t)}}
+                                 "Room not loaded: its ledger did not recover")))
                    nil))))))
        (tel/log! {:id :rooms/registry-hydrated :data {:count (count rooms)}}
                  "Hydrated room registry")))))
@@ -544,17 +548,30 @@
     (when (and c p) (sdb/set-room-parent! c p))))
 
 (defn unarchive-room!
-  "Bring the archived room `slug` back: clear its archive mark and hydrate it
-   (a world of its own), with its conversation, records and stores as they
-   were. Returns {:ok? true} or {:ok? false :error …}."
-  [slug]
-  (try
-    (if-let [row (sdb/room-by-slug slug)]
-      (do (sdb/unarchive-room! (:room/id row))
-          (hydrate-registry!)
-          {:ok? true})
-      {:ok? false :error (str "No room " slug)})
-    (catch Throwable t {:ok? false :error (.getMessage t)})))
+  "Hydrate `slug` on its own world and readmit it with its durable history.
+   Host options supply repository profiles as for boot hydration."
+  ([slug] (unarchive-room! slug {}))
+  ([slug options]
+   (try
+     (when (v2/active-run)
+       (throw (ex-info "Room hydration runs on a host thread" {:type ::requires-host})))
+     (locking prepared-registration-lock
+       (if-let [{:room/keys [id archived-at] :as row} (sdb/room-by-slug slug)]
+         (do (when (or archived-at (nil? (rreg/lookup (rstore/slug->room-id slug))))
+               (when archived-at
+                 (srooms/release-archived-room! id nil d/default-close-deadline-ms))
+               (let [ctx (srooms/hydrate-room! row options)]
+                 (when (v2/complete? ctx)
+                   (throw (ex-info "Room hydration still holds a closed world" {:type ::not-prepared :room/id id})))
+                 (sdb/unarchive-room! id)
+                 (try
+                   (register-prepared-room! id options)
+                   (catch Throwable error
+                     (when archived-at (sdb/archive-room! id))
+                     (throw error)))))
+             {:ok? true})
+         {:ok? false :error (str "No room " slug)}))
+     (catch Throwable t {:ok? false :error (ex-message t)}))))
 
 (defn purge-room!
   "Remove the archived room `slug` for good: its registry entry, its grants and
@@ -571,14 +588,21 @@
       {:ok? false :error (str "Room " slug " is not archived: archive it first (room_delete)")}
       :else
       (try
-        ;; An archived room is closed; if something revived it, participant
-        ;; Runs and SCI work acknowledge cancellation before its stores go.
-        (when-let [live (rreg/lookup (rstore/slug->room-id slug))]
-          ;; purging discards its forks (F11)
-          (when-let [refused (discard-forks! live)]
-            (throw (ex-info (:error refused) refused)))
-          (when-let [stuck (d/close-room! live)]
-            (throw (ex-info (str "Room " slug " did not stop in time; retry") stuck))))
-        (let [{:keys [owned-systems-removed]} (srooms/delete-room! (:room/id row))]
-          {:ok? true :owned-systems-removed owned-systems-removed})
+        (let [id (rstore/slug->room-id slug)
+              live (rreg/lookup id)]
+          ;; If the archived row still has a live room, join it first.
+          (when live
+            (when-let [refused (discard-forks! live)]
+              (throw (ex-info (:error refused) refused)))
+            (when-let [stuck (d/close-room! live)]
+              (throw (ex-info (str "Room " slug " did not stop in time; retry") stuck))))
+          (locking prepared-registration-lock
+            (let [current (sdb/room-by-slug slug)]
+              (when-not (and (= (:room/id row) (:room/id current))
+                             (= (:room/archived-at row) (:room/archived-at current))
+                             (nil? (rreg/lookup id)))
+                (throw (ex-info "Room changed during purge; retry" {:slug slug})))
+              (srooms/release-archived-room! (:room/id current) live d/default-close-deadline-ms)
+              (let [{:keys [owned-systems-removed]} (srooms/delete-room! (:room/id current))]
+                {:ok? true :owned-systems-removed owned-systems-removed}))))
         (catch Throwable t {:ok? false :error (.getMessage t)})))))

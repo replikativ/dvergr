@@ -1,69 +1,67 @@
 (ns dvergr.substrate.spin-test
-  "Cancelling a spin that parks on an await while it is being cancelled (the
-   race that left a cancelled job :running; fixed in spindel 0.1.110, #116,
-   and 0.1.111, #118), on its own and as the child its cancelled parent
-   awaits."
+  "Cancellation releases tasks and computations that are parked on an await."
   (:require [clojure.test :refer [deftest is]]
-            [org.replikativ.spindel.core :as sp]
-            [org.replikativ.spindel.engine.context :as context]
-            [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.spin.core :as spin-core]))
+            [dvergr.runtime.ctx :as runtime]
+            [org.replikativ.spindel.v2.core :as v2]))
 
-(deftest a-spin-that-parks-while-it-is-cancelled-is-rejected
-  (let [ctx (context/create-execution-context)]
-    (try
-      (binding [ec/*execution-context* ctx]
-        (let [d (sp/deferred)
-              s (sp/spin (sp/await d))
-              outcome (promise)
-              abort spin-core/abort-spin-chain!
-              parked? (atom false)]
-          ;; Deterministic interleaving: the first time the cancellation is
-          ;; about to be cached, the spin runs to its await and parks.
-          (with-redefs [spin-core/abort-spin-chain!
-                        (fn [sid err]
-                          (when (compare-and-set! parked? false true)
-                            (s (fn [v] (deliver outcome [:resolved v]))
-                               (fn [e] (deliver outcome [:rejected (:type (ex-data e))]))))
-                          (abort sid err))]
-            (spin-core/cancel-spin! s))
-          (is (= [:rejected spin-core/spin-cancelled] (deref outcome 5000 ::stranded))
-              "the parked await is rejected with the cancellation")
-          (is (empty? (ec/get-state [:await-conts (spin-core/spin-id s)]))
-              "no continuation stays parked")))
-      (finally
-        (context/stop-context! ctx)))))
+(defn- cancelled? [task]
+  (try
+    (v2/value task 5000 ::stranded)
+    false
+    (catch clojure.lang.ExceptionInfo error
+      (v2/cancelled? error))))
 
-(deftest a-child-that-parks-while-its-parent-is-cancelled-is-rejected
-  (let [ctx (context/create-execution-context)]
+(defn- await-park! [w reached-await]
+  (is (true? (deref reached-await 5000 false)))
+  ;; Run a subsequent turn so the body has suspended before the host acts.
+  (let [marker (binding [v2/*world* w] (v2/task :parked))]
+    (is (= :parked (v2/value marker 5000 ::stranded)))))
+
+(deftest a-task-cancelled-at-an-await-joins-without-resuming
+  (let [w (runtime/world)
+        pending (v2/deferred w)
+        parked (promise)
+        exited (promise)
+        task (binding [v2/*world* w]
+               (v2/task
+                (try
+                  (deliver parked true)
+                  (v2/await pending)
+                  (deliver exited :resumed)
+                  (finally (deliver exited :unwound)))))]
     (try
-      (binding [ec/*execution-context* ctx]
-        (let [d1 (sp/deferred)
-              d2 (sp/deferred)
-              child (sp/spin (sp/await d1) (sp/await d2))
-              child-id (spin-core/spin-id child)
-              parent (sp/spin (sp/await child))
-              outcome (promise)
-              abort spin-core/abort-spin-chain!
-              moved? (atom false)]
-          ;; parent parks awaiting child, child parks on d1
-          (parent (fn [v] (deliver outcome [:resolved v]))
-                  (fn [e] (deliver outcome [:rejected (:type (ex-data e))])))
-          ;; Deterministic interleaving: as the parent's cancellation reaches
-          ;; the child, the child's d1 delivers and it moves on to park on d2,
-          ;; after the child's parked continuations were read and before its
-          ;; cancellation is cached.
-          (with-redefs [spin-core/abort-spin-chain!
-                        (fn [sid err]
-                          (when (and (= sid child-id) (compare-and-set! moved? false true))
-                            (let [[_ cont] (first (ec/get-state [:await-conts child-id]))]
-                              ((:resolve-fn cont) :d1)))
-                          (abort sid err))]
-            (spin-core/cancel-spin! parent))
-          (is @moved? "the child moved on to its second await")
-          (is (= [:rejected spin-core/spin-cancelled] (deref outcome 5000 ::stranded)))
-          (is (empty? (ec/get-state [:await-conts child-id]))
-              "the child's second await does not stay parked")
-          (is (ec/spin-is-cancelled? child-id))))
-      (finally
-        (context/stop-context! ctx)))))
+      (await-park! w parked)
+      (v2/cancel-task! task)
+      (is (cancelled? task))
+      (is (true? (v2/await-joined task 5000 false)))
+      (v2/deliver! pending :late)
+      (is (= :unwound (deref exited 5000 ::stranded)))
+      (finally (v2/release-world! w)))))
+
+(deftest cancelling-a-parent-withdraws-its-childs-second-await
+  (let [w (runtime/world)
+        first-input (v2/deferred w)
+        second-input (v2/deferred w)
+        first-await (promise)
+        second-await (promise)
+        exited (promise)
+        child (binding [v2/*world* w]
+                (v2/spin
+                 (try
+                   (deliver first-await true)
+                   (v2/await first-input)
+                   (deliver second-await true)
+                   (v2/await second-input)
+                   (deliver exited :resumed)
+                   (finally (deliver exited :unwound)))))
+        parent (binding [v2/*world* w] (v2/task (v2/await child)))]
+    (try
+      (await-park! w first-await)
+      (v2/deliver! first-input :first)
+      (await-park! w second-await)
+      (v2/cancel-task! parent)
+      (is (cancelled? parent))
+      (is (true? (v2/await-joined parent 5000 false)))
+      (is (= :unwound (deref exited 5000 ::stranded)))
+      (v2/deliver! second-input :late)
+      (finally (v2/release-world! w)))))

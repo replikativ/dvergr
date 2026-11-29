@@ -71,7 +71,7 @@
           (testing "the request is recorded; the Run is not terminal while its work runs (R2)"
             (is (= ::pending (deref h 300 ::pending)))
             (is (= :cancelling (:run/status (first (filter #(= (program/run-id h) (:run/id %))
-                                                          (run/active-runs (:id r))))))))
+                                                           (run/active-runs (:id r))))))))
           (.countDown release)
           (let [result (deref h 5000 ::timeout)]
             (is (= 0 (.getCount exited)) "the work exited before the Run ended (K3)")

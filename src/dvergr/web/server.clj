@@ -23,7 +23,6 @@
   (:require [org.httpkit.server :as http]
             [jsonista.core :as json]
             [clojure.string :as str]
-            [org.replikativ.spindel.yggdrasil :as ygg]
             [dvergr.actors :as actors]
             [dvergr.agent.ops :as ops]
             [dvergr.web.dashboard :as web-dashboard]

@@ -758,7 +758,7 @@
         'invoke-experiment! (gated effects (fn [ref & _]
                                              {:effect :run/start :result-of (constantly nil)
                                               :resource {:invocation ref}})
-                                    (host-only "dvergr.agent/invoke-experiment!" invoke-experiment-fn))
+                                   (host-only "dvergr.agent/invoke-experiment!" invoke-experiment-fn))
         'offered      (fn [] (if (contains? agent-program-ceiling :experiment-capabilities)
                                (offered* (:experiment-capabilities agent-program-ceiling))
                                (offered*)))

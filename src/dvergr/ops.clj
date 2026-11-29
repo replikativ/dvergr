@@ -65,7 +65,6 @@
             [dvergr.principal :as principal]
             [dvergr.runtime.host-lifetime :as host-lifetime]
             [org.replikativ.spindel.v2.core :as v2]
-            [org.replikativ.spindel.yggdrasil :as ygg]
             [taoensso.telemere :as tel]
             [dvergr.scheduler.core :as scheduler]
             [dvergr.substrate.load :as load]))
@@ -766,12 +765,13 @@
   "Start `opts` (a `workflow/start` option map) on room `r` as a job, a Run
    whose children are the attempts; the job data a client polls."
   [daemon r op opts]
-  (let [finish (promise)]
+  (let [principal *principal*
+        finish (promise)]
     (-> (jobs/start! r (job-opts {:kind :workflow})
                      (fn [job-id]
                        (let [{:keys [task] :as started}
                              (workflow/start r (assoc opts :parent-run job-id
-                                                      :daemon daemon :principal *principal*))]
+                                                      :daemon daemon :principal principal))]
                          (deliver finish (:finish started))
                          task))
                              ;; The attempts' files, committed in their worlds.

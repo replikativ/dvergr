@@ -76,10 +76,10 @@
           (throw (ex-info "Model outside caller policy" {:model (:model policy)})))))
     (when (and caller (not (principal/local? caller)))
       ((load/resolve! 'dvergr.ops/check!) (:daemon opts) caller
-                                              {:op :workflow/start :action :use :resource [:model (:model policy)]
-                                               :resolved (when-let [room (:room opts)]
-                                                           {:room (if (keyword? room) (subs (str room) 1) (str room))})
-                                               :args {:model (:model policy)}}))
+                                          {:op :workflow/start :action :use :resource [:model (:model policy)]
+                                           :resolved (when-let [room (:room opts)]
+                                                       {:room (if (keyword? room) (subs (str room) 1) (str room))})
+                                           :args {:model (:model policy)}}))
     policy))
 
 (defn candidates
@@ -187,7 +187,7 @@
                          (and (:parent-run opts) (run/cancel-requested? (:parent-run opts))))
                  (throw (ex-info "Settlement cancelled before decision" {})))
                ((load/resolve! 'dvergr.ops/invoke) daemon
-                                                       (case op :room/merge merge-p :room/discard discard-p nil) op (merge args grant-args)))}))
+                                                   (case op :room/merge merge-p :room/discard discard-p nil) op (merge args grant-args)))}))
 
 (defn effective-policy
   "Bundle review is a request. The host adds the declared write scope and

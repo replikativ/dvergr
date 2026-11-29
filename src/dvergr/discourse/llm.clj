@@ -44,7 +44,6 @@
    On fork-room, the agent is re-created fresh (no history carryover; this
    matches ToM probe semantics). Future: snapshot-based history carryover."
   (:require [clojure.string :as str]
-            [org.replikativ.spindel.engine.core :as ec]
             [org.replikativ.spindel.v2.core :as v2]
             [dvergr.runtime.host :as host]
             [dvergr.discourse :as d]
@@ -925,8 +924,7 @@
                   Override to distinguish human correction from peer chatter
                   using the deployment's authoritative actor identity. See
                   dvergr.discourse.attention.
-   :ctx         — discourse room's execution context
-                  (default: `*execution-context*`)"
+   :ctx         — world for a room-less agent (defaults to the current v2 world)"
   [{:keys [id spec tools sandbox db-conn budget compaction
            chat-ctx participant-context tool-ctx run-turn-fn ctx room-safe? on-reply
            attention-policy]
@@ -941,7 +939,7 @@
            ;; (:dev-toolbelt / :knowledge-worker) or an explicit tool set.
            tools       tools/minimal-coding-tools}}]
   {:pre [(keyword? id) (map? spec)]}
-  (let [ctx       (or ctx ec/*execution-context*)
+  (let [ctx       (or ctx (v2/current-world))
         sandbox   (some-> sandbox extensions/checked-ids)
         ;; Room-less FALLBACK working ctx (sidecar / tests). When the
         ;; agent is joined to a ROOM, the per-[room,agent] room-context ctx is

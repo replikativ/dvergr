@@ -175,6 +175,11 @@
     (start-relay! bus spawn))
   nil)
 
+(defn relay-target
+  "The destination captured when this bus was created, if it relays."
+  [bus]
+  (some-> (:relay bus) deref :target))
+
 (defn create-bus
   "Construct a Bus: a stream in the world `:ctx`.
 

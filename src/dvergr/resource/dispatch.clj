@@ -517,7 +517,7 @@
         ;; an egress no record leases: an admission lease of its own, only
         ;; while the payer is open; a sealed payer refuses it
         (resource/lease-command! :admission payer nil
-                        (if record
-                          #(do (update-dispatch! (:id record) assoc :admission-command command :admission-payer payer)
-                               (submit-dispatch-command! (:id record) :admission-command payer))
-                          #(store/-transfer-resources! (resource/resource-store! (:room payer)) command)))))))
+                                 (if record
+                                   #(do (update-dispatch! (:id record) assoc :admission-command command :admission-payer payer)
+                                        (submit-dispatch-command! (:id record) :admission-command payer))
+                                   #(store/-transfer-resources! (resource/resource-store! (:room payer)) command)))))))

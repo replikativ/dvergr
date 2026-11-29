@@ -207,9 +207,9 @@
           (let [before @calls
                 result (v2/value
                         (v2/task
-                          (try
-                            (ops/room-file-read host alice :read {:room handle :path "identity.txt"})
-                            (catch clojure.lang.ExceptionInfo e (:reason (ex-data e))))))]
+                         (try
+                           (ops/room-file-read host alice :read {:room handle :path "identity.txt"})
+                           (catch clojure.lang.ExceptionInfo e (:reason (ex-data e))))))]
             (is (= :unavailable result))
             (is (= before @calls))))))))
 

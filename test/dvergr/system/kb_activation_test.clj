@@ -13,31 +13,31 @@
 
 (defn- fixture [f]
   (test-support/with-room-world [ctx]
-  (let [room-id (random-uuid) system-id (random-uuid)
-        scope "/tmp/native-kb-activation-fixture"
-        runtime-id (rooms/kb-system-name scope)
-        cfg {:store {:backend :file :path scope :id (random-uuid)} :branch :db}
-        conn (atom {:config cfg}) db (atom :snapshot)
-        expected {:system/id system-id :system/type :kb :system/name "Fixture" :system/scope scope}
-        systems (atom {}) calls (atom [])]
-    (with-redefs-fn
-      (merge
-       (test-support/system-map-redefs
-        ctx systems
-        :register (fn [_ system & _] (swap! calls conj :register) (swap! systems assoc (:id system) system)))
-      {#'rooms/room-ctx-for (constantly ctx)
-       #'rooms/granted-kb-basis! (fn [& _] expected)
-       #'rooms/kb-cfg (constantly cfg)
-       #'rooms/registry-system-for (fn [& _] {:system/id system-id})
-       #'control/get-conn (constantly db)
-       #'connector/connection? #(identical? conn %)
-       #'d/database-exists? (constantly true)
-       #'substrate/connect (fn [_] (swap! calls conj :acquire) conn)
-       #'adapter/create (fn [c opts] {:id (:system-name opts) :type :datahike :conn c})
-       #'p/system-id :id #'p/system-type :type
-       #'d/release (fn [_] (swap! calls conj :release))})
-      #(f {:ctx ctx :room-id room-id :system-id system-id :runtime-id runtime-id
-           :cfg cfg :conn conn :systems systems :calls calls})))))
+    (let [room-id (random-uuid) system-id (random-uuid)
+          scope "/tmp/native-kb-activation-fixture"
+          runtime-id (rooms/kb-system-name scope)
+          cfg {:store {:backend :file :path scope :id (random-uuid)} :branch :db}
+          conn (atom {:config cfg}) db (atom :snapshot)
+          expected {:system/id system-id :system/type :kb :system/name "Fixture" :system/scope scope}
+          systems (atom {}) calls (atom [])]
+      (with-redefs-fn
+        (merge
+         (test-support/system-map-redefs
+          ctx systems
+          :register (fn [_ system & _] (swap! calls conj :register) (swap! systems assoc (:id system) system)))
+         {#'rooms/room-ctx-for (constantly ctx)
+          #'rooms/granted-kb-basis! (fn [& _] expected)
+          #'rooms/kb-cfg (constantly cfg)
+          #'rooms/registry-system-for (fn [& _] {:system/id system-id})
+          #'control/get-conn (constantly db)
+          #'connector/connection? #(identical? conn %)
+          #'d/database-exists? (constantly true)
+          #'substrate/connect (fn [_] (swap! calls conj :acquire) conn)
+          #'adapter/create (fn [c opts] {:id (:system-name opts) :type :datahike :conn c})
+          #'p/system-id :id #'p/system-type :type
+          #'d/release (fn [_] (swap! calls conj :release))})
+        #(f {:ctx ctx :room-id room-id :system-id system-id :runtime-id runtime-id
+             :cfg cfg :conn conn :systems systems :calls calls})))))
 
 (deftest activation-adds-once-and-reuses-without-acquisition
   (fixture

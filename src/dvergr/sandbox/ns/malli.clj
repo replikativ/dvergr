@@ -39,8 +39,8 @@
   (when-not (v2/current-world)
     (throw (ex-info "m/=> needs a world (the sandbox's)" {:name name-sym})))
   (v2/update-in-world! (v2/current-world) state-path
-                   (fn [s] (assoc-in (or s {}) [ns-sym name-sym]
-                                     {:form form :ns ns-sym :name name-sym})))
+                       (fn [s] (assoc-in (or s {}) [ns-sym name-sym]
+                                         {:form form :ns ns-sym :name name-sym})))
   name-sym)
 
 (defn- function-schemas

@@ -193,7 +193,7 @@
       (binding [v2/*world* (:ctx room)]
         (let [error (try
                       (v2/value (evaluation/evaluate room team :candidate env
-                                            exact-evaluator))
+                                                     exact-evaluator))
                       nil
                       (catch Throwable error error))
               run-id (:run/id (ex-data error))]
@@ -391,6 +391,50 @@
 (deftest cancelled-admission-reports-failed-discard-with-world-still-recoverable
   (cancel-in-settlement-handoff :admission {:ok? false :error "test discard failure"}))
 
+(deftest parent-close-keeps-its-world-until-the-cancelled-run-discards
+  (let [room (test-room :evaluation-close-discard)
+        started (promise)
+        release-work (promise)
+        discard-entered (promise)
+        release-discard (promise)
+        discard d/discard-deferred
+        team (roster/make-agent (roster/make-roster) {:id :candidate :program {:kind :echo}})
+        protocol (evaluation/make-protocol
+                  {:id :test/hold-for-close
+                   :run (fn [{id :run/id}]
+                          (deliver started id)
+                          (deref release-work 30000 ::timeout))})
+        env (definition :test/close-discard
+              {:limits {:timeout-ms 60000}
+               :world {:isolation :ctx :settlement :discard
+                       :protocol (evaluation/protocol-ref protocol)}})]
+    (try
+      (with-redefs [d/discard-deferred
+                    (fn [& args]
+                      (when (= 1 (count args))
+                        (deliver discard-entered true)
+                        (when (= ::timeout (deref release-discard 25000 ::timeout))
+                          (throw (ex-info "Discard gate timed out" {}))))
+                      (apply discard args))]
+        (let [attempt (binding [v2/*world* (:ctx room)]
+                        (evaluation/evaluate room team :candidate env exact-evaluator {:protocol protocol}))
+              run-id (deref started 30000 ::timeout)
+              closing (future (d/close-room! room {:deadline-ms 3000}))]
+          (is (uuid? run-id))
+          (is (true? (deref discard-entered 10000 false)))
+          (is (= :stuck (:status (deref closing 12000 ::timeout))))
+          (is (false? (v2/complete? (:ctx room))))
+          (deliver release-discard true)
+          (is (nil? (d/close-room! room {:deadline-ms 10000})))
+          (is (true? (v2/await-joined attempt 10000 false)))
+          (let [row (run/run room run-id)]
+            (is (= [:cancelled :discarded] ((juxt :run/status :run/settlement-status) row)))
+            (is (nil? (registry/lookup (:run/world row)))))))
+      (finally
+        (deliver release-work true)
+        (deliver release-discard true)
+        (d/close-room! room {:deadline-ms 10000})))))
+
 (deftest cancellation-during-host-scoring-cannot-certify-or-release
   (let [room (test-room :evaluation-cancel-scoring)
         team (roster/make-agent (roster/make-roster)
@@ -546,7 +590,7 @@
       (is (= setup-ref (evaluation/world-setup-ref setup)))
       (binding [v2/*world* (:ctx room)]
         (let [result (v2/value (evaluation/evaluate room team :candidate env evaluator
-                                           {:world-setup setup}))]
+                                                    {:world-setup setup}))]
           (is (= {:exact? true :isolated? true :same-run? true
                   :ambient-isolated? true}
                  (get-in result [:attempt-receipt :attempt/checks])))
@@ -589,8 +633,8 @@
         (is (thrown-with-msg? clojure.lang.ExceptionInfo
                               #"deliberate setup failure"
                               (v2/value (evaluation/evaluate room team :candidate env
-                                                    exact-evaluator
-                                                    {:world-setup failing})))))
+                                                             exact-evaluator
+                                                             {:world-setup failing})))))
       (let [[failed] (run/runs room)]
         (is (= :failed (:run/status failed)))
         (is (= :world-setup-failed (:run/reason failed)))
@@ -672,8 +716,8 @@
                       (fn [& _] (throw (ex-info "discard unavailable" {})))]
           (is (thrown-with-msg? clojure.lang.ExceptionInfo #"broken fixture"
                                 (v2/value (evaluation/evaluate room team :candidate env
-                                                      exact-evaluator
-                                                      {:world-setup setup}))))))
+                                                               exact-evaluator
+                                                               {:world-setup setup}))))))
       (let [[failed] (run/runs room)
             retained (binding [v2/*world* (:ctx room)]
                        (registry/lookup (:run/world failed)))]
@@ -961,25 +1005,25 @@
       ;; program replies at once) would do its candidate work first.
       (with-redefs [program/remaining-ms (let [remaining-ms @#'program/remaining-ms]
                                            (fn [deadline] (+ 200 (remaining-ms deadline))))]
-      (binding [v2/*world* (:ctx room)]
-        (let [attempt (evaluation/evaluate room team :candidate env exact-evaluator)
-              result (future (try (v2/value attempt) (catch Throwable t t)))
-              id (deref entered 2000 ::timeout)
-              error (deref result 3000 ::timeout)]
-          (is (uuid? id))
-          (is (= ::evaluation/admission-timeout (:type (ex-data error))))
-          (is (= :admission (:phase (ex-data error))))
-          (is (false? (v2/await-joined attempt 100 false))
-              "timing out the admission does not abandon its blocked host work: the evaluation joins with it")
-          (deliver release true)
-          (is (true? (v2/await-joined attempt 5000 false)))
-          (is (wait-until #(and (not= :running (:run/status (run/run room id)))
-                                (empty? (run/active-runs (:id room))))
-                          5000)
-              "the late Run ends by the same deadline")
-          (is (empty? (episode/attempts room)))
-          (is (empty? (filter #(= :candidate (:from %)) (d/messages room)))
-              "a late admitted Run never performs candidate work"))))
+        (binding [v2/*world* (:ctx room)]
+          (let [attempt (evaluation/evaluate room team :candidate env exact-evaluator)
+                result (future (try (v2/value attempt) (catch Throwable t t)))
+                id (deref entered 2000 ::timeout)
+                error (deref result 3000 ::timeout)]
+            (is (uuid? id))
+            (is (= ::evaluation/admission-timeout (:type (ex-data error))))
+            (is (= :admission (:phase (ex-data error))))
+            (is (false? (v2/await-joined attempt 100 false))
+                "timing out the admission does not abandon its blocked host work: the evaluation joins with it")
+            (deliver release true)
+            (is (true? (v2/await-joined attempt 5000 false)))
+            (is (wait-until #(and (not= :running (:run/status (run/run room id)))
+                                  (empty? (run/active-runs (:id room))))
+                            5000)
+                "the late Run ends by the same deadline")
+            (is (empty? (episode/attempts room)))
+            (is (empty? (filter #(= :candidate (:from %)) (d/messages room)))
+                "a late admitted Run never performs candidate work"))))
       (finally
         (deliver release true)
         (d/close-room! room)))))

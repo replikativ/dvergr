@@ -3,9 +3,7 @@
             [datahike.api :as d]
             [dvergr.actors :as actors]
             [dvergr.rooms :as rooms]
-            [dvergr.system.db :as sdb]
-            [org.replikativ.spindel.engine.context :as context]
-            [org.replikativ.spindel.engine.core :as ec]))
+            [dvergr.system.db :as sdb]))
 
 (def ^:dynamic *conn* nil)
 
@@ -14,12 +12,10 @@
                 :schema-flexibility :write
                 :keep-history? false}]
     (d/create-database config)
-    (let [conn (d/connect config)
-          execution-context (context/create-execution-context)]
+    (let [conn (d/connect config)]
       (d/transact conn (vec (concat sdb/schema sdb/actor-schema
                                     sdb/assignment-schema)))
-      (binding [*conn* conn
-                ec/*execution-context* execution-context]
+      (binding [*conn* conn]
         (with-redefs [sdb/get-conn (constantly conn)]
           (try
             (f)

@@ -38,7 +38,7 @@
                                             :error (ex-message t)}}
                                     "Ledger recovery failed: the Room is not admitted")
                           (throw (ex-info "Ledger recovery failed" {:type ::recovery-failed
-                                                                     :room-id (:id room)} t))))]
+                                                                    :room-id (:id room)} t))))]
           (lifecycle/recovered! ledger)
           (tel/log! {:level :info :id ::ledger-recovered
                      :data (assoc summary :room-id (:id room) :ledger ledger)}

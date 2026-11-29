@@ -101,8 +101,8 @@
 (deftest create-chat-context-test
   (testing "Create chat with dollar budget"
     (with-chat [chat {:title "Test"
-                                         :budget-dollars 1.0
-                                         :with-sci? false}]
+                      :budget-dollars 1.0
+                      :with-sci? false}]
       (is (some? chat))
       (is (= "Test" (:title chat)))
       (let [budget (ctx/get-budget chat)]

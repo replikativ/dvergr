@@ -2,7 +2,7 @@
   (:require [clojure.test :refer [deftest is use-fixtures]]
             [datahike.api :as d]
             [dvergr.chat.schema :as schema]
-            [dvergr.chat.tool-schema :as tool-schema]
+            [dvergr.chat.tool-schema.datahike :as tool-schema-store]
             [dvergr.agent.run :as run])
   (:import [java.lang.ref WeakReference]
            [java.util.concurrent CountDownLatch TimeUnit]))
@@ -114,7 +114,7 @@
         ensure! (fn [conn name version]
                   (schema/ensure-tool-use-schemas! conn [{:tool-use/name name}]
                                                    {name (tool name version)}))]
-    (with-redefs [tool-schema/install-tool-schema!
+    (with-redefs [tool-schema-store/install-tool-schema!
                   (fn [_ t] (swap! calls conj [(:name t) (get-in t [:parameters :version])])
                     (when @fail? (throw (ex-info "bad schema" {}))))]
       (ensure! a "a" 1) (ensure! b "a" 1) (ensure! a "a" 1)
@@ -176,7 +176,7 @@
         release (CountDownLatch. 1) follower-thread (promise) installed (atom [])
         ensure! (fn [c name]
                   (schema/ensure-tool-use-schemas! c [{:tool-use/name name}] {name (tool name 1)}))]
-    (with-redefs [tool-schema/install-tool-schema!
+    (with-redefs [tool-schema-store/install-tool-schema!
                   (fn [c t]
                     (when (and (identical? c conn) (= "a" (:name t)))
                       (.countDown entered) (await! release) (throw (ex-info "a failed" {})))
@@ -229,7 +229,7 @@
         failure (ex-info "tool stage failed" {})]
     (with-redefs [schema/install-schema! (fn [_] (swap! core-calls inc))
                   schema/get-tool-registry (constantly {"tool" (tool "tool" 1)})
-                  tool-schema/install-all-tool-schemas!
+                  tool-schema-store/install-all-tool-schemas!
                   (fn [_ _] (when (= 1 (swap! tool-calls inc))
                               (.countDown entered) (await! release) (throw failure)))]
       (let [owner (test-future (outcome #(schema/ensure-full-schema! conn)))]
@@ -294,7 +294,7 @@
 
 (deftest repeated-full-dynamic-and-room-cache-churn-is-reclaimed
   (with-redefs [schema/install-schema! (fn [_]) schema/get-tool-registry (constantly nil)
-                tool-schema/install-tool-schema! (fn [_ _])]
+                tool-schema-store/install-tool-schema! (fn [_ _])]
     (let [live (Object.) live-room (random-uuid) live-lock (#'run/room-lock live-room)]
       (schema/ensure-full-schema! live)
       (schema/ensure-tool-use-schemas! live [{:tool-use/name "churn"}] {"churn" (tool "churn" 1)})

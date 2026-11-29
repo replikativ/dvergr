@@ -69,7 +69,7 @@
 (deftest direct-commit-helper-rejects-malformed-validators-before-staging
   (with-repository
     (fn [room system conn]
-      (let [workspace (gs/workspace-for-system! system)
+      (let [workspace (gs/workspace-for-system! (:ctx room) system)
             staged (atom 0) before (repo/worktree conn)]
         (doseq [invalid [nil false :not-host-code]]
           (with-redefs [repo/stage! (fn [& _] (swap! staged inc) (throw (AssertionError. "Must refuse before staging")))]

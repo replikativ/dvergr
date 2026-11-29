@@ -83,8 +83,8 @@
                            :usage {:input-tokens 0 :output-tokens 0} :stop-reason :end-turn})))]
         (binding [v2/*world* (:ctx room)]
           (let [computation (evaluation/evaluate room team :researcher
-                                          (discovery/definition) (discovery/evaluator)
-                                          {:world-setup (discovery/world-setup)})
+                                                 (discovery/definition) (discovery/evaluator)
+                                                 {:world-setup (discovery/world-setup)})
                 result (v2/value computation)]
             (let [receipt (:attempt-receipt result)
                   rows (acquisition/list-for-run conn (:id room) (:run/id result) 10)]

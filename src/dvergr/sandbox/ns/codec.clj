@@ -8,10 +8,10 @@
                           `parse-str` here forbids DOCTYPE → no XXE / billion-laughs / SSRF.
      dvergr.codec       — base64 / url / html helpers (no babashka equivalent; ours)."
   (:require
-            [clojure.string :as str]
-            [sci.core :as sci]
-            [dvergr.sandbox.ns.doc :as doc]
-            [cheshire.core])
+   [clojure.string :as str]
+   [sci.core :as sci]
+   [dvergr.sandbox.ns.doc :as doc]
+   [cheshire.core])
   (:import [javax.xml.parsers SAXParserFactory]
            [javax.xml XMLConstants]
            [org.xml.sax InputSource]
