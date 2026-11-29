@@ -70,6 +70,27 @@
         (run/unwatch-runs! watch-key)
         (d/close-room! room)))))
 
+(deftest room-cancellation-that-races-a-finish-keeps-the-original-owner
+  (let [[room _] (run-room :finishing-owner)
+        [successor-room _] (run-room :successor-owner)
+        id (:run/id (run/start! room :agent (random-uuid) nil))
+        key (random-uuid)]
+    (try
+      (run/watch-runs!
+       key (fn [{:keys [type run]}]
+             (when (and (= :run/cancel-requested type) (= id (:run/id run)))
+               (run/finish! id :completed)
+               (run/start! successor-room :agent (random-uuid) nil {:id id}))))
+      (is (= 1 (run/cancel-room-runs! (:id room))))
+      (is (= :completed (:run/status (store/-load-run (:store room) (:id room) id))))
+      (is (= [id] (mapv :run/id (run/active-runs (:id successor-room)))))
+      (is (false? (run/cancel-requested? id)))
+      (finally
+        (run/unwatch-runs! key)
+        (run/finish! id :completed)
+        (d/close-room! successor-room)
+        (d/close-room! room)))))
+
 (deftest targeted-cancel-does-not-touch-a-peer-run
   (let [[room _st] (run-room :targeted-cancel)
         a-ctx (live-ctx)

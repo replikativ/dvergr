@@ -401,15 +401,19 @@
     (when (get-in @active [parent :family :leases (:token *child-admission*) :cancelled?])
       (cancel-room-run! (:id room) child-id))))
 
+(defn- forward-family-cancellation! [room-id family-state]
+  (doseq [[_ lease] (:leases family-state)
+          :when (= :admitted (:phase lease))]
+    (cancel-room-run! room-id (:child-id lease))))
+
 (defn cancel-family!
   "Seal the original family and forward sticky cancellation outside its lock."
   [room parent]
-  (when-let [owner (locking lifecycle-lock
-                     (when (get @active parent) (:native-owner (family-entry! room parent))))]
-    (let [state (change-family! parent owner family/cancel)]
-      (doseq [[_ value] (:leases state)
-              :when (= :admitted (:phase value))]
-        (cancel-room-run! (:id room) (:child-id value)))))
+  (let [state (locking lifecycle-lock
+                (when (get @active parent)
+                  (let [owner (:native-owner (family-entry! room parent))]
+                    (apply-family-change! parent owner family/cancel))))]
+    (forward-family-cancellation! (:id room) state))
   nil)
 
 (defn require-child-publication!
@@ -1047,9 +1051,14 @@
    its work: cancel its task (`own!`), or call the hooks of an interpreter
    whose work is not a task. The Run ends once the work has joined (R9)."
   [run-id expected-room]
-  (let [{:keys [entry]} (locking lifecycle-lock (mark-cancel-requested! run-id expected-room))]
-    (when entry
-      (cancel-family! {:id (get-in entry [:run :run/room]) :ctx (:execution-context entry)} run-id))
+  (let [[entry state]
+        (locking lifecycle-lock
+          (when-let [entry (:entry (mark-cancel-requested! run-id expected-room))]
+            ;; A synchronous cancellation subscriber can finish the Run.
+            ;; Its request belongs only to the execution that received it.
+            [entry (when (identical? (:native-owner entry) (get-in @active [run-id :native-owner]))
+                     (apply-family-change! run-id (:native-owner entry) family/cancel))]))]
+    (forward-family-cancellation! (get-in entry [:run :run/room]) state)
     ;; Never call into the engine or interpreter code under lifecycle-lock: a
     ;; hook may settle the Run, which takes the same lock. A repeated request
     ;; cancels again (idempotent) so work registered concurrently with the
