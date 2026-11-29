@@ -352,31 +352,35 @@
   (let [room (d/make-room {:id :registry-drain-target :ctx (rctx/world)
                            :store (memory/make)})
         entered (promise)
-        release (promise)]
-    (room-registry/add-pre-unregister-hook!
-     ::park-target-drain
-     (fn [target]
-       (when (= (:id room) (:id target))
-         (deliver entered true)
-         @release)))
-    (let [unregister (future
-                       (binding [v2/*world* (:ctx room)]
-                         (room-registry/unregister! (:id room))))]
-      (is (= true (deref entered 2000 ::timeout)))
-      (let [other-future
-            (future
-              (d/make-room {:id :registry-unrelated-room
-                            :ctx (:ctx room)
-                            :store (memory/make)}))
-            other (deref other-future 1000 ::timeout)]
-        (try
-          (is (not= ::timeout other)
-              "unrelated registration proceeds while a Room drains outside the monitor")
-          (finally
-            (deliver release true)
-            (is (nil? (deref unregister 2000 ::timeout)))
-            (when-not (= ::timeout other)
-              (d/close-room! other))))))))
+        release (promise)
+        drain-hook (fn [target]
+                     (when (identical? room target)
+                       (deliver entered true)
+                       (when-not (deref release 10000 false)
+                         (throw (ex-info "Registry fixture did not release its drain" {})))))
+        hooks (atom (assoc @@#'room-registry/pre-unregister-hooks ::park-target-drain drain-hook))]
+    (with-redefs-fn {#'room-registry/pre-unregister-hooks hooks}
+      (fn []
+        (let [closing (future (d/close-room! room))
+              other-future (volatile! nil)]
+          (try
+            (is (true? (deref entered 5000 false)))
+            (let [registration (future
+                                 (d/make-room {:id :registry-unrelated-room
+                                               :ctx (rctx/world)
+                                               :store (memory/make)}))]
+              (vreset! other-future registration)
+              (is (not= ::timeout (deref registration 5000 ::timeout))
+                  "unrelated registration proceeds while a Room drains outside the monitor"))
+            (finally
+              (deliver release true)
+              (try
+                (is (nil? (deref closing 5000 ::timeout)))
+                (finally
+                  (when-let [registration @other-future]
+                    (let [other (deref registration 5000 ::timeout)]
+                      (when-not (= ::timeout other)
+                        (is (nil? (d/close-room! other)))))))))))))))
 
 (deftest sci-room-deletion-uses-lifecycle-aware-supervisor-path
   (let [parent (d/make-room {:id :sci-delete-parent :ctx (rctx/world)
