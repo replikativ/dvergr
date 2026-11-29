@@ -33,8 +33,10 @@
   []
   (let [room (d/make-room {:id (keyword (str "retention-" (random-uuid)))
                            :ctx (rctx/world) :store (memory/make)})
-        w (world/open! room (random-uuid) :discard)]
-    (is (identical? room (resource/ledger-room (:id room))) "a Run world's record room funds it")
+        w (world/open! room (random-uuid) :discard)
+        registered? (identical? room (resource/ledger-room (:id room)))]
+    ;; Kaocha retains assertion operands in its history through the GC probe.
+    (is registered? "a Run world's record room funds it")
     (is (= :discarded (:status (world/settle! w :completed))))
     (is (nil? (d/close-room! room)))
     {:id (:id room)
