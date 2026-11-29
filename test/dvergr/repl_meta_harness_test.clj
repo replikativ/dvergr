@@ -7,7 +7,7 @@
    evaluation proves REPL state survived, and the host verifies the live room
    registry and durable Datahike row."
   (:require [clojure.test :refer [deftest is testing]]
-            [dvergr.agent.turn :as turn]
+            [dvergr.agent.room-context :as room-context]
             [dvergr.chat.context :as chat-context]
             [dvergr.discourse :as discourse]
             [dvergr.discourse.definitions :as definitions]
@@ -18,13 +18,21 @@
             [dvergr.substrate.config :as config]
             [dvergr.substrate.paths :as paths]
             [dvergr.system.db :as system-db]
-            [dvergr.system.rooms :as system-rooms]
             [dvergr.tools :as tools]))
 
 (defn- require-room! [slug]
   (or (room-registry/lookup slug)
       (throw (ex-info "Contract parent room is not registered"
                       {:parent-slug slug}))))
+
+(defn- repl-context [room chat-ctx]
+  (tools/make-context
+   {:principal dvergr.principal/local-principal
+    :sci-ctx (chat-context/sci-context-in chat-ctx (:ctx room))
+    :chat-ctx chat-ctx
+    :execution-ctx (:ctx room)
+    :isolation :sci
+    :tools {"clojure_eval" (tools/get-tool "clojure_eval")}}))
 
 (defn- eval! [tool-ctx code]
   (tools/execute "clojure_eval" {:code code} tool-ctx))
@@ -41,110 +49,90 @@
    (let [child-slug   (or child-slug (str "repl-contract-" (random-uuid)))
          title        (or title (str "REPL contract " child-slug))
          parent       (require-room! parent-slug)
+         agent-id     (keyword "repl-contract" (str (random-uuid)))
          child-id     (room-store/slug->room-id child-slug)]
      (when (room-registry/lookup child-id)
        (throw (ex-info "Contract child room already exists"
                        {:child-slug child-slug})))
-     (let [parent-row (system-db/room-by-slug parent-slug)
-           parent-uuid (:room/id parent-row)
-           chat-ctx
-           (turn/new-working-ctx
-            {:execution-ctx (:ctx parent)
-             :title         (str "repl-meta-harness-contract-" child-slug)
-             :db-conn       (some-> parent :store :conn)
-             :kb-conn       (system-rooms/room-kb-conn (:ctx parent) parent-uuid)
-             :room-id       parent-uuid
-             :room-runtime-id (:id parent)
-             :room-incarnation (:incarnation parent)
-             :durable?      false})
-           tool-ctx
-           (tools/make-context
-              {:principal dvergr.principal/local-principal :sci-ctx       (chat-context/sci-context-in
-                                                                           chat-ctx (:ctx parent))
-               :chat-ctx      chat-ctx
-               :execution-ctx (:ctx parent)
-               :isolation     :sci
-               :tools         {"clojure_eval" (tools/get-tool "clojure_eval")}})
-           create-code
-           (str "(require '[dvergr.room :as room]) "
-                "(def contract-child "
-                "(room/create! {:slug " (pr-str child-slug)
-                " :title " (pr-str title) " :agents #{}})) "
-                "{:child (select-keys contract-child [:slug :title :agents])}")
-           create-result (eval! tool-ctx create-code)
-           inspect-code
-           (str "{:session-child-slug (:slug contract-child) "
-                ":visible? (some? (dvergr.room/get " (pr-str child-slug) ")) "
-                ":children (set (map :slug "
-                "(dvergr.room/children " (pr-str parent-slug) ")))}")
-           inspect-result (eval! tool-ctx inspect-code)
-           world-fork (discourse/fork-room parent {:isolation :ctx})]
-       (try
-         (let [fork-tool-ctx
-               (tools/make-context
-                {:principal dvergr.principal/local-principal :sci-ctx       (chat-context/sci-context-in
-                                                                             chat-ctx (:ctx world-fork))
-                 :chat-ctx      chat-ctx
-                 :execution-ctx (:ctx world-fork)
-                 :isolation     :sci
-                 :tools         {"clojure_eval" (tools/get-tool "clojure_eval")}})
-               probe-id (random-uuid)
-               fork-result
-               (eval!
-                fork-tool-ctx
-                (str "(require '[datahike.api :as d] '[dvergr.room :as room]) "
-                     "(def fork-local " (pr-str probe-id) ") "
-                     ;; the room's KB: *room* (the messages store) is read-only
-                     "(d/transact room/*kb* [{:entity/title " (pr-str (str probe-id))
-                     " :entity/summary \"child-world-probe\"}]) "
-                     "{:var fork-local "
-                     " :db (d/q '[:find ?v . :in $ ?id :where "
-                     "[?e :entity/title ?id] [?e :entity/summary ?v]] "
-                     "@room/*kb* " (pr-str (str probe-id)) ")}"))
-               parent-after-fork
-               (eval!
-                tool-ctx
-                (str "(require '[datahike.api :as d] '[dvergr.room :as room]) "
-                     "{:var-defined? (boolean (resolve 'fork-local)) "
-                     " :db (d/q '[:find ?v . :in $ ?id :where "
-                     "[?e :entity/title ?id] [?e :entity/summary ?v]] "
-                     "@room/*kb* " (pr-str (str probe-id)) ")}"))
-               create-value (get-in create-result [:metadata :value])
-               inspect-value (get-in inspect-result [:metadata :value])
-               fork-value (get-in fork-result [:metadata :value])
-               parent-after-fork-value (get-in parent-after-fork [:metadata :value])
-               live-child (room-registry/lookup child-id)
-               durable-child (rooms/get-room-by-slug child-slug)
-               checks
-               {:create-tool-succeeded (= :success (:type create-result))
-                :inspect-tool-succeeded (= :success (:type inspect-result))
-                :sandbox-created-child  (= child-slug (get-in create-value [:child :slug]))
-                :repl-state-persisted   (= child-slug (:session-child-slug inspect-value))
-                :sandbox-sees-child     (true? (:visible? inspect-value))
-                :sandbox-sees-nesting   (contains? (:children inspect-value) child-slug)
-                :host-sees-child        (= child-id (:id live-child))
-                :host-sees-nesting      (= (room-store/slug->room-id parent-slug)
-                                           (:parent-id live-child))
-                :datahike-sees-child    (= child-slug (:room/slug durable-child))
-                :datahike-sees-nesting  (= parent-slug (:room/parent-slug durable-child))
-                :fork-tool-succeeded    (= :success (:type fork-result))
-                :fork-repl-diverged     (= probe-id (:var fork-value))
-                :fork-db-diverged       (= "child-world-probe" (:db fork-value))
-                :parent-var-unchanged   (false? (:var-defined? parent-after-fork-value))
-                :parent-db-unchanged    (nil? (:db parent-after-fork-value))}]
-           {:passed? (every? true? (vals checks))
-            :checks checks
-            :parent-slug parent-slug
-            :child-slug child-slug
-            :create-result create-result
-            :inspect-result inspect-result
-            :fork-result fork-result
-            :parent-after-fork parent-after-fork
-            :live-room (select-keys live-child [:id :slug :title :parent-id])
-            :durable-room (select-keys durable-child
-                                       [:room/id :room/slug :room/name :room/parent-slug])})
-         (finally
-           (discourse/discard world-fork)))))))
+     (try
+       (let [chat-ctx (room-context/ensure-ctx! parent agent-id {})
+             tool-ctx (repl-context parent chat-ctx)
+             create-code
+             (str "(require '[dvergr.room :as room]) "
+                  "(def contract-child "
+                  "(room/create! {:slug " (pr-str child-slug)
+                  " :title " (pr-str title) " :agents #{}})) "
+                  "{:child (select-keys contract-child [:slug :title :agents])}")
+             create-result (eval! tool-ctx create-code)
+             inspect-code
+             (str "{:session-child-slug (:slug contract-child) "
+                  ":visible? (some? (dvergr.room/get " (pr-str child-slug) ")) "
+                  ":children (set (map :slug "
+                  "(dvergr.room/children " (pr-str parent-slug) ")))}")
+             inspect-result (eval! tool-ctx inspect-code)
+             world-fork (discourse/fork-room parent {:isolation :ctx})]
+         (try
+           (let [fork-chat-ctx (room-context/fork-ctx! parent world-fork agent-id)
+                 fork-tool-ctx (repl-context world-fork fork-chat-ctx)
+                 probe-id (random-uuid)
+                 fork-result
+                 (eval!
+                  fork-tool-ctx
+                  (str "(require '[datahike.api :as d] '[dvergr.room :as room]) "
+                       "(def fork-local " (pr-str probe-id) ") "
+                       ;; the room's KB: *room* (the messages store) is read-only
+                       "(d/transact room/*kb* [{:entity/title " (pr-str (str probe-id))
+                       " :entity/summary \"child-world-probe\"}]) "
+                       "{:var fork-local "
+                       " :db (d/q '[:find ?v . :in $ ?id :where "
+                       "[?e :entity/title ?id] [?e :entity/summary ?v]] "
+                       "@room/*kb* " (pr-str (str probe-id)) ")}"))
+                 parent-after-fork
+                 (eval!
+                  tool-ctx
+                  (str "(require '[datahike.api :as d] '[dvergr.room :as room]) "
+                       "{:var-defined? (boolean (resolve 'fork-local)) "
+                       " :db (d/q '[:find ?v . :in $ ?id :where "
+                       "[?e :entity/title ?id] [?e :entity/summary ?v]] "
+                       "@room/*kb* " (pr-str (str probe-id)) ")}"))
+                 create-value (get-in create-result [:metadata :value])
+                 inspect-value (get-in inspect-result [:metadata :value])
+                 fork-value (get-in fork-result [:metadata :value])
+                 parent-after-fork-value (get-in parent-after-fork [:metadata :value])
+                 live-child (room-registry/lookup child-id)
+                 durable-child (rooms/get-room-by-slug child-slug)
+                 checks
+                 {:create-tool-succeeded (= :success (:type create-result))
+                  :inspect-tool-succeeded (= :success (:type inspect-result))
+                  :sandbox-created-child  (= child-slug (get-in create-value [:child :slug]))
+                  :repl-state-persisted   (= child-slug (:session-child-slug inspect-value))
+                  :sandbox-sees-child     (true? (:visible? inspect-value))
+                  :sandbox-sees-nesting   (contains? (:children inspect-value) child-slug)
+                  :host-sees-child        (= child-id (:id live-child))
+                  :host-sees-nesting      (= (room-store/slug->room-id parent-slug)
+                                             (:parent-id live-child))
+                  :datahike-sees-child    (= child-slug (:room/slug durable-child))
+                  :datahike-sees-nesting  (= parent-slug (:room/parent-slug durable-child))
+                  :fork-tool-succeeded    (= :success (:type fork-result))
+                  :fork-repl-diverged     (= probe-id (:var fork-value))
+                  :fork-db-diverged       (= "child-world-probe" (:db fork-value))
+                  :parent-var-unchanged   (false? (:var-defined? parent-after-fork-value))
+                  :parent-db-unchanged    (nil? (:db parent-after-fork-value))}]
+             {:passed? (every? true? (vals checks))
+              :checks checks
+              :parent-slug parent-slug
+              :child-slug child-slug
+              :create-result create-result
+              :inspect-result inspect-result
+              :fork-result fork-result
+              :parent-after-fork parent-after-fork
+              :live-room (select-keys live-child [:id :slug :title :parent-id])
+              :durable-room (select-keys durable-child
+                                         [:room/id :room/slug :room/name :room/parent-slug])})
+           (finally
+             (discourse/discard world-fork))))
+       (finally
+         (room-context/drop-ctx! (:id parent) agent-id))))))
 
 (defn run-contract!
   "Run the contract in an isolated, provider-free daemon.
