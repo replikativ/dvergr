@@ -34,7 +34,6 @@
             [dvergr.system.db :as sdb]
             [datahike.api :as dh]
             [dvergr.orchestration.skills :as skills]
-            [org.replikativ.spindel.yggdrasil :as ygg]
             [dvergr.sandbox :as sandbox]
             [dvergr.sandbox.deps :as deps]
             [dvergr.runtime.ctx :as rctx]
