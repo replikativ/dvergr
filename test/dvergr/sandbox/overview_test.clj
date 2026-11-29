@@ -2,11 +2,12 @@
   "The sandbox exposes a drift-free overview of its integrated namespaces."
   (:require [clojure.test :refer [deftest is testing]]
             [dvergr.sandbox :as sandbox]
-            [org.replikativ.spindel.engine.context :as ctx]))
+            [dvergr.runtime.ctx :as runtime]
+            [org.replikativ.spindel.v2.core :as v2]))
 
 (deftest sandbox-overview-reflects-injected-namespaces
   (testing "the overview lists the capability primitives intakes compose over"
-    (let [ec      (ctx/create-execution-context)
+    (let [ec      (runtime/world)
           sci-ctx (sandbox/fork-for-session ec)]
       (try
         (sandbox/setup-agent-namespaces! sci-ctx ec)
@@ -21,4 +22,4 @@
           (is (contains? by-ns "babashka.fs") "babashka.fs is mounted")
           (is (not (some #(= "clojure.core" (:ns %)) data)) "stock clojure nss hidden")
           (is (string? (sandbox/ns-overview-md sci-ctx))))
-        (finally (ctx/stop-context! ec))))))
+        (finally (v2/release-world! ec))))))

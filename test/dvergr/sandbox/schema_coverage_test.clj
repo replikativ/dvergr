@@ -11,7 +11,8 @@
             [dvergr.sandbox :as sandbox]
             [dvergr.sandbox.workspace]
             [malli.core :as m]
-            [org.replikativ.spindel.engine.context :as ctx]))
+            [dvergr.runtime.ctx :as runtime]
+            [org.replikativ.spindel.v2.core :as v2]))
 
 (def ^:private agent-facing-namespaces
   '#{dvergr.room dvergr.agent dvergr.agents dvergr.actors dvergr.skills dvergr.tasks
@@ -27,7 +28,7 @@
     [(str ns-sym "/" sym) (:malli/schema (meta v))]))
 
 (deftest every-injected-fn-has-a-malli-schema
-  (let [ec (ctx/create-execution-context)
+  (let [ec (runtime/world)
         sci-ctx (sandbox/fork-for-session ec)]
     (try
       (sandbox/setup-agent-namespaces! sci-ctx ec)
@@ -44,7 +45,7 @@
                                     (str/join "\n  " missing))))
         (testing "every schema compiles"
           (is (empty? broken) (str/join "\n  " broken))))
-      (finally (ctx/stop-context! ec)))))
+      (finally (v2/release-world! ec)))))
 
 (deftest sandbox-stdlib-schemas-compile-in-sci
   ;; The stdlib's own bb tests compile its schemas under babashka; this checks
@@ -52,7 +53,7 @@
   (let [root (java.io.File. "../dvergr-sandbox")]
     (if-not (.exists (java.io.File. root "dvergr/intake/schema.clj"))
       (support/skip! "sandbox-stdlib-schemas-compile-in-sci: no ../dvergr-sandbox checkout with schemas")
-      (let [ec (ctx/create-execution-context)
+      (let [ec (runtime/world)
             sci-ctx (sandbox/fork-for-session ec)
             nss (->> (concat (.listFiles (java.io.File. root "dvergr/intake"))
                              (.listFiles (java.io.File. root "dvergr/mail")))
@@ -71,4 +72,4 @@
             (let [r (sandbox/eval-code sci-ctx code :execution-context ec)]
               (is (:success r) (str (get-in r [:error :message])))
               (is (= [] (:value r)) "every public stdlib fn has a schema that compiles in SCI")))
-          (finally (ctx/stop-context! ec)))))))
+          (finally (v2/release-world! ec)))))))
