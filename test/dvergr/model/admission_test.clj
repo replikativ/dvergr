@@ -1,5 +1,6 @@
 (ns dvergr.model.admission-test
   (:require [clojure.test :refer [deftest is]]
+            [dvergr.runtime.ctx :as runtime]
             [datahike.api :as dh]
             [dvergr.agent.run :as run]
             [dvergr.chat.schema :as schema]
@@ -27,7 +28,7 @@
       (dh/transact conn [(merge (schema/create-chat-entity {:id chat-id :title "admission"})
                                 {:room/slug (store/room-id->slug id) :room/type :internal})])
       (resource/install-connection! conn id chat-id)
-      (let [room (d/make-room {:id id :store (datahike-store/make conn)})
+      (let [room (d/make-room {:ctx (runtime/world) :id id :store (datahike-store/make conn)})
             trigger (d/message :test :_runs "admission" nil {:role :user})]
         (try
           (resource/install-unit! room {:symbol resource/model-dispatches

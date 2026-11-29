@@ -19,18 +19,15 @@
             [dvergr.substrate.paths :as paths]
             [dvergr.system.db :as system-db]
             [dvergr.system.rooms :as system-rooms]
-            [dvergr.tools :as tools]
-            [org.replikativ.spindel.engine.core :as ec]))
+            [dvergr.tools :as tools]))
 
-(defn- require-room! [execution-ctx slug]
-  (or (binding [ec/*execution-context* execution-ctx]
-        (room-registry/lookup slug))
+(defn- require-room! [slug]
+  (or (room-registry/lookup slug)
       (throw (ex-info "Contract parent room is not registered"
                       {:parent-slug slug}))))
 
-(defn- eval! [room tool-ctx code]
-  (binding [ec/*execution-context* (:ctx room)]
-    (tools/execute "clojure_eval" {:code code} tool-ctx)))
+(defn- eval! [tool-ctx code]
+  (tools/execute "clojure_eval" {:code code} tool-ctx))
 
 (defn run-against-daemon!
   "Exercise the REPL contract against `daemon` without calling a provider.
@@ -39,53 +36,49 @@
    this deliberately against a live development daemon."
   ([daemon]
    (run-against-daemon! daemon {}))
-  ([daemon {:keys [parent-slug child-slug title]
+  ([_daemon {:keys [parent-slug child-slug title]
             :or {parent-slug "boardroom"}}]
-   (let [execution-ctx (:execution-ctx daemon)
-         child-slug   (or child-slug (str "repl-contract-" (random-uuid)))
+   (let [child-slug   (or child-slug (str "repl-contract-" (random-uuid)))
          title        (or title (str "REPL contract " child-slug))
-         parent       (require-room! execution-ctx parent-slug)
+         parent       (require-room! parent-slug)
          child-id     (room-store/slug->room-id child-slug)]
-     (when (binding [ec/*execution-context* execution-ctx]
-             (room-registry/lookup child-id))
+     (when (room-registry/lookup child-id)
        (throw (ex-info "Contract child room already exists"
                        {:child-slug child-slug})))
-     (let [parent-row (binding [ec/*execution-context* execution-ctx]
-                        (system-db/room-by-slug parent-slug))
+     (let [parent-row (system-db/room-by-slug parent-slug)
            parent-uuid (:room/id parent-row)
            chat-ctx
            (turn/new-working-ctx
             {:execution-ctx (:ctx parent)
              :title         (str "repl-meta-harness-contract-" child-slug)
              :db-conn       (some-> parent :store :conn)
-             :kb-conn       (binding [ec/*execution-context* (:ctx parent)]
-                              (system-rooms/room-kb-conn parent-uuid))
+             :kb-conn       (system-rooms/room-kb-conn (:ctx parent) parent-uuid)
              :room-id       parent-uuid
+             :room-runtime-id (:id parent)
+             :room-incarnation (:incarnation parent)
              :durable?      false})
            tool-ctx
-           (binding [ec/*execution-context* (:ctx parent)]
-             (tools/make-context
+           (tools/make-context
               {:principal dvergr.principal/local-principal :sci-ctx       (chat-context/sci-context-in
                                                                            chat-ctx (:ctx parent))
                :chat-ctx      chat-ctx
                :execution-ctx (:ctx parent)
                :isolation     :sci
-               :tools         {"clojure_eval" (tools/get-tool "clojure_eval")}}))
+               :tools         {"clojure_eval" (tools/get-tool "clojure_eval")}})
            create-code
            (str "(require '[dvergr.room :as room]) "
                 "(def contract-child "
                 "(room/create! {:slug " (pr-str child-slug)
                 " :title " (pr-str title) " :agents #{}})) "
                 "{:child (select-keys contract-child [:slug :title :agents])}")
-           create-result (eval! parent tool-ctx create-code)
+           create-result (eval! tool-ctx create-code)
            inspect-code
            (str "{:session-child-slug (:slug contract-child) "
                 ":visible? (some? (dvergr.room/get " (pr-str child-slug) ")) "
                 ":children (set (map :slug "
                 "(dvergr.room/children " (pr-str parent-slug) ")))}")
-           inspect-result (eval! parent tool-ctx inspect-code)
-           world-fork (binding [ec/*execution-context* (:ctx parent)]
-                        (discourse/fork-room parent {:isolation :ctx}))]
+           inspect-result (eval! tool-ctx inspect-code)
+           world-fork (discourse/fork-room parent {:isolation :ctx})]
        (try
          (let [fork-tool-ctx
                (tools/make-context
@@ -98,7 +91,7 @@
                probe-id (random-uuid)
                fork-result
                (eval!
-                world-fork fork-tool-ctx
+                fork-tool-ctx
                 (str "(require '[datahike.api :as d] '[dvergr.room :as room]) "
                      "(def fork-local " (pr-str probe-id) ") "
                      ;; the room's KB: *room* (the messages store) is read-only
@@ -110,7 +103,7 @@
                      "@room/*kb* " (pr-str (str probe-id)) ")}"))
                parent-after-fork
                (eval!
-                parent tool-ctx
+                tool-ctx
                 (str "(require '[datahike.api :as d] '[dvergr.room :as room]) "
                      "{:var-defined? (boolean (resolve 'fork-local)) "
                      " :db (d/q '[:find ?v . :in $ ?id :where "
@@ -120,10 +113,8 @@
                inspect-value (get-in inspect-result [:metadata :value])
                fork-value (get-in fork-result [:metadata :value])
                parent-after-fork-value (get-in parent-after-fork [:metadata :value])
-               live-child (binding [ec/*execution-context* execution-ctx]
-                            (room-registry/lookup child-id))
-               durable-child (binding [ec/*execution-context* execution-ctx]
-                               (rooms/get-room-by-slug child-slug))
+               live-child (room-registry/lookup child-id)
+               durable-child (rooms/get-room-by-slug child-slug)
                checks
                {:create-tool-succeeded (= :success (:type create-result))
                 :inspect-tool-succeeded (= :success (:type inspect-result))

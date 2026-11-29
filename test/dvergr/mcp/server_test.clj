@@ -4,6 +4,7 @@
    JSON-RPC protocol shape in-process (no live daemon, no network). Live tool/
    resource round-trips against a running daemon are exercised from the REPL."
   (:require [clojure.test :refer [deftest is testing]]
+            [dvergr.runtime.ctx :as runtime]
             [dvergr.agent.run :as run]
             [dvergr.discourse :as d]
             [dvergr.mcp.server :as server]
@@ -232,7 +233,7 @@
       (is (re-find #"needs a room" (-> resp :result :content first :text))))))
 
 (deftest an-op-round-trips-through-the-protocol
-  (let [room (d/make-room {:id :mcp-server-test :store (memory/make)})]
+  (let [room (d/make-room {:ctx (runtime/world) :id :mcp-server-test :store (memory/make)})]
     (try
       (binding [ec/*execution-context* (:ctx room)]
         (rreg/register! room)
@@ -252,7 +253,7 @@
 (deftest a-subscribed-room-resource-is-notified-on-every-kind-of-change
   ;; Not just messages: a Run (like an Attempt or a tool call) is a durable
   ;; change of the room, and experiment progress is a read of the room.
-  (let [room (d/make-room {:id :mcp-sub-test :store (memory/make)})
+  (let [room (d/make-room {:ctx (runtime/world) :id :mcp-sub-test :store (memory/make)})
         sent (atom [])
         c (server/session-context #(swap! sent conj %) (surface/selection {:profile "admin"}) dvergr.principal/local-principal)
         uri "experiment://mcp-sub-test/progress"

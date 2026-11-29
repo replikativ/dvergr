@@ -6,38 +6,28 @@
    intel-routing wrappers are gone — per-room Participants make them
    unnecessary."
   (:require [clojure.test :refer [deftest is testing are]]
-            [org.replikativ.spindel.core :as sp]
-            [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.spin.sync :as sync]
             [dvergr.discourse :as d]
             [dvergr.discourse.enrichment :as enr]
-            [org.replikativ.spindel.engine.impl.simple :as engine]))
+            [dvergr.runtime.ctx :as runtime]
+            [org.replikativ.spindel.v2.core :as v2]))
 
 ;; ============================================================================
 ;; Helpers
 ;; ============================================================================
 
-(defn- await-spin
-  ([room spin-fn] (await-spin room spin-fn 3000))
-  ([room spin-fn wait-ms]
-   (let [p (promise)]
-     (binding [ec/*execution-context* (:ctx room)]
-       (sp/spawn!
-        (sp/spin (deliver p (sp/await (spin-fn room))))))
-     (deref p wait-ms ::timeout))))
+(defn- ask [room text timeout-ms]
+  (binding [v2/*world* (:ctx room)]
+    (v2/value (d/ask room :a {:content text}) timeout-ms ::timeout)))
 
-(defn- recording-participant
-  "Participant that records every envelope to `events` and either replies
-   with the constant `reply-content` (or nil for no reply)."
-  [id events reply-content]
+(defn- recording-participant [events delivered]
   (d/participant
-   {:id id
+   {:id :a
     :on-message
     (fn [_p env]
-      (sp/spin
+      (v2/task
        (swap! events conj env)
-       (when reply-content
-         {:to (or (:from env) :anyone) :content reply-content})))}))
+       (when (= :driver (:from env)) (deliver delivered true))
+       nil))}))
 
 ;; ============================================================================
 ;; with-self-filter
@@ -49,30 +39,30 @@
 
 (deftest self-filter-passes-non-source-events
   (testing "A Message from someone ELSE passes through"
-    (let [r      (d/room :t)
-          events (atom [])]
-      (binding [ec/*execution-context* (:ctx r)]
-        (d/join r (-> (recording-participant :a events nil)
-                      (enr/with-self-filter))))
-      (d/post! r (d/message :driver :a "hello"))
-      (engine/await-drain-complete! (:ctx r) :timeout-ms 1000)
-      (is (= 1 (count @events)) "inbox message delivered"))))
+    (let [room (d/room :enrichment-pass (runtime/world))
+          events (atom [])
+          delivered (promise)]
+      (try
+        (d/join room (enr/with-self-filter (recording-participant events delivered)))
+        (d/post! room (d/message :driver :a "hello"))
+        (is (true? (deref delivered 3000 false)))
+        (is (= 1 (count @events)) "inbox message delivered")
+        (finally (d/close-room! room))))))
 
 (deftest self-filter-drops-self-authored-messages
-  (testing "A participant's OWN Message — addressed back to it OR broadcast —
-            is dropped (the echo-loop that hit the forked room). Messages from
-            others still arrive."
-    (let [r      (d/room :t)
-          events (atom [])]
-      (binding [ec/*execution-context* (:ctx r)]
-        (d/join r (-> (recording-participant :a events nil)
-                      (enr/with-self-filter))))
-      (d/post! r (d/message :a :a   "my own echo"))       ; addressed back to self
-      (d/post! r (d/message :a nil  "my own broadcast"))  ; broadcast (:to nil) from self
-      (d/post! r (d/message :b :a   "from b"))            ; from someone else
-      (engine/await-drain-complete! (:ctx r) :timeout-ms 150)
-      (is (= 1 (count @events)) "only the non-self message is delivered")
-      (is (= :b (:from (first @events)))))))
+  (testing "Self-addressed messages and self-authored broadcasts are dropped"
+    (let [room (d/room :enrichment-self (runtime/world))
+          events (atom [])
+          delivered (promise)]
+      (try
+        (d/join room (enr/with-self-filter (recording-participant events delivered)))
+        (d/post! room (d/message :a :a "my own echo"))
+        (d/post! room (d/message :a nil "my own broadcast"))
+        (d/post! room (d/message :driver :a "from someone else"))
+        (is (true? (deref delivered 3000 false)))
+        (is (= 1 (count @events)) "only the non-self message is delivered")
+        (is (= :driver (:from (first @events))))
+        (finally (d/close-room! room))))))
 
 ;; ============================================================================
 ;; with-silence
@@ -80,26 +70,23 @@
 
 (deftest silence-drops-skip-and-blank-replies
   (testing "[SKIP]-prefixed and blank replies are filtered to nil"
-    (let [r (d/room :t)]
-      (binding [ec/*execution-context* (:ctx r)]
-        ;; Participant whose reply depends on the input content
-        (d/join r (-> (d/participant
+    (let [room (d/room :enrichment-silence (runtime/world))
+          participant (d/participant
                        {:id :a
                         :on-message
-                        (fn [_p msg]
-                          (sp/spin
-                           (case (:content msg)
-                             "skip" {:to (:from msg) :content "[SKIP] nothing"}
-                             "blank" {:to (:from msg) :content "   "}
-                             "real" {:to (:from msg) :content "real reply"}
-                             nil)))})
-                      (enr/with-silence))))
-      (let [r1 (await-spin r #(d/ask % :a {:content "real"}) 1000)
-            r2 (await-spin r #(d/ask % :a {:content "skip"}) 500)
-            r3 (await-spin r #(d/ask % :a {:content "blank"}) 500)]
-        (is (= "real reply" (:content r1)))
-        (is (= ::timeout r2) "[SKIP] reply suppressed — ask never resolves")
-        (is (= ::timeout r3) "blank reply suppressed — ask never resolves")))))
+                        (fn [_ msg]
+                          (v2/task
+                           {:to (:from msg)
+                            :content (case (:content msg)
+                                       "skip" "[SKIP] nothing"
+                                       "blank" "   "
+                                       "real" "real reply")}))})]
+      (try
+        (d/join room (enr/with-silence participant))
+        (is (= "real reply" (:content (ask room "real" 3000))))
+        (is (= ::timeout (ask room "skip" 500)) "[SKIP] reply suppressed")
+        (is (= ::timeout (ask room "blank" 500)) "blank reply suppressed")
+        (finally (d/close-room! room))))))
 
 (deftest silent-reply-recognizes-variants
   (testing "the canonical [SKIP] plus tolerated spellings count as silence"

@@ -1,5 +1,6 @@
 (ns dvergr.io.acquisition-test
   (:require [clojure.test :refer [deftest is]]
+            [dvergr.runtime.ctx :as runtime]
             [datahike.api :as dh]
             [dvergr.artifact :as artifact]
             [dvergr.chat.schema :as schema]
@@ -24,7 +25,7 @@
         room-id (keyword (str "receipt-" (random-uuid)))]
     (try
       (schema/ensure-full-schema! conn)
-      (let [room (d/make-room {:id room-id :store (store/make conn artifacts)})
+      (let [room (d/make-room {:ctx (runtime/world) :id room-id :store (store/make conn artifacts)})
             sci-ctx (sci/init {})
             _ (io/add-http-ns! sci-ctx)
             ;; A saved function must select the invocation scope, not its setup room.

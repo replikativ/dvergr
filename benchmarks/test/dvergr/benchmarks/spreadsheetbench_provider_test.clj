@@ -4,6 +4,7 @@
    the input as it is is not; and the grading rules. Skipped without the
    dataset (see `dvergr.benchmarks.spreadsheetbench.core`)."
   (:require [clojure.test :refer [deftest is testing]]
+            [dvergr.runtime.ctx :as runtime]
             [dvergr.agent.evaluation :as evaluation]
             [dvergr.benchmarks.spreadsheetbench.core :as sb]
             [dvergr.benchmarks.spreadsheetbench.provider :as provider]
@@ -80,7 +81,7 @@
   (if-not (sb/available?)
     (support/skip! "writing-the-gold-answer-is-graded-correct: no SpreadsheetBench data")
     (let [task (some #(when (= "17-35" (:id %)) %) (sb/tasks))
-          room (d/make-room {:id :spreadsheetbench/provider-test :store (memory/make)})]
+          room (d/make-room {:ctx (runtime/world) :id :spreadsheetbench/provider-test :store (memory/make)})]
       (try
         (let [r (evaluate! room task [["write" {"cells" (gold-writes task)}] ["submit" {}]])]
           (is (= 1.0 (:attempt/reward r)) (pr-str (:attempt/checks r))))

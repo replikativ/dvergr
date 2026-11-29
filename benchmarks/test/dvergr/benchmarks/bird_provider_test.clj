@@ -2,6 +2,7 @@
   "BIRD on the generic evaluation path, with scripted candidates, on every
    engine. Skipped without the BIRD dev set (see `dvergr.benchmarks.bird.core`)."
   (:require [clojure.test :refer [deftest is testing]]
+            [dvergr.runtime.ctx :as runtime]
             [datahike.api :as dh]
             [datahike.pg.server :as pg]
             [dvergr.benchmarks.bird.compat :as compat]
@@ -45,7 +46,7 @@
 (deftest every-engine-answers-and-is-graded-by-its-rows
   (if-not (bird/available?)
     (support/skip! "every-engine-answers-and-is-graded-by-its-rows: no BIRD dev set")
-    (let [room (d/make-room {:id :bird/provider-test :store (memory/make)})]
+    (let [room (d/make-room {:ctx (runtime/world) :id :bird/provider-test :store (memory/make)})]
       (try
         (doseq [engine [:sqlite :pg-datahike :datalog]]
           (testing (name engine)
@@ -127,7 +128,7 @@
 (deftest a-submitted-query-that-fails-comes-back
   (if-not (bird/available?)
     (support/skip! "a-submitted-query-that-fails-comes-back: no BIRD dev set")
-    (let [room (d/make-room {:id :bird/provider-test-2 :store (memory/make)})]
+    (let [room (d/make-room {:ctx (runtime/world) :id :bird/provider-test-2 :store (memory/make)})]
       (try
         (let [seen (atom [])
               receipt (evaluate! room :sqlite [["submit" "SELECT nope FROM superhero"]
@@ -144,7 +145,7 @@
 (deftest an-answer-instead-of-a-submission-gets-one-reminder
   (if-not (bird/available?)
     (support/skip! "an-answer-instead-of-a-submission-gets-one-reminder: no BIRD dev set")
-    (let [room (d/make-room {:id :bird/provider-test-3 :store (memory/make)})
+    (let [room (d/make-room {:ctx (runtime/world) :id :bird/provider-test-3 :store (memory/make)})
           replies (fn [contents]
                     (fn [_question]
                       (let [left (atom contents)]
