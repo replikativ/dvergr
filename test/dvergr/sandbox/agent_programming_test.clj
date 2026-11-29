@@ -439,25 +439,27 @@
   (let [order (atom [])
         room (d/make-room {:id :sci-work-purge-order :ctx (rctx/world)
                            :store (memory/make)})
+        row {:room/id (random-uuid) :room/archived-at (java.util.Date.)}
         close-room! d/close-room!]
-    ;; a purge of an archived room that something revived
-    (with-redefs [sdb/room-by-slug (fn [_] {:room/id :sci-work-purge-order :room/archived-at (java.util.Date.)})
-                  room-registry/lookup (fn [_] room)
-                  room-registry/unregister! (fn [_] nil)
-                  d/close-room! (fn
-                                  ([target]
-                                   (swap! order conj :quiesce)
-                                   (close-room! target {}))
-                                  ([target opts]
-                                   (swap! order conj :quiesce)
-                                   (close-room! target opts)))
-                  srooms/delete-room! (fn [_]
-                                        (swap! order conj :delete)
-                                        {:owned-systems-removed 0})]
-      (let [result (rooms/purge-room! "sci-work-purge-order")]
-        (is (:ok? result) (pr-str result))))
-    (is (= [:quiesce :delete] @order)
-        "the stores go only after the runtime quiescence fence")))
+    ;; An archived row still has a live Room. Let its real registry
+    ;; reservation remove that Room while observing the store deletion.
+    (try
+      (with-redefs [sdb/room-by-slug (constantly row)
+                    d/close-room! (fn
+                                    ([target]
+                                     (swap! order conj :quiesce)
+                                     (close-room! target {}))
+                                    ([target opts]
+                                     (swap! order conj :quiesce)
+                                     (close-room! target opts)))
+                    srooms/delete-room! (fn [_]
+                                          (swap! order conj :delete)
+                                          {:owned-systems-removed 0})]
+        (let [result (rooms/purge-room! "sci-work-purge-order")]
+          (is (:ok? result) (pr-str result))))
+      (is (= [:quiesce :delete] @order)
+          "the stores go only after the runtime quiescence fence")
+      (finally (close-room! room {})))))
 
 (deftest room-sci-race-cancels-and-settles-its-owned-loser
   (let [room (d/make-room {:id :sci-agent-owned-race :ctx (rctx/world)
