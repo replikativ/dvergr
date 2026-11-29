@@ -3,7 +3,8 @@
    boundary, the conversation hosted by the Run in a forked world that is
    discarded after certification, experiments through `experiment/run` with
    resume. Scripted models replay the gold actions."
-  (:require [dvergr.test-support :as support]
+  (:require [dvergr.runtime.ctx :as rctx]
+            [dvergr.test-support :as support]
             [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
@@ -19,7 +20,7 @@
             [dvergr.model.chat :as model-chat]
             [dvergr.room.registry :as registry]
             [dvergr.room.store.memory :as memory]
-            [org.replikativ.spindel.engine.core :as ec]))
+            [org.replikativ.spindel.v2.core :as v2]))
 
 (def ^:private checkout?
   (.exists (io/file t2/default-root "data/tau2/domains/telecom/db.toml")))
@@ -72,9 +73,9 @@
           caps (provider/capabilities dom {:user-fn (user-fn-for task)
                                            :agent-generate agent-generate})
           env (provider/environment-def dom "0" caps {:timeout-ms 60000})
-          room (d/make-room {:id :tau2/provider-retail :store (memory/make)})]
+          room (d/make-room {:ctx (rctx/world) :id :tau2/provider-retail :store (memory/make)})]
       (try
-        (binding [ec/*execution-context* (:ctx room)]
+        (binding [v2/*world* (:ctx room)]
           (let [result @(evaluation/evaluate room (team) :gold env (:evaluator caps)
                                              {:world-setup (:world-setup caps)
                                               :protocol (:protocol caps)})
@@ -90,7 +91,9 @@
               (is (= :agent-stop (get-in attempt [:attempt/evidence :result :termination]))))
             (testing "the episode ran in a forked world that was discarded"
               (is (= :discarded (:run/settlement-status (run/run room (:run/id result)))))
-              (is (nil? (registry/lookup (:run/world result)))))
+              (let [world-id (get-in result [:run/result :run/world])]
+                (is (some? world-id))
+                (is (nil? (registry/lookup world-id)))))
             (testing "no Run is left alive"
               (is (empty? (run/active-runs (:id room)))))))
         (finally (d/close-room! room))))))
@@ -115,10 +118,10 @@
                                            :agent-generate agent-generate
                                            :judge-fn judge})
           env (provider/environment-def dom "108" caps {:timeout-ms 60000})
-          room (d/make-room {:id :tau2/provider-judge :store (memory/make)})]
+          room (d/make-room {:ctx (rctx/world) :id :tau2/provider-judge :store (memory/make)})]
       (is (some #{"NL_ASSERTION"} (get-in task ["evaluation_criteria" "reward_basis"])))
       (try
-        (binding [ec/*execution-context* (:ctx room)]
+        (binding [v2/*world* (:ctx room)]
           (let [result @(evaluation/evaluate room (team) :gold env (:evaluator caps)
                                              {:world-setup (:world-setup caps)
                                               :protocol (:protocol caps)})
@@ -158,13 +161,13 @@
                 :candidates (roster/agents team)
                 :repetitions 1})
           run-exp (fn [room]
-                    (binding [ec/*execution-context* (:ctx room)]
+                    (binding [v2/*world* (:ctx room)]
                       @(experiment/run room team exp
                                        {(evaluation/evaluator-ref (:evaluator caps)) (:evaluator caps)}
                                        {:world-setups {(evaluation/world-setup-ref (:world-setup caps)) (:world-setup caps)}
                                         :protocols {(evaluation/protocol-ref (:protocol caps)) (:protocol caps)}
                                         :resume? true})))
-          room (d/make-room {:id :tau2/provider-telecom :store (memory/make)})]
+          room (d/make-room {:ctx (rctx/world) :id :tau2/provider-telecom :store (memory/make)})]
       (try
         (let [first-run (run-exp room)]
           (is (= 2 (count (:attempts first-run))))
@@ -207,11 +210,11 @@
                 env (provider/environment-def dom "0" caps {:timeout-ms 120000})
                 team (tx/candidate-roster [{:id :dv :harness :dvergr :action-space action-space
                                             :model "claude-code-sonnet"}] dom)
-                room (d/make-room {:id (keyword "tau2" (str "provider-dv-" (name action-space)))
+                room (d/make-room {:ctx (rctx/world) :id (keyword "tau2" (str "provider-dv-" (name action-space)))
                                    :store (memory/make)})]
             (try
               (with-redefs [model-chat/chat (scripted-chat responses)]
-                (binding [ec/*execution-context* (:ctx room)]
+                (binding [v2/*world* (:ctx room)]
                   (let [result @(evaluation/evaluate room team :dv env (:evaluator caps)
                                                      {:world-setup (:world-setup caps)
                                                       :protocol (:protocol caps)})
@@ -235,10 +238,10 @@
           caps (provider/capabilities dom {:user-fn (constantly {:content "I need help with an exchange."})})
           env (provider/environment-def dom "0" caps {:timeout-ms 120000})
           team (tx/candidate-roster [{:id :dv :harness :dvergr :model "claude-code-sonnet"}] dom)
-          room (d/make-room {:id :tau2/provider-dv-outage :store (memory/make)})]
+          room (d/make-room {:ctx (rctx/world) :id :tau2/provider-dv-outage :store (memory/make)})]
       (try
         (with-redefs [model-chat/chat (fn [_ _] (throw (ex-info "HTTP 503 unavailable" {})))]
-          (binding [ec/*execution-context* (:ctx room)]
+          (binding [v2/*world* (:ctx room)]
             (let [result @(evaluation/evaluate room team :dv env (:evaluator caps)
                                                {:world-setup (:world-setup caps)
                                                 :protocol (:protocol caps)})

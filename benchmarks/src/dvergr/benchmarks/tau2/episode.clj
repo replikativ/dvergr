@@ -20,11 +20,12 @@
    from metrics), model outcomes as :completed. See
    doc/design/conversation-evaluation.md."
   (:refer-clojure :exclude [run!])
-  (:require [clojure.string :as str]
+  (:require [dvergr.runtime.ctx :as rctx]
+            [clojure.string :as str]
             [dvergr.agent.conversation :as conv]
             [dvergr.agent.environment :as environment]
             [dvergr.agent.room-context :as room-context]
-            [org.replikativ.spindel.engine.context :as ectx]
+            [dvergr.runtime.host :as host]
             [dvergr.agent.run :as run]
             [dvergr.benchmarks.tau2.core :as t2]
             [dvergr.benchmarks.live :as live]
@@ -43,8 +44,7 @@
             [dvergr.tools :as tools]
             [malli.core :as m]
             [malli.error :as me]
-            [org.replikativ.spindel.core :as sp]
-            [org.replikativ.spindel.engine.core :as ec]
+            [org.replikativ.spindel.v2.core :as v2]
             [taoensso.telemere :as tel]))
 
 (def ^:private world-path [::world])
@@ -53,30 +53,29 @@
 ;; Episode state
 
 (defn- world [room]
-  (binding [ec/*execution-context* (:ctx room)]
-    (ec/get-state world-path)))
+  (v2/get-in-world (:ctx room) world-path))
 
 (defn- set-world! [room w]
-  (binding [ec/*execution-context* (:ctx room)]
-    (ec/swap-state! world-path (constantly w))))
+  (v2/assoc-in-world! (:ctx room) world-path w)
+  w)
+
+(defn- update-cell! [ctx path f & args]
+  (get-in (apply v2/update-in-world! ctx path f args) path))
 
 (deftype CtxAtom [ctx path]
-  ;; An atom whose value lives in an execution context's state, so forking
-  ;; the context forks the value (copy-on-write) with the tau2 world and the
-  ;; candidate's working context. Update fns must be pure: state swaps retry.
   clojure.lang.IDeref
-  (deref [_] (binding [ec/*execution-context* ctx] (ec/get-state path)))
+  (deref [_] (v2/get-in-world ctx path))
   clojure.lang.IAtom
-  (swap [_ f] (binding [ec/*execution-context* ctx] (ec/swap-state! path f)))
-  (swap [_ f x] (binding [ec/*execution-context* ctx] (ec/swap-state! path #(f % x))))
-  (swap [_ f x y] (binding [ec/*execution-context* ctx] (ec/swap-state! path #(f % x y))))
-  (swap [_ f x y args] (binding [ec/*execution-context* ctx] (ec/swap-state! path #(apply f % x y args))))
+  (swap [_ f] (update-cell! ctx path f))
+  (swap [_ f x] (update-cell! ctx path f x))
+  (swap [_ f x y] (update-cell! ctx path f x y))
+  (swap [_ f x y args] (apply update-cell! ctx path f x y args))
   (compareAndSet [_ old new]
-    (binding [ec/*execution-context* ctx]
-      (let [set? (volatile! false)]
-        (ec/swap-state! path (fn [cur] (if (= cur old) (do (vreset! set? true) new) (do (vreset! set? false) cur))))
-        @set?)))
-  (reset [_ new] (binding [ec/*execution-context* ctx] (ec/swap-state! path (constantly new)))))
+    (let [matched? (volatile! false)]
+      (update-cell! ctx path (fn [cur]
+                               (if (vreset! matched? (= cur old)) new cur)))
+      @matched?))
+  (reset [_ new] (v2/assoc-in-world! ctx path new) new))
 
 (defn- ctx-atom
   "Episode state cell `k` in `room`'s execution context."
@@ -491,8 +490,8 @@
        :ctx (:ctx room)
        :on-message
        (fn [p msg]
-         (sp/spin
-          (let [run-id (:run/id (run/start! room :agent msg nil))
+         (v2/task
+          (let [run-id (:run/id (host/blocking (run/start! room :agent msg nil)))
                 ;; the participant settles the Run with the reply, or when the
                 ;; turn ends any other way (it threw, or the agent left)
                 obligation
@@ -513,24 +512,25 @@
                      (generate-loop episode :agent generate
                                     (fn [h] {:system system :messages h :tools tools})
                                     history :assistant)))
-                _ (run/register-cancel-hook! run-id ::model-call (:cancel! h))
-                reply (sp/await (:done h))]
-            (cond
-              (gen/error-result? reply)
-              (do (d/release-obligation! p obligation)
-                  (run/finish-durably! run-id :failed {:reason :provider-error})
-                  (fault! episode :agent-model (::gen/error reply))
-                  nil)
+                _ (host/blocking (run/register-cancel-hook! run-id ::model-call (:cancel! h)))
+                reply (v2/await (:done h))]
+            (host/blocking
+             (cond
+               (gen/error-result? reply)
+               (do (d/release-obligation! p obligation)
+                   (run/finish-durably! run-id :failed {:reason :provider-error})
+                   (fault! episode :agent-model (::gen/error reply))
+                   nil)
 
-              (and (string? reply) (not (str/blank? reply)))
-              (d/carry-obligation {:to :customer :content reply} obligation)
+               (and (string? reply) (not (str/blank? reply)))
+               (d/carry-obligation {:to :customer :content reply} obligation)
 
-              :else
-              (do (d/release-obligation! p obligation)
-                  (run/finish-durably! run-id (if (ended? episode) :cancelled :failed)
-                                       {:reason :no-reply})
-                  (when-not (ended? episode) (end! episode :agent-error))
-                  nil)))))})
+               :else
+               (do (d/release-obligation! p obligation)
+                   (run/finish-durably! run-id (if (ended? episode) :cancelled :failed)
+                                        {:reason :no-reply})
+                   (when-not (ended? episode) (end! episode :agent-error))
+                   nil))))))})
      :after-greeting (fn [])
      :usage (fn [] (get-in @(:state episode) [:usage :agent]))
      ;; The reference loop has no state beyond the graded log.
@@ -558,13 +558,13 @@
       :ctx (:ctx room)
       :on-message
       (fn [_p msg]
-        (sp/spin
+        (v2/task
          (when (and (= :agent (:from msg)) (not (ended? episode)))
            (let [text (str (:content msg))]
-             (record-message! episode :assistant text)
+             (host/blocking (record-message! episode :assistant text))
              (cond
                (str/includes? text t2/stop-token) (do (end! episode :agent-stop) nil)
-               (bound-exceeded! episode) nil
+               (host/blocking (bound-exceeded! episode)) nil
                :else
                (let [h (gen/future-handle
                         (:ctx room)
@@ -574,35 +574,36 @@
                                          (fn [h] (cond-> {:system system :messages h}
                                                    user-tools (assoc :tools user-tools)))
                                          history :user)))
-                     reply (sp/await (:done h))]
-                 (cond
-                   (gen/error-result? reply) (do (fault! episode :user-model (::gen/error reply)) nil)
-                   (ended? episode) nil
-                   (not (and (string? reply) (not (str/blank? reply))))
-                   (do (end! episode :user-error) nil)
-                   (some #(str/includes? reply %) t2/user-stop-tokens)
-                   (do (record-final! reply :tau2/stop) (end! episode :user-stop) nil)
-                   :else
-                   (do (record-message! episode :user reply)
-                       (cond
-                         (bound-exceeded! episode)
-                         (do (d/post! room (d/message :customer :_activity reply nil
-                                                      {:role :user :kind :tau2/after-bound}))
-                             nil)
+                     reply (v2/await (:done h))]
+                 (host/blocking
+                  (cond
+                    (gen/error-result? reply) (do (fault! episode :user-model (::gen/error reply)) nil)
+                    (ended? episode) nil
+                    (not (and (string? reply) (not (str/blank? reply))))
+                    (do (end! episode :user-error) nil)
+                    (some #(str/includes? reply %) t2/user-stop-tokens)
+                    (do (record-final! reply :tau2/stop) (end! episode :user-stop) nil)
+                    :else
+                    (do (record-message! episode :user reply)
+                        (cond
+                          (bound-exceeded! episode)
+                          (do (d/post! room (d/message :customer :_activity reply nil
+                                                       {:role :user :kind :tau2/after-bound}))
+                              nil)
 
-                         ;; Checkpoint: hold the k-th customer message back.
-                         ;; The candidate is idle, so the Room is a clean fork
-                         ;; point; each branch delivers it.
-                         (= (:checkpoint-at episode) (customer-message-count episode))
-                         (do (swap! (:state episode) assoc :pending {:content reply})
-                             (end! episode :checkpoint)
-                             nil)
+                          ;; Checkpoint: hold the k-th customer message back.
+                          ;; The candidate is idle, so the Room is a clean fork
+                          ;; point; each branch delivers it.
+                          (= (:checkpoint-at episode) (customer-message-count episode))
+                          (do (swap! (:state episode) assoc :pending {:content reply})
+                              (end! episode :checkpoint)
+                              nil)
 
-                         :else
-                         ;; plain, as the reference harnesses deliver it: no
-                         ;; `[customer · HH:mm]` (the wall clock leaked into a
-                         ;; frozen-clock world)
-                         {:to :agent :content reply :metadata {:role :user :plain? true}})))))))))})))
+                          :else
+                          ;; plain, as the reference harnesses deliver it: no
+                          ;; `[customer · HH:mm]` (the wall clock leaked into a
+                          ;; frozen-clock world)
+                          {:to :agent :content reply :metadata {:role :user :plain? true}}))))))))))})))
 
 ;; ---------------------------------------------------------------------------
 ;; Orchestration (host thread)
@@ -676,8 +677,9 @@
         candidate (case (get-in agent [:agent/metadata :conversation/harness] :dvergr)
                     :dvergr (dvergr-candidate episode agent)
                     :reference (reference-candidate episode agent agent-generate))]
-    (binding [ec/*execution-context* (:ctx room)]
-      (d/join room (:participant candidate))
+    (binding [v2/*world* (:ctx room)]
+      ;; Branches attach fresh handlers bound to their own episode.
+      (d/join room (assoc (:participant candidate) :factory nil))
       (d/join room (customer episode user)))
     candidate))
 
@@ -784,7 +786,7 @@
       (try
         (let [candidate (attach! episode agent agent-generate user)]
           (vreset! candidate* candidate)
-          (binding [ec/*execution-context* (:ctx room)]
+          (binding [v2/*world* (:ctx room)]
             ;; The customer logs the greeting on arrival like every candidate
             ;; message, which counts a step; the greeting is not a tau2 step.
             (swap! (:state episode) update :steps dec)
@@ -850,7 +852,7 @@
         room* (atom nil)
         keep-room? (volatile! false)]
     (try
-      (let [room (d/make-room {:id room-id :store store :parent-id (:id experiment-room)
+      (let [room (d/make-room {:ctx (rctx/world) :id room-id :store store :parent-id (:id experiment-room)
                                :title (str (:domain domain) " task " (get task "id"))})
             _ (reset! room* room)
             episode (new-episode domain task limits room checkpoint-at)
@@ -859,7 +861,7 @@
             candidate (attach! episode agent agent-generate user)]
         (try
           (set-world! room ((:initial-world domain) task))
-          (binding [ec/*execution-context* (:ctx room)]
+          (binding [v2/*world* (:ctx room)]
             ;; The customer logs the greeting on arrival like every candidate
             ;; message, which counts a step; the greeting is not a tau2 step.
             (swap! (:state episode) update :steps dec)
@@ -905,56 +907,48 @@
    the checkpoint's. The Attempt records `{:branch {:checkpoint-room :at}}`."
   ([cp] (branch! cp {}))
   ([cp opts]
-   (let [{:keys [experiment-room store domain task definition agent agent-generate user judge
+   (let [{:keys [experiment-room domain task definition agent agent-generate user judge
                  limits timeout-ms repetition experiment-content-id room at pending]
           :or {timeout-ms (* 30 60 1000)}} (merge cp opts)
          parent room
          started-at (System/currentTimeMillis)
          started-nanos (System/nanoTime)
-         room-id (keyword "tau2" (str "br-" (random-uuid)))
          harness (get-in agent [:agent/metadata :conversation/harness] :dvergr)
          branch-info {:checkpoint-room (:id parent) :at at}
          base-metrics {:repetition (or repetition 0)
                        :experiment-content-id experiment-content-id
                        :harness harness
                        :branch branch-info}
-         {episode-run :run opened :opened}
-         (conv/open-episode! experiment-room agent (environment/environment-ref definition) room-id)
-         run-id (:run/id episode-run)
-         room* (atom nil)]
+         room (d/fork-room parent {:isolation :ctx})
+         room-id (:id room)]
      (try
-       (let [child-ctx (ectx/fork-context (:ctx parent) :mode :frozen)
-             room (d/make-room {:id room-id :store store :parent-id (:id experiment-room)
-                                :ctx child-ctx
-                                :title (str (:domain domain) " task " (get task "id") " branch at " at)})
-             _ (reset! room* room)
-             ;; The candidate's working context (chat history + SCI heap) forks
-             ;; with the world; project it into the branch before the
-             ;; candidate participant is built.
-             _ (when (= :dvergr harness) (room-context/fork-ctx! parent room :agent))
-             episode (new-episode domain task limits room nil)
-             _ (watch-candidate-runs! episode)
-             candidate (attach! episode agent agent-generate user)]
+       (let [{episode-run :run opened :opened}
+             (conv/open-episode! experiment-room agent (environment/environment-ref definition) room-id)
+             run-id (:run/id episode-run)]
          (try
-           ;; Rebinds the branch's tools (the forked heap's tau2/* still
-           ;; point at the checkpoint's world) before the message arrives.
-           ((:after-greeting candidate))
-           (binding [ec/*execution-context* (:ctx room)]
-             (d/post! room (d/message :customer :agent (:content pending) nil {:role :user :plain? true})))
-           (when (= ::timeout (deref (:ended episode) timeout-ms ::timeout))
-             (end! episode :timeout))
-           (catch Throwable t (fault! episode :setup t)))
-         (conclude! {:experiment-room experiment-room :domain domain :task task
-                     :definition definition :agent agent :judge judge :run-id run-id
-                     :opened opened :started-at started-at :started-nanos started-nanos
-                     :base-metrics base-metrics :evidence-extra {:branch branch-info}}
-                    episode candidate))
-       (catch Throwable t
-         (certify-fault! experiment-room definition agent run-id opened room-id
-                         started-at started-nanos base-metrics t))
+           ;; Project the copied SCI heap before binding branch-local tools.
+           (when (= :dvergr harness) (room-context/fork-ctx! parent room :agent))
+           (let [episode (new-episode domain task limits room nil)
+                 _ (watch-candidate-runs! episode)
+                 candidate (attach! episode agent agent-generate user)]
+             (try
+               ((:after-greeting candidate))
+               (binding [v2/*world* (:ctx room)]
+                 (d/post! room (d/message :customer :agent (:content pending) nil {:role :user :plain? true})))
+               (when (= ::timeout (deref (:ended episode) timeout-ms ::timeout))
+                 (end! episode :timeout))
+               (catch Throwable t (fault! episode :setup t)))
+             (conclude! {:experiment-room experiment-room :domain domain :task task
+                         :definition definition :agent agent :judge judge :run-id run-id
+                         :opened opened :started-at started-at :started-nanos started-nanos
+                         :base-metrics base-metrics :evidence-extra {:branch branch-info}}
+                        episode candidate))
+           (catch Throwable t
+             (certify-fault! experiment-room definition agent run-id opened room-id
+                             started-at started-nanos base-metrics t))))
        (finally
          (run/unwatch-runs! room-id)
-         (close-quietly! @room*))))))
+         (d/discard room))))))
 
 (defn release-checkpoint!
   "Close a checkpoint's Room once no more branches will be taken."

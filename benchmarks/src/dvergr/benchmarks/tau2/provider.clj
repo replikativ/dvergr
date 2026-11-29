@@ -101,7 +101,14 @@
      :evaluator
      (evaluation/make-evaluator
       {:id :tau2/grader :version version :basis (basis domain judge) :tier :trusted
-       :observe (fn [{:keys [environment result durable agent] room :world/room}]
+       ;; Settlement may release the world before the observer runs.
+       :capture (fn [{:keys [environment] room :world/room}]
+                  (let [{:keys [log world]} (episode/episode-snapshot room)]
+                    (cond-> {:trajectory (vec log)}
+                      world (assoc :world {:final-hash ((:world-hash domain) world)}
+                                   :facts (t2/world-facts domain (task-of domain environment)
+                                                          {:world world})))))
+       :observe (fn [{:keys [environment result durable agent] snapshot :execution/evidence}]
                   (let [task (task-of domain environment)
                         outcome (:run/value result)
                         ;; the bill of the episode: the candidate (its chat
@@ -109,7 +116,7 @@
                         ;; the candidate's model) and the customer
                         role-models {:agent (get-in agent [:agent/model-policy :model])
                                      :customer (:model user)}
-                        {:keys [world log]} (when room (episode/episode-snapshot room))
+                        log (:trajectory snapshot)
                         ;; A Run that did not complete has no outcome: an
                         ;; infrastructure fault, never a model verdict.
                         termination (or (:termination outcome) :infrastructure-error)]
@@ -131,9 +138,8 @@
                      :episode (select-keys outcome [:steps :errors :usage :agent-runs])
                      :spend (spend/of-roles role-models (:usage outcome))
                      :transcript (:transcript outcome)
-                     :world (when world {:final-hash ((:world-hash domain) world)})
-                     :facts (when (and world (#{:agent-stop :user-stop} termination))
-                              (t2/world-facts domain task {:world world}))
+                     :world (:world snapshot)
+                     :facts (when (#{:agent-stop :user-stop} termination) (:facts snapshot))
                      :prompts {:user-system-sha256 (pj/sha256-hex (t2/user-system-prompt domain task))}}))
        :verify (fn [definition {:keys [trajectory facts nl-assertions] :as evidence}]
                  (let [task (task-of domain definition)

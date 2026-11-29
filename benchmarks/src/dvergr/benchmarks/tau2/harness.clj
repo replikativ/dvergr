@@ -16,7 +16,8 @@
      :repl   one `clojure_eval` tool; the domain tools are SCI functions in
              namespace `tau2` returning the same strings, so an agent can
              compose lookups, filter records, and compute in Clojure."
-  (:require [clojure.string :as str]
+  (:require [dvergr.runtime.ctx :as rctx]
+            [clojure.string :as str]
             [dvergr.benchmarks.tau2.core :as t2]
             [dvergr.benchmarks.pyjson :as pj]
             [dvergr.chat.agent :as chat-agent]
@@ -27,7 +28,7 @@
             [dvergr.model.registry :as registry]
             [dvergr.room.store.memory :as memory]
             [dvergr.sandbox :as sandbox]
-            [org.replikativ.spindel.engine.core :as ec]))
+            [org.replikativ.spindel.v2.core :as v2]))
 
 (defn- call-recorder
   "A function executing one tool call against the shared world, logging the
@@ -114,7 +115,7 @@
   (providers/ensure-initialized!)
   (let [model-id (registry/resolve-alias model)
         provider (or provider (:provider (registry/get-model! model-id)))
-        room (d/make-room {:id (keyword (str "tau2-episode-" (random-uuid)))
+        room (d/make-room {:ctx (rctx/world) :id (keyword (str "tau2-episode-" (random-uuid)))
                            :store (memory/make)})
         chat-ctx (turn/new-working-ctx {:execution-ctx (:ctx room)
                                         :title "tau2 candidate"
@@ -137,7 +138,7 @@
        (chat-context/add-message! chat-ctx {:role :user :content message})
        (let [outcome (loop [step 0]
                        (let [failure (volatile! nil)
-                             o (binding [ec/*execution-context* (:ctx room)
+                             o (binding [v2/*world* (:ctx room)
                                          chat-agent/*turn-failure* failure]
                                  (chat-agent/run-agent-turn!
                                   chat-ctx {:provider provider :model model-id

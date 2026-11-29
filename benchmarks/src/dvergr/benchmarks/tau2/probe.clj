@@ -14,7 +14,8 @@
    Prior tool traffic is replayed in the candidate's own action space: JSON
    tool calls for :tools, one `(tau2/<tool> args)` evaluation per call for
    :repl. Probes are diagnostics, never certified results."
-  (:require [clojure.string :as str]
+  (:require [dvergr.runtime.ctx :as rctx]
+            [clojure.string :as str]
             [dvergr.benchmarks.pyjson :as pj]
             [dvergr.benchmarks.tau2.core :as t2]
             [dvergr.benchmarks.tau2.episode :as ep]
@@ -26,7 +27,7 @@
             [dvergr.model.registry :as registry]
             [dvergr.room.store.memory :as memory]
             [dvergr.tools :as tools]
-            [org.replikativ.spindel.engine.core :as ec]))
+            [org.replikativ.spindel.v2.core :as v2]))
 
 (defn- sorted-log [log] (sort-by :seq log))
 
@@ -79,7 +80,7 @@
    `{:reply :calls :world :outcome :transcript}`."
   [domain agent world history {:keys [provider model max-model-steps]}]
   (let [action-space (get-in agent [:agent/metadata :conversation/action-space] :tools)
-        room (d/make-room {:id (keyword (str "tau2-probe-" (random-uuid))) :store (memory/make)})
+        room (d/make-room {:ctx (rctx/world) :id (keyword (str "tau2-probe-" (random-uuid))) :store (memory/make)})
         ;; Probes are diagnostics: nothing about them is persisted.
         chat-ctx (turn/new-working-ctx {:execution-ctx (:ctx room) :title "tau2 probe"
                                         :budget-dollars 5.0 :durable? false})
@@ -107,7 +108,7 @@
       (chat-context/add-message! chat-ctx {:role :assistant :content t2/first-agent-message})
       (doseq [m history] (chat-context/add-message! chat-ctx m))
       (let [outcome (loop [step 0]
-                      (let [o (binding [ec/*execution-context* (:ctx room)]
+                      (let [o (binding [v2/*world* (:ctx room)]
                                 (chat-agent/run-agent-turn!
                                  chat-ctx {:provider provider :model model :tools tool-map
                                            :tool-ctx tool-ctx :auto-compact? false :turn-number step}))]
