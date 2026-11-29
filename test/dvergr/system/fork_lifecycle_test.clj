@@ -99,11 +99,10 @@
         (is (= 10M (room-usd room)) "the discard returns it too")
         (is (= :discarded (:status (row fork)))))
       (testing "a grant the parent cannot afford discards the fresh fork"
-        (let [before (set (keys (registry/snapshot)))]
-          (is (thrown? Exception (d/fork-room room {:isolation :ctx :fork-opts {:grant {usd 100M}}})))
-          (is (= before (set (keys (registry/snapshot)))))
-          (is (empty? (d/unsettled-forks room)))
-          (is (= 10M (room-usd room)))))
+        (is (thrown? Exception (d/fork-room room {:isolation :ctx :fork-opts {:grant {usd 100M}}})))
+        (is (empty? (registry/children (:id room))))
+        (is (empty? (d/unsettled-forks room)))
+        (is (= 10M (room-usd room))))
       (finally (close-ledger! ledger)))))
 
 (deftest budgets-are-conserved-over-fork-merge-discard-and-stop

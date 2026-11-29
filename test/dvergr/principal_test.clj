@@ -6,7 +6,6 @@
   (:require [clojure.set]
             [clojure.test :refer [deftest is testing use-fixtures]]
             [dvergr.discourse :as d]
-            [dvergr.test-support :as ts]
             [dvergr.jobs :as jobs]
             [dvergr.ops :as ops]
             [dvergr.principal :as principal]
@@ -97,11 +96,14 @@
 
 (use-fixtures :each
   (fn [f]
-    (try
-      (let [rooms (mapv #(d/make-room {:id % :ctx (runtime/world) :store (memory/make)})
-                        [:authz-open :authz-closed])]
-        (binding [*rooms* rooms] (f)))
-      (finally (ts/close-registered-rooms!)))))
+    (let [rooms (volatile! [])]
+      (try
+        (doseq [id [:authz-open :authz-closed]]
+          (vswap! rooms conj (d/make-room {:id id :ctx (runtime/world) :store (memory/make)})))
+        (binding [*rooms* @rooms] (f))
+        (finally
+          (doseq [room @rooms]
+            (is (nil? (d/close-room! room)))))))))
 
 (defn- only-open
   "Anyone may list; only Alice reads and writes a room, the open one."
@@ -158,9 +160,9 @@
         ids #(set (map :id %))]
     (is (= #{"authz-open"} (ids (ops/invoke dmn alice :room/list {}))))
     (is (= #{} (ids (ops/invoke dmn bob :room/list {}))) "bob reads no room")
-    (is (= #{"authz-open" "authz-closed"}
-           (ids (ops/invoke dmn principal/local-principal :room/list {})))
-        "the local principal sees every room, as before")))
+    (is (clojure.set/subset? (set (map :slug *rooms*))
+                             (ids (ops/invoke dmn principal/local-principal :room/list {})))
+        "the local principal sees both fixture rooms")))
 
 ;; ---------------------------------------------------------------------------
 ;; No impersonation

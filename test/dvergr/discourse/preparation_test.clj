@@ -217,6 +217,14 @@
         (when @retrying (deref @retrying 3000 nil))
         (d/close-room! room)))))
 
+(defn- close-fixture-rooms! [ids & [opts]]
+  (let [list-rooms registry/list-rooms]
+    (with-redefs [registry/list-rooms
+                  (fn [& {:keys [where]}]
+                    (list-rooms :where #(and (contains? ids (:id %))
+                                             (or (nil? where) (where %)))))]
+      (d/close-registered-rooms! (or opts {})))))
+
 (deftest shared-root-shutdown-waits-for-pre-cache-preparation
   (let [parent (d/room :shutdown-parent (ctx/world))
         child (d/fork-room parent {:isolation :none :clone-participants? false})
@@ -240,15 +248,15 @@
         (is (true? (deref entered 30000 false)))
         (is (nil? (room-context/lookup (:id child) :agent)))
         (is (identical? (:ctx parent) (:ctx child)))
-        (let [result (d/close-registered-rooms! {:deadline-ms 200})]
+        (let [result (close-fixture-rooms! #{(:id parent) (:id child)} {:deadline-ms 200})]
           (is (contains? (:stuck result) (:id parent)))
           (is (contains? (:stuck result) (:id child)))
           (is (true? (deref interrupted 5000 false)))
           (is (identical? child (registry/lookup (:id child))))
           (is (identical? parent (registry/lookup (:id parent)))))
         (.countDown gate)
-        (is (empty? (:stuck (d/close-registered-rooms! {:deadline-ms 5000}))))
-        (is (empty? (registry/list-rooms)))
+        (is (empty? (:stuck (close-fixture-rooms! #{(:id parent) (:id child)} {:deadline-ms 5000}))))
+        (is (every? #(nil? (registry/lookup (:id %))) [parent child]))
         (is (v2/complete? (:ctx parent)))
         (is (zero? @model-calls)))
       (finally (.countDown gate) (d/close-room! child) (d/close-room! parent)))))
@@ -264,19 +272,21 @@
                         (when (and (identical? room target) (d/room-closed? room) (nil? @late))
                           (reset! late (d/room :shutdown-late (ctx/world))))
                         result))]
-        (let [result (d/close-registered-rooms!)]
+        (let [result (close-fixture-rooms! #{:shutdown-original :shutdown-late})]
           (is (= [:shutdown-original] (:closed result)))
           (is (= {:shutdown-late {:registered-during-shutdown true}} (:stuck result)))))
       (is (identical? @late (registry/lookup :shutdown-late)))
       (d/join @late (d/echo :agent (:ctx @late)))
       (is (= "echo: alive" (:content (ask! @late :agent "alive" 3000))))
-      (is (= {:closed [:shutdown-late] :stuck {}} (d/close-registered-rooms!)))
+      (is (= {:closed [:shutdown-late] :stuck {}} (close-fixture-rooms! #{:shutdown-original :shutdown-late})))
       (finally
         (when @late (d/close-room! @late))
         (d/close-room! room)))))
 
 (deftest shutdown-retry-preserves-physical-acknowledgements
-  (let [rooms (mapv #(d/room % (ctx/world)) [:shutdown-first :shutdown-second])
+  (let [ids [:shutdown-first :shutdown-second]
+        rooms (mapv #(d/room % (ctx/world)) ids)
+        shutdown! #(close-fixture-rooms! (set ids))
         completed (atom #{})
         close! d/close-room!
         first-closed (atom nil)]
@@ -292,16 +302,16 @@
                         (reset! first-closed room)
                         result))]
         (is (thrown-with-msg? clojure.lang.ExceptionInfo #"shutdown interruption"
-                              (d/close-registered-rooms!))))
+                              (shutdown!))))
       (let [closed @first-closed
-            pending (first (registry/list-rooms))]
+            pending (some registry/lookup ids)]
         (is (some? pending))
         (is (v2/complete? (:ctx closed)))
         (is (d/room-closed? closed))
         (is (nil? (registry/lookup (:id closed))))
         (d/join pending (d/echo :agent (:ctx pending)))
         (is (= "echo: still open" (:content (ask! pending :agent "still open" 5000))))
-        (is (= {:closed [(:id pending)] :stuck {}} (d/close-registered-rooms!)))
+        (is (= {:closed [(:id pending)] :stuck {}} (shutdown!)))
         (is (every? #(v2/complete? (:ctx %)) rooms))
         (is (= (set (map :id rooms)) @completed)))
       (finally (doseq [room rooms] (close! room))))))
@@ -506,7 +516,8 @@
             (v2/cancel-task! waiter)
             (is (true? (deref exited 5000 false)))
             (is (zero? @fork-calls))
-            (is (= [(:id room)] (mapv :id (registry/list-rooms))))
+            (is (identical? room (registry/lookup (:id room))))
+            (is (empty? (registry/children (:id room))))
             (is (empty? (run/active-runs (:id room)))))))
       (finally (.countDown gate) (d/close-room! room)))))
 
