@@ -765,12 +765,13 @@
   "Start `opts` (a `workflow/start` option map) on room `r` as a job, a Run
    whose children are the attempts; the job data a client polls."
   [daemon r op opts]
-  (let [finish (promise)]
+  (let [principal *principal*
+        finish (promise)]
     (-> (jobs/start! r (job-opts {:kind :workflow})
                      (fn [job-id]
                        (let [{:keys [task] :as started}
                              (workflow/start r (assoc opts :parent-run job-id
-                                                      :daemon daemon :principal *principal*))]
+                                                      :daemon daemon :principal principal))]
                          (deliver finish (:finish started))
                          task))
                              ;; The attempts' files, committed in their worlds.
