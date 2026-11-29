@@ -12,6 +12,7 @@
             [dvergr.kb.schema :as kb]
             [dvergr.io.acquisition :as acquisition]
             [dvergr.chat.tool-schema :as tool-schema]
+            [dvergr.chat.tool-schema.datahike :as tool-schema-store]
             [dvergr.substrate.load :as load]))
 
 ;; ============================================================================
@@ -1661,7 +1662,7 @@
     (install-schema! conn)
     ;; Install all tool schemas from registry
     (when-let [registry (get-tool-registry)]
-      (tool-schema/install-all-tool-schemas! conn registry))
+      (tool-schema-store/install-all-tool-schemas! conn registry))
     conn))
 
 (deftype ^:private ConnectionKey [^java.lang.ref.WeakReference reference ^int identity-hash]
@@ -1750,7 +1751,7 @@
         ensured-dynamic-tool-schemas conn [tool-name fingerprint]
         #(= fingerprint (get % tool-name))
         (fn [installed]
-          (tool-schema/install-tool-schema! conn tool)
+          (tool-schema-store/install-tool-schema! conn tool)
           (assoc installed tool-name fingerprint)))))
    conn))
 
@@ -1772,7 +1773,7 @@
    (fn [_]
      (install-schema! conn)
      (when-let [registry (get-tool-registry)]
-       (tool-schema/install-all-tool-schemas! conn registry))
+       (tool-schema-store/install-all-tool-schemas! conn registry))
      true))
   conn)
 
