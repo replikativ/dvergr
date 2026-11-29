@@ -13,8 +13,7 @@
             [dvergr.sandbox :as sandbox]
             [dvergr.sandbox.ns.agent :as agent-ns]
             [dvergr.sandbox.extensions :as extensions]
-            [dvergr.tools :as tools]
-            [org.replikativ.spindel.engine.core :as ec]))
+            [dvergr.tools :as tools]))
 
 (def policy {:tools #{:clojure_eval :read_file}
              :sandboxes #{#{:test/worker} #{:test/coordinator}}
@@ -105,15 +104,14 @@
         ctx (sandbox/fork-for-session (:ctx room))]
     (try
       (agent-ns/add-programming-ns! ctx (:id room) (:ctx room) {:parent-run current :delegation-policy policy})
-      (binding [ec/*execution-context* (:ctx room)]
-        (doseq [op ["observe" "cancel!"] target [parent sibling]]
-          (let [result (sandbox/eval-code ctx (str "(dvergr.agent/" op " #uuid \"" target "\")"))]
-            (is (false? (:success result)))))
-        (is (not (run/cancel-requested? parent)))
-        (is (not (run/cancel-requested? sibling)))
-        (is (= child (get-in (sandbox/eval-code ctx (str "(dvergr.agent/observe #uuid \"" child "\")"))
-                             [:value :run/id])))
-        (is (= policy (:value (sandbox/eval-code ctx "(dvergr.agent/delegation-policy)")))))
+      (doseq [op ["observe" "cancel!"] target [parent sibling]]
+        (let [result (sandbox/eval-code ctx (str "(dvergr.agent/" op " #uuid \"" target "\")"))]
+          (is (false? (:success result)))))
+      (is (not (run/cancel-requested? parent)))
+      (is (not (run/cancel-requested? sibling)))
+      (is (= child (get-in (sandbox/eval-code ctx (str "(dvergr.agent/observe #uuid \"" child "\")"))
+                           [:value :run/id])))
+      (is (= policy (:value (sandbox/eval-code ctx "(dvergr.agent/delegation-policy)"))))
       (finally
         (doseq [id [child sibling current parent]] (run/finish! id :completed))
         (discourse/close-room! room)))))

@@ -18,8 +18,7 @@
             [dvergr.tools :as tools]
             [dvergr.agent.ops]
             [dvergr.orchestration.daemon]
-            [jsonista.core]
-            [org.replikativ.spindel.engine.core :as ec]))
+            [jsonista.core]))
 
 (defn- ctx []
   (server/session-context (fn [_] nil) (surface/selection {:profile "admin"}) dvergr.principal/local-principal))
@@ -235,18 +234,17 @@
 (deftest an-op-round-trips-through-the-protocol
   (let [room (d/make-room {:ctx (runtime/world) :id :mcp-server-test :store (memory/make)})]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
-        (rreg/register! room)
-        (with-redefs [server/current-daemon (fn [] {:execution-ctx (:ctx room)})]
-          (let [resp (json-rpc/handle-message (session) {:jsonrpc "2.0" :id 3 :method "tools/call"
-                                                         :params {:name "room_detail"
-                                                                  :arguments {:room "mcp-server-test"}}})
-                result (:result resp)]
-            (is (false? (:isError result)) (pr-str result))
-            (is (map? (:structuredContent result)))
-            (is (= (:structuredContent result)
-                   (jsonista.core/read-value (-> result :content first :text)))
-                "text and structuredContent carry the same value"))))
+      (rreg/register! room)
+      (with-redefs [server/current-daemon (fn [] {:execution-ctx (:ctx room)})]
+        (let [resp (json-rpc/handle-message (session) {:jsonrpc "2.0" :id 3 :method "tools/call"
+                                                       :params {:name "room_detail"
+                                                                :arguments {:room "mcp-server-test"}}})
+              result (:result resp)]
+          (is (false? (:isError result)) (pr-str result))
+          (is (map? (:structuredContent result)))
+          (is (= (:structuredContent result)
+                 (jsonista.core/read-value (-> result :content first :text)))
+              "text and structuredContent carry the same value")))
       (finally
         (d/close-room! room)))))
 
@@ -261,22 +259,21 @@
                                       (= uri (get-in m [:params :uri]))))
                          @sent)]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
-        (rreg/register! room)
-        (with-redefs [server/current-daemon (fn [] {:execution-ctx (:ctx room)})]
-          (init! c)
-          (json-rpc/handle-message c {:jsonrpc "2.0" :id 7 :method "resources/subscribe"
-                                      :params {:uri uri}})
+      (rreg/register! room)
+      (with-redefs [server/current-daemon (fn [] {:execution-ctx (:ctx room)})]
+        (init! c)
+        (json-rpc/handle-message c {:jsonrpc "2.0" :id 7 :method "resources/subscribe"
+                                    :params {:uri uri}})
+        (run/finish! (:run/id (run/start! room :worker (random-uuid) nil)) :completed)
+        (is (loop [n 0] (cond (seq (updates)) true (< n 100) (do (Thread/sleep 20) (recur (inc n))) :else false))
+            "a Run notifies the progress resource")
+        (json-rpc/handle-message c {:jsonrpc "2.0" :id 8 :method "resources/unsubscribe"
+                                    :params {:uri uri}})
+        (Thread/sleep 400)
+        (let [n (count (updates))]
           (run/finish! (:run/id (run/start! room :worker (random-uuid) nil)) :completed)
-          (is (loop [n 0] (cond (seq (updates)) true (< n 100) (do (Thread/sleep 20) (recur (inc n))) :else false))
-              "a Run notifies the progress resource")
-          (json-rpc/handle-message c {:jsonrpc "2.0" :id 8 :method "resources/unsubscribe"
-                                      :params {:uri uri}})
           (Thread/sleep 400)
-          (let [n (count (updates))]
-            (run/finish! (:run/id (run/start! room :worker (random-uuid) nil)) :completed)
-            (Thread/sleep 400)
-            (is (= n (count (updates))) "nothing after the last unsubscribe"))))
+          (is (= n (count (updates))) "nothing after the last unsubscribe")))
       (finally
         (d/close-room! room)))))
 
