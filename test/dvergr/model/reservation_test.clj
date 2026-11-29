@@ -15,7 +15,6 @@
             [dvergr.model.registry :as registry]
             [dvergr.agent.spend :as spend]
             [dvergr.catalog.room :as catalog-room]
-            [dvergr.chat.accounting :as acct]
             [dvergr.model.pricing :as pricing]
             [dvergr.model.api.anthropic]
             [dvergr.resource :as resource]
@@ -767,7 +766,7 @@
               (is (= (bigdec md) (- before (left room run-id))) "the judge charged that price")
               (testing "the rates change before the report"
                 (with-redefs-fn {#'registry/long-context-pricing (constantly nil)
-                                 #'acct/get-model-pricing (constantly {:input 1000 :output 1000})}
+                                 #'registry/pricing-of (constantly {:input 1000 :output 1000})}
                   #(is (= md (:microdollars (spend/of-calls calls))) "the report keeps the answer's price")))
               (is (= 1 @pricings) "nothing priced it again"))))))))
 

@@ -16,8 +16,7 @@
      nil, never an invented one.
    - The band (`registry/long-context-pricing`) is chosen by the whole
      request's input, and each component is rounded once."
-  (:require [dvergr.chat.accounting :as acct]
-            [dvergr.model.registry :as registry]
+  (:require [dvergr.model.registry :as registry]
             [taoensso.telemere :as tel]))
 
 (defn- count-of [usage k]
@@ -66,7 +65,7 @@
    the model is unpriced (no input or output rate)."
   [model usage]
   (let [p (and model (or (registry/long-context-pricing model (:input-tokens (normalize-usage usage)))
-                         (acct/get-model-pricing model)))
+                         (registry/pricing-of model)))
         in (:input p) out (:output p)]
     (when (and (number? in) (number? out))
       {:input in

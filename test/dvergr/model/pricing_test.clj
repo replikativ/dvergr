@@ -6,12 +6,13 @@
             [dvergr.chat.accounting :as acct]
             [dvergr.chat.context :as chat-ctx]
             [dvergr.model.pricing :as pricing]
+            [dvergr.model.registry :as registry]
             [dvergr.runtime.ctx :as rctx]))
 
 (def ^:private rates {:input 2.0 :output 10.0 :cache-read 0.5 :cache-write 2.5})
 
 (defmacro ^:private with-rates [& body]
-  `(with-redefs [acct/get-model-pricing (fn [m#] (when (= "m" m#) rates))]
+  `(with-redefs [registry/pricing-of (fn [m#] (when (= "m" m#) rates))]
      ~@body))
 
 (deftest reasoning-tokens-are-a-breakdown-of-output
@@ -45,7 +46,7 @@
       (is (= 100 (get-in priced [:components :input :tokens])) "the usage is still reported"))
     (is (false? (:priced? (spend/of-usage "unpriced" {:input-tokens 100}))))
     (testing "a rate missing from a model's pricing is not invented"
-      (with-redefs [acct/get-model-pricing (constantly {:input 2.0})]
+      (with-redefs [registry/pricing-of (constantly {:input 2.0})]
         (is (nil? (:microdollars (pricing/priced-usage "m" {:input-tokens 1 :output-tokens 1}))))))))
 
 (deftest the-turn-records-the-carried-price-and-an-unpriced-one-as-nil

@@ -9,6 +9,7 @@
             [dvergr.agent.roster :as roster]
             [dvergr.chat.schema :as chat-schema]
             [dvergr.discourse :as d]
+            [dvergr.model.registry :as registry]
             [dvergr.resource :as resource]
             [dvergr.room.store :as room-store]
             [dvergr.room.store.datahike :as datahike-store]
@@ -66,7 +67,7 @@
     (try
       (resource/mint! room {:id (random-uuid) :resources {resource/microdollars 100000M}})
       ;; $1 per 1M input tokens, $2 per 1M output: a call costs 200 microdollars
-      (with-redefs [dvergr.chat.accounting/get-model-pricing (fn [_] {:input 1 :output 2})]
+      (with-redefs [registry/pricing-of (fn [_] {:input 1 :output 2})]
         (let [result (binding [v2/*world* (:ctx room)]
                        (v2/value (evaluation/evaluate room team :candidate env evaluator {:protocol protocol})))
               run-id (:run/id result)
