@@ -31,8 +31,9 @@
 ;; Git
 
 (defn- tmp-dir [prefix]
-  (str (java.nio.file.Files/createTempDirectory
-        prefix (make-array java.nio.file.attribute.FileAttribute 0))))
+  (str (.toAbsolutePath
+        (java.nio.file.Files/createTempDirectory
+         prefix (make-array java.nio.file.attribute.FileAttribute 0)))))
 
 (defn- git [dir & args]
   (let [r (apply shell/sh "git" "-C" dir "-c" "user.email=t@t" "-c" "user.name=checkpoint-test"
