@@ -13,7 +13,7 @@
             [dvergr.agent.run :as run]
             [dvergr.catalog.room :as room-wf]
             [dvergr.discourse :as d]
-            [org.replikativ.spindel.engine.core :as ec]
+            [org.replikativ.spindel.v2.core :as v2]
             [dvergr.catalog :as catalog]
             [dvergr.catalog.wiki-gen :as gen]
             [dvergr.catalog.wiki-v4 :as v4]
@@ -573,7 +573,7 @@
                   review/model-reviewer
                   (fn [daemon room world spec caller]
                     (swap! workers conj {:delegation (:principal/delegation caller)
-                                         :spin ec/*spin-id* :thread (.getName (Thread/currentThread))})
+                                         :active-run? (boolean (v2/active-run)) :thread (.getName (Thread/currentThread))})
                     (make-reviewer daemon room world spec caller))
                   model-chat/chat
                   (fn [messages opts]
@@ -612,7 +612,7 @@
           (is (= 1 @reviewer-calls) "failed deterministic checks do not ask the model")
           (is (= [true] @pending) "the candidate stays in review until the decision")
           (is (= 2 (count @workers)))
-          (is (every? #(and (= "wiki-delegation" (:delegation %)) (nil? (:spin %))
+          (is (every? #(and (= "wiki-delegation" (:delegation %)) (false? (:active-run? %))
                             (str/starts-with? (:thread %) "dvergr-agent-native-")) @workers))
           (is (every? #(= :discarded (:run/settlement-status %))
                       (filter #(= :reviewer (:run/actor %)) (run/runs r)))))))))

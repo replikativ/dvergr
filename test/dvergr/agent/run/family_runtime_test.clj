@@ -6,8 +6,7 @@
             [dvergr.room.store :as store]
             [dvergr.runtime.host :as host]
             [dvergr.runtime.threads :as threads]
-            [org.replikativ.spindel.core :as sp]
-            [org.replikativ.spindel.spin.sync :as sync]))
+            [org.replikativ.spindel.v2.core :as v2]))
 
 (deftest uninitialized-live-family-cannot-mint-new-cleanup-evidence
   (@#'fixture/with-room
@@ -48,7 +47,7 @@
 (deftest historical-job-needs-every-independent-cleanup-witness
   (@#'fixture/with-room
    (fn [room]
-     (let [job (jobs/start! room {:kind :workflow} (fn [_] (sp/spin :done))) id (:id job)]
+     (let [job (jobs/start! room {:kind :workflow} (fn [_] (v2/task :done))) id (:id job)]
        (is (:settled? (jobs/status id 5000)))
        (let [original (run/run room id)]
          (doseq [attribute store/native-run-ack-attributes]
@@ -67,7 +66,7 @@
                                    (store/-store-run! (:store original) (store/conversation-id original) value)
                                    (throw (ex-info "Old core-only witness" {})))
                                  (native original id stage)))]
-                 (let [started (jobs/start! room {:kind :workflow} (fn [_] (sp/spin :done))
+                 (let [started (jobs/start! room {:kind :workflow} (fn [_] (v2/task :done))
                                             :before-finish (fn [& _] (swap! core inc)))]
                    (@#'fixture/held! (:id started))
                    started))
@@ -141,8 +140,8 @@
 (deftest throwing-job-construction-retains-the-actually-admitted-child
   (@#'fixture/with-room
    (fn [room]
-     (let [gate (sync/deferred) child (atom nil) cleanup (atom 0)
-           parent (jobs/start! room {:kind :workflow} (fn [_] (sp/spin (sp/await gate))))
+     (let [gate (v2/deferred (:ctx room)) child (atom nil) cleanup (atom 0)
+           parent (jobs/start! room {:kind :workflow} (fn [_] (v2/task (v2/await gate))))
            parent-id (:id parent)]
        (try
          (is (thrown-with-msg?
@@ -153,7 +152,7 @@
                                             (when (= 1 (swap! cleanup inc))
                                               (throw (ex-info "Child cleanup held" {})))))))
          (let [expected (@#'fixture/held! @child)]
-           (sp/deliver! gate :done)
+           (v2/deliver! gate :done)
            (is (false? (:settled? (jobs/status parent-id 20))))
            (is (live? parent-id))
            (is (= @child (get-in (run/observe-settlement room parent-id) [:family :leases 0 :child-id])))
@@ -161,7 +160,7 @@
            (is (:settled? (jobs/status parent-id 5000)))
            (is (not (live? parent-id))))
          (finally
-           (sp/deliver! gate :done)
+           (v2/deliver! gate :done)
            (when @child (@#'fixture/recover-held! @child))
            (jobs/status parent-id 5000)))))))
 
@@ -172,19 +171,19 @@
    (fn [room]
      (let [original clojure.lang.Agent/soloExecutor
            rejected (java.util.concurrent.Executors/newSingleThreadExecutor)
-           gate (sync/deferred) parent (atom nil) child (atom nil)]
+           gate (v2/deferred (:ctx room)) parent (atom nil) child (atom nil)]
        (.shutdownNow rejected)
        (try
          (set-agent-send-off-executor! rejected)
-         (reset! parent (jobs/start! room {:kind :workflow} (fn [_] (sp/spin (sp/await gate)))))
-         (reset! child (jobs/start! room {:kind :workflow :parent (:id @parent)} (fn [_] (sp/spin :child))))
-         (sp/deliver! gate :done)
+         (reset! parent (jobs/start! room {:kind :workflow} (fn [_] (v2/task (v2/await gate)))))
+         (reset! child (jobs/start! room {:kind :workflow :parent (:id @parent)} (fn [_] (v2/task :child))))
+         (v2/deliver! gate :done)
          (is (:settled? (jobs/status (:id @child) 5000)))
          (is (:settled? (jobs/status (:id @parent) 5000)))
          (is (empty? (run/active-runs (:id room))))
          (finally
            (set-agent-send-off-executor! original)
-           (sp/deliver! gate :done)
+           (v2/deliver! gate :done)
            (when @child (jobs/status (:id @child) 5000))
            (when @parent (jobs/status (:id @parent) 5000))
            (.shutdownNow rejected)))))))
