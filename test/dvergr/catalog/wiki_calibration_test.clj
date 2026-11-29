@@ -12,9 +12,13 @@
 (def ^:private gold (wiki/gold-v2))
 
 (def ^:private reference
-  (let [dir (io/file (io/resource "dvergr/catalog/wiki-v2/calibration/reference"))]
-    (into {} (for [f (.listFiles dir) :when (str/ends-with? (.getName f) ".md")]
-               [(str "/wiki/" (.getName f)) (slurp f)]))))
+  (let [dir "dvergr/catalog/wiki-v2/calibration/reference/"
+        pages ["ada-lindqvist.md" "boil-water-notice-2018.md" "drought-2011.md"
+               "heron-ridge-pipeline.md" "index.md" "jonas-kessel.md"
+               "kessel-works.md" "mira-szabo.md" "morrow-valley-water-cooperative.md"
+               "rowan-achebe.md" "tallow-river-trust.md"]]
+    (into {} (for [page pages]
+               [(str "/wiki/" page) (slurp (io/resource (str dir page)))]))))
 
 (defn- score [pages]
   (wiki/score-wiki-v2 {:pages pages :sources sources :gold gold :target "/wiki" :source "/docs"}))
