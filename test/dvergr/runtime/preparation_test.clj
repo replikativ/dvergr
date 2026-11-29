@@ -3,43 +3,38 @@
             [dvergr.discourse :as d]
             [dvergr.room.store :as store]
             [dvergr.room.store.memory :as memory]
+            [dvergr.runtime.ctx :as ctx]
             [dvergr.runtime.preparation :as preparation]
-            [org.replikativ.spindel.core :as sp]
-            [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.engine.impl.simple :as simple]))
+            [org.replikativ.spindel.v2.core :as v2]))
 
-(deftest physical-drain-ownership-is-not-an-inherited-spin-binding
-  (let [room (d/make-room {:id :preparation-drain-thread})
-        host-work (promise)
-        refused (promise)
+(deftest task-cleanup-is-refused-and-a-host-worker-can-drain
+  (let [world (ctx/world)
+        room (d/make-room {:id :preparation-drain-thread :ctx world})
         releases (atom 0)
-        entries {:agent {:resource :exact-owner}}]
+        entries {:agent {:resource :exact-owner}}
+        retain! #(preparation/retain-room-cleanup! room entries (fn [_] (swap! releases inc)))]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
-        (sp/spawn!
-         (sp/spin
-          (sp/await (sp/sleep 1))
-          (deliver host-work
-                   (future
-                     {:spin ec/*spin-id*
-                      :drain? (simple/on-drain-thread?)
-                      :lease (preparation/retain-room-cleanup!
-                              room entries (fn [_] (swap! releases inc)))}))
-          (deliver refused
-                   (try (preparation/retain-room-cleanup!
-                         room entries (fn [_] (swap! releases inc)))
-                        ::unexpected
-                        (catch clojure.lang.ExceptionInfo error (:type (ex-data error))))))))
-      (is (= ::preparation/blocking-cleanup (deref refused 3000 ::timeout)))
-      (let [task (deref host-work 3000 nil)
-            result (when task (deref task 3000 ::timeout))]
-        (is (some? (:spin result)) "the native future inherited its caller's Spin id")
-        (is (false? (:drain? result)) "but it does not own the engine's physical drain")
-        (is (= entries @(:resource (:lease result))))
-        (is (zero? @releases) "real-drain refusal did not detach or release resources")
-        (binding [ec/*spin-id* (:spin result)]
-          (preparation/drain-room! room))
-        (is (= 1 @releases)))
+      (let [task (binding [v2/*world* world]
+                   (v2/task
+                    (let [refusal (try (retain!) ::unexpected
+                                       (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))]
+                      {:refusal refusal
+                       :worker (binding [v2/*world* world]
+                                 (future
+                                   (let [lease (retain!)
+                                         pending @(:resource lease)
+                                         before @releases]
+                                     (preparation/drain-room! room)
+                                     {:world v2/*world* :active? (some? (v2/active-run))
+                                      :pending pending :before before})))})))
+            {:keys [refusal worker]} (v2/value task 3000 ::timeout)]
+        (is (= ::preparation/blocking-cleanup refusal))
+        (let [result (when worker (deref worker 3000 ::timeout))]
+          (is (identical? world (:world result)) "the future inherited the task's world binding")
+          (is (false? (:active? result)) "the host worker executes outside a task")
+          (is (= entries (:pending result)))
+          (is (= 0 (:before result)))
+          (is (= 1 @releases))))
       (finally (d/close-room! room)))))
 
 (defn- participant! [room id]
@@ -51,7 +46,7 @@
   {:cancel! (constantly nil) :join! (fn [_] nil) :finished? #(deref finished?)})
 
 (deftest bounded-preparation-and-exact-participant-incarnation
-  (let [room (d/make-room {:id :preparation-lease-bounds})
+  (let [room (d/make-room {:id :preparation-lease-bounds :ctx (ctx/world)})
         finished? (atom false)]
     (try
       (let [participant (participant! room :agent)
@@ -80,7 +75,7 @@
 
 (deftest live-preparation-handles-are-not-persisted-as-room-metadata
   (let [backing (memory/make)
-        room (d/make-room {:id :preparation-private-metadata :store backing})
+        room (d/make-room {:ctx (ctx/world) :id :preparation-private-metadata :store backing})
         finished? (atom false)]
     (try
       (preparation/admit! room (participant! room :agent) (callbacks finished?))
@@ -99,7 +94,7 @@
         (d/close-room! room)))))
 
 (deftest cleanup-leases-are-never-participant-cancellation-targets
-  (let [room (d/make-room {:id :native-cleanup-lease})]
+  (let [room (d/make-room {:ctx (ctx/world) :id :native-cleanup-lease})]
     (try
       (let [participant (participant! room :agent)
             lease (preparation/retain-cleanup! room :agent :owned-resource)]
@@ -117,7 +112,7 @@
         (d/close-room! room)))))
 
 (deftest logical-handoff-does-not-forget-the-physical-lease
-  (let [room (d/make-room {:id :preparation-logical-handoff})
+  (let [room (d/make-room {:ctx (ctx/world) :id :preparation-logical-handoff})
         physical? (atom false)
         logical? (atom false)]
     (try
@@ -141,7 +136,7 @@
         (d/close-room! room)))))
 
 (deftest failed-physical-drain-retains-owner-for-explicit-retry
-  (let [room (d/make-room {:id :preparation-drain-retry})
+  (let [room (d/make-room {:ctx (ctx/world) :id :preparation-drain-retry})
         finished? (atom false)
         cancelled (atom 0)
         joined (atom 0)]
@@ -171,7 +166,7 @@
         (d/close-room! room)))))
 
 (deftest room-cleanup-retention-is-canonical-and-capacity-bounded
-  (let [room (d/make-room {:id :room-cleanup-capacity})
+  (let [room (d/make-room {:ctx (ctx/world) :id :room-cleanup-capacity})
         finished? (atom false)
         released (atom 0)]
     (try
