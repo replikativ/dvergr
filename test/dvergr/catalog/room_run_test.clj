@@ -275,8 +275,10 @@
           b (room-wf/bundle "competitors" room-test/files)]
       (try
         (claude-code/configure! {:cli (.getAbsolutePath ^java.io.File script)})
-        (let [r (with-redefs [providers/ensure-initialized! (fn [] (providers/register-claude-code! {}))]
-                  (room-run/benchmark! b {:home home :models ["claude-code-haiku"] :repetitions 1 :timeout-ms 120000}))]
+        (let [r (with-redefs-fn
+                  {#'providers/ensure-initialized! (fn [] (providers/register-claude-code! {}))
+                   #'claude-code/cli-work-dir (constantly (.getParentFile ^java.io.File script))}
+                  #(room-run/benchmark! b {:home home :models ["claude-code-haiku"] :repetitions 1 :timeout-ms 120000}))]
           (is (zero? (:failed-cells r)) (pr-str (dissoc (:job r) :result)))
           (is (= 1.0 (get-in r [:scorecard :scorecard/summary 0 :reward-mean])) "it answered through the relay")
           (is (= before (listing)) "nothing new under the checkout's .dvergr")

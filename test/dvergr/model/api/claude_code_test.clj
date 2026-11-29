@@ -1,8 +1,9 @@
 (ns dvergr.model.api.claude-code-test
-  (:require [clojure.string :as str]
+  (:require [clojure.java.io :as io]
+            [clojure.string :as str]
             [jsonista.core]
             [dvergr.mcp.server]
-            [clojure.test :refer [deftest is testing]]
+            [clojure.test :refer [deftest is testing use-fixtures]]
             [dvergr.model.api.claude-code :as claude-code]
             [dvergr.model.cli-process :as cli-process]
             [dvergr.model.provider]
@@ -11,7 +12,21 @@
             [dvergr.runtime.ctx :as rctx]
             [dvergr.runtime.host :as host]
             [org.replikativ.spindel.v2.core :as v2])
-  (:import [java.util.concurrent CancellationException]))
+  (:import [java.nio.file Files]
+           [java.nio.file.attribute FileAttribute]
+           [java.util.concurrent CancellationException]))
+
+(def ^:private project-free-dir @#'claude-code/cli-work-dir)
+
+(use-fixtures :each
+  (fn [test]
+    (let [base (.toPath (io/file (System/getProperty "java.io.tmpdir")))
+          dir (Files/createTempDirectory base "mock-claude-" (make-array FileAttribute 0))]
+      ;; The subprocesses in this namespace are test scripts. Exercise real
+      ;; cwd selection separately from stream and process behavior.
+      (try
+        (with-redefs-fn {#'claude-code/cli-work-dir (constantly (.toFile dir))} test)
+        (finally (Files/deleteIfExists dir))))))
 
 (def ^:private result-json
   (str "{\"type\":\"result\",\"result\":\"transport ok\","
@@ -370,11 +385,20 @@
   ;; the CLI reads project settings, skills and CLAUDE.md from its working
   ;; directory and the git root above it: a candidate launched from a
   ;; checkout saw that project's configuration
-  (let [dir (@#'claude-code/cli-work-dir)]
-    (is (.isDirectory dir))
-    (is (not-any? #(.exists (java.io.File. ^java.io.File % ".git"))
-                  (take-while some? (iterate #(.getParentFile ^java.io.File %) (.getCanonicalFile dir))))
-        "no repository above it")))
+  (letfn [(git-ancestor? [dir]
+            (some #(.exists (io/file % ".git"))
+                  (take-while some? (iterate #(.getParentFile ^java.io.File %) (.getCanonicalFile dir)))))]
+    (try
+      (let [dir (project-free-dir)]
+        (is (.isDirectory dir))
+        (is (not (git-ancestor? dir)) "no repository above it"))
+      (catch clojure.lang.ExceptionInfo error
+        (is (= ::claude-code/unsafe-directory (:type (ex-data error))))
+        (is (every? (fn [path]
+                      (let [dir (io/file path)]
+                        (or (not (.isDirectory dir)) (not (.canWrite dir)) (git-ancestor? dir))))
+                    ["/tmp" "/var/tmp" (System/getProperty "java.io.tmpdir")])
+            "refusal requires every directory candidate to be unavailable or part of a project")))))
 
 (deftest haiku-tool-use-calls-parse-flat-arguments-and-stop-at-the-first-run
   ;; SpreadsheetBench, verbatim shape: flat arguments, the same calls again
