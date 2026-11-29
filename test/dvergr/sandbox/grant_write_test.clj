@@ -574,7 +574,9 @@
           (try
             (is (some? (uploads/store-upload! fork "web" upload)))
             (is (empty? (drive/ls conn)))
-            (finally (discourse/close-room! fork))))
+            (finally
+              (is (= :discarded (:outcome (discourse/discard-outcome fork))))
+              (is (nil? (registry/lookup (:id fork)))))))
         (srooms/set-trunk-write-policy! nil)
         (is (some? (uploads/store-upload! room "web" upload)))
         (is (some? (drive/resolve-path conn "web/policy.txt")))))))
