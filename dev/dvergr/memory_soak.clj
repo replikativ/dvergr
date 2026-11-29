@@ -1,6 +1,7 @@
 (ns dvergr.memory-soak
   "Deterministic, opt-in whole-Run memory measurements."
-  (:require [clojure.java.io :as io]
+  (:require [clojure.edn :as edn]
+            [clojure.java.io :as io]
             [datahike.api :as dh]
             [datahike.connections :as connections]
             [dvergr.agent.checkpoint :as checkpoint]
@@ -361,7 +362,9 @@
         _ (m/check! (and (every? pos-int? [rounds warmup-rounds rooms runs])
                          (<= 2 steps 256))
                     "Invalid soak size" opts)
-        metadata (assoc (m/metadata) :spindel-commit (System/getenv "MEMORY_SPINDEL_PIN"))
+        metadata (assoc (m/metadata) :spindel-commit (or (System/getenv "MEMORY_SPINDEL_PIN")
+                                                (get-in (edn/read-string (slurp (System/getProperty "clojure.basis")))
+                                                        [:libs 'org.replikativ/spindel :git/sha])))
         _ (system-db/get-conn)
         idle (dissoc (m/measure #(Thread/sleep 100)) :value)
         result (soak stem opts)

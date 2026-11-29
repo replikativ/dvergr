@@ -119,18 +119,9 @@
         ;; admission, construction recovery and reactive lifetime corrections.
         ;; 0.1.149 retains failed SCI construction cleanup for retry;
         ;; 0.1.150 fixes await/mult lost wakeups and untap cancellation races.
-        ;; migration/spindel-v2: engine v2 (`org.replikativ.spindel.v2.*`) from
-        ;; the engine-v2 branch, pinned by git sha; foerster's port branch pins
-        ;; the same sha, so both move together. a2b3b24: engine-v2 with the
-        ;; v2.yggdrasil layer (PR #305, used from port step 5b). da4a7139:
-        ;; engine-v2 with v2.sci (SCI bodies on engine v2, PR #336, step 6).
-        ;; 807677e: opt-in per-thread no-inline dispatch (Z#79) and v2.sci's
-        ;; hard slice budget (Z#80), PR #340. 664d54d: no re-entry inside a
-        ;; running finally clause (T11, Z#81, PR #341) and its formal theorems
-        ;; (PR #342). 186f923: private `:init-state` for default-owner host
-        ;; forks, published after commit (PR #347, port step 6d stage 2).
+        ;; The engine-v2 revision verified with the Dvergr integration candidate.
         org.replikativ/spindel     {:git/url "https://github.com/replikativ/spindel"
-                                    :git/sha "186f923d89dc27b78b48abbc6edad34a85ed7bbc"}
+                                    :git/sha "65db53857e35eb16717ca2b892dad0b0601bb036"}
         ;; probabilistic inference in forkable worlds, split out of spindel:
         ;; the sandbox's infer/ and dist/ namespaces (foerster.core, .dist).
         ;; 0.1.45: savepoint inference throughout, resample-move, tempering,
@@ -139,10 +130,9 @@
         ;; :seed for Markov-chain kernels.
         ;; 0.1.114: particle MCMC, exact enumeration and PMMH in foerster.sandbox, foerster.core's
         ;; re-exported effects, the current distributions; MIT licence.
-        ;; migration/spindel-v2: foerster's engine-v2 port branch
-        ;; (feat/spindel-v2-port), pinned to the same spindel sha as above.
+        ;; The engine-v2 Foerster port joins inference work on sandbox cancellation.
         org.replikativ/foerster    {:git/url "https://github.com/replikativ/foerster"
-                                    :git/sha "ac41f499ab44a73254e670fb4518cfa43e959869"}
+                                    :git/sha "047110f2c23b5454cc800de046f85973494e6451"}
 
         ;; muschel — bash → AST → safely runnable shell.
         ;; muschel.session.spindel is fork-aware via spindel/fork-context
@@ -281,6 +271,8 @@
          ;; (dvergr.test-tmp), not to /tmp.
          :jvm-opts    ["-Xmx3200m" "-Dspindel.missing-state=throw" "-Djava.io.tmpdir=target/test-tmp"]
          :main-opts   ["-m" "kaocha.runner"]}
+
+  :memory-soak {:extra-paths ["dev" "test"]}
 
   ;; The benchmarks (`dvergr.benchmarks.*`: tau2, BFCL, the coding, discovery
   ;; and market-evidence fixtures). Not on the
