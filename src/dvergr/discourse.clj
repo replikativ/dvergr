@@ -1365,6 +1365,20 @@
                           (mapv #(select-keys % [:id :kind :agent-id]) leases))
       (seq runs) (assoc :runs runs))))
 
+(defn- join-room-runs!
+  "Wait for these exact admitted Runs to release their execution leases."
+  [room admitted remaining]
+  (if (empty? admitted)
+    true
+    (let [ended (promise)
+          key (Object.)]
+      (agent-run/watch-runs!
+       key (fn [_] (when-not (some #(contains? admitted (:run/id %))
+                                   (agent-run/active-runs (:id room)))
+                     (deliver ended true))))
+      (try (deref ended (remaining) false)
+           (finally (agent-run/unwatch-runs! key))))))
+
 (defn- join-room!
   "Wait until everything `room` ran is joined, or `deadline-ns` (System/
    nanoTime) passes. The world (or the fork's owner) is joined by the engine:
@@ -1373,30 +1387,30 @@
    joined, else what is still open."
   [room admitted-runs deadline-ns]
   (let [remaining #(max 0 (quot (- deadline-ns (System/nanoTime)) 1000000))
+        admitted (set admitted-runs)
         ;; Releasing the parent world cascades discard through every layer
         ;; fork, including unpublished children with unacknowledged cleanup.
         constructions #(filter :fork-construction? (preparation/open-leases room))
         _ (doseq [lease (constructions)]
             (try ((:join! lease) (remaining)) (catch Exception _ nil)))
-        blocked? (seq (constructions))
+        ;; Isolated Runs own settlement of their work forks. Let that finish
+        ;; before releasing the parent can start the layer's own discard.
+        isolated (when (world-owner? room)
+                   (into #{} (keep (fn [run]
+                                     (when (and (= :ctx (:run/isolation run))
+                                                (contains? admitted (:run/id run)))
+                                       (:run/id run))))
+                         (agent-run/active-runs (:id room))))
+        blocked? (or (seq (constructions))
+                     (not (join-room-runs! room isolated remaining)))
         _ (when-not blocked? (cancel-room-scope! room))
         scope-joined? (cond
                         blocked? false
                         (:scope room) (room-scope/close! (:scope room) (remaining))
                         (world-owner? room) (v2/await-complete (:ctx room) (remaining) false))]
     (when-not blocked? (preparation/join-room! room (remaining)))
-    ;; the admitted Runs end once their work joined (R9): wait on the Run
-    ;; lifecycle for the last of them, not a poll
-    (let [admitted (set admitted-runs)
-          ended (promise)
-          key (Object.)]
-      (when (seq admitted)
-        (agent-run/watch-runs!
-         key (fn [_] (when (empty? (set/intersection admitted (into #{} (map :run/id) (agent-run/active-runs (:id room)))))
-                       (deliver ended true))))
-        (try (deref ended (remaining) nil)
-             (finally (agent-run/unwatch-runs! key)))))
-    (not-empty (open-obligations room admitted-runs scope-joined?))))
+    (join-room-runs! room admitted remaining)
+    (not-empty (open-obligations room admitted scope-joined?))))
 
 (defn close-room!
   "Close `room`: everything it ran stops and is joined, then it leaves the

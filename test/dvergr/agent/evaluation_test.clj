@@ -391,6 +391,50 @@
 (deftest cancelled-admission-reports-failed-discard-with-world-still-recoverable
   (cancel-in-settlement-handoff :admission {:ok? false :error "test discard failure"}))
 
+(deftest parent-close-keeps-its-world-until-the-cancelled-run-discards
+  (let [room (test-room :evaluation-close-discard)
+        started (promise)
+        release-work (promise)
+        discard-entered (promise)
+        release-discard (promise)
+        discard d/discard-deferred
+        team (roster/make-agent (roster/make-roster) {:id :candidate :program {:kind :echo}})
+        protocol (evaluation/make-protocol
+                  {:id :test/hold-for-close
+                   :run (fn [{id :run/id}]
+                          (deliver started id)
+                          (deref release-work 30000 ::timeout))})
+        env (definition :test/close-discard
+              {:limits {:timeout-ms 60000}
+               :world {:isolation :ctx :settlement :discard
+                       :protocol (evaluation/protocol-ref protocol)}})]
+    (try
+      (with-redefs [d/discard-deferred
+                    (fn [& args]
+                      (when (= 1 (count args))
+                        (deliver discard-entered true)
+                        (when (= ::timeout (deref release-discard 25000 ::timeout))
+                          (throw (ex-info "Discard gate timed out" {}))))
+                      (apply discard args))]
+        (let [attempt (binding [v2/*world* (:ctx room)]
+                        (evaluation/evaluate room team :candidate env exact-evaluator {:protocol protocol}))
+              run-id (deref started 30000 ::timeout)
+              closing (future (d/close-room! room {:deadline-ms 3000}))]
+          (is (uuid? run-id))
+          (is (true? (deref discard-entered 10000 false)))
+          (is (= :stuck (:status (deref closing 12000 ::timeout))))
+          (is (false? (v2/complete? (:ctx room))))
+          (deliver release-discard true)
+          (is (nil? (d/close-room! room {:deadline-ms 10000})))
+          (is (true? (v2/await-joined attempt 10000 false)))
+          (let [row (run/run room run-id)]
+            (is (= [:cancelled :discarded] ((juxt :run/status :run/settlement-status) row)))
+            (is (nil? (registry/lookup (:run/world row)))))))
+      (finally
+        (deliver release-work true)
+        (deliver release-discard true)
+        (d/close-room! room {:deadline-ms 10000})))))
+
 (deftest cancellation-during-host-scoring-cannot-certify-or-release
   (let [room (test-room :evaluation-cancel-scoring)
         team (roster/make-agent (roster/make-roster)
