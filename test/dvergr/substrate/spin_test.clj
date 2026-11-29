@@ -11,6 +11,12 @@
     (catch clojure.lang.ExceptionInfo error
       (v2/cancelled? error))))
 
+(defn- await-park! [w reached-await]
+  (is (true? (deref reached-await 5000 false)))
+  ;; Run a subsequent turn so the body has suspended before the host acts.
+  (let [marker (binding [v2/*world* w] (v2/task :parked))]
+    (is (= :parked (v2/value marker 5000 ::stranded)))))
+
 (deftest a-task-cancelled-at-an-await-joins-without-resuming
   (let [w (runtime/world)
         pending (v2/deferred w)
@@ -24,7 +30,7 @@
                   (deliver exited :resumed)
                   (finally (deliver exited :unwound)))))]
     (try
-      (is (true? (deref parked 5000 false)))
+      (await-park! w parked)
       (v2/cancel-task! task)
       (is (cancelled? task))
       (is (true? (v2/await-joined task 5000 false)))
@@ -50,9 +56,9 @@
                    (finally (deliver exited :unwound)))))
         parent (binding [v2/*world* w] (v2/task (v2/await child)))]
     (try
-      (is (true? (deref first-await 5000 false)))
+      (await-park! w first-await)
       (v2/deliver! first-input :first)
-      (is (true? (deref second-await 5000 false)))
+      (await-park! w second-await)
       (v2/cancel-task! parent)
       (is (cancelled? parent))
       (is (true? (v2/await-joined parent 5000 false)))
