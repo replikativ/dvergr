@@ -177,7 +177,8 @@
         ;; 0.3.53 also keeps generated overlay provenance EDN-readable.
         ;; 0.3.52 delegates exact checkpoint allocation to Geschichte and
         ;; validates portable checkpoint origins before native allocation.
-        org.replikativ/yggdrasil   {:mvn/version "0.3.53"
+        org.replikativ/yggdrasil   {:git/url "https://github.com/replikativ/yggdrasil"
+                                    :git/sha "639f03f1d8cdcf69dd7c0e4a19587f1434f58ed5"
                                     :exclusions  [org.babashka/sci]}
 
         ;; Scriptum — CoW Lucene indices for fulltext search
