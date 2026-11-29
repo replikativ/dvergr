@@ -3,7 +3,7 @@
   (:require [dvergr.test-support :as support]
             [clojure.java.io :as io]
             [clojure.string :as str]
-            [clojure.test :refer [deftest is testing]]
+            [clojure.test :refer [deftest is testing use-fixtures]]
             [dvergr.agent.episode :as attempts]
             [dvergr.agent.evaluation :as evaluation]
             [dvergr.agent.experiment :as experiment]
@@ -13,10 +13,35 @@
             [dvergr.benchmarks.bfcl.harness :as harness]
             [dvergr.benchmarks.bfcl.provider :as provider]
             [dvergr.discourse :as d]
+            [dvergr.model.api.claude-code :as claude-code]
             [dvergr.model.chat :as model-chat]
+            [dvergr.model.providers :as model-providers]
+            [dvergr.model.registry :as model-registry]
             [dvergr.room.store.memory :as memory]
             [dvergr.runtime.ctx :as ctx]
             [org.replikativ.spindel.v2.core :as v2]))
+
+(def ^:private scripted-model
+  "The candidates' model. Its answers come from `model-chat/chat`
+   redefinitions, so it needs only a registered provider with a message
+   formatter, never a CLI, an API key or a subscription."
+  "bfcl-scripted-model")
+
+(defn- with-scripted-model
+  "Register `scripted-model` on its own provider key, formatted by the Claude
+   Code formatter (an instance, not its CLI), in registries isolated from the
+   host's. A `claude-code-*` model would instead require the host's `claude`
+   CLI: the experiment runner checks it is runnable and the provider registry
+   only holds that provider when it is installed."
+  [f]
+  (with-redefs-fn {#'model-registry/registry (atom @model-registry/registry)
+                   #'model-providers/providers (atom @model-providers/providers)}
+    (fn []
+      (model-registry/register-model! {:id scripted-model :provider :bfcl-scripted})
+      (model-providers/register! :bfcl-scripted (claude-code/create {}))
+      (f))))
+
+(use-fixtures :each with-scripted-model)
 
 (def ^:private checkout?
   (.exists (io/file bfcl/default-root (:path bfcl/upstream) "bfcl_eval" "data")))
@@ -41,7 +66,7 @@
           {:content "" :tool-calls (as-tool-calls a)})))))
 
 (defn- team []
-  (provider/candidate-roster [{:id :scripted :model "claude-code-sonnet"}]))
+  (provider/candidate-roster [{:id :scripted :model scripted-model}]))
 
 (defn- evaluate! [room tasks task-id answer]
   (let [caps (provider/capabilities tasks {:agent-generate (scripted answer)})
@@ -104,7 +129,7 @@
           calls (atom 0)
           opts {:dir dir
                 :categories ["simple_python" "irrelevance"] :sample 3
-                :candidates [{:id :scripted :model "claude-code-sonnet"}]
+                :candidates [{:id :scripted :model scripted-model}]
                 :host-context-note nil
                 ;; right on AST tasks, wrong on irrelevance (it always calls)
                 :agent-generate (scripted (fn [task request]
@@ -154,7 +179,7 @@
                 env (provider/environment-def task caps {:timeout-ms 60000})
                 team (provider/candidate-roster [{:id :dv :harness :dvergr :action-space action-space
                                                   :parallel-tool-calls true
-                                                  :model "claude-code-sonnet"}])
+                                                  :model scripted-model}])
                 room (d/make-room {:id (keyword "bfcl" (str "dv-" (name action-space)))
                                    :ctx (ctx/world) :store (memory/make)})
                 steps (atom 0)]
@@ -192,7 +217,7 @@
       (testing "an unknown guidance is refused, not defaulted"
         (is (thrown? clojure.lang.ExceptionInfo
                      (provider/candidate-roster [{:id :x :harness :dvergr :action-space :repl
-                                                  :repl-guidance :nope :model "claude-code-sonnet"}])))))))
+                                                  :repl-guidance :nope :model scripted-model}])))))))
 
 ;; -----------------------------------------------------------------------------
 ;; A provider outage is a fault, not the model's verdict
@@ -212,7 +237,7 @@
   (let [tasks {"irrelevance_outage" irrelevance-task}
         caps (provider/capabilities tasks {})
         env (provider/environment-def irrelevance-task caps {:timeout-ms 60000})
-        team (provider/candidate-roster [{:id :dv :harness :dvergr :model "claude-code-sonnet"}])
+        team (provider/candidate-roster [{:id :dv :harness :dvergr :model scripted-model}])
         calls (atom 0)
         room (d/make-room {:id :bfcl/dv-outage :ctx (ctx/world) :store (memory/make)})]
     (try
