@@ -265,21 +265,32 @@
             _ (future (try (let [s (.accept squatter)] (deliver seen s)) (catch Exception _ nil)))
             home (str (System/getProperty "java.io.tmpdir") "/dvergr-squat-" (random-uuid))
             _ (dvergr.principal/local-token home)       ; a home with a token, and no daemon
-            p (.start (doto (ProcessBuilder. ["bb" "bin/dvergr-mcp" "--no-start" "--port" (str (.getLocalPort squatter))])
+            p (.start (doto (ProcessBuilder. ["bb" "bin/dvergr-mcp" "--no-start" "--wait-s" "1"
+                                               "--port" (str (.getLocalPort squatter))])
                         (-> .environment (.put "DVERGR_HOME" home))))
             out (BufferedWriter. (OutputStreamWriter. (.getOutputStream p)))
             in (BufferedReader. (InputStreamReader. (.getInputStream p)))
             send! (fn [m] (.write out (j/write-value-as-string m)) (.write out "\n") (.flush out))
-            read! (fn [] (j/read-value (.readLine in) j/keyword-keys-object-mapper))]
+            reply! (fn [id]
+                     (let [reader (future
+                                    (loop []
+                                      (if-some [line (.readLine in)]
+                                        (let [m (j/read-value line j/keyword-keys-object-mapper)]
+                                          (if (= id (:id m)) m (recur)))
+                                        (throw (ex-info "Relay closed stdout before replying" {:id id})))))]
+                       (let [reply (deref reader 5000 ::timeout)]
+                         (when (= ::timeout reply)
+                           (throw (ex-info "Timed out waiting for relay reply" {:id id :timeout-ms 5000})))
+                         reply)))]
         (try
           (send! {:jsonrpc "2.0" :id 1 :method "initialize"
                   :params {:protocolVersion "2025-06-18" :capabilities {} :clientInfo {:name "t" :version "0"}}})
-          (read!)
+          (reply! 1)
           (send! {:jsonrpc "2.0" :id 2 :method "tools/call" :params {:name "room_list" :arguments {}}})
-          (let [r (loop [m (read!)] (if (= 2 (:id m)) m (recur (read!))))]
+          (let [r (reply! 2)]
             (is (re-find #"not reachable on .*\.sock" (str (get-in r [:result :content 0 :text]))) (pr-str r)))
           (is (= ::none (deref seen 1000 ::none)) "the port's holder never got a connection")
-          (finally (.destroy p)))))))
+          (finally (.destroyForcibly p) (.waitFor p)))))))
 
 (deftest the-relay-trusts-only-a-socket-in-a-private-directory
   ;; a socket in a directory others may enter (or own) could be anyone's:
