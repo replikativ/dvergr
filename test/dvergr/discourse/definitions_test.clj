@@ -8,16 +8,16 @@
 (deftest parse-frontmatter-basics
   (testing "frontmatter is parsed and the body is returned separately"
     (let [p (defs/parse-frontmatter
-             (str "---\n"
-                  "kind: agent\n"
-                  "name: scout\n"
-                  "provides: [:research, :triage]\n"
-                  "tools: [clojure_eval, web_fetch]\n"
-                  "autostart: true\n"
-                  "rooms: [boardroom, \"*\"]\n"
-                  "vetted: false\n"
-                  "---\n"
-                  "# Scout\n\nbody text here"))]
+              (str "---\n"
+                   "kind: agent\n"
+                   "name: scout\n"
+                   "provides: [:research, :triage]\n"
+                   "tools: [clojure_eval, web_fetch]\n"
+                   "autostart: true\n"
+                   "rooms: [boardroom, \"*\"]\n"
+                   "vetted: false\n"
+                   "---\n"
+                   "# Scout\n\nbody text here"))]
       (is (= :agent (:kind p)))
       (is (= "scout" (:name p)))
       (is (= [:research :triage] (:provides p)) "provides coerced to keywords")
@@ -65,10 +65,10 @@
 (deftest agent->config-maps-frontmatter
   (testing "an :agent definition maps to a daemon agent-config"
     (let [c (defs/agent->config
-             {:name "scout" :provider "fireworks" :model "m"
-              :tools ["clojure_eval"] :provides [:scouting]
-              :rooms ["boardroom"] :autostart true :vetted true
-              :description "d"})]
+              {:name "scout" :provider "fireworks" :model "m"
+               :tools ["clojure_eval"] :provides [:scouting]
+               :rooms ["boardroom"] :autostart true :vetted true
+               :description "d"})]
       (is (= :scout (:id c)))
       (is (= :fireworks (:provider c)))
       (is (= ["clojure_eval"] (:tools c)))
@@ -106,9 +106,9 @@
           _   (.delete dir)]
       (try
         (let [path (defs/author! "skills" (.getPath dir) "demo"
-                                 {:description "d" :provides [:demo]
-                                  :requires-tools ["clojure_eval"]}
-                                 "the body")
+                     {:description "d" :provides [:demo]
+                      :requires-tools ["clojure_eval"]}
+                     "the body")
               s1   (get (defs/load-kind "skills" (.getPath dir)) "demo")]
           (is (= false (:vetted s1)) "agent-authored defaults to vetted:false")
           (is (= [:demo] (:provides s1)))
@@ -129,7 +129,7 @@
         root {:fs (gfs/make-root repository) :root "/"}]
     (try
       (defs/author! "skills" root "nested/demo"
-                    {:description "virtual" :provides [:demo]} "the body")
+        {:description "virtual" :provides [:demo]} "the body")
       (let [definition (get (defs/load-kind "skills" root) "nested/demo")]
         (is (= :room (:scope definition)))
         (is (= false (:vetted definition)))
