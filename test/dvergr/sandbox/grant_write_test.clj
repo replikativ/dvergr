@@ -29,16 +29,14 @@
             [dvergr.tools :as tools]
             [dvergr.room.registry :as registry]
             [dvergr.rooms :as droom]
-            [dvergr.orchestration.daemon :as daemon]
             [dvergr.sandbox :as sandbox]
             [dvergr.substrate.paths :as paths]
             [dvergr.substrate.datahike :as substrate-datahike]
             [dvergr.system.db :as sdb]
             [dvergr.system.rooms :as srooms]
             [kontor.governance :as governance]
-            [org.replikativ.spindel.engine.context :as context]
-            [org.replikativ.spindel.engine.core :as rtc]
-            [org.replikativ.spindel.yggdrasil :as ygg]))
+            [dvergr.substrate.systems :as systems]
+            [org.replikativ.spindel.v2.core :as v2]))
 
 (def ^:private world (atom nil))
 
@@ -50,55 +48,58 @@
   (let [original-home (paths/home)
         home (str (io/file (System/getProperty "java.io.tmpdir")
                            (str "dvergr-grant-write-" (random-uuid))))
-        root (daemon/create-shared-context :with-git? false)]
+        provisioned (atom [])]
     (try
       (paths/set-home! home)
       (sdb/reset-conn!)
       (srooms/clear-room-ctxs!)
-      (let [provision #(binding [rtc/*execution-context* root]
-                         (srooms/provision-room! {:slug % :name %}))
+      (let [provision (fn [slug]
+                        (let [room (srooms/provision-room! {:slug slug :name slug})]
+                          (swap! provisioned conj room)
+                          room))
             a (provision "room-a")
             b (provision "room-b")
             c (provision "room-c")
-            ledger (binding [rtc/*execution-context* (:room-ctx c)]
-                     (srooms/create-room-db! (:room-id c) "c-ledger")
+            ledger (do
+                     (srooms/create-room-db! (:room-ctx c) (:room-id c) "c-ledger")
                      (some #(when (= "c-ledger" (get-in % [:system :system/name])) (:system %))
                            (sdb/systems-for-room (:room-id c))))
             ;; Start the actual Room and interpreter BEFORE adding grants or
             ;; adapters: attachment must work through this SAME live session.
-            live-room (binding [rtc/*execution-context* root]
-                        (droom/register-prepared-room! (:room-id a)))
-            _ (reset! world {:a a :b b :c c :ec (:room-ctx a) :root root :live-room live-room})
+            live-room (droom/register-prepared-room! (:room-id a))
+            _ (reset! world {:a a :b b :c c :ec (:room-ctx a) :live-room live-room})
             ec (:room-ctx a)
             sci-ctx (sandbox/fork-for-session ec)
             _ (swap! world assoc :sci-ctx sci-ctx)
-            _ (sandbox/setup-agent-namespaces! sci-ctx ec :room-id (:room-id a))]
+            _ (sandbox/setup-agent-namespaces! sci-ctx ec
+                                              :room-id (:room-id a)
+                                              :room-runtime-id (:id live-room)
+                                              :room-incarnation (:incarnation live-room))]
         ;; LIVE attachment is a metadata grant plus explicit additive native
         ;; activation. Hydration preserves already-provisioned contexts.
         (sdb/attach! (:room-id a) (:kb-id b) :read)
         (sdb/attach! (:room-id a) (:kb-id c) :read-write)
         (sdb/attach! (:room-id a) (:system/id ledger) :read)
-        (binding [rtc/*execution-context* root]
-          (srooms/ensure-granted-kb! (:room-id a) (:kb-id b))
-          (srooms/ensure-granted-kb! (:room-id a) (:kb-id c)))
-        (binding [rtc/*execution-context* (:room-ctx a)]
-          ;; The new API deliberately supports only KBs, not general mounts.
-          (#'srooms/register-system-into-current! ledger))
+        (srooms/ensure-granted-kb! (:room-id a) (:kb-id b))
+        (srooms/ensure-granted-kb! (:room-id a) (:kb-id c))
+        (#'srooms/register-system-into! ec ledger)
         (f))
       (finally
-        (when-let [room (:live-room @world)] (discourse/close-room! room))
         (srooms/set-grant-permits! nil)
         (srooms/set-trunk-write-policy! nil)
-        (when-let [{:keys [a b c]} @world]
-          (doseq [{:keys [room-ctx room-id]} [a b c]]
-            (binding [rtc/*execution-context* room-ctx]
-              (try (some-> (srooms/room-msgs-conn room-id) governance/ungovern!)
-                   (catch Throwable _)))))
-        (reset! world nil)
-        (srooms/release-room-stores!)
-        (sdb/reset-conn!)
-        (try (context/close-context! root) (catch Throwable _))
-        (paths/set-home! original-home)
+        (try
+          (doseq [{:keys [room-ctx room-id]} @provisioned]
+            (some-> (srooms/room-msgs-conn room-ctx room-id) governance/ungovern!))
+          (let [closed (discourse/close-registered-rooms!)]
+            (when (seq (:stuck closed))
+              (throw (ex-info "Grant fixture has unjoined Rooms" closed))))
+          (srooms/release-room-stores!)
+          (doseq [{:keys [room-ctx]} @provisioned]
+            (v2/release-world! room-ctx))
+          (finally
+            (reset! world nil)
+            (sdb/reset-conn!)
+            (paths/set-home! original-home)))
         (delete-tree! home)))))
 
 (use-fixtures :once with-rooms)
@@ -108,49 +109,48 @@
    `{:err message}`."
   [code]
   (let [{:keys [ec sci-ctx]} @world]
-    (binding [rtc/*execution-context* ec]
-      (let [r (sandbox/eval-code sci-ctx (str "(require '[datahike.api :as d] '[dvergr.room :as room]) "
-                                              code))]
-        (if (:success r) {:ok (:value r)} {:err (get-in r [:error :message])})))))
+    (let [r (sandbox/eval-code sci-ctx
+                               (str "(require '[datahike.api :as d] '[dvergr.room :as room]) " code)
+                               :execution-context ec :timeout-ms 15000)]
+      (if (:success r) {:ok (:value r)} {:err (get-in r [:error :message])}))))
 
 (defn- in-room [k f]
-  (binding [rtc/*execution-context* (get-in @world [k :room-ctx])] (f)))
+  (binding [v2/*world* (get-in @world [k :room-ctx])] (f)))
 
 (defn- titles
   "The `:entity/title`s in the KB of room `k`, read on the host."
   [k]
   (in-room k #(set (dh/q '[:find [?t ...] :where [_ :entity/title ?t]]
-                         @(srooms/room-kb-conn (get-in @world [k :room-id]))))))
+                         @(srooms/room-kb-conn (v2/current-world) (get-in @world [k :room-id]))))))
 
 (defn- message-contents []
   (in-room :a #(set (dh/q '[:find [?c ...] :where [_ :message/content ?c]]
-                          @(srooms/room-msgs-conn (get-in @world [:a :room-id]))))))
+                          @(srooms/room-msgs-conn (v2/current-world) (get-in @world [:a :room-id]))))))
 
 (defn- read-only? [r] (boolean (re-find #"read-only" (str (:err r)))))
 
 (deftest live-kb-activation-is-idempotent-and-never-replaces-context-or-adapters
-  (let [{:keys [a b ec root live-room]} @world
-        before (binding [rtc/*execution-context* ec] (ygg/registered-systems))]
-    (in-room :b #(dh/transact (srooms/room-kb-conn (:room-id b)) [{:entity/title "live-grant-note"}]))
+  (let [{:keys [a b ec live-room]} @world
+        before (systems/registered ec)]
+    (in-room :b #(dh/transact (srooms/room-kb-conn (v2/current-world) (:room-id b)) [{:entity/title "live-grant-note"}]))
     (is (= {:ok true}
            (ev "(contains? (set (d/q '[:find [?t ...] :where [_ :entity/title ?t]] @(room/db \"room-b-kb\"))) \"live-grant-note\")")))
     (with-redefs [substrate-datahike/connect (fn [& _] (throw (AssertionError. "Repeated attach acquired another lease")))]
       (is (= :already-attached
-             (:status (binding [rtc/*execution-context* root]
-                        (srooms/ensure-granted-kb! (:room-id a) (:kb-id b)))))))
+             (:status (srooms/ensure-granted-kb! (:room-id a) (:kb-id b))))))
     (is (identical? ec (srooms/room-ctx-for (:room-id a))))
     (is (identical? ec (:ctx live-room)))
-    (is (identical? live-room (binding [rtc/*execution-context* root] (registry/lookup (:id live-room)))))
+    (is (identical? live-room (registry/lookup (:id live-room))))
     (is (every? (fn [[id adapter]]
-                  (identical? adapter (binding [rtc/*execution-context* ec] (ygg/system id)))) before))
-    (is (thrown? clojure.lang.ExceptionInfo
-                 (binding [rtc/*execution-context* ec]
-                   (srooms/ensure-granted-kb! (:room-id a) (:kb-id b)))))
+                  (identical? adapter (systems/system ec id))) before))
+    (let [attempt (binding [v2/*world* ec]
+                    (v2/task (srooms/ensure-granted-kb! (:room-id a) (:kb-id b))))]
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"requires a host thread"
+                            (v2/value attempt 5000 ::timeout))))
     (try
       (sdb/detach! (:room-id a) (:kb-id b))
       (is (thrown? clojure.lang.ExceptionInfo
-                   (binding [rtc/*execution-context* root]
-                     (srooms/ensure-granted-kb! (:room-id a) (:kb-id b)))))
+                   (srooms/ensure-granted-kb! (:room-id a) (:kb-id b))))
       (finally (sdb/attach! (:room-id a) (:kb-id b) :read)))))
 
 (deftest a-kb-attached-read-refuses-every-write
@@ -180,7 +180,7 @@
     (testing "B's KB is unchanged"
       (is (= before (titles :b)))))
   (testing "and A still reads it"
-    (in-room :b #(dh/transact (srooms/room-kb-conn (get-in @world [:b :room-id]))
+    (in-room :b #(dh/transact (srooms/room-kb-conn (v2/current-world) (get-in @world [:b :room-id]))
                               [{:entity/title "b-note"}]))
     ;; B's KB is shared by the tests of this namespace: ask for this test's note
     (is (= {:ok true}
@@ -225,7 +225,7 @@
     (is (= {:ok true} (ev "(d/delete-database {:store {:id \"notes\"}})")) "and deletes its own")))
 
 (deftest a-data-db-attached-read-is-neither-written-nor-deleted
-  (let [c-ledger #(in-room :c (fn [] (srooms/room-db-conn (get-in @world [:c :room-id]) "c-ledger")))]
+  (let [c-ledger #(in-room :c (fn [] (srooms/room-db-conn (v2/current-world) (get-in @world [:c :room-id]) "c-ledger")))]
     (is (read-only? (ev "(d/transact (room/db \"c-ledger\") [{:db/ident :x/y :db/valueType :db.type/string :db/cardinality :db.cardinality/one}])")))
     (is (= {:ok false} (ev "(d/delete-database {:store {:id \"c-ledger\"}})")))
     (is (some? (c-ledger)) "C's data DB is still there")
@@ -239,7 +239,7 @@
         c-kb (sid "kb" (:kb-path c))
         a-kb (sid "kb" (:kb-path a))
         r (ev "(room/gc! {:dry-run? true})")]
-    (is (contains? (in-room :a #(set (keys (ygg/registered-systems)))) b-kb)
+    (is (contains? (in-room :a #(set (keys (systems/registered (v2/current-world))))) b-kb)
         "B's KB is registered in A's composite")
     (is (not (contains? (:ok r) b-kb)) (pr-str r))
     (is (= :started (get (:ok r) a-kb)) "A's own systems are collected")
@@ -249,7 +249,7 @@
       (is (contains? (:ok r) c-kb))
       (try
         (sdb/detach! (:room-id a) (:kb-id c))
-        (is (contains? (in-room :a #(set (keys (ygg/registered-systems)))) c-kb))
+        (is (contains? (in-room :a #(set (keys (systems/registered (v2/current-world))))) c-kb))
         (is (not (contains? (:ok (ev "(room/gc! {:dry-run? true})")) c-kb)))
         (is (read-only? (ev "(d/transact (room/db \"room-c-kb\") [{:entity/title \"c-detached\"}])")))
         (finally (sdb/attach! (:room-id a) (:kb-id c) :read-write))))))
@@ -307,22 +307,21 @@
   ;; downgraded, and A's sandbox merges the fork: the merge would land the
   ;; fork's write in C's KB (confirmed with the check stubbed out).
   (let [{:keys [a c]} @world
-        room (binding [rtc/*execution-context* (:root @world)]
-               (registry/lookup (droom/create-room! {:slug "merger" :title "merger" :parent-id false})))
+        room (registry/lookup (droom/create-room! {:slug "merger" :title "merger" :parent-id false}))
         room-uuid (:room/id (sdb/room-by-slug "merger"))
         sandbox-in (fn [ctx]
                      (let [sci-ctx (sandbox/fork-for-session ctx)]
                        (sandbox/setup-agent-namespaces! sci-ctx ctx :room-id room-uuid)
                        (fn [code]
-                         (binding [rtc/*execution-context* ctx]
+                         (binding [v2/*world* ctx]
                            (let [r (sandbox/eval-code sci-ctx (str "(require '[datahike.api :as d] '[dvergr.room :as room]) " code))]
                              (if (:success r) {:ok (:value r)} {:err (get-in r [:error :message])}))))))
-        fork-of (fn [] (binding [rtc/*execution-context* (:ctx room)]
+        fork-of (fn [] (binding [v2/*world* (:ctx room)]
                          (discourse/fork-room room {:isolation :ctx})))]
     (sdb/attach! room-uuid (:kb-id c) :read-write)
-    (binding [rtc/*execution-context* (:ctx room)]
-      (#'srooms/register-system-into-current! {:system/type :kb :system/scope (:kb-path c)}))
-    (in-room :c #(dh/transact (srooms/room-kb-conn (get-in @world [:c :room-id]))
+    (binding [v2/*world* (:ctx room)]
+      (#'srooms/register-system-into! (:ctx room) {:system/type :kb :system/scope (:kb-path c)}))
+    (in-room :c #(dh/transact (srooms/room-kb-conn (v2/current-world) (get-in @world [:c :room-id]))
                               [{:entity/title "c-victim"}]))
     (try
       (let [in-room (sandbox-in (:ctx room))
@@ -346,8 +345,7 @@
         (testing "naming another parent, one whose grants permit the write, does not help"
           ;; the substrate merge lands in the fork's own parent, whatever room
           ;; the call names
-          (let [other (binding [rtc/*execution-context* (:root @world)]
-                        (registry/lookup (droom/create-room! {:slug "other-parent" :title "other" :parent-id false})))
+          (let [other (registry/lookup (droom/create-room! {:slug "other-parent" :title "other" :parent-id false}))
                 other-uuid (:room/id (sdb/room-by-slug "other-parent"))]
             (try
               (sdb/attach! other-uuid (:kb-id c) :read-write)
@@ -363,7 +361,7 @@
                 (is (not (contains? (titles :c) "c-via-other")) "C's KB is unchanged")
                 (in-room (str "(room/discard! " (pr-str (:slug fork)) ")")))
               (finally
-                (binding [rtc/*execution-context* (:ctx other)]
+                (binding [v2/*world* (:ctx other)]
                   (try (governance/ungovern! (:conn (:store other))) (catch Throwable _))
                   (discourse/close-room! other))))))
         (testing "a fork that writes only what the room may write merges"
@@ -376,7 +374,7 @@
         (testing "and so does a fork of a fork, into it: the durable room's grants govern"
           (let [fork (fork-of)
                 in-fork (sandbox-in (:ctx fork))
-                nested (binding [rtc/*execution-context* (:ctx fork)]
+                nested (binding [v2/*world* (:ctx fork)]
                          (discourse/fork-room fork {:isolation :ctx}))
                 in-nested (sandbox-in (:ctx nested))]
             (is (= {:ok 2} (in-nested "(count (:tx-data (d/transact room/*kb* [{:entity/title \"own-from-nested\"}])))")))
@@ -386,7 +384,7 @@
                    (in-fork "(contains? (set (d/q '[:find [?t ...] :where [_ :entity/title ?t]] @room/*kb*)) \"own-from-nested\")")))
             (in-room (str "(room/discard! " (pr-str (:slug fork)) ")")))))
       (finally
-        (binding [rtc/*execution-context* (:ctx room)]
+        (binding [v2/*world* (:ctx room)]
           (try (governance/ungovern! (:conn (:store room))) (catch Throwable _))
           (discourse/close-room! room))))))
 
@@ -436,15 +434,15 @@
       (testing "another attached system is unaffected"
         (is (:ok (ev "(d/transact (room/db \"room-c-kb\") [{:entity/title \"unrestricted-attached\"}])")))
         (is (contains? (titles :c) "unrestricted-attached"))
-        (binding [rtc/*execution-context* ec]
+        (binding [v2/*world* ec]
           (is (= :success
                  (:type ((:execute (get @tools/registry "knowledge_add"))
                          {:title "unrestricted-tool"}
-                         {:kb-conn (srooms/room-kb-conn (:room-id a) "room-c-kb")
+                         {:kb-conn (srooms/room-kb-conn (v2/current-world) (:room-id a) "room-c-kb")
                           :room-id (:room-id a) :execution-ctx ec})))))
         (is (contains? (titles :c) "unrestricted-tool")))
       (testing "the system predicate includes the trunk policy"
-        (binding [rtc/*execution-context* ec]
+        (binding [v2/*world* ec]
           (is (false? ((srooms/system-write-check (:room-id a))
                        (str "room-kb-" (.getName (io/file (:kb-path a)))))))))
       (finally (srooms/set-trunk-write-policy! nil)))
@@ -458,19 +456,18 @@
         (finally (srooms/set-trunk-write-policy! nil))))))
 
 (deftest fork-only-world-writes-and-merges
-  (let [room (binding [rtc/*execution-context* (:root @world)]
-               (registry/lookup (droom/create-room! {:slug "fork-policy" :title "policy" :parent-id false})))
+  (let [room (registry/lookup (droom/create-room! {:slug "fork-policy" :title "policy" :parent-id false}))
         rid (:room/id (sdb/room-by-slug "fork-policy"))
         evaluate (fn [ctx code]
                    (let [sci-ctx (sandbox/fork-for-session ctx)]
                      (sandbox/setup-agent-namespaces! sci-ctx ctx :room-id rid)
-                     (binding [rtc/*execution-context* ctx]
+                     (binding [v2/*world* ctx]
                        (sandbox/eval-code sci-ctx (str "(require '[datahike.api :as d] '[dvergr.room :as room]) " code)))))]
     (try
       (srooms/set-trunk-write-policy! (fn [room-id _] (when (= rid room-id) :fork-only)))
       (is (false? (:success (evaluate (:ctx room) "(d/transact room/*kb* [{:entity/title \"refused\"}])"))))
       (testing "a fork sharing the trunk context does not unlock its handles"
-        (let [fork (binding [rtc/*execution-context* (:ctx room)]
+        (let [fork (binding [v2/*world* (:ctx room)]
                      (discourse/fork-room room {:isolation :none}))]
           (try
             (is (re-find #"this room's workflow writes through forks"
@@ -485,11 +482,11 @@
                               #"this room's workflow writes through forks"
                               (files/write! room {"policy.txt" {:text "refused"}}
                                             {:boundary (constantly nil)})))
-        (binding [rtc/*execution-context* (:ctx room)]
+        (binding [v2/*world* (:ctx room)]
           (is (= :error
                  (:type ((:execute (get @tools/registry "knowledge_add"))
                          {:title "tool-refused"}
-                         {:room room :kb-conn (srooms/room-kb-conn rid)})))))
+                         {:room room :kb-conn (srooms/room-kb-conn (v2/current-world) rid)})))))
         (doseq [effect [{:effect :fs/write :resource {:path "/policy.txt"}}
                         {:effect :git/commit :resource {:message "refused"}}
                         {:effect :db/transact :resource {:datoms 1}}
@@ -504,7 +501,7 @@
             (is (false? @ran))))
         (is (re-find #"this room's workflow writes through forks"
                      (get-in (evaluate (:ctx room) "(spit \"/policy.txt\" \"refused\")") [:error :message]))))
-      (let [fork (binding [rtc/*execution-context* (:ctx room)]
+      (let [fork (binding [v2/*world* (:ctx room)]
                    (discourse/fork-room room {:isolation :ctx}))]
         (is (string? (:commit (files/write! fork {"policy.txt" {:text "accepted"}} {}))))
         (is (true? (effects/perform! (tools/effect-boundary {:room fork})
@@ -512,27 +509,26 @@
                                      (constantly true))))
         (is (:success (evaluate (:ctx fork) "(d/transact room/*kb* [{:entity/title \"fork-accepted\"}])")))
         (is (= true (:value (evaluate (:ctx fork) "(:writable? (first (filter #(= \"fork-policy-kb\" (:name %)) (room/databases))))"))))
-        (binding [rtc/*execution-context* (:ctx room)]
+        (binding [v2/*world* (:ctx room)]
           (is (:ok? (forks/merge! fork :expect-state (forks/state-token fork))))))
       (is (= "accepted" (:text (files/read-file room "policy.txt" {}))))
-      (binding [rtc/*execution-context* (:ctx room)]
+      (binding [v2/*world* (:ctx room)]
         (is (= #{"fork-accepted"}
-               (set (dh/q '[:find [?t ...] :where [_ :entity/title ?t]] @(srooms/room-kb-conn rid))))))
+               (set (dh/q '[:find [?t ...] :where [_ :entity/title ?t]] @(srooms/room-kb-conn (v2/current-world) rid))))))
       (finally
         (srooms/set-trunk-write-policy! nil)
-        (binding [rtc/*execution-context* (:ctx room)]
+        (binding [v2/*world* (:ctx room)]
           (try (governance/ungovern! (:conn (:store room))) (catch Throwable _)))
         (discourse/close-room! room)))))
 
 (defn- with-policy-room [slug f]
-  (let [room (binding [rtc/*execution-context* (:root @world)]
-               (registry/lookup (droom/create-room! {:slug slug :title slug :parent-id false})))
+  (let [room (registry/lookup (droom/create-room! {:slug slug :title slug :parent-id false}))
         rid (:room/id (sdb/room-by-slug slug))]
     (try
-      (binding [rtc/*execution-context* (:ctx room)] (f room rid))
+      (binding [v2/*world* (:ctx room)] (f room rid))
       (finally
         (srooms/set-trunk-write-policy! nil)
-        (binding [rtc/*execution-context* (:ctx room)]
+        (binding [v2/*world* (:ctx room)]
           (try (governance/ungovern! (:conn (:store room))) (catch Throwable _)))
         (discourse/close-room! room)))))
 
@@ -542,7 +538,7 @@
     (fn [room rid]
       (let [working (turn/new-working-ctx {:execution-ctx (:ctx room) :room-id rid})
             sci (chat/sci-context-in working (:ctx room))
-            conn (:conn (gs/current-workspace))
+            conn (:conn (gs/current-workspace (:ctx room)))
             before (grepo/head-commit conn)]
         (try
           (srooms/set-trunk-write-policy! (fn [r _] (when (= r rid) :fork-only)))
@@ -562,7 +558,7 @@
   (with-policy-room
     "policy-upload"
     (fn [room rid]
-      (let [conn (drive/ensure-room-drive! rid)
+      (let [conn (drive/ensure-room-drive! (:ctx room) rid)
             upload {:file-name "policy.txt" :bytes (.getBytes "upload") :mime "text/plain"}
             sid (:system/id (some #(when (= "drive" (get-in % [:system :system/name])) (:system %))
                                   (sdb/systems-for-room rid)))
@@ -587,7 +583,7 @@
   (with-policy-room
     "policy-export"
     (fn [room rid]
-      (let [workspace (gs/current-workspace)
+      (let [workspace (gs/current-workspace (:ctx room))
             conn (:conn workspace)]
         (is (zero? (:exit (gs/execute-git workspace ["tag" room-repo/import-tag]))))
         (mfs/write-string! (gs/filesystem workspace) "/export-policy.txt" "pending" false)
@@ -607,19 +603,18 @@
     (fn [room rid]
       (let [other (:b @world)
             other-id (:repo-id other)
-            workspace-fn gs/current-workspace
-            workspace (gs/current-workspace)
+            own-system (srooms/repo-system-name (:path (first (srooms/room-repos rid))))
             other-system (:system (some #(when (= other-id (get-in % [:system :system/id])) %)
                                         (sdb/systems-for-room (:room-id other))))]
         (sdb/attach! rid other-id :read-write)
-        (#'srooms/register-system-into-current! other-system)
-      ;; Select A explicitly: both repos are attached to the same world.
-        (with-redefs [gs/current-workspace (constantly workspace)]
+        (#'srooms/register-system-into! (:ctx room) other-system)
+        (gs/select-workspace! (:ctx room) own-system)
+        (let [workspace (gs/current-workspace (:ctx room))]
           (let [sci (sandbox/fork-for-session (:ctx room))]
             (sandbox/setup-agent-namespaces! sci (:ctx room) :room-id rid)
             (srooms/set-trunk-write-policy! (fn [r s] (when (and (= rid r) (= other-id s)) :fork-only)))
             (is (string? (:commit (files/write! room {"repo-a.txt" {:text "allowed"}} {}))))
-            (binding [rtc/*execution-context* (:root @world)]
+            (binding [v2/*world* nil]
               (is (string? (:commit (files/write! room {"repo-a-host.txt" {:text "allowed"}}
                                                   {:boundary (tools/effect-boundary {:room room})})))))
             (doseq [code ["(spit \"/repo-a-sci.txt\" \"allowed\")"
@@ -634,10 +629,8 @@
                                [:value :vetted])))
             (is (false? (get-in (sandbox/eval-code sci "(get (dvergr.skills/all) \"repo-a-lifted\")")
                                 [:value :vetted])))
-            (let [other-workspace (with-redefs [gs/current-system
-                                                (constantly (ygg/system (#'srooms/repo-system-name (:repo-path other))))]
-                                    (workspace-fn))]
-              (with-redefs [gs/current-workspace (constantly other-workspace)]
+            (gs/select-workspace! (:ctx room) (srooms/repo-system-name (:repo-path other)))
+            (try
                 (let [other-sci (sandbox/fork-for-session (:ctx room))]
                   (sandbox/setup-agent-namespaces! other-sci (:ctx room) :room-id rid)
                   (is (thrown-with-msg? clojure.lang.ExceptionInfo #"this room's workflow writes through forks"
@@ -649,8 +642,9 @@
                                 "(require '[git :as git]) (git/add \".\")"
                                 "(git/commit \"refused\")"]]
                     (is (re-find #"this room's workflow writes through forks"
-                                 (get-in (sandbox/eval-code other-sci code) [:error :message])))))))
-            (let [own-id (srooms/connection-system-id (:conn workspace))]
+                                 (get-in (sandbox/eval-code other-sci code) [:error :message])))))
+              (finally (gs/select-workspace! (:ctx room) own-system)))
+            (let [own-id (srooms/connection-system-id (:ctx room) (:conn workspace))]
               (is (some? own-id))
               (srooms/set-trunk-write-policy! (fn [r s] (when (and (= rid r) (= own-id s)) :fork-only))))
             (is (thrown-with-msg? clojure.lang.ExceptionInfo #"this room's workflow writes through forks"
