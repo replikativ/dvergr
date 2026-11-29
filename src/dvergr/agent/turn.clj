@@ -12,7 +12,7 @@
    - `cancel?-fn` — the SSE-abort predicate threaded into `run-agent-turn!`"
   (:require [clojure.string :as str]
             [dvergr.activity :as activity]
-            [org.replikativ.spindel.engine.core :as rtc]
+            [org.replikativ.spindel.v2.core :as v2]
             [dvergr.discourse :as d]
             [dvergr.chat.context :as chat-ctx]
             [dvergr.effects :as effects]
@@ -37,7 +37,7 @@
 ;; Establishment contract: the sandbox's dh/calendar/entity namespaces project
 ;; from the global system-db (dvergr.system.db), and its `room` namespace resolves
 ;; each room's own stores fork-aware off the registry (RF5 S4 — there is no shared
-;; chat-db). Callers pass the room/agent execution-ctx; setup binds it.
+;; chat-db). Callers pass the room/agent world explicitly.
 ;; ----------------------------------------------------------------------------
 (defn rebind-working-ctx!
   "Refresh the world binding and namespace surface in a working context.
@@ -71,7 +71,7 @@
                                   [:effects :handlers])
                           effects))
        fork-projection? (assoc :ephemeral-databases {})))
-    (binding [rtc/*execution-context* execution-ctx]
+    (binding [v2/*world* execution-ctx]
       (when-let [sci (chat-ctx/sci-context-in cctx execution-ctx)]
         (sandbox/setup-agent-namespaces! sci execution-ctx
                                          :room-conn db-conn :kb-conn kb-conn :room-id room-id
@@ -105,60 +105,59 @@
   [{:keys [execution-ctx chat-id title budget-dollars db-conn trace-conn kb-conn room-id
            room-runtime-id room-incarnation capability-id agent-program-ceiling
            durable? allowed-domains agent-id effects sandbox-extensions own-cleanup!]}]
-  (binding [rtc/*execution-context* execution-ctx]
-    (let [extension-plan (extensions/snapshot sandbox-extensions)
-          capability-id (or capability-id (random-uuid))
-          cctx (assoc (cond-> (chat-ctx/create-chat-context
-                               (cond-> {:budget-dollars (or budget-dollars 1.0)
-                                        :execution-context execution-ctx
-                                        :db-conn        (or trace-conn db-conn)
-                                        :with-sci?      true
-                                        :title          (or title "agent")}
-                                 chat-id (assoc :chat-id chat-id)))
-                        (some? durable?) (assoc :durable? durable?)
-                 ;; the ctx knows its room: embedder hooks (e.g. the bash
-                 ;; mount provider) resolve room-scoped resources from it
-                        room-id (assoc :room-id room-id)
-                        agent-id (assoc :agent-id agent-id))
-                      :capability-id capability-id
-                      ;; the AgentDef's sandbox extensions, installed on every rebind
-                      :sandbox-extensions (set sandbox-extensions)
-                      ;; every effect the sandbox performs, newest last
-                      :receipts (effects/make-sink))
-          cctx (chat-ctx/reset-extension-owners cctx execution-ctx extension-plan)
-          cleanup-transferred? (atom false)]
-      ;; create-chat-context forks a sci-ctx but does NOT inject the ctx-bound
-      ;; namespaces — do it here so clojure_eval has the room/kb/intake nses
-      ;; everywhere. `db-conn` is the room's OWN messages store (= `*room*`);
-      ;; `kb-conn` its OWN knowledge base (= `*kb*`) — both fork-aware, never sdb.
-      (try
-        ;; An owned setup worker must retain even a partially bound interpreter
-        ;; until its physical exit acknowledgement. Ordinary synchronous callers
-        ;; keep the lexical cleanup behavior below.
-        (when own-cleanup!
-          (when-not (true? (own-cleanup! cctx))
-            (throw (ex-info "Preparation cleanup ownership was not acknowledged"
-                            {:type ::cleanup-transfer-refused})))
-          (reset! cleanup-transferred? true))
-        (rebind-working-ctx! cctx {:execution-ctx execution-ctx
-                                   :db-conn db-conn :kb-conn kb-conn
-                                   :room-id room-id :room-runtime-id room-runtime-id
-                                   :room-incarnation room-incarnation
-                                   :capability-id capability-id
-                                   :agent-program-ceiling agent-program-ceiling
-                                   :allowed-domains allowed-domains
-                                   :agent-id agent-id
-                                   :effects effects})
-        cctx
-        (catch Throwable error
-          ;; Namespace/resource installation is part of construction. A caller
-          ;; must never receive—or lose track of—a half-bound interpreter.
-          (when-not @cleanup-transferred?
-            (try
-              (chat-ctx/release-sci-in! cctx execution-ctx)
-              (catch Throwable cleanup-error
-                (.addSuppressed error cleanup-error))))
-          (throw error))))))
+  (let [extension-plan (extensions/snapshot sandbox-extensions)
+        capability-id (or capability-id (random-uuid))
+        cctx (assoc (cond-> (chat-ctx/create-chat-context
+                             (cond-> {:budget-dollars (or budget-dollars 1.0)
+                                      :execution-context execution-ctx
+                                      :db-conn        (or trace-conn db-conn)
+                                      :with-sci?      true
+                                      :title          (or title "agent")}
+                               chat-id (assoc :chat-id chat-id)))
+                      (some? durable?) (assoc :durable? durable?)
+               ;; the ctx knows its room: embedder hooks (e.g. the bash
+               ;; mount provider) resolve room-scoped resources from it
+                      room-id (assoc :room-id room-id)
+                      agent-id (assoc :agent-id agent-id))
+                    :capability-id capability-id
+                    ;; the AgentDef's sandbox extensions, installed on every rebind
+                    :sandbox-extensions (set sandbox-extensions)
+                    ;; every effect the sandbox performs, newest last
+                    :receipts (effects/make-sink))
+        cctx (chat-ctx/reset-extension-owners cctx execution-ctx extension-plan)
+        cleanup-transferred? (atom false)]
+    ;; create-chat-context forks a sci-ctx but does NOT inject the ctx-bound
+    ;; namespaces — do it here so clojure_eval has the room/kb/intake nses
+    ;; everywhere. `db-conn` is the room's OWN messages store (= `*room*`);
+    ;; `kb-conn` its OWN knowledge base (= `*kb*`) — both fork-aware, never sdb.
+    (try
+      ;; An owned setup worker must retain even a partially bound interpreter
+      ;; until its physical exit acknowledgement. Ordinary synchronous callers
+      ;; keep the lexical cleanup behavior below.
+      (when own-cleanup!
+        (when-not (true? (own-cleanup! cctx))
+          (throw (ex-info "Preparation cleanup ownership was not acknowledged"
+                          {:type ::cleanup-transfer-refused})))
+        (reset! cleanup-transferred? true))
+      (rebind-working-ctx! cctx {:execution-ctx execution-ctx
+                                 :db-conn db-conn :kb-conn kb-conn
+                                 :room-id room-id :room-runtime-id room-runtime-id
+                                 :room-incarnation room-incarnation
+                                 :capability-id capability-id
+                                 :agent-program-ceiling agent-program-ceiling
+                                 :allowed-domains allowed-domains
+                                 :agent-id agent-id
+                                 :effects effects})
+      cctx
+      (catch Throwable error
+        ;; Namespace/resource installation is part of construction. A caller
+        ;; must never receive—or lose track of—a half-bound interpreter.
+        (when-not @cleanup-transferred?
+          (try
+            (chat-ctx/release-sci-in! cctx execution-ctx)
+            (catch Throwable cleanup-error
+              (.addSuppressed error cleanup-error))))
+        (throw error)))))
 
 ;; Reserved `:to` id for agent tool-activity messages posted into a room.
 ;; Nothing subscribes to it, so no participant (agent or egress) receives these
@@ -242,7 +241,7 @@
   ([chat-ctx execution-ctx run-cancelled?]
    (fn []
      (or (boolean (and run-cancelled? (run-cancelled?)))
-         (binding [rtc/*execution-context* execution-ctx]
+         (binding [v2/*world* execution-ctx]
            (= :cancelled (chat-ctx/get-status chat-ctx)))))))
 
 ;; ----------------------------------------------------------------------------
@@ -294,20 +293,19 @@
          ;; which is another context when the Run records into a control room.
          n @posted]
      (when (> (count tool-msgs) n)
-       (binding [rtc/*execution-context* (:ctx room)]
-         (doseq [m (subvec tool-msgs n)]
-           (let [uses    (vec (or (:message/tool-uses m) (:tool-uses m)))
-                 names   (keep #(or (:tool-use/name %) (:name %)) uses)
-                 summary (str "🔧 " (str/join ", " names))
-                 reason  (or (:message/reasoning m) (:reasoning m))
-                 source-id (or (:message/id m) (:id m))]
-             (d/post! room (activity-message
-                            agent-id summary run-id trigger
-                            (cond-> {:role :tool
-                                     :tool-uses uses
-                                     :activities (activity/tool-activities
-                                                  run-id source-id uses outcomes)}
-                              (seq reason) (assoc :reasoning reason)))))))
+       (doseq [m (subvec tool-msgs n)]
+         (let [uses    (vec (or (:message/tool-uses m) (:tool-uses m)))
+               names   (keep #(or (:tool-use/name %) (:name %)) uses)
+               summary (str "🔧 " (str/join ", " names))
+               reason  (or (:message/reasoning m) (:reasoning m))
+               source-id (or (:message/id m) (:id m))]
+           (d/post! room (activity-message
+                          agent-id summary run-id trigger
+                          (cond-> {:role :tool
+                                   :tool-uses uses
+                                   :activities (activity/tool-activities
+                                                run-id source-id uses outcomes)}
+                            (seq reason) (assoc :reasoning reason))))))
        (reset! posted (count tool-msgs)))
      nil)))
 
@@ -326,17 +324,16 @@
    (post-budget-warning! room agent-id used-dollars total-dollars nil nil))
   ([room agent-id used-dollars total-dollars run-id trigger]
    (when room
-     (binding [rtc/*execution-context* (:ctx room)]
-       (d/post! room
-                (activity-message
-                 agent-id
-                 (format "⚠️ budget exhausted — $%.2f of $%.2f used. I have stopped and am spending nothing. Raise the room budget and message me to continue."
-                         (double used-dollars) (double total-dollars))
-                 run-id trigger
-                 {:role :tool
-                  :activities [(activity/lifecycle-activity
-                                run-id :budget :exhaust :blocked
-                                "Run budget exhausted")]}))))
+     (d/post! room
+              (activity-message
+               agent-id
+               (format "⚠️ budget exhausted — $%.2f of $%.2f used. I have stopped and am spending nothing. Raise the room budget and message me to continue."
+                       (double used-dollars) (double total-dollars))
+               run-id trigger
+               {:role :tool
+                :activities [(activity/lifecycle-activity
+                              run-id :budget :exhaust :blocked
+                              "Run budget exhausted")]})))
    nil))
 
 (defn post-turn-error!
@@ -350,12 +347,11 @@
    (post-turn-error! room agent-id err nil nil))
   ([room agent-id err run-id trigger]
    (when room
-     (binding [rtc/*execution-context* (:ctx room)]
-       (let [detail (or (some-> err ex-message) (some-> err str) "LLM error")]
-         (d/post! room
-                  (activity-message
-                   agent-id (str "⚠️ turn failed — " detail) run-id trigger
-                   {:role :tool
-                    :activities [(activity/lifecycle-activity
-                                  run-id :run :fail :failed detail)]})))))
+     (let [detail (or (some-> err ex-message) (some-> err str) "LLM error")]
+       (d/post! room
+                (activity-message
+                 agent-id (str "⚠️ turn failed — " detail) run-id trigger
+                 {:role :tool
+                  :activities [(activity/lifecycle-activity
+                                run-id :run :fail :failed detail)]}))))
    nil))

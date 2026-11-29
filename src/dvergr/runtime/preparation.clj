@@ -2,7 +2,6 @@
   "Process-local, physically joined participant and HOST operation leases.
    These are runtime resources, never copied into a child Room's metadata."
   (:require [dvergr.room.registry :as registry]
-            [org.replikativ.spindel.engine.core :as ec]
             [org.replikativ.spindel.v2.core :as v2]))
 
 (def leases-key ::leases)
