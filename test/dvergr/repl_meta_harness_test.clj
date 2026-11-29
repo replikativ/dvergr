@@ -45,7 +45,7 @@
   ([daemon]
    (run-against-daemon! daemon {}))
   ([_daemon {:keys [parent-slug child-slug title]
-            :or {parent-slug "boardroom"}}]
+             :or {parent-slug "boardroom"}}]
    (let [child-slug   (or child-slug (str "repl-contract-" (random-uuid)))
          title        (or title (str "REPL contract " child-slug))
          parent       (require-room! parent-slug)

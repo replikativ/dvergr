@@ -43,7 +43,7 @@
             (is (= :failed (:run/status stored)))
             (is (= run/orphaned-reason (:run/reason stored)))
             (is (= :error (:tool-call/status (dh/pull @(srooms/msgs-conn-for-slug (:ctx room) "orphans")
-                                                     [:tool-call/status] [:tool-call/id call-id])))
+                                                      [:tool-call/status] [:tool-call/id call-id])))
                 "a tool call the stopped daemon was running is closed too"))
           (finally (daemon/stop! d2))))
       (finally

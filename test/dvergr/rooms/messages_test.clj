@@ -16,8 +16,8 @@
 (defn- await-view [signal pred]
   (let [result (promise)
         unobserve (v2/observe! signal (fn [value error?]
-                                       (when (or error? (pred value))
-                                         (deliver result value))))]
+                                        (when (or error? (pred value))
+                                          (deliver result value))))]
     (try
       (let [view (deref result 5000 ::timeout)]
         (when (= ::timeout view)

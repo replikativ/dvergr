@@ -173,7 +173,7 @@
             latest message; tool activity keeps it running"
     (let [room (d/room :dm-st (runtime/world))
           hh   (room-harness :dm-st {:status :running
-                                       :spinner (spinner/spinner-state :dots)})
+                                     :spinner (spinner/spinner-state :dots)})
           stop-mirror! (start-mirror! hh)]
       (try
         (is (= :running ((:get hh) :status)))

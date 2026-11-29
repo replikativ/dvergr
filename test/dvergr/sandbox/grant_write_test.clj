@@ -72,9 +72,9 @@
             sci-ctx (sandbox/fork-for-session ec)
             _ (swap! world assoc :sci-ctx sci-ctx)
             _ (sandbox/setup-agent-namespaces! sci-ctx ec
-                                              :room-id (:room-id a)
-                                              :room-runtime-id (:id live-room)
-                                              :room-incarnation (:incarnation live-room))]
+                                               :room-id (:room-id a)
+                                               :room-runtime-id (:id live-room)
+                                               :room-incarnation (:incarnation live-room))]
         ;; LIVE attachment is a metadata grant plus explicit additive native
         ;; activation. Hydration preserves already-provisioned contexts.
         (sdb/attach! (:room-id a) (:kb-id b) :read)
@@ -631,18 +631,18 @@
                                 [:value :vetted])))
             (gs/select-workspace! (:ctx room) (srooms/repo-system-name (:repo-path other)))
             (try
-                (let [other-sci (sandbox/fork-for-session (:ctx room))]
-                  (sandbox/setup-agent-namespaces! other-sci (:ctx room) :room-id rid)
-                  (is (thrown-with-msg? clojure.lang.ExceptionInfo #"this room's workflow writes through forks"
-                                        (files/write! room {"repo-b.txt" {:text "refused"}} {})))
-                  (doseq [code ["(spit \"/repo-b.txt\" \"refused\")"
-                                "(dvergr.skills/author! \"repo-a-skill\" {:description \"d\"} \"body\")"
-                                "(dvergr.skills/lift! \"repo-a-lifted\" \"source\" \"body\")"
-                                "(dvergr.skills/promote! \"repo-a-skill\" \"reviewer\" \"2026-10-16\")"
-                                "(require '[git :as git]) (git/add \".\")"
-                                "(git/commit \"refused\")"]]
-                    (is (re-find #"this room's workflow writes through forks"
-                                 (get-in (sandbox/eval-code other-sci code) [:error :message])))))
+              (let [other-sci (sandbox/fork-for-session (:ctx room))]
+                (sandbox/setup-agent-namespaces! other-sci (:ctx room) :room-id rid)
+                (is (thrown-with-msg? clojure.lang.ExceptionInfo #"this room's workflow writes through forks"
+                                      (files/write! room {"repo-b.txt" {:text "refused"}} {})))
+                (doseq [code ["(spit \"/repo-b.txt\" \"refused\")"
+                              "(dvergr.skills/author! \"repo-a-skill\" {:description \"d\"} \"body\")"
+                              "(dvergr.skills/lift! \"repo-a-lifted\" \"source\" \"body\")"
+                              "(dvergr.skills/promote! \"repo-a-skill\" \"reviewer\" \"2026-10-16\")"
+                              "(require '[git :as git]) (git/add \".\")"
+                              "(git/commit \"refused\")"]]
+                  (is (re-find #"this room's workflow writes through forks"
+                               (get-in (sandbox/eval-code other-sci code) [:error :message])))))
               (finally (gs/select-workspace! (:ctx room) own-system)))
             (let [own-id (srooms/connection-system-id (:ctx room) (:conn workspace))]
               (is (some? own-id))
