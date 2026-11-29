@@ -515,22 +515,25 @@
                 _ (host/blocking (run/register-cancel-hook! run-id ::model-call (:cancel! h)))
                 reply (v2/await (:done h))]
             (host/blocking
-             (cond
-               (gen/error-result? reply)
-               (do (d/release-obligation! p obligation)
-                   (run/finish-durably! run-id :failed {:reason :provider-error})
-                   (fault! episode :agent-model (::gen/error reply))
-                   nil)
+             (let [open? (not (ended? episode))]
+               (cond
+                 ;; A bound ends the episode before it cancels the generation.
+                 ;; Its cancellation result belongs to teardown.
+                 (and open? (gen/error-result? reply))
+                 (do (d/release-obligation! p obligation)
+                     (run/finish-durably! run-id :failed {:reason :provider-error})
+                     (fault! episode :agent-model (::gen/error reply))
+                     nil)
 
-               (and (string? reply) (not (str/blank? reply)))
-               (d/carry-obligation {:to :customer :content reply} obligation)
+                 (and open? (string? reply) (not (str/blank? reply)))
+                 (d/carry-obligation {:to :customer :content reply} obligation)
 
-               :else
-               (do (d/release-obligation! p obligation)
-                   (run/finish-durably! run-id (if (ended? episode) :cancelled :failed)
-                                        {:reason :no-reply})
-                   (when-not (ended? episode) (end! episode :agent-error))
-                   nil))))))})
+                 :else
+                 (do (d/release-obligation! p obligation)
+                     (run/finish-durably! run-id (if (ended? episode) :cancelled :failed)
+                                          {:reason :no-reply})
+                     (when-not (ended? episode) (end! episode :agent-error))
+                     nil)))))))})
      :after-greeting (fn [])
      :usage (fn [] (get-in @(:state episode) [:usage :agent]))
      ;; The reference loop has no state beyond the graded log.
@@ -577,8 +580,8 @@
                      reply (v2/await (:done h))]
                  (host/blocking
                   (cond
-                    (gen/error-result? reply) (do (fault! episode :user-model (::gen/error reply)) nil)
                     (ended? episode) nil
+                    (gen/error-result? reply) (do (fault! episode :user-model (::gen/error reply)) nil)
                     (not (and (string? reply) (not (str/blank? reply))))
                     (do (end! episode :user-error) nil)
                     (some #(str/includes? reply %) t2/user-stop-tokens)
