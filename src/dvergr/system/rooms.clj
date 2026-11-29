@@ -29,6 +29,7 @@
             [dvergr.kb.schema :as kbs]
             [dvergr.chat.schema :as cschema]
             [dvergr.resource :as resource]
+            [dvergr.resource.lifecycle :as lifecycle]
             [dvergr.room.registry :as room-registry]
             [dvergr.room.store :as room-store]
             [dvergr.search.secondary :as search-secondary]
@@ -80,6 +81,9 @@
                                :profile (:system/repository-profile (:room/default-repository row))})))
 
 (defn- assert-readable-entry! [id entry]
+  (when-let [error (:retirement-error entry)]
+    (throw (ex-info "Room store release needs reconciliation"
+                    {:type ::room-runtime-held :room/id id} error)))
   (when (and (:owner entry) (not= :published (preparation/published-phase (:owner entry))))
     (throw (ex-info "Room native ownership is not available for hydration or reads"
                     {:type ::room-runtime-held :room/id id})))
@@ -187,6 +191,51 @@
                               {:type ::room-runtime-held :room/id id})))))
         true))))
 
+(defn- drain-archived-ledger! [id entry room deadline-ms]
+  (if (:ledger-drained? entry)
+    entry
+    (let [entry (if (:room entry) entry (replace-entry! id entry (assoc entry :room room)))]
+      (when-let [ledger (lifecycle/ledger-of room)]
+        (when-let [stuck (lifecycle/drain! #{ledger} deadline-ms)]
+          (throw (ex-info "Archived Room's ledger did not stop in time"
+                          {:type ::room-runtime-held :room/id id :ledgers stuck}))))
+      (replace-entry! id entry (assoc entry :ledger-drained? true)))))
+
+(defn release-archived-room!
+  "Release an archived Room's store acquisitions after its world and ledger
+   have joined. A nil `room` retries the exact cached retirement. The caller
+   serializes archive, readmission and purge."
+  [id room deadline-ms]
+  (assert-host! "Room retirement runs on a host thread")
+  (when-let [{:keys [ctx owner] :as entry} (get @room-ctxs id)]
+    (when-not owner (assert-readable-entry! id entry))
+    (when (or room (v2/complete? ctx))
+      (let [room (or room (:room entry))
+            row (some-> room :slug sdb/room-by-slug)]
+        (when-not (and (= id (:room/id row)) (:room/archived-at row)
+                       (identical? ctx (:ctx room)) (v2/complete? ctx)
+                       (or (nil? (:room entry)) (identical? room (:room entry)))
+                       (nil? (room-registry/lookup (:id room))))
+          (throw (ex-info "Room release requires its exact archived world"
+                          {:type ::room-runtime-held :room/id id})))
+        (let [entry (drain-archived-ledger! id entry room deadline-ms)]
+          (if owner
+            (retire-room-runtime! id room)
+            (room-registry/with-close-reservation!
+              room :removed
+              (fn [_]
+                (when-not (identical? entry (get @room-ctxs id))
+                  (throw (ex-info "Room context owner changed" {:type ::room-runtime-held :room/id id})))
+                (try
+                  (doseq [[sid system] (systems/registered ctx)]
+                    (systems/unregister! ctx sid)
+                    ;; The same connection can have leases in several rooms.
+                    (when-let [conn (:conn system)] (d/release conn)))
+                  (catch Throwable error
+                    (replace-entry! id entry (assoc entry :retirement-error error))
+                    (throw error)))
+                (replace-entry! id entry nil)))))))))
+
 (declare clear-room-ctxs!)
 
 (defn- retained-preparation? [error]
@@ -253,6 +302,8 @@
    Legacy untracked contexts retain their existing best-effort release policy."
   []
   (assert-no-retained-preparation!)
+  (doseq [[id entry] @room-ctxs :when (:retirement-error entry)]
+    (assert-readable-entry! id entry))
   (when (some :owner (vals @room-ctxs))
     (assert-host! "Tracked Room shutdown runs on a host thread"))
   (doseq [[id {:keys [ctx owner] :as entry}] @room-ctxs]
@@ -583,6 +634,40 @@
     ;; readiness. Keep their native I/O outside the publication callback.
     (doseq [system optional] (register-system-into! room-ctx system))))
 
+(defn hydrate-room!
+  "Hydrate the native systems of one persistent Room on the host. Its world
+   can be prepared before an archived Room is admitted to the registry."
+  [{:room/keys [id slug] :as room-intent} {:keys [repository-profiles]}]
+  (assert-host! "Room hydration runs on a host thread")
+  (when (needs-hydration? id)
+    (let [room-ctx (fork-room-ctx)]
+      (try
+        (when (and (or (contains? room-intent :room/provisioning-state)
+                       (contains? room-intent :room/provisioning-version))
+                   (not (and (= 1 (:room/provisioning-version room-intent))
+                             (= :ready (:room/provisioning-state room-intent)))))
+          (throw (ex-info "Room creation intent is not ready for ordinary hydration"
+                          {:type ::unready-room-intent :room/id id})))
+        (let [attachments (sdb/systems-for-room id)
+              systems (mapv :system attachments)
+              owned-system-ids (into #{} (comp (filter #(= :owner (:permission %)))
+                                               (map #(get-in % [:system :system/id]))) attachments)]
+          (if (some #(contains? % :system/repository-profile) systems)
+            (hydrate-profiled-room! id room-ctx systems repository-profiles slug owned-system-ids)
+            (do
+              ;; Mandatory messages governance must exist before any optional
+              ;; systems are registered in this fresh world.
+              (doseq [system (sort-by #(if (= :msgs (:system/type %)) 0 1) systems)]
+                (register-system-into! room-ctx system))
+              (cache-context! id room-ctx nil)
+              (swap! room-hydration-errors dissoc id))))
+        (catch Throwable error
+          (swap! room-hydration-errors assoc id error)
+          (when-not (retained-preparation? error)
+            (v2/release-world! room-ctx))
+          (throw error)))))
+  (room-ctx-for id))
+
 (defn hydrate-rooms!
   "Recreate each room's OWN execution context (RF5 S2) on daemon boot and
    register that room's systems INTO it — so per-room msgs/KB/repo survive a
@@ -595,41 +680,15 @@
    refuses to silently replace its predecessor's live contexts. Best-effort
    per newly hydrated room."
   ([] (hydrate-rooms! {}))
-  ([{:keys [repository-profiles]}]
-   (doseq [{:room/keys [id slug] :as room-intent} (sdb/all-rooms)
+  ([options]
+   (doseq [{:room/keys [id] :as room} (sdb/all-rooms)
            :when (needs-hydration? id)]
-     (let [room-ctx (fork-room-ctx)]
-       (try
-         (when (and (or (contains? room-intent :room/provisioning-state)
-                        (contains? room-intent :room/provisioning-version))
-                    (not (and (= 1 (:room/provisioning-version room-intent))
-                              (= :ready (:room/provisioning-state room-intent)))))
-           (throw (ex-info "Room creation intent is not ready for ordinary hydration"
-                           {:type ::unready-room-intent :room/id id})))
-         ;; The mandatory messages/accounting system is always first. If it
-         ;; cannot be governed, the fresh world has not registered any Room
-         ;; systems and can be safely withheld.
-         (let [attachments (sdb/systems-for-room id)
-               systems (mapv :system attachments)
-               owned-system-ids (into #{} (comp (filter #(= :owner (:permission %)))
-                                                (map #(get-in % [:system :system/id]))) attachments)]
-           (if (some #(contains? % :system/repository-profile) systems)
-             (hydrate-profiled-room! id room-ctx systems repository-profiles slug owned-system-ids)
-             (do
-               (doseq [system (sort-by #(if (= :msgs (:system/type %)) 0 1) systems)]
-                 (register-system-into! room-ctx system))
-               (cache-context! id room-ctx nil)
-               (swap! room-hydration-errors dissoc id))))
-         (catch Throwable e
-           (swap! room-hydration-errors assoc id e)
-          ;; Fork contexts share the root lifecycle and are not independently
-          ;; closeable. Mandatory messages governance is established before its
-          ;; system is registered, so this fresh unpublished context has no
-          ;; accounting system/capability to retain when that step fails.
-           (tel/log!
-            {:level :error :id :rooms/hydrate-failed
-             :data {:room id :error (.getMessage e)}}
-            "Room hydration failed — context was withheld")))))))
+     (try
+       (hydrate-room! room options)
+       (catch Throwable error
+         (tel/log! {:level :error :id :rooms/hydrate-failed
+                    :data {:room id :error (ex-message error)}}
+                   "Room hydration failed — context was withheld"))))))
 
 (defn provision-profiled-room!
   "HOST ONLY explicit creation, not a transport/authorization API. Options are
