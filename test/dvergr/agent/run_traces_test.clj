@@ -26,7 +26,7 @@
                                         :stop-reason :end-turn})]
       (binding [v2/*world* (:ctx room)]
         (let [h (program/hire! room team :writer {:task task :settlement :discard})]
-          (is (= :completed (:run/status (v2/value (program/owned-result h)))))
+          (is (= :completed (:run/status (v2/value (program/owned-result h) 30000 ::timeout))))
           (program/run-chat-id (program/run-id h)))))))
 
 (defn- answer [conn chat-id]
@@ -51,12 +51,21 @@
     (db/create-database cfg)
     (try
       (let [conn (db/connect cfg)
+            create-db db/create-database
+            scratch-stores (atom 0)
             id (try
                  (let [room (d/make-room {:id :borrowed-traces :ctx (ctx/world) :store (store/make conn)})]
-                   (try (run-chat! room "borrowed")
-                        (finally (d/close-room! room))))
+                   (try
+                     (with-redefs [db/create-database (fn [config]
+                                                        (when (= :memory (get-in config [:store :backend]))
+                                                          (swap! scratch-stores inc))
+                                                        (create-db config))]
+                       (run-chat! room "borrowed"))
+                     (finally (d/close-room! room))))
                  (finally (db/release conn)))
             reopened (db/connect cfg)]
-        (try (is (= "borrowed" (answer reopened id)))
-             (finally (db/release reopened))))
+        (try
+          (is (zero? @scratch-stores) "Borrowed traces need no database in an unprovisioned work fork")
+          (is (= "borrowed" (answer reopened id)))
+          (finally (db/release reopened))))
       (finally (db/delete-database cfg)))))

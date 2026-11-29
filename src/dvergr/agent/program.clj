@@ -548,7 +548,11 @@
         ;; Model messages, tool results, authorization receipts, and costs are
         ;; control-plane evidence. Keep that trace in the parent even when the
         ;; work plane is later discarded.
-        work-db (run-traces/ensure-connection! work-room)
+        ;; A durable control room's work database is the fork's own store.
+        ;; Storeless control rooms provide a scratch database for their work.
+        work-db (or (run-traces/connection work-room)
+                    (when-not (get-in control-room [:store :conn])
+                      (run-traces/ensure-connection! work-room)))
         trace-db (run-traces/ensure-connection! control-room)
         chat-ctx (turn/new-working-ctx
                   {:execution-ctx (:ctx work-room)

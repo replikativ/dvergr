@@ -1617,32 +1617,46 @@
    (the datahike-backed proposal lifecycle was deleted — the live merge
    review rides bus messages via `discourse/propose-merge!`). `:room/*`/
    `:task/*` follow in their own S3/S4 slices."
-  (vec (concat chat-schema
-               message-schema
-               run-schema
-               acquisition/schema
-               attempt-schema
-               scorecard-schema
-               attention-schema
-               review-schema
-               tool-call-schema
-               ledger-schema
-               budget-schema
-               knowledge-schema
-               task-schema
-               room-schema
-               actor-schema
-               assignment-schema
-               task-dispatch-schema)))
+  (let [attrs (concat chat-schema
+                      message-schema
+                      run-schema
+                      acquisition/schema
+                      attempt-schema
+                      scorecard-schema
+                      attention-schema
+                      review-schema
+                      tool-call-schema
+                      ledger-schema
+                      budget-schema
+                      knowledge-schema
+                      task-schema
+                      room-schema
+                      actor-schema
+                      assignment-schema
+                      task-dispatch-schema)
+        by-ident (group-by :db/ident attrs)]
+    ;; A few task declarations overlap. Keep the last assertion of each field
+    ;; so comparing against the installed schema uses the effective value.
+    (mapv #(apply merge (by-ident %)) (distinct (map :db/ident attrs)))))
 
 ;; ============================================================================
 ;; Schema Installation
 ;; ============================================================================
 
+(defn- schema-changes [db]
+  (let [installed (d/schema db)]
+    (filterv (fn [attr]
+               (let [current (get installed (:db/ident attr))]
+                 (not= attr (select-keys current (keys attr)))))
+             full-schema)))
+
 (defn install-schema!
-  "Install the chat schema into a datahike connection."
+  "Install missing or changed chat schema declarations into a connection."
   [conn]
-  (d/transact conn full-schema))
+  (when (seq (schema-changes @conn))
+    ;; A fork or re-open already has the schema. For an upgrade, compute the
+    ;; changes again on the writer's basis in case another writer installed it.
+    (d/transact conn [[:db.fn/call schema-changes]])))
 
 (defn create-chat-db!
   "Create a new datahike database for a chat with schema installed.
@@ -1757,7 +1771,8 @@
 
 (defn ensure-full-schema!
   "Ensure the full schema is installed on `conn` — exactly once per process
-   per connection. Subsequent calls are a cheap no-op.
+   per connection. Inherited declarations are reused, and subsequent calls
+   on the same connection are a cheap no-op.
 
    Installs (first call only):
    - Core chat schema
@@ -1766,7 +1781,7 @@
 
    Schema is a DB-provisioning concern: call this when a connection is
    created/registered (daemon startup, per-room DB). It is safe to call
-   anywhere — the guard ensures the expensive transact runs at most once."
+   anywhere. The guard runs provisioning at most once on each connection."
   [conn]
   (ensure-cached-schema!
    ensured-conns conn ::full-schema boolean
