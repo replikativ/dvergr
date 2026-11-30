@@ -26,4 +26,6 @@
  :kaocha.hooks/pre-load [dvergr.test-tmp/pre-load dvergr.test-split/pre-load
                          dvergr.test-phases/pre-load]
  :kaocha.hooks/post-load [dvergr.test-phases/post-load]
+ ;; Passing assertions' values would otherwise stay reachable until the run ends.
+ :kaocha.hooks/pre-report [dvergr.test-report/pre-report]
  :kaocha.hooks/post-run [dvergr.test-phases/post-run dvergr.test-tmp/post-run]}
