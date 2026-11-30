@@ -86,7 +86,7 @@
                   (fn [& args]
                     ;; the gap's own write, held: it runs as host work, off
                     ;; the engine
-                    (deliver entered {:active-run (v2/active-run)})
+                    (deliver entered {:in-run? (boolean (v2/active-run))})
                     (try
                       (let [interrupted? (volatile! false)]
                         ;; held until the test releases it; an interrupt (the
@@ -108,7 +108,7 @@
            (try
              (let [entry (deref entered 30000 ::timeout)]
                (is (map? entry))
-               (is (nil? (:active-run entry)) "the capture is host work, not engine work")
+               (is (false? (:in-run? entry)) "the capture is host work, not engine work")
                (discourse/spawn-in! (await! work-room 1000 "the Run's work room")
                                     #(v2/task (deliver engine-progress :ran))))
              (is (= :ran (deref engine-progress 30000 ::timeout))

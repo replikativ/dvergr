@@ -16,6 +16,7 @@
             [dvergr.room.registry :as registry]
             [dvergr.room.store :as store]
             [dvergr.runtime.host :as host]
+            [dvergr.runtime.ctx :as rctx]
             [dvergr.substrate.systems :as systems]
             [org.replikativ.spindel.v2.core :as v2]
             [org.replikativ.spindel.v2.yggdrasil :as vygg]))
@@ -277,11 +278,17 @@
         (is (= 1 @disposed))
         (is (nil? (::program/admission-cleanup (ex-data failure))))
         (is (= "Family ACK failed" (ex-message (first (.getSuppressed original)))))))
-    (with-redefs [v2/active-run (constantly true)]
-      (let [original (ex-info "Refused" {})
-            failure (@#'program/failed-world-construction original #(swap! disposed inc))]
-        (is (= 1 @disposed) "No blocking disposer executes on the engine")
-        (is (nil? (::program/admission-cleanup (ex-data failure))))))
+    ;; called inside a task: the disposer is refused, not run
+    (let [w (rctx/world)]
+      (try
+        (let [original (ex-info "Refused" {})
+              failure (binding [v2/*world* w]
+                        (v2/value (v2/task (@#'program/failed-world-construction original #(swap! disposed inc)))
+                                  5000 ::timeout))]
+          (is (= 1 @disposed) "No blocking disposer executes on the engine")
+          (is (= "Constructor disposal requires a HOST worker" (ex-message (first (.getSuppressed original)))))
+          (is (nil? (::program/admission-cleanup (ex-data failure)))))
+        (finally (v2/release-world! w))))
     (let [original (ex-info "Same error from disposal" {})
           failure (@#'program/failed-world-construction original #(throw original))]
       (is (= "Same error from disposal" (ex-message failure)))

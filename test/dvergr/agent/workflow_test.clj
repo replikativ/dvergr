@@ -150,12 +150,12 @@
                      room {:task "prepare a proposal" :models ["claude-haiku-4-5"]
                            :on-settlement
                            (fn [{:keys [room world run-id result]}]
-                             (swap! seen conj {:world world :run-id run-id :spin (v2/active-run)
+                             (swap! seen conj {:world world :run-id run-id :in-run? (boolean (v2/active-run))
                                                :result-status (:run/settlement-status result)
                                                :durable-status (:run/settlement-status (run/run room run-id))
                                                :discarded? (:ok? (forks/discard! (rreg/lookup world)))}))})
-              [{:keys [world run-id spin result-status durable-status discarded?]}] @seen]
-          (is (nil? spin))
+              [{:keys [world run-id in-run? result-status durable-status discarded?]}] @seen]
+          (is (false? in-run?))
           (is (= :review result-status durable-status))
           (is discarded?)
           (is (= world (:world row)))

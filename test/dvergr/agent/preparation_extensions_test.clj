@@ -270,7 +270,7 @@
                       (fn [target agent opts lease own!]
                         (let [stage (stage! target agent opts lease own!)]
                           (own! #(deliver cleaned true))
-                          (deliver staged {:world (:ctx target) :run (v2/active-run)})
+                          (deliver staged {:world (:ctx target) :in-run? (boolean (v2/active-run))})
                           (loop []
                             (when-not (try (.await gate) true
                                            (catch InterruptedException _
@@ -279,7 +279,7 @@
                               (recur)))
                           stage))]
           (d/post! room (d/message :human :agent "prepare"))
-          (is (= {:world world :run nil} (deref staged 30000 ::timeout)))
+          (is (= {:world world :in-run? false} (deref staged 30000 ::timeout)))
           (binding [v2/*world* world]
             (is (= "echo: progress"
                    (:content (v2/value (d/ask room :sibling {:content "progress"}) 5000 nil))))
