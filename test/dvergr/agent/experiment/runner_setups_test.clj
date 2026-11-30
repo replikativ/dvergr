@@ -8,7 +8,6 @@
             [dvergr.agent.run :as run]
             [dvergr.discourse :as discourse]
             [dvergr.room.store.memory :as memory]
-            [org.replikativ.spindel.blocking]
             [org.replikativ.spindel.v2.core :as v2]
             [dvergr.runtime.ctx :as rctx]))
 

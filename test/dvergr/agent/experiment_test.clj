@@ -1,6 +1,5 @@
 (ns dvergr.agent.experiment-test
-  (:require [org.replikativ.spindel.blocking]
-            [clojure.edn :as edn]
+  (:require [clojure.edn :as edn]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [dvergr.activity :as activity]

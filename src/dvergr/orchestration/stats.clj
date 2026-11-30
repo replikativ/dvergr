@@ -213,28 +213,22 @@
 
 (defn get-stats
   "Return cached stats for agent-id, triggering async refreshes when stale.
-
-   Returns map:
-     :cost-dollars     — total spend (nil if unknown)
-     :last-active      — java.util.Date of last ledger entry (nil if unknown)
-     :last-active-str  — human-readable age string (nil if unknown)
-     :summary          — 1-sentence LLM status (nil while pending/unavailable)
+   Views that only show spend and last active can pass {:summary? false}
+   to skip scheduling an LLM summary.
 
    The cache is a host registry: no world needs to be bound."
-  [agent-id]
-  (let [cached    (cache-get agent-id)
-        now       (System/currentTimeMillis)
-        cost-stale?    (or (nil? cached)
-                           (> (- now (or (:cost-refreshed-at cached) 0))
-                              cost-ttl-ms))
-        summary-stale? (or (nil? (:summary cached))
-                           (> (- now (or (:summary-refreshed-at cached) 0))
-                              summary-ttl-ms))]
-    (when cost-stale?
-      (refresh-async! #(refresh-cost! agent-id)))
-    (when summary-stale?
-      (refresh-async! #(refresh-summary! agent-id)))
-    (or cached {:cost-dollars nil :last-active nil :last-active-str nil :summary nil})))
+  ([agent-id] (get-stats agent-id {:summary? true}))
+  ([agent-id {:keys [summary?]}]
+   (let [cached (cache-get agent-id)
+         now (System/currentTimeMillis)
+         cost-stale? (> (- now (or (:cost-refreshed-at cached) 0)) cost-ttl-ms)]
+     (when cost-stale?
+       (refresh-async! #(refresh-cost! agent-id)))
+     (when (and summary?
+                (or (nil? (:summary cached))
+                    (> (- now (or (:summary-refreshed-at cached) 0)) summary-ttl-ms)))
+       (refresh-async! #(refresh-summary! agent-id)))
+     (or cached {:cost-dollars nil :last-active nil :last-active-str nil :summary nil}))))
 
 (defn refresh-all!
   "Force-refresh stats for all registered agents. Blocks for cost queries,

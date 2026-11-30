@@ -13,15 +13,19 @@
             [org.replikativ.spindel.v2.core :as v2]
             [dvergr.orchestration.daemon :as daemon]
             [dvergr.agent.turn :as turn]
+            [dvergr.agent.run :as run]
+            [dvergr.rooms.messages :as messages]
             [dvergr.agent.room-context :as room-context]
             [dvergr.chat.context :as cctx]
-            [org.replikativ.spindel.engine.context :as render-ctx]
-            [org.replikativ.spindel.engine.impl.simple :as engine]
             [org.replikativ.spindel-tui.components.text-input :as ti]
             [org.replikativ.spindel-tui.components.spinner :as spinner]
-            [org.replikativ.spindel-tui.harness :as h]))
+            [org.replikativ.spindel-tui.harness :as h]
+            [org.replikativ.spindel-tui.sinks :as sinks]
+            [org.replikativ.spindel-tui.tui :as tui]
+            [org.replikativ.spindel.v2.rows :as rows]))
 
-(defn- strip [s] (str/replace s #"\[[0-9;?]*[A-Za-z]" ""))
+(def ^:private strip h/strip-ansi)
+(def ^:private timeout-ms 10000)
 
 (def ^:private render-room-message #'app/render-room-message)
 (def ^:private dashboard-view      #'app/dashboard-view)
@@ -42,25 +46,30 @@
       (is (re-find #"▸" (str (first lines)))))))
 
 (defn- start-mirror! [hh]
-  (start-room-mirror! {:ctx (:ctx hh) :signals (:signals hh)}))
+  (let [cleanups (atom [])
+        accepting? (atom true)
+        publish! #(#'app/publish-to-ui! (:world hh) accepting? %)]
+    (start-room-mirror! hh publish! #(swap! cleanups conj %))
+    (fn []
+      (when (compare-and-set! accepting? true false)
+        (#'app/cleanup! (rseq @cleanups))))))
 
-(defn- wait-frame
-  "Settle the reactive bus→signal→render chain, then test the rendered frame.
-   Each iteration does a SHORT `await-drain-complete!` — its managedBlock park
-   actively helps the engine make progress (compensating ForkJoinPool threads),
-   unlike a plain sleep — then re-checks the frame. The drain timeout is kept
-   short ON PURPOSE: under full-suite load the engine's running-node set is never
-   fully idle (other tests' background spins), so a long drain would just burn its
-   whole timeout without converging; short drains let us nudge-and-recheck the
-   frame frequently against a generous wall-clock deadline. Returns the instant
-   the rendered frame reflects the message."
-  [hh pred]
-  (let [deadline (+ (System/currentTimeMillis) 10000)]
-    (loop []
-      (engine/await-drain-complete! (:ctx hh) :timeout-ms 250)
-      (cond (pred (strip ((:text hh)))) true
-            (>= (System/currentTimeMillis) deadline) false
-            :else (recur)))))
+(defn- wait-frame [hh pred]
+  (boolean
+   ((:await-frame hh) #(pred (strip (str/join "\n" (:lines %)))) timeout-ms nil)))
+
+(defn- signal-value [hh k]
+  (v2/value (get-in hh [:signals k]) timeout-ms ::timeout))
+
+(defn- await-signal [hh k expected]
+  (let [result (promise)
+        withdraw (v2/observe! (get-in hh [:signals k])
+                              (fn [value error?]
+                                (when (and (not error?) (= expected value))
+                                  (deliver result value))))]
+    (try
+      (deref result timeout-ms ::timeout)
+      (finally (withdraw)))))
 
 (deftest render-room-message-distinguishes-tool-activity
   (testing "a :role :tool message renders its content with no speaker line"
@@ -120,13 +129,23 @@
     (is (str/includes? text "run 12345678"))))
 
 (defn- render-harness [opts]
-  (let [{:keys [stop! ctx] :as harness} (h/harness opts)]
-    (assoc harness :stop! #(try (stop!) (finally (render-ctx/close-context! ctx))))))
+  (let [on-key (:on-key opts)
+        hh (h/harness
+            (assoc opts :on-key
+                   (fn [signals {handled ::handled :as event}]
+                     (try
+                       (on-key signals event)
+                       (finally (deliver handled true))))))]
+    (assoc hh :send-key
+           (fn [event]
+             (let [handled (promise)]
+               ((:post-key! hh) (assoc event ::handled handled))
+               (is (true? (deref handled timeout-ms false)) "controller dispatched input"))))))
 
 (defn- room-harness [room-id extra-signals]
   (render-harness
    {:signals (merge {:view-mode :room :current-room room-id
-                     :scroll 0 :room-messages []
+                     :scroll 0 :room-messages nil :status :idle
                      :input (ti/text-input-state :prompt "» ")}
                     extra-signals)
     :render (fn [sm w ht] (dashboard-view sm w ht))
@@ -162,7 +181,7 @@
         (d/post! room (d/message :var :alice "a fresh reply"))
         (is (wait-frame hh #(str/includes? % "a fresh reply"))
             "new message appeared with no keypress/resize nudge")
-        (is (pos? (count ((:get hh) :room-messages))) ":room-messages populated")
+        (is (seq (:messages (signal-value hh :room-messages))) ":room-messages populated")
         (finally
           (stop-mirror!)
           ((:stop! hh))
@@ -176,12 +195,12 @@
                                      :spinner (spinner/spinner-state :dots)})
           stop-mirror! (start-mirror! hh)]
       (try
-        (is (= :running ((:get hh) :status)))
+        (is (= :running (signal-value hh :status)))
         (d/post! room (d/message :bot :_activity "🔧 grep" nil {:role :tool}))
         (is (wait-frame hh #(str/includes? % "grep")))
-        (is (= :running ((:get hh) :status)) "tool activity keeps it running")
+        (is (= :running (signal-value hh :status)) "tool activity keeps it running")
         (d/post! room (d/message :bot :alice "done" nil {:role :assistant}))
-        (is (wait-frame hh (fn [_] (= :idle ((:get hh) :status))))
+        (is (= :idle (await-signal hh :status :idle))
             ":status cleared to :idle when the reply landed")
         (finally
           (stop-mirror!)
@@ -202,13 +221,13 @@
     (try
       (let [id (register-room-turn! (:id room) :bot chat)]
         (unregister-room-turn! id)
-        (is (= [:idle :idle] (mapv #((:get %) :status) [first-view second-view]))))
+        (is (= [:idle :idle] (mapv #(await-signal % :status :idle) [first-view second-view]))))
       ((:stop-mirror! first-view))
       (doseq [h [first-view second-view]] ((:set! h) :status :running))
       (let [id (register-room-turn! (:id room) :bot chat)]
         (unregister-room-turn! id)
-        (is (= :running ((:get first-view) :status)))
-        (is (= :idle ((:get second-view) :status))))
+        (is (= :running (signal-value first-view :status)))
+        (is (= :idle (await-signal second-view :status :idle))))
       (finally
         (unregister-room-turn! (:id room) :bot)
         (doseq [h [first-view second-view]]
@@ -231,11 +250,12 @@
           (is (= :active (cctx/get-status c)) "chat context remains reusable"))
         (finally
           (unregister-room-turn! :r1 :bot)
-          (is (not (daemon/room-turn-running? :r1)) "unregister clears it")
+          (is (empty? (run/active-runs :r1)) "unregister retires the Run")
           (is (zero? (daemon/cancel-room-turn! nil :r1)) "nothing left to cancel")
           (cctx/close-chat! c)
           (dh/delete-database {:store {:backend :memory :id id}})
-          (v2/release-world! world))))))
+          (v2/release-world! world)
+          (is (v2/await-complete world timeout-ms false)))))))
 
 (deftest room-escape-cancels-running-turn-else-leaves
   (testing "Esc in :room cancels an in-flight turn (stays in room); when idle
@@ -245,37 +265,38 @@
           turn (cctx/create-chat-context {:execution-context world :chat-id id :budget-dollars 0.01 :with-sci? false})
           hh   (render-harness
                 {:signals {:view-mode :room :current-room :dm-esc
-                           :scroll 0 :room-messages []
+                           :scroll 0 :room-messages nil :status :idle
                            :input (ti/text-input-state :prompt "» ")}
                  :render (fn [sm w ht] (dashboard-view sm w ht))
-                 :on-key (fn [sm ev] (dashboard-on-key {} sm ev (atom nil)))
+                 :on-key (fn [sm ev] (dashboard-on-key {} sm ev {}))
                  :size   {:width 80 :height 30}})]
       (try
         (let [run-id (register-room-turn! :dm-esc :bot turn)]
           ((:send-key hh) {:key "escape"})
           (is (turn/cancel-requested? run-id) "Esc cancelled the Run"))
-        (is (= :room ((:get hh) :view-mode)) "stayed in the room while cancelling")
+        (is (= :room (signal-value hh :view-mode)) "stayed in the room while cancelling")
         (unregister-room-turn! :dm-esc :bot)
         ((:send-key hh) {:key "escape"})
-        (is (= :tree ((:get hh) :view-mode)) "Esc when idle returns to the tree")
+        (is (= :tree (signal-value hh :view-mode)) "Esc when idle returns to the tree")
         (finally
           (unregister-room-turn! :dm-esc :bot)
           ((:stop! hh))
           (cctx/close-chat! turn)
           (dh/delete-database {:store {:backend :memory :id id}})
-          (v2/release-world! world))))))
+          (v2/release-world! world)
+          (is (v2/await-complete world timeout-ms false)))))))
 
 (deftest create-room-from-dashboard
   (let [requests (atom [])
         hh (render-harness {:signals {:view-mode :create-room
                                       :input (ti/text-input-state :value "  demo  ")}
                             :render (fn [_ _ _] [])
-                            :on-key (fn [signals event] (dashboard-on-key {} signals event (atom nil)))})]
+                            :on-key (fn [signals event] (dashboard-on-key {} signals event {}))})]
     (try
       (with-redefs [rooms/create-room! (fn [opts] (swap! requests conj opts) :demo)]
         ((:send-key hh) {:key "enter"}))
       (is (= [{:title "demo" :slug "demo" :type :internal}] @requests))
-      (is (= :tree ((:get hh) :view-mode)))
+      (is (= :tree (signal-value hh :view-mode)))
       (finally
         ((:stop! hh))))))
 
@@ -287,10 +308,10 @@
           _ (d/join room (d/scripted :bot ["reply from bot"] (:ctx room)))
           hh   (render-harness
                 {:signals {:view-mode :room :current-room :dm-bot
-                           :scroll 0 :room-messages []
+                           :scroll 0 :room-messages nil :status :idle
                            :input (ti/text-input-state :prompt "» " :value "ping")}
                  :render (fn [sm w ht] (dashboard-view sm w ht))
-                 :on-key (fn [sm ev] (dashboard-on-key {} sm ev (atom nil)))
+                 :on-key (fn [sm ev] (dashboard-on-key {} sm ev {}))
                  :size   {:width 80 :height 30}})
           stop-mirror! (start-mirror! hh)]
       (try
@@ -306,3 +327,98 @@
           (stop-mirror!)
           ((:stop! hh))
           (d/close-room! room))))))
+
+(deftest room-switch-fences-the-previous-observer
+  (let [first-room (d/room :tui-first (runtime/world))
+        next-room (d/room :tui-next (runtime/world))
+        first-signal (messages/messages-signal first-room)
+        old-callback (promise)
+        observe! v2/observe!
+        hh (room-harness (:id first-room) nil)
+        stop-mirror! (with-redefs [v2/observe! (fn [signal callback]
+                                                 (when (identical? signal first-signal)
+                                                   (deliver old-callback callback))
+                                                 (observe! signal callback))]
+                       (let [stop! (start-mirror! hh)]
+                         (is (ifn? (deref old-callback timeout-ms nil)))
+                         stop!))]
+    (try
+      (d/post! first-room (d/message :alice :local "first room"))
+      (is (wait-frame hh #(str/includes? % "first room")))
+      (d/post! next-room (d/message :bob :local "next room"))
+      ((:set! hh) :current-room (:id next-room))
+      (is (wait-frame hh #(str/includes? % "next room")))
+      ((:set! hh) :status :running)
+      (when-let [callback (deref old-callback 0 nil)]
+        (callback [{:from :alice :role :assistant :content "old room callback"}] false))
+      (is (= (:id next-room) (:id (signal-value hh :room-messages))))
+      (is (= :running (signal-value hh :status)))
+      (is (not (str/includes? ((:text hh)) "old room callback")))
+      (finally
+        (stop-mirror!)
+        ((:stop! hh))
+        (d/close-room! first-room)
+        (d/close-room! next-room)))))
+
+(deftest dashboard-owns-the-world-through-controller-shutdown
+  (let [start! tui/start!
+        release! v2/release-world!
+        started (promise)
+        runs-at-release (promise)]
+    (with-redefs [tui/start! (fn [opts]
+                               (let [sink (sinks/mock-sink)
+                                     ctrl (start! (assoc opts :sink sink))]
+                                 (deliver started ctrl)
+                                 ctrl))
+                  v2/release-world! (fn [world]
+                                      (when (identical? world (:world (deref started 0 nil)))
+                                        (deliver runs-at-release
+                                                 (aget ^objects world rows/W-RUNS)))
+                                      (release! world))]
+      (let [result (future (app/run {}))
+            ctrl (deref started timeout-ms nil)]
+        (try
+          (is (some? ctrl))
+          (when ctrl
+            (let [frame-text #(str/join "\n" (:lines (peek (sinks/frames (:sink ctrl)))))]
+              ;; Use a separate sink watch to witness frames from the production run.
+              (doseq [[key title] [[nil "Rooms · Agents · Forks"] ["tab" "Processes"]]]
+                (let [frame (promise)
+                      frames (:frames (:sink ctrl))
+                      watch-key (Object.)
+                      check! #(when (str/includes? (frame-text) title) (deliver frame true))]
+                  (add-watch frames watch-key (fn [_ _ _ _] (check!)))
+                  (try
+                    (when key ((:post-key! ctrl) {:key key}))
+                    (check!)
+                    (is (true? (deref frame timeout-ms false)) title)
+                    (finally (remove-watch frames watch-key)))))
+              (is (not (v2/complete? (:world ctrl))))
+              (let [advanced (promise)
+                    withdraw (v2/observe! (get-in ctrl [:signals :spinner])
+                                          (fn [state error?]
+                                            (when (and (not error?) (pos? (:frame state)))
+                                              (deliver advanced true))))]
+                (try
+                  (reset! (get-in ctrl [:signals :status]) :running)
+                  (is (true? (deref advanced timeout-ms false)) "owned spinner advanced")
+                  (finally (withdraw))))
+              ((:post-key! ctrl) {:key "ctrl+c"})
+              (is (identical? ctrl (deref result timeout-ms nil)))
+              (is (false? @(:running ctrl)))
+              (is (v2/complete? (:world ctrl)))
+              (is (= 0 (deref runs-at-release 0 ::missing)) "all UI runs joined before release")))
+          (finally
+            (when ctrl ((:stop! ctrl)))
+            (future-cancel result)))))))
+
+(deftest controller-startup-failure-completes-ui-world
+  (let [captured (atom nil)
+        failure (ex-info "injected controller startup failure" {})]
+    (with-redefs [tui/start! (fn [opts]
+                               (reset! captured (:world opts))
+                               (throw failure))]
+      (is (identical? failure (try (app/run {}) (catch Throwable t t)))))
+    (is (some? @captured))
+    (when-let [world @captured]
+      (is (v2/await-complete world timeout-ms false)))))

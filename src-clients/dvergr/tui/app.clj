@@ -22,15 +22,14 @@
    The :tree view reads from `dvergr.rooms.tree`'s shared signal; an adapter
    spin keeps a spindel-tui tree-component state in sync with updates from the
    rooms-tree signal so the same data feeds both surfaces (this TUI + web)."
-  (:require [dvergr.runtime.allocation :as allocation] [org.replikativ.spindel-tui.tui :as tui]
+  (:require [dvergr.runtime.allocation :as allocation]
+            [org.replikativ.spindel-tui.tui :as tui]
             [org.replikativ.spindel-tui.style.core :as s]
             [org.replikativ.spindel-tui.components.text-input :as ti]
             [org.replikativ.spindel-tui.components.spinner :as spinner]
             [org.replikativ.spindel-tui.components.tree :as tree-c]
             [org.replikativ.spindel-tui.components.progress :as progress]
             [org.replikativ.spindel-tui.markdown :as md]
-            [org.replikativ.spindel.spin.cps :refer [spin]]
-            [org.replikativ.spindel.effects.track :refer [track]]
             [org.replikativ.spindel.incremental.interval :as iv]
             [dvergr.activity :as activity]
             [dvergr.audio.record :as rec]
@@ -46,7 +45,6 @@
             [dvergr.ops :as dops]
             [sci.core :as sci]
             [dvergr.room.registry :as rreg]
-            [dvergr.room.store :as rstore]
             [dvergr.rooms.messages :as rmsg]
             [dvergr.rooms.theme :as theme]
             [dvergr.rooms.stats :as rstats]
@@ -55,12 +53,12 @@
             [dvergr.agent.process :as proc]
             [dvergr.orchestration.stats :as stats]
             [dvergr.rooms.tree :as rooms-tree]
-            [org.replikativ.spindel.engine.context :as ctx]
             [org.replikativ.spindel.v2.core :as v2]
-            [org.replikativ.spindel.engine.core :as ec]
             [clojure.string :as str]
             [dvergr.rooms :as rooms]
-            [dvergr.tools :as tools]))
+            [dvergr.tools :as tools]
+            [taoensso.telemere :as tel])
+  (:import [java.util.concurrent ArrayBlockingQueue TimeUnit]))
 
 ;; ============================================================================
 ;; View Helpers
@@ -112,13 +110,8 @@
 ;; clojure_eval — see doc decision 2026-06.)
 (defonce ^:private room-sandboxes (atom {}))
 
-;; The TUI's own execution context: the old-engine context spindel-tui renders
-;; in (its signals, its render spin). Rooms are v2 worlds; the TUI reads them
-;; with host `observe!` and copies values into these signals.
-(defonce ^:private tui-ctx-ref (atom nil))
-
 (defn- room-sandbox-eval
-  [daemon room agent-id code]
+  [room agent-id code]
   (let [world    (:ctx room)
         rid      (:id room)
         sci-ctx  (or (get @room-sandboxes rid)
@@ -129,18 +122,14 @@
                        (ns-io/add-bash-ns! c chat-ctx)
                        (swap! room-sandboxes assoc rid c)
                        c))]
-    (allocation/call-with-scope (fn [] (sci/eval-string* sci-ctx code)))))
+    (binding [v2/*world* world]
+      (allocation/call-with-scope (fn [] (sci/eval-string* sci-ctx code))))))
 
 (defn- room-post!
-  "Post user `text` into `room`, addressed by the canonical room rule
-   (`discourse/room-target`): a single-agent room — or a fork of one — addresses
-   that agent so it replies; a group/empty room broadcasts. Flips the optimistic
-   spinner on when an agent will actually answer. THE one place TUI room input is
-   sent — both Enter and the slash-command `post-user!` go through it, so the TUI
-   matches the web + REPL exactly."
-  [signals room text]
+  "Post typed, dictated, or command input using the shared room addressing rule."
+  [room text mark-thinking!]
   (let [to (d/room-target room)]
-    (when (and to (:status signals)) (reset! (:status signals) :running))
+    (when to (mark-thinking!))
     (d/post! room (d/message :local to text nil {:role :user}))))
 
 (defn- command-host-ctx
@@ -149,8 +138,7 @@
    but not consumed); `post-user!` routes a user turn the same way Enter does;
    `switch-room!` re-focuses the (forked) room; `sci-eval` is the local REPL."
   [daemon signals]
-  (let [ec*      (:tui-ctx signals)
-        room-id  @(:current-room signals)
+  (let [room-id  @(:current-room signals)
         room     (when room-id (rreg/lookup room-id))
         ;; The room's agent (room-target) — addressing derives from the room,
         ;; not UI state, so every surface behaves the same (see room-post!).
@@ -166,14 +154,12 @@
      :available-tools (keys @tools/registry)
      :post-user!
      (fn [text]
-       (binding [ec/*execution-context* ec*]
-         (when room (room-post! signals room text))))
+       (when room (room-post! room text #(reset! (:status signals) :running))))
      :notify!
      (fn [text]
-       (binding [ec/*execution-context* ec*]
-         (when room
-           (d/post! room (d/message :system :_activity (str "⌘ " text) nil
-                                    {:role :assistant})))))
+       (when room
+         (d/post! room (d/message :system :_activity (str "⌘ " text) nil
+                                  {:role :assistant}))))
      :switch-room!
      (fn [new-room]
        (reset! (:current-room signals) (:id new-room))
@@ -184,7 +170,7 @@
      (fn [code]
        (try
          (if room
-           (room-sandbox-eval daemon room agent-id code)
+           (room-sandbox-eval room agent-id code)
            "Error: no current room for eval")
          (catch Throwable e (str "Error: " (.getMessage e)))))}))
 
@@ -204,59 +190,6 @@
                             {:available-tools (keys @tools/registry)})
                            (catch Throwable _ []))}))
     (:items @cmd-list-cache)))
-
-;; Stats (dvergr.rooms.stats) feed both the :room header strip and the tree
-;; labels — the SAME source the web renders, so the two surfaces agree. The
-;; ledger query is TTL-cached (per room-id) so per-keystroke / per-frame
-;; re-renders don't hammer Datahike.
-(defonce ^:private room-stats-cache (atom {}))
-
-(defn- room-stats-cached
-  "TTL-cached room-stats for a room-id keyword, or nil. Uses the bound ctx if
-   present, else the TUI's stashed ctx."
-  [room-id]
-  (let [now (System/currentTimeMillis)
-        ent (get @room-stats-cache room-id)]
-    (if (and ent (< (- now (:at ent)) 2500))
-      (:val ent)
-      (let [ctx (or (when (ec/execution-context-bound?) ec/*execution-context*)
-                    @tui-ctx-ref)
-            val (try
-                  (binding [ec/*execution-context* ctx]
-                    (when-let [room (rreg/lookup room-id)]
-                      (rstats/room-stats room)))
-                  (catch Throwable _ nil))]
-        (swap! room-stats-cache assoc room-id {:at now :val val})
-        val))))
-
-(defonce ^:private system-stats-cache (atom {:at 0 :val nil}))
-
-(defn- system-stats-cached []
-  (let [now (System/currentTimeMillis)]
-    (when (> (- now (:at @system-stats-cache)) 2500)
-      (let [ctx (or (when (ec/execution-context-bound?) ec/*execution-context*)
-                    @tui-ctx-ref)
-            val (try (binding [ec/*execution-context* ctx] (rstats/system-stats))
-                     (catch Throwable _ nil))]
-        (reset! system-stats-cache {:at now :val val})))
-    (:val @system-stats-cache)))
-
-(defonce ^:private fork-detail-cache (atom {}))
-
-(defn- fork-detail-cached
-  "TTL-cached forks/detail for a fork Room (git diff is a subprocess), or nil."
-  [room]
-  (when (forks/fork? room)
-    (let [rid (:id room)
-          now (System/currentTimeMillis)
-          ent (get @fork-detail-cache rid)]
-      (if (and ent (< (- now (:at ent)) 3000))
-        (:val ent)
-        (let [ctx (or (when (ec/execution-context-bound?) ec/*execution-context*) @tui-ctx-ref)
-              val (try (binding [ec/*execution-context* ctx] (forks/detail room))
-                       (catch Throwable _ nil))]
-          (swap! fork-detail-cache assoc rid {:at now :val val})
-          val)))))
 
 (defn- agent-context-line
   "Per-AGENT context bar for the expanded context panel: the agent name +
@@ -319,14 +252,13 @@
    then a short description. Cost/last-active come from `dvergr.orchestration.stats`
    (cached; refreshes async) — the per-agent cost the old :agents view showed,
    now folded into the tree where agents live."
-  [{:keys [id status description]}]
+  [{:keys [id status description]} st]
   (let [name-str (str id)
         status-glyph (case status
                        :running "●"
                        :stopped "○"
                        :registered "·"
                        "·")
-        st       (when id (stats/get-stats id))
         cost     (when (:cost-dollars st) (format "$%.3f" (:cost-dollars st)))
         stat-suffix (let [bits (remove nil? [cost (:last-active-str st)])]
                       (when (seq bits) (str "  " (str/join " · " bits))))
@@ -344,21 +276,21 @@
        (sort-by :id)))
 
 (defn- adapt-agent
-  [agent-entry parent-tag]
+  [agent-entry parent-tag agent-stats]
   {:id    (into [:agent] (conj (vec parent-tag) (:id agent-entry)))
-   :label (agent-summary-line agent-entry)
+   :label (agent-summary-line agent-entry (get agent-stats (:id agent-entry)))
    :kind  :agent
    :agent agent-entry})
 
 (declare adapt-node)
 
 (defn- adapt-room
-  [node agents-by-id]
+  [node agents-by-id room-stats agent-stats]
   (let [agents-here (agents-for-room (:agent-ids node) agents-by-id)
-        agent-nodes (mapv #(adapt-agent % [:room (:slug node)]) agents-here)
-        child-nodes (mapv #(adapt-node % agents-by-id) (:children node))
+        agent-nodes (mapv #(adapt-agent % [:room (:slug node)] agent-stats) agents-here)
+        child-nodes (mapv #(adapt-node % agents-by-id room-stats agent-stats) (:children node))
         agent-count (count agents-here)
-        st          (room-stats-cached (rstore/slug->room-id (:slug node)))]
+        st          (get room-stats (:id node))]
     {:id     [:room (:slug node)]
      :label  (str "# " (or (:title node) (:slug node))
                   (when (pos? agent-count) (str "  [" agent-count "]"))
@@ -374,8 +306,8 @@
      :children (concat agent-nodes child-nodes)}))
 
 (defn- adapt-fork-node
-  [node agents-by-id]
-  (let [child-nodes (mapv #(adapt-node % agents-by-id) (:children node))]
+  [node agents-by-id room-stats agent-stats]
+  (let [child-nodes (mapv #(adapt-node % agents-by-id room-stats agent-stats) (:children node))]
     {:id    [:fork (:id node)]
      :label (str "⎘ " (or (:title node) (:slug node)))
      :kind  :fork
@@ -384,24 +316,24 @@
 
 (defn- adapt-node
   "Dispatch on :kind — registry rooms and forks share the same recursive shape."
-  [node agents-by-id]
+  [node agents-by-id room-stats agent-stats]
   (case (:kind node)
-    :fork (adapt-fork-node node agents-by-id)
-    (adapt-room node agents-by-id)))
+    :fork (adapt-fork-node node agents-by-id room-stats agent-stats)
+    (adapt-room node agents-by-id room-stats agent-stats)))
 
 (defn- adapt-tree-value
   "Convert a dvergr.rooms.tree value (now a flat tree from the room
    registry) to a vector of spindel-tui tree-component nodes. Top-level
    synthetic 'Agents' group holds every registered agent so the user
    has an entry point even when no rooms exist yet."
-  [tree-value]
+  [tree-value room-stats agent-stats]
   (let [agents       (:agents tree-value)
         agents-by-id (into {} (map (juxt :id identity)) agents)
         agents-group {:id    [:group :agents]
                       :label (str "Agents  [" (count agents) "]")
                       :kind  :agents-group
-                      :children (mapv #(adapt-agent % [:group :agents]) agents)}
-        room-nodes   (mapv #(adapt-node % agents-by-id) (:roots tree-value))]
+                      :children (mapv #(adapt-agent % [:group :agents] agent-stats) agents)}
+        room-nodes   (mapv #(adapt-node % agents-by-id room-stats agent-stats) (:roots tree-value))]
     (vec (cons agents-group room-nodes))))
 
 ;; ============================================================================
@@ -411,18 +343,18 @@
 (defn- tree-view
   "Render the rooms+agents tree using the spindel-tui tree component."
   [signals width height]
-  (let [tree-state @(:tree signals)
+  (let [tree-state (:tree signals)
         inner-w    (- width 4)
         ;; System rollup strip (same source the web dashboard's #system panel
         ;; renders) — reserve its line before sizing the tree viewport.
-        sys         (system-stats-cached)
+        sys         (:system-stats (:view-data signals))
         sys-str     (when sys
                       (str (:room-count sys) " rooms  ·  "
                            (:message-count sys) " msgs  ·  "
                            (:agents-online sys) " online  ·  "
                            (rstats/fmt-cost (:cost-dollars sys)) " spend"))
         ;; Pending fork merge/discard confirmation or its result toast.
-        confirm     (some-> (:fork-confirm signals) deref)
+        confirm     (:fork-confirm signals)
         confirm-str (some-> (or (:label confirm) (:msg confirm)))
         available-h (- height 5 (if sys-str 1 0) (if confirm-str 1 0))
         ;; Tell the tree component its viewport height so the cursor
@@ -459,7 +391,7 @@
                          "Type a slug (URL-friendly, e.g. \"my-project\"). Enter to create, Esc to cancel.")
                inner-w)
      (box-line "" inner-w)
-     (box-line (ti/view @(:input signals)) inner-w)
+     (box-line (ti/view (:input signals)) inner-w)
      (box-line "" inner-w)
      (separator-line width)
      ;; box-line pads to inner-w via s/string-width (ANSI-aware) — the hand-rolled
@@ -481,7 +413,7 @@
                          "Type an agent id (e.g. \"scribe\"). Enter to create, Esc to cancel.")
                inner-w)
      (box-line "" inner-w)
-     (box-line (ti/view @(:input signals)) inner-w)
+     (box-line (ti/view (:input signals)) inner-w)
      (box-line "" inner-w)
      (separator-line width)
      (box-line (s/render (s/style :fg (s/ansi256 240))
@@ -540,15 +472,15 @@
 (defn- agent-config-view
   [signals width _height]
   (let [inner-w  (- width 4)
-        id       @(:config-agent signals)
-        ctx      @tui-ctx-ref
-        a        (when id (binding [ec/*execution-context* ctx] (ops/get-agent id)))
-        idx      @(:config-field-idx signals)
-        editing? @(:config-editing? signals)
-        pick-idx @(:config-pick-idx signals)
-        confirm  @(:config-confirm signals)
-        edit-k   (:k (nth agent-cfg-fields idx))
-        opts     (when (and editing? a) (field-options a edit-k))]
+        id       (:config-agent signals)
+        {:keys [agent picker-options]} (:view-data signals)
+        a        (when (= id (:id agent)) agent)
+        idx      (:config-field-idx signals)
+        editing? (:config-editing? signals)
+        pick-idx (:config-pick-idx signals)
+        confirm  (:config-confirm signals)
+        opts     (when (and editing? a (= idx (:field-idx (:view-data signals))))
+                   picker-options)]
     (if-not a
       [(header-line "Agent" width)
        (box-line "" inner-w)
@@ -573,7 +505,7 @@
                          (:label (nth opts (max 0 (min (dec (count opts)) pick-idx))
                                       {:label ""}))
                          (and sel? editing?)
-                         (str (ti/value @(:input signals)) "▏")
+                         (str (ti/value (:input signals)) "▏")
                          :else (cfg-field-display a k))
                 line   (clip (str mark label ": " val suffix) inner-w)]
             (box-line (if sel? (s/render (s/style :fg s/cyan) line) line) inner-w)))
@@ -791,43 +723,24 @@
    participants, scrollable message list, and an input box for posting
    to the room.
 
-   Renders from the `:room-messages` signal — the current room's shared
-   reactive message view (`dvergr.rooms.messages`), mirrored into the signal
-   map by the room mirror (see `start-room-mirror!`). No per-render store read,
-   no bus subscription here — the render just tracks one signal."
+   The room mirror supplies the transcript, and the snapshot driver supplies
+   the header, stats, and fork details."
   [signals width height]
-  (let [;; The shared room signal's value, mirrored in by start-room-mirror!.
-        ;; Tracking this (a signal-map entry) re-renders on every new message.
-        msgs    @(:room-messages signals)
-        room-id (or @(:current-room signals) :daemon)
-        ;; :tui-ctx in spindel-tui's signal map is the raw
-        ;; ExecutionContext, not a signal — deref'ing it explodes.
-        ctx     (:tui-ctx signals)
-        room    (binding [ec/*execution-context* ctx]
-                  (rreg/lookup room-id))
+  (let [room-id (:current-room signals)
+        mirror  (:room-messages signals)
+        msgs    (when (= room-id (:id mirror)) (:messages mirror))
+        data    (:view-data signals)
+        {:keys [title participants room-stats agent-contexts fork-detail]}
+        (when (= room-id (:room-id data)) data)
         inner-w (- width 4)
-        title   (or (:title room) (name room-id) "(no room)")
-        agents  (when room
-                  (binding [ec/*execution-context* ctx]
-                    (vec (keys @(:participants room)))))
-        header  (str "# " title
-                     (when (seq agents)
+        header  (str "# " (or title (some-> room-id name) "daemon")
+                     (when (seq participants)
                        (str "  · participants: "
-                            (str/join ", " (map name agents)))))
-        ;; Stats strip — the SAME tokens the web room page shows
-        ;; (dvergr.rooms.stats/strip-parts), so the two surfaces agree.
-        room-st   (when room (room-stats-cached room-id))
-        stats-str (when room-st (str/join "  ·  " (rstats/strip-parts room-st)))
-        ;; Per-AGENT context bars (one per active agent in the room). Shown by
-        ;; default; Ctrl+E hides them to reclaim message space. There is no
-        ;; separate room-wide "global" bar — the per-agent view IS the context.
-        ctx-lines (when room
-                    (binding [ec/*execution-context* ctx]
-                      (when (boolean (some-> (:ctx-expanded? signals) deref))
-                        (mapv agent-context-line (rstats/room-agent-contexts room)))))
-        ;; Fork detail line (only when this room IS a fork) — its diff/history
-        ;; overview vs the parent, plus the merge/discard hint.
-        fd        (when (and room (forks/fork? room)) (fork-detail-cached room))
+                            (str/join ", " (map name participants)))))
+        stats-str (when room-stats (str/join "  ·  " (rstats/strip-parts room-stats)))
+        ctx-lines (when (:ctx-expanded? signals)
+                    (mapv agent-context-line agent-contexts))
+        fd        fork-detail
         fork-str  (when fd
                     (s/render (s/style :fg (s/ansi256 109))
                               (str "⎘ fork of " (:parent-slug fd) "  ·  " (name (:isolation fd))
@@ -839,18 +752,18 @@
                                                 (str "  ·  +" added " " (name store))))
                                    "  ·  " (:msgs-since fd) " new msgs"
                                    "    (Esc → tree: m merge · x discard)")))
-        trace?    (boolean (some-> (:trace? signals) deref))
+        trace?    (boolean (:trace? signals))
         msg-lines (mapcat #(render-room-message % inner-w trace?) msgs)
         ;; Reserve one line for the optimistic spinner (shown while the
         ;; agent is mid-turn — :status flipped on send, cleared by the
         ;; watcher when the reply lands). :status/:spinner are optional so
         ;; the headless harness (which omits them) still renders.
-        thinking?    (when-let [st (:status signals)] (= :running @st))
+        thinking?    (= :running (:status signals))
         spinner-line (when (and thinking? (:spinner signals))
-                       (spinner/view @(:spinner signals)))
+                       (spinner/view (:spinner signals)))
         ;; Voice capture status (^R) — shown above the input while recording
         ;; or transcribing, so the user sees the mic is live.
-        rec-line     (when-let [r (some-> (:recording signals) deref)]
+        rec-line     (when-let [r (:recording signals)]
                        (case (:state r)
                          :recording    (s/render (s/style :fg (s/ansi256 203))
                                                  "🎤 recording — ^R to stop")
@@ -861,12 +774,12 @@
                          nil))
         ;; `/`-popup: while the user types a command name, show the matching
         ;; commands (whole registry) above the input, selected one highlighted.
-        menu        (command-menu (ti/value @(:input signals)))
-        menu-idx    (when menu (max 0 (min (or (some-> (:cmd-idx signals) deref) 0)
+        menu        (:command-menu signals)
+        menu-idx    (when menu (max 0 (min (or (:cmd-idx signals) 0)
                                            (dec (count menu)))))
         menu-lines  (when menu (command-menu-lines menu menu-idx inner-w box-line))
-        available-h (- height 9 (count menu-lines) (if stats-str 1 0) (count ctx-lines) (if fork-str 1 0))
-        scroll      @(:scroll signals)
+        available-h (max 0 (- height 9 (count menu-lines) (if stats-str 1 0) (count ctx-lines) (if fork-str 1 0)))
+        scroll      (:scroll signals)
         n           (count msg-lines)
         max-scroll  (max 0 (- n available-h))
         scroll      (min scroll max-scroll)
@@ -874,7 +787,7 @@
         start       (max 0 (- end available-h))
         visible     (subvec (vec msg-lines) start end)
         empty-count (max 0 (- available-h (count visible)))
-        input-line  (ti/view @(:input signals))]
+        input-line  (ti/view (:input signals))]
     (concat
      [(header-line header width)]
      (when fork-str
@@ -912,14 +825,15 @@
    Includes running, awaiting-decision, AND recently-terminated entries
    (last 30s) so the user sees confirmation of their abort. Returns []
    if no chat-ctx is selected."
-  [signals]
-  (if-let [cctx @(:chat-ctx signals)]
+  [cctx]
+  (if cctx
     (->> (proc/list-processes cctx)
          (filter (fn [p]
                    (or (#{:running :awaiting-decision} (:status p))
                        (and (:since-term-ms p)
                             (< (:since-term-ms p) terminal-keep-ms)))))
-         (sort-by :started-at))
+         (sort-by :started-at)
+         vec)
     []))
 
 (defn- format-elapsed [ms]
@@ -933,8 +847,8 @@
   "Render the active processes list. Recently-terminated rows stay
    visible for ~30s so the user sees abort/completion confirmed."
   [signals width _height]
-  (let [procs (processes-list signals)
-        sel @(:proc-idx signals)
+  (let [procs (:processes (:view-data signals))
+        sel (:proc-idx signals)
         inner-w (- width 4)
         items (map-indexed
                (fn [idx p]
@@ -989,7 +903,7 @@
 (defn- dashboard-view
   "Dispatch to the appropriate view based on :view-mode."
   [signals width height]
-  (let [mode @(:view-mode signals)]
+  (let [mode (:view-mode signals)]
     (map #(pad-line % width)
          (case mode
            :tree         (tree-view signals width height)
@@ -1021,16 +935,13 @@
    from the room log and replies into the room, and the watcher re-renders.
    No session chat-ctx, no dispatch!, no response-sink."
   [daemon signals agent-id]
-  (binding [ec/*execution-context* @tui-ctx-ref]
-    (when-let [room (daemon/ensure-agent-room! daemon agent-id)]
-      ;; The room mirror follows :current-room — just point it at the room.
-      ;; Addressing is room-derived (room-target), so no agent selection needed.
-      (reset! (:current-room signals) (:id room))
-      (reset! (:input signals)
-              (ti/text-input-state :prompt "» "
-                                   :placeholder (str "Message " (name agent-id) "…")))
-      (reset! (:scroll signals) 0)
-      (reset! (:view-mode signals) :room))))
+  (when-let [room (daemon/ensure-agent-room! daemon agent-id)]
+    (reset! (:current-room signals) (:id room))
+    (reset! (:input signals)
+            (ti/text-input-state :prompt "» "
+                                 :placeholder (str "Message " (name agent-id) "…")))
+    (reset! (:scroll signals) 0)
+    (reset! (:view-mode signals) :room)))
 
 (defn- open-agent-config!
   "Enter the agent-config view for `agent-id` (fresh field selection)."
@@ -1042,39 +953,35 @@
   (reset! (:view-mode signals) :agent-config))
 
 (defn- edit-prompt-in-editor!
-  "Suspend the TUI, open $EDITOR on the agent's current system prompt (dumped to a
-   tmpfile), then persist the edited text back to the actor row. The prompt lives
-   in the DB (dvergr.agent.persona) — the tmpfile is a throwaway editing surface.
-   No-op if the controller exposes no :with-suspended (headless)."
-  [daemon controller id]
+  "Run the editor with the terminal suspended and own its process and temp file."
+  [controller id]
   (when-let [suspend (:with-suspended controller)]
-    (let [a   (binding [ec/*execution-context* @tui-ctx-ref] (ops/get-agent id))
-          tmp (java.io.File/createTempFile (str "dvergr-prompt-" (name id) "-") ".md")]
-      (spit tmp (or (:prompt a) ""))
-      (suspend
-       (fn []
+    (suspend
+     (fn []
+       (let [tmp (java.io.File/createTempFile (str "dvergr-prompt-" (name id) "-") ".md")]
          (try
-           (let [editor (or (System/getenv "EDITOR") (System/getenv "VISUAL") "vi")]
-             (-> (ProcessBuilder. ^java.util.List [editor (.getPath tmp)])
-                 (.inheritIO) (.start) (.waitFor)))
-           (binding [ec/*execution-context* @tui-ctx-ref]
-             (ops/update-agent! id {:prompt (slurp tmp)}))
+           (spit tmp (or (:prompt (ops/get-agent id)) ""))
+           (let [editor (or (System/getenv "EDITOR") (System/getenv "VISUAL") "vi")
+                 child (-> (ProcessBuilder. ^java.util.List [editor (.getPath tmp)])
+                           (.inheritIO) (.start))]
+             (try
+               (.waitFor child)
+               (ops/update-agent! id {:prompt (slurp tmp)})
+               (finally
+                 (when (.isAlive child)
+                   (.destroyForcibly child)
+                   (.waitFor child 2000 TimeUnit/MILLISECONDS)))))
            (finally (.delete tmp))))))))
 
 (defn- selected-room
-  "The live discourse Room for the selected tree node (room or fork), or nil —
-   the tree node only carries data, so resolve the real Room from the registry."
-  [daemon sel]
-  (when-let [id (:id (or (:room sel) (:fork sel)))]
-    (binding [ec/*execution-context* @tui-ctx-ref]
-      (rreg/lookup id))))
+  "Resolve the live Room for the tree's selected room or fork."
+  [sel]
+  (some-> (or (:room sel) (:fork sel)) :id rreg/lookup))
 
 (defn- run-fork-action!
-  "Execute a confirmed fork action (:merge or :discard) and stash a result
-   message in :fork-confirm for the footer. Invalidates the stats cache so the
-   tree refreshes."
-  [daemon signals action room]
-  (let [res (binding [ec/*execution-context* @tui-ctx-ref]
+  "Execute a confirmed fork action and show the result in the tree footer."
+  [signals action room]
+  (let [res (binding [v2/*world* (:ctx room)]
               (case action
                 :merge   (forks/merge! room)
                 :discard (forks/discard! room)))
@@ -1083,17 +990,53 @@
                            :merge   (str "✓ merged into " (or (:parent-slug res) "parent"))
                            :discard "✓ fork discarded")
               :else      (str "✗ " (name action) " failed: " (:error res)))]
-    (reset! room-stats-cache {})
     (reset! (:fork-confirm signals) {:msg msg})))
 
+(defn- stop-recording! [recording]
+  (when-let [handle (first (reset-vals! recording nil))]
+    (rec/stop! handle)))
+
+(defn- voice-input!
+  [signals {:keys [submit! publish! recording]}]
+  (let [rsig (:recording signals)
+        state (:state @rsig)
+        rid @(:current-room signals)
+        flash! (fn [msg]
+                 (let [failure {:state :failed :msg msg}]
+                   (publish! #(reset! rsig failure))
+                   (submit! (fn []
+                              (Thread/sleep 2500)
+                              (publish! #(compare-and-set! rsig failure nil))))))]
+    (cond
+      (= state :recording)
+      (let [room (rreg/lookup rid)]
+        (reset! rsig {:state :transcribing})
+        (submit!
+         (fn []
+           (let [bytes (stop-recording! recording)
+                 text (when bytes (stt/transcribe {:bytes bytes :mime "audio/wav"}))]
+             (cond
+               (and text room)
+               (do
+                 (room-post! room (str "🎤 " text)
+                             #(when (= rid (v2/value (:current-room signals) 5000 nil))
+                                (publish! (fn [] (reset! (:status signals) :running)))))
+                 (publish! #(reset! rsig nil)))
+
+               (nil? bytes) (flash! "no audio captured — check mic / DVERGR_RECORD_CMD")
+               :else (flash! "no speech recognized"))))))
+
+      (and rid (not= state :transcribing))
+      (if-let [handle (rec/start!)]
+        (do (reset! recording handle)
+            (reset! rsig {:state :recording}))
+        (flash! "no recorder (need pw-record or arecord)")))))
+
 (defn- dashboard-on-key
-  "Handle key events for the dashboard. `controller-atom` holds the spindel-tui
-   controller (for runtime capabilities like mouse). Room input is posted
-   straight into the current room via `room-post!` (canonical addressing)."
-  [daemon signals {:keys [key] :as event} controller-atom]
+  "Handle input on the host using the controller's signal handles."
+  [daemon signals {:keys [key] :as event} controls]
   (let [mode @(:view-mode signals)
-        ;; /-popup open? (only in the room view, while typing a command name)
-        menu (when (= mode :room) (command-menu (ti/value @(:input signals))))]
+        menu (when (= mode :room) (some-> (:command-menu signals) deref))]
     (cond
       ;; /-popup navigation/completion — BEFORE the global Tab/quit/enter
       ;; handlers. ↑/↓ move the selection; Tab AND Enter COMPLETE the selected
@@ -1122,7 +1065,7 @@
       ;; terminal gets the mouse back so the user can select + copy text.
       (= key "ctrl+o")
       (let [on? (swap! (:mouse? signals) not)]
-        (when-let [set-mouse! (:set-mouse! @controller-atom)]
+        (when-let [set-mouse! (:set-mouse! controls)]
           (set-mouse! on?)))
 
       ;; Tree view: drive the spindel-tui tree component
@@ -1154,9 +1097,11 @@
 
         ;; A pending fork merge/discard confirmation captures keys first.
         (and (some? @(:fork-confirm signals)) (:action @(:fork-confirm signals)))
-        (let [{:keys [action room]} @(:fork-confirm signals)]
+        (let [{:keys [action room-id]} @(:fork-confirm signals)]
           (cond
-            (= key "y") (run-fork-action! daemon signals action room)
+            (= key "y") (if-let [room (rreg/lookup room-id)]
+                          (run-fork-action! signals action room)
+                          (reset! (:fork-confirm signals) nil))
             (#{"n" "esc" "escape"} key) (reset! (:fork-confirm signals) nil)
             :else nil))
 
@@ -1167,10 +1112,9 @@
         ;; `f` — fork the selected room/fork into an isolated branch (:ctx),
         ;; so it can be merged or discarded later.
         (= key "f")
-        (when-let [room (selected-room daemon (tree-c/selected-node @(:tree signals)))]
-          (binding [ec/*execution-context* (:tui-ctx signals)]
-            (forks/fork! room))
-          (reset! room-stats-cache {}))
+        (when-let [room (selected-room (tree-c/selected-node @(:tree signals)))]
+          (binding [v2/*world* (:ctx room)]
+            (forks/fork! room)))
 
         ;; `m` — merge the selected FORK back into its parent. Pressing `m` IS the
         ;; decision to merge, so a real (:ctx) fork goes straight to
@@ -1180,43 +1124,41 @@
         ;; reconciliation LLM call doesn't block the UI. A :none (conversational)
         ;; fork is just a log append → confirm.
         (= key "m")
-        (let [room (selected-room daemon (tree-c/selected-node @(:tree signals)))]
+        (let [room (selected-room (tree-c/selected-node @(:tree signals)))]
           (when (forks/fork? room)
             (if (forks/ctx-fork? room)
               (do
                 (reset! (:fork-confirm signals) {:msg (str "⟳ merging " (:slug room) "…")})
-                (future
-                  (binding [ec/*execution-context* (:tui-ctx signals)]
-                    (let [res (try (forks/reconcile-merge! room)
-                                   (catch Throwable t {:ok? false :error (.getMessage t)}))
-                          msg (cond
-                                (and (:ok? res) (:reconciled res))
-                                (str "✓ reconciled " (:slug room) " · "
-                                     (:reconciled res) " field conflict(s) resolved")
-                                (:ok? res) (str "✓ merged " (:slug room))
-                                :else      (str "merge failed: " (:error res)))]
-                      (reset! room-stats-cache {})
-                      (reset! (:fork-confirm signals) {:msg msg})))))
+                (let [{:keys [submit! publish!]} controls]
+                  (submit!
+                   (fn []
+                     (let [res (try
+                                 (binding [v2/*world* (:ctx room)] (forks/reconcile-merge! room))
+                                 (catch Exception t {:ok? false :error (.getMessage t)}))
+                           msg (cond
+                                 (and (:ok? res) (:reconciled res))
+                                 (str "✓ reconciled " (:slug room) " · "
+                                      (:reconciled res) " field conflict(s) resolved")
+                                 (:ok? res) (str "✓ merged " (:slug room))
+                                 :else (str "merge failed: " (:error res)))]
+                       (publish! #(reset! (:fork-confirm signals) {:msg msg})))))))
               (reset! (:fork-confirm signals)
-                      {:action :merge :room room
+                      {:action :merge :room-id (:id room)
                        :label (str "Merge " (:slug room) " (conversational) into parent?  y / n")}))))
 
         ;; `x` — discard the selected FORK (deletes its branch) (confirm).
         (= key "x")
-        (let [room (selected-room daemon (tree-c/selected-node @(:tree signals)))]
+        (let [room (selected-room (tree-c/selected-node @(:tree signals)))]
           (when (forks/fork? room)
             (reset! (:fork-confirm signals)
-                    {:action :discard :room room
+                    {:action :discard :room-id (:id room)
                      :label (str "Discard " (:slug room) " — deletes its branch.  y / n")})))
 
         ;; `d` — delete (archive) the currently-selected room (shared op).
         (= key "d")
         (let [sel (tree-c/selected-node @(:tree signals))]
           (when (and sel (or (= :room (:kind sel)) (= :fork (:kind sel))))
-            (let [room (or (:room sel) (:fork sel))]
-              (binding [ec/*execution-context* (:tui-ctx signals)]
-                (rooms/archive-room! room))
-              (reset! room-stats-cache {}))))
+            (rooms/archive-room! (or (:room sel) (:fork sel)))))
 
         :else
         (let [;; Forward navigation/toggle keys to the component
@@ -1296,7 +1238,6 @@
             (do ;; the op stops the live participant then retracts the row+persona
                 ;; — one definition of "delete an agent", shared with web + MCP.
               (dops/invoke daemon dvergr.principal/local-principal :agent/delete {:id (name id)})
-              (reset! room-stats-cache {})
               (reset! (:config-confirm signals) nil)
               (reset! (:config-agent signals) nil)
               (reset! (:view-mode signals) :tree))
@@ -1306,7 +1247,7 @@
           ;; editing a field — pickers (model/provider) vs free-text
           editing?
           (let [{:keys [k]} (nth agent-cfg-fields idx)
-                a    (binding [ec/*execution-context* (:tui-ctx signals)] (ops/get-agent id))
+                a    (ops/get-agent id)
                 opts (field-options a k)]
             (if opts
               ;; picker keys
@@ -1317,16 +1258,14 @@
                   (or (= key "k") (= key :up))   (reset! (:config-pick-idx signals) (max 0 (dec p)))
                   (= key "enter")
                   (let [v (:value (nth opts (max 0 (min (dec n) p))))]
-                    (binding [ec/*execution-context* (:tui-ctx signals)]
-                      (ops/update-agent! id {k v}))
+                    (ops/update-agent! id {k v})
                     (reset! (:config-editing? signals) false))
                   :else nil))
               ;; free-text keys
               (cond
                 (= key "escape") (reset! (:config-editing? signals) false)
                 (= key "enter")
-                (do (binding [ec/*execution-context* (:tui-ctx signals)]
-                      (ops/update-agent! id {k (parse-cfg-field k (ti/value @(:input signals)))}))
+                (do (ops/update-agent! id {k (parse-cfg-field k (ti/value @(:input signals)))})
                     (reset! (:config-editing? signals) false))
                 :else (swap! (:input signals) #(ti/handle-key % event)))))
 
@@ -1339,7 +1278,7 @@
             (or (= key "j") (= key :down)) (reset! (:config-field-idx signals) (mod (inc idx) nf))
             (or (= key "k") (= key :up))   (reset! (:config-field-idx signals) (mod (dec idx) nf))
             (or (= key "e") (= key "enter"))
-            (let [a   (binding [ec/*execution-context* (:tui-ctx signals)] (ops/get-agent id))
+            (let [a   (ops/get-agent id)
                   {:keys [k]} (nth agent-cfg-fields idx)
                   opts (field-options a k)]
               (if opts
@@ -1355,7 +1294,7 @@
                             (ti/set-value (ti/text-input-state :prompt "» ")
                                           (cfg-field-display a k)))
                     (reset! (:config-editing? signals) true))))
-            (= key "p") (edit-prompt-in-editor! daemon @controller-atom id)
+            (= key "p") (edit-prompt-in-editor! controls id)
             (= key "c") (open-agent-chat! daemon signals id)
             (= key "x") (reset! (:config-confirm signals)
                                 (str "Delete agent " (name id)
@@ -1371,8 +1310,7 @@
             ;; A turn is in flight → Esc cancels it (stay in the room). The
             ;; turn loop bails at the next boundary + the in-flight SSE aborts;
             ;; the agent posts "[cancelled by user]" which the watcher renders.
-            (binding [ec/*execution-context* (:tui-ctx signals)]
-              (daemon/cancel-room-turn! daemon room-id))
+            (daemon/cancel-room-turn! daemon room-id)
             ;; Idle → Esc leaves the room (the mirror clears :room-messages
             ;; when :current-room becomes nil).
             (do (reset! (:current-room signals) nil)
@@ -1401,58 +1339,25 @@
         (= key "ctrl+e")
         (when (:ctx-expanded? signals) (swap! (:ctx-expanded? signals) not))
 
-        ;; Ctrl+R — voice input. First press starts mic capture; second press
-        ;; stops, transcribes (off the UI thread via dvergr.audio.stt — the
-        ;; same STT path the web mic + REPL voice! use), and posts the 🎤
-        ;; transcript through room-post!, exactly like typed input.
         (= key "ctrl+r")
-        (when-let [rsig (:recording signals)]
-          (letfn [(flash! [msg]
-                    ;; Surface a transient failure, then self-clear — but only
-                    ;; if still showing it (don't wipe a new recording the user
-                    ;; may have started in the meantime).
-                    (reset! rsig {:state :failed :msg msg})
-                    (future (Thread/sleep 2500)
-                            (swap! rsig #(if (= :failed (:state %)) nil %))))]
-            (if-let [{:keys [handle]} @rsig]
-              ;; Recording → stop + transcribe + post.
-              (let [room (rreg/lookup @(:current-room signals))]
-                (reset! rsig {:state :transcribing})
-                (future
-                  (let [bytes (rec/stop! handle)
-                        text  (when bytes (stt/transcribe {:bytes bytes :mime "audio/wav"}))]
-                    (cond
-                      (and text room)
-                      (do (binding [ec/*execution-context* (:tui-ctx signals)]
-                            (room-post! signals room (str "🎤 " text)))
-                          (reset! rsig nil))
-                      ;; Empty capture (bad mic / device) vs captured-but-silent
-                      ;; — distinct hints so the user knows which to chase.
-                      (nil? bytes) (flash! "no audio captured — check mic / DVERGR_RECORD_CMD")
-                      :else        (flash! "no speech recognized")))))
-              ;; Idle → start recording (only in a room; needs a recorder).
-              (when @(:current-room signals)
-                (if-let [handle (rec/start!)]
-                  (reset! rsig {:handle handle :state :recording})
-                  (flash! "no recorder (need pw-record or arecord)"))))))
+        (voice-input! signals controls)
 
         (= key "enter")
         (let [text (str/trim (ti/value @(:input signals)))]
           (when (seq text)
-            (binding [ec/*execution-context* (:tui-ctx signals)]
-              (cond
+            (cond
                 ;; Slash command — dispatch through the unified registry. If it
                 ;; handles the input, we don't post it as a normal message.
-                (commands/command-input? text)
-                (commands/execute! text (command-host-ctx daemon signals))
+              (commands/command-input? text)
+              (commands/execute! text (command-host-ctx daemon signals))
 
                 ;; Chat: post into the current room, addressed by the canonical
                 ;; room rule (room-post! → discourse/room-target). A DM (or a fork
                 ;; of one) addresses its agent; a group broadcasts. No UI-state
                 ;; addressing, no per-room adapter indirection.
-                :else
-                (when-let [room (rreg/lookup @(:current-room signals))]
-                  (room-post! signals room text)))))
+              :else
+              (when-let [room (rreg/lookup @(:current-room signals))]
+                (room-post! room text #(reset! (:status signals) :running)))))
           (reset! (:scroll signals) 0)
           (swap! (:input signals) ti/reset))
 
@@ -1478,18 +1383,15 @@
           (swap! (:proc-idx signals) #(max 0 (dec %)))
 
           (and focused (= key "a"))
-          (binding [ec/*execution-context* (:tui-ctx signals)]
-            (proc/directive! cctx (:id focused)
-                             {:type :abort :reason "user aborted via TUI"}))
+          (proc/directive! cctx (:id focused)
+                           {:type :abort :reason "user aborted via TUI"})
 
           (and focused (= key "c"))
-          (binding [ec/*execution-context* (:tui-ctx signals)]
-            (proc/directive! cctx (:id focused) {:type :continue}))
+          (proc/directive! cctx (:id focused) {:type :continue})
 
           (and focused (= key "e"))
-          (binding [ec/*execution-context* (:tui-ctx signals)]
-            (proc/directive! cctx (:id focused)
-                             {:type :extend-budget :dollars 0.10}))))
+          (proc/directive! cctx (:id focused)
+                           {:type :extend-budget :dollars 0.10})))
 
       ;; Sessions view - no special keys
       :else nil)))
@@ -1498,174 +1400,293 @@
 ;; Public API
 ;; ============================================================================
 
-(defn- start-spinner-driver!
-  "Tick the spinner signal every 80ms while :status is :running.
+(def ^:private shutdown-timeout-ms 10000)
 
-   Animation drivers must live OUTSIDE the render fn in the spin-native
-   model — calling (swap! (:spinner signals) ...) from inside the
-   render fn would re-fire the render-spin unboundedly (the spinner
-   signal is tracked). This thread does the swaps from a non-tracked
-   thread; the render-spin picks them up reactively."
-  [{:keys [ctx running signals]}]
-  (doto (Thread.
-         ^Runnable
-         (fn []
-           (binding [ec/*execution-context* ctx]
-             (while @running
-               (try
-                 (when (= :running @(:status signals))
-                   (swap! (:spinner signals) spinner/tick))
-                 (Thread/sleep 80)
-                 (catch InterruptedException _ nil)))))
-         "dvergr-tui-spinner")
-    (.setDaemon true)
-    (.start)))
+(defn- cleanup! [cleanups]
+  (let [failure (reduce (fn [^Throwable failure stop!]
+                          (try
+                            (stop!)
+                            failure
+                            (catch Throwable error
+                              (when (and failure (not (identical? failure error)))
+                                (.addSuppressed failure error))
+                              (or failure error))))
+                        nil cleanups)]
+    (when failure (throw failure))))
 
-(defn- start-tree-adapter!
-  "Mirror the daemon's rooms-tree signal (a v2 signal in its control world,
-   `dvergr.rooms.tree`) into the TUI tree-component state: a host `observe!`
-   whose callback writes the TUI's own signal. Returns the unobserve fn.
+(defn- own-task! [own! task]
+  (own! #(v2/release! task))
+  (own! #(do
+           (v2/cancel-task! task)
+           (when-not (v2/await-joined task shutdown-timeout-ms false)
+             (throw (ex-info "TUI task did not join" {}))))))
 
-   Auto-expands the top-level :agents group on first build so the user
-   sees the agent list immediately on startup."
-  [{:keys [ctx signals]}]
-  (when-let [tree (rooms-tree/tree-signal)]
-    (let [first-build? (atom true)]
-      (v2/observe!
-       tree
-       (fn [tree-value err?]
-         (if err?
-           (binding [*out* *err*] (println "tree-adapter error:" tree-value))
-           (let [nodes (adapt-tree-value tree-value)]
-             (binding [ec/*execution-context* ctx]
-               (swap! (:tree signals)
-                      (fn [state]
-                        (let [next-state (tree-c/set-roots state nodes)]
-                          (if @first-build?
-                            (do (reset! first-build? false)
-                                (tree-c/set-expanded next-state #{[:group :agents]}))
-                            next-state))))))))))))
+(defn- publish-to-ui! [world accepting? f]
+  (when @accepting?
+    (try
+      (v2/send-world! world #(when @accepting? (f)))
+      (catch clojure.lang.ExceptionInfo e
+        (when (or @accepting? (not (:spindel/released (ex-data e))))
+          (throw e))))))
+
+(defn- start-spinner-driver! [{:keys [world signals]} own!]
+  (let [{:keys [status spinner]} signals]
+    (binding [v2/*world* world]
+      (own-task! own!
+                 (v2/task-with {:fork-local true}
+                               (loop []
+                                 (v2/sleep 80)
+                                 (when (= :running (v2/await status))
+                                   (swap! spinner spinner/tick))
+                                 (recur)))))))
 
 (defn- start-room-mirror!
-  "Mirror the current room's shared message signal (dvergr.rooms.messages, a
-   v2 signal in the room's world) into the :room-messages signal the
-   render-spin tracks. A TUI spin tracks :current-room and re-targets one host
-   `observe!` on room switch; the observer copies each new transcript. No
-   per-client bus subscription, no store re-read — entering a room is just
-   `(reset! :current-room id)`. Also clears the optimistic spinner when an
-   agent reply (not the local echo, not tool activity) becomes the latest msg."
-  [{:keys [ctx signals]}]
-  ;; Clear the optimistic spinner when the addressed agent's TURN ENDS — drive
-  ;; it off the turn lifecycle, not reply-arrival, so a silent ([SKIP]) turn
-  ;; (which posts no message) still clears it instead of spinning forever.
-  (let [watch-key (random-uuid)
+  "Follow the selected room's shared transcript and turn lifecycle."
+  [{:keys [world signals]} publish! own!]
+  (let [{:keys [current-room room-messages status]} signals
+        selected (atom nil)
+        current-id (atom ::uninitialized)
+        selection-watch (Object.)
         unobserve (atom nil)
-        stopped? (atom false)
-        show! (fn [msgs]
-                (binding [ec/*execution-context* ctx]
-                  (reset! (:room-messages signals) msgs)
-                  (when (:status signals)
-                    (when-let [m (last msgs)]
-                      (when (and (not= :local (:from m)) (not= :tool (:role m)))
-                        (reset! (:status signals) :idle))))))
-        retarget! (fn [rid]
-                    (locking unobserve
-                      (when-not @stopped?
-                        (when-let [u @unobserve] (u) (reset! unobserve nil))
-                        (if-let [room (when rid (rreg/lookup rid))]
+        retargets (v2/mailbox world)
+        watch-key (random-uuid)
+        show! (fn [token rid messages]
+                (publish!
+                 #(when (and (identical? token @selected) (= rid @current-id))
+                    (reset! room-messages {:id rid :messages messages})
+                    (when-let [latest (peek messages)]
+                      (when (and (not= :local (:from latest)) (not= :tool (:role latest)))
+                        (reset! status :idle))))))
+        retarget! (fn [[token rid]]
+                    (when-let [withdraw (first (reset-vals! unobserve nil))]
+                      (withdraw))
+                    (when (identical? token @selected)
+                      (if-let [room (when rid (rreg/lookup rid))]
+                        (try
                           (reset! unobserve
                                   (v2/observe! (rmsg/messages-signal room)
-                                               (fn [msgs err?]
-                                                 (when-not err? (show! (vec msgs))))))
-                          (show! [])))))]
+                                               (fn [messages error?]
+                                                 (when-not error?
+                                                   (show! token rid (vec messages))))))
+                          (catch clojure.lang.ExceptionInfo error
+                            (when-not (:spindel/released (ex-data error))
+                              (throw error))
+                            (show! token rid [])))
+                        (show! token rid []))))]
+    (own! #(v2/release! retargets))
+    (own! #(when-let [withdraw @unobserve] (withdraw)))
+    ;; Invalidate queued deliveries at the write, even if the selector spin
+    ;; has yet to publish the new room and retarget its source observer.
+    (add-watch current-room selection-watch (fn [_ _ _ rid] (reset! current-id rid)))
+    (own! #(remove-watch current-room selection-watch))
+    (compare-and-set! current-id ::uninitialized
+                      (v2/value current-room shutdown-timeout-ms ::uninitialized))
     (turn/watch-room-turns!
      watch-key
      (fn [rid running?]
-       (binding [ec/*execution-context* ctx]
-         (when (and (not running?) (:status signals)
-                    (= rid @(:current-room signals)))
-           (reset! (:status signals) :idle)))))
-    (binding [ec/*execution-context* ctx]
-      (let [s (spin
-               (let [rid (iv/get-new (track (:current-room signals)))]
-                 (retarget! rid)
-                 ::room-synced))]
-        (s (fn [_] nil)
-           (fn [err]
-             (binding [*out* *err*]
-               (println "room-mirror error:" err))))))
-    (fn []
-      (turn/unwatch-room-turns! watch-key)
-      (locking unobserve
-        (reset! stopped? true)
-        (when-let [u @unobserve] (u) (reset! unobserve nil))))))
+       (let [token @selected]
+         (when-not running?
+           (publish! #(when (and (identical? token @selected) (= rid @current-id))
+                        (reset! status :idle)))))))
+    (own! #(turn/unwatch-room-turns! watch-key))
+    (binding [v2/*world* world]
+      (own-task! own!
+                 (v2/task-with {:fork-local true}
+                               (loop []
+                                 (let [target (v2/take! retargets)]
+                                   (v2/offload #(retarget! target)))
+                                 (recur))))
+      (let [selection (v2/spin (iv/get-new (v2/track current-room)))]
+        (own! #(v2/release! selection))
+        (own! (v2/observe! selection
+                           (fn [rid error?]
+                             (when-not error?
+                               (let [token (Object.)]
+                                 (reset! selected token)
+                                 (v2/post! retargets [token rid]))))))))))
+
+(defn- room-view-data [rid expanded?]
+  (when-let [room (rreg/lookup rid)]
+    (binding [v2/*world* (:ctx room)]
+      {:room-id rid
+       :title (:title room)
+       :participants (vec (keys @(:participants room)))
+       :room-stats (rstats/room-stats room)
+       :agent-contexts (when expanded? (rstats/room-agent-contexts room))
+       :fork-detail (forks/detail room)})))
+
+(defn- tree-view-data [daemon-world tree]
+  (binding [v2/*world* daemon-world]
+    (let [room-stats (into {}
+                           (keep (fn [node]
+                                   (when-let [room (rreg/lookup (:id node))]
+                                     [(:id node)
+                                      (binding [v2/*world* (:ctx room)]
+                                        (rstats/room-stats room))])))
+                           (mapcat #(tree-seq (comp seq :children) :children %) (:roots tree)))
+          agent-stats (into {} (map (fn [{:keys [id]}] [id (stats/get-stats id {:summary? false})])) (:agents tree))]
+      {:system-stats (rstats/system-stats)
+       :roots (adapt-tree-value tree room-stats agent-stats)})))
+
+(defn- view-data [daemon-world tree [mode rid expanded? id idx editing? chat]]
+  (case mode
+    :tree (tree-view-data daemon-world tree)
+    :room (when rid (room-view-data rid expanded?))
+    :agent-config (when-let [agent (ops/get-agent id)]
+                    {:agent agent :field-idx idx
+                     :picker-options (when editing? (field-options agent (:k (nth agent-cfg-fields idx))))})
+    :processes {:processes (processes-list chat)}
+    nil))
+
+(defn- start-snapshot-driver!
+  "Refresh display data off the world, on selection/tree changes and as stats age."
+  [{:keys [world signals]} daemon-world publish! own!]
+  (let [{:keys [view-mode current-room ctx-expanded? config-agent config-field-idx
+                config-editing? chat-ctx tree]} signals
+        output (:view-data signals)
+        source (atom nil)
+        painted (volatile! nil)
+        latest (atom nil)
+        wake (ArrayBlockingQueue. 1)
+        wake! #(.offer wake true)
+        refresh! (fn []
+                   (let [[token selection] @latest]
+                     (try
+                       (let [data (view-data daemon-world @source selection)]
+                         (publish!
+                          #(when (identical? token (first @latest))
+                             (when-not (= data @painted)
+                               (vreset! painted data)
+                               (reset! output data)
+                               (when-let [roots (:roots data)]
+                                 (swap! tree (fn [state]
+                                               (cond-> (tree-c/set-roots state roots)
+                                                 (empty? (:roots state))
+                                                 (tree-c/set-expanded #{[:group :agents]})))))))))
+                       (catch InterruptedException e (throw e))
+                       (catch Exception e
+                         (tel/log! {:level :warn :id ::snapshot-failed :error e}
+                                   "TUI display data refresh failed")))))]
+    (when-let [source-signal (rooms-tree/tree-signal)]
+      (own! (v2/observe! source-signal
+                         (fn [value error?]
+                           (when-not error?
+                             (reset! source value)
+                             (wake!))))))
+    (binding [v2/*world* world]
+      (let [selection (v2/spin
+                       [(iv/get-new (v2/track view-mode))
+                        (iv/get-new (v2/track current-room))
+                        (iv/get-new (v2/track ctx-expanded?))
+                        (iv/get-new (v2/track config-agent))
+                        (iv/get-new (v2/track config-field-idx))
+                        (iv/get-new (v2/track config-editing?))
+                        (iv/get-new (v2/track chat-ctx))])]
+        (own! #(v2/release! selection))
+        (own! (v2/observe! selection
+                           (fn [value error?]
+                             (when-not error?
+                               (reset! latest [(Object.) value])
+                               (wake!))))))
+      (own-task! own!
+                 (v2/task-with {:fork-local true}
+                               (loop []
+                                 (v2/offload #(do
+                                                (.poll wake 2500 TimeUnit/MILLISECONDS)
+                                                (when @latest (refresh!))))
+                                 (recur)))))))
+
+(defn- start-background-work! [world publish! own!]
+  (let [jobs (v2/mailbox world)]
+    (own! #(v2/release! jobs))
+    (binding [v2/*world* world]
+      (own-task! own!
+                 (v2/task-with {:fork-local true}
+                               (loop []
+                                 (let [job (v2/take! jobs)]
+                                   (v2/release!
+                                    (v2/task
+                                     (try
+                                       (v2/offload job)
+                                       (catch InterruptedException e (throw e))
+                                       (catch Exception e
+                                         (tel/log! {:level :warn :id ::background-failed :error e}
+                                                   "TUI background operation failed"))))))
+                                 (recur)))))
+    (fn [job] (publish! #(v2/post! jobs job)))))
 
 (defn run
-  "Start the TUI dashboard. Returns the controller and blocks until the
-   user quits.
-
-   The daemon must already be started. The TUI renders in an execution
-   context of its own (spindel-tui's); rooms are v2 worlds it reads with host
-   `observe!`: the room mirror (start-room-mirror!) follows :current-room and
-   that room's shared message signal (dvergr.rooms.messages), the tree adapter
-   follows the daemon's rooms tree (dvergr.rooms.tree)."
+  "Run the dashboard until the user quits. Dvergr owns its UI world because
+   its spinner, room mirror and snapshot driver share it with the controller."
   [daemon]
-  (let [ctx             (ctx/create-execution-context)
-        ;; Stash ctx for the stats helpers (room/tree/system strips), which
-        ;; run during render where no ctx may be bound.
-        _               (reset! tui-ctx-ref ctx)
-        ;; Holds the controller so the mouse-toggle key (handled in
-        ;; dashboard-on-key, which only gets `signals`) can reach :set-mouse!.
-        controller-atom (atom nil)
-        controller
-        (tui/start!
-         {:execution-context ctx
-           ;; mouse? true → wheel scroll works out of the box; Ctrl+O toggles it
-           ;; off so the user can select/copy text with the native terminal.
-          :mouse?  true
-          :signals {:view-mode      :tree
-                    :tree           (tree-c/tree-state)
-                    :chat-ctx       nil
-                    :current-room   nil
-                    :room-messages  []
-                    :trace?         false
-                    :ctx-expanded?  true
-                    :mouse?         true
-                    :proc-idx       0
-                    :cmd-idx        0
-                    :fork-confirm   nil
-                    :config-agent     nil
-                    :config-field-idx 0
-                    :config-editing?  false
-                    :config-pick-idx  0
-                    :config-confirm   nil
-                    :input          (ti/text-input-state :prompt "" :placeholder "Message agent...")
-                    :scroll         0
-                    :recording      nil
-                    :status         :idle
-                    :spinner        (spinner/spinner-state :dots :label "Thinking...")}
-          :render (fn [signals width height]
-                    (dashboard-view signals width height))
-          :on-key (fn [signals event]
-                    (dashboard-on-key daemon signals event controller-atom))})
-        _ (reset! controller-atom controller)]
-
-    ;; Spinner animation driver — side thread, NOT inside render.
-    (start-spinner-driver! controller)
-
-    ;; Room mirror: follow :current-room + its shared message signal into
-    ;; :room-messages (the render-spin tracks that).
-    (let [room-unobserve (start-room-mirror! controller)
-          ;; Tree adapter: keep the spindel-tui tree-component state in sync
-          ;; with dvergr.rooms.tree's signal. Single source of truth shared
-          ;; with the web dashboard.
-          tree-unobserve (start-tree-adapter! controller)]
-      ;; Block until the user quits.
-      (try
-        ((:await-quit controller))
-        (finally
-          (room-unobserve)
-          (when tree-unobserve (tree-unobserve))
-          (ctx/close-context! ctx)
-          (reset! tui-ctx-ref nil))))
-    controller))
+  (let [world (v2/world {:inline? false})
+        accepting? (atom true)
+        controller (atom nil)
+        cleanups (atom [])
+        failure (volatile! nil)
+        recording (atom nil)
+        own! #(swap! cleanups conj %)
+        publish! #(publish-to-ui! world accepting? %)]
+    (try
+      (own! #(stop-recording! recording))
+      (let [submit! (start-background-work! world publish! own!)
+            controls (atom {:submit! submit! :publish! publish! :recording recording})
+            app (tui/start!
+                 {:world world
+                  :mouse? true
+                  :signals {:view-mode :tree
+                            :tree (tree-c/tree-state)
+                            :view-data nil
+                            :chat-ctx nil
+                            :current-room nil
+                            :room-messages nil
+                            :trace? false
+                            :ctx-expanded? true
+                            :mouse? true
+                            :proc-idx 0
+                            :cmd-idx 0
+                            :command-menu nil
+                            :fork-confirm nil
+                            :config-agent nil
+                            :config-field-idx 0
+                            :config-editing? false
+                            :config-pick-idx 0
+                            :config-confirm nil
+                            :input (ti/text-input-state :prompt "" :placeholder "Message agent...")
+                            :scroll 0
+                            :recording nil
+                            :status :idle
+                            :spinner (spinner/spinner-state :dots :label "Thinking...")}
+                  :render dashboard-view
+                  :on-key (fn [signals event]
+                            (let [result (dashboard-on-key daemon signals event @controls)]
+                              (when-not (= :quit result)
+                                (let [menu (when (= :room @(:view-mode signals))
+                                             (command-menu (ti/value @(:input signals))))]
+                                  (when-not (= menu @(:command-menu signals))
+                                    (reset! (:command-menu signals) menu))))
+                              result))})]
+        (reset! controller app)
+        (swap! controls merge (select-keys app [:set-mouse! :with-suspended]))
+        (start-spinner-driver! app own!)
+        (start-room-mirror! app publish! own!)
+        (start-snapshot-driver! app (get-in daemon [:control :world]) publish! own!)
+        ((:await-quit app))
+        app)
+      (catch Throwable error
+        (vreset! failure error)
+        (throw error))
+      (finally
+        (reset! accepting? false)
+        (try
+          (cleanup!
+           (concat
+            (when-let [app @controller] [(:stop! app)])
+            (rseq @cleanups)
+            [#(v2/release-world! world)
+             #(when-not (v2/await-complete world shutdown-timeout-ms false)
+                (throw (ex-info "dvergr TUI world did not complete" {})))]))
+          (catch Throwable error
+            (if-let [^Throwable primary @failure]
+              (when-not (identical? primary error) (.addSuppressed primary error))
+              (throw error))))))))

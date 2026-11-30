@@ -16,7 +16,7 @@
             [dvergr.resource :as resource]
             [dvergr.room.store.datahike]
             [dvergr.tools :as tools]
-            [org.replikativ.spindel.engine.core :as ec]))
+            [org.replikativ.spindel.v2.core :as v2]))
 
 (def default-prompt
   (str "Work directly through the Dvergr SCI REPL. Execute the portable task "
@@ -128,7 +128,7 @@
         (run-with-cleanup-barrier
          room cleanup-group
          (fn []
-           (binding [ec/*execution-context* (:ctx room)]
+           (binding [v2/*world* (:ctx room)]
              @(experiment/run
                room team definition
                {renewal/verifier-ref (renewal/evaluator)}
