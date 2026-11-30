@@ -12,6 +12,7 @@
             [dvergr.resource.lifecycle :as lifecycle]
             [dvergr.resource.lifecycle-support :as support]
             [dvergr.resource.recovery :as recovery]
+            [dvergr.retention-support :as retention]
             [dvergr.room.registry :as registry]
             [dvergr.room.store :as room-store]
             [dvergr.room.store.datahike :as datahike-store]
@@ -26,7 +27,8 @@
             [kontor.governance :as kontor-governance]
             [kontor.resource :as kontor]
             [org.replikativ.spindel.v2.core :as v2]
-            [yggdrasil.protocols :as yp]))
+            [yggdrasil.protocols :as yp])
+  (:import [java.lang.ref WeakReference]))
 
 (def ^:private usd resource/microdollars)
 
@@ -300,10 +302,12 @@
         (d/discard fork)
         (d/close-room! parent)))))
 
-(deftest closing-a-parent-leaves-no-fork-of-its-lineage
-  ;; L8 with forks: after a parent's close every fork row is terminal and
-  ;; every world of the lineage completes (the layer's holder and settlement
-  ;; tables are spindel's: yggdrasil-test/completed-lineage-retires-holders-and-settlements)
+(defn- close-fork-lineage!
+  "Close a room with a granted fork, a closed fork and a fork of that fork,
+   asserting what the close owes them. Only weak references to the worlds of
+   the lineage leave this fn, and no assertion takes a room or a world as an
+   operand: Kaocha keeps the operands of every assertion in its history."
+  []
   (let [{:keys [room] :as ledger} (ledger-room 5)
         live (d/fork-room room {:isolation :ctx :fork-opts {:grant {usd 2M}}})
         closed (d/fork-room room {:isolation :ctx})
@@ -320,14 +324,25 @@
         (while (and (some #(or (not= :discarded (d/fork-status %)) (registry/lookup (:id %))) forks)
                     (< (System/currentTimeMillis) deadline))
           (Thread/sleep 20)))
-      (is (every? #(= :discarded (d/fork-status %)) forks))
-      (is (every? #(nil? (registry/lookup (:id %))) forks))
-      (is (every? #(= :discarded (:status (row %))) forks) "every fork row is terminal")
+      (is (= #{:discarded} (into #{} (map d/fork-status) forks)))
+      (is (empty? (keep #(registry/lookup (:id %)) forks)))
+      (is (= #{:discarded} (into #{} (map (comp :status row)) forks)) "every fork row is terminal")
       (sealed! room live)
       (is (= 5M (room-usd room)) "the wallets returned")
-      (doseq [w lineage]
-        (is (true? (v2/await-complete w 10000 false)) "each world of the lineage completes"))
+      (is (= [true true true true] (mapv #(v2/await-complete % 10000 false) lineage))
+          "each world of the lineage completes")
+      (mapv #(WeakReference. %) lineage)
       (finally (kontor-governance/ungovern! (:conn ledger))))))
+
+(deftest closing-a-parent-leaves-no-fork-of-its-lineage
+  ;; L8 with forks: after a parent's close every fork row is terminal, every
+  ;; world of the lineage completes and nothing keeps one reachable (the
+  ;; layer's holder and settlement tables are spindel's:
+  ;; yggdrasil-test/completed-lineage-retires-holders-and-settlements)
+  (doseq [world (close-fork-lineage!)]
+    (is (retention/collected? world)
+        (str "a world of the closed lineage is retained; tables holding it: "
+             (some-> (.get ^WeakReference world) retention/world-retainers)))))
 
 (deftest boot-recovery-seals-what-a-crash-left-leaves-first
   ;; a crash left two fork rows, a parent fork's and its child fork's whose
