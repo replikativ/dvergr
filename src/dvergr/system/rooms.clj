@@ -1740,7 +1740,7 @@
    prevent a no-op merge. Discard and persistence-only retries need no
    write grant. A fresh preflight, not a transaction with a grant writer."
   [slug fork]
-  (when-not (instance? org.replikativ.spindel.v2.yggdrasil.Fork fork)
+  (when-not (v2-ygg/fork-handle? fork)
     (throw (ex-info "Merge permission check requires a layer Fork"
                     {:type ::invalid-fork-handle})))
   (let [room-id (:room/id (sdb/room-by-slug slug))]

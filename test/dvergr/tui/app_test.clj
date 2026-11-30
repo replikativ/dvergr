@@ -22,7 +22,7 @@
             [org.replikativ.spindel-tui.harness :as h]
             [org.replikativ.spindel-tui.sinks :as sinks]
             [org.replikativ.spindel-tui.tui :as tui]
-            [org.replikativ.spindel.v2.rows :as rows]))
+            [org.replikativ.spindel.v2.diagnostics :as diag]))
 
 (def ^:private strip h/strip-ansi)
 (def ^:private timeout-ms 10000)
@@ -373,7 +373,7 @@
                   v2/release-world! (fn [world]
                                       (when (identical? world (:world (deref started 0 nil)))
                                         (deliver runs-at-release
-                                                 (aget ^objects world rows/W-RUNS)))
+                                                 (:runs (diag/census world))))
                                       (release! world))]
       (let [result (future (app/run {}))
             ctrl (deref started timeout-ms nil)]

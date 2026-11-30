@@ -26,7 +26,6 @@
             [kontor.governance :as kontor-governance]
             [kontor.resource :as kontor]
             [org.replikativ.spindel.v2.core :as v2]
-            [org.replikativ.spindel.v2.yggdrasil :as vygg]
             [yggdrasil.protocols :as yp]))
 
 (def ^:private usd resource/microdollars)
@@ -302,15 +301,15 @@
         (d/close-room! parent)))))
 
 (deftest closing-a-parent-leaves-no-fork-of-its-lineage
-  ;; L8 with forks: after a parent's close and its world's end no layer
-  ;; holder or settlement record of its lineage remains, and every fork row
-  ;; is terminal
+  ;; L8 with forks: after a parent's close every fork row is terminal and
+  ;; every world of the lineage completes (the layer's holder and settlement
+  ;; tables are spindel's: yggdrasil-test/completed-lineage-retires-holders-and-settlements)
   (let [{:keys [room] :as ledger} (ledger-room 5)
         live (d/fork-room room {:isolation :ctx :fork-opts {:grant {usd 2M}}})
         closed (d/fork-room room {:isolation :ctx})
         nested (d/fork-room live {:isolation :ctx})
         forks [live closed nested]
-        lineage (into #{} (map :ctx) (cons room forks))]
+        lineage (mapv :ctx (cons room forks))]
     (try
       (write-kb! live "work")
       (write-kb! nested "nested work")
@@ -326,13 +325,8 @@
       (is (every? #(= :discarded (:status (row %))) forks) "every fork row is terminal")
       (sealed! room live)
       (is (= 5M (room-usd room)) "the wallets returned")
-      (let [deadline (+ (System/currentTimeMillis) 10000)
-            held #(filter (fn [[_ e]] (contains? lineage (some-> @e :world (.get)))) @@#'vygg/holders)]
-        (while (and (seq (held)) (< (System/currentTimeMillis) deadline)) (Thread/sleep 20))
-        (is (empty? (held)) "no layer holder of the lineage remains"))
-      (is (not-any? (fn [[id _]] (contains? (set (map #(:id (d/fork-handle %)) forks)) id))
-                    @@#'vygg/settlements)
-          "no settlement record of the lineage remains")
+      (doseq [w lineage]
+        (is (true? (v2/await-complete w 10000 false)) "each world of the lineage completes"))
       (finally (kontor-governance/ungovern! (:conn ledger))))))
 
 (deftest boot-recovery-seals-what-a-crash-left-leaves-first
