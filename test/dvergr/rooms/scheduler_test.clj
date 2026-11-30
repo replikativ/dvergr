@@ -11,6 +11,7 @@
             [dvergr.discourse :as d]
             [dvergr.room.store.datahike :as store-dh]
             [dvergr.runtime.ctx :as rctx]
+            [dvergr.runtime.clock :as clock]
             [org.replikativ.spindel.v2.core :as v2]))
 
 ;; =============================================================================
@@ -207,3 +208,69 @@
       (close! room conn cfg)
       (is (true? (deref exited 0 false)) "the room's close joined the evaluation (L8)")
       (is (v2/complete? (:ctx room))))))
+
+(deftest identical-ticks-replay-the-same-durable-invocation-after-reopen
+  (let [[room conn cfg] (datahike-room "sched-tick-replay")
+        due (java.util.Date. 4102444800000)
+        at (java.util.Date. 4102444860000)
+        row {:schedule/agent-id :var :schedule/task "ONCE"
+             :schedule/kind :interval :schedule/interval-ms 600000
+             :schedule/next-fire due}
+        old (get @@#'rsched/room-schedulers (:id room))
+        transact dh/transact
+        attempted (promise)]
+    (try
+      (add-schedule! conn row)
+      (with-redefs [dh/transact (fn [c tx & more]
+                                  (if (and (identical? conn c) (:schedule/last-run (first tx)))
+                                    (do (deliver attempted true)
+                                        (throw (ex-info "lost schedule advance" {})))
+                                    (apply transact c tx more)))]
+        (rsched/tick! (:id room) at)
+        (is (true? (deref attempted 5000 ::timeout)))
+        (is (nil? (d/close-room! room))))
+      (is (true? (v2/await-joined (:ticker (:clock old)) 5000 false)))
+      (is (true? (v2/await-joined (:task old) 5000 false)))
+      (dh/release conn)
+      (let [reopened-conn (dh/connect cfg)
+            reopened (d/make-room {:id (:id room) :ctx (rctx/world) :store (store-dh/make reopened-conn)})
+            advanced (promise)
+            future-tick (java.util.Date. 4102444920000)]
+        (try
+          (with-redefs [dh/transact (fn [c tx & more]
+                                      (let [result (apply transact c tx more)]
+                                        (when (and (identical? reopened-conn c) (:schedule/last-run (first tx)))
+                                          (deliver advanced true))
+                                        result))]
+            (rsched/tick! (:id reopened) at)
+            (rsched/tick! (:id reopened) at)
+            (rsched/tick! (:id reopened) future-tick)
+            (is (true? (deref advanced 5000 ::timeout)))
+            (is (nil? (d/close-room! reopened))))
+          (is (= ["ONCE"] (mapv :content (d/messages reopened {:limit 10}))))
+          (finally (dh/release reopened-conn))))
+      (finally
+        (d/close-room! room)
+        (dh/delete-database cfg)))))
+
+(deftest room-tick-reader-owns-the-host-handler-through-join
+  (let [room (d/make-room {:id :room-tick-reader :ctx (rctx/world)})
+        spawn #(d/spawn-in! room %)
+        c (clock/start! (:ctx room) spawn)
+        at (java.util.Date. 4102444860000)
+        entered (promise)
+        exited (promise)
+        reader (clock/consume! c spawn
+                               (fn [tick]
+                                 (when (= at tick)
+                                   (deliver entered true)
+                                   (try (deref (promise) 5000 nil)
+                                        (finally (deliver exited true))))))]
+    (try
+      (clock/set-now! c at)
+      (is (true? (deref entered 5000 false)))
+      (is (nil? (d/close-room! room)))
+      (is (realized? exited))
+      (is (true? (v2/await-joined reader 0 false)))
+      (is (true? (v2/await-joined (:ticker c) 0 false)))
+      (finally (d/close-room! room)))))

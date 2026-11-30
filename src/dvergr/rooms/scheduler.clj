@@ -30,6 +30,7 @@
             [org.replikativ.spindel.v2.combinators :as vc]
             [dvergr.runtime.room-scope :as room-scope]
             [dvergr.runtime.host :as host]
+            [hasch.core :as hasch]
             [taoensso.telemere :as tel]))
 
 ;; room-id → {:incarnation uuid :clock Clock :task scheduler-task}: one
@@ -114,9 +115,13 @@
   [room conn ^java.util.Date now s]
   (let [aid (:schedule/agent-id s)]
     (when-not (:schedule/code s)
-      (disc/post! room (disc/message :scheduler aid (:schedule/task s) nil
-                                     {:source :scheduler
-                                      :schedule-id (:schedule/id s)})))
+      ;; A crash can leave the message durable with the schedule still due.
+      ;; The persisted slot names the same message on every replay.
+      (let [id (hasch/uuid [::invocation (:id room) (:schedule/id s) (:schedule/next-fire s)])]
+        (disc/post! room (assoc (disc/message :scheduler aid (:schedule/task s) nil
+                                              {:source :scheduler
+                                               :schedule-id (:schedule/id s)})
+                                :id id :thread-root-id id))))
     (let [next-fire (cron/compute-next-fire (assoc s :schedule/last-run now) now)]
       (dh/transact conn [(cond-> {:schedule/id (:schedule/id s)
                                   :schedule/last-run now}
