@@ -122,7 +122,7 @@
         ;; 0.1.150 fixes await/mult lost wakeups and untap cancellation races.
         ;; Engine v2: Z#66 cleanup (slices 1+2), no-change refusals (§5.1), restart rule.
         org.replikativ/spindel     {:git/url "https://github.com/replikativ/spindel"
-                                    :git/sha "2041bd52ac1246c3b6af161cbafbc4b3741fcde0"
+                                    :git/sha "787e501adf9a4288df80e6f71fdb8c0d6293e50e"
                                     :exclusions [org.replikativ/yggdrasil]}
         ;; probabilistic inference in forkable worlds, split out of spindel:
         ;; the sandbox's infer/ and dist/ namespaces (foerster.core, .dist).
