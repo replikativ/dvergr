@@ -889,16 +889,18 @@
      (settled-node node h operation))))
 
 (defn retry-settlement-commit!
-  "Run a settled node's failed post-commit hook again (the layer's
-   `recover!`; the `commit!` given to `settle-adoption!` is what runs: the
-   second argument is accepted for the old call shape and ignored). Returns
-   the node with its settlement status."
-  ([node] (retry-settlement-commit! node nil))
-  ([node _commit!]
-   (let [h (:fork/handle node)
-         owner (:fork/owner (d/settlement-descriptor h))]
-     (translating {} (vygg/recover! h {:owner owner}))
-     (settled-node node h (get-in node [:fork/settlement :operation])))))
+  "Retry a landed settlement's recorded post-commit callback. Returns the
+   node with its settlement status. Repeating a successful retry is safe."
+  [node]
+  (let [h (:fork/handle node)
+        owner (:fork/owner (d/settlement-descriptor h))
+        {:keys [status hook-status]} (vygg/status h)]
+    (when-not (and (#{:merged :discarded} status) (#{:failed :completed} hook-status))
+      (throw (ex-info "Fork has no landed settlement commit to recover"
+                      {:type ::not-commit-recoverable :status status})))
+    (when (= :failed hook-status)
+      (translating {} (vygg/recover! h {:owner owner})))
+    (settled-node node h (get-in node [:fork/settlement :operation]))))
 
 (defn- terminal? [h]
   (contains? #{:merged :discarded} (:status (vygg/status h))))

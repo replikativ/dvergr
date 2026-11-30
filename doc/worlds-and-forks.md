@@ -696,6 +696,15 @@ and settlement callbacks. If the post-commit hook fails after a decision lands,
 `dvergr.rooms.forks/retry-settlement-commit!` retries that hook. Release the
 adoption with `dvergr.rooms.forks/release-adoption!` once the whole tree settles.
 
+| Recovery state | Owner and retry |
+|---|---|
+| The adopted root is still `:transferred` after the split was refused | Retry `partition-adoption!` with the recorded leaf plan. |
+| The root is `:partitioned` and filing its leaf descriptors failed | The adopter retries its durable filing transaction with the same proposal and leaf IDs. Repeating `partition-adoption!` with the same plan returns the same leaves. |
+| Settlement was refused and compensation failed | The adopter retries its own compensation transaction against the original settlement intent. The node is still owned by the adopter. |
+| The stores settled and the node reports `:fork/settlement {:status :commit-failed}` | Call `retry-settlement-commit!` with the node. The original callback runs against the landed outcome. |
+| The substrate reports `:incomplete` | The substrate owner must recover the affine operation before any application commit retry. |
+| A deferred Run's discard projection could not be compensated | Use `retry-deferred-discard-abort!` on that deferred Run world. |
+
 Affine possession is not a current grant on the merge targets. Product adopters
 must check human decision authority and current originating-room grants before
 journaling a merge. `dvergr.system.rooms/assert-fork-merge-permitted!` supplies
