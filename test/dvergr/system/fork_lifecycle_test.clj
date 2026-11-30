@@ -253,7 +253,7 @@
             nested (d/fork-room fork {:isolation :ctx :fork-opts {:grant {usd 1M}}})]
         (write-kb! fork "unsettled work")
         (write-kb! nested "nested unsettled work")
-        (let [{:keys [abandoned not-abandoned stuck]} (d/stop-forks!)]
+        (let [{:keys [abandoned stuck]} (d/stop-forks!)]
           (is (empty? stuck))
           ;; the stop asks for the closes; the daemon's drain waits for them
           (sealed! room nested)
@@ -261,19 +261,13 @@
           (is (= 10M (room-usd room)) "the stop returned both wallets (B2)")
           (is (every? d/room-closed? [fork nested]) "their runtimes closed")
           ;; The stop is process-wide; only this test's forks are asserted.
-          (if (some #{(:id fork)} abandoned)
-            (do
-              (is (= #{(:id fork) (:id nested)} (set (filter #{(:id fork) (:id nested)} abandoned))))
-              (d/close-room! room)
-              (is (not-any? #(= :discarded (:status (row %))) [fork nested])
-                  "the parent's end discarded neither")
-              (is (contains? (set (yp/branches (systems/system (:ctx room) "room-kb-ledger")))
-                             (get-in (row fork) [:locators "room-kb-ledger" :branch]))
-                  "the branch is left to boot cleanup (F6a)"))
-            (do
-              (is (= #{(:id fork) (:id nested)} (set (filter #{(:id fork) (:id nested)} not-abandoned))))
-              (test-support/skip! (str "a-daemon-stop-returns-fork-wallets-and-leaves-forks-to-boot: "
-                                       "leaving branches and rows needs the layer's abandon! (spindel)"))))))
+          (is (= #{(:id fork) (:id nested)} (set (filter #{(:id fork) (:id nested)} abandoned))))
+          (d/close-room! room)
+          (is (not-any? #(= :discarded (:status (row %))) [fork nested])
+              "the parent's end discarded neither")
+          (is (contains? (set (yp/branches (systems/system (:ctx room) "room-kb-ledger")))
+                         (get-in (row fork) [:locators "room-kb-ledger" :branch]))
+              "the branch is left to boot cleanup (F6a)")))
       (finally (close-ledger! ledger)))))
 
 (deftest a-refused-merge-rebuilds-the-whole-runtime

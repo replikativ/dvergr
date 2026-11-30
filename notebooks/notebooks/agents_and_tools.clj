@@ -33,8 +33,9 @@
 ;; `llm-agent` takes an `:id`, a `:spec` (provider + model + system prompt), and a
 ;; set of `:tools` (names from the `dvergr.tools` registry). Here the agent gets
 ;; `clojure_eval` so it can *compute* the answer in the sandbox rather than guess
-;; it. `ask` posts a message and awaits exactly one reply (a `Spin[Message]`);
-;; `with-room` binds the room's execution context.
+;; it. `ask` posts a message and awaits exactly one reply (a computation of the
+;; reply Message); `with-room` binds the room's world where the host creates it,
+;; and `v2/value` demands it.
 
 (kind/code
  (pr-str
@@ -42,18 +43,22 @@
      (require '[dvergr.discourse :as d :refer [with-room]]
               '[dvergr.discourse.llm :as llm]
               '[dvergr.model.providers :as providers]
-              '[org.replikativ.spindel.spin.combinators :as comb])
+              '[dvergr.runtime.ctx :as rctx]
+              '[org.replikativ.spindel.v2.combinators :as vc]
+              '[org.replikativ.spindel.v2.core :as v2])
      (providers/ensure-initialized!)
-     (let [room (d/room :agent-demo)
+     (let [room (d/make-room {:id :agent-demo :ctx (rctx/world)})
            spec {:provider :fireworks
                  :model    "accounts/fireworks/models/kimi-k2p6"
                  :system-prompt "You are a terse Clojure assistant. Use clojure_eval to compute."}]
-       (with-room room
+       (try
          (d/join room (llm/llm-agent {:id :coder :spec spec :tools #{:clojure_eval}}))
-         (-> (comb/timeout (d/ask room :coder
-                             {:content "What is 17 * 23? Compute it with clojure_eval."})
+         (with-room room
+           (-> (vc/timeout (d/ask room :coder
+                                  {:content "What is 17 * 23? Compute it with clojure_eval."})
                            90000 {:content "[timed out]"})
-             deref :content))))))
+               v2/value :content))
+         (finally (d/close-room! room)))))))
 
 ;; ## Example reply
 ;;

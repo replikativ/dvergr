@@ -188,7 +188,7 @@
       (discourse/spawn-in!
        room
        #(v2/task
-         (deliver result {:in-body? (some? (v2/active-run))
+         (deliver result {:in-body? (boolean (v2/active-run))
                           :type (failure-type (fn [] (preparation/with-host-operation!
                                                        room (fn [_] (reset! dispatched true)))))})))
       (is (= {:in-body? true :type ::preparation/blocking-host-operation} (deref result 3000 ::timeout)))

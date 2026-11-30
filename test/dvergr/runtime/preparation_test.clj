@@ -25,7 +25,7 @@
                                          pending @(:resource lease)
                                          before @releases]
                                      (preparation/drain-room! room)
-                                     {:world v2/*world* :active? (some? (v2/active-run))
+                                     {:world v2/*world* :active? (boolean (v2/active-run))
                                       :pending pending :before before})))})))
             {:keys [refusal worker]} (v2/value task 3000 ::timeout)]
         (is (= ::preparation/blocking-cleanup refusal))

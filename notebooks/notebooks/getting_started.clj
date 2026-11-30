@@ -3,8 +3,9 @@
    rooms, participants, tagged messages, capability subscriptions, and the
    fork-and-merge proposal. Runs inline; no API keys, no network."
   (:require [notebooks.support :refer [settle]]
-            [org.replikativ.spindel.spin.cps :refer [spin]]
-            [dvergr.discourse :as d :refer [with-room]]
+            [dvergr.discourse :as d]
+            [dvergr.runtime.ctx :as rctx]
+            [org.replikativ.spindel.v2.core :as v2]
             [scicloj.kindly.v4.kind :as kind]))
 
 ;; # Getting started with dvergr
@@ -21,39 +22,39 @@
 
 ;; ## A room
 ;;
-;; A **Room** is a continuous-time message namespace with its own execution
-;; context (`:ctx` — a forkable spindel runtime + a Datahike database). Every
-;; operation on a room runs *inside* that context; we bind it once per block with
-;; `with-ctx` (the `dvergr.clients.client` surface binds it for you — here we work
-;; with the raw algebra to see the kernel directly).
+;; A **Room** is a continuous-time message namespace that owns a world (`:ctx` —
+;; a forkable spindel world, `dvergr.runtime.ctx/world`). Room operations take the
+;; room explicitly (host code that creates tasks or computations in the room's
+;; world binds it with `d/with-room`; the `dvergr.clients.client` surface does this
+;; for you — here we work with the raw algebra to see the kernel directly). Closing
+;; the room releases its world and joins everything it ran.
 
-(def room (d/room :hello))
+(def room (d/make-room {:id :hello :ctx (rctx/world)}))
 
 ;; ## A participant
 ;;
 ;; A **Participant** has an `:id` (its routing endpoint) and an `:on-message`
-;; that returns a `spin` yielding a reply-spec `{:to … :content …}` (or `nil` to
-;; stay silent). This one just echoes — swap it for `dvergr.discourse.llm/llm-agent`
-;; and the shape is identical.
+;; that returns a task (`v2/task`) whose value is a reply-spec `{:to … :content …}`
+;; (or `nil` to stay silent). The task runs in the room's world, inside the
+;; participant's own task. This one just echoes — swap it for
+;; `dvergr.discourse.llm/llm-agent` and the shape is identical.
 
 (defn echo-agent [id]
   (d/participant
    {:id id
     :on-message (fn [_p msg]
-                  (spin {:to (:from msg) :content (str "you said: " (:content msg))}))}))
+                  (v2/task {:to (:from msg) :content (str "you said: " (:content msg))}))}))
 
 (kind/hidden
- (with-room room
-   (d/join room (echo-agent :sage))
-   nil))
+ (do (d/join room (echo-agent :sage))
+     nil))
 
 ;; ## Post a message
 ;;
-;; `d/message` builds `[from to content]`; `d/post!` routes it. The agent's spin
+;; `d/message` builds `[from to content]`; `d/post!` routes it. The agent's task
 ;; runs asynchronously, so we let the engine `settle` before reading the log.
 
-(with-room room
-  (d/post! room (d/message :you :sage "hello, dvergr")))
+(d/post! room (d/message :you :sage "hello, dvergr"))
 
 (settle)
 
@@ -74,28 +75,27 @@
 (def audit-log (atom []))
 
 (kind/hidden
- (with-room room
-   (let [auditor (d/join room (d/participant
-                               {:id :auditor
-                                :on-message (fn [_p msg]
-                                              (spin (swap! audit-log conj
-                                                           (select-keys msg [:type :from]))
-                                                    nil))}))]
-     ;; subscribe the auditor to ALL :metric/cost messages, regardless of :to
-     (d/subscribe! room auditor [:type :metric/cost]))
+ (let [auditor (d/join room (d/participant
+                             {:id :auditor
+                              :on-message (fn [_p msg]
+                                            (v2/task (swap! audit-log conj
+                                                            (select-keys msg [:type :from :to]))
+                                                     nil))}))]
+   ;; subscribe the auditor to ALL :metric/cost messages, regardless of :to
+   (d/subscribe! room auditor [:type :metric/cost])
    nil))
 
-;; A message tagged `:metric/cost`, addressed to nobody in particular, still
-;; reaches the auditor via its tag subscription:
+;; A message tagged `:metric/cost`, addressed to someone else (`:billing`), still
+;; reaches the auditor via its tag subscription. (A message with no `:to` at all
+;; is a broadcast, which every participant's inbox receives anyway.)
 
-(with-room room
-  (d/post! room {:type :metric/cost :from :sage :payload {:usd 0.02}}))
+(d/post! room {:type :metric/cost :from :sage :to :billing :payload {:usd 0.02}})
 
 (settle)
 
 (kind/table @audit-log)
 
-;; The auditor saw a message addressed to no one — pure tag routing.
+;; The auditor saw a message addressed to `:billing` — pure tag routing.
 
 ;; ## Where to go next
 ;;

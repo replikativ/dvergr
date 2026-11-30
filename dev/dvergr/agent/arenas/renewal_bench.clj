@@ -8,7 +8,6 @@
   (:refer-clojure :exclude [run!])
   (:require [dvergr.activity :as activity]
             [dvergr.agent.arenas.renewal :as renewal]
-            [dvergr.agent.evaluation :as evaluation]
             [dvergr.agent.experiment :as experiment]
             [dvergr.agent.roster :as roster]
             [dvergr.agent.run :as run]
@@ -73,22 +72,27 @@
                        :available available}))))
   room)
 
-(defn- run-with-cleanup-barrier [room cleanup-group f]
-  (let [outcome (try
-                  {:value (f)}
-                  (catch Throwable error
-                    {:error error}))
-        cleanup-error (try
-                        (evaluation/await-cleanups-for! room cleanup-group)
-                        nil
-                        (catch Throwable error error))]
+(def ^:private join-ms
+  "How long the runner waits for the experiment's task to join after its
+   value (or failure) is in."
+  60000)
+
+(defn- value-then-join
+  "The value of the experiment task `t` (rethrowing its failure), returned
+   only once `t` has joined: it and everything it ran (the Run, its world's
+   certification or discard) stopped. The join is the cleanup barrier; a
+   join that does not come within `join-ms` fails the call."
+  [room t]
+  (let [outcome (try {:value (v2/value t)}
+                     (catch Throwable error {:error error}))
+        join-error (when-not (true? (v2/await-joined t join-ms false))
+                     (ex-info "The renewal experiment did not join"
+                              {:type ::not-joined :room/id (:id room)}))]
     (if-let [error (:error outcome)]
-      (do
-        (when cleanup-error
-          (.addSuppressed ^Throwable error ^Throwable cleanup-error))
-        (throw error))
-      (if cleanup-error
-        (throw cleanup-error)
+      (do (when join-error (.addSuppressed ^Throwable error ^Throwable join-error))
+          (throw error))
+      (if join-error
+        (throw join-error)
         (:value outcome)))))
 
 (defn run!
@@ -110,8 +114,7 @@
                  :model \"codex-subscription-sol\"})"
   [room candidate-opts]
   (preflight-room! room)
-  (let [cleanup-group (evaluation/cleanup-group)
-        environment (renewal/environment-def)
+  (let [environment (renewal/environment-def)
         team (candidate
               (roster/make-roster {:id :renewal/live-candidates})
               candidate-opts)
@@ -124,17 +127,16 @@
            {:id :business/renewal-live-probe-v1
             :environments [environment]})
           :candidates [agent]})
+        ;; a task of the room's runtime (the room owns it)
         result
-        (run-with-cleanup-barrier
-         room cleanup-group
-         (fn []
-           (binding [v2/*world* (:ctx room)]
-             @(experiment/run
-               room team definition
-               {renewal/verifier-ref (renewal/evaluator)}
-               {:parallelism 1
-                :cleanup-group cleanup-group
-                :world-setups {renewal/setup-ref (renewal/world-setup)}}))))
+        (value-then-join
+         room
+         (binding [v2/*world* (:ctx room)]
+           (experiment/run
+            room team definition
+            {renewal/verifier-ref (renewal/evaluator)}
+            {:parallelism 1
+             :world-setups {renewal/setup-ref (renewal/world-setup)}})))
         root-run-id (get-in result [:attempts 0 :attempt/run-id])]
     (assoc (select-keys result [:experiment :execution :attempts :scorecard])
            :host/tool-trace (host-tool-trace room root-run-id))))

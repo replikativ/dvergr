@@ -37,7 +37,7 @@
       (with-redefs [load/require!
                     (fn [symbol]
                       (when (= 'dvergr.intake.bash symbol)
-                        (deliver entered {:ctx v2/*world* :run (v2/active-run)})
+                        (deliver entered {:ctx v2/*world* :in-run? (boolean (v2/active-run))})
                         (wait-for-release! gate))
                       (require! symbol))]
         (d/join room (d/echo :sibling (:ctx room)))
@@ -53,7 +53,7 @@
         (let [worker (deref entered 30000 ::timeout)]
           (is (not= ::timeout worker))
           (is (identical? (:ctx room) (:ctx worker)))
-          (is (nil? (:run worker)) "native setup never inherits the engine spin identity")
+          (is (false? (:in-run? worker)) "native setup never runs inside an engine run")
           (is (not= ::timeout (ask! room :sibling "progress" 3000))
               "same-room routing and a sibling reactive handler progress while the loader is blocked")
           (is (zero? @calls))
@@ -618,7 +618,7 @@
                     d/fork-room (fork-recorder fork! child finalizing)
                     d/discard-outcome
                     (fn [fork]
-                      (deliver outer {:thread (Thread/currentThread) :spin (v2/active-run)})
+                      (deliver outer {:thread (Thread/currentThread) :in-run? (boolean (v2/active-run))})
                       (discard! fork))]
         (d/join room (llm/llm-agent {:id :agent :tools #{}
                                      :spec {:provider :test :model "fixture"}
@@ -629,8 +629,8 @@
           (is (identical? @child (registry/lookup (:id @child))))
           (v2/cancel-task! waiter)
           (is (= true (deref finalizing 3000 ::timeout)))
-          (let [{:keys [thread spin]} (deref outer 3000 ::timeout)]
-            (is (nil? spin) "only a native host waiter can be interrupted")
+          (let [{:keys [thread in-run?]} (deref outer 3000 ::timeout)]
+            (is (false? in-run?) "only a native host waiter can be interrupted")
             (.interrupt ^Thread thread)
             (.interrupt ^Thread thread))
           (is (not= :discarded (deref finished 0 nil)) "interruption cannot acknowledge a live fork")
