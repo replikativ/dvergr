@@ -19,9 +19,11 @@
             [dvergr.chat.schema :as chat-schema]
             [dvergr.discourse :as d]
             [dvergr.resource :as resource]
+            [dvergr.resource.seal :as seal]
             [dvergr.room.store :as room-store]
             [dvergr.room.store.datahike :as datahike-store]
             [dvergr.room.store.memory :as memory]
+            [dvergr.runtime.ctx :as rctx]
             [kontor.governance :as kontor-governance]
             [kontor.resource :as kontor-resource]
             [org.replikativ.spindel.v2.core :as v2])
@@ -227,16 +229,18 @@
          {:id (resource/allocation-id reviewer-id)
           :kind :grant :source root-run-id :destination reviewer-id
           :resources {resource/microdollars 3000M}}
+         ;; a wallet returns its remainder when it is sealed (its close),
+         ;; to the wallet that funded it
          :analyst-return
-         {:id (resource/return-id analyst-id)
+         {:id (seal/return-id analyst-id)
           :kind :return :source analyst-id :destination root-run-id
           :resources {resource/microdollars 2000M}}
          :reviewer-return
-         {:id (resource/return-id reviewer-id)
+         {:id (seal/return-id reviewer-id)
           :kind :return :source reviewer-id :destination root-run-id
           :resources {resource/microdollars 3000M}}
          :root-return
-         {:id (resource/return-id root-run-id)
+         {:id (seal/return-id root-run-id)
           :kind :return :source root-run-id :destination room-wallet
           :resources {resource/microdollars 10000M}}}]
     (merge
@@ -252,12 +256,12 @@
       :canonical-resource-receipts? (= receipt-contract resource-receipts)})))
 
 (defn- memory-environment [room-id _definition]
-  (let [room (d/make-room {:id room-id :store (memory/make)})]
+  (let [room (d/make-room {:id room-id :ctx (rctx/world) :store (memory/make)})]
     {:room room
      :close! #(d/close-room! room)}))
 
 (defn- renewal-risk-environment [room-id _definition]
-  (let [room (d/make-room {:id room-id :store (memory/make)})
+  (let [room (d/make-room {:id room-id :ctx (rctx/world) :store (memory/make)})
         private-run (run/start! room :private-audit (random-uuid) nil)]
     (run/finish! (:run/id private-run) :completed)
     {:room room
@@ -299,6 +303,7 @@
                               :room/type :internal})])
         (resource/install-connection! conn room-id chat-id)
         (let [room (d/make-room {:id room-id
+                                 :ctx (rctx/world)
                                  :store (datahike-store/make conn)})]
           (reset! room* room)
           (resource/mint! room {:id (random-uuid)
@@ -325,9 +330,9 @@
                 {:root-allocation (receipt (resource/allocation-id root-run-id))
                  :analyst-allocation (receipt (resource/allocation-id analyst-id))
                  :reviewer-allocation (receipt (resource/allocation-id reviewer-id))
-                 :analyst-return (receipt (resource/return-id analyst-id))
-                 :reviewer-return (receipt (resource/return-id reviewer-id))
-                 :root-return (receipt (resource/return-id root-run-id))}}))
+                 :analyst-return (receipt (seal/return-id analyst-id))
+                 :reviewer-return (receipt (seal/return-id reviewer-id))
+                 :root-return (receipt (seal/return-id root-run-id))}}))
            :close! #(close-resource-environment! cfg conn room)})
         (catch Throwable error
           (try
@@ -564,8 +569,9 @@
     :program {:kind :llm :max-model-steps 16
               :budget-dollars 1.0 :auto-compact? false}}))
 
-(defn paired-experiment-spin
-  "Build a repeated paired live-model experiment and return its lazy Spin.
+(defn paired-experiment
+  "Build a repeated paired live-model experiment and return its task (a task
+   of `room`'s runtime, `experiment/run`).
 
    The caller owns `room`, so durable Runs and Attempts remain inspectable after
    completion. Candidates are maps with keyword `:id`/`:provider`, string
@@ -573,8 +579,9 @@
    content-addressed experimental variable. Supported environments currently
    need no setup beyond the shared memory baseline: join, race, and
    self-programming v1. Host execution options are `:parallelism`,
-   `:max-parallelism`, `:max-attempts`, and an optional caller-owned
-   `:cleanup-group` for operation-scoped cleanup."
+   `:max-parallelism` and `:max-attempts`. Once the task has joined, it and
+   everything it ran (Runs, their worlds' certification or discard) have
+   stopped."
   [room {:keys [environment-ids candidates repetitions id]
          :or {repetitions 1 id :live/paired-v1}
          :as opts}]
@@ -607,41 +614,59 @@
                          definitions)]
     (experiment/run room team experiment-definition evaluators
                     (assoc (select-keys opts [:parallelism :max-parallelism
-                                              :max-attempts :cleanup-group])
+                                              :max-attempts])
                            :world-setups trusted-world-setups))))
+
+(def ^:private join-ms
+  "How long a runner waits for an experiment's task to join after its value
+   (or failure) is in."
+  60000)
+
+(defn- value-then-join
+  "The value of the experiment task `t` (rethrowing its failure), returned
+   only once `t` has joined: the join is the cleanup barrier. A join that
+   does not come within `join-ms` fails the call."
+  [t]
+  (let [outcome (try {:value (v2/value t)}
+                     (catch Throwable error {:error error}))
+        join-error (when-not (true? (v2/await-joined t join-ms false))
+                     (ex-info "The experiment did not join" {:type ::not-joined}))]
+    (if-let [error (:error outcome)]
+      (do (when join-error (.addSuppressed ^Throwable error ^Throwable join-error))
+          (throw error))
+      (if join-error
+        (throw join-error)
+        (:value outcome)))))
 
 (defn run-paired-experiment!
   "Convenience REPL entry point for a live paired experiment.
 
    Creates and closes an ephemeral in-memory Room, returning the portable
    ExperimentDef, execution summary, certified Attempts, and Scorecard. Use
-   `paired-experiment-spin` with a caller-owned Room when interactive durable
-   inspection is more important than convenience."
+   `paired-experiment` with a caller-owned Room when interactive durable
+   inspection is more important than convenience. The experiment's task has
+   joined before the Room closes; a Room whose experiment did not join is
+   retained (in the ex-data) for inspection, not closed."
   [opts]
   (let [room-id (keyword (str "paired-bench-" (random-uuid)))
-        room (d/make-room {:id room-id :store (memory/make)})
-        cleanup-group (evaluation/cleanup-group)]
-    (try
-      (let [result (binding [v2/*world* (:ctx room)]
-                     @(paired-experiment-spin
-                       room (assoc opts :cleanup-group cleanup-group)))]
-        (select-keys result [:experiment :execution :attempts :scorecard]))
-      (finally
-        ;; Parallel failure cancels sibling evaluations immediately, while
-        ;; their world discard runs off-drain. Join that physical cleanup
-        ;; before invalidating the ephemeral Room context/store.
-        (try
-          (evaluation/await-cleanups-for! room cleanup-group)
-          (catch Throwable error
-            ;; The caller can recover/inspect this process-local Room from
-            ;; ex-data. Closing here would destroy the fork authority whose
-            ;; cleanup just failed.
-            (throw (ex-info "Benchmark Room retained for cleanup recovery"
-                            {:type ::cleanup-recovery-required
-                             :room/id (:id room)
-                             :room room}
-                            error))))
-        (d/close-room! room)))))
+        room (d/make-room {:id room-id :ctx (rctx/world) :store (memory/make)})
+        t (try (binding [v2/*world* (:ctx room)]
+                 (paired-experiment room opts))
+               (catch Throwable error
+                 (d/close-room! room)
+                 (throw error)))
+        outcome (try {:value (value-then-join t)}
+                     (catch Throwable error {:error error}))]
+    (if (= ::not-joined (:type (ex-data (:error outcome))))
+      (throw (ex-info "Benchmark Room retained: its experiment did not join"
+                      {:type ::cleanup-recovery-required
+                       :room/id (:id room)
+                       :room room}
+                      (:error outcome)))
+      (do (d/close-room! room)
+          (if-let [error (:error outcome)]
+            (throw error)
+            (select-keys (:value outcome) [:experiment :execution :attempts :scorecard]))))))
 
 (defn run-environment!
   "Run a named programming environment through `provider`/`model`.
