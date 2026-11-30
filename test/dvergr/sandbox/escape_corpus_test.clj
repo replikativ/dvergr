@@ -444,10 +444,19 @@
       (testing "the host's thread bindings cannot be read"
         (is (:err (eval-in sci ec "(clojure.lang.Var/getThreadBindings)"))))
       (testing "no world object is reachable from SCI code (engine v2)"
-        (doseq [code ["org.replikativ.spindel.engine.core/*execution-context*"
-                      "(org.replikativ.spindel.v2.core/current-world)"
+        (doseq [code ["(org.replikativ.spindel.v2.core/current-world)"
                       "org.replikativ.spindel.v2.core/*world*"]]
           (is (:err (eval-in sci ec code)) code)))
+      (testing "the old execution context is not reachable either"
+        ;; a distinct case: SCI code written against the old engine names its
+        ;; context var, directly or through a required alias; neither reaches
+        ;; the host's binding. The positive case below keeps this from passing
+        ;; on an evaluator that refuses everything.
+        (doseq [code ["org.replikativ.spindel.engine.core/*execution-context*"
+                      "(require '[org.replikativ.spindel.engine.core :as ec]) ec/*execution-context*"]]
+          (let [r (eval-in sci ec code)]
+            (is (:err r) code)
+            (is (not (contains? r :ok)) code))))
       (testing "tasks still run in the bound world"
         (let [r (eval-in sci ec "(require '[org.replikativ.spindel.v2.core :refer [task]]) @(task (+ 1 2))")]
           (is (= 3 (:ok r)) (pr-str r)))))))
