@@ -10,6 +10,7 @@
             [dvergr.agent.run :as run]
             [dvergr.chat.schema :as chat-schema]
             [dvergr.discourse :as d]
+            [dvergr.jobs :as jobs]
             [dvergr.model.gateway :as gateway]
             [dvergr.resource :as resource]
             [dvergr.resource.dispatch :as dispatch]
@@ -24,7 +25,8 @@
             [dvergr.runtime.ctx :as rctx]
             [kontor.governance :as kontor-governance]
             [kontor.resource]
-            [kontor.resource.identity :as kontor])
+            [kontor.resource.identity :as kontor]
+            [org.replikativ.spindel.v2.core :as v2])
   (:import [java.io IOException]))
 
 (def ^:private usd resource/microdollars)
@@ -1097,3 +1099,58 @@
       (is (= {usd 1200M} (resource/balance room)))
       (is (= {usd 300M} (resource/balance other)))
       (finally (close! room conn)))))
+
+(deftest cancelled-job-returns-only-after-the-adapter-joins-and-only-once
+  (let [[room conn] (ledger-room {usd 1000M})
+        entered (promise)
+        exit (promise)
+        gate (v2/deferred (:ctx room))
+        job (jobs/start! room {:kind :workflow} (fn [_] (v2/task (v2/await gate)))
+                         :settled (fn [& _]
+                                    (deliver entered true)
+                                    (when-not (deref exit 5000 nil)
+                                      (throw (ex-info "Adapter did not exit in time" {})))))
+        id (:id job)
+        deadline #(+ (System/nanoTime) (* 1000000 %))
+        returns #(filter (fn [entry] (and (= :return (:kind entry)) (= id (:source entry))))
+                         (:transfers (view %)))]
+    (try
+      (resource/allocate-run! room id nil {usd 200M})
+      (is (run/cancel-room-run! (:id room) id))
+      (is (true? (deref entered 5000 ::timeout)))
+      (is (= :cancelled (:run/status (run/run room id))))
+      (is (= ::jobs/await-deadline (error-type #(jobs/await-resource-return! room id (deadline 10)))))
+      (is (= {usd 800M} (resource/balance room)))
+      (is (empty? (returns room)))
+      (deliver exit true)
+      (is (:settled? (jobs/await-in! room id (deadline 5000))))
+      (is (= :sealed (:state (jobs/await-resource-return! room id (deadline 5000)))))
+      (is (nil? (d/close-room! room)))
+      ;; Reset process custody before the next Room opens the same ledger.
+      (support/restart!)
+      (let [reopened (d/make-room {:id (:id room) :ctx (rctx/world) :store (datahike-store/make conn)})]
+        (try
+          (dotimes [_ 2]
+            (is (= :sealed (:state (jobs/await-resource-return! reopened id (deadline 5000))))))
+          (is (= {usd 1000M} (resource/balance reopened)))
+          (is (= 1 (count (returns reopened))))
+          (finally (is (nil? (d/close-room! reopened))))))
+      (finally
+        (deliver exit true)
+        (close! room conn)))))
+
+(deftest a-terminal-job-without-native-acknowledgements-cannot-authorize-return
+  (let [[room conn] (ledger-room {usd 1000M})
+        id (random-uuid)]
+    (try
+      (run/start! room :test (random-uuid) nil {:id id :kind :workflow})
+      (resource/allocate-run! room id nil {usd 200M})
+      (run/finish! id :cancelled)
+      (is (= :cancelled (:outcome (jobs/observe-settlement room id))))
+      (is (= ::jobs/settlement-unconfirmed
+             (error-type #(jobs/await-resource-return! room id (+ (System/nanoTime) 5000000000)))))
+      (is (= {usd 800M} (resource/balance room)))
+      (finally
+        (lifecycle/close-wallet! room id)
+        (is (sealed? room id))
+        (close! room conn)))))

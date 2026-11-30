@@ -1042,7 +1042,7 @@
         (let [entry' (-> entry
                          (assoc-in [:run :run/status] :cancelling)
                          (assoc :cancel-requested-nanos (System/nanoTime)))]
-          (swap! active assoc run-id entry')
+          (swap! active assoc run-id (assoc entry' :cancel-hooks {}))
           (notify! {:type :run/cancel-requested :run (public-entry entry')})
           {:accepted? true :entry entry'})))))
 
@@ -1061,8 +1061,8 @@
     (forward-family-cancellation! (get-in entry [:run :run/room]) state)
     ;; Never call into the engine or interpreter code under lifecycle-lock: a
     ;; hook may settle the Run, which takes the same lock. A repeated request
-    ;; cancels again (idempotent) so work registered concurrently with the
-    ;; first request is not missed.
+    ;; cancels the task again (idempotent). The first request claims the
+    ;; registered hooks. Later registrations observe the sticky request.
     (when-not (contains? finish-statuses (get-in entry [:run :run/status]))
       (when-let [h (:task entry)]
         (try (v2/cancel-task! h)
@@ -1290,18 +1290,27 @@
 
 (defn register-cancel-hook!
   "Register process-local `f` for targeted cancellation of a live Run whose
-   work is not a task (`own!` is the way for a task: cancelling the Run cancels
-   it). If a cancellation request already won the race, invoke `f`
-   immediately. Returns true when the Run is still live, false after
-   settlement."
+   host adapter needs a wakeup. Use `own!` for the Run's task. Returns an
+   exact zero-argument withdrawal, or nil if the Run has ended. Reusing a
+   key replaces its previous registration. The withdrawal returns true if it
+   removed the hook before cancellation claimed it, false otherwise. A
+   request already made invokes `f` before registration returns."
   [run-id key f]
-  (let [cancelled?
+  (let [hook (fn [] (f))
+        entry
         (locking lifecycle-lock
           (when-let [entry (get @active run-id)]
-            (swap! active assoc-in [run-id :cancel-hooks key] f)
-            (cancel-requested-entry? entry)))]
-    (when cancelled? (f))
-    (some? cancelled?)))
+            (when-not (contains? finish-statuses (get-in entry [:run :run/status]))
+              (when-not (cancel-requested-entry? entry)
+                (swap! active assoc-in [run-id :cancel-hooks key] hook))
+              entry)))]
+    (when entry
+      (when (cancel-requested-entry? entry) (hook))
+      (fn []
+        (locking lifecycle-lock
+          (if (identical? hook (get-in @active [run-id :cancel-hooks key]))
+            (do (swap! active update-in [run-id :cancel-hooks] dissoc key) true)
+            false))))))
 
 (defn cancel-run!
   "Request cooperative cancellation of exactly one live Run. Returns true when

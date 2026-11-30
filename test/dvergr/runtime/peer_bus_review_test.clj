@@ -354,6 +354,8 @@
                                                             (throw (ex-info "projection unavailable" {}))))})]
     (is (= :commit-failed (get-in settled [:fork/settlement :status])))
     (is (= ["a work"] (texts parent "room-kb-a")) "the stores landed: the outcome stands")
+    (is (thrown? clojure.lang.ArityException
+                 (apply forks/retry-settlement-commit! [settled (constantly nil)])))
     (let [retried (forks/retry-settlement-commit! settled)]
       (is (= :committed (get-in retried [:fork/settlement :status])))
       (is (= 2 @commits) "only the commit ran again")
@@ -373,6 +375,8 @@
                       (swap! settling empty)   ; the caller's compensation
                       (ex-data e)))]
     (is (= [::forks/merge-refused false] [(:type result) (:landed? result)]))
+    (is (= ::forks/not-commit-recoverable
+           (error-type #(forks/retry-settlement-commit! transfer))))
     (is (empty? @settling))
     (is (= :transferred (:fork/status (forks/fork-descriptor transfer))))
     (is (= [] (texts parent "room-kb-a")))

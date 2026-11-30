@@ -35,6 +35,7 @@
             [dvergr.runtime.ctx :as runtime-ctx]
             [dvergr.runtime.allocation :as allocation]
             [dvergr.runtime.bounded-output :as output]
+            [dvergr.runtime.preparation :as preparation]
             [dvergr.system.db :as sdb]
             [dvergr.room.registry :as rreg]
             [dvergr.substrate.config :as cfg]
@@ -567,6 +568,97 @@
     (throw (ex-info "SCI evaluation is host work: it cannot run inside a body"
                     {:type ::engine-thread})))
   (v2/without-inline-turns #(apply eval-code* sci-ctx code opts)))
+
+(defonce ^:private document-sessions (atom {}))
+
+(defn- document-key [room party]
+  [(:incarnation room) party])
+
+(defn- retire-document-ref! [room key ref]
+  (swap! document-sessions
+         #(if (= ref (get % key)) (dissoc % key) %))
+  (release-interpreter! (:ctx room) ref))
+
+(defn- retire-document-or-retain! [lease key ref on-cleanup-held!]
+  (try
+    (retire-document-ref! (:room lease) key ref)
+    (catch Throwable error
+      (let [cleanup (preparation/retain-host-cleanup!
+                     lease {ref ref}
+                     #(retire-document-ref! (:room lease) key %))]
+        (when on-cleanup-held! (on-cleanup-held! (:join! cleanup)))
+        (tel/log! {:level :warn :id ::document-cleanup-held
+                   :data {:room (:id (:room lease)) :error (ex-message error)}})))))
+
+(defn retire-document-session!
+  "Retire the session of this exact Room and party only if `ref` is still
+   selected. Host only. Returns true if retirement was selected, else false."
+  [room party ref]
+  (let [key (document-key room party)]
+    (preparation/with-host-operation!
+      room {:exclusive-key [::document party]}
+      (fn [lease]
+        (if (and ref (= ref (get @document-sessions key)))
+          (do (retire-document-or-retain! lease key ref nil) true)
+          false)))))
+
+(defn eval-document!
+  "Evaluate in the exact Room and party's private document session, on the
+   calling host worker. A fork gets an independent session. Requires a finite
+   positive `:timeout-ms` and `:authorize!` (zero arguments, throws on refusal).
+   Optional `:configure!` installs trusted SCI bindings before evaluation.
+   Returns the eval-code result with the selected `:session-ref`. An entered
+   error, cancellation or partial adapter result retires that ref and sets
+   `:session-quarantined?`. `:on-cleanup-held!`, if given, receives the join
+   function of any retained cleanup for an outer application owner."
+  [room party code {:keys [authorize! configure! timeout-ms on-cleanup-held!] :as opts}]
+  (when-not (and (some? party) (fn? authorize!) (pos-int? timeout-ms))
+    (throw (ex-info "Document evaluation requires a party, authorization and a finite timeout"
+                    {:type ::invalid-document-evaluation})))
+  (let [key (document-key room party)
+        w (:ctx room)]
+    (preparation/with-host-operation!
+      room {:exclusive-key [::document party]}
+      (fn [lease]
+        (authorize!)
+        (preparation/with-host-current! lease (constantly nil))
+        (let [ref (or (get @document-sessions key)
+                      (let [ref (interpreters/key-of (fork-for-session w))]
+                        (swap! document-sessions assoc key ref)
+                        ref))
+              interpreter (sci-context-in w ref)
+              cancelled? #(= :cancelled @(:state lease))
+              quarantine? (volatile! true)]
+          (try
+            (when configure! (configure! interpreter))
+            (let [result (eval-code interpreter code
+                                    (assoc (select-keys opts [:timeout-ms :realize? :output-limit])
+                                           :execution-context w :cancel? cancelled?
+                                           :caller-cancelled? cancelled?))
+                  result (try
+                           (preparation/with-host-current! lease (constantly result))
+                           (catch clojure.lang.ExceptionInfo e
+                             (if (= ::preparation/stale-host-operation (:type (ex-data e)))
+                               (merge (select-keys result [:stdout :stderr])
+                                      (stop-result :cancelled timeout-ms true))
+                               (throw e))))]
+              (vreset! quarantine? (or (not (:success result)) (:partial? (:value result))))
+              (assoc result :session-ref ref :session-quarantined? (boolean @quarantine?)))
+            (finally
+              (when @quarantine?
+                (retire-document-or-retain! lease key ref on-cleanup-held!)))))))))
+
+(rreg/add-pre-unregister-hook!
+ ::document-sessions
+ (fn [room]
+   (preparation/drain-room! room)
+   (let [entries (into {} (for [[[incarnation _ :as key] ref] @document-sessions
+                                :when (= (:incarnation room) incarnation)]
+                            [key [key ref]]))]
+     (when (seq entries)
+       (preparation/retain-room-cleanup! room entries
+                                         (fn [[key ref]] (retire-document-ref! room key ref)))
+       (preparation/drain-room! room)))))
 
 (defn- eval-code*
   [sci-ctx code & {:keys [timeout-ms cancel? caller-cancelled? realize? execution-context output-limit]

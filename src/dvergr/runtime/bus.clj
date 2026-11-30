@@ -141,39 +141,98 @@
 
 (declare post!)
 
-(defn- start-relay!
-  "A task in the bus's world that walks its stream from the relay's position
-   and hands each message, with the relay's tag merged underneath (the
-   original's fields win), to its target's world (`send-world!`:
-   cross-world, never blocking this world), recording the position after
-   each. The daemon peer-bus is the usual target. `spawn` runs the
-   task-creating function in the room's runtime."
-  [bus spawn]
+(defn- relay-fault! [relay msg error]
+  (let [fault {:message-id (:id msg) :tag (:tag @relay) :error (ex-message error)}]
+    (swap! relay assoc :state :failed :fault fault)
+    (tel/log! {:level :warn :id ::relay-failed :data fault})
+    (when-let [[_ callback] (:on-fault @relay)]
+      (try (callback fault)
+           (catch Exception e
+             (tel/log! {:level :warn :id ::relay-fault-callback-failed
+                        :data {:error (ex-message e)}}))))))
+
+(defn- forward! [relay target tag msg next]
+  (try
+    (post! target (merge tag msg))
+    ;; Include the target's queued stream append in the handoff.
+    (v2/host-call! (:world target) (constantly nil))
+    (swap! relay #(-> % (assoc :pos next :state :idle) (update :forwarded inc)))
+    true
+    (catch InterruptedException e (throw e))
+    (catch Exception e
+      (relay-fault! relay msg e)
+      false)))
+
+(defn- start-relay! [bus spawn]
   (let [relay (:relay bus)
-        {start :pos target :target relay-tag :tag} @relay
-        tw (:world target)]
-    (spawn
-     #(v2/task
-       (loop [p start]
-         (when-let [[msg nx] (v2/await p)]
-           (when-not (history? msg)
-             (let [tagged (merge relay-tag msg)]
-               (try (v2/send-world! tw (fn [] (post! target tagged)))
-                    (catch Throwable t
-                      (tel/log! {:level :warn :id ::relay-failed
-                                 :data {:error (ex-message t)}})))))
-           (swap! relay assoc :pos nx)
-           (recur nx)))))))
+        generation (Object.)
+        [previous _] (swap-vals! relay
+                                 #(if (#{:stopped :failed} (:state %))
+                                    (-> % (assoc :state :idle :generation generation) (dissoc :fault))
+                                    %))]
+    (when (#{:stopped :failed} (:state previous))
+      (let [{start :pos target :target tag :tag} previous
+            task (try
+                   (spawn
+                    #(v2/task
+                      (loop [position start]
+                        (when-let [[msg next] (v2/await position)]
+                          (if (history? msg)
+                            (do (swap! relay assoc :pos next) (recur next))
+                            (do
+                              (swap! relay assoc :state :forwarding)
+                              (when (host/blocking (forward! relay target tag msg next))
+                                (recur next))))))))
+                   (catch Throwable t
+                     (swap! relay assoc :state :stopped)
+                     (throw t)))]
+        (v2/on-joined task
+                      #(swap! relay (fn [state]
+                                      (if (and (identical? generation (:generation state))
+                                               (not= :failed (:state state)))
+                                        (assoc state :state :stopped)
+                                        state))))))))
 
 (defn restart-relay!
-  "Start the bus's relay again from where the last one stopped, in the
-   room's runtime (`spawn` as for `create-bus`): after the runtime that ran
-   it was stopped (F5's restart of a fork whose merge was refused). No-op
-   for a bus without a relay. Host only."
+  "Resume a failed or stopped room relay from its last acknowledged
+   position. `spawn` creates the task in the owning room scope, as for
+   `create-bus`. An already running relay is left in place. Host only."
   [bus spawn]
-  (when (:relay bus)
+  (when (and (:relay bus) (not (v2/complete? (:world bus))))
     (start-relay! bus spawn))
   nil)
+
+(defn on-relay-fault!
+  "Install the callback for this bus's relay, or return nil if it has none.
+   Calls `f` on the relay's host worker with the same fault data as `health`.
+   Returns a zero-argument withdrawal for this exact callback registration."
+  [bus f]
+  (when-let [relay (:relay bus)]
+    (let [token (Object.)]
+      (swap! relay assoc :on-fault [token f])
+      #(swap! relay (fn [state]
+                      (if (identical? token (first (:on-fault state)))
+                        (dissoc state :on-fault)
+                        state))))))
+
+(defn health
+  "Snapshot of the bus and its relay, without demanding any subscriber.
+   `:pending-posts` counts posts awaiting or undergoing durable commit.
+   Relay `:forwarded` counts acknowledged live messages. `:idle` means
+   waiting at the stream, `:forwarding` means a handoff is in progress,
+   `:stopped` means the relay's task joined, and `:failed` carries its last
+   `:fault` until restarted. Subscriber positions
+   are independent of this health. A completed world reports `:closed`."
+  [bus]
+  (let [closed? (v2/complete? (:world bus))
+        {:keys [state forwarded fault]} (some-> (:relay bus) deref)
+        pending @(:pending bus)
+        committing @(:committing bus)]
+    {:state (if closed? :closed :open)
+     :pending-posts (count (into (set (map second pending)) (map second committing)))
+     :relay (when state
+              (cond-> {:state (if closed? :closed state) :forwarded forwarded}
+                (and fault (not closed?)) (assoc :fault fault)))}))
 
 (defn relay-target
   "The destination captured when this bus was created, if it relays."
@@ -211,7 +270,8 @@
                  (atom (into #{} (keep :id) history))
                  (atom {:pos root :entries history})
                  (when relay-to
-                   (atom {:pos root :target relay-to :tag (or relay-tag {})})))]
+                   (atom {:pos root :target relay-to :tag (or relay-tag {})
+                          :state :stopped :forwarded 0})))]
     (when relay-to
       (start-relay! b (or spawn (fn [f] (in-bus-world b f)))))
     b))

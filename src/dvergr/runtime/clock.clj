@@ -10,7 +10,8 @@
    every tick after it. Minute resolution is the right granularity for agent
    cron (\"every day at 09:00\", \"every 15 min\"): these fire LLM turns, not
    μs jobs."
-  (:require [org.replikativ.spindel.v2.core :as v2]))
+  (:require [dvergr.runtime.host :as host]
+            [org.replikativ.spindel.v2.core :as v2]))
 
 (def ^:private tick-ms 60000)
 
@@ -54,3 +55,17 @@
   "Append a tick for the current minute now. Host only."
   [clock]
   (set-now! clock (minute-now)))
+
+(defn consume!
+  "Consume ticks in order in a task created by the same room-scope `spawn`
+   used to start the clock. Calls `(on-tick! instant)` off the engine gate
+   as host work owned by this task. Returns the reader task. A handler
+   exception ends the reader. Cancel and join it before releasing handler
+   resources, or let the Room join its whole scope. Tick values may repeat."
+  [clock spawn on-tick!]
+  (let [start (:start clock)]
+    (spawn #(v2/task
+             (loop [position start]
+               (when-let [[now next] (v2/await position)]
+                 (host/blocking (on-tick! now))
+                 (recur next)))))))

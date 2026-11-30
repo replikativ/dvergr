@@ -254,3 +254,43 @@
     (reset! fail? false)
     (bus/post! b m)
     (is (= ["retried"] (mapv :content (bus/log b))) "the retry under the same id is admitted")))
+
+(deftest bus-health-distinguishes-held-consumers-from-a-relay-fault
+  (let [fail? (atom true)
+        fault (promise)
+        target (new-bus {:durable-append! (fn [_]
+                                            (when @fail?
+                                              (throw (ex-info "target unavailable" {}))))})
+        first-at-target (:position (bus/subscribe! target [:to :reader]))
+        source (new-bus {:relay-to target})
+        withdraw! (bus/on-relay-fault! source #(deliver fault %))
+        sub (bus/subscribe! source [:to :reader])
+        gate (binding [v2/*world* (:world source)] (v2/deferred))
+        reader (binding [v2/*world* (:world source)]
+                 (v2/task (v2/await gate) (v2/await (:position sub))))
+        message {:id (random-uuid) :to :reader :type :user/message}]
+    (try
+      (is (= :idle (get-in (bus/health source) [:relay :state])))
+      (bus/post! source message)
+      (is (= (:id message) (:message-id (deref fault 5000 ::timeout))))
+      (is (= :failed (get-in (bus/health source) [:relay :state])))
+      (is (= :open (:state (bus/health source))))
+      (reset! fail? false)
+      (bus/restart-relay! source (fn [f] (binding [v2/*world* (:world source)] (f))))
+      (let [[relayed next] (v2/value first-at-target 5000 nil)
+            marker (assoc message :id (random-uuid))]
+        (is (= message relayed))
+        (bus/post! source marker)
+        (is (= marker (first (v2/value next 5000 nil))))
+        (is (nil? (get-in (bus/health source) [:relay :fault]))))
+      (v2/deliver! gate true)
+      (is (= message (first (v2/value reader 5000 nil))))
+      (v2/release-world! (:world source))
+      (is (true? (v2/await-complete (:world source) 5000 false)))
+      (is (= :closed (get-in (bus/health source) [:relay :state])))
+      (is (pos? (get-in (bus/health source) [:relay :forwarded])))
+      (is (= :closed (:state (bus/health source))))
+      (finally
+        (withdraw!)
+        (v2/release-world! (:world source))
+        (v2/release-world! (:world target))))))

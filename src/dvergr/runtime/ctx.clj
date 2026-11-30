@@ -8,10 +8,10 @@
    `v2/swap-world!`) holds plain data and world-neutral refs only, and forks
    by value; host objects live in host registries keyed by room id.
 
-   Lineage. v2 has no public ancestry test, and a fork copies its parent's
-   state. Every world dvergr makes (`world`, `fork-world!`) therefore gets a
-   fresh token, appended to `[:dvergr/lineage]` in its state: a world is a
-   descendant of `w` when its lineage holds `w`'s token. A fork dvergr did
+   Lineage. Spindel's `v2/descendant?` tests engine ancestry. Dvergr stamps
+   worlds separately to track resource ownership and SCI boundaries. Every
+   world dvergr makes (`world`, `fork-world!`) gets a fresh token appended
+   to `[:dvergr/lineage]` in its state. A fork dvergr did
    not make (an inference particle's canonical fork) inherits its parent's
    lineage, so it is a descendant too, but has no token of its own: it owns
    nothing it inherited (`world-token` is nil)."
