@@ -8,6 +8,7 @@
             [dvergr.test-support :as ts]
             [dvergr.catalog.workspace :as workspace]
             [dvergr.discourse :as d]
+            [dvergr.room.registry :as rreg]
             [dvergr.runtime.ctx :as ctx]
             [dvergr.substrate.geschichte :as g]
             [muschel.fs :as mfs]))
@@ -32,8 +33,13 @@
         (try
           (workspace/seed! room {"/README" "Workspace fixture"})
           (binding [*room* room] (test-fn))
-          (finally (try (d/close-room! room)
-                        (finally (dh/release conn) (dh/delete-database cfg))))))
+          (finally (try
+                     ;; Forks a test left unsettled would stay registered
+                     ;; until the room's world ends; discard them first.
+                     (doseq [fork (filter #(= (:id room) (:parent-id %)) (rreg/list-rooms))]
+                       (d/discard fork))
+                     (d/close-room! room)
+                     (finally (dh/release conn) (dh/delete-database cfg))))))
       (finally (d/close-room! room)))))
 
 (use-fixtures :each with-sandbox)
