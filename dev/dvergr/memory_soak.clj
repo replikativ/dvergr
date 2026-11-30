@@ -33,10 +33,9 @@
             [dvergr.system.rooms :as system-rooms]
             [memory.measure :as m]
             [org.replikativ.spindel.v2.core :as v2]
-            [org.replikativ.spindel.v2.rows :as rows]
+            [org.replikativ.spindel.v2.diagnostics :as diag]
             [yggdrasil.adapters.datahike :as datahike])
-  (:import [java.lang.ref WeakReference]
-           [java.util Map]))
+  (:import [java.lang.ref WeakReference]))
 
 (def ^:private wait-ms 60000)
 (def ^:private defaults {:rounds 5 :warmup-rounds 2 :rooms 2 :runs 3 :steps 3 :verify-rows? false :storage? false})
@@ -173,11 +172,6 @@
           (assoc (update totals :steps inc) :runs rows :pins-held-at-stop held
                  :pins-before-sweep before-sweep :pins-swept (count (:deleted sweep)) :pins-after-sweep pending))))))
 
-(defn- open-world [verify-rows?]
-  (let [w (ctx/world {:verify? verify-rows?})]
-    (when verify-rows? (aset ^objects w rows/W-LOG nil))
-    w))
-
 (defn- run-room! [slug {:keys [verify-rows? storage?] :as options}]
   (let [msg-path (when storage? (paths/path "systems" (str slug "-msgs")))
         kb-path (when storage? (paths/path "systems" (str slug "-kb")))
@@ -196,7 +190,7 @@
                       scope (paths/path "systems" (str slug "-kb"))
                       sid (system-rooms/kb-system-name scope)
                       store-id (system-db/register-system! {:type :kb :name sid :scope scope})
-                      world (open-world verify-rows?)]
+                      world (ctx/world {:verify-rows? verify-rows?})]
                   (try
                     (system-db/attach! room-id store-id :owner)
                     (#'system-rooms/cache-context! room-id world nil)
@@ -232,19 +226,14 @@
             (assoc :storage (assoc @storage-samples :after-room-deletion
                                    {:messages (storage/disk msg-path) :kb (storage/disk kb-path)})))))
 
-(defn- engine-census [^objects w]
-  {:complete? (v2/complete? w)
-   :unretired-runs (aget w rows/W-RUNS)
-   :engine-pins (.size ^Map (aget w rows/W-PINS))
-   :rows (when-let [^Map registry (aget w rows/W-REG)]
-           (frequencies (map #(aget ^objects % rows/TYPE) (.values registry))))})
+(defn- engine-census [w]
+  (let [{:keys [complete? runs pins rows-by-kind]} (diag/census w)]
+    {:complete? complete? :unretired-runs runs :engine-pins pins :rows rows-by-kind}))
 
 (defn- tracking-hooks! [open closed]
   (registry/add-pre-register-hook!
    ::world
    (fn [{:keys [id ctx store] :as room}]
-     (when (aget ^objects ctx rows/W-REG)
-       (aset ^objects ctx rows/W-LOG nil))
      (swap! open assoc id {:world (WeakReference. ctx) :store (WeakReference. store)
                            :room (WeakReference. room)})))
   (registry/add-pre-unregister-hook!
@@ -352,7 +341,7 @@
                         noise-paths)
         terminal (filter :complete? (mapcat (comp vals :unregistered) (rest samples)))
         row-failures (filterv #(or (pos? (:unretired-runs %)) (pos? (:engine-pins %))
-                                   (and verify-rows? (not= {rows/T-SCOPE 1} (:rows %))))
+                                   (and verify-rows? (not= {:scope 1} (:rows %))))
                               terminal)
         survivors (mapv #(count (:survivors %)) samples)
         pins (mapv #(get-in % [:work :pins-after-sweep]) (rest samples))]
