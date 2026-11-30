@@ -92,7 +92,7 @@
 
 (deftest unregistering-while-the-layer-still-holds-a-complete-world
   (let [{:keys [unregistered-before-the-layer-drops stale-snapshots] :as result} (run-layer-probe)]
-    (is (map? result) (pr-str result))
+    (is (and (map? result) (not (contains? result ::no-result))) (pr-str result))
     (testing "a system unregistered from a complete world is gone before the layer drops the world"
       ;; The layer drops a complete world's entry later, on its executor (the
       ;; world's on-complete hands it over): held in the probe, so the window

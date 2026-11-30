@@ -278,8 +278,14 @@
   "Daemon stop (F11): the layer's `abandon!` of `fork`. Its settlement record
    leaves the process without cleanup or hooks, so the end of its parent's
    world does not discard it and its branches and stores stay for boot
-   cleanup (F6a). Returns true. Call it before the fork's world closes: that
-   close is the end of its own forks' parent."
+   cleanup (F6a). Returns true, or false when a settlement took the record
+   first (the layer refuses with `::ygg/settling` or `::ygg/settled`). Call
+   it before the fork's world closes: that close is the end of its own
+   forks' parent."
   [fork]
-  (ygg/abandon! fork)
-  true)
+  (try (ygg/abandon! fork)
+       true
+       (catch clojure.lang.ExceptionInfo e
+         (if (#{::ygg/settling ::ygg/settled} (:type (ex-data e)))
+           false
+           (throw e)))))

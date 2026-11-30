@@ -656,8 +656,13 @@
                  (d/close-room! room)
                  (throw error)))
         outcome (try {:value (value-then-join t)}
-                     (catch Throwable error {:error error}))]
-    (if (= ::not-joined (:type (ex-data (:error outcome))))
+                     (catch Throwable error {:error error}))
+        ;; a failed experiment that also did not join carries the join
+        ;; failure as a suppressed exception
+        not-joined? (when-let [^Throwable error (:error outcome)]
+                      (some #(= ::not-joined (:type (ex-data %)))
+                            (cons error (.getSuppressed error))))]
+    (if not-joined?
       (throw (ex-info "Benchmark Room retained: its experiment did not join"
                       {:type ::cleanup-recovery-required
                        :room/id (:id room)

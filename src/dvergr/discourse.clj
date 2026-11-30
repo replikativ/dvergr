@@ -1845,8 +1845,8 @@
    closing a fork's world is the end of its own forks' parent, which would
    start discarding them. Returns `{:abandoned [id …] :not-abandoned [id …]
    :stuck {id open}}`; `:not-abandoned` names forks whose record was not
-   open, transferred or incomplete when the stop came (a settlement held
-   it), so the layer did not abandon them."
+   open, transferred or incomplete when the stop came, or that a
+   settlement took before the layer could abandon them."
   ([] (stop-forks! {}))
   ([{:keys [deadline-ms] :or {deadline-ms default-close-deadline-ms}}]
    (let [forks (filterv unsettled-fork? (rreg/list-rooms))
