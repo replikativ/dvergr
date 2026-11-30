@@ -23,6 +23,7 @@
             [dvergr.retention-support :as retention]
             [dvergr.room.registry :as registry]
             [dvergr.room.store.datahike :as store]
+            [dvergr.storage-probe :as storage]
             [dvergr.runtime.ctx :as ctx]
             [dvergr.sandbox]
             [dvergr.substrate.home-lock :as home-lock]
@@ -38,7 +39,7 @@
            [java.util Map]))
 
 (def ^:private wait-ms 60000)
-(def ^:private defaults {:rounds 5 :warmup-rounds 2 :rooms 2 :runs 3 :steps 3 :verify-rows? false})
+(def ^:private defaults {:rounds 5 :warmup-rounds 2 :rooms 2 :runs 3 :steps 3 :verify-rows? false :storage? false})
 
 (def ^:private team
   (-> (roster/make-roster {:id :memory/soak})
@@ -62,14 +63,12 @@
     :limits {:timeout-ms wait-ms}
     :world {:isolation :ctx :settlement :discard}}))
 
-(defn- create-db! []
-  (let [cfg {:store {:backend :memory :id (random-uuid)}
-             :keep-history? true :commit-graph? true :schema-flexibility :write}]
+(defn- with-db [path f]
+  (let [store (if path
+                {:backend :file :path path :id (random-uuid)}
+                {:backend :memory :id (random-uuid)})
+        cfg {:store store :keep-history? true :commit-graph? true :schema-flexibility :write}]
     (dh/create-database cfg)
-    cfg))
-
-(defn- with-db [f]
-  (let [cfg (create-db!)]
     (try
       (let [conn (dh/connect cfg)]
         (try (f conn) (finally (dh/release conn))))
@@ -129,7 +128,7 @@
 (defn- pin-count [conn]
   (count (filter checkpoint/pin-branch? (dh/branches conn))))
 
-(defn- room-work! [room conn sid {:keys [runs steps]}]
+(defn- room-work! [room conn sid disk-sample {:keys [runs steps storage?]}]
   (let [phase (atom 1)
         counts (atom {:steps 0 :provider-entries 0})]
     (with-redefs [chat-agent/run-agent-turn! (driver steps sid phase counts)]
@@ -147,6 +146,7 @@
             id (program/run-id h)
             record (checkpoint/run-record (run/run room id))
             held (pin-count conn)]
+        (when storage? (disk-sample :checkpoint-held))
         (m/check! (= (- steps 2) (:checkpoint/step record)) "Stopped Run lost its last checkpoint"
                   {:run id :step (:checkpoint/step record)})
         (m/check! (and (contains? (:checkpoint/bases record) sid)
@@ -160,7 +160,9 @@
           (m/check! (every? #(nil? (checkpoint/run-record (run/run room %))) [id (program/run-id h)])
                     "Checkpoint record survived successful resume" {:run id}))
         (let [before-sweep (pin-count conn)
+              _ (when storage? (disk-sample :before-pin-sweep))
               sweep (checkpoint/sweep-pins!)
+              _ (when storage? (disk-sample :after-pin-sweep))
               pending (pin-count conn)
               totals @counts
               expected-steps (* (inc runs) steps)
@@ -176,41 +178,59 @@
     (when verify-rows? (aset ^objects w rows/W-LOG nil))
     w))
 
-(defn- run-room! [slug {:keys [verify-rows?] :as options}]
-  (with-db
-    (fn [messages]
-      (with-db
-        (fn [conn]
-          (chat-schema/ensure-full-schema! messages)
-          (dh/transact conn [{:db/ident :memory/key :db/valueType :db.type/string
-                              :db/cardinality :db.cardinality/one :db/unique :db.unique/identity}
-                             {:db/ident :memory/value :db/valueType :db.type/long
-                              :db/cardinality :db.cardinality/one}])
-          (let [room-id (system-db/create-room! {:slug slug :name slug :type :internal})
-                scope (paths/path "systems" (str slug "-kb"))
-                sid (system-rooms/kb-system-name scope)
-                store-id (system-db/register-system! {:type :kb :name sid :scope scope})
-                world (open-world verify-rows?)]
-            (try
-              (system-db/attach! room-id store-id :owner)
-              (#'system-rooms/cache-context! room-id world nil)
-              (systems/register! world (datahike/create conn {:system-name sid}) :kb)
-              (let [room (discourse/make-room {:id (keyword slug) :ctx world :store (store/make messages)})]
-                (try
-                  (room-work! room conn sid options)
-                  (finally
-                    (let [receipt (discourse/close-room! room {:deadline-ms wait-ms})]
-                      (m/check! (nil? receipt) "Room close did not join" {:room (:id room) :receipt receipt}))
-                    (when-let [ledger (lifecycle/ledger-of room)]
-                      (m/check! (nil? (lifecycle/drain! [ledger] wait-ms))
-                                "Fixture ledger did not drain before store release" {:room (:id room)})))))
-              (finally
-                (v2/release-world! world)
-                (m/check! (v2/await-complete world wait-ms false) "Root world did not complete" {:room slug})
-                (when-let [entry (get @@#'system-rooms/room-ctxs room-id)]
-                  (m/check! (identical? (:ctx entry) world) "Fixture lost its context cache entry" {:room slug})
-                  (#'system-rooms/replace-entry! room-id entry nil))
-                (system-db/delete-room! room-id [store-id])))))))))
+(defn- run-room! [slug {:keys [verify-rows? storage?] :as options}]
+  (let [msg-path (when storage? (paths/path "systems" (str slug "-msgs")))
+        kb-path (when storage? (paths/path "systems" (str slug "-kb")))
+        storage-samples (atom {})
+        work
+        (with-db msg-path
+          (fn [messages]
+            (with-db kb-path
+              (fn [conn]
+                (chat-schema/ensure-full-schema! messages)
+                (dh/transact conn [{:db/ident :memory/key :db/valueType :db.type/string
+                                    :db/cardinality :db.cardinality/one :db/unique :db.unique/identity}
+                                   {:db/ident :memory/value :db/valueType :db.type/long
+                                    :db/cardinality :db.cardinality/one}])
+                (let [room-id (system-db/create-room! {:slug slug :name slug :type :internal})
+                      scope (paths/path "systems" (str slug "-kb"))
+                      sid (system-rooms/kb-system-name scope)
+                      store-id (system-db/register-system! {:type :kb :name sid :scope scope})
+                      world (open-world verify-rows?)]
+                  (try
+                    (system-db/attach! room-id store-id :owner)
+                    (#'system-rooms/cache-context! room-id world nil)
+                    (systems/register! world (datahike/create conn {:system-name sid}) :kb)
+                    (let [room (discourse/make-room {:id (keyword slug) :ctx world :store (store/make messages)})
+                          sample! (fn [stage]
+                                    (swap! storage-samples assoc stage
+                                           {:messages (storage/store messages) :kb (storage/store conn)}))]
+                      (try
+                        (when storage? (sample! :before-runs))
+                        (let [work (room-work! room conn sid sample! options)]
+                          (when storage?
+                            (storage/with-zero-age
+                              #(doseq [[kind connection] [[:messages messages] [:kb conn]]]
+                                 (swap! storage-samples assoc-in [:native-gc kind]
+                                        (count (storage/await-gc (dh/gc-storage connection (java.util.Date. 0)))))))
+                            (sample! :after-gc))
+                          work)
+                        (finally
+                          (let [receipt (discourse/close-room! room {:deadline-ms wait-ms})]
+                            (m/check! (nil? receipt) "Room close did not join" {:room (:id room) :receipt receipt}))
+                          (when-let [ledger (lifecycle/ledger-of room)]
+                            (m/check! (nil? (lifecycle/drain! [ledger] wait-ms))
+                                      "Fixture ledger did not drain before store release" {:room (:id room)})))))
+                    (finally
+                      (v2/release-world! world)
+                      (m/check! (v2/await-complete world wait-ms false) "Root world did not complete" {:room slug})
+                      (when-let [entry (get @@#'system-rooms/room-ctxs room-id)]
+                        (m/check! (identical? (:ctx entry) world) "Fixture lost its context cache entry" {:room slug})
+                        (#'system-rooms/replace-entry! room-id entry nil))
+                      (system-db/delete-room! room-id [store-id]))))))))]
+    (cond-> work storage?
+            (assoc :storage (assoc @storage-samples :after-room-deletion
+                                   {:messages (storage/disk msg-path) :kb (storage/disk kb-path)})))))
 
 (defn- engine-census [^objects w]
   {:complete? (v2/complete? w)
@@ -271,6 +291,9 @@
           {:system-db-files 0 :scratch-files 0 :file-bytes 0}
           (file-seq (io/file (paths/home)))))
 
+(defn- fork-row-count []
+  (dh/q '[:find (count ?id) . :where [?e :fork-row/id ?id]] @(system-db/get-conn)))
+
 (defn- resources [stem refs]
   (let [rooms (registry/list-rooms)
         sys-worlds (vals (system-rooms/room-contexts))
@@ -285,13 +308,21 @@
      :live-worlds (into {} (map (fn [r] [(:id r) (engine-census (:ctx r))])) rooms)
      :survivors (weak-census! refs)
      :host-tables (table-sizes)
-     :persisted-fork-rows (dh/q '[:find (count ?id) . :where [?e :fork-row/id ?id]] @(system-db/get-conn))}))
+     :persisted-fork-rows (fork-row-count)}))
 
-(defn- run-round! [round {:keys [rooms] :as options}]
-  (reduce (fn [totals index]
-            (merge-with + totals (run-room! (str "memory-" round "-" index) options)))
-          {}
-          (range rooms)))
+(defn- run-round! [round {:keys [rooms storage?] :as options}]
+  (let [work (mapv #(run-room! (str "memory-" round "-" %) options) (range rooms))
+        totals (apply merge-with + (map #(dissoc % :storage) work))]
+    (cond-> totals storage? (assoc :room-storage (mapv :storage work)))))
+
+(defn- system-storage! []
+  (let [sample #(storage/store (system-db/get-conn))
+        before (sample)
+        stock (storage/sweep! {})
+        after-stock (sample)
+        aged (storage/with-zero-age #(storage/sweep! {}))]
+    {:before-gc before :stock-report stock :after-stock-gc after-stock
+     :aged-report aged :after-aged-gc (sample)}))
 
 (defn- gates [samples idle-threads verify-rows?]
   (let [initial (first samples)
@@ -333,7 +364,7 @@
      :pass? (and (:pass? heap) (empty? changed) (empty? sustained) (empty? new-threads) (empty? row-failures)
                  (pos? (count terminal)) (every? zero? survivors) (every? zero? pins))}))
 
-(defn- soak [stem {:keys [warmup-rounds rounds verify-rows?] :as options}]
+(defn- soak [stem {:keys [warmup-rounds rounds verify-rows? storage?] :as options}]
   (let [refs (atom {}) closed (atom {})]
     (tracking-hooks! refs closed)
     (try
@@ -342,17 +373,27 @@
           (run-round! (- -1 round) options))
         (m/collect!)
         (let [hist-start (m/histogram! stem :start)
-              initial (assoc (resources stem refs) :round 0)
+              initial-storage (when storage? (system-storage!))
+              initial (cond-> (assoc (resources stem refs) :round 0)
+                        storage? (assoc :storage initial-storage))
               samples
               (into [initial]
                     (for [round (range 1 (inc rounds))]
                       (let [_ (reset! closed {})
-                            {:keys [value] :as measurement} (m/measure #(run-round! round options))]
+                            {:keys [value] :as measurement} (m/measure #(run-round! round options))
+                            system-storage (when storage? (system-storage!))]
                         (m/collect!)
-                        (merge (resources stem refs)
-                               {:round round :work value :unregistered @closed
-                                :allocation (dissoc measurement :value)
-                                :per-step (m/per-unit measurement (:steps value))}))))
+                        (cond-> (merge (resources stem refs)
+                                       {:round round :work value :unregistered @closed
+                                        :allocation (dissoc measurement :value)
+                                        :per-step (m/per-unit measurement (:steps value))})
+                          storage? (assoc :storage system-storage)))))
+              system-cutoff
+              (when storage?
+                (let [cutoff (java.util.Date.)
+                      report (storage/with-zero-age #(storage/sweep! {:remove-before cutoff}))]
+                  {:cutoff cutoff :report report :after-gc (storage/store (system-db/get-conn))
+                   :live-fork-rows (fork-row-count)}))
               hist-end (m/histogram! stem :end)
               ;; Sample before shutting down process-wide services, after cached workers can expire.
               cooldown-ms 75000
@@ -362,6 +403,7 @@
            :histogram-growth (m/histogram-growth stem [hist-start hist-end])
            :cooldown-ms cooldown-ms :idle-threads idle-threads
            :gates (gates samples idle-threads verify-rows?)
+           :system-cutoff system-cutoff
            :allocation-spread (m/summarize (map :per-step (rest samples)))}))
       (finally
         (swap! @#'registry/pre-register-hooks dissoc ::world)
@@ -374,9 +416,12 @@
         _ (m/check! (and (every? pos-int? [rounds warmup-rounds rooms runs])
                          (<= 2 steps 256))
                     "Invalid soak size" opts)
+        _ (when (:storage? opts)
+            (m/check! (zero? (:files (storage/disk (paths/home))))
+                      "Storage measurements need an empty fixture home" {:home (paths/home)}))
         metadata (assoc (m/metadata) :spindel-commit (or (System/getenv "MEMORY_SPINDEL_PIN")
-                                                (get-in (edn/read-string (slurp (System/getProperty "clojure.basis")))
-                                                        [:libs 'org.replikativ/spindel :git/sha])))
+                                                         (get-in (edn/read-string (slurp (System/getProperty "clojure.basis")))
+                                                                 [:libs 'org.replikativ/spindel :git/sha])))
         _ (system-db/get-conn)
         idle (dissoc (m/measure #(Thread/sleep 100)) :value)
         result (soak stem opts)

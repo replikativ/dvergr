@@ -120,9 +120,9 @@
         ;; admission, construction recovery and reactive lifetime corrections.
         ;; 0.1.149 retains failed SCI construction cleanup for retry;
         ;; 0.1.150 fixes await/mult lost wakeups and untap cancellation races.
-        ;; The engine-v2 revision verified with the Dvergr integration candidate.
+        ;; Engine v2 with Z#66 lexical cleanup (slice 1), no-change refusals (§5.1).
         org.replikativ/spindel     {:git/url "https://github.com/replikativ/spindel"
-                                    :git/sha "65db53857e35eb16717ca2b892dad0b0601bb036"
+                                    :git/sha "f4078470026a662a2203e8d62e2d6c354786a151"
                                     :exclusions [org.replikativ/yggdrasil]}
         ;; probabilistic inference in forkable worlds, split out of spindel:
         ;; the sandbox's infer/ and dist/ namespaces (foerster.core, .dist).
@@ -180,8 +180,11 @@
         ;; 0.3.53 also keeps generated overlay provenance EDN-readable.
         ;; 0.3.52 delegates exact checkpoint allocation to Geschichte and
         ;; validates portable checkpoint origins before native allocation.
+        ;; engine-v2 3664bf9 (#37): the GC coordinator awaits adapter completion,
+        ;; keeps registry entries on rejection and coordinates snapshot retention
+        ;; with registry admission (the storage soak's abrupt-restart probe).
         org.replikativ/yggdrasil   {:git/url "https://github.com/replikativ/yggdrasil"
-                                    :git/sha "639f03f1d8cdcf69dd7c0e4a19587f1434f58ed5"
+                                    :git/sha "3664bf967e81a58bf25090ae235e76d98c85a451"
                                     :exclusions  [org.babashka/sci]}
 
         ;; Scriptum — CoW Lucene indices for fulltext search

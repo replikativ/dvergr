@@ -45,7 +45,12 @@
       attrs))))
 
 (defn install-compatible-schema! [conn schema]
-  (d/transact conn [[:db.fn/call install-compatible-attrs schema]]))
+  (let [installed (d/schema @conn)]
+    (when-not (every? (fn [attr]
+                        (when-let [current (get installed (:db/ident attr))]
+                          (= (durable-attr-shape current) (durable-attr-shape attr))))
+                      schema)
+      (d/transact conn [[:db.fn/call install-compatible-attrs schema]]))))
 
 (defn install-tool-schema!
   "Install schema for a tool into a Datahike connection.

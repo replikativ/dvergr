@@ -6,7 +6,8 @@
    state, the uncommitted file included, while an unpinned one is gone.
    The pins are named by a checkpoint a failed Run holds, so the boot's pin
    sweep (C4) keeps them; a pin no checkpoint names is deleted by it."
-  (:require [clojure.java.io :as io]
+  (:require [clojure.edn :as edn]
+            [clojure.java.io :as io]
             [clojure.java.shell :as shell]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
@@ -21,6 +22,7 @@
             [dvergr.orchestration.daemon :as daemon]
             [dvergr.principal :as principal]
             [dvergr.room.store :as room-store]
+            [dvergr.storage-probe :as storage]
             [dvergr.substrate.geschichte :as gs]
             [dvergr.substrate.paths :as paths]
             [dvergr.substrate.systems :as systems]
@@ -31,8 +33,10 @@
             [geschichte.query :as gquery]
             [geschichte.repo :as repo]
             [geschichte.workspace :as gworkspace]
+            [konserve.core :as k]
             [org.replikativ.spindel.v2.core :as v2]
             [org.replikativ.spindel.v2.yggdrasil :as vygg]
+            [yggdrasil.gc :as yg]
             [yggdrasil.protocols :as yp]))
 
 (defn- git! [dir & args]
@@ -52,25 +56,12 @@
   [{:db/ident :ck/key :db/valueType :db.type/string :db/cardinality :db.cardinality/one :db/unique :db.unique/identity}
    {:db/ident :ck/value :db/valueType :db.type/long :db/cardinality :db.cardinality/one}])
 
-(defn- with-zero-grace
-  "Run `f` with deleting GC enabled and every Datahike collection at zero
-   grace: the worst case (production spares objects younger than 15 minutes)."
-  [f]
-  (let [prev (rooms/storage-gc-enabled?)
-        gc-storage dh/gc-storage
-        sweep (fn [conn cutoff opts]
-                (let [result (gc-storage conn cutoff (assoc opts :min-age-ms 0))]
-                  ;; The pinned JVM adapter reports before its sweep finishes.
-                  (when (= ::timeout (deref result 60000 ::timeout))
-                    (throw (ex-info "Storage sweep missed the test deadline" {})))
-                  result))]
-    (try (rooms/enable-storage-gc! true)
-         (with-redefs [dh/gc-storage (fn
-                                       ([conn] (sweep conn (java.util.Date. 0) nil))
-                                       ([conn rb] (sweep conn rb nil))
-                                       ([conn rb opts] (sweep conn rb opts)))]
-           (f))
-         (finally (rooms/enable-storage-gc! prev)))))
+(defn- with-zero-grace [f]
+  (let [prev (rooms/storage-gc-enabled?)]
+    (try
+      (rooms/enable-storage-gc! true)
+      (storage/with-zero-age f)
+      (finally (rooms/enable-storage-gc! prev)))))
 
 (defn- run-world-writes!
   "A Run world of `room` that writes a KB commit and committed, staged and
@@ -263,3 +254,194 @@
               (is (contains? branches (keyword (:recent state)))))
             (finally (stop! d)))))
       (finally (paths/set-home! prev-home)))))
+
+(def ^:private crash-room "storage-crash")
+
+(defn- check-crash! [condition message data]
+  (when-not condition
+    (throw (ex-info message data))))
+
+(defn- storage-conns [{:keys [kb repo]}]
+  (let [rid (:room/id (sdb/room-by-slug crash-room))]
+    {:system (sdb/get-conn)
+     :messages (rooms/room-msgs-conn (rooms/room-ctx-for rid) rid)
+     :kb (:conn (first (forks/room-system crash-room kb)))
+     :geschichte (gs/gy-connection (first (forks/room-system crash-room repo)))}))
+
+(defn- census [sids]
+  (update-vals (storage-conns sids) storage/store))
+
+(defn- trunk-state [sids]
+  (let [{:keys [kb geschichte]} (storage-conns sids)]
+    {:kb (dh/commit-id @kb) :geschichte (dh/commit-id @geschichte)
+     :refs (repo/refs geschichte) :tree (repo/tree geschichte :head)}))
+
+(defn- churn! [room sids]
+  ;; Discard the same number of forks each round on a fixed trunk. This
+  ;; isolates discarded fork work from accepted room and repository history.
+  (storage/with-zero-age
+    (fn []
+      (storage/sweep! {})
+      (into [(census sids)]
+            (for [round (range 1 6)]
+              (let [before (census sids)
+                    live (mapv #(run-world-writes! room sids (str "discard-" round "-" %)) (range 3))
+                    allocated (census sids)
+                    _ (doseq [{:keys [rw]} live]
+                        (let [result (world/settle! rw :failed)]
+                          (check-crash! (= :discarded (:status result)) "Fork discard did not settle" result)))
+                    discarded (census sids)
+                    _ (doseq [kind [:kb :geschichte]]
+                        (check-crash! (= (get-in before [kind :branches]) (get-in discarded [kind :branches]))
+                                      "Orderly discard left a branch registered" {:kind kind :round round}))
+                    report (storage/sweep! {})]
+                {:round round :live-forks 3 :before before :live allocated
+                 :discarded discarded :sweep report :after-gc (census sids)}))))))
+
+(defn- crash-write! [state-file]
+  (check-crash! (not (.exists (io/file state-file))) "Crash state file already exists" {:path state-file})
+  (let [d (daemon/start! {:agents {}})
+        room (ops/resolve-room d (:id (ops/invoke d principal/local-principal :room/create
+                                                  {:title crash-room :slug crash-room})))
+        rid (:room/id (sdb/room-by-slug crash-room))
+        sids {:kb (rooms/kb-system-name (:system/scope (:system (first (sdb/systems-for-room-of-type rid :kb)))))
+              :repo (rooms/repo-system-name (:path (first (rooms/room-repos rid))))}
+        settled-rounds (churn! room sids)
+        trunk (trunk-state sids)
+        held (run-world-writes! room sids "held")
+        dead (run-world-writes! room sids "crashed")
+        bases {(:kb sids) (:kb-base held) (:repo sids) (:repo-base held)}
+        pin (held-checkpoint! room bases)
+        orphan (str checkpoint/pin-prefix crash-room "." (random-uuid) "." (random-uuid))
+        hk (first (forks/room-system crash-room (:kb sids)))
+        hr (first (forks/room-system crash-room (:repo sids)))
+        live-forks (mapv (comp :id discourse/fork-handle :work :rw) [held dead])]
+    (doseq [[system base] [[hk (:kb-base held)] [hr (:repo-base held)]]]
+      (check-crash! (= :created (checkpoint/pin! system base pin)) "Could not create held pin" {}))
+    (check-crash! (= :created (checkpoint/pin! hk (:kb-base dead) orphan)) "Could not create orphan pin" {})
+    (doseq [id live-forks]
+      (check-crash! (= :open (:status (sdb/fork-row id))) "Fork was not live at halt" {:fork id}))
+    (spit state-file
+          (pr-str {:sids sids :trunk trunk :bases bases :pin pin :orphan orphan :forks live-forks
+                   :discard-rounds settled-rounds :before-halt (census sids)
+                   :dead (dissoc dead :rw)}))
+    (println "Halting with two open forks and a held checkpoint")
+    (flush)
+    (.halt (Runtime/getRuntime) 73)))
+
+(defn- room-sweep! [sids]
+  (let [rid (:room/id (sdb/room-by-slug crash-room))
+        collect yg/gc-system!
+        reports (atom {})]
+    (with-redefs [yg/gc-system! (fn [system opts]
+                                  (let [sid (yp/system-id system)
+                                        result (promise)
+                                        sweep (collect system opts)]
+                                    (swap! reports assoc sid result)
+                                    (fn [ok reject]
+                                      (sweep (fn [v] (deliver result [:ok v]) (ok v))
+                                             (fn [e] (deliver result [:error e]) (reject e))))))]
+      (let [started (rooms/gc-room! (rooms/room-ctx-for rid) rid)
+            results (update-vals @reports storage/await-gc)]
+        (check-crash! (and (every? #(= :ok (first %)) (vals results))
+                           (every? started (vals sids))
+                           (= (set (keys started)) (set (keys results))))
+                      "Room GC failed to complete" {:started started :results results})
+        (update-vals results second)))))
+
+(defn- unreadable-head-probe! [conn]
+  (let [store (:store @conn)
+        opts {:sync? true}
+        branches (k/get store :branches nil opts)
+        before (storage/store conn)]
+    (let [failure (try
+                    (k/assoc store :branches (conj branches :missing-head) opts)
+                    (storage/await-gc (dh/gc-storage conn (java.util.Date. 0) {:min-age-ms 0}))
+                    (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))
+                    (finally (k/assoc store :branches branches opts)))
+          after (storage/store conn)]
+      (check-crash! (and (= :gc-branch-head-unreadable failure)
+                         (= before after))
+                    "A failed mark changed the fixture store" {:failure failure :before before :after after})
+      {:error failure :before before :after after})))
+
+(defn- crash-reopen! [state-file result-file]
+  (let [{:keys [sids trunk bases pin orphan forks dead before-halt] :as state}
+        (edn/read-string (slurp state-file))
+        stages (atom {})
+        cleanup forks/cleanup-fork-rows!
+        pins checkpoint/sweep-pins!
+        orphans rooms/gc-orphan-fork-branches!
+        record-stage! (fn [stage f args]
+                        (let [report (apply f args)]
+                          (swap! stages assoc stage {:report report :stores (census sids)})
+                          report))
+        d (with-redefs [forks/cleanup-fork-rows!
+                        (fn [& args]
+                          (swap! stages assoc :before-boot-cleanup {:stores (census sids)})
+                          (record-stage! :fork-rows cleanup args))
+                        checkpoint/sweep-pins! (fn [& args] (record-stage! :boot-pins pins args))
+                        rooms/gc-orphan-fork-branches! (fn [& args] (record-stage! :boot-orphans orphans args))]
+            (daemon/start! {:agents {}}))]
+    (try
+      (let [boot (census sids)
+            {:keys [kb geschichte]} (storage-conns sids)
+            stock (storage/sweep! {})
+            after-stock (census sids)
+            aged (storage/with-zero-age #(storage/sweep! {}))
+            after-aged (census sids)
+            repo-tree (gquery/worktree (gworkspace/resolve-checkpoint geschichte
+                                                                      (get-in bases [(:repo sids) :checkpoint])))
+            commit-db #(dv/commit-as-db (:store @kb) (parse-uuid (:snapshot %)))]
+        (check-crash! (and (= (set forks) (set (get-in @stages [:fork-rows :report])))
+                           (every? #(= :cleaned (:status (sdb/fork-row %))) forks))
+                      "Boot did not clean the live fork rows" {:forks forks})
+        (check-crash! (and (pos? (get-in @stages [:boot-orphans :report]))
+                           (some #(= orphan (:pin %)) (get-in @stages [:boot-pins :report :deleted])))
+                      "Boot did not report both orphan cleanup paths" {:stages @stages})
+        (check-crash! (and (= #{:db (keyword pin)} (get-in boot [:kb :branches]))
+                           (= #{:db (gworkspace/branch-key pin)} (get-in boot [:geschichte :branches]))
+                           (contains? (get-in before-halt [:kb :pins]) (keyword orphan)))
+                      "Boot left orphan branches or lost a held pin" {:before before-halt :boot boot})
+        (check-crash! (= trunk (trunk-state sids)) "Boot or GC changed the trunk" {:expected trunk})
+        (check-crash! (and (commit-db (get bases (:kb sids)))
+                           (every? #(contains? repo-tree %) ["held-committed.txt" "held-staged.txt" "held-untracked.txt"])
+                           (nil? (commit-db (:kb-base dead)))
+                           (= :geschichte.workspace/checkpoint-unavailable
+                              (try (gworkspace/resolve-checkpoint geschichte (get-in dead [:repo-base :checkpoint]))
+                                   nil
+                                   (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))))
+                      "Collection lost held state or retained an unpinned crash snapshot" {})
+        (let [released (checkpoint/sweep-pins! {:release-before (java.util.Date. Long/MAX_VALUE)})
+              after-release (census sids)
+              report (with-zero-grace #(room-sweep! sids))
+              after-room-gc (census sids)]
+          (check-crash! (and (seq (:released released))
+                             (empty? (get-in after-room-gc [:geschichte :pins]))
+                             (empty? (get-in after-room-gc [:kb :pins]))
+                             (nil? (commit-db (get bases (:kb sids))))
+                             (= trunk (trunk-state sids)))
+                        "Releasing the held checkpoint changed the trunk or kept a pin" released)
+          (spit result-file
+                (pr-str (assoc state :jdk (System/getProperty "java.runtime.version")
+                               :boot @stages :stock-sweep {:report stock :stores after-stock}
+                               :aged-sweep {:report aged :stores after-aged}
+                               :pin-release {:report released :stores after-release}
+                               :room-sweep {:report report :stores after-room-gc}
+                               :unreadable-head (unreadable-head-probe! kb)
+                               :passed? true)))))
+      (finally (daemon/stop! d)))))
+
+(defn -main [phase dir]
+  (let [root (io/file dir)
+        seed (io/file root "seed")
+        state (io/file root "before-halt.edn")]
+    (paths/set-home! (io/file root "home"))
+    (with-redefs [gs/sandbox-repo (constantly (str seed))]
+      (case phase
+        "halt" (do (check-crash! (zero? (:files (storage/disk (paths/home))))
+                                 "Crash fixture needs an empty home" {:home (paths/home)})
+                   (seed-repo! (str seed))
+                   (crash-write! state))
+        "boot" (crash-reopen! state (io/file root "boot.edn"))))
+    (shutdown-agents)))
