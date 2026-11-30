@@ -22,7 +22,8 @@
             [dvergr.system.forks :as forks]
             [kontor.actor :as actor]
             [kontor.governance :as kontor-governance]
-            [kontor.resource :as kontor]))
+            [kontor.resource :as kontor]
+            [org.replikativ.spindel.v2.core :as v2]))
 
 (def usd resource/microdollars)
 (def dispatch resource/model-dispatches)
@@ -313,16 +314,12 @@
       (let [[room conn] ((requiring-resolve 'dvergr.resource.authority-test/ledger-room))
             request (rt 'request)
             request-fn (requiring-resolve 'dvergr.model.gateway/*request-fn*)
-            request! (requiring-resolve 'dvergr.model.gateway/request!)
-            fork-room (requiring-resolve 'dvergr.discourse/fork-room)
-            fork-handle (requiring-resolve 'dvergr.discourse/fork-handle)
-            discard (requiring-resolve 'dvergr.discourse/discard)
-            v2-world (requiring-resolve 'org.replikativ.spindel.v2.core/*world*)]
+            request! (requiring-resolve 'dvergr.model.gateway/request!)]
         (try
           (resource/install-unit! room {:symbol dispatch :name "Native model dispatch admission" :precision 0})
           (resource/mint! room {:id (random-uuid) :resources {usd 10000M dispatch 2M}})
-          (let [child (fork-room room {:isolation :ctx :fork-opts {:grant {usd 6000M dispatch 1M}}})
-                wid (forks/wallet-id (:id (fork-handle child)))
+          (let [child (d/fork-room room {:isolation :ctx :fork-opts {:grant {usd 6000M dispatch 1M}}})
+                wid (forks/wallet-id (:id (d/fork-handle child)))
                 owner (dispatch-acct/make-dispatch-owner)
                 fail? (atom true)]
             ((rt 'with-transfer-fault)
@@ -332,13 +329,13 @@
                  (throw (java.io.IOException. "store unavailable"))
                  (commit!)))
              (fn []
-               (with-bindings {v2-world (:ctx child)
+               (with-bindings {#'v2/*world* (:ctx child)
                                #'resource/*model-scope* {:dispatch-owner owner}
                                #'dispatch-acct/*dispatch-bound* 5000M
                                request-fn (constantly {:status 200})}
                  (attempt #(dispatch-acct/call-with-dispatch-accounting!
                             (fn [] (request! request) (dispatch-acct/settle-dispatches! 1200M)))))
-               (discard child)
+               (d/discard child)
                (reset! fail? false)
                (dispatch-acct/reconcile-dispatch-owner! owner room wid)))
             (lifecycle/await-closed! room wid 10000))
@@ -350,17 +347,13 @@
   "zero-remainder on the fix: a fork world spends its whole grant (a charge in the world) and is
   discarded: its seal returns nothing."
   []
-  (let [[room conn] ((requiring-resolve 'dvergr.resource.authority-test/ledger-room))
-        fork-room (requiring-resolve 'dvergr.discourse/fork-room)
-        fork-handle (requiring-resolve 'dvergr.discourse/fork-handle)
-        discard (requiring-resolve 'dvergr.discourse/discard)
-        v2-world (requiring-resolve 'org.replikativ.spindel.v2.core/*world*)]
+  (let [[room conn] ((requiring-resolve 'dvergr.resource.authority-test/ledger-room))]
     (try
       (resource/mint! room {:id (random-uuid) :resources {usd 1000M}})
-      (let [child (fork-room room {:isolation :ctx :fork-opts {:grant {usd 300M}}})
-            wid (forks/wallet-id (:id (fork-handle child)))]
-        (with-bindings {v2-world (:ctx child)} (resource/charge-spend! 300M))
-        (discard child)
+      (let [child (d/fork-room room {:isolation :ctx :fork-opts {:grant {usd 300M}}})
+            wid (forks/wallet-id (:id (d/fork-handle child)))]
+        (binding [v2/*world* (:ctx child)] (resource/charge-spend! 300M))
+        (d/discard child)
         (lifecycle/await-closed! room wid 10000))
       (finally
         (kontor-governance/ungovern! conn)
