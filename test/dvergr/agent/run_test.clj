@@ -464,3 +464,69 @@
       (is (true? (await-run-end run-id 5000)))
       (is (= :cancelled (:run/status (store/-load-run st :owned-sticky run-id))))
       (finally (d/close-room! room)))))
+
+(deftest temporary-cancel-hook-live-states
+  (let [[room _] (run-room :hook-states)
+        id (:run/id (run/start! room :agent (random-uuid) nil))
+        calls (atom [])]
+    (try
+      (let [withdraw! (run/register-cancel-hook! id :key #(swap! calls conj :withdrawn))]
+        (is (fn? withdraw!))
+        (when (fn? withdraw!)
+          (is (true? (withdraw!)))
+          (is (false? (withdraw!)))))
+      (is (run/cancel-run! id))
+      (let [withdraw! (run/register-cancel-hook! id :key #(swap! calls conj :sticky))]
+        (is (fn? withdraw!))
+        (is (= [:sticky] @calls))
+        (when (fn? withdraw!)
+          (is (false? (withdraw!)))))
+      (is (run/cancel-run! id))
+      (is (= [:sticky] @calls))
+      (run/finish! id :cancelled)
+      (is (nil? (run/register-cancel-hook! id :key #(swap! calls conj :dead))))
+      (finally
+        (run/finish! id :cancelled)
+        (d/close-room! room)))))
+
+(deftest claimed-hook-survives-withdrawal-and-a-new-incarnation
+  (let [[room _] (run-room :hook-first)
+        [replacement _] (run-room :hook-second)
+        id (:run/id (run/start! room :agent (random-uuid) nil))
+        cancelling (promise)
+        allow-callback (promise)
+        calls (atom [])
+        hook #(swap! calls conj :called)
+        watch-key (random-uuid)
+        old-withdraw! (run/register-cancel-hook! id :key hook)]
+    (try
+      (let [superseded! old-withdraw!
+            old-withdraw! (run/register-cancel-hook! id :key hook)]
+        (is (fn? superseded!))
+        (when (fn? superseded!)
+          (is (false? (superseded!))))
+        (run/watch-runs!
+         watch-key (fn [{:keys [type run]}]
+                     (when (and (= :run/cancel-requested type) (= id (:run/id run))
+                                (= (:id room) (:run/room run)))
+                       (run/finish! id :cancelled)
+                       (run/start! replacement :agent (random-uuid) nil {:id id})
+                       (deliver cancelling (run/register-cancel-hook! id :key hook))
+                       (deref allow-callback 5000 ::timeout))))
+        (let [request (future (run/cancel-room-run! (:id room) id))]
+          (try
+            (is (fn? (deref cancelling 5000 ::timeout)))
+            (finally (deliver allow-callback true)))
+          (is (true? (deref request 5000 ::timeout))))
+        (is (fn? old-withdraw!))
+        (when (fn? old-withdraw!)
+          (is (false? (old-withdraw!))))
+        (is (= [:called] @calls))
+        (is (run/cancel-room-run! (:id replacement) id))
+        (is (= [:called :called] @calls)))
+      (finally
+        (deliver allow-callback true)
+        (run/unwatch-runs! watch-key)
+        (run/finish! id :cancelled)
+        (d/close-room! replacement)
+        (d/close-room! room)))))
