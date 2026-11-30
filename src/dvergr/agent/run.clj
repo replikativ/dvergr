@@ -1069,7 +1069,7 @@
              (catch Throwable t
                (tel/log! {:level :debug :id ::cancel-task-refused
                           :data {:run-id run-id :error (ex-message t)}}))))
-      (doseq [[_ hook] (vals (:cancel-hooks entry))]
+      (doseq [hook (vals (:cancel-hooks entry))]
         (try
           (hook)
           (catch Throwable t
@@ -1296,19 +1296,19 @@
    removed the hook before cancellation claimed it, false otherwise. A
    request already made invokes `f` before registration returns."
   [run-id key f]
-  (let [token (Object.)
+  (let [hook (fn [] (f))
         entry
         (locking lifecycle-lock
           (when-let [entry (get @active run-id)]
             (when-not (contains? finish-statuses (get-in entry [:run :run/status]))
               (when-not (cancel-requested-entry? entry)
-                (swap! active assoc-in [run-id :cancel-hooks key] [token f]))
+                (swap! active assoc-in [run-id :cancel-hooks key] hook))
               entry)))]
     (when entry
-      (when (cancel-requested-entry? entry) (f))
+      (when (cancel-requested-entry? entry) (hook))
       (fn []
         (locking lifecycle-lock
-          (if (identical? token (first (get-in @active [run-id :cancel-hooks key])))
+          (if (identical? hook (get-in @active [run-id :cancel-hooks key]))
             (do (swap! active update-in [run-id :cancel-hooks] dissoc key) true)
             false))))))
 

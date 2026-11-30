@@ -530,3 +530,16 @@
         (run/finish! id :cancelled)
         (d/close-room! replacement)
         (d/close-room! room)))))
+
+(deftest cancellation-claims-hooks-supplied-at-native-admission
+  (let [[room _] (run-room :native-admission-hook)
+        called (atom 0)
+        id (:run/id (run/start! room :agent (random-uuid) nil
+                                {:native-controls {:cancel-hooks {:probe #(swap! called inc)}}}))]
+    (try
+      (is (true? (run/cancel-run! id)))
+      (is (true? (run/cancel-run! id)))
+      (is (= 1 @called))
+      (finally
+        (run/finish! id :cancelled)
+        (d/close-room! room)))))
