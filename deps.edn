@@ -120,9 +120,9 @@
         ;; admission, construction recovery and reactive lifetime corrections.
         ;; 0.1.149 retains failed SCI construction cleanup for retry;
         ;; 0.1.150 fixes await/mult lost wakeups and untap cancellation races.
-        ;; Engine v2 with Z#66 lexical cleanup (slice 1), no-change refusals (§5.1).
+        ;; Engine v2: Z#66 cleanup (slices 1+2), no-change refusals (§5.1), restart rule.
         org.replikativ/spindel     {:git/url "https://github.com/replikativ/spindel"
-                                    :git/sha "f4078470026a662a2203e8d62e2d6c354786a151"
+                                    :git/sha "a972a81af3e10b1d0feb9626d1935ab3b2381c1a"
                                     :exclusions [org.replikativ/yggdrasil]}
         ;; probabilistic inference in forkable worlds, split out of spindel:
         ;; the sandbox's infer/ and dist/ namespaces (foerster.core, .dist).
