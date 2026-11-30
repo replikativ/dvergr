@@ -23,9 +23,12 @@
    (K3) the owner finishes the job: the cleanup stages, then the Run's end
    (R2: `:cancelled` only after the join, R9)."
   (:require [dvergr.agent.run :as run]
+            [dvergr.resource :as resource]
+            [dvergr.resource.lifecycle :as wallet]
             [dvergr.room.registry :as rreg]
             [dvergr.room.store :as store]
             [dvergr.runtime.host :as host]
+            [dvergr.runtime.preparation :as preparation]
             [dvergr.runtime.room-scope :as room-scope]
             [org.replikativ.spindel.v2.core :as v2]
             [taoensso.telemere :as tel]))
@@ -359,7 +362,7 @@
 
 (defn- settlement-observation [room r]
   (let [id (:run/id r)]
-    (when (and r (kinds (:run/kind r)))
+    (when (and (= (:id room) (:run/room r)) (kinds (:run/kind r)))
       (let [family? (store/family-return-acknowledged? r)
             core? (store/job-cleanup-acknowledged? r :core)
             adapter? (store/job-cleanup-acknowledged? r :adapter)
@@ -393,7 +396,7 @@
     (when (and owner (not (identical? room (:room owner))))
       (throw (ex-info "Job belongs to another control Room" {:type ::foreign-owner})))
     (let [r (run/run room id)]
-      (when (and r (kinds (:run/kind r)))
+      (when (and (= (:id room) (:run/room r)) (kinds (:run/kind r)))
         (let [current (some-> owner :state deref)]
           (cond-> (assoc (job room r)
                          :settled? (true? (:settled? (settlement-observation room r))))
@@ -445,6 +448,34 @@
           ;; wait for the owner's next change (settled or held), not a poll
           (deref change (long (Math/ceil (/ remaining 1000000.0))) nil)
           (recur))))))
+
+(defn await-resource-return!
+  "Join the Job in its control Room, then await the ledger's durable seal of
+   its remaining Run wallet. Returns `{:state :sealed :seal receipt}` or
+   `{:state :absent}` for a Job without a wallet. Uses one absolute host
+   deadline. Call from a host owner outside the Job's own callbacks.
+   Safe to repeat after reopen. Missing adapter and family
+   acknowledgements leave the return unconfirmed, even with a wallet seal."
+  [room id deadline-nanos]
+  (run/assert-unlocked-host-thread! room ::worker-required)
+  (preparation/with-host-operation!
+    room
+    (fn [_]
+      (await-in! room id deadline-nanos)
+      (let [wallet-id (resource/run-wallet-id id)
+            current (wallet/await-closed! room wallet-id 0)
+            returned (if (= :pending (:state current))
+                       (do
+                         (check-await-deadline! id deadline-nanos)
+                         (wallet/close-wallet! room wallet-id)
+                         (wallet/await-closed! room wallet-id
+                                               (max 0 (quot (- deadline-nanos (System/nanoTime)) 1000000))))
+                       current)]
+        (check-await-deadline! id deadline-nanos)
+        (when (= :pending (:state returned))
+          (throw (ex-info "Job wallet return is unconfirmed"
+                          {:type ::resource-return-unconfirmed :job id})))
+        returned))))
 
 (defn- await-settled!
   "Wait up to `ms` until `owner` has settled or its cleanup is held."
