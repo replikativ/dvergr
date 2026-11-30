@@ -12,7 +12,7 @@
 
    Rooms are independent worlds: nothing in a room's world reads the control
    world, and nothing here reaches into a room's world. Crossing is host
-   level: a room relays with `send-world!`, frontends read with `observe!` /
+   level: a room relays from a host worker, frontends read with `observe!` /
    `value`.
 
    One daemon runs per process (`runner/open-home!` refuses a second), so the

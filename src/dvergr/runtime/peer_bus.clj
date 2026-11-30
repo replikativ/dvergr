@@ -22,8 +22,8 @@
    `bus-in`/`bus-out` pair carrying every event on the machine,
    subscribers filter.
 
-   A room relays into it with a task in the room's world that hands each
-   message over with `send-world!` (never blocking the room). The peer bus
+   A room relays into it with an owned task that posts each message from
+   a host worker outside both world gates. The peer bus
    lives as long as its daemon: `dvergr.runtime.control/create!` makes it,
    `stop!` releases it."
   (:require [dvergr.runtime.bus :as bus]
