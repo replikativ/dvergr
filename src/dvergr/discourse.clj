@@ -1844,8 +1844,9 @@
    outermost fork of each tree only (the layer takes its forks with it):
    closing a fork's world is the end of its own forks' parent, which would
    start discarding them. Returns `{:abandoned [id …] :not-abandoned [id …]
-   :stuck {id open}}`; `:not-abandoned` names forks the pinned layer could
-   not abandon (they are discarded when their parent's world ends)."
+   :stuck {id open}}`; `:not-abandoned` names forks whose record was not
+   open, transferred or incomplete when the stop came (a settlement held
+   it), so the layer did not abandon them."
   ([] (stop-forks! {}))
   ([{:keys [deadline-ms] :or {deadline-ms default-close-deadline-ms}}]
    (let [forks (filterv unsettled-fork? (rreg/list-rooms))
