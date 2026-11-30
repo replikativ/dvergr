@@ -18,7 +18,6 @@
             [dvergr.sandbox :as sandbox]
             [dvergr.substrate.git :as git]
             [dvergr.runtime.ctx :as ctx]
-            [org.replikativ.spindel.blocking]
             [org.replikativ.spindel.v2.core :as v2]))
 
 (deftest fixture-capabilities-follow-context-forks

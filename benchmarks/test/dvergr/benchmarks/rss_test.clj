@@ -17,7 +17,6 @@
             [muschel.fs :as fs]
             [dvergr.catalog.workspace :as workspace]
             [dvergr.runtime.ctx :as ctx]
-            [org.replikativ.spindel.blocking]
             [org.replikativ.spindel.v2.core :as v2]))
 
 (def repaired-source

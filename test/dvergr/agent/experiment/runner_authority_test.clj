@@ -17,7 +17,6 @@
             [dvergr.room.registry :as registry]
             [dvergr.sandbox.ns.agent :as agent-ns]
             [sci.core :as sci]
-            [org.replikativ.spindel.blocking]
             [org.replikativ.spindel.v2.core :as v2]
             [dvergr.runtime.ctx :as rctx]))
 

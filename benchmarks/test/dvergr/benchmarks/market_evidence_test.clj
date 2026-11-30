@@ -9,7 +9,6 @@
             [dvergr.room.store :as store]
             [dvergr.room.store.memory :as memory]
             [dvergr.runtime.ctx :as ctx]
-            [org.replikativ.spindel.blocking]
             [org.replikativ.spindel.v2.core :as v2]))
 
 (def fixture-answer

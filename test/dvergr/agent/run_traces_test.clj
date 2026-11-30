@@ -13,7 +13,6 @@
             [dvergr.room.store.memory :as mem]
             [dvergr.runtime.ctx :as ctx]
             [konserve.memory :as k]
-            [org.replikativ.spindel.blocking]
             [org.replikativ.spindel.v2.core :as v2]))
 
 (defn- run-chat! [room task]

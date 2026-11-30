@@ -9,7 +9,6 @@
             [dvergr.tools :as tools]
             [muschel.fs :as fs]
             [muschel.fs.geschichte :as gfs]
-            [org.replikativ.spindel.blocking]
             [org.replikativ.spindel.v2.core :as v2]))
 
 (load-file "examples/coding_tool_comparison.clj")

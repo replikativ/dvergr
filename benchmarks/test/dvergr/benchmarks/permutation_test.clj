@@ -16,7 +16,6 @@
             [muschel.fs :as fs]
             [muschel.fs.geschichte :as gfs]
             [dvergr.runtime.ctx :as ctx]
-            [org.replikativ.spindel.blocking]
             [org.replikativ.spindel.v2.core :as v2]
             [dvergr.catalog.workspace :as catalog-workspace]))
 

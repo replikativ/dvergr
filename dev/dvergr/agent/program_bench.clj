@@ -24,7 +24,7 @@
             [dvergr.room.store.memory :as memory]
             [kontor.governance :as kontor-governance]
             [kontor.resource :as kontor-resource]
-            [org.replikativ.spindel.engine.core :as ec])
+            [org.replikativ.spindel.v2.core :as v2])
   (:import [java.io PushbackReader StringReader]))
 
 (def task-v1
@@ -622,7 +622,7 @@
         room (d/make-room {:id room-id :store (memory/make)})
         cleanup-group (evaluation/cleanup-group)]
     (try
-      (let [result (binding [ec/*execution-context* (:ctx room)]
+      (let [result (binding [v2/*world* (:ctx room)]
                      @(paired-experiment-spin
                        room (assoc opts :cleanup-group cleanup-group)))]
         (select-keys result [:experiment :execution :attempts :scorecard]))
@@ -699,18 +699,18 @@
         started-at (System/currentTimeMillis)
         started-nanos (System/nanoTime)]
     (try
-      (let [handle (binding [ec/*execution-context* (:ctx room)]
+      (let [handle (binding [v2/*world* (:ctx room)]
                      (program/hire! room team :orchestrator
                                     (merge hire-opts
                                            {:task task :settlement settlement})))
-            initial-result (binding [ec/*execution-context* (:ctx room)]
+            initial-result (binding [v2/*world* (:ctx room)]
                              (deref handle timeout-ms ::timeout))
             timed-out? (= ::timeout initial-result)
             _ (when timed-out?
-                (binding [ec/*execution-context* (:ctx room)]
+                (binding [v2/*world* (:ctx room)]
                   (program/cancel! handle)))
             result (if timed-out?
-                     (binding [ec/*execution-context* (:ctx room)]
+                     (binding [v2/*world* (:ctx room)]
                        (deref handle cancel-timeout-ms
                               {:run/id (program/run-id handle)
                                :run/status :failed
