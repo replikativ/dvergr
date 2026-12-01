@@ -55,8 +55,10 @@
         ;; 041e3dbb: the single runtime under its final namespaces
         ;; (org.replikativ.spindel.{core,combinators,seq,sci,yggdrasil,...});
         ;; the legacy runtime and the interim names are gone.
+        ;; dbe87c11 (#398): a linear check-retired! scanner and the public
+        ;; core/released? predicate.
         org.replikativ/spindel     {:git/url "https://github.com/replikativ/spindel"
-                                    :git/sha "041e3dbbb1014aa5b5daeef195f20870b3280d57"
+                                    :git/sha "dbe87c11f8651f5a72b356d1623323b1ffb024bb"
                                     :exclusions [org.replikativ/yggdrasil]}
         ;; probabilistic inference in forkable worlds, split out of spindel:
         ;; the sandbox's infer/ and dist/ namespaces (foerster.core, .dist).

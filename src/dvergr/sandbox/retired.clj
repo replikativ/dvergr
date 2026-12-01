@@ -23,10 +23,9 @@
                "inside a body org.replikativ.spindel.core/sleep suspends the body)")})
 
 (defn- code-text
-  "`source` with the contents of its strings and its comments removed: their
-   text names nothing. A scan rather than a regex: a regex over a long string
-   literal recurses per character and overflows the stack (Spindel's
-   `check-retired!` does, on an 8 KB literal), so its input is this."
+  "`source` with the contents of its strings and its comments removed, for
+   Dvergr's own names: their text names nothing. A scan rather than a regex,
+   which would recurse per character of a long literal."
   [^String source]
   (let [n (.length source)
         sb (StringBuilder. n)]
@@ -70,9 +69,9 @@
    spelling; returns nil otherwise. Like Spindel's check it reads tokens, not
    forms, so it conservatively rejects a retired name inside quoted data."
   [source]
+  (spindel-sci/check-retired! source)
   (let [code (code-text source)
         aliases (comb-aliases code)]
-    (spindel-sci/check-retired! code)
     (doseq [[_ a n] (re-seq #"(?<![\w.*+!?<>=-])([\w.*+!?<>=-]+)/([\w*+!?<>=-]+)" code)
             :when (and (aliases a) (spellings (symbol n)))]
       (throw (retired-ex (symbol comb-ns n) (spellings (symbol n)))))

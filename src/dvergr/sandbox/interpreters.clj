@@ -381,9 +381,8 @@
    each, register the batch under `t` with the `:share` pointers; release the
    lease in `finally` (retirement happens off-gate). Returns `t`."
   [parent {:keys [pins shares]} t]
-  ;; no public T21 predicate at this engine pin: the engine's own check,
-  ;; valid under the parent's gate, which this item holds
-  (when (@#'spindel/host-released? parent)
+  ;; T21, read under the parent's gate, which this item holds
+  (when (spindel/released? parent)
     (throw (ex-info "The parent world was released before the fork's copy"
                     {:type ::parent-released :spindel/released true})))
   (let [lease-id (random-uuid)
