@@ -152,6 +152,10 @@
           (is (= [(:id clean)] @seen))
           (is (= 1.0 (get-in result [:scorecard :scorecard/entries 0 :reward])))
           (is (= parent (:run/parent (run/run control (:job result)))))
+          ;; the Job publishes its result, then asks for its wallet's close,
+          ;; which returns the remainder to the parent when the ledger seals
+          ;; it (lifecycle/close-wallet! never waits): wait for that seal
+          (is (= :sealed (:state (lifecycle/await-closed! control (resource/run-wallet-id (:job result)) 10000))))
           (is (= grant (resource/run-balance control parent)))
           (is (empty? (run/runs clean)))
           (is (= {} (resource/balance clean)))))
