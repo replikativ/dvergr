@@ -7,31 +7,31 @@
             [dvergr.sandbox :as sandbox]
             [dvergr.sandbox.ns.data :as data-ns]
             [org.replikativ.foerster.sandbox]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [sci.core :as sci]))
 
 (def ^:private prelude
-  "(require '[org.replikativ.spindel.v2.core :refer [spin task await]]
+  "(require '[org.replikativ.spindel.core :refer [spin task await]]
             '[org.replikativ.foerster.effects :refer [observe]]
             '[dist] '[infer]) ")
 
-(defn- kb-of [w] (v2/get-in-world w [:kb]))
+(defn- kb-of [w] (spindel/get-in-world w [:kb]))
 
 (deftest sci-smc-forks-canonical-worlds-on-request
   (let [root (rctx/world)]
     (try
       ;; The room state the particles touch is world state: a yggdrasil
       ;; system's handle is host-only on engine v2 and refused in a body (B7).
-      (let [_ (v2/swap-world! root assoc :kb #{"root"})
+      (let [_ (spindel/swap-world! root assoc :kb #{"root"})
             sci-ctx (sandbox/fork-for-session root)]
         (data-ns/add-inference-ns! sci-ctx)
         ;; Opaque host capabilities: SCI writes in its current particle world
         (sci/add-namespace!
          sci-ctx 'particle
-         {'id (fn [] (str "particle-" (v2/get-in-world (v2/current-world) [:inference :slot])))
+         {'id (fn [] (str "particle-" (spindel/get-in-world (spindel/current-world) [:inference :slot])))
           ;; the room's state, as a sandbox capability selects it: the
           ;; particle's fork of the room, refused in a fresh world
-          'write! (fn [value] (v2/update-in-world! (rctx/selected-world root) [:kb] conj value) value)
+          'write! (fn [value] (spindel/update-in-world! (rctx/selected-world root) [:kb] conj value) value)
           'values (fn [] (kb-of (rctx/selected-world root)))})
         (let [result (sandbox/eval-code
                       sci-ctx
@@ -90,7 +90,7 @@
             (is (= {:values [7 7] :worlds [] :mean 7.0 :predictions [8 8 8]}
                    (:value pure))))))
       (finally
-        (v2/release-world! root)))))
+        (spindel/release-world! root)))))
 
 (deftest a-grant-funds-forked-particles-from-the-calling-world
   ;; doc/design/speculation.md: :grant-microdollars becomes the ledger
@@ -106,11 +106,11 @@
                             (funded {:world-policy :fresh :grant-microdollars 10})))
       (is (thrown-with-msg? clojure.lang.ExceptionInfo #"positive number"
                             (funded {:world-policy :fork :grant-microdollars -1})))
-      (binding [v2/*world* w]
+      (binding [spindel/*world* w]
         (is (thrown-with-msg? clojure.lang.ExceptionInfo #"no budget"
                               (funded {:world-policy :fork :grant-microdollars 10}))))
       (finally
-        (v2/release-world! w)))))
+        (spindel/release-world! w)))))
 
 (deftest a-model-needs-only-infer-and-dist
   ;; sample, observe and factor from infer/, as foerster.core re-exports them,
@@ -121,7 +121,7 @@
         (data-ns/add-inference-ns! sci-ctx)
         (let [r (sandbox/eval-code
                  sci-ctx
-                 (str "(require '[org.replikativ.spindel.v2.core :refer [task]] "
+                 (str "(require '[org.replikativ.spindel.core :refer [task]] "
                       "         '[infer :refer [sample observe factor]]) "
                       "(defn model [] "
                       "  (task (let [a (sample (dist/uniform-discrete 1 7) :id :a) "
@@ -134,7 +134,7 @@
           (is (:success r) (pr-str (:error r)))
           (is (< 3.0 (or (:value r) 0) 4.0) (str (:value r)))))
       (finally
-        (v2/release-world! root)))))
+        (spindel/release-world! root)))))
 
 (deftest a-model-is-a-function
   (let [root (rctx/world)]
@@ -145,7 +145,7 @@
                      (str (get-in (sandbox/eval-code sci-ctx (str prelude "(infer/smc-infer (spin 7) 2)"))
                                   [:error :message])))))
       (finally
-        (v2/release-world! root)))))
+        (spindel/release-world! root)))))
 
 (deftest the-effect-namespaces-are-read-only-to-agent-code
   ;; an exposed effect's namespace cannot be redefined: `infer/sample` as a
@@ -161,7 +161,7 @@
         (is (= :ok (:value (sandbox/eval-code sci-ctx "(require '[infer]) (if (fn? infer/smc-infer) :ok :no)")))
             "the host entries stay"))
       (finally
-        (v2/release-world! root)))))
+        (spindel/release-world! root)))))
 
 (deftest background-jobs-follow-an-interpreter-replacement
   ;; review 6c: after a staged extension install replaced the interpreter
@@ -181,4 +181,4 @@
         (with-redefs [org.replikativ.foerster.sandbox/cancel-job! #(swap! cancelled conj %)]
           (data-ns/release-foerster! new))
         (is (= #{:job-before :job-through-inherited-namespaces} @cancelled)))
-      (finally (v2/release-world! root)))))
+      (finally (spindel/release-world! root)))))

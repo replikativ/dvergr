@@ -10,7 +10,7 @@
             [dvergr.room.store :as store]
             [dvergr.room.store.memory :as memory]
             [dvergr.runtime.host :as host]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [dvergr.runtime.ctx :as rctx]))
 
 (def team
@@ -39,7 +39,7 @@
    {:error e}."
   [_room computation]
   (let [done (promise)]
-    (future (deliver done (try {:ok (v2/value computation)} (catch Throwable e {:error e}))))
+    (future (deliver done (try {:ok (spindel/value computation)} (catch Throwable e {:error e}))))
     done))
 
 (defn- result! [done]
@@ -56,7 +56,7 @@
             captured (atom [])
             check (evaluator
                    (fn [{:keys [world/room run-id]}]
-                     (let [value (v2/get-in-world (:ctx room) [:test :source])]
+                     (let [value (spindel/get-in-world (:ctx room) [:test :source])]
                        (swap! captured conj run-id)
                        {:source value :run-id run-id})))
             original @#'program/execute-program]
@@ -64,17 +64,17 @@
           (with-redefs-fn
             {#'program/execute-program
              (fn [& args]
-               (v2/task
+               (spindel/task
                 ;; the candidate's edit lands in its work world
                 (host/blocking
-                 (v2/assoc-in-world! (:ctx (second args)) [:test :source] "(def answer 42)"))
+                 (spindel/assoc-in-world! (:ctx (second args)) [:test :source] "(def answer 42)"))
                 (deliver wrote true)
                 (case status
                   :failed (throw (ex-info "Candidate failed after edit" {}))
-                  :cancelled (v2/sleep 60000)
-                  :completed (v2/await (apply original args)))))}
+                  :cancelled (spindel/sleep 60000)
+                  :completed (spindel/await (apply original args)))))}
             (fn []
-              (let [done (binding [v2/*world* (:ctx room)]
+              (let [done (binding [spindel/*world* (:ctx room)]
                            (launch! room (evaluation/evaluate room team :candidate
                                                               (definition {}) check)))]
                 (is (= true (deref wrote 5000 ::timeout)))
@@ -92,9 +92,9 @@
                              first :attempt/evidence :captured)))
                   (is (= [id] @captured))
                   (is (= :discarded (get-in result [:run/result :run/settlement-status])))
-                  (binding [v2/*world* (:ctx room)]
+                  (binding [spindel/*world* (:ctx room)]
                     (is (nil? (registry/lookup (get-in result [:run/result :run/world])))))
-                  (is (nil? (v2/get-in-world (:ctx room) [:test :source])))
+                  (is (nil? (spindel/get-in-world (:ctx room) [:test :source])))
                   (is (empty? (run/active-runs (:id room))))))))
           (finally
             (d/close-room! room)))))))
@@ -105,15 +105,15 @@
                {:id :test/setup
                 :prepare (fn [{:keys [register-cleanup!] work-room :room}]
                            (register-cleanup!
-                            #(v2/assoc-in-world! (:ctx work-room) [:test :cleaned] true))
+                            #(spindel/assoc-in-world! (:ctx work-room) [:test :cleaned] true))
                            nil)})
         check (evaluator
                (fn [{:keys [world/room]}]
                  ;; the capture is the last cleanup: it reads the work world
                  ;; after the setup's own cleanup ran
-                 {:cleaned? (v2/get-in-world (:ctx room) [:test :cleaned])}))]
+                 {:cleaned? (spindel/get-in-world (:ctx room) [:test :cleaned])}))]
     (try
-      (binding [v2/*world* (:ctx room)]
+      (binding [spindel/*world* (:ctx room)]
         (let [result (result!
                       (launch! room
                                (evaluation/evaluate
@@ -130,7 +130,7 @@
                    (fn [_] (atom :not-portable))]]
     (let [room (d/make-room {:id :capture-error :ctx (rctx/world) :store (memory/make)})]
       (try
-        (binding [v2/*world* (:ctx room)]
+        (binding [spindel/*world* (:ctx room)]
           (let [done (launch! room (evaluation/evaluate room team :candidate
                                                         (definition {}) (evaluator capture)))
                 error (:error (deref done 15000 nil))]
@@ -148,15 +148,15 @@
   (let [room (d/make-room {:id :capture-parallel :ctx (rctx/world) :store (memory/make)})
         check (evaluator (fn [{:keys [run-id]}] {:run-id run-id}))]
     (try
-      (binding [v2/*world* (:ctx room)]
+      (binding [spindel/*world* (:ctx room)]
         (let [results (result!
                        (launch! room
                                 ;; owned by the room's runtime, never a root task a
                                 ;; Run world's fork would inherit (F9)
                                 (d/owned-task
                                  room
-                                 #(v2/task
-                                   (v2/await-all
+                                 #(spindel/task
+                                   (spindel/await-all
                                     [(evaluation/evaluate room team :candidate (definition {}) check)
                                      (evaluation/evaluate room team :candidate (definition {}) check)])))))]
           (is (= 2 (count (set (map :run/id results)))))

@@ -47,7 +47,7 @@
             [dvergr.system.rooms :as system-rooms]
             [dvergr.tools :as tools]
             [hasch.core :as hasch]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [sci.interrupt :as interrupt]
             [taoensso.telemere :as tel])
   (:import [java.nio.charset StandardCharsets]
@@ -192,10 +192,10 @@
            outcome (atom nil)
            task (d/spawn-in!
                  room
-                 #(v2/task
+                 #(spindel/task
                    (let [v (try (host/blocking (f))
                                 (catch Throwable t
-                                  (when-not (v2/cancelled? t) (reset! outcome {:error t}))
+                                  (when-not (spindel/cancelled? t) (reset! outcome {:error t}))
                                   (throw t)))]
                      (reset! outcome {:value v})
                      v)))
@@ -234,11 +234,11 @@
   ;; Run's result once it ended, in the world that hired it.
   clojure.lang.IDeref
   (deref [this]
-    (v2/value (.-completion ^RunHandle (ensure-owner-world! this))))
+    (spindel/value (.-completion ^RunHandle (ensure-owner-world! this))))
   clojure.lang.IBlockingDeref
   (deref [this timeout-ms timeout-value]
-    (v2/value (.-completion ^RunHandle (ensure-owner-world! this))
-              timeout-ms timeout-value))
+    (spindel/value (.-completion ^RunHandle (ensure-owner-world! this))
+                   timeout-ms timeout-value))
 
   Object
   (toString [_]
@@ -248,12 +248,12 @@
   (.write writer (.toString handle)))
 
 (defn- ensure-owner-world!
-  "`handle`, used in the world that hired it (O3: compared by `v2/world-id`):
+  "`handle`, used in the world that hired it (O3: compared by `spindel/world-id`):
    its result is a source of that world, never awaited from another (H4)."
   [^RunHandle handle]
   (let [owner (.-owner-world-id handle)
-        w (v2/current-world)
-        current (some-> w v2/world-id)]
+        w (spindel/current-world)
+        current (some-> w spindel/world-id)]
     (when-not (= owner current)
       (throw (ex-info "RunHandle belongs to another world"
                       {:type ::foreign-world
@@ -268,7 +268,7 @@
 (defn result
   "The Run's result, a v2 deferred of the world that hired it, delivered
    once the Run has ended (its task joined, its world settled, its end
-   durable): `(v2/await (result h))` in a body of that world. Awaiting it is
+   durable): `(spindel/await (result h))` in a body of that world. Awaiting it is
    a passive observation: cancelling the awaiting work never cancels the Run
    (`owned-result` does). With `consumer-run-id`, a task (a child of the
    caller's run) that records the consumer's cause once the result arrived.
@@ -278,8 +278,8 @@
   ([consumer-run-id ^RunHandle handle]
    (let [r (result handle)
          cause-run-id (run-id handle)]
-     (v2/task
-      (let [value (v2/await r)]
+     (spindel/task
+      (let [value (spindel/await r)]
         (host/blocking (run/record-cause! consumer-run-id cause-run-id))
         value)))))
 
@@ -292,8 +292,8 @@
   (let [room-id (:run/room handle)
         id (:run/id handle)
         got (volatile! false)
-        observer (v2/task
-                  (let [value (v2/await r)]
+        observer (spindel/task
+                  (let [value (spindel/await r)]
                     (vreset! got true)
                     (host/blocking (after value))
                     value))]
@@ -322,9 +322,9 @@
    Run's task, so cancelling the Run stops it."
   [agent task]
   (let [{:keys [kind delay-ms reply result] :as program} (:agent/program agent)]
-    (v2/task
+    (spindel/task
      (when (pos? (long (or delay-ms 0)))
-       (v2/sleep (long delay-ms)))
+       (spindel/sleep (long delay-ms)))
      (case kind
        :scripted (program-result
                   :completed
@@ -620,7 +620,7 @@
 (defn- rethrow-cancelled
   "Rethrow `t` when it is the cancellation of the enclosing task, else nil."
   [t]
-  (when (v2/cancelled? t) (throw t)))
+  (when (spindel/cancelled? t) (throw t)))
 
 (defn- init-llm-runtime!
   "Host work: build an LLM Run's working context, tools and model inputs."
@@ -720,7 +720,7 @@
         ;; told once and continues
         required-outputs (seq (:required-outputs limits))
         limits (cond-> limits (seq limits) (assoc :max-model-steps max-model-steps))]
-    (v2/task
+    (spindel/task
      (let [{:keys [chat-ctx tool-map tool-ctx model-spec model-inputs compaction provider-policy]}
            (try
              (host/blocking
@@ -936,7 +936,7 @@
    `*turn-failure*` itself decides for its own turns; one whose turns run on
    other threads must make such a failure fail its `:run`."
   [control-room work-room run-id agent task rc protocol]
-  (v2/task
+  (spindel/task
    (let [failure (volatile! nil)
          outcome
          (try
@@ -1000,7 +1000,7 @@
    raced by the Run's task. The SCI working context comes with port step 6."
   [control-room work-room run-id chat-id agent task rc]
   (let [program (:agent/program agent)]
-    (v2/task
+    (spindel/task
      (let [outcome
            (host/cancellable
             (let [stopped? (volatile! false)
@@ -1016,7 +1016,7 @@
                     _ (update-llm-metrics! rc merge {:inputs-id (inputs-id inputs)})
                     ;; the program's code acts in the Run's world: a `(task …)`
                     ;; it starts runs there
-                    result (binding [v2/*world* (:ctx work-room)]
+                    result (binding [spindel/*world* (:ctx work-room)]
                              (sci-program/execute!
                               (chat-context/sci-context-in chat-ctx (:ctx work-room))
                               program task
@@ -1222,7 +1222,7 @@
              id
              (fn [r]
                ;; the hirer's world may have ended: the result is durable
-               (try (v2/deliver! completion r)
+               (try (spindel/deliver! completion r)
                     (catch Throwable t
                       (tel/log! {:level :debug :id ::result-not-delivered
                                  :data {:run/id id :error (ex-message t)}}))))
@@ -1298,7 +1298,7 @@
    task) of `{:result :finish-opts}`; a cancellation propagates."
   [{:keys [control-room work-room agent task trigger id chat-id parent-run resources
            rc allocation-state limits prepare-world! phase]}]
-  (v2/task
+  (spindel/task
    (try
      (when prepare-world!
        (reset! phase :world-setup)
@@ -1337,7 +1337,7 @@
                              t))))))
      (reset! phase :candidate)
      (let [{status ::status value ::value reason ::reason diagnostic ::diagnostic}
-           (v2/await
+           (spindel/await
             (execute-program control-room work-room id chat-id
                              (cond-> agent
                                (seq limits) (assoc ::limits limits))
@@ -1409,7 +1409,7 @@
    this task; a deadline already expired starts no pipeline. Records the
    outcome in `outcome`; a cancelled Run records none."
   [{:keys [rc agent outcome phase prepare-world!] :as ctx}]
-  (v2/task
+  (spindel/task
    (let [deadline (run-deadline rc agent)
          ;; a deadline that expired before the Run's task started (a late
          ;; admission: the deadline covers admission too) leaves no time for
@@ -1417,9 +1417,9 @@
          ;; timer, and a short program could do its candidate work first
          r (cond
              (and deadline (<= (- deadline (System/nanoTime)) 0)) ::deadline
-             deadline (v2/await-any [(run-pipeline ctx)
-                                     (v2/task (v2/sleep (remaining-ms deadline)) ::deadline)])
-             :else (v2/await (run-pipeline ctx)))]
+             deadline (spindel/await-any [(run-pipeline ctx)
+                                          (spindel/task (spindel/sleep (remaining-ms deadline)) ::deadline)])
+             :else (spindel/await (run-pipeline ctx)))]
      (record-outcome!
       outcome
       (cond
@@ -1502,7 +1502,7 @@
   (let [acknowledged?
         (when cleanup!
           (try
-            (when (v2/active-run)
+            (when (spindel/active-run)
               (throw (ex-info "Constructor disposal requires a HOST worker"
                               {:type ::construction-cleanup-on-engine})))
             (cleanup!)
@@ -1564,7 +1564,7 @@
         _ (when-not (contains? world/settlement-policies settlement)
             (throw (ex-info "Unknown Run settlement policy" {:type ::invalid-settlement-policy :policy settlement})))
         ;; the world that hired the Run: its handle's result is a source there
-        owner-world (v2/current-world)
+        owner-world (spindel/current-world)
         construction-cleanup (atom nil)
         run-world (try
                     (world/open! world-parent id settlement control-room
@@ -1587,7 +1587,7 @@
         ;; before admission: once the Run is admitted, nothing but its own end
         ;; may touch a world a concurrent close can release (an admitted Run
         ;; that no path ends keeps that close waiting for it).
-        completion (try (v2/deferred (or owner-world (:ctx world-parent)))
+        completion (try (spindel/deferred (or owner-world (:ctx world-parent)))
                         (catch Throwable t
                           (when-not parent-run
                             (try (dispose-world!)
@@ -1699,7 +1699,7 @@
         ;; applied at once); its end is written once it joined (R9).
         (run/own! id started {:on-joined #(finish-run! ctx)})
         (host/settle! #(finish-run! ctx)))
-      (RunHandle. id (:id control-room) (some-> owner-world v2/world-id) completion started))))
+      (RunHandle. id (:id control-room) (some-> owner-world spindel/world-id) completion started))))
 
 (defn ^:no-doc hire-prepared-in!
   "HOST preparation boundary: acquire parent custody before creating a world."

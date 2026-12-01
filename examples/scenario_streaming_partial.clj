@@ -23,7 +23,7 @@
   (:require [dvergr.discourse :as d]
             [dvergr.runtime.bus :as bus]
             [dvergr.runtime.ctx :as rctx]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (defn spawn-token-producer!
   "Fire `n` `:partial/token` messages onto the room's log as fast as the room
@@ -31,7 +31,7 @@
   [room n]
   (d/spawn-in!
    room
-   #(v2/task
+   #(spindel/task
      (loop [i 0]
        (when (< i n)
          (d/post room {:type :partial/token
@@ -42,7 +42,7 @@
 (defn spawn-ui-consumer!
   "UI reader: the `:latest` policy, a deliberately lossy latest-value
    projection — each read yields only the newest token appended so far. It
-   simulates a slow re-render by sleeping 5 ms per token (`v2/sleep`
+   simulates a slow re-render by sleeping 5 ms per token (`spindel/sleep`
    suspends the task; it never blocks the room's world), so under a burst it
    observes a SAMPLE of the tokens, ending at the newest.
 
@@ -52,10 +52,10 @@
   (let [sub (bus/subscribe! (:bus room) [:type :partial/token] {:policy :latest})]
     (d/spawn-in!
      room
-     #(v2/task
+     #(spindel/task
        (loop [p (:position sub)]
-         (when-let [[msg next-p] (v2/await p)]
-           (v2/sleep 5)                 ; slow render
+         (when-let [[msg next-p] (spindel/await p)]
+           (spindel/sleep 5)                 ; slow render
            (swap! got conj (get-in msg [:payload :i]))
            (recur next-p)))))))
 
@@ -67,9 +67,9 @@
   (let [sub (bus/subscribe! (:bus room) [:type :partial/token])]
     (d/spawn-in!
      room
-     #(v2/task
+     #(spindel/task
        (loop [p (:position sub)]
-         (when-let [[msg next-p] (v2/await p)]
+         (when-let [[msg next-p] (spindel/await p)]
            (swap! got conj (get-in msg [:payload :i]))
            (recur next-p)))))))
 

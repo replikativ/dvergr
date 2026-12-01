@@ -14,7 +14,7 @@
             [dvergr.system.db :as sdb]
             [dvergr.system.rooms :as rooms]
             [dvergr.test-support :as test-support]
-            [org.replikativ.spindel.v2.yggdrasil :as vygg]))
+            [org.replikativ.spindel.yggdrasil :as ygg]))
 
 (defn- database []
   (let [cfg {:store {:backend :memory :id (random-uuid)}
@@ -127,9 +127,9 @@
             sid (:sid (first systems))]
         (sdb/detach! room-id (:system/id (first systems)))
         (doseq [diff [{} {sid nil} {sid {:error :unavailable}}]]
-          (with-redefs [vygg/diff (constantly diff)]
+          (with-redefs [ygg/diff (constantly diff)]
             (is (thrown? clojure.lang.ExceptionInfo (rooms/assert-fork-merge-permitted! slug handle)))))
-        (with-redefs [vygg/diff (fn [_] (throw (ex-info "Cannot diff" {})))]
+        (with-redefs [ygg/diff (fn [_] (throw (ex-info "Cannot diff" {})))]
           (is (thrown? clojure.lang.ExceptionInfo (rooms/assert-fork-merge-permitted! slug handle))))
         (is (thrown? clojure.lang.ExceptionInfo (rooms/assert-fork-merge-permitted! "missing-room" handle)))
         (is (= "base" (value left)))

@@ -52,7 +52,7 @@
             [dvergr.system.db :as sdb]
             [hasch.core :as hasch]
             [taoensso.telemere :as tel]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [dvergr.principal :as principal]
             [dvergr.rooms.scheduler :as room-scheduler]
             [dvergr.substrate.load :as load]))
@@ -314,7 +314,7 @@
         cells (* (count (:experiment/candidates experiment))
                  (count (get-in experiment [:experiment/dataset :dataset/environments]))
                  (:experiment/repetitions experiment))]
-    (binding [v2/*world* (:ctx (or world-parent room))]
+    (binding [spindel/*world* (:ctx (or world-parent room))]
       (experiment/run
        room team experiment
        {(evaluation/evaluator-ref evaluator) evaluator}
@@ -568,7 +568,7 @@
                     (let [spin (run-in room {:capabilities capabilities :team team :admit admit
                                              :experiment experiment-def :parallelism parallelism
                                              :benchmark benchmark})]
-                      (let [r (v2/value spin)]
+                      (let [r (spindel/value spin)]
                         (compare-and-set! stale-cells nil (:stale-cells r 0))
                         r))))]
     (let [estimate (when-let [pf (:preflight opts)]

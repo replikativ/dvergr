@@ -12,7 +12,7 @@
             [dvergr.catalog.workspace :as ws]
             [dvergr.test-support :as test-support]
             [dvergr.effects :as effects]
-            [org.replikativ.spindel.v2.yggdrasil :as ygg]
+            [org.replikativ.spindel.yggdrasil :as ygg]
             [dvergr.chat.agent :as chat-agent]
             [dvergr.model.chat :as model-chat]
             [dvergr.model.providers :as providers]

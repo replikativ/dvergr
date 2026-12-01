@@ -66,7 +66,7 @@
             [dvergr.room.registry :as rreg]
             [dvergr.runtime.control :as control]
             [dvergr.runtime.host :as host]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [dvergr.rooms.tree :as rooms-tree]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.discourse.definitions :as defs]
@@ -649,11 +649,11 @@
    close a channel under the store); the stop waits for it."
   [control {:keys [interval-ms] :or {interval-ms 21600000} :as gc-cfg}]
   (reset! gc-task
-          (binding [v2/*world* (:world control)]
-            (v2/task
+          (binding [spindel/*world* (:world control)]
+            (spindel/task
              (host/uninterrupted (run-gc-sweep! gc-cfg)) ; boot sweep
              (loop []
-               (v2/sleep interval-ms)
+               (spindel/sleep interval-ms)
                (host/uninterrupted (run-gc-sweep! gc-cfg))
                (recur))))))
 
@@ -665,8 +665,8 @@
    boot sweep."
   []
   (when-let [h (first (reset-vals! gc-task nil))]
-    (try (v2/cancel-task! h) (catch Throwable _ nil))
-    (when-not (true? (v2/await-joined h 60000 false))
+    (try (spindel/cancel-task! h) (catch Throwable _ nil))
+    (when-not (true? (spindel/await-joined h 60000 false))
       (tel/log! {:level :warn :id :rooms/gc-not-joined}
                 "A storage GC sweep did not end in time; the control world's stop joins it"))))
 

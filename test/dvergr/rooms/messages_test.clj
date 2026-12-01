@@ -7,7 +7,7 @@
             [dvergr.room.store.memory :as mem]
             [dvergr.rooms.messages :as rmsg]
             [dvergr.runtime.ctx :as runtime]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (defmacro ^:private with-room [[name id] & body]
   `(let [~name (d/make-room {:id ~id :ctx (runtime/world) :store (mem/make)})]
@@ -15,9 +15,9 @@
 
 (defn- await-view [signal pred]
   (let [result (promise)
-        unobserve (v2/observe! signal (fn [value error?]
-                                        (when (or error? (pred value))
-                                          (deliver result value))))]
+        unobserve (spindel/observe! signal (fn [value error?]
+                                             (when (or error? (pred value))
+                                               (deliver result value))))]
     (try
       (let [view (deref result 5000 ::timeout)]
         (when (= ::timeout view)
@@ -32,7 +32,7 @@
     (let [s1 (rmsg/messages-signal room)
           s2 (rmsg/messages-signal room)]
       (is (identical? s1 s2) "one signal per room (cached)")
-      (is (some #(= "earlier" (:content %)) (v2/value s1 5000 [])) "seeded from store"))))
+      (is (some #(= "earlier" (:content %)) (spindel/value s1 5000 [])) "seeded from store"))))
 
 (deftest folds-live-bus-messages-including-activity
   (with-room [room :rm-fold]

@@ -1,13 +1,13 @@
 (ns dvergr.discourse.generation-test
   (:require [clojure.test :refer [deftest is testing]]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [dvergr.discourse.generation :as gen]
             [dvergr.runtime.ctx :as rctx]))
 
 (defn- await-ctx
   "Host read of a deferred in world `w`."
   [_w d]
-  (v2/value d 5000 ::timeout))
+  (spindel/value d 5000 ::timeout))
 
 (deftest sync-handle-completes
   (let [c (rctx/world)
@@ -62,12 +62,12 @@
 
 (deftest external-handle-delivers-via-caller
   (let [c (rctx/world)
-        d (v2/deferred c)
+        d (spindel/deferred c)
         h (gen/external-handle d {})]
     ;; Caller (test) delivers manually.
     (future
       (Thread/sleep 30)
-      (v2/deliver! d :externally-decided))
+      (spindel/deliver! d :externally-decided))
     (is (= :externally-decided (await-ctx c (:done h))))))
 
 (deftest a-cancelled-future-handle-always-completes
@@ -85,15 +85,15 @@
   ;; the call's host work has exited (K3)
   (let [c (rctx/world)
         entered (promise) exited (atom false)
-        caller (binding [v2/*world* c]
-                 (v2/task
+        caller (binding [spindel/*world* c]
+                 (spindel/task
                   (let [h (gen/future-handle c (fn [] (deliver entered true)
                                                  (try (Thread/sleep 60000)
                                                       (finally (Thread/sleep 50) (reset! exited true)))))]
-                    (v2/await (:done h)))))]
+                    (spindel/await (:done h)))))]
     (is (true? (deref entered 5000 false)))
-    (v2/cancel-task! caller)
-    (is (true? (v2/await-joined caller 5000 false)))
+    (spindel/cancel-task! caller)
+    (is (true? (spindel/await-joined caller 5000 false)))
     (is (true? @exited))
-    (v2/release-world! c)
-    (is (true? (v2/await-complete c 5000 false)))))
+    (spindel/release-world! c)
+    (is (true? (spindel/await-complete c 5000 false)))))

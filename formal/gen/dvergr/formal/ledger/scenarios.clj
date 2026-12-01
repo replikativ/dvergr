@@ -23,7 +23,7 @@
             [kontor.actor :as actor]
             [kontor.governance :as kontor-governance]
             [kontor.resource :as kontor]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (def usd resource/microdollars)
 (def dispatch resource/model-dispatches)
@@ -329,7 +329,7 @@
                  (throw (java.io.IOException. "store unavailable"))
                  (commit!)))
              (fn []
-               (with-bindings {#'v2/*world* (:ctx child)
+               (with-bindings {#'spindel/*world* (:ctx child)
                                #'resource/*model-scope* {:dispatch-owner owner}
                                #'dispatch-acct/*dispatch-bound* 5000M
                                request-fn (constantly {:status 200})}
@@ -352,7 +352,7 @@
       (resource/mint! room {:id (random-uuid) :resources {usd 1000M}})
       (let [child (d/fork-room room {:isolation :ctx :fork-opts {:grant {usd 300M}}})
             wid (forks/wallet-id (:id (d/fork-handle child)))]
-        (binding [v2/*world* (:ctx child)] (resource/charge-spend! 300M))
+        (binding [spindel/*world* (:ctx child)] (resource/charge-spend! 300M))
         (d/discard child)
         (lifecycle/await-closed! room wid 10000))
       (finally

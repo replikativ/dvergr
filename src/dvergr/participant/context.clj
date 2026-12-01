@@ -46,7 +46,7 @@
    for the :llm role's shape; `from-chat-context` / `to-chat-context`
    translate without copying signals (they SHARE the signal refs)."
   (:require [dvergr.chat.context :as cc]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 ;; ===========================================================================
 ;; ParticipantContext record
@@ -81,7 +81,7 @@
   [{:keys [participant-id ctx db-conn role-data]}]
   {:pre [(some? participant-id) (some? ctx)]}
   (let [sctx ctx
-        [memory-signal status-signal] [(v2/signal sctx []) (v2/signal sctx :active)]]
+        [memory-signal status-signal] [(spindel/signal sctx []) (spindel/signal sctx :active)]]
     (->ParticipantContext participant-id
                           :human
                           sctx

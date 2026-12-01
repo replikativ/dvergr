@@ -34,7 +34,7 @@
             [geschichte.bytes :as bytes]
             [geschichte.query :as gquery]
             [geschichte.repo :as repo]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [yggdrasil.adapters.datahike :as dh-adapter]))
 
 (def ^:dynamic *daemon* nil)
@@ -111,7 +111,7 @@
 
 (defn- workspace [r w] (gs/gy-connection (systems/system w (:repo r))))
 
-(defn- in-world [{:keys [room]} f] (binding [v2/*world* (:ctx room)] (f)))
+(defn- in-world [{:keys [room]} f] (binding [spindel/*world* (:ctx room)] (f)))
 
 (defn- error-type [f]
   (try (f) nil (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))
@@ -308,7 +308,7 @@
   (let [r (room! "resume-every-merge")
         parent (:room r)
         pw (:ctx parent)
-        fork! #(binding [v2/*world* pw] (discourse/fork-room parent {:isolation :ctx}))]
+        fork! #(binding [spindel/*world* pw] (discourse/fork-room parent {:isolation :ctx}))]
     ;; the schema in the parent: a store's merge carries datoms, not schema
     (write-kb! r pw "parent" 0)
     (doseq [[label opts] [["a merge without options" {}] ["a forced merge" {:force? true}]]]

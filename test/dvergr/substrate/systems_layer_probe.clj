@@ -8,8 +8,8 @@
   (:require [datahike.api :as d]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.substrate.systems :as systems]
-            [org.replikativ.spindel.v2.core :as v2]
-            [org.replikativ.spindel.v2.yggdrasil :as ygg]
+            [org.replikativ.spindel.core :as spindel]
+            [org.replikativ.spindel.yggdrasil :as ygg]
             [yggdrasil.adapters.datahike :as dh-adapter]))
 
 (defn- with-store [f]
@@ -45,8 +45,8 @@
         (holding-layer-work
          (fn [run-held!]
            (systems/register! w (dh-adapter/create conn {:system-name "room-msgs-x"}) :msgs)
-           (v2/release-world! w)
-           (let [complete? (v2/await-complete w 10000 false)
+           (spindel/release-world! w)
+           (let [complete? (spindel/await-complete w 10000 false)
                  layer-held? (contains? (ygg/systems w) "room-msgs-x")
                  unregistered? (systems/unregister! w "room-msgs-x")
                  window {:complete? complete?
@@ -81,8 +81,8 @@
      (fn [run-held!]
        (try
          (systems/register! w (dh-adapter/create conn {:system-name sid}) :msgs)
-         (v2/release-world! w)
-         (let [complete? (v2/await-complete w 10000 false)
+         (spindel/release-world! w)
+         (let [complete? (spindel/await-complete w 10000 false)
                unregistered? (systems/unregister! w sid)]
            (with-redefs [ygg/systems (fn [w']
                                        (let [r (systems w')]

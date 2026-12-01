@@ -6,7 +6,7 @@
             [clojure.test :refer [deftest is]]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.sandbox :as sandbox]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [sci.core :as sci]))
 
 (deftest clojure-test-runs-in-a-forked-interpreter
@@ -27,4 +27,4 @@
         (is (= 2 (count (sci/eval-string* child "@forked.suite/seen"))) "fixtures ran in the fork")
         (is (str/includes? (str out) "FAIL in") "reported")
         (sci/retire! child))
-      (finally (v2/release-world! w)))))
+      (finally (spindel/release-world! w)))))

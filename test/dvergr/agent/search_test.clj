@@ -15,7 +15,7 @@
             [dvergr.room.registry :as rreg]
             [dvergr.room.store :as store]
             [dvergr.room.store.memory :as memory]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [dvergr.runtime.ctx :as rctx]))
 
 (deftest decisions-follow-the-weights
@@ -65,7 +65,7 @@
 (defn- with-room [id f]
   (let [room (d/make-room {:id id :ctx (rctx/world) :store (memory/make)})]
     (try
-      (binding [v2/*world* (:ctx room)] (rreg/register! room))
+      (binding [spindel/*world* (:ctx room)] (rreg/register! room))
       (with-stub-model (f room))
       (finally
         ;; Review worlds intentionally remain live after these assertions. This
@@ -88,7 +88,7 @@
           (is (= [:discard :merge :review] (mapv :search/decision members)))
           (is (= (:run/id (second members)) (:search/selected outcome)))
           (is (every? #(= :settled (:search/status %)) members)))
-        (binding [v2/*world* (:ctx room)]
+        (binding [spindel/*world* (:ctx room)]
           (testing "only the retained world is still open"
             (is (some? (rreg/lookup (:world (first (:review by-decision))))))
             (is (nil? (rreg/lookup (:world (first (:merge by-decision))))))
@@ -136,7 +136,7 @@
       (let [rows (workflow/attempt! room {:task "t" :attempts 2 :models ["claude-haiku-4-5"]})]
         (is (thrown-with-msg? clojure.lang.ExceptionInfo #"not held by the search"
                               (search/select! room rows {:policy :automatic})))
-        (binding [v2/*world* (:ctx room)]
+        (binding [spindel/*world* (:ctx room)]
           (is (every? #(some? (rreg/lookup (:world %))) rows) "no world was settled"))
         (is (every? #(nil? (durable-search room (get-in % [:attempt :attempt/receipt :attempt/run-id]))) rows)
             "nothing was recorded")))))
@@ -396,7 +396,7 @@
         (is (thrown-with-msg? clojure.lang.ExceptionInfo #"not its Run's world"
                               (search/select! room [(assoc c :world merged-world)] {:policy :automatic})))
         (is (nil? (durable-search room c-run)) "nothing was written for the mismatched member")
-        (binding [v2/*world* (:ctx room)]
+        (binding [spindel/*world* (:ctx room)]
           (is (some? (rreg/lookup (:world c))) "its own world is still held"))))))
 
 (deftest a-winner-settled-by-another-caller-is-recorded-as-it-ended

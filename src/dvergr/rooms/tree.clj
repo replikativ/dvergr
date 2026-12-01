@@ -16,7 +16,7 @@
   (:require [dvergr.runtime.control :as control]
             [dvergr.actors :as actors]
             [dvergr.room.registry :as rreg]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [taoensso.telemere :as tel]))
 
 ;; =============================================================================
@@ -32,7 +32,7 @@
 (defn current-tree
   "The current tree value (host read), or nil when no daemon runs."
   []
-  (when-let [s (tree-signal)] (v2/value s 5000 nil)))
+  (when-let [s (tree-signal)] (spindel/value s 5000 nil)))
 
 ;; =============================================================================
 ;; Tree projection from the registry
@@ -115,13 +115,13 @@
   (when-let [c (control/current)]
     (when (compare-and-set! queued? false true)
       (try
-        (v2/send-world! (:world c)
-                        (fn []
-                          (reset! queued? false)
-                          (try (refresh-in! c)
-                               (catch Throwable t
-                                 (tel/log! {:level :warn :id :rooms-tree/refresh-failed
-                                            :data {:error (ex-message t)}})))))
+        (spindel/send-world! (:world c)
+                             (fn []
+                               (reset! queued? false)
+                               (try (refresh-in! c)
+                                    (catch Throwable t
+                                      (tel/log! {:level :warn :id :rooms-tree/refresh-failed
+                                                 :data {:error (ex-message t)}})))))
         (catch Throwable t
           (reset! queued? false)
           (tel/log! {:level :debug :id :rooms-tree/refresh-refused

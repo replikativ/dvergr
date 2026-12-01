@@ -32,8 +32,8 @@
             [dvergr.system.db :as system-db]
             [dvergr.system.rooms :as system-rooms]
             [memory.measure :as m]
-            [org.replikativ.spindel.v2.core :as v2]
-            [org.replikativ.spindel.v2.diagnostics :as diag]
+            [org.replikativ.spindel.core :as spindel]
+            [org.replikativ.spindel.diagnostics :as diag]
             [yggdrasil.adapters.datahike :as datahike])
   (:import [java.lang.ref WeakReference]))
 
@@ -73,7 +73,7 @@
         (try (f conn) (finally (dh/release conn))))
       (finally (dh/delete-database cfg)))))
 
-(defn- in-world [room f] (binding [v2/*world* (:ctx room)] (f)))
+(defn- in-world [room f] (binding [spindel/*world* (:ctx room)] (f)))
 
 (defn- tool-step! [chat-ctx step]
   (let [id (str "memory-tool-" step)]
@@ -120,7 +120,7 @@
 
 (defn- eval! [room]
   (let [t (in-world room #(evaluation/evaluate room team :echo environment evaluator))
-        result (v2/value t wait-ms ::timeout)]
+        result (spindel/value t wait-ms ::timeout)]
     (m/check! (= 1.0 (get-in result [:attempt-receipt :attempt/reward]))
               "Echo evaluation did not pass" {:room (:id room) :result result})))
 
@@ -216,8 +216,8 @@
                             (m/check! (nil? (lifecycle/drain! [ledger] wait-ms))
                                       "Fixture ledger did not drain before store release" {:room (:id room)})))))
                     (finally
-                      (v2/release-world! world)
-                      (m/check! (v2/await-complete world wait-ms false) "Root world did not complete" {:room slug})
+                      (spindel/release-world! world)
+                      (m/check! (spindel/await-complete world wait-ms false) "Root world did not complete" {:room slug})
                       (when-let [entry (get @@#'system-rooms/room-ctxs room-id)]
                         (m/check! (identical? (:ctx entry) world) "Fixture lost its context cache entry" {:room slug})
                         (#'system-rooms/replace-entry! room-id entry nil))

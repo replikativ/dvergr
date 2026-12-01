@@ -13,7 +13,7 @@
             [dvergr.agent.run :as run]
             [dvergr.catalog.room :as room-wf]
             [dvergr.discourse :as d]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [dvergr.catalog :as catalog]
             [dvergr.catalog.wiki-gen :as gen]
             [dvergr.catalog.wiki-v4 :as v4]
@@ -573,7 +573,7 @@
                   review/model-reviewer
                   (fn [daemon room world spec caller]
                     (swap! workers conj {:delegation (:principal/delegation caller)
-                                         :active-body? (boolean (v2/active-run))
+                                         :active-body? (boolean (spindel/active-run))
                                          :settlement-owned?
                                          (boolean (some #(= :settlement (:run/kind %))
                                                         (run/active-runs (:id room))))})

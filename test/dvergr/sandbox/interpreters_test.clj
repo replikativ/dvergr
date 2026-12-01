@@ -6,15 +6,15 @@
             [dvergr.runtime.ctx :as rctx]
             [dvergr.sandbox :as sandbox]
             [dvergr.sandbox.interpreters :as interpreters]
-            [org.replikativ.spindel.v2.core :as v2]
-            [org.replikativ.spindel.v2.sci :as v2sci]
+            [org.replikativ.spindel.core :as spindel]
+            [org.replikativ.spindel.sci :as spindel-sci]
             [sci.core :as sci]))
 
 (def ^:private prelude
-  "(require '[org.replikativ.spindel.v2.core :refer [task await sleep]]) ")
+  "(require '[org.replikativ.spindel.core :refer [task await sleep]]) ")
 
 (defn- ev [w interpreter source]
-  (v2sci/eval-string w interpreter (str prelude source)))
+  (spindel-sci/eval-string w interpreter (str prelude source)))
 
 (defn- wait-until [f]
   (loop [n 0] (cond (f) true (> n 400) false :else (do (Thread/sleep 5) (recur (inc n))))))
@@ -26,7 +26,7 @@
 (deftest own-is-exact-resolve-reads-through-to-the-nearest-ancestor
   (let [w (rctx/world)
         managed (rctx/fork-world! w)
-        unmanaged (v2/fork! w)
+        unmanaged (spindel/fork! w)
         fresh (rctx/world)
         p (interpreters/register! (sandbox/create-interpreter) w)
         k (interpreters/key-of p)]
@@ -42,32 +42,32 @@
         (is (identical? c (interpreters/resolve k managed p)) "its own interpreter, once it has one")
         (is (identical? p (interpreters/resolve k w c)) "the parent keeps its own"))
       (finally
-        (doseq [x [unmanaged managed fresh w]] (v2/release-world! x))))))
+        (doseq [x [unmanaged managed fresh w]] (spindel/release-world! x))))))
 
 (deftest a-parked-task-resumes-against-the-interpreter-of-its-world
   ;; R4 through the registry: one parked SCI task, resumed in its world and
   ;; in a fork that has its own interpreter, against two diverging heaps
   (let [w (rctx/world)
-        d (binding [v2/*world* w] (v2/deferred))
+        d (binding [spindel/*world* w] (spindel/deferred))
         p (interpreters/register! (sandbox/create-interpreter) w)
         _ (sci/intern p (sci/create-ns 'user nil) 'd d)
         t (ev w p "(def seen (atom [])) (task (let [x (await d)] (swap! seen conj x) @seen))")
         child (rctx/fork-world! w)
         c (interpreters/register! (sci/fork p) child)]
     (try
-      (v2/deliver! (v2/in-world child d) :child)
-      (v2/deliver! d :parent)
-      (is (= [:child] (v2/value (v2/in-world child t) 2000 ::timeout)))
-      (is (= [:parent] (v2/value t 2000 ::timeout)))
+      (spindel/deliver! (spindel/in-world child d) :child)
+      (spindel/deliver! d :parent)
+      (is (= [:child] (spindel/value (spindel/in-world child t) 2000 ::timeout)))
+      (is (= [:parent] (spindel/value t 2000 ::timeout)))
       (is (= [:child] (sci/eval-string* c "@seen")))
       (is (= [:parent] (sci/eval-string* p "@seen")))
       (finally
-        (v2/release-world! child)
-        (v2/release-world! w)))))
+        (spindel/release-world! child)
+        (spindel/release-world! w)))))
 
 (deftest release-retires-and-a-released-interpreter-refuses-to-resume
   (let [w (rctx/world)
-        d (binding [v2/*world* w] (v2/deferred))
+        d (binding [spindel/*world* w] (spindel/deferred))
         p (interpreters/register! (sandbox/create-interpreter) w)
         k (interpreters/key-of p)
         _ (sci/intern p (sci/create-ns 'user nil) 'd d)
@@ -76,18 +76,18 @@
       (is (identical? p (interpreters/release! k w)))
       (is (nil? (interpreters/own k w)))
       (is (wait-until #(retired? p)))
-      (v2/deliver! d :late)
-      (is (= ::v2sci/no-interpreter
-             (try (v2/value t 2000 ::timeout) (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))
+      (spindel/deliver! d :late)
+      (is (= ::spindel-sci/no-interpreter
+             (try (spindel/value t 2000 ::timeout) (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))
           "the parked task fails instead of running against a released heap")
-      (finally (v2/release-world! w)))))
+      (finally (spindel/release-world! w)))))
 
 (deftest an-interpreter-is-retired-with-its-world
   (let [w (rctx/world)
         p (interpreters/register! (sandbox/create-interpreter) w)
         k (interpreters/key-of p)]
-    (v2/release-world! w)
-    (is (not= ::timeout (v2/await-complete w 2000 ::timeout)))
+    (spindel/release-world! w)
+    (is (not= ::timeout (spindel/await-complete w 2000 ::timeout)))
     (is (wait-until #(nil? (interpreters/own k w))))
     (is (wait-until #(retired? p)))))
 
@@ -117,7 +117,7 @@
 (deftest an-sci-boundary-stops-the-read-through
   (let [w (rctx/world)
         run-world (rctx/mark-sci-boundary! (rctx/fork-world! w))
-        particle (v2/fork! run-world)
+        particle (spindel/fork! run-world)
         p (interpreters/register! (sandbox/create-interpreter) w)
         r (interpreters/register! (sandbox/create-interpreter) run-world)
         k (interpreters/key-of p)]
@@ -127,7 +127,7 @@
       (is (identical? r (interpreters/resolve (interpreters/key-of r) particle r))
           "the boundary world's own code reads through to its particles")
       (finally
-        (doseq [x [particle run-world w]] (v2/release-world! x))))))
+        (doseq [x [particle run-world w]] (spindel/release-world! x))))))
 
 (deftest a-top-level-task-inherited-by-a-boundary-world-leaves-the-parent-heap-alone
   ;; probe P1 (port step 6c): without the boundary the copy ticked into the
@@ -143,8 +143,8 @@
           (let [hs (ev w p "@hits")]
             (is (seq hs))
             (is (= (count hs) (count (distinct hs))) "no tick ran twice: the copy did not write the parent's heap"))
-          (finally (v2/release-world! run-world))))
-      (finally (v2/release-world! w)))))
+          (finally (spindel/release-world! run-world))))
+      (finally (spindel/release-world! w)))))
 
 (deftest a-run-world-is-an-sci-boundary
   (let [parent (d/make-room {:id (keyword (str "boundary-" (random-uuid))) :ctx (rctx/world)
@@ -168,7 +168,7 @@
       (is (identical? p (interpreters/resolve k fresh (assoc p :bindings {}))))
       (is (nil? (interpreters/resolve k fresh (sci/fork p))) "a fork is another interpreter")
       (finally
-        (doseq [x [fresh w]] (v2/release-world! x))))))
+        (doseq [x [fresh w]] (spindel/release-world! x))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Q-6c-10 (port step 6c): a staged extension install publishes a fork of
@@ -189,9 +189,9 @@
             "the heap carried over, the extension is installed")
         (is (thrown? clojure.lang.ExceptionInfo (interpreters/replace! p (sci/fork staged) w))
             "a stale replacement is refused")
-        (v2/release-world! w)
+        (spindel/release-world! w)
         (is (wait-until #(retired? staged)) "the replacement retires with its world"))
-      (finally (v2/release-world! w)))))
+      (finally (spindel/release-world! w)))))
 
 ;; ---------------------------------------------------------------------------
 ;; 6d slice 1: capture leases and off-gate, single-claim retirement
@@ -211,7 +211,7 @@
             "a pin of the replaced revision no longer holds")
         (interpreters/release-lease! lease)
         (is (wait-until #(retired? p)) "retired once the lease is released"))
-      (finally (v2/release-world! w)))))
+      (finally (spindel/release-world! w)))))
 
 (deftest racing-drains-retire-a-queued-heap-once
   ;; eight drainers keep draining until the queued heap has left the queue,
@@ -245,7 +245,7 @@
       (is (not (queued?)))
       (is (= 1 @calls) "one claim retired it")
       (is (retired? i))
-      (finally (v2/release-world! w)))))
+      (finally (spindel/release-world! w)))))
 
 ;; ---------------------------------------------------------------------------
 ;; 6d slice 1 review: a world's key never waits; revisions never repeat;
@@ -253,20 +253,20 @@
 
 (deftest a-tokenless-worlds-key-never-waits-for-it
   (let [other (rctx/world)
-        w (v2/world)
+        w (spindel/world)
         i (sandbox/fork-for-session w)
         k (interpreters/key-of i)]
     (try
-      (is (nil? (v2/host-call! other #(rctx/world-token w)))
+      (is (nil? (spindel/host-call! other #(rctx/world-token w)))
           "from another world's item: no token, no host call into w (B7)")
-      (v2/release-world! w)
-      (is (not= ::timeout (v2/await-complete w 5000 ::timeout)))
+      (spindel/release-world! w)
+      (is (not= ::timeout (spindel/await-complete w 5000 ::timeout)))
       (is (nil? (rctx/world-token w)) "a released raw world has no token")
       (is (wait-until #(nil? (interpreters/own k w))) "its completion released its entry")
       (is (wait-until #(not (contains? (:worlds @@#'interpreters/registry) w)))
           "and its completion subscription")
       (is (wait-until #(retired? i)))
-      (finally (v2/release-world! other)))))
+      (finally (spindel/release-world! other)))))
 
 (deftest revisions-and-share-generations-never-repeat
   (testing "a revision pin does not hold across release and re-registration"
@@ -280,7 +280,7 @@
         (interpreters/register! q w {:policy :copy})
         (is (thrown? clojure.lang.ExceptionInfo (interpreters/select-and-lease! w (random-uuid) [[k rev]]))
             "the old pin names the released heap, not its successor")
-        (finally (v2/release-world! w)))))
+        (finally (spindel/release-world! w)))))
   (testing "a revoked share stays revoked after release and re-registration"
     (let [p (rctx/world)
           s (sandbox/fork-for-session p {:share-into-forks? true})
@@ -298,7 +298,7 @@
         (is (nil? (interpreters/resolve k c s)) "the old pointer does not reach the new heap")
         (finally
           (interpreters/drop-batch! t)
-          (v2/release-world! c) (v2/release-world! p)))))
+          (spindel/release-world! c) (spindel/release-world! p)))))
   (testing "a revoked pointer is not inherited"
     (let [p (rctx/world)
           s (sandbox/fork-for-session p {:share-into-forks? true})
@@ -313,7 +313,7 @@
         (is (nil? (interpreters/resolve k c s)) "the revoked pointer refuses where it is held")
         (is (empty? (interpreters/share-plan c)) "and is not inherited")
         (finally
-          (v2/release-world! c) (v2/release-world! p))))))
+          (spindel/release-world! c) (spindel/release-world! p))))))
 
 (deftest cleanup-runs-on-the-host-executor
   (let [w (rctx/world)
@@ -329,15 +329,15 @@
       (with-redefs [sci/retire! (fn [x] (when (identical? x i) (deliver retired-on (.getName (Thread/currentThread))))
                                   (retire! x))]
         ;; released inside a world item: the retirement is deferred off-gate
-        (v2/host-call! w #(interpreters/release! k w))
+        (spindel/host-call! w #(interpreters/release! k w))
         (is (re-find #"^dvergr-host-" (str (deref retired-on 5000 ::timeout)))))
       (interpreters/register! (sandbox/create-interpreter) w)
-      (v2/release-world! w)
+      (spindel/release-world! w)
       (is (re-find #"^dvergr-host-" (str (deref cleaned-on 5000 ::timeout)))
           "a world's completion cleanup is host work, not the engine timer's")
       (finally
         (interpreters/set-cleanup-owner! owner)
-        (v2/release-world! w)))))
+        (spindel/release-world! w)))))
 
 (deftest a-release-from-any-thread-retires-on-the-host-executor
   ;; also off every gate (an engine callback thread holds none): the
@@ -354,7 +354,7 @@
         (let [t (deref retired-on 5000 ::timeout)]
           (is (not (identical? (Thread/currentThread) t)) "not on the releasing thread")
           (is (re-find #"^dvergr-host-" (str (when (instance? Thread t) (.getName ^Thread t)))))))
-      (finally (v2/release-world! w)))))
+      (finally (spindel/release-world! w)))))
 
 (deftest watching-a-completed-world-leaves-no-subscription
   ;; a complete world's completion fires at once; here the subscription
@@ -363,15 +363,15 @@
         wk (rctx/world-token w)
         cleaned (promise)
         owner @@#'interpreters/cleanup-owner
-        on-complete v2/on-complete]
-    (v2/release-world! w)
-    (is (not= ::timeout (v2/await-complete w 5000 ::timeout)))
+        on-complete spindel/on-complete]
+    (spindel/release-world! w)
+    (is (not= ::timeout (spindel/await-complete w 5000 ::timeout)))
     (interpreters/set-cleanup-owner! (fn [x] (owner x) (when (identical? x w) (deliver cleaned true))))
     (try
-      (let [i (with-redefs [v2/on-complete (fn [x cb]
-                                             (let [withdraw (on-complete x cb)]
-                                               (when (identical? x w) (deref cleaned 5000 nil))
-                                               withdraw))]
+      (let [i (with-redefs [spindel/on-complete (fn [x cb]
+                                                  (let [withdraw (on-complete x cb)]
+                                                    (when (identical? x w) (deref cleaned 5000 nil))
+                                                    withdraw))]
                 (interpreters/register! (sandbox/create-interpreter) w))]
         (is (true? (deref cleaned 0 false)) "the completion cleanup ran during the subscription")
         (is (nil? (interpreters/own (interpreters/key-of i) w)) "it released the entry")
@@ -382,11 +382,11 @@
   ;; never the captured interpreter for a lineage that cannot be read here
   (let [w (rctx/world)
         other (rctx/world)
-        foreign (v2/fork! w)
+        foreign (spindel/fork! w)
         p (interpreters/register! (sandbox/create-interpreter) w)
         k (interpreters/key-of p)]
     (try
       (is (identical? p (interpreters/resolve k foreign p)) "read from a host thread: the ancestor's")
-      (is (nil? (v2/host-call! other #(interpreters/resolve k foreign p)))
+      (is (nil? (spindel/host-call! other #(interpreters/resolve k foreign p)))
           "unknown from another world's item: refused")
-      (finally (run! v2/release-world! [foreign other w])))))
+      (finally (run! spindel/release-world! [foreign other w])))))

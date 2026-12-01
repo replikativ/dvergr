@@ -3,7 +3,7 @@
             [dvergr.discourse.attention :as attention]
             [dvergr.runtime.ctx :as runtime]
             [org.replikativ.spindel.incremental.interval :as interval]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (deftest decisions-keep-observation-activation-and-control-independent
   (is (= {:memory :remember
@@ -93,12 +93,12 @@
   (testing "continuous observation can defer integration until a safe boundary"
     (let [ctx (runtime/world)]
       (try
-        (binding [v2/*world* ctx]
-          (let [incoming (v2/signal ctx nil)
-                boundary (v2/signal ctx :before-model)
-                plan (v2/spin
-                      (let [message (interval/get-new (v2/track incoming))
-                            at (interval/get-new (v2/track boundary))]
+        (binding [spindel/*world* ctx]
+          (let [incoming (spindel/signal ctx nil)
+                boundary (spindel/signal ctx :before-model)
+                plan (spindel/spin
+                      (let [message (interval/get-new (spindel/track incoming))
+                            at (interval/get-new (spindel/track boundary))]
                         (cond
                           (nil? message) (attention/observe :test/idle)
                           (= :urgent (:force message))
@@ -112,12 +112,12 @@
                                                :at :after-tool
                                                :reason :test/boundary})
                           :else (attention/observe :test/deferred))))]
-            (is (= :continue (:control (v2/value plan 1000 ::timeout))))
+            (is (= :continue (:control (spindel/value plan 1000 ::timeout))))
             (reset! incoming {:force :ordinary})
-            (is (= :continue (:control (v2/value plan 1000 ::timeout))) "message is retained but does not preempt")
+            (is (= :continue (:control (spindel/value plan 1000 ::timeout))) "message is retained but does not preempt")
             (reset! boundary :after-tool)
-            (is (= :integrate (:control (v2/value plan 1000 ::timeout))) "same fact integrates at the boundary")
+            (is (= :integrate (:control (spindel/value plan 1000 ::timeout))) "same fact integrates at the boundary")
             (reset! incoming {:force :urgent})
-            (is (= :cancel (:control (v2/value plan 1000 ::timeout))) "authorized urgency can preempt immediately")))
+            (is (= :cancel (:control (spindel/value plan 1000 ::timeout))) "authorized urgency can preempt immediately")))
         (finally
-          (v2/release-world! ctx))))))
+          (spindel/release-world! ctx))))))

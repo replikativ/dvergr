@@ -15,8 +15,8 @@
             [dvergr.runtime.ctx :as rctx]
             [dvergr.substrate.paths :as paths]
             [dvergr.system.db :as sdb]
-            [org.replikativ.spindel.v2.core :as v2]
-            [org.replikativ.spindel.v2.yggdrasil :as vygg]))
+            [org.replikativ.spindel.core :as spindel]
+            [org.replikativ.spindel.yggdrasil :as ygg]))
 
 ;; Run worlds are `:ctx` forks whose durable rows (F6a) go to the system DB:
 ;; an isolated one per namespace, never a connection an earlier namespace of
@@ -101,10 +101,10 @@
                :program {:kind :echo}})
         env (definition :test/parallel {})]
     (try
-      (binding [v2/*world* (:ctx room)]
+      (binding [spindel/*world* (:ctx room)]
         (let [a (evaluation/evaluate room team :candidate env exact-evaluator)
               b (evaluation/evaluate room team :candidate env exact-evaluator)]
-          (let [results (v2/value (v2/task (v2/await-all [a b])))]
+          (let [results (spindel/value (spindel/task (spindel/await-all [a b])))]
             (try
               (is (= 2 (count results)))
               (is (= 2 (count (set (map :run/id results)))))
@@ -164,15 +164,15 @@
           :basis "test:v1"
           ;; host functions: they may block and run tasks to completion
           :observe (fn [{:keys [default]}]
-                     (v2/value (binding [v2/*world* (rctx/world)] (v2/task default))))
+                     (spindel/value (binding [spindel/*world* (rctx/world)] (spindel/task default))))
           :verify (fn [environment evidence]
                     (let [exact? (= (:environment/task environment)
                                     (:result evidence))]
                       {:checks {:exact? exact?}
                        :reward (if exact? 1.0 0.0)}))})]
     (try
-      (binding [v2/*world* (:ctx room)]
-        (let [result (v2/value (evaluation/evaluate room team :candidate env evaluator))]
+      (binding [spindel/*world* (:ctx room)]
+        (let [result (spindel/value (evaluation/evaluate room team :candidate env evaluator))]
           (try
             (is (= {:exact? true}
                    (get-in result [:attempt-receipt :attempt/checks])))
@@ -190,10 +190,10 @@
                                 {:id :candidate :program {:kind :echo}})
         env (definition :test/attempt-durability {})]
     (try
-      (binding [v2/*world* (:ctx room)]
+      (binding [spindel/*world* (:ctx room)]
         (let [error (try
-                      (v2/value (evaluation/evaluate room team :candidate env
-                                                     exact-evaluator))
+                      (spindel/value (evaluation/evaluate room team :candidate env
+                                                          exact-evaluator))
                       nil
                       (catch Throwable error error))
               run-id (:run/id (ex-data error))]
@@ -250,9 +250,9 @@
           :observe (fn [_] {:live (atom 1)})
           :verify (fn [_ _] {:checks {} :reward 0.0})})]
     (try
-      (binding [v2/*world* (:ctx room)]
+      (binding [spindel/*world* (:ctx room)]
         (let [error (try
-                      (v2/value (evaluation/evaluate room team :candidate env evaluator))
+                      (spindel/value (evaluation/evaluate room team :candidate env evaluator))
                       nil
                       (catch clojure.lang.ExceptionInfo error error))]
           (is (= :dvergr.agent.evaluation/certification-failed
@@ -292,8 +292,8 @@
                      default)
           :verify (fn [_ _] {:checks {:verified? true} :reward 1.0})})]
     (try
-      (binding [v2/*world* (:ctx room)]
-        (let [result (v2/value (evaluation/evaluate room team :candidate env evaluator))
+      (binding [spindel/*world* (:ctx room)]
+        (let [result (spindel/value (evaluation/evaluate room team :candidate env evaluator))
               fork (registry/lookup (get-in result [:run/result :run/world]))]
           (is (false? (get-in @premature [:merge :ok?])))
           (is (false? (get-in @premature [:discard :ok?])))
@@ -351,7 +351,7 @@
                        (if (and failed-discard (= :evaluation-cancelled (second args)))
                          failed-discard
                          (apply discard args)))]
-         (binding [v2/*world* (:ctx room)]
+         (binding [spindel/*world* (:ctx room)]
            (let [evaluation (evaluation/evaluate room team :candidate env evaluator)
                  handle (deref entered 30000 ::timeout)]
              (is (not= ::timeout handle) "The exact native handoff seam was reached")
@@ -359,9 +359,9 @@
                (let [before (observe room handle)]
                  (is (= :completed (:run/status before)))
                  (is (= :deferred (:run/settlement-status before)))
-                 (v2/cancel-task! evaluation)
+                 (spindel/cancel-task! evaluation)
                  (.countDown release)
-                 (is (true? (v2/await-joined evaluation 5000 false)) "the cancelled evaluation joined")
+                 (is (true? (spindel/await-joined evaluation 5000 false)) "the cancelled evaluation joined")
                  ;; its owner discards the uncertified world once it joined
                  (is (wait-until #(let [after (observe room handle)]
                                     (and (= (if failed-discard :deferred :discarded)
@@ -375,7 +375,7 @@
                    (is (empty? (run/active-runs (:id room))))))))))
        (finally
          (.countDown release)
-         (binding [v2/*world* (:ctx room)]
+         (binding [spindel/*world* (:ctx room)]
            (doseq [row (run/runs room {:limit 10})
                    :let [fork (registry/lookup (:run/world row))]
                    :when (and fork (forks/deferred? fork))]
@@ -416,17 +416,17 @@
                         (when (= ::timeout (deref release-discard 25000 ::timeout))
                           (throw (ex-info "Discard gate timed out" {}))))
                       (apply discard args))]
-        (let [attempt (binding [v2/*world* (:ctx room)]
+        (let [attempt (binding [spindel/*world* (:ctx room)]
                         (evaluation/evaluate room team :candidate env exact-evaluator {:protocol protocol}))
               run-id (deref started 30000 ::timeout)
               closing (future (d/close-room! room {:deadline-ms 3000}))]
           (is (uuid? run-id))
           (is (true? (deref discard-entered 10000 false)))
           (is (= :stuck (:status (deref closing 12000 ::timeout))))
-          (is (false? (v2/complete? (:ctx room))))
+          (is (false? (spindel/complete? (:ctx room))))
           (deliver release-discard true)
           (is (nil? (d/close-room! room {:deadline-ms 10000})))
-          (is (true? (v2/await-joined attempt 10000 false)))
+          (is (true? (spindel/await-joined attempt 10000 false)))
           (let [row (run/run room run-id)]
             (is (= [:cancelled :discarded] ((juxt :run/status :run/settlement-status) row)))
             (is (nil? (registry/lookup (:run/world row)))))))
@@ -454,10 +454,10 @@
                      default)
           :verify (fn [_ _] {:checks {:verified? true} :reward 1.0})})]
     (try
-      (binding [v2/*world* (:ctx room)]
+      (binding [spindel/*world* (:ctx room)]
         (let [attempt (evaluation/evaluate room team :candidate env evaluator)]
           (is (= true (deref entered 5000 ::timeout)))
-          (v2/cancel-task! attempt)
+          (spindel/cancel-task! attempt)
           (deliver release true)
           (is (wait-until
                #(let [{:run/keys [id world]} @observed
@@ -502,10 +502,10 @@
                       (try @release
                            (catch InterruptedException e (deliver interrupted true) (throw e)))
                       (original-release fork reason claim!))]
-        (binding [v2/*world* (:ctx room)]
+        (binding [spindel/*world* (:ctx room)]
           (let [attempt (evaluation/evaluate room team :candidate env evaluator)]
             (is (= true (deref entered 5000 ::timeout)))
-            (v2/cancel-task! attempt)
+            (spindel/cancel-task! attempt)
             (is (= true (deref interrupted 5000 ::timeout)))
             (deliver release true)
             (is (wait-until
@@ -542,15 +542,15 @@
             ;; Exercise the ordinary ambient Spindel state API, not only an
             ;; explicit Room operation. This state must land in the candidate
             ;; fork and disappear with its discard, never touch the parent.
-            (v2/assoc-in-world! (v2/current-world) [:test :world-setup] run-id)
+            (spindel/assoc-in-world! (spindel/current-world) [:test :world-setup] run-id)
             (d/post! work-room
                      (d/message :fixture :_fixture {:run/id run-id}))
             {:fixture/run-id run-id
              :ambient-is-work-context?
-             (identical? (v2/current-world) (:ctx work-room))
-             :ambient-spin-detached? (not (v2/active-run))
-             :work-state (v2/get-in-world (v2/current-world) [:test :world-setup])
-             :parent-state (v2/get-in-world (:ctx room) [:test :world-setup])})})
+             (identical? (spindel/current-world) (:ctx work-room))
+             :ambient-spin-detached? (not (spindel/active-run))
+             :work-state (spindel/get-in-world (spindel/current-world) [:test :world-setup])
+             :parent-state (spindel/get-in-world (:ctx room) [:test :world-setup])})})
         evaluator
         (evaluation/make-evaluator
          {:id :test/exact :version 1 :basis "test:v1"
@@ -588,9 +588,9 @@
                          0.0)}))})]
     (try
       (is (= setup-ref (evaluation/world-setup-ref setup)))
-      (binding [v2/*world* (:ctx room)]
-        (let [result (v2/value (evaluation/evaluate room team :candidate env evaluator
-                                                    {:world-setup setup}))]
+      (binding [spindel/*world* (:ctx room)]
+        (let [result (spindel/value (evaluation/evaluate room team :candidate env evaluator
+                                                         {:world-setup setup}))]
           (is (= {:exact? true :isolated? true :same-run? true
                   :ambient-isolated? true}
                  (get-in result [:attempt-receipt :attempt/checks])))
@@ -599,7 +599,7 @@
           (is (nil? (registry/lookup
                      (get-in result [:run/result :run/world]))))))
       (is (empty? (filter #(= :fixture (:from %)) (d/messages room))))
-      (is (nil? (v2/get-in-world (:ctx room) [:test :world-setup])))
+      (is (nil? (spindel/get-in-world (:ctx room) [:test :world-setup])))
       (is (empty? (run/active-runs (:id room))))
       (finally
         (d/close-room! room)))))
@@ -629,19 +629,19 @@
                                                  exact-evaluator
                                                  {:world-setup wrong})))
       (is (empty? (run/runs room)))
-      (binding [v2/*world* (:ctx room)]
+      (binding [spindel/*world* (:ctx room)]
         (is (thrown-with-msg? clojure.lang.ExceptionInfo
                               #"deliberate setup failure"
-                              (v2/value (evaluation/evaluate room team :candidate env
-                                                             exact-evaluator
-                                                             {:world-setup failing})))))
+                              (spindel/value (evaluation/evaluate room team :candidate env
+                                                                  exact-evaluator
+                                                                  {:world-setup failing})))))
       (let [[failed] (run/runs room)]
         (is (= :failed (:run/status failed)))
         (is (= :world-setup-failed (:run/reason failed)))
         (is (= :discarded (:run/settlement-status failed)))
         (is (some #(= (:run/trigger failed) (:id %)) (d/messages room))
             "the failed Run retains a real causal trigger")
-        (binding [v2/*world* (:ctx room)]
+        (binding [spindel/*world* (:ctx room)]
           (is (nil? (registry/lookup (:run/world failed))))))
       (is (empty? (filter #(= :fixture (:from %)) (d/messages room))))
       (is (empty? (run/active-runs (:id room))))
@@ -675,12 +675,12 @@
                       (deliver interrupted true)
                       (throw error))))})]
     (try
-      (binding [v2/*world* (:ctx room)]
+      (binding [spindel/*world* (:ctx room)]
         (let [started (System/nanoTime)
               error (try
-                      (v2/value (evaluation/evaluate room team :candidate env
-                                                     exact-evaluator
-                                                     {:world-setup setup}))
+                      (spindel/value (evaluation/evaluate room team :candidate env
+                                                          exact-evaluator
+                                                          {:world-setup setup}))
                       nil
                       (catch clojure.lang.ExceptionInfo error error))]
           (is (= true (deref entered 1000 ::timeout)))
@@ -711,15 +711,15 @@
                {:id :test/failing
                 :prepare #(throw (ex-info "broken fixture" %))})]
     (try
-      (binding [v2/*world* (:ctx room)]
+      (binding [spindel/*world* (:ctx room)]
         (with-redefs [d/discard-deferred
                       (fn [& _] (throw (ex-info "discard unavailable" {})))]
           (is (thrown-with-msg? clojure.lang.ExceptionInfo #"broken fixture"
-                                (v2/value (evaluation/evaluate room team :candidate env
-                                                               exact-evaluator
-                                                               {:world-setup setup}))))))
+                                (spindel/value (evaluation/evaluate room team :candidate env
+                                                                    exact-evaluator
+                                                                    {:world-setup setup}))))))
       (let [[failed] (run/runs room)
-            retained (binding [v2/*world* (:ctx room)]
+            retained (binding [spindel/*world* (:ctx room)]
                        (registry/lookup (:run/world failed)))]
         (is (= :failed (:run/status failed)))
         (is (= :world-setup-failed (:run/reason failed)))
@@ -729,7 +729,7 @@
         (is (empty? (episode/attempts room)))
         (is (empty? (run/active-runs (:id room))))
         (when retained
-          (binding [v2/*world* (:ctx room)]
+          (binding [spindel/*world* (:ctx room)]
             (d/discard-deferred retained))))
       (finally
         (d/close-room! room)))))
@@ -745,9 +745,9 @@
           :observe (fn [{:keys [default]}] default)
           :verify (fn [_ _] {:checks {:not :boolean} :reward ##NaN})})]
     (try
-      (binding [v2/*world* (:ctx room)]
+      (binding [spindel/*world* (:ctx room)]
         (let [error (try
-                      (v2/value (evaluation/evaluate room team :candidate env evaluator))
+                      (spindel/value (evaluation/evaluate room team :candidate env evaluator))
                       nil
                       (catch clojure.lang.ExceptionInfo error error))]
           (is (= :dvergr.agent.evaluation/certification-failed
@@ -771,14 +771,14 @@
               {:world {:isolation :ctx :settlement :discard}})
         world-id (atom nil)]
     (try
-      (binding [v2/*world* (:ctx room)]
+      (binding [spindel/*world* (:ctx room)]
         (let [error
               (with-redefs [run/update-durable-settlement!
                             (fn [& _]
                               (throw (ex-info "store unavailable"
                                               {:type ::store-unavailable})))]
                 (try
-                  (v2/value (evaluation/evaluate room team :candidate env exact-evaluator))
+                  (spindel/value (evaluation/evaluate room team :candidate env exact-evaluator))
                   nil
                   (catch clojure.lang.ExceptionInfo error
                     (reset! world-id (:run/world (ex-data error)))
@@ -811,7 +811,7 @@
         observations (atom 0)
         world-id (atom nil)]
     (try
-      (binding [v2/*world* (:ctx room)]
+      (binding [spindel/*world* (:ctx room)]
         (let [error
               (with-redefs [run/update-durable-settlement!
                             (fn [parent id status & [reason]]
@@ -827,7 +827,7 @@
                                 (throw (ex-info "store remains unavailable"
                                                 {:type ::store-unavailable}))))]
                 (try
-                  (v2/value (evaluation/evaluate room team :candidate env exact-evaluator))
+                  (spindel/value (evaluation/evaluate room team :candidate env exact-evaluator))
                   nil
                   (catch clojure.lang.ExceptionInfo error
                     (reset! world-id (:run/world (ex-data error)))
@@ -858,13 +858,13 @@
                                 {:id :candidate :program {:kind :echo}})
         original-update run/update-durable-settlement!]
     (try
-      (binding [v2/*world* (:ctx room)]
+      (binding [spindel/*world* (:ctx room)]
         (let [handle (program/hire! room team :candidate
                                     {:task :work :settlement :deferred})
               result @handle
               run-id (program/run-id handle)
               fork (registry/lookup (:run/world result))]
-          (with-redefs [vygg/discard!
+          (with-redefs [ygg/discard!
                         (fn [& _] (throw (ex-info "substrate failed" {})))]
             (is (false? (:ok? (forks/discard-deferred!
                                fork :test-discard))))
@@ -872,7 +872,7 @@
                    ((juxt :run/settlement-status :run/settlement-reason
                           (constantly (forks/deferred? fork)))
                     (run/run room run-id)))))
-          (with-redefs [vygg/discard!
+          (with-redefs [ygg/discard!
                         (fn [& _] (throw (ex-info "substrate failed" {})))
                         run/update-durable-settlement!
                         (fn [parent id status & [reason]]
@@ -913,8 +913,8 @@
                       {:checks {:cancelled? cancelled? :observed-timeout? (true? (:timed-out? evidence))}
                        :reward (if cancelled? 1.0 0.0)}))})]
     (try
-      (binding [v2/*world* (:ctx room)]
-        (let [result (v2/value (evaluation/evaluate room team :slow env timeout-evaluator))
+      (binding [spindel/*world* (:ctx room)]
+        (let [result (spindel/value (evaluation/evaluate room team :slow env timeout-evaluator))
               receipt (:attempt-receipt result)]
           (is (= :cancelled (:attempt/status receipt)))
           (is (true? (get-in receipt [:attempt/metrics :timed-out?])))
@@ -946,7 +946,7 @@
                      default)
           :verify (fn [_ _] {:checks {:ok? true} :reward 1.0})})]
     (try
-      (binding [v2/*world* (:ctx room)]
+      (binding [spindel/*world* (:ctx room)]
         (let [spin (evaluation/evaluate room team :slow env evaluator)
               ;; awaited at the host boundary, on its own thread
               pending (future (try @spin (catch clojure.lang.ExceptionInfo e e)))
@@ -1005,18 +1005,18 @@
       ;; program replies at once) would do its candidate work first.
       (with-redefs [program/remaining-ms (let [remaining-ms @#'program/remaining-ms]
                                            (fn [deadline] (+ 200 (remaining-ms deadline))))]
-        (binding [v2/*world* (:ctx room)]
+        (binding [spindel/*world* (:ctx room)]
           (let [attempt (evaluation/evaluate room team :candidate env exact-evaluator)
-                result (future (try (v2/value attempt) (catch Throwable t t)))
+                result (future (try (spindel/value attempt) (catch Throwable t t)))
                 id (deref entered 2000 ::timeout)
                 error (deref result 3000 ::timeout)]
             (is (uuid? id))
             (is (= ::evaluation/admission-timeout (:type (ex-data error))))
             (is (= :admission (:phase (ex-data error))))
-            (is (false? (v2/await-joined attempt 100 false))
+            (is (false? (spindel/await-joined attempt 100 false))
                 "timing out the admission does not abandon its blocked host work: the evaluation joins with it")
             (deliver release true)
-            (is (true? (v2/await-joined attempt 5000 false)))
+            (is (true? (spindel/await-joined attempt 5000 false)))
             (is (wait-until #(and (not= :running (:run/status (run/run room id)))
                                   (empty? (run/active-runs (:id room))))
                             5000)
@@ -1038,9 +1038,9 @@
                                 {:id :candidate :program {:kind :scripted :delay-ms 60000 :reply "late"}})
         env (definition :test/shared-deadline {:limits {:timeout-ms 3000}})]
     (try
-      (binding [v2/*world* (:ctx room)]
+      (binding [spindel/*world* (:ctx room)]
         (let [started (System/nanoTime)
-              result (future (v2/value (evaluation/evaluate room team :candidate env exact-evaluator)))]
+              result (future (spindel/value (evaluation/evaluate room team :candidate env exact-evaluator)))]
           (is (uuid? (deref entered 10000 ::timeout)))
           (Thread/sleep 2000)
           (deliver release true)
@@ -1071,17 +1071,17 @@
                     :observe (fn [{:keys [default]}] default)
                     :verify (fn [_ _] {:checks {:verified? true} :reward 1.0})})]
     (try
-      (binding [v2/*world* (:ctx room)]
+      (binding [spindel/*world* (:ctx room)]
         (let [attempt (evaluation/evaluate room team :candidate env evaluator)
-              settled (future (try (v2/value attempt) (catch Throwable _ ::cancelled)))]
+              settled (future (try (spindel/value attempt) (catch Throwable _ ::cancelled)))]
           (let [run-id (deref entered 5000 ::timeout)]
             (is (uuid? run-id) "admission reached the Run's durable start")
-            (v2/cancel-task! attempt)
-            (is (false? (v2/await-joined attempt 100 false))
+            (spindel/cancel-task! attempt)
+            (is (false? (spindel/await-joined attempt 100 false))
                 "a cancelled cell still owns its blocked admission")
             (deliver release true)
             (is (= ::cancelled (deref settled 5000 ::timeout)))
-            (is (true? (v2/await-joined attempt 5000 false)))
+            (is (true? (spindel/await-joined attempt 5000 false)))
             (is (wait-until #(let [r (run/run room run-id)]
                                (and r (not= :running (:run/status r))
                                     (not (contains? (set (map :run/id (run/active-runs))) run-id))))

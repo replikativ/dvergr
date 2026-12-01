@@ -12,7 +12,7 @@
             [dvergr.room.store.datahike :as store-dh]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.runtime.clock :as clock]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 ;; =============================================================================
 ;; cron entity ↔ spec adapters (pure)
@@ -168,9 +168,9 @@
         {:keys [task clock]} (get @@#'rsched/room-schedulers (:id room))]
     (is (some? task))
     (close! room conn cfg)
-    (is (v2/complete? (:ctx room)) "the room's world joined its scheduler and ticker")
-    (is (true? (v2/await-joined task 0 false)))
-    (is (true? (v2/await-joined (:ticker clock) 0 false)))
+    (is (spindel/complete? (:ctx room)) "the room's world joined its scheduler and ticker")
+    (is (true? (spindel/await-joined task 0 false)))
+    (is (true? (spindel/await-joined (:ticker clock) 0 false)))
     (is (not (contains? @@#'rsched/room-schedulers (:id room))))))
 
 (deftest a-code-schedule-is-a-task-of-the-scheduler-with-one-deadline
@@ -207,7 +207,7 @@
       (is (true? (deref started 5000 false)))
       (close! room conn cfg)
       (is (true? (deref exited 0 false)) "the room's close joined the evaluation (L8)")
-      (is (v2/complete? (:ctx room))))))
+      (is (spindel/complete? (:ctx room))))))
 
 (deftest identical-ticks-replay-the-same-durable-invocation-after-reopen
   (let [[room conn cfg] (datahike-room "sched-tick-replay")
@@ -229,8 +229,8 @@
         (rsched/tick! (:id room) at)
         (is (true? (deref attempted 5000 ::timeout)))
         (is (nil? (d/close-room! room))))
-      (is (true? (v2/await-joined (:ticker (:clock old)) 5000 false)))
-      (is (true? (v2/await-joined (:task old) 5000 false)))
+      (is (true? (spindel/await-joined (:ticker (:clock old)) 5000 false)))
+      (is (true? (spindel/await-joined (:task old) 5000 false)))
       (dh/release conn)
       (let [reopened-conn (dh/connect cfg)
             reopened (d/make-room {:id (:id room) :ctx (rctx/world) :store (store-dh/make reopened-conn)})
@@ -271,6 +271,6 @@
       (is (true? (deref entered 5000 false)))
       (is (nil? (d/close-room! room)))
       (is (realized? exited))
-      (is (true? (v2/await-joined reader 0 false)))
-      (is (true? (v2/await-joined (:ticker c) 0 false)))
+      (is (true? (spindel/await-joined reader 0 false)))
+      (is (true? (spindel/await-joined (:ticker c) 0 false)))
       (finally (d/close-room! room)))))

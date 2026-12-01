@@ -3,7 +3,7 @@
   (:require [clojure.test :refer [deftest is testing]]
             [dvergr.sandbox :as sandbox]
             [dvergr.runtime.ctx :as runtime]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (deftest sandbox-overview-reflects-injected-namespaces
   (testing "the overview lists the capability primitives intakes compose over"
@@ -22,4 +22,4 @@
           (is (contains? by-ns "babashka.fs") "babashka.fs is mounted")
           (is (not (some #(= "clojure.core" (:ns %)) data)) "stock clojure nss hidden")
           (is (string? (sandbox/ns-overview-md sci-ctx))))
-        (finally (v2/release-world! ec))))))
+        (finally (spindel/release-world! ec))))))

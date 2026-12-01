@@ -13,7 +13,7 @@
             [muschel.fs :as fs]
             [dvergr.agent.checkpoint-prediction-lifetime-test :as lifetime]
             [dvergr.substrate.systems :as systems]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (defn- failure [f]
   (try (f) nil (catch clojure.lang.ExceptionInfo e e)))
@@ -29,7 +29,7 @@
                (evaluation/with-checkpoint-fixture!
                  room room selected
                  (fn []
-                   (let [child (:conn (workspace/current-workspace v2/*world*))]
+                   (let [child (:conn (workspace/current-workspace spindel/*world*))]
                      (repo/write! child "case.md" (bytes/utf8 "CASE-ONLY"))
                      (repo/stage-all! child)
                      (repo/commit! child {:message "Build selected case"})
@@ -55,7 +55,7 @@
            _ (reset! @#'lifetime/cleanup-refusal (ex-info "Test cleanup refusal" {:private/owner (atom conn)}))
            error (failure #(evaluation/with-checkpoint-fixture!
                              room room selected
-                             (fn [] (systems/system v2/*world* "workspace") (atom :not-portable))))
+                             (fn [] (systems/system spindel/*world* "workspace") (atom :not-portable))))
            token (:cleanup/token (ex-data error))]
        (try
          (is (= ::evaluation/checkpoint-fixture-cleanup-required (:type (ex-data error))))

@@ -19,7 +19,7 @@
   (:require [datahike.api :as dh]
             [dvergr.runtime.control :as control]
             [dvergr.runtime.host :as host]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [dvergr.tools.llm-call :as llm]
             [dvergr.model.registry :as model-registry]
             [dvergr.actors :as actors]
@@ -176,8 +176,8 @@
    cached stats are served)."
   [f]
   (when-let [c (control/current)]
-    (try (binding [v2/*world* (:world c)]
-           (v2/task (host/stall-bounded (f))))
+    (try (binding [spindel/*world* (:world c)]
+           (spindel/task (host/stall-bounded (f))))
          ;; a stopping daemon's world refuses new work
          (catch Throwable _ nil)))
   nil)

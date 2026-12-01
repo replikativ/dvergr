@@ -39,7 +39,7 @@
   (:refer-clojure :exclude [resolve])
   (:require [dvergr.runtime.ctx :as runtime-ctx]
             [dvergr.runtime.host :as host]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [sci.core :as sci]
             [taoensso.telemere :as tel]))
 
@@ -160,7 +160,7 @@
   ;; Claim before release can schedule the standalone world's cleanup.
   ;; A queued callback may run even after the Room's entire close finished.
   (.put ^java.util.Map room-worlds-closing w true)
-  (v2/release-world! w))
+  (spindel/release-world! w))
 
 (defn finish-room-cleanup! [room]
   ;; Called after physical join. Keep the heaps if native cleanup fails;
@@ -180,7 +180,7 @@
         [old _] (swap-vals! registry (fn [m] (if (contains? (:worlds m) wk) m (assoc-in m [:worlds wk] claim))))]
     (when-not (contains? (:worlds old) wk)
       (let [withdraw (try
-                       (v2/on-complete
+                       (spindel/on-complete
                         w (fn []
                             (host/settle!
                              #(try (when-not (.containsKey ^java.util.Map room-worlds-closing w)
@@ -383,7 +383,7 @@
   [parent {:keys [pins shares]} t]
   ;; no public T21 predicate at this engine pin: the engine's own check,
   ;; valid under the parent's gate, which this item holds
-  (when (@#'v2/host-released? parent)
+  (when (@#'spindel/host-released? parent)
     (throw (ex-info "The parent world was released before the fork's copy"
                     {:type ::parent-released :spindel/released true})))
   (let [lease-id (random-uuid)

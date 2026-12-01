@@ -7,7 +7,7 @@
             [dvergr.discourse :as d]
             [dvergr.discourse.llm :as llm]
             [dvergr.room.store.memory :as memory]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [sci.core :as sci]))
 
 (def references
@@ -33,12 +33,12 @@
     (try
       (testing "ordinary session uses the same class surface"
         (check-uri (sandbox/fork-for-session runtime) runtime))
-      (finally (v2/release-world! runtime))))
+      (finally (spindel/release-world! runtime))))
   (testing "an agent's working context, and its :ctx fork (the real fork path)"
     (let [room (d/make-room {:id (keyword (str "uri-room-" (random-uuid))) :ctx (rctx/world)
                              :store (memory/make)})]
       (try
-        (binding [v2/*world* (:ctx room)]
+        (binding [spindel/*world* (:ctx room)]
           (d/join room (llm/llm-agent {:id :agent :spec {:provider :mock :model "mock"}
                                        :run-turn-fn (fn [_ _] :complete)})))
         (let [working (room-context/ensure-ctx! room :agent {:budget-dollars 1.0})
@@ -76,4 +76,4 @@
                     "(Class/forName \"java.lang.System\")"]]
         (is (false? (:success (sandbox/eval-code interpreter form
                                                  :execution-context runtime))) form))
-      (finally (v2/release-world! runtime)))))
+      (finally (spindel/release-world! runtime)))))

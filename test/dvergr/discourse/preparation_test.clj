@@ -12,7 +12,7 @@
             [dvergr.substrate.load :as load]
             [dvergr.runtime.ctx :as ctx]
             [dvergr.sandbox.interpreters :as interpreters]
-            [org.replikativ.spindel.v2.core :as v2])
+            [org.replikativ.spindel.core :as spindel])
   (:import [java.util.concurrent CountDownLatch]))
 
 (defn- wait-for-release! [^CountDownLatch gate]
@@ -24,8 +24,8 @@
       (recur))))
 
 (defn- ask! [room actor text timeout-ms]
-  (binding [v2/*world* (:ctx room)]
-    (v2/value (d/ask room actor {:content text}) timeout-ms ::timeout)))
+  (binding [spindel/*world* (:ctx room)]
+    (spindel/value (d/ask room actor {:content text}) timeout-ms ::timeout)))
 
 (deftest namespace-preparation-does-not-own-the-engine-drain
   (let [room (d/make-room {:id :preparation-progress :ctx (ctx/world) :store (memory/make)})
@@ -37,7 +37,7 @@
       (with-redefs [load/require!
                     (fn [symbol]
                       (when (= 'dvergr.intake.bash symbol)
-                        (deliver entered {:ctx v2/*world* :in-run? (boolean (v2/active-run))})
+                        (deliver entered {:ctx spindel/*world* :in-run? (boolean (spindel/active-run))})
                         (wait-for-release! gate))
                       (require! symbol))]
         (d/join room (d/echo :sibling (:ctx room)))
@@ -257,7 +257,7 @@
         (.countDown gate)
         (is (empty? (:stuck (close-fixture-rooms! #{(:id parent) (:id child)} {:deadline-ms 5000}))))
         (is (every? #(nil? (registry/lookup (:id %))) [parent child]))
-        (is (v2/complete? (:ctx parent)))
+        (is (spindel/complete? (:ctx parent)))
         (is (zero? @model-calls)))
       (finally (.countDown gate) (d/close-room! child) (d/close-room! parent)))))
 
@@ -292,7 +292,7 @@
         first-closed (atom nil)]
     (try
       (doseq [room rooms]
-        (v2/on-complete (:ctx room) #(swap! completed conj (:id room))))
+        (spindel/on-complete (:ctx room) #(swap! completed conj (:id room))))
       (with-redefs [d/close-room!
                     (fn [room opts]
                       (when (and @first-closed (not (identical? room @first-closed)))
@@ -306,13 +306,13 @@
       (let [closed @first-closed
             pending (some registry/lookup ids)]
         (is (some? pending))
-        (is (v2/complete? (:ctx closed)))
+        (is (spindel/complete? (:ctx closed)))
         (is (d/room-closed? closed))
         (is (nil? (registry/lookup (:id closed))))
         (d/join pending (d/echo :agent (:ctx pending)))
         (is (= "echo: still open" (:content (ask! pending :agent "still open" 5000))))
         (is (= {:closed [(:id pending)] :stuck {}} (shutdown!)))
-        (is (every? #(v2/complete? (:ctx %)) rooms))
+        (is (every? #(spindel/complete? (:ctx %)) rooms))
         (is (= (set (map :id rooms)) @completed)))
       (finally (doseq [room rooms] (close! room))))))
 
@@ -328,7 +328,7 @@
           released (atom [])
           complete (promise)
           release! chat-context/release-sci-in!]
-      (v2/on-complete (:ctx room) #(deliver complete true))
+      (spindel/on-complete (:ctx room) #(deliver complete true))
       (try
         (with-redefs [chat-context/release-sci-in!
                       (fn [cctx execution-ctx]
@@ -409,7 +409,7 @@
     (try
       (is (not (identical? (:ctx room) (:ctx child))))
       (is (nil? (d/close-room! child)))
-      (is (v2/complete? (:ctx child)))
+      (is (spindel/complete? (:ctx child)))
       (is (identical? child (registry/lookup (:id child))) "an unsettled fork remains reviewable")
       (is (identical? room (registry/lookup (:id room))))
       (d/join room (d/echo :agent (:ctx room)))
@@ -417,7 +417,7 @@
       (d/discard child)
       (is (nil? (registry/lookup (:id child))))
       (is (nil? (d/close-room! room)))
-      (is (v2/complete? (:ctx room)))
+      (is (spindel/complete? (:ctx room)))
       (finally
         (when (registry/lookup (:id child)) (d/discard child))
         (d/close-room! room)))))
@@ -460,7 +460,7 @@
         (.countDown start)
         (doseq [result contenders]
           (when-let [room (:room (deref result 5000 {}))] (d/close-room! room)))
-        (v2/release-world! world)))))
+        (spindel/release-world! world)))))
 
 (deftest failed-room-construction-releases-the-unpublished-world-claim
   (let [world (ctx/world)
@@ -479,7 +479,7 @@
             (d/join room (d/echo :agent world))
             (is (= "echo: retry" (:content (ask! room :agent "retry" 5000))))
             (finally (d/close-room! room)))))
-      (finally (v2/release-world! world)))))
+      (finally (spindel/release-world! world)))))
 
 (defn- fork-recorder [fork! child finalizing]
   (fn
@@ -509,11 +509,11 @@
                         (swap! fork-calls inc)
                         (apply fork! args)
                         (finally (deliver exited true))))]
-        (binding [v2/*world* (:ctx room)]
+        (binding [spindel/*world* (:ctx room)]
           (let [work (d/simulate-reply room :unused {:content "must not start"})
-                waiter (v2/task (v2/await work))]
+                waiter (spindel/task (spindel/await work))]
             (is (true? (deref entered 5000 false)))
-            (v2/cancel-task! waiter)
+            (spindel/cancel-task! waiter)
             (is (true? (deref exited 5000 false)))
             (is (zero? @fork-calls))
             (is (identical? room (registry/lookup (:id room))))
@@ -556,18 +556,18 @@
                              (deliver second-entered true))
                            (deliver entered true)
                            (.await gate)
-                           (v2/task :shared)))
+                           (spindel/task :shared)))
               world (:ctx room)]
-          (binding [v2/*world* world]
+          (binding [spindel/*world* world]
             (let [task (new-task)
                   second-task (if shared-task? task (new-task))
-                  first-waiter (v2/task (v2/await task))]
+                  first-waiter (spindel/task (spindel/await task))]
               (is (true? (deref entered 30000 false)))
-              (let [second-waiter (v2/task
+              (let [second-waiter (spindel/task
                                    (deliver second-awaiting true)
-                                   (v2/await second-task))]
+                                   (spindel/await second-task))]
                 (is (true? (deref second-awaiting 3000 false)))
-                (v2/value (v2/task (deliver attached true)))
+                (spindel/value (spindel/task (deliver attached true)))
                 (is (realized? attached))
                 (if shared-task?
                   (do (is (= 1 @bodies)) (is (= 1 (count @forks))))
@@ -575,8 +575,8 @@
                       (is (= 2 @bodies))
                       (is (= 2 (count (set @forks))))))
                 (.countDown gate)
-                (let [a (v2/value first-waiter 30000 ::timeout)
-                      b (v2/value second-waiter 30000 ::timeout)]
+                (let [a (spindel/value first-waiter 30000 ::timeout)
+                      b (spindel/value second-waiter 30000 ::timeout)]
                   (is (= :shared (:outcome a)))
                   (is (= a b))))))
           (is (.await extent-exited 30 java.util.concurrent.TimeUnit/SECONDS))
@@ -618,16 +618,16 @@
                     d/fork-room (fork-recorder fork! child finalizing)
                     d/discard-outcome
                     (fn [fork]
-                      (deliver outer {:thread (Thread/currentThread) :in-run? (boolean (v2/active-run))})
+                      (deliver outer {:thread (Thread/currentThread) :in-run? (boolean (spindel/active-run))})
                       (discard! fork))]
         (d/join room (llm/llm-agent {:id :agent :tools #{}
                                      :spec {:provider :test :model "fixture"}
                                      :run-turn-fn (fn [_ _] :complete)}))
-        (let [waiter (binding [v2/*world* (:ctx room)]
-                       (v2/task (v2/await (d/simulate-reply room :agent {:content "hypothetical"}))))]
+        (let [waiter (binding [spindel/*world* (:ctx room)]
+                       (spindel/task (spindel/await (d/simulate-reply room :agent {:content "hypothetical"}))))]
           (is (= true (deref entered 30000 ::timeout)))
           (is (identical? @child (registry/lookup (:id @child))))
-          (v2/cancel-task! waiter)
+          (spindel/cancel-task! waiter)
           (is (= true (deref finalizing 3000 ::timeout)))
           (let [{:keys [thread in-run?]} (deref outer 3000 ::timeout)]
             (is (false? in-run?) "only a native host waiter can be interrupted")
@@ -636,8 +636,8 @@
           (is (not= :discarded (deref finished 0 nil)) "interruption cannot acknowledge a live fork")
           (is (identical? @child (registry/lookup (:id @child))))
           (is (seq (preparation/open-leases @child)))
-          (binding [v2/*world* (:ctx room)]
-            (is (= :alive (v2/value (v2/task :alive) 3000 ::timeout))))
+          (binding [spindel/*world* (:ctx room)]
+            (is (= :alive (spindel/value (spindel/task :alive) 3000 ::timeout))))
           (.countDown gate)
           (let [result (deref finished 30000 ::timeout)]
             (if (instance? Throwable result)
@@ -677,7 +677,7 @@
         (d/join room (llm/llm-agent {:id :agent :tools #{}
                                      :spec {:provider :test :model "fixture"}
                                      :run-turn-fn (fn [_ _] :complete)}))
-        (binding [v2/*world* (:ctx room)]
+        (binding [spindel/*world* (:ctx room)]
           (let [task (d/imagine-conversation
                       room
                       (fn [fork]
@@ -687,9 +687,9 @@
                       ;; actually owns a noninterruptible preparation worker.
                         (when-not (= true (deref entered 30000 ::timeout))
                           (throw (ex-info "child did not enter setup" {})))
-                        (v2/task (throw (ex-info "synthetic workflow failure" {})))))]
+                        (spindel/task (throw (ex-info "synthetic workflow failure" {})))))]
             (future
-              (try (deliver outcome {:value (v2/value task)})
+              (try (deliver outcome {:value (spindel/value task)})
                    (catch Throwable error (deliver outcome {:error error}))))
             (is (= true (deref finalizing 30000 ::timeout)))
           ;; Do not lift the gate: exercise the actual existing five-second
@@ -700,7 +700,7 @@
             (is (false? (d/room-closed? room)))
             (is (identical? room (registry/lookup (:id room))))
             (is (identical? @child (registry/lookup (:id @child))))
-            (is (= :alive (v2/value (v2/task :alive) 3000 ::timeout)))
+            (is (= :alive (spindel/value (spindel/task :alive) 3000 ::timeout)))
             (let [leases (vals (get @(:meta @child) preparation/leases-key))]
               (is (seq leases))
               (.countDown gate)

@@ -8,7 +8,7 @@
    has no SMTP — a postal-based send can come later). briefkasten + clojure-mail
    are OPTIONAL deps (the :cli/:tui/:dev aliases), so everything here is lazy via
    resolved at runtime — this namespace loads fine without them."
-  (:require [org.replikativ.spindel.v2.core :as v2]
+  (:require [org.replikativ.spindel.core :as spindel]
             [dvergr.runtime.control :as control]
             [dvergr.runtime.host :as host]
             [dvergr.substrate.config :as config]
@@ -76,7 +76,7 @@
   30000)
 
 (defn- cancel! [h]
-  (try (v2/cancel-task! h) (catch Throwable _ nil)))
+  (try (spindel/cancel-task! h) (catch Throwable _ nil)))
 
 (defn start-sync!
   "Start the background pull: a task in the daemon's control world (spec-v2
@@ -90,13 +90,13 @@
   [account-id interval-ms]
   (some-> (first (reset-vals! sync-task nil)) cancel!)
   (if-let [c (control/current)]
-    (let [h (binding [v2/*world* (:world c)]
-              (v2/task
+    (let [h (binding [spindel/*world* (:world c)]
+              (spindel/task
                (loop []
-                 (v2/sleep interval-ms)
+                 (spindel/sleep interval-ms)
                  (try (host/uninterrupted (sync! account-id))
                       (catch Throwable e
-                        (when (v2/cancelled? e) (throw e))
+                        (when (spindel/cancelled? e) (throw e))
                         (tel/log! {:level :warn :id :mail/sync-failed
                                    :data {:account account-id :error (ex-message e)}}
                                   "Mail IMAP sync failed")))
@@ -115,7 +115,7 @@
   ([timeout-ms]
    (if-let [h (first (reset-vals! sync-task nil))]
      (do (cancel! h)
-         (or (true? (v2/await-joined h timeout-ms false))
+         (or (true? (spindel/await-joined h timeout-ms false))
              (do (tel/log! {:level :warn :id :mail/sync-not-joined :data {:timeout-ms timeout-ms}}
                            "The mail sync did not stop in time; the control world's stop joins it")
                  false)))

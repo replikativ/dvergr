@@ -17,7 +17,7 @@
             [dvergr.room.registry :as registry]
             [dvergr.sandbox.ns.agent :as agent-ns]
             [sci.core :as sci]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [dvergr.runtime.ctx :as rctx]))
 
 (def evaluator
@@ -49,8 +49,8 @@
   (let [room (discourse/make-room {:id :runner-authority/refused :ctx (rctx/world) :store (memory/make)})
         opts (options {:id :candidate :tools #{:write_file} :program {:kind :echo}})]
     (try
-      (binding [v2/*world* (:ctx room)]
-        (let [outcome (try {:result (v2/value (runner/run-in room opts))}
+      (binding [spindel/*world* (:ctx room)]
+        (let [outcome (try {:result (spindel/value (runner/run-in room opts))}
                            (catch clojure.lang.ExceptionInfo e {:error (ex-data e)}))]
           (is (empty? (run/runs room {:limit 10})) "Refuse before any Run/world admission")
           (is (or (= :dvergr.agent.authority/exceeds-policy (get-in outcome [:error :type]))
@@ -80,12 +80,12 @@
           child-options {:experiment-capabilities {} :delegation-policy policy}
           captured (atom nil) execute experiment/run]
       (try
-        (binding [v2/*world* (:ctx room)]
+        (binding [spindel/*world* (:ctx room)]
           (with-redefs [experiment/run (fn [room team definition evaluators options]
                                          (reset! captured {:evaluators evaluators :options options})
                                          (execute room team definition evaluators options))]
-            (let [result (v2/value (subexperiment/start! room room team experiment {} authority
-                                                         (if explicit? {:candidate-options child-options} {})))]
+            (let [result (spindel/value (subexperiment/start! room room team experiment {} authority
+                                                              (if explicit? {:candidate-options child-options} {})))]
               (is (= :completed (:status result)))
               (is (= 1.0 (:reward (first (get-in result [:scorecard :scorecard/entries])))))
               (is (= (:evaluators scoring) (:evaluators @captured)))
@@ -122,7 +122,7 @@
 (deftest a-missing-explicit-control-owner-never-falls-back-to-world-ancestry
   (let [room (discourse/make-room {:id :runner-authority/nil-control :ctx (rctx/world) :store (memory/make)})]
     (try
-      (binding [v2/*world* (:ctx room)]
+      (binding [spindel/*world* (:ctx room)]
         (registry/register! room)
         (let [ctx (sci/init {})]
           (agent-ns/add-programming-ns! ctx (:id room) (:ctx room)

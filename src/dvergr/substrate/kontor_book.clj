@@ -10,7 +10,7 @@
    meanwhile, and re-posts it through kontor's gate in the parent.
 
    `settlement-policy` is that settlement as the v2 yggdrasil layer's
-   per-system hooks (`org.replikativ.spindel.v2.yggdrasil`, §2.6):
+   per-system hooks (`org.replikativ.spindel.yggdrasil`, §2.6):
    `:conflicts` are the fork's intents whose footprint the parent claimed
    since the base, `:diff` is `{:intents …}`, `:merge` stamps the intents
    into the parent's book; the layer then discards the fork's overlay.

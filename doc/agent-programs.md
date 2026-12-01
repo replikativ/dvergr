@@ -52,7 +52,7 @@ compose the same Run-producing or provider-free programs with `spindel.work`:
 
 ```clojure
 (require '[spindel.work :as work]
-         '[org.replikativ.spindel.v2.core :refer [task await]])
+         '[org.replikativ.spindel.core :refer [task await]])
 
 (def revisions
   (work/latest
@@ -103,7 +103,7 @@ Inside a room-bound agent sandbox:
 
 ```clojure
 (require '[dvergr.agent :as agent]
-         '[org.replikativ.spindel.v2.core :refer [task await]])
+         '[org.replikativ.spindel.core :refer [task await]])
 
 (let [team (-> (agent/roster {:id :investigation})
                (agent/make-agent
@@ -557,14 +557,14 @@ repetition count:
                    :candidates [(agent/lookup team :codex)
                                 (agent/lookup team :claude)]
                    :repetitions 5})]
-  (org.replikativ.spindel.v2.core/value
+  (org.replikativ.spindel.core/value
    (experiment/run room team experiment evaluator-map
                    {:parallelism 2 :max-attempts 100})))
 ```
 
 The host supplies the evaluator map. For asynchronous use, keep the task
 returned by `experiment/run`. Cancelling that task cancels its child cells.
-Use `org.replikativ.spindel.v2.core/on-joined` to observe physical completion
+Use `org.replikativ.spindel.core/on-joined` to observe physical completion
 before releasing resources that those cells use.
 
 Dataset and experiment construction is pure and available inside SCI. Execution

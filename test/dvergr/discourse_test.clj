@@ -3,7 +3,7 @@
    and theory-of-mind primitives. No LLM calls; all participants are
    scripted/echo with optional latency/chaos wrappers."
   (:require [clojure.test :refer [deftest is testing]]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [dvergr.discourse :as d]
             [dvergr.runtime.bus :as bus]
             [dvergr.runtime.ctx :as rctx]
@@ -18,17 +18,17 @@
 
 (defn with-latency
   "Decorate participant: on-message awaits `base-ms` + uniform jitter before
-   delegating. Non-blocking — uses `v2/sleep`."
+   delegating. Non-blocking — uses `spindel/sleep`."
   [p {:keys [base-ms jitter-ms] :as opts :or {jitter-ms 0}}]
   (let [orig-handler (:on-message p)
         orig-factory (:factory p)]
     (-> p
         (assoc :on-message
                (fn [pp msg]
-                 (v2/task
+                 (spindel/task
                   (let [delay (+ base-ms (long (rand jitter-ms)))]
-                    (v2/sleep delay)
-                    (v2/await (orig-handler pp msg))))))
+                    (spindel/sleep delay)
+                    (spindel/await (orig-handler pp msg))))))
         (assoc :factory
                (when orig-factory
                  (fn [new-ctx] (with-latency (orig-factory new-ctx) opts)))))))
@@ -44,18 +44,18 @@
     (-> p
         (assoc :on-message
                (fn [pp msg]
-                 (v2/task
+                 (spindel/task
                   (let [r (rand)]
                     (cond
                       (< r error-rate)
                       {:to (:from msg) :content "[ERROR: simulated]"}
 
                       (< r (+ error-rate timeout-rate))
-                      (do (v2/sleep 30000)
+                      (do (spindel/sleep 30000)
                           {:to (:from msg) :content "[TIMEOUT]"})
 
                       :else
-                      (v2/await (orig-handler pp msg)))))))
+                      (spindel/await (orig-handler pp msg)))))))
         (assoc :factory
                (when orig-factory
                  (fn [new-ctx] (flaky (orig-factory new-ctx) opts)))))))
@@ -77,14 +77,14 @@
    wait-ms. Returns its value or ::timeout."
   ([room spin-fn] (await-spin room spin-fn 2000))
   ([room spin-fn wait-ms]
-   (binding [v2/*world* (:ctx room)]
-     (v2/value (spin-fn room) wait-ms ::timeout))))
+   (binding [spindel/*world* (:ctx room)]
+     (spindel/value (spin-fn room) wait-ms ::timeout))))
 
 (defn- cancelled-task?
   "True when task `h` ended cancelled (or its world was released)."
   [h]
-  (let [e (try (v2/value h 2000 ::timeout) nil (catch Throwable t t))]
-    (boolean (or (v2/cancelled? e) (:spindel/released (ex-data e))))))
+  (let [e (try (spindel/value h 2000 ::timeout) nil (catch Throwable t t))]
+    (boolean (or (spindel/cancelled? e) (:spindel/released (ex-data e))))))
 
 (defn- error? [m] (re-find #"^\[ERROR" (:content m)))
 
@@ -130,18 +130,18 @@
     (let [room (room :read-ahead-order)
           seen (atom [])
           entered (promise)
-          release (v2/deferred (:ctx room))
+          release (spindel/deferred (:ctx room))
           participant
           (d/participant
            {:id :worker
             :on-message (fn [p msg]
-                          (v2/task
+                          (spindel/task
                            (if (= "hold handler" (:content msg))
                              (do (deliver entered true)
-                                 (v2/await release)
+                                 (spindel/await release)
                                  ;; read the two messages that arrived meanwhile
-                                 (let [[a nx] (v2/await (d/inbox-cursor p))
-                                       [b _] (v2/await nx)]
+                                 (let [[a nx] (spindel/await (d/inbox-cursor p))
+                                       [b _] (spindel/await nx)]
                                    (d/defer! p a {::deferred true})
                                    (d/consume! p b)))
                              (swap! seen conj [(:content msg) (::deferred msg)]))
@@ -153,7 +153,7 @@
         (d/post! room (d/message :user :worker "older A"))
         (d/post! room (d/message :user :worker "older B"))
         (d/post! room (d/message :user :worker "newer live"))
-        (v2/deliver! release true)
+        (spindel/deliver! release true)
         ;; the inbox is read in log order: once a later sentinel is handled,
         ;; everything before it was (no sleeping to check for absence)
         (d/post! room (d/message :user :worker "sentinel"))
@@ -168,7 +168,7 @@
 
 (deftest single-echo-bot-cycle
   (let [r (room :t)]
-    (binding [v2/*world* (:ctx r)]
+    (binding [spindel/*world* (:ctx r)]
       (d/join r (d/echo :bot)))
     (let [pos (bus/tail-position (:bus r))]
       (d/post! r (d/message :driver :bot "hello"))
@@ -176,7 +176,7 @@
       ;; the bot handles its inbox in order: its reply to the sentinel comes
       ;; after everything it did for "hello"
       (loop [p pos]
-        (let [[m nx] (v2/value p 2000 nil)]
+        (let [[m nx] (spindel/value p 2000 nil)]
           (when (and m (not= "echo: sentinel" (:content m))) (recur nx)))))
     (let [log (d/log r)
           echo (some #(when (= "echo: hello" (:content %)) %) log)]
@@ -207,7 +207,7 @@
                {:id :bot
                 :on-message
                 (fn [p msg]
-                  (v2/task
+                  (spindel/task
                    (let [token (d/reply-obligation! p (callbacks (:content msg)))]
                      (case (:content msg)
                        "reply" (d/carry-obligation {:to (:from msg) :content "answer"} token)
@@ -217,13 +217,13 @@
           dropping (update bot :on-message
                            (fn [inner]
                              (fn [p msg]
-                               (v2/task
-                                (let [reply (v2/await (inner p msg))]
+                               (spindel/task
+                                (let [reply (spindel/await (inner p msg))]
                                   (if (= "[SKIP]" (:content reply))
                                     (d/withhold-reply! p reply :silent)
                                     reply))))))]
       (try
-        (binding [v2/*world* (:ctx r)]
+        (binding [spindel/*world* (:ctx r)]
           (d/join r dropping))
         (doseq [content ["reply" "silent" "throw" "release"]]
           (d/post! r (d/message :driver :bot content)))
@@ -241,7 +241,7 @@
         settled (atom [])
         bot (d/echo :bot)]
     (try
-      (let [joined (binding [v2/*world* (:ctx r)] (d/join r bot))]
+      (let [joined (binding [spindel/*world* (:ctx r)] (d/join r bot))]
         (d/leave r :bot)
         (d/reply-obligation! joined {:on-dropped (fn [reason _] (swap! settled conj reason))})
         (is (= [:abandoned] @settled) "a handler still running after leave cannot leak it"))
@@ -256,11 +256,11 @@
             in participant-spin), not once per matching subscription."
     (let [r    (room :dedup)
           seen (atom [])]
-      (binding [v2/*world* (:ctx r)]
+      (binding [spindel/*world* (:ctx r)]
         (let [aud (d/join r (d/participant
                              {:id         :auditor
                               :on-message (fn [_p m]
-                                            (v2/task (swap! seen conj (:type m)) nil))}))]
+                                            (spindel/task (swap! seen conj (:type m)) nil))}))]
           ;; the extra capability subscription, in ADDITION to the default inbox
           (d/subscribe! r aud [:type :escalation/budget])))
       ;; a broadcast tagged event: matches [:to nil] AND [:type :escalation/budget]
@@ -275,16 +275,16 @@
     (let [room         (room :participant-lifecycle)
           entered      (promise)
           after-await  (atom 0)
-          gate         (v2/deferred (:ctx room))
+          gate         (spindel/deferred (:ctx room))
           joined       (d/join
                         room
                         (d/participant
                          {:id :worker
                           :on-message
                           (fn [_ _]
-                            (v2/task
+                            (spindel/task
                              (deliver entered true)
-                             (v2/await gate)
+                             (spindel/await gate)
                              (swap! after-await inc)))}))]
       (try
         (is (re-find #"#Participant\{:id :worker" (pr-str joined))
@@ -292,18 +292,18 @@
         (d/post! room (d/message :human :worker "wait"))
         (is (= true (deref entered 2000 ::timeout)))
         (let [active @(:active joined)]
-          (is (v2/handle? active) "the handler is suspended in the participant")
+          (is (spindel/handle? active) "the handler is suspended in the participant")
           (d/leave room :worker)
           ;; A completion racing in after leave must not revive the cancelled
           ;; handler or run anything after its await point.
-          (v2/deliver! gate :late)
+          (spindel/deliver! gate :late)
           (Thread/sleep 50)
           (is (zero? @after-await))
           (is (not (contains? @(:participants room) :worker)))
           (is (empty? @(:topics joined)) "the inbox reads no topic")
           (is (not (identical? active @(:active joined))))
           (is (cancelled-task? (:process joined)) "the process is cancelled")
-          (is (true? (v2/await-joined (:process joined) 0 false)) "leave returned after it joined")
+          (is (true? (spindel/await-joined (:process joined) 0 false)) "leave returned after it joined")
           (is (cancelled-task? active) "so is the handler it owned")
           (is (nil? (d/leave room :worker)) "leave is idempotent"))
         (finally
@@ -320,7 +320,7 @@
       (is (nil? (rreg/lookup (:id fork))))
       (is (empty? @(:participants fork)))
       (is (cancelled-task? (:process fork-agent)) "the fork's participant stopped")
-      (is (= ::running (v2/value (:process parent-agent) 50 ::running))
+      (is (= ::running (spindel/value (:process parent-agent) 50 ::running))
           "the parent's participant still runs")
       (is (= "echo: still here"
              (:content (await-spin parent #(d/ask % :echo {:content "still here"}))))
@@ -330,7 +330,7 @@
       (is (empty? @(:participants parent)))
       (is (nil? (rreg/lookup (:id parent))))
       (is (cancelled-task? (:process parent-agent)))
-      (is (true? (v2/await-complete (:ctx parent) 2000 ::timeout))
+      (is (true? (spindel/await-complete (:ctx parent) 2000 ::timeout))
           "closing the root room releases its world")
       (is (nil? (d/close-room! parent)) "close is idempotent"))))
 
@@ -392,10 +392,10 @@
                  (d/participant
                   {:id :a
                    :on-message (fn [p _env]
-                                 (v2/task (swap! seen conj (some-> (:room p) :slug)) nil))
+                                 (spindel/task (swap! seen conj (some-> (:room p) :slug)) nil))
                    :factory (fn [_ctx] (mk))}))
           parent (room :par)]
-      (binding [v2/*world* (:ctx parent)]
+      (binding [spindel/*world* (:ctx parent)]
         (d/join parent (mk))
         (let [fork (d/fork-room parent {:isolation :none})]
           (d/post! parent (d/message :u :a "to-parent"))
@@ -407,7 +407,7 @@
 
 (deftest scripted-replies-to-sender
   (let [r (room :t)]
-    (binding [v2/*world* (:ctx r)]
+    (binding [spindel/*world* (:ctx r)]
       (d/join r (d/scripted :s ["one" "two" "three"])))
     ;; Ask three times; each gets the next scripted content.
     (let [m1 (await-spin r #(d/ask % :s {:content "a"}))
@@ -423,7 +423,7 @@
 
 (deftest ask-roundtrip
   (let [r (room :t)]
-    (binding [v2/*world* (:ctx r)]
+    (binding [spindel/*world* (:ctx r)]
       (d/join r (d/echo :bot)))
     (let [reply (await-spin r #(d/ask % :bot {:content "ping"}))]
       (is (= "echo: ping" (:content reply)))
@@ -431,7 +431,7 @@
 
 (deftest ask-does-not-leak-stub
   (let [r (room :t)]
-    (binding [v2/*world* (:ctx r)]
+    (binding [spindel/*world* (:ctx r)]
       (d/join r (d/echo :bot)))
     (await-spin r #(d/ask % :bot {:content "ping"}))
     ;; the stub goes in the ask's finally, before its value is delivered
@@ -440,7 +440,7 @@
 
 (deftest fan-out-collects-all-replies
   (let [r (room :t)]
-    (binding [v2/*world* (:ctx r)]
+    (binding [spindel/*world* (:ctx r)]
       (d/join r (d/echo :a))
       (d/join r (d/echo :b))
       (d/join r (d/echo :c)))
@@ -451,7 +451,7 @@
 
 (deftest race-returns-fastest
   (let [r (room :t)]
-    (binding [v2/*world* (:ctx r)]
+    (binding [spindel/*world* (:ctx r)]
       (d/join r (with-latency (d/echo :fast)    {:base-ms 30}))
       (d/join r (with-latency (d/echo :slow)    {:base-ms 200}))
       (d/join r (with-latency (d/echo :slowest) {:base-ms 400})))
@@ -460,7 +460,7 @@
 
 (deftest quorum-returns-first-n
   (let [r (room :t)]
-    (binding [v2/*world* (:ctx r)]
+    (binding [spindel/*world* (:ctx r)]
       (d/join r (with-latency (d/echo :fast)    {:base-ms 30}))
       (d/join r (with-latency (d/echo :medium)  {:base-ms 100}))
       (d/join r (with-latency (d/echo :slowest) {:base-ms 500})))
@@ -471,7 +471,7 @@
 
 (deftest pipeline-threads-content
   (let [r (room :t)]
-    (binding [v2/*world* (:ctx r)]
+    (binding [spindel/*world* (:ctx r)]
       (d/join r (d/echo :a))
       (d/join r (d/echo :b))
       (d/join r (d/echo :c)))
@@ -481,14 +481,14 @@
 
 (deftest flaky-injects-errors
   (let [r (room :t)]
-    (binding [v2/*world* (:ctx r)]
+    (binding [spindel/*world* (:ctx r)]
       (d/join r (flaky (d/echo :bot) {:error-rate 0.5})))
     (let [n 30
           replies (await-spin r
                               (fn [room]
                                 (let [asks (mapv #(d/ask room :bot {:content (str "m-" %)})
                                                  (range n))]
-                                  (v2/spin (v2/await-all asks)))))]
+                                  (spindel/spin (spindel/await-all asks)))))]
       (is (= n (count replies)))
       (let [errs (count (filter error? replies))]
         ;; Binomial(30, 0.5) — ~15 ± 5, allow wide band for CI stability
@@ -501,7 +501,7 @@
 (deftest fork-isolation
   (testing "fork-room produces an independent room; parent unaffected"
     (let [parent (room :parent)]
-      (binding [v2/*world* (:ctx parent)]
+      (binding [spindel/*world* (:ctx parent)]
         (d/join parent (d/scripted :s ["one" "two" "three"])))
       (let [fork (d/fork-room parent)]
         ;; Ask the fork's :s; consumes the fork's first reply.
@@ -514,7 +514,7 @@
 
 (deftest merge-room-flows-new-entries
   (let [parent (room :parent)]
-    (binding [v2/*world* (:ctx parent)]
+    (binding [spindel/*world* (:ctx parent)]
       (d/join parent (d/scripted :s ["hi"])))
     (let [fork (d/fork-room parent)
           _    (await-spin fork #(d/ask % :s {:content "go"}))
@@ -542,7 +542,7 @@
 
 (deftest iterative-refinement-converges
   (let [r (room :t)]
-    (binding [v2/*world* (:ctx r)]
+    (binding [spindel/*world* (:ctx r)]
       (d/join r (d/scripted :coder    ["draft-1" "draft-2" "draft-3"]))
       (d/join r (d/scripted :reviewer ["needs work" "needs more" "lgtm"])))
     (let [result (await-spin r
@@ -557,7 +557,7 @@
 
 (deftest debate-rounds-history
   (let [r (room :t)]
-    (binding [v2/*world* (:ctx r)]
+    (binding [spindel/*world* (:ctx r)]
       (d/join r (d/scripted :pro ["in-favor-R1"  "in-favor-R2"]))
       (d/join r (d/scripted :con ["against-R1"   "against-R2"]))
       (d/join r (d/scripted :n   ["unclear-R1"   "unclear-R2"])))
@@ -572,7 +572,7 @@
 
 (deftest moderate-pick-fn-drives-turn-taking
   (let [r (room :t)]
-    (binding [v2/*world* (:ctx r)]
+    (binding [spindel/*world* (:ctx r)]
       (d/join r (d/scripted :a ["A1" "A2"]))
       (d/join r (d/scripted :b ["B1" "B2"]))
       (d/join r (d/scripted :c ["C1" "C2"])))
@@ -590,7 +590,7 @@
 
 (deftest align-on-converges-when-all-accept
   (let [r (room :t)]
-    (binding [v2/*world* (:ctx r)]
+    (binding [spindel/*world* (:ctx r)]
       (d/join r (d/scripted :mediator ["v2" "v3" "v4-final"]))
       (d/join r (d/scripted :p1 ["needs work" "better" "agree"]))
       (d/join r (d/scripted :p2 ["unclear"    "better" "agree"])))
@@ -611,7 +611,7 @@
 (deftest simulate-reply-leaves-parent-untouched
   (testing "Three ToM probes don't consume parent's scripted state"
     (let [r (room :t)]
-      (binding [v2/*world* (:ctx r)]
+      (binding [spindel/*world* (:ctx r)]
         (d/join r (d/scripted :alice ["first" "second" "third"])))
       ;; Simulate three times — each fork sees alice's :first reply.
       (dotimes [_ 3]
@@ -629,7 +629,7 @@
 
 (deftest imagine-conversation-captures-fork-log
   (let [r (room :t)]
-    (binding [v2/*world* (:ctx r)]
+    (binding [spindel/*world* (:ctx r)]
       (d/join r (d/scripted :alice ["A1" "A2"])))
     (let [{:keys [outcome imagined-log]}
           (await-spin r
@@ -646,7 +646,7 @@
 
 (deftest pipeline-singleton-is-ask
   (let [r (room :t)]
-    (binding [v2/*world* (:ctx r)]
+    (binding [spindel/*world* (:ctx r)]
       (d/join r (d/echo :bot)))
     (let [via-pipeline (await-spin r #(d/pipeline % [:bot] {:content "hi"}))
           via-ask      (await-spin r #(d/ask      % :bot   {:content "hi"}))]
@@ -654,7 +654,7 @@
 
 (deftest fan-out-singleton-wraps-ask
   (let [r (room :t)]
-    (binding [v2/*world* (:ctx r)]
+    (binding [spindel/*world* (:ctx r)]
       (d/join r (d/echo :bot)))
     (let [via-fanout (await-spin r #(d/fan-out % [:bot] {:content "hi"}))
           via-ask    (await-spin r #(d/ask     % :bot   {:content "hi"}))]

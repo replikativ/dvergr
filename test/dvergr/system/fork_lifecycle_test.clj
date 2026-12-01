@@ -26,7 +26,7 @@
             [dvergr.test-support :as test-support]
             [kontor.governance :as kontor-governance]
             [kontor.resource :as kontor]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [yggdrasil.protocols :as yp])
   (:import [java.lang.ref WeakReference]))
 
@@ -83,7 +83,7 @@
         (testing "one transfer from the parent's wallet into the fork's"
           (is (= 3M (wallet-usd room fork)))
           (is (= 7M (room-usd room)))
-          (is (= (v2/world-id (:ctx fork)) (:world-id (forks/owned-wallet (:ctx fork))))
+          (is (= (spindel/world-id (:ctx fork)) (:world-id (forks/owned-wallet (:ctx fork))))
               "the wallet names the fork's world (B1)")
           (is (nil? (forks/owned-wallet (:ctx room)))))
         (testing "the durable row names the wallet"
@@ -186,7 +186,7 @@
   (let [{:keys [room] :as ledger} (ledger-room 10)
         kb (systems/system (:ctx room) "room-kb-ledger")
         fork-id (random-uuid)
-        scratch (v2/fork! (:ctx room))
+        scratch (spindel/fork! (:ctx room))
         reports (atom [])]
     (try
       (yp/branch! kb :overlay-crashed)
@@ -215,7 +215,7 @@
         (is (= :cleaned (:status (sdb/fork-row fork-id))))
         (is (not-any? #(= fork-id (:fork/id %)) (sdb/open-fork-rows)) "no resume, nothing left for the next boot"))
       (finally
-        (v2/release-world! scratch)
+        (spindel/release-world! scratch)
         (close-ledger! ledger)))))
 
 (deftest boot-cleanup-keeps-a-store-whose-grant-the-merge-committed
@@ -277,7 +277,7 @@
         fork (d/fork-room parent {:isolation :ctx})
         ticks (atom 0)
         start-ticker! (fn [room]
-                        (d/spawn-in! room #(v2/task (loop [] (swap! ticks inc) (v2/sleep 5) (recur)))))
+                        (d/spawn-in! room #(spindel/task (loop [] (swap! ticks inc) (spindel/sleep 5) (recur)))))
         signal (msgs/messages-signal fork)]
     (try
       (start-ticker! fork)
@@ -324,7 +324,7 @@
       (is (= #{:discarded} (into #{} (map (comp :status row)) forks)) "every fork row is terminal")
       (sealed! room live)
       (is (= 5M (room-usd room)) "the wallets returned")
-      (is (= [true true true true] (mapv #(v2/await-complete % 10000 false) lineage))
+      (is (= [true true true true] (mapv #(spindel/await-complete % 10000 false) lineage))
           "each world of the lineage completes")
       (mapv #(WeakReference. %) lineage)
       (finally (kontor-governance/ungovern! (:conn ledger))))))
@@ -347,7 +347,7 @@
   (let [{:keys [room] :as ledger} (ledger-room 10)
         [p c t] (repeatedly 3 random-uuid)
         worlds (atom [])
-        world! #(let [w (v2/fork! (:ctx room))] (swap! worlds conj w) w)]
+        world! #(let [w (spindel/fork! (:ctx room))] (swap! worlds conj w) w)]
     (try
       (let [pw (world!) cw (world!) tw (world!)]
         (doseq [[id status] [[p :open] [c :open] [t :open]]]
@@ -367,5 +367,5 @@
         (is (= :discarded (:status (sdb/fork-row t))) "the terminal row stays as it was")
         (is (some? (lifecycle/wallet-seal room (forks/wallet-id t)))))
       (finally
-        (doseq [w @worlds] (v2/release-world! w))
+        (doseq [w @worlds] (spindel/release-world! w))
         (close-ledger! ledger)))))

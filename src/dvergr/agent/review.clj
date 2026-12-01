@@ -48,7 +48,7 @@
             [dvergr.system.db :as sdb]
             [dvergr.system.rooms :as rooms]
             [hasch.core :as hasch]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [dvergr.substrate.systems :as systems]
             [yggdrasil.protocols :as yp]
             [dvergr.agent.workflow :as workflow]
@@ -287,12 +287,12 @@
       (fn [input]
         (when-not (= world (:review/world input))
           (throw (ex-info "Reviewer is pinned to another world" {:world world})))
-        (binding [v2/*world* (:ctx room)]
+        (binding [spindel/*world* (:ctx room)]
           (let [diff (call :room/diff {:room world})
                 rev (call :room/review {:room world})
                 prefixes (mapcat second (filter #(and (vector? %) (= :diff/only-paths (first %)))
                                                 (:review/checks spec)))
-                contents (binding [v2/*world* (:ctx fork)]
+                contents (binding [spindel/*world* (:ctx fork)]
                            (into {} (for [path (get-in input [:review/diff :files])]
                                       (do
                                         (when (and (seq prefixes) (not (under? path prefixes)))
@@ -382,7 +382,7 @@
    Returns the stored Review."
   [room world spec & {:keys [run-id reviewer invoke now id]}]
   ;; the room's context: its registry, its forks (never a caller's)
-  (binding [v2/*world* (:ctx room)]
+  (binding [spindel/*world* (:ctx room)]
     (let [spec (merge default-spec spec)
           _ (when (and (:review/reviewer spec) (not reviewer))
               (throw (ex-info "The spec names a reviewer, but none was given" {:type ::no-reviewer})))

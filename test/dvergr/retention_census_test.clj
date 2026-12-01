@@ -35,7 +35,7 @@
             [dvergr.room.store.memory :as memory]
             [dvergr.rooms.facts :as facts]
             [dvergr.runtime.ctx :as rctx]
-            [org.replikativ.spindel.v2.core :as v2])
+            [org.replikativ.spindel.core :as spindel])
   (:import [java.lang.ref WeakReference]))
 
 (def ^:private wait-ms 30000)
@@ -94,9 +94,9 @@
 (defn- attempt!
   "One finished attempt in `room`: its Attempt row."
   [room {:keys [protocol evaluator env team]}]
-  (let [t (binding [v2/*world* (:ctx room)]
+  (let [t (binding [spindel/*world* (:ctx room)]
             (evaluation/evaluate room team :candidate env evaluator {:protocol protocol}))
-        v (v2/value t wait-ms ::timeout)]
+        v (spindel/value t wait-ms ::timeout)]
     (when (= ::timeout v)
       (throw (ex-info "An attempt did not finish" {:room (:id room)})))
     v))
@@ -194,7 +194,7 @@
             (is (some? (:search/selected
                         (search/search! room {:task "tidy" :attempts 3 :models ["m"]
                                               :weigh (fn [_] (let [w (first @weights)] (swap! weights subvec 1) w))}))))))
-        (let [job (jobs/start! room {:kind :workflow} (fn [_] (v2/task :done)))]
+        (let [job (jobs/start! room {:kind :workflow} (fn [_] (spindel/task :done)))]
           (is (= :completed (:status (jobs/status (:id job) 20000))))))
       (testing "while the room lives, only its ledger entry stays"
         (is (= {"resource/ledger-rooms" [(get before "resource/ledger-rooms")

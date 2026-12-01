@@ -12,7 +12,7 @@
             [dvergr.resource :as resource]
             [dvergr.room.registry :as rreg]
             [dvergr.room.store.memory :as memory]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [dvergr.runtime.ctx :as rctx]))
 
 (defn- echo-candidates [_]
@@ -25,7 +25,7 @@
   `(let [~room (d/make-room {:id (keyword (str "settlement-" (random-uuid)))
                              :ctx (rctx/world) :store (memory/make)})]
      (try
-       (binding [v2/*world* (:ctx ~room)] (rreg/register! ~room))
+       (binding [spindel/*world* (:ctx ~room)] (rreg/register! ~room))
        (with-redefs [workflow/candidates echo-candidates] ~@body)
        (finally
          ;; :propose keeps review worlds alive. The fixture owns the whole
@@ -41,7 +41,7 @@
    :review {:review/checks [] :review/on-pass :propose}})
 
 (defn- results [started]
-  (v2/value (:task started)))
+  (spindel/value (:task started)))
 
 (deftest hostile-policy-cannot-grant-merge-or-remove-host-checks
   (with-room [room]
@@ -59,7 +59,7 @@
       (is (= :propose (:review/on-pass policy)))
       (is (= [:fork/review-tier [:diff/only-paths []]] (:review/checks policy)))
       (is (= 2 (count (:review/downgrades policy))))
-      (is (some? (binding [v2/*world* (:ctx room)] (rreg/lookup (:world row)))))
+      (is (some? (binding [spindel/*world* (:ctx room)] (rreg/lookup (:world row)))))
       (is (= 1 (count (filter #(= :review/escalated (get-in % [:metadata :kind])) (d/messages room))))))))
 
 (deftest reviewer-uses-caller-model-admission-and-budget
@@ -131,7 +131,7 @@
     (let [entered (promise) release (promise) started (promise)
           merge-calls (atom 0)
           invoke ops/invoke
-          job (binding [v2/*world* (:ctx room)]
+          job (binding [spindel/*world* (:ctx room)]
                 (jobs/start! room {:kind :workflow}
                              (fn [id]
                                (let [s (workflow/start room
@@ -148,7 +148,7 @@
                                  (when (= :room/merge (nth args 2)) (swap! merge-calls inc))
                                  (apply invoke args))]
         (is (= true (deref entered 5000 :timeout)))
-        (let [cancelled (binding [v2/*world* (:ctx room)] (jobs/cancel! (:id job)))]
+        (let [cancelled (binding [spindel/*world* (:ctx room)] (jobs/cancel! (:id job)))]
           (deliver release true)
           (is (= :cancelled (:status cancelled)) (pr-str cancelled))))
       (is (zero? @merge-calls))
@@ -202,7 +202,7 @@
   (let [room (d/make-room {:id (keyword (str "settlement-drain-" (random-uuid))) :ctx (rctx/world) :store (memory/make)})
         entered (promise) release (promise)]
     (try
-      (binding [v2/*world* (:ctx room)] (rreg/register! room))
+      (binding [spindel/*world* (:ctx room)] (rreg/register! room))
       (with-redefs [workflow/candidates echo-candidates]
         (let [work (future
                      (try

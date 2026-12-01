@@ -14,7 +14,7 @@
             [dvergr.substrate.systems :as systems]
             [dvergr.system.db :as sdb]
             [dvergr.system.rooms :as rooms]
-            [org.replikativ.spindel.v2.yggdrasil :as vygg]))
+            [org.replikativ.spindel.yggdrasil :as ygg]))
 
 (defn- database []
   (let [cfg {:store {:backend :memory :id (random-uuid)}
@@ -71,7 +71,7 @@
           (try
             (register! fork runtime-id conn)
             (is (not (in-parent? parent runtime-id)))
-            (is (not (contains? (vygg/diff (discourse/fork-handle fork)) runtime-id))
+            (is (not (contains? (ygg/diff (discourse/fork-handle fork)) runtime-id))
                 "Shared deltas omit the system a merge would introduce")
             (revoke! room-id system-id operation)
             (is (false? ((rooms/system-write-check room-id false) runtime-id))
@@ -108,7 +108,7 @@
           (try
             (dh/transact (:conn (systems/system (:ctx fork) runtime-id)) [{:db/id 100 :datum/text "changed"}])
             (sdb/detach! room-id system-id)
-            (with-redefs [vygg/diff (constantly diff)]
+            (with-redefs [ygg/diff (constantly diff)]
               (is (thrown? clojure.lang.ExceptionInfo (discourse/merge-room parent fork))))
             (is (= "base" (dh/q '[:find ?text . :where [_ :datum/text ?text]] @conn)))
             (is (= :open (discourse/fork-status fork)))

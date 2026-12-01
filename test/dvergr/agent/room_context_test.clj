@@ -17,7 +17,7 @@
             [datahike.api :as dh]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.sandbox.interpreters :as interpreters]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 ;; every room a test registers (`make-room` registers) is closed by it: a
 ;; registered room outlives the test otherwise, with its store, and a later
@@ -33,7 +33,7 @@
   (or (dh/q '[:find (count ?e) . :where [?e :ledger/id _]] @conn) 0))
 
 (defn- roles+contents [chat-ctx]
-  (binding [v2/*world* (:spindel-ctx chat-ctx)]
+  (binding [spindel/*world* (:spindel-ctx chat-ctx)]
     (mapv (juxt :message/role :message/content) (cctx/get-messages chat-ctx))))
 
 (defn- non-system-contents [chat-ctx]
@@ -43,7 +43,7 @@
 
 (deftest ensure-ctx-caches-and-seeds-from-store
   (let [c (rctx/world)]
-    (binding [v2/*world* c]
+    (binding [spindel/*world* c]
       (let [room (d/make-room {:id :rc-seed :ctx c :store (mem/make)})]
         (d/post! room (d/message :alice :var "earlier message" nil {:role :user}))
         (Thread/sleep 150)
@@ -90,7 +90,7 @@
           (deliver release-constructor true)
           (rc/drop-ctx! :rc-concurrent-first :var)
           (d/close-room! room)
-          (v2/release-world! c))))))
+          (spindel/release-world! c))))))
 
 (deftest failed-hydration-is-unpublished-and-retryable
   (let [c (rctx/world)
@@ -169,7 +169,7 @@
                                {:execution-ctx c :title "failing"})))
         (is (empty? (interpreters/in-world c))))
       (finally
-        (v2/release-world! c)))))
+        (spindel/release-world! c)))))
 
 (deftest unregister-fences-context-creation-and-stale-access
   (let [c (rctx/world)
@@ -188,12 +188,12 @@
           (is (true? (deref constructor-entered 3000 ::timeout)))
           (let [unregister-result
                 (future
-                  (binding [v2/*world* c]
+                  (binding [spindel/*world* c]
                     (registry/unregister! (:id room))))]
             (deliver release-constructor true)
             (is (not= ::timeout (deref ensure-result 10000 ::timeout)))
             (is (nil? (deref unregister-result 10000 ::timeout)))
-            (is (nil? (binding [v2/*world* c]
+            (is (nil? (binding [spindel/*world* c]
                         (registry/lookup (:id room)))))
             (is (nil? (rc/lookup (:id room) :var)))
             (is (empty? (interpreters/in-world c)))
@@ -203,7 +203,7 @@
                                                   {:budget-dollars 1.0}))))))
       (finally
         (deliver release-constructor true)
-        (v2/release-world! c)))))
+        (spindel/release-world! c)))))
 
 (deftest resource-cleanup-failure-retains-component-for-retry
   (let [c (rctx/world)
@@ -220,11 +220,11 @@
       (is (empty? (interpreters/in-world c)))
       (finally
         (cctx/release-sci-in! working c)
-        (v2/release-world! c)))))
+        (spindel/release-world! c)))))
 
 (deftest room-observation-does-not-bypass-attention
   (let [c (rctx/world)]
-    (binding [v2/*world* c]
+    (binding [spindel/*world* c]
       (let [room (d/make-room {:id :rc-no-eager-fold :ctx c :store (mem/make)})
             cc   (rc/ensure-ctx! room :var {:budget-dollars 1.0})]
         (try
@@ -241,7 +241,7 @@
 
 (deftest append-inbound-dedups-by-id
   (let [c (rctx/world)]
-    (binding [v2/*world* c]
+    (binding [spindel/*world* c]
       (let [room (d/make-room {:id :rc-dedup :ctx c :store (mem/make)})
             cc   (rc/ensure-ctx! room :var {:budget-dollars 1.0})
             id   (random-uuid)]
@@ -272,7 +272,7 @@
               ;; managed fork's birth does (`ctx-fork-room!`), here for a
               ;; world the test forked itself
               _ (let [t (rctx/world-token child-ctx)]
-                  (v2/host-call! parent-ctx #(interpreters/fork-batch! parent-ctx (rc/fork-plan parent :copy) t))
+                  (spindel/host-call! parent-ctx #(interpreters/fork-batch! parent-ctx (rc/fork-plan parent :copy) t))
                   (interpreters/attach-batch! t child-ctx))
               child (d/make-room {:id :rc-db-child
                                   :ctx child-ctx
@@ -299,14 +299,14 @@
         (dh/release child-conn)
         (dh/release parent-conn)
         (when-let [child-ctx @child-ctx*]
-          (v2/release-world! child-ctx))
-        (v2/release-world! parent-ctx)))))
+          (spindel/release-world! child-ctx))
+        (spindel/release-world! parent-ctx)))))
 
 (deftest durable-attention-rebuilds-provider-projection
   (testing "Run triggers and :include decisions enter provider input while
             durable :remember facts remain outside it"
     (let [c (rctx/world)]
-      (binding [v2/*world* c]
+      (binding [spindel/*world* c]
         (let [room (d/make-room {:id :rc-cons :ctx c :store (mem/make)})
               trigger (d/message :alice :var "trigger" nil {:role :user})
               remembered (d/message :bob :var "remember only" nil {:role :user})]
@@ -340,7 +340,7 @@
 (deftest legacy-runs-materialize-a-provider-baseline
   (testing "pre-attention rooms keep non-trigger history even when Runs exist"
     (let [c (rctx/world)]
-      (binding [v2/*world* c]
+      (binding [spindel/*world* c]
         (let [room (d/make-room {:id :rc-legacy-cutover :ctx c :store (mem/make)})
               trigger (d/message :alice :var "old trigger" nil {:role :user})
               context (d/message :bob :var "old supporting context" nil {:role :user})
@@ -386,7 +386,7 @@
 (deftest baseline-marker-lookup-is-not-history-bounded
   (testing "an aged migration marker cannot retroactively admit ignored speech"
     (let [c (rctx/world)]
-      (binding [v2/*world* c]
+      (binding [spindel/*world* c]
         (let [room-id :rc-aged-baseline-marker
               room (d/make-room {:id room-id :ctx c :store (mem/make)})
               original (d/message :alice :var "legacy baseline" nil {:role :user})

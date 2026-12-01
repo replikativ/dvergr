@@ -9,7 +9,7 @@
             [dvergr.principal :as principal]
             [dvergr.substrate.paths :as paths]
             [dvergr.system.db :as sdb]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (deftest startup-escalates-a-durably-claimed-review-once
   (let [previous (paths/home)
@@ -25,7 +25,7 @@
       (let [room-id (:id (ops/invoke @current principal/local-principal :room/create {:slug "pending-review"}))
             room (ops/resolve-room @current room-id)
             fork-id (:id (ops/invoke @current principal/local-principal :room/fork {:room room-id}))]
-        (binding [v2/*world* (:ctx room)]
+        (binding [spindel/*world* (:ctx room)]
           (is (review/claim! room run-id fork-id policy))
           (is (nil? (review/decision room run-id))))
         (daemon/stop! @current)
@@ -33,12 +33,12 @@
         (sdb/reset-conn!)
         (reset! current (daemon/start! {:agents {}}))
         (let [room (ops/resolve-room @current room-id)
-              rv (binding [v2/*world* (:ctx room)] (review/decision room run-id))]
+              rv (binding [spindel/*world* (:ctx room)] (review/decision room run-id))]
           (is (= :escalated (:review/decision rv)))
           (is (= policy (:review/effective-policy rv)))
           (is (re-find #"restart" (str (:review/reasons rv))))
           (is (= 1 (count (filter #(= :review/escalated (get-in % [:metadata :kind])) (d/messages room)))))
-          (binding [v2/*world* (:ctx room)]
+          (binding [spindel/*world* (:ctx room)]
             (review/recover-interrupted! room)
             (is (= rv (review/decision room run-id)))
             (is (false? (review/claim! room run-id fork-id policy))))))
@@ -69,7 +69,7 @@
                                               :principal principal/local-principal :daemon @current
                                               :workflow/writes {:repo ["wiki/"]}
                                               :review {:review/on-pass :propose}})
-                rs (v2/value (:task started))]
+                rs (spindel/value (:task started))]
             (reset! run-ids (mapv :run/id rs))
             ;; Simulate process death after the first claim: durable writes
             ;; stop working, including failure handlers. No reviewer can run.

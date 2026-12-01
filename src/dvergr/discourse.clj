@@ -31,9 +31,9 @@
    inference primitive is needed."
   (:require [clojure.set :as set]
             [clojure.string :as str]
-            [org.replikativ.spindel.v2.core :as v2]
-            [org.replikativ.spindel.v2.combinators :as vc]
-            [org.replikativ.spindel.v2.yggdrasil :as vygg]
+            [org.replikativ.spindel.core :as spindel]
+            [org.replikativ.spindel.combinators :as comb]
+            [org.replikativ.spindel.yggdrasil :as ygg]
             [dvergr.runtime.bus :as bus]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.sandbox.interpreters :as interpreters]
@@ -68,7 +68,7 @@
 
 (defrecord Participant
   ;; on-message :: (fn [participant envelope] -> v2 handle of ReplySpec | nil)
-  ;;   a computation (`v2/spin`) or task (`v2/task`), awaited by the
+  ;;   a computation (`spindel/spin`) or task (`spindel/task`), awaited by the
   ;;   participant's task. envelope is a Message from the participant's inbox.
   ;;   Periodic / scheduled work is delivered the same way — as a Message
   ;;   posted by `dvergr.scheduler` (the engine has no special wake/driver
@@ -113,7 +113,7 @@
   ;; meta          : atom of arbitrary metadata (:telegram-chat-id,
   ;;                 :type :internal | :telegram-mirror, etc.)
   ;; fork-handle   : nil, or the `:ctx` fork's settlement record: the layer's
-  ;;                 `Fork` (`org.replikativ.spindel.v2.yggdrasil`), whose
+  ;;                 `Fork` (`org.replikativ.spindel.yggdrasil`), whose
   ;;                 world is `ctx`. Durable identity is exposed through
   ;;                 `fork-descriptor`; the live settlement capability is
   ;;                 deliberately never persisted.
@@ -263,7 +263,7 @@
    the Room's lock first waits for the admitted posts (`with-room-lock`), so
    it still sees no post in flight."
   [room msg]
-  (when (v2/active-run)
+  (when (spindel/active-run)
     (throw (ex-info "post! blocks: inside a body use dvergr.discourse/post"
                     {:type ::post-in-body :room (:id room)})))
   (let [[msg' done] (locking (:meta room)
@@ -275,7 +275,7 @@
 (defmacro post
   "`post!` from a v2 body (a task or computation): the post blocks (the Room's
    lock, the store write, group commit), so it runs off the world through
-   `v2/blocking`. Must be lexical inside the body. Returns the posted
+   `spindel/blocking`. Must be lexical inside the body. Returns the posted
    message."
   [room msg]
   `(host/blocking (post! ~room ~msg)))
@@ -303,7 +303,7 @@
    and the append. Admitted together under the Room's lock, so they share a
    group commit. Returns the posted messages."
   [room msgs]
-  (when (v2/active-run)
+  (when (spindel/active-run)
     (throw (ex-info "post-batch! blocks: inside a body use dvergr.discourse/post"
                     {:type ::post-in-body :room (:id room)})))
   (let [routed (locking (:meta room)
@@ -335,7 +335,7 @@
   (some-> (:runtime room) deref))
 
 (defn spawn-in!
-  "Run `f` — a function that creates a task (`v2/task`) and returns its
+  "Run `f` — a function that creates a task (`spindel/task`) and returns its
    handle — in `room`'s runtime (`dvergr.runtime.room-scope`): everything a
    room runs is started through here, a fork-local child of the room's
    runtime owner, so a fork of the room's world never runs it (F9) and
@@ -350,7 +350,7 @@
    world: every fork of that world (a Run world, a `:ctx` fork) would
    inherit it and run it again (F9)."
   [room f]
-  (if (v2/active-run) (f) (spawn-in! room f)))
+  (if (spindel/active-run) (f) (spawn-in! room f)))
 
 (defn- bus-with-peer-relay
   "Build a bus that mirrors every message to the daemon-wide peer-bus
@@ -461,8 +461,8 @@
       (catch Throwable error
         (try
           (when-let [task (:task @owner)]
-            (v2/cancel-task! task)
-            (v2/await-joined task))
+            (spindel/cancel-task! task)
+            (spindel/await-joined task))
           (locking world-owners (.remove world-owners ctx))
           (catch Throwable cleanup-error (.addSuppressed error cleanup-error)))
         (throw error)))))
@@ -479,13 +479,13 @@
 
    :id          — keyword identifier (unique per room)
    :on-message  — (fn [p envelope] -> v2 handle of ReplySpec | nil): a
-                  `v2/spin` or `v2/task` whose value is the reply.
+                  `spindel/spin` or `spindel/task` whose value is the reply.
                   envelope is a Message; ReplySpec is {:to id :content str} or
                   nil for no reply. Scheduled work arrives as a Message too
                   (posted by `dvergr.scheduler`) — there is no special driver
                   envelope. The handler runs in the room's world, inside the
                   participant's task; a blocking call in it goes through
-                  `v2/blocking` (a post through `post`).
+                  `spindel/blocking` (a post through `post`).
    :factory     — (fn [new-ctx] -> Participant); enables fork-room cloning
    :ctx         — ignored (the participant runs in the world of the room it
                   joins). The inbox is created at `join`."
@@ -507,7 +507,7 @@
      (participant
       {:id id :ctx ctx
        :on-message (fn [_p msg]
-                     (v2/task
+                     (spindel/task
                       (when-let [next-content (first @remaining)]
                         (swap! remaining subvec 1)
                         {:to (:from msg) :content next-content})))
@@ -520,7 +520,7 @@
    (participant
     {:id id :ctx ctx
      :on-message (fn [_p msg]
-                   (v2/task
+                   (spindel/task
                     {:to (:from msg) :content (str "echo: " (:content msg))}))
      :factory (fn [new-ctx] (echo id new-ctx))})))
 
@@ -638,7 +638,7 @@
   [t]
   (loop [error t]
     (when error
-      (or (v2/cancelled? error)
+      (or (spindel/cancelled? error)
           (:spindel/released (ex-data error))
           (recur (ex-cause error))))))
 
@@ -743,7 +743,7 @@
   "Cancel task `h` (a no-op when it has ended)."
   [h]
   (when h
-    (try (v2/cancel-task! h)
+    (try (spindel/cancel-task! h)
          (catch Throwable t
            (tel/log! {:level :warn :id ::cancel-failed :data {:error (ex-message t)}}))))
   nil)
@@ -760,9 +760,9 @@
    Exceptions inside on-message are caught and logged so a single bad
    turn doesn't kill the participant."
   [p room]
-  (v2/task
+  (spindel/task
    (loop [pos (:inbox p)]
-     (when-let [[env nx] (v2/await pos)]
+     (when-let [[env nx] (spindel/await pos)]
        (let [mark (take-mark! p env)]
          (if (= ::consumed mark)
            (recur nx)
@@ -777,7 +777,7 @@
                  outcome
                  (if handler-owned?
                    (try
-                     {:reply (v2/await handler)}
+                     {:reply (spindel/await handler)}
                      (catch Throwable t
                        (tel/log! {:level (if (spin-cancellation? t) :debug :error) :id ::on-message-error
                                   :data {:participant (:id p) :error (.getMessage t)}}
@@ -791,7 +791,7 @@
              (when (= ::preparation/cleanup-failed (:type (ex-data error)))
                (let [asker (get @(:participants room) (:from env))]
                  (when (and (:failure asker) (= (:request-id asker) (:id env)) (= (:id p) (:to env)))
-                   (v2/deliver! (:failure asker) error))))
+                   (spindel/deliver! (:failure asker) error))))
              (when reply-spec
                (try (host/blocking (emit-reply! room p reply-spec parent-message))
                     (catch Throwable t
@@ -857,19 +857,19 @@
         ;; off the world (it may block: a channel egress, a store write)
         listener (spawn-in!
                   room
-                  #(v2/task
+                  #(spindel/task
                     (loop [pos (:position sub)]
-                      (when-let [[msg nx] (v2/await pos)]
+                      (when-let [[msg nx] (spindel/await pos)]
                         (host/blocking (run-listener-callback! room lifecycle f msg))
                         (recur nx)))))
-        _ (vc/spawn! listener
-                     {:on-error
-                      (fn [error]
-                        (when-not (spin-cancellation? error)
-                          (tel/log! {:level :error :id ::room-listener-error
-                                     :data {:room (:id room)
-                                            :error (ex-message error)}}
-                                    "Room listener process failed")))})
+        _ (comb/demand! listener
+                        {:on-error
+                         (fn [error]
+                           (when-not (spin-cancellation? error)
+                             (tel/log! {:level :error :id ::room-listener-error
+                                        :data {:room (:id room)
+                                               :error (ex-message error)}}
+                                       "Room listener process failed")))})
         owned (or (:dvergr/owned-listeners @(:meta room)) (atom #{}))
         entry {:subscription sub :task listener :lifecycle lifecycle :callback f}]
     (swap! owned conj entry)
@@ -1141,14 +1141,14 @@
                     ;; against the FORK, not the parent it was built for.
                     :room room)
           proc (spawn-in! room #(participant-task p' room))]
-      (vc/spawn! proc
-                 {:on-error
-                  (fn [error]
-                    (when-not (spin-cancellation? error)
-                      (tel/log! {:level :error :id ::participant-process-error
-                                 :data {:participant (:id p')
-                                        :error (ex-message error)}}
-                                "participant process failed")))})
+      (comb/demand! proc
+                    {:on-error
+                     (fn [error]
+                       (when-not (spin-cancellation? error)
+                         (tel/log! {:level :error :id ::participant-process-error
+                                    :data {:participant (:id p')
+                                           :error (ex-message error)}}
+                                   "participant process failed")))})
       (let [p'' (assoc p' :process proc)]
         (swap! (:participants room) assoc (:id p) p'')
         p''))))
@@ -1223,7 +1223,7 @@
   ([room participant-id expected-incarnation]
    (host/refuse-in-body! "leave" {:room-id (:id room) :participant participant-id})
    (when-let [proc (:process (cancel-participant! room participant-id expected-incarnation))]
-     (v2/await-joined proc))
+     (spindel/await-joined proc))
    nil))
 
 (defn- leave-all!
@@ -1353,7 +1353,7 @@
    exited, admitted Runs still live. Empty when everything is joined."
   [room admitted-runs scope-joined?]
   (let [scope-open? (cond (:scope room) (not scope-joined?)
-                          (world-owner? room) (not (v2/complete? (:ctx room)))
+                          (world-owner? room) (not (spindel/complete? (:ctx room)))
                           :else false)
         leases (preparation/open-leases room)
         live (into #{} (map :run/id) (agent-run/active-runs (:id room)))
@@ -1407,7 +1407,7 @@
         scope-joined? (cond
                         blocked? false
                         (:scope room) (room-scope/close! (:scope room) (remaining))
-                        (world-owner? room) (v2/await-complete (:ctx room) (remaining) false))]
+                        (world-owner? room) (spindel/await-complete (:ctx room) (remaining) false))]
     (when-not blocked? (preparation/join-room! room (remaining)))
     (join-room-runs! room admitted remaining)
     (not-empty (open-obligations room admitted scope-joined?))))
@@ -1446,7 +1446,7 @@
   ([room {:keys [deadline-ms] :or {deadline-ms default-close-deadline-ms}}]
    (when (and room (not (room-closed? room)))
      (preparation/assert-not-host-owner! room)
-     (when (v2/active-run)
+     (when (spindel/active-run)
        (throw (ex-info "close-room! joins: call it from the host"
                        {:type ::close-in-body :room-id (:id room)})))
      (let [removed? (true? (get-in @(:meta room) [fork-transfer-state-key :registry-removed?]))]
@@ -1608,7 +1608,7 @@
 
 (defn ask
   "Send a message to target-id and await their reply. Returns a computation
-   (`v2/spin`) of the reply Message. The asker reads a position on
+   (`spindel/spin`) of the reply Message. The asker reads a position on
    [:to asker-id] taken before the message is posted, so the reply cannot be
    missed. A native preparation cleanup failure in the target fails the ask
    with :dvergr.runtime.preparation/cleanup-failed before model execution.
@@ -1617,17 +1617,17 @@
    attached to the dispatched Message — used by agent handlers that pull
    per-session state (chat-ctx, source provenance) from the envelope."
   [room target-id msg-spec]
-  (v2/spin
+  (spindel/spin
    (let [asker-id (keyword (str "ask-" (random-uuid)))
          request (message asker-id target-id (:content msg-spec) nil (:metadata msg-spec))
-         failure (v2/deferred (v2/current-world))
+         failure (spindel/deferred (spindel/current-world))
          asker-sub (host/blocking (register-asker! room request failure))]
      ;; try/finally so the stub is reclaimed on BOTH a normal reply AND
      ;; cancellation (a race loser, a timeout): cancellation unwinds the run
      ;; suspended at the await through the finally.
      (try
        (post room request)
-       (let [result (v2/await-any [(:position asker-sub) failure])]
+       (let [result (spindel/await-any [(:position asker-sub) failure])]
          (if (instance? Throwable result) (throw result) (first result)))
        (finally
          (swap! (:participants room) dissoc asker-id))))))
@@ -1636,41 +1636,41 @@
   "Parallel ask to all targets; await all replies. Returns a computation of
    the vector of replies."
   [room targets msg-spec]
-  (v2/spin
-   (v2/await-all (mapv #(ask room % msg-spec) targets))))
+  (spindel/spin
+   (spindel/await-all (mapv #(ask room % msg-spec) targets))))
 
 (defn race
   "Send to all targets; return the first reply. The losers lose the race's
    demand, so their asks are cancelled."
   [room targets msg-spec]
-  (v2/spin
-   (v2/await-any (mapv #(ask room % msg-spec) targets))))
+  (spindel/spin
+   (spindel/await-any (mapv #(ask room % msg-spec) targets))))
 
 (defn quorum
   "Send to all targets; return the first n replies (in arrival order). The
    asks still pending then are cancelled."
   [room targets msg-spec n]
-  (v2/spin
+  (spindel/spin
    (loop [pending (into {} (map (fn [target]
-                                  [target (v2/spin [target (v2/await (ask room target msg-spec))])]))
+                                  [target (spindel/spin [target (spindel/await (ask room target msg-spec))])]))
                         targets)
           replies []]
      (if (or (>= (count replies) n) (empty? pending))
        replies
-       (let [[target reply] (v2/await-any (vec (vals pending)))]
+       (let [[target reply] (spindel/await-any (vec (vals pending)))]
          (recur (dissoc pending target) (conj replies reply)))))))
 
 (defn pipeline
   "Chain ask through targets: each reply becomes the next's content."
   [room targets msg-spec]
-  (v2/spin
+  (spindel/spin
    (loop [remaining       targets
           current-content (:content msg-spec)
           last-reply      nil]
      (if (empty? remaining)
        last-reply
-       (let [reply (v2/await (ask room (first remaining)
-                                  {:content current-content}))]
+       (let [reply (spindel/await (ask room (first remaining)
+                                       {:content current-content}))]
          (recur (rest remaining) (:content reply) reply))))))
 
 ;; ============================================================================
@@ -1684,7 +1684,7 @@
 ;; drops it. Its settlement claim is a host record in its meta.
 ;;
 ;; `:ctx` — a v2 host fork of the parent's world, owned by the parent's root
-;; scope, made by the v2 yggdrasil layer (`org.replikativ.spindel.v2.yggdrasil`):
+;; scope, made by the v2 yggdrasil layer (`org.replikativ.spindel.yggdrasil`):
 ;; the layer records each store's base at the fork and branches a store the
 ;; first time the fork resolves it. The fork room owns its world and runs a
 ;; runtime owner of its own (F9: the parent's, fork-local, is retired in the
@@ -1694,7 +1694,7 @@
 
 ;; the layer's lifecycle work (cleanup, the parent-ended discard) runs on the
 ;; host executor, off the worlds' processing threads (§2.5)
-(defonce ^:private layer-executor (do (vygg/set-executor! host/settle!) true))
+(defonce ^:private layer-executor (do (ygg/set-executor! host/settle!) true))
 
 ;; F6a: the durable fork rows, wallets and store grants of `:ctx` forks are
 ;; `dvergr.system.forks`.
@@ -1724,7 +1724,7 @@
    `:incomplete`, `:merged`, `:discarded`, `:transferred`, `:partitioned`),
    or nil for a room that is not one."
   [room]
-  (some-> (fork-handle room) vygg/status :status))
+  (some-> (fork-handle room) ygg/status :status))
 
 (defn- unsettled-fork?
   "Whether `room` is a `:ctx` fork whose settlement is not terminal."
@@ -1737,7 +1737,7 @@
    it as EDN):
 
    - `:fork/id`, `:fork/settlement-id` — the record's id (a leaf's is
-     deterministic: `org.replikativ.spindel.v2.yggdrasil/leaf-id` of its root
+     deterministic: `org.replikativ.spindel.yggdrasil/leaf-id` of its root
      and its leaf key); the same uuid twice, the second the name simmis keys
      components by
    - `:fork/root-id` — a leaf's partitioned root, else nil
@@ -1751,7 +1751,7 @@
    - `:fork/locators` — per system its base and, once materialized,
      `:branch` or Geschichte's physical `:workspace-id` (F6a)"
   [f]
-  (let [d (vygg/describe f)
+  (let [d (ygg/describe f)
         metas (systems/metas (:world f))
         scope (or (:systems d) (keys metas))]
     {:fork/id (:fork/id d)
@@ -1787,7 +1787,7 @@
    status."
   [fork]
   (if-let [f (fork-handle fork)]
-    (settlement-of fork (:status (vygg/status f)))
+    (settlement-of fork (:status (ygg/status f)))
     (let [c (get @(:meta fork) none-claim-key)]
       (when (= :settled (:status c)) (dissoc c :status)))))
 
@@ -1796,7 +1796,7 @@
    `:incomplete`, or completed), or nil."
   [fork]
   (if-let [f (fork-handle fork)]
-    (let [{:keys [status operation]} (vygg/status f)]
+    (let [{:keys [status operation]} (ygg/status f)]
       (case status
         (:settling :incomplete) (settlement-of fork operation)
         (:merged :discarded) (settlement-of fork status)
@@ -2112,7 +2112,7 @@
             (when (.compareAndSet state :pending :running)
               (deliver p (try [:ok (f)] (catch Throwable t [:error t])))))
         interrupted? (volatile! false)]
-    (try (v2/host-call! w g)
+    (try (spindel/host-call! w g)
          (catch InterruptedException _ (vreset! interrupted? true))
          (catch Throwable t
            (when (.compareAndSet state :pending :abandoned) (throw t))))
@@ -2146,12 +2146,12 @@
   nil)
 
 (defn- discard-unpublished-fork! [fork]
-  (let [{:keys [status operation cleanup hook-status] :as current} (vygg/status fork)
+  (let [{:keys [status operation cleanup hook-status] :as current} (ygg/status fork)
         result (cond
-                 (= :open status) (vygg/discard! fork {})
-                 (and (= :incomplete status) (= :discard operation)) (vygg/recover! fork)
+                 (= :open status) (ygg/discard! fork {})
+                 (and (= :incomplete status) (= :discard operation)) (ygg/recover! fork)
                  (and (= :discarded status) (or (= :failed cleanup) (= :failed hook-status)))
-                 (vygg/recover! fork)
+                 (ygg/recover! fork)
                  :else current)]
     (when-not (and (= :discarded (:status result)) (= :done (:cleanup result))
                    (not (#{:failed :pending} (:hook-status result))))
@@ -2168,7 +2168,7 @@
           :let [owner (locking world-owners (.get world-owners world))
                 f (some-> owner rreg/lookup fork-handle)]
           :when f]
-    (let [{:keys [operation status]} (vygg/status f)]
+    (let [{:keys [operation status]} (ygg/status f)]
       (when (and (= :discard operation) (#{:settling :discarded :incomplete} status))
         (throw (ex-info "Ancestor discard holds fork construction"
                         {:type ::ancestor-discard :room-id (:id room)
@@ -2302,7 +2302,7 @@
 
 (defn- ctx-fork-room! [room opts]
   (host/refuse-in-body! "fork-room" {:room-id (:id room)})
-  (when (v2/cw)
+  (when (spindel/cw)
     (throw (ex-info "A Room fork is constructed off every world's gate" {:type ::gate-held})))
   (preparation/with-fork-construction!
     room
@@ -2529,7 +2529,7 @@
 ;; Binding a room's world
 
 (defmacro with-room
-  "Evaluate `body` with the room's world bound as `v2/*world*` (D2): the
+  "Evaluate `body` with the room's world bound as `spindel/*world*` (D2): the
    entry-point binding for host code that creates tasks or positions in it.
    `room` may be a Room (its `:ctx`, its world, is used) or a world.
 
@@ -2542,7 +2542,7 @@
    world."
   [room & body]
   `(let [r# ~room]
-     (binding [v2/*world* (or (:ctx r#) r#)]
+     (binding [spindel/*world* (or (:ctx r#) r#)]
        ~@body)))
 
 (defmacro with-fork-ctx
@@ -2568,8 +2568,8 @@
    claim refusal: [settlement in-progress?], or nil."
   [fork e]
   (case (layer-type e)
-    ::vygg/settling [(or (settlement-claim fork) {:op :settling}) true]
-    ::vygg/settled [(settlement fork) false]
+    ::ygg/settling [(or (settlement-claim fork) {:op :settling}) true]
+    ::ygg/settled [(settlement fork) false]
     nil))
 
 (defn- merge-failure
@@ -2583,12 +2583,12 @@
     (already-settled-ex fork s in-progress?)
     (case (layer-type e)
       ::already-settled e
-      (::vygg/not-owner ::vygg/partitioned)
+      (::ygg/not-owner ::ygg/partitioned)
       (ex-info (str "Fork " (:id fork) " was adopted: its owner settles it")
                {:type ::adopted :fork/id (:id fork) :reason (layer-type e)} e)
-      ::vygg/refused
+      ::ygg/refused
       (let [cause (ex-cause e)]
-        (if (and cause (not (contains? #{::vygg/conflicts ::vygg/guard-refused ::vygg/precheck-refused}
+        (if (and cause (not (contains? #{::ygg/conflicts ::ygg/guard-refused ::ygg/precheck-refused}
                                        (layer-type cause))))
           cause
           (ex-info (str "Merge of fork " (:id fork) " refused: " (name (:reason (ex-data e)))
@@ -2597,7 +2597,7 @@
                    {:type ::merge-refused :fork/id (:id fork) :landed? false
                     :reason (:reason (ex-data e)) :conflicts (:conflicts (ex-data e))}
                    e)))
-      ::vygg/incomplete
+      ::ygg/incomplete
       (ex-info (str "Merge of fork " (:id fork) " is incomplete: some stores landed; recover it")
                {:type ::merge-incomplete :fork/id (:id fork) :landed? true :done (:done (ex-data e))}
                e)
@@ -2642,14 +2642,14 @@
   [fork]
   (let [f (fork-handle fork)]
     (try
-      (vygg/discard! f {:close #(close-fork-world! fork :discard default-close-deadline-ms)
-                        :deadline-ms default-close-deadline-ms
-                        :on-discard (fn [payload] (fork-discarded! fork true payload))})
+      (ygg/discard! f {:close #(close-fork-world! fork :discard default-close-deadline-ms)
+                       :deadline-ms default-close-deadline-ms
+                       :on-discard (fn [payload] (fork-discarded! fork true payload))})
       {:outcome :discarded}
       (catch clojure.lang.ExceptionInfo e
         (if-let [[s in-progress?] (held-by fork e)]
           {:outcome :lost :settlement s :in-progress? in-progress?}
-          (if (#{::vygg/not-owner ::vygg/partitioned} (layer-type e))
+          (if (#{::ygg/not-owner ::ygg/partitioned} (layer-type e))
             (throw (ex-info (str "Fork " (:id fork) " was adopted: its owner settles it")
                             {:type ::adopted :fork/id (:id fork)} e))
             (throw e)))))))
@@ -2787,7 +2787,7 @@
         origin-slug (or (:origin-slug @(:meta fork)) (:slug parent))
         entries (volatile! nil)
         run (fn []
-              (vygg/merge!
+              (ygg/merge!
                f
                {:stop #(stop-fork-runtime! fork :merge d)
                 :restart #(restart-fork-runtime! fork)
@@ -2812,11 +2812,11 @@
                          (close-fork-world! fork :merge d))
                 :on-merge #(fork-merged! parent fork % @entries)}))]
     (try
-      (let [{:keys [status hook-status]} (vygg/status f)]
+      (let [{:keys [status hook-status]} (ygg/status f)]
         (cond
           ;; the stores landed and the fork is closed; what failed after
           ;; (its hooks) is run again, once
-          (and (= :merged status) (= :failed hook-status)) (vygg/recover! f)
+          (and (= :merged status) (= :failed hook-status)) (ygg/recover! f)
           (= :merged status) (throw (already-settled-ex fork (settlement fork) false))
           workspace-lock (locking workspace-lock (run))
           :else (run)))
@@ -2935,14 +2935,14 @@
      {:result ::max-iter    :iterations n :last m}"
   [room producer-id critic-id initial-msg
    {:keys [accept? max-iter] :or {max-iter 5}}]
-  (v2/spin
+  (spindel/spin
    (loop [i 0
           current initial-msg]
      (if (>= i max-iter)
        {:result ::max-iter :iterations i :last current}
-       (let [draft  (v2/await (ask room producer-id current))
-             review (v2/await (ask room critic-id
-                                   {:content (:content draft)}))]
+       (let [draft  (spindel/await (ask room producer-id current))
+             review (spindel/await (ask room critic-id
+                                        {:content (:content draft)}))]
          (if (accept? review)
            {:result :accepted :iterations i :draft draft :review review}
            (recur (inc i)
@@ -2955,13 +2955,13 @@
    vector of round-vectors of replies."
   [room targets
    {:keys [rounds initial-content] :or {rounds 2 initial-content ""}}]
-  (v2/spin
+  (spindel/spin
    (loop [round   0
           content initial-content
           history []]
      (if (>= round rounds)
        history
-       (let [replies (v2/await (fan-out room targets {:content content}))
+       (let [replies (spindel/await (fan-out room targets {:content content}))
              next-content (str/join " | " (map :content replies))]
          (recur (inc round) next-content (conj history replies)))))))
 
@@ -2971,14 +2971,14 @@
    in history. Returns Spin yielding history."
   [room initial-msg
    {:keys [pick-fn max-rounds] :or {max-rounds 10}}]
-  (v2/spin
+  (spindel/spin
    (loop [round 0
           history [initial-msg]]
      (if (>= round max-rounds)
        history
        (if-let [next-id (pick-fn history)]
-         (let [reply (v2/await (ask room next-id
-                                    {:content (:content (peek history))}))]
+         (let [reply (spindel/await (ask room next-id
+                                         {:content (:content (peek history))}))]
            (recur (inc round) (conj history reply)))
          history)))))
 
@@ -2993,13 +2993,13 @@
      {:result ::max-rounds :draft str :rounds n}"
   [room mediator-id participants topic
    {:keys [accept? max-rounds] :or {max-rounds 5}}]
-  (v2/spin
+  (spindel/spin
    (loop [round 0
           draft topic]
      (if (>= round max-rounds)
        {:result ::max-rounds :draft draft :rounds round}
-       (let [critiques   (v2/await (fan-out room participants
-                                            {:content draft}))
+       (let [critiques   (spindel/await (fan-out room participants
+                                                 {:content draft}))
              all-accept? (every? accept? critiques)]
          (if all-accept?
            {:result :converged :draft draft :rounds round
@@ -3008,7 +3008,7 @@
                                     (map #(str "- " (name (:from %))
                                                ": " (:content %))
                                          critiques))
-                 refined  (v2/await
+                 refined  (spindel/await
                            (ask room mediator-id
                                 {:content (str "Draft: " draft
                                                "\nCritiques:\n" feedback)}))]
@@ -3023,10 +3023,10 @@
   ;; cloning) and `f`'s host waits block, so they are host work of the
   ;; computation's run (the offload effect, K4). Cancelling it (a lost race,
   ;; withdrawn demand) interrupts the work, whose `finally` discards the fork.
-  (v2/spin
+  (spindel/spin
    (host/blocking
     (let [fork (fork-room room)]
-      (try (binding [v2/*world* (:ctx fork)] (f fork))
+      (try (binding [spindel/*world* (:ctx fork)] (f fork))
            (finally
              (let [result (discard-outcome fork)]
                (when-not (= :discarded (:outcome result))
@@ -3050,7 +3050,7 @@
    (fn [fork]
      ;; A host wait on a host worker, never inside a body. Interrupting the
      ;; worker withdraws the wait, which cancels the ask.
-     (v2/value (ask fork other-id hypothetical-msg)))))
+     (spindel/value (ask fork other-id hypothetical-msg)))))
 
 (defn imagine-conversation
   "Fork, run a workflow function (Room → v2 handle) in the fork, capture the
@@ -3061,4 +3061,4 @@
   (speculative-extent
    room
    (fn [fork]
-     {:outcome (v2/value (workflow-fn fork)) :imagined-log (log fork)})))
+     {:outcome (spindel/value (workflow-fn fork)) :imagined-log (log fork)})))

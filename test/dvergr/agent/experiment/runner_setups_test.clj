@@ -8,7 +8,7 @@
             [dvergr.agent.run :as run]
             [dvergr.discourse :as discourse]
             [dvergr.room.store.memory :as memory]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [dvergr.runtime.ctx :as rctx]))
 
 (defn- setup [id prepare]
@@ -87,9 +87,9 @@
         options {:team team :experiment definition
                  :capabilities {:evaluator evaluator :world-setups {(:ref a) a (:ref b) b}}}]
     (try
-      (binding [v2/*world* (:ctx room)]
-        (let [first-run (v2/value (runner/run-in room options))
-              resumed (v2/value (runner/run-in room options))]
+      (binding [spindel/*world* (:ctx room)]
+        (let [first-run (spindel/value (runner/run-in room options))
+              resumed (spindel/value (runner/run-in room options))]
           (is (= {:a 1 :b 1} (frequencies @prepared)))
           (is (= 2 (count (:attempts first-run))))
           (is (= 2 (count (:scorecard/entries (:scorecard first-run)))))

@@ -18,7 +18,7 @@
             [clojure.string :as str]
             [dvergr.sandbox :as sandbox]
             [dvergr.tools :as tools]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [dvergr.runtime.ctx :as ctx]))
 
 (defn- run-tests-tool []
@@ -30,17 +30,17 @@
       (let [sci-ctx (sandbox/fork-for-session ec)]
         (sandbox/setup-agent-namespaces! sci-ctx ec)
         (f sci-ctx ec))
-      (finally (v2/release-world! ec)))))
+      (finally (spindel/release-world! ec)))))
 
 (defn- define! [sci-ctx ec code]
-  (binding [v2/*world* ec]
+  (binding [spindel/*world* ec]
     (let [r (sandbox/eval-code sci-ctx code)]
       (when-not (:success r)
         (throw (ex-info (str "setup eval failed: " (get-in r [:error :message])) {})))
       r)))
 
 (defn- invoke [sci-ctx ec args]
-  (binding [v2/*world* ec]
+  (binding [spindel/*world* ec]
     ((:execute (run-tests-tool)) args {:sci-ctx sci-ctx})))
 
 (deftest runs-the-sessions-own-passing-tests

@@ -15,7 +15,7 @@
             [dvergr.model.chat :as model-chat]
             [dvergr.room.store.memory :as memory]
             [dvergr.test-support :as support]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (def ^:private opportunity
   "https://yourinstance.salesforce.com/services/data/v61.0/sobjects/Opportunity/006001")
@@ -45,7 +45,7 @@
                    (sc/tasks (sc/shared!) ["simple"]))
         env (provider/environment-def task caps {:timeout-ms 60000})
         team (provider/candidate-roster [spec])]
-    (binding [v2/*world* (:ctx room)]
+    (binding [spindel/*world* (:ctx room)]
       @(evaluation/evaluate room team (:id spec) env (:evaluator caps)
                             {:world-setup (:world-setup caps) :protocol (:protocol caps)}))))
 

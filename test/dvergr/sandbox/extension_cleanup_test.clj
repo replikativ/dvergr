@@ -13,8 +13,8 @@
             [dvergr.runtime.preparation :as preparation]
             [dvergr.sandbox.extensions :as extensions]
             [dvergr.system.rooms :as rooms]
-            [org.replikativ.spindel.v2.core :as v2]
-            [org.replikativ.spindel.v2.yggdrasil :as ygg]))
+            [org.replikativ.spindel.core :as spindel]
+            [org.replikativ.spindel.yggdrasil :as ygg]))
 
 (defn- with-registry [f]
   (with-redefs-fn {#'extensions/registry (atom {})} f))
@@ -23,7 +23,7 @@
   (let [runtime (ctx/world)
         room (discourse/make-room {:id (keyword (str "cleanup-" (random-uuid)))
                                    :ctx runtime :store (memory/make)})]
-    (try (binding [v2/*world* runtime] (f runtime room))
+    (try (binding [spindel/*world* runtime] (f runtime room))
          (finally (discourse/close-room! room)))))
 
 (deftest extension-release-keeps-per-id-acks-and-original-functions
@@ -83,7 +83,7 @@
             (chat/release-sci-in! cctx runtime)
             (is (nil? (sandbox/sci-context-in runtime ref))))
           (finally
-            (v2/release-world! runtime)))))))
+            (spindel/release-world! runtime)))))))
 
 (deftest synchronous-cache-rebuild-releases-outside-the-room-monitor
   (with-registry
@@ -345,10 +345,10 @@
       (let [forks (atom 0)]
         (with-redefs [ygg/fork! (fn [& _] (swap! forks inc))]
           (is (= ::host/requires-host
-                 (v2/value (v2/task
-                            (try (discourse/fork-room room {:isolation :ctx}) nil
-                                 (catch Exception error (:type (ex-data error)))))
-                           5000 ::timeout)))
+                 (spindel/value (spindel/task
+                                 (try (discourse/fork-room room {:isolation :ctx}) nil
+                                      (catch Exception error (:type (ex-data error)))))
+                                5000 ::timeout)))
           (is (zero? @forks)))))))
 
 (deftest unpublished-cleanup-refuses-a-registered-owner-before-release
@@ -467,15 +467,15 @@
                   (is (thrown? clojure.lang.ExceptionInfo (discourse/discard ancestor)))
                   (is (= :stuck (:status (discourse/close-room! root {:deadline-ms 100})))))
                 (is (= 2 (count @calls)))
-                (is (false? (v2/complete? @child-world)))
-                (is (not (v2/complete? runtime)))
+                (is (false? (spindel/complete? @child-world)))
+                (is (not (spindel/complete? runtime)))
                 (is (some? (chat/sci-context-in parent runtime)))
                 (reset! fail? false)
                 (if discard?
                   (is (= :discarded (:outcome (discourse/discard-outcome ancestor))))
                   (is (nil? (discourse/close-room! root))))
                 (is (= 3 (count @calls)))
-                (is (v2/complete? @child-world)))
+                (is (spindel/complete? @child-world)))
               (finally (reset! fail? false)))))))))
 
 (deftest parent-close-retains-an-unpublished-child-until-cleanup-succeeds
@@ -558,5 +558,5 @@
               (is (= :discarded (:outcome (discourse/discard-outcome owner))))
               (is (realized? exited))
               (is (= :interrupted (deref construct 10000 nil)))
-              (when world (is (v2/complete? world))))
+              (when world (is (spindel/complete? world))))
             (finally (deliver resume true))))))))

@@ -16,7 +16,7 @@
             [dvergr.runtime.host :as host]
             [dvergr.runtime.preparation :as preparation]
             [dvergr.runtime.room-scope :as room-scope]
-            [org.replikativ.spindel.v2.core :as v2])
+            [org.replikativ.spindel.core :as spindel])
   (:import [java.util.concurrent CountDownLatch TimeUnit]))
 
 (defn- host-records [room-id]
@@ -43,19 +43,19 @@
         forks (mapv (fn [room]
                       (d/join room (d/echo :echo))
                       (d/join room (d/participant {:id :worker
-                                                   :on-message (fn [_ _] (v2/task (host/blocking (work!))))}))
+                                                   :on-message (fn [_ _] (spindel/task (host/blocking (work!))))}))
                       (d/on-each-message room (fn [m] (when (= "block" (:content m)) (work!))))
                       (facts/watch! room ::census (fn []))
                       ;; a timer the room runs
-                      (d/spawn-in! room #(v2/task (v2/sleep 600000)))
+                      (d/spawn-in! room #(spindel/task (spindel/sleep 600000)))
                       (let [fork (d/fork-room room {:isolation :none})]
                         (d/join fork (d/participant {:id :prober
-                                                     :on-message (fn [_ _] (v2/task (host/blocking (work!))))}))
+                                                     :on-message (fn [_ _] (spindel/task (host/blocking (work!))))}))
                         (d/post! fork (d/message :human :prober "probe" nil))
                         (let [pos (bus/tail-position (:bus room))]
                           (d/post! room (d/message :human :echo "hi" nil))
                           ;; the echo's reply (after the post itself)
-                          (is (= "echo: hi" (:content (first (v2/value (second (v2/value pos 3000 nil)) 3000 nil))))))
+                          (is (= "echo: hi" (:content (first (spindel/value (second (spindel/value pos 3000 nil)) 3000 nil))))))
                         (d/post! room (d/message :human :worker "block" nil))
                         fork))
                     rooms)]
@@ -65,7 +65,7 @@
       (is (every? nil? (mapv #(d/close-room! % {:deadline-ms 10000}) rooms))))
     (testing "nothing the rooms ran is live"
       (is (zero? @running) "every host work exited before its room's close returned")
-      (is (every? #(v2/complete? (:ctx %)) rooms)
+      (is (every? #(spindel/complete? (:ctx %)) rooms)
           "every room world is complete: no task, offload, timer or subscription left")
       (is (every? #(room-scope/joined? (:scope %)) forks) "every fork's owner joined")
       (is (every? d/room-closed? (concat rooms forks)))

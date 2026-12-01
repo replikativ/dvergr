@@ -8,7 +8,7 @@
   (:require [clojure.test :refer [deftest is testing]]
             [clojure.string :as str]
             [dvergr.runtime.ctx :as ctx]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [dvergr.discourse :as d]
             [dvergr.discourse.llm :as llm]
             [dvergr.discourse.personas :as personas]
@@ -17,8 +17,8 @@
 
 (defn- await-spin
   [room spin-fn]
-  (binding [v2/*world* (:ctx room)]
-    (v2/value (spin-fn room) 10000 ::timeout)))
+  (binding [spindel/*world* (:ctx room)]
+    (spindel/value (spin-fn room) 10000 ::timeout)))
 
 (defn- mock-turn-fn
   "A `run-turn-fn` that writes a single assistant message capturing the
@@ -56,7 +56,7 @@
 (deftest researcher-loads-prompt-and-replies
   (testing "researcher persona injects researcher.md as system prompt"
     (with-owned-rooms [r]
-      (binding [v2/*world* (:ctx r)]
+      (binding [spindel/*world* (:ctx r)]
         (d/join r (personas/researcher
                    {:run-turn-fn (mock-turn-fn "researched")})))
       (let [reply (await-spin r #(d/ask % :researcher {:content "find X"}))]
@@ -71,9 +71,9 @@
 (deftest coder-and-reviewer-have-distinct-ids
   (testing "personas get sensible default ids when not overridden"
     (with-owned-rooms [r1 r2]
-      (binding [v2/*world* (:ctx r1)]
+      (binding [spindel/*world* (:ctx r1)]
         (d/join r1 (personas/coder    {:run-turn-fn (mock-turn-fn "code")})))
-      (binding [v2/*world* (:ctx r2)]
+      (binding [spindel/*world* (:ctx r2)]
         (d/join r2 (personas/reviewer {:run-turn-fn (mock-turn-fn "review")})))
       (let [code   (await-spin r1 #(d/ask % :coder    {:content "impl"}))
             review (await-spin r2 #(d/ask % :reviewer {:content "check"}))]
@@ -85,7 +85,7 @@
 (deftest id-and-spec-overrides-honoured
   (testing "Caller can rename, swap model/provider, and pin tools"
     (with-owned-rooms [r]
-      (binding [v2/*world* (:ctx r)]
+      (binding [spindel/*world* (:ctx r)]
         (d/join r (personas/coder
                    {:id :impl
                     :model "claude-opus-4-7"
@@ -102,7 +102,7 @@
 (deftest from-prompt-loads-arbitrary-file
   (testing "from-prompt loads any agents/*.md and builds an llm-agent"
     (with-owned-rooms [r]
-      (binding [v2/*world* (:ctx r)]
+      (binding [spindel/*world* (:ctx r)]
         (d/join r (personas/from-prompt
                    "researcher.md"  ; reusing an existing file
                    {:id :custom-r

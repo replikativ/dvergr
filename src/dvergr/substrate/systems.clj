@@ -1,11 +1,11 @@
 (ns dvergr.substrate.systems
   "The yggdrasil systems (stores) a world holds, over spindel's v2 layer
-   (`org.replikativ.spindel.v2.yggdrasil`).
+   (`org.replikativ.spindel.yggdrasil`).
 
    Every function takes the world as its first argument and refuses nil:
    there is no ambient world to fall back to (port step 5b, simmis P6). A
    room's world is `(:ctx room)`; host work running in `offload` passes
-   `v2/current-world`.
+   `spindel/current-world`.
 
    Registration records plain metadata with the layer: `:type`, dvergr's
    system type (`:msgs` `:kb` `:repo` `:data` `:book` `:mail`), and
@@ -27,8 +27,8 @@
 
    Forks dvergr makes (`fork!`, a `:ctx` fork room) are layer forks; dvergr
    remembers each one's parent world (`parent-world`)."
-  (:require [org.replikativ.spindel.v2.core :as v2]
-            [org.replikativ.spindel.v2.yggdrasil :as ygg]
+  (:require [org.replikativ.spindel.core :as spindel]
+            [org.replikativ.spindel.yggdrasil :as ygg]
             [yggdrasil.adapters.geschichte :as gy]
             [yggdrasil.protocols :as yp])
   (:import [java.util Collections Map WeakHashMap]))
@@ -89,7 +89,7 @@
         (.put unregistered w (conj sids sid))
         true))))
 
-(defn- complete? [w] (v2/complete? w))
+(defn- complete? [w] (spindel/complete? w))
 
 (defn require-world!
   "`w`, or a refusal naming `op` when it is nil."
@@ -150,26 +150,26 @@
   [w]
   (require-world! w "retain-world-state!")
   (when-not (complete? w)
-    (try (.put retained-states w (v2/world-state w))
+    (try (.put retained-states w (spindel/world-state w))
          (catch clojure.lang.ExceptionInfo e
            (when-not (:spindel/released (ex-data e)) (throw e)))))
   nil)
 
 (defn get-in-world
-  "`v2/get-in-world` that also answers for a released world from the state
+  "`spindel/get-in-world` that also answers for a released world from the state
    retained at its close (nil when none was)."
   [w path]
   (require-world! w "get-in-world")
   (if-let [state (when (complete? w) (.get retained-states w))]
     (get-in state path)
-    (try (v2/get-in-world w path)
+    (try (spindel/get-in-world w path)
          (catch clojure.lang.ExceptionInfo e
            (if (:spindel/released (ex-data e))
              (some-> (.get retained-states w) (get-in path))
              (throw e))))))
 
 (defn fork!
-  "A layer fork of `parent` (`org.replikativ.spindel.v2.yggdrasil/fork!`,
+  "A layer fork of `parent` (`org.replikativ.spindel.yggdrasil/fork!`,
    same `opts`) whose parent dvergr remembers (`parent-world`). Returns the
    layer's `Fork`."
   [parent opts]

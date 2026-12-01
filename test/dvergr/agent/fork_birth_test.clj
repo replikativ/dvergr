@@ -13,8 +13,8 @@
             [dvergr.runtime.ctx :as rctx]
             [dvergr.sandbox :as sandbox]
             [dvergr.sandbox.interpreters :as interpreters]
-            [org.replikativ.spindel.v2.core :as v2]
-            [org.replikativ.spindel.v2.sci :as v2sci]
+            [org.replikativ.spindel.core :as spindel]
+            [org.replikativ.spindel.sci :as spindel-sci]
             [sci.core :as sci]))
 
 (defn- room [id]
@@ -24,7 +24,7 @@
 (defn- with-agent [id f]
   (let [r (room id)]
     (try
-      (binding [v2/*world* (:ctx r)]
+      (binding [spindel/*world* (:ctx r)]
         (d/join r (llm/llm-agent {:id :agent :spec {:provider :mock :model "mock"}
                                   :run-turn-fn (fn [_ _] :complete)})))
       (let [working (room-context/ensure-ctx! r :agent {:budget-dollars 1.0})]
@@ -32,7 +32,7 @@
       (finally (d/close-room! r)))))
 
 (defn- ev [i w code]
-  (let [x (sandbox/eval-code i (str "(require '[org.replikativ.spindel.v2.core :refer [task await sleep]]) " code)
+  (let [x (sandbox/eval-code i (str "(require '[org.replikativ.spindel.core :refer [task await sleep]]) " code)
                              :execution-context w :timeout-ms 30000)]
     (if (:success x) (:value x) [:error (get-in x [:error :message])])))
 
@@ -51,7 +51,7 @@
   (with-agent :birth-a
     (fn [r parent-i]
       (sci/intern parent-i (sci/create-ns 'user nil) 'here
-                  #(rctx/world-token (v2/current-world)))
+                  #(rctx/world-token (spindel/current-world)))
       (ev parent-i (:ctx r) "(def marks (atom #{})) (def bg (task (loop [] (sleep 1) (swap! marks conj (here)) (recur)))) :ok")
       (let [parent-token (rctx/world-token (:ctx r))
             leaks (atom 0)]
@@ -65,7 +65,7 @@
             (d/discard fork)))
         (is (= 0 @leaks) "0/20 child slices on the parent's heap")
         (is (= #{parent-token} (ev parent-i (:ctx r) "@marks")))
-        (v2/cancel-task! (ev parent-i (:ctx r) "bg"))))))
+        (spindel/cancel-task! (ev parent-i (:ctx r) "bg"))))))
 
 (deftest probe-a-prime-a-slice-in-flight-at-the-fork
   ;; the resumption of a parent task is in flight at the world fork: the
@@ -77,14 +77,14 @@
   (with-agent :birth-a-prime
     (fn [r parent-i]
       (let [w (:ctx r)
-            gate (binding [v2/*world* w] (v2/deferred))]
+            gate (binding [spindel/*world* w] (spindel/deferred))]
         (sci/intern parent-i (sci/create-ns 'user nil) 'gate gate)
-        (sci/intern parent-i (sci/create-ns 'user nil) 'here #(rctx/world-token (v2/current-world)))
+        (sci/intern parent-i (sci/create-ns 'user nil) 'here #(rctx/world-token (spindel/current-world)))
         (ev parent-i w "(def marks (atom #{})) (def bg (task (await gate) (swap! marks conj (here)))) :ok")
-        (let [engine-fork! v2/fork!
-              fork (with-redefs [v2/fork! (fn [parent & args]
-                                            (v2/host-call! parent #(do (v2/deliver! gate :go)
-                                                                       (apply engine-fork! parent args))))]
+        (let [engine-fork! spindel/fork!
+              fork (with-redefs [spindel/fork! (fn [parent & args]
+                                                 (spindel/host-call! parent #(do (spindel/deliver! gate :go)
+                                                                                 (apply engine-fork! parent args))))]
                      (d/fork-room r {:isolation :ctx}))
               t (rctx/world-token (:ctx fork))]
           (is (wait-until #(contains? (ev (child-interp fork) (:ctx fork) "@marks") t))
@@ -126,7 +126,7 @@
               (is (= before (count (entries-of key))) "the unattached batch is dropped")
               (is (not-any? #(nil? (:world %)) (vals (entries-of key))))
               (is (some? @born))
-              (is (not= ::timeout (v2/await-complete @born 5000 ::timeout)) "the fork is discarded"))))))))
+              (is (not= ::timeout (spindel/await-complete @born 5000 ::timeout)) "the fork is discarded"))))))))
 
 (deftest probe-c-a-failure-right-after-the-world-fork-discards-it
   ;; the parent's log, read under the room lock after the world fork, throws
@@ -142,7 +142,7 @@
           (is (thrown-with-msg? clojure.lang.ExceptionInfo #"injected" (d/fork-room r {:isolation :ctx}))))
         (is (= before (count (entries-of key))) "the batch is dropped")
         (is (some? @born))
-        (is (not= ::timeout (v2/await-complete @born 5000 ::timeout)) "the fork is discarded")))))
+        (is (not= ::timeout (spindel/await-complete @born 5000 ::timeout)) "the fork is discarded")))))
 
 (deftest probe-c-a-construction-failure-after-attach-releases-the-batch-with-the-child
   (with-agent :birth-c-construct
@@ -159,11 +159,11 @@
     (fn [r _]
       (let [fork (d/fork-room r {:isolation :ctx})
             t (rctx/world-token (:ctx fork))
-            raw (v2/fork! (:ctx fork))]
-        (is (= t (:token (v2/get-in-world (:ctx fork) [:dvergr/birth]))))
+            raw (spindel/fork! (:ctx fork))]
+        (is (= t (:token (spindel/get-in-world (:ctx fork) [:dvergr/birth]))))
         (is (nil? (rctx/world-token raw)) "a raw descendant has no exact token")
         (is (= t (peek (rctx/lineage-tokens raw))) "its lineage confers ancestry only")
-        (v2/release-world! raw)
+        (spindel/release-world! raw)
         (d/discard fork)))))
 
 (deftest keys-are-copied-shared-or-private
@@ -183,7 +183,7 @@
         (testing "a raw stamped fork keeps reading through"
           (let [raw (rctx/fork-world! (:ctx r))]
             (is (identical? private-i (interpreters/resolve kp raw private-i)))
-            (v2/release-world! raw)))))))
+            (spindel/release-world! raw)))))))
 
 (deftest a-run-world-is-born-a-boundary-with-no-ancestor-entries
   (with-agent :birth-run
@@ -195,10 +195,10 @@
           (is (contains? (rctx/sci-boundaries w) (rctx/world-token w)))
           (is (nil? (interpreters/resolve k w parent-i)) "the parent's heap is refused in the Run")
           (let [own (interpreters/register! (sandbox/create-interpreter) w {:policy :copy})
-                particle (v2/fork! w)]
+                particle (spindel/fork! w)]
             (is (identical? own (interpreters/resolve (interpreters/key-of own) particle own))
                 "the Run's own interpreter reads through to its particles")
-            (v2/release-world! particle))
+            (spindel/release-world! particle))
           (finally ((requiring-resolve 'dvergr.agent.world/settle!) run-world :failed)))))))
 
 (deftest interim-the-childs-heap-is-behind-its-world
@@ -210,10 +210,10 @@
       (ev parent-i (:ctx r) "(def heap-n (atom 0)) :ok")
       (let [fork (binding [d/*after-fork-copies*
                            (fn [room]
-                             (v2/swap-world! (:ctx room) assoc :window-n 1)
+                             (spindel/swap-world! (:ctx room) assoc :window-n 1)
                              (ev parent-i (:ctx room) "(reset! heap-n 1)"))]
                    (d/fork-room r {:isolation :ctx}))]
-        (is (= 1 (v2/get-in-world (:ctx fork) [:window-n])) "the world has the write")
+        (is (= 1 (spindel/get-in-world (:ctx fork) [:window-n])) "the world has the write")
         (is (= 0 (ev (child-interp fork) (:ctx fork) "@heap-n")) "the heap does not (interim)")
         (d/discard fork)))))
 
@@ -224,21 +224,21 @@
   ;; nil before the stamp)
   (with-agent :birth-run-task
     (fn [r parent-i]
-      (sci/intern parent-i (sci/create-ns 'user nil) 'here #(rctx/world-token (v2/current-world)))
+      (sci/intern parent-i (sci/create-ns 'user nil) 'here #(rctx/world-token (spindel/current-world)))
       (ev parent-i (:ctx r) "(def marks (atom #{})) (def bg (task (loop [] (sleep 1) (swap! marks conj (here)) (recur)))) :ok")
       (let [run-world ((requiring-resolve 'dvergr.agent.world/open!) r (random-uuid) :discard)
             w (:ctx (:work run-world))
             bg (ev parent-i (:ctx r) "bg")]
         (try
-          (is (= ::v2sci/no-interpreter
-                 (try (v2/value (v2/in-world w bg) 5000 ::timeout)
+          (is (= ::spindel-sci/no-interpreter
+                 (try (spindel/value (spindel/in-world w bg) 5000 ::timeout)
                       (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))
               "the Run's copy of the task fails at its first slice")
           (is (= #{(rctx/world-token (:ctx r))} (ev parent-i (:ctx r) "@marks"))
               "no Run slice ran on the parent's heap")
           (finally
             ((requiring-resolve 'dvergr.agent.world/settle!) run-world :failed)
-            (v2/cancel-task! bg)))))))
+            (spindel/cancel-task! bg)))))))
 
 (deftest a-nested-run-is-born-its-own-boundary
   (with-agent :birth-run-nested

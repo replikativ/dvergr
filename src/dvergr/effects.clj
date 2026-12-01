@@ -32,7 +32,7 @@
             [dvergr.authority :as authority]
             [malli.core :as m]
             [dvergr.substrate.systems :as systems]
-            [org.replikativ.spindel.v2.core :as v2])
+            [org.replikativ.spindel.core :as spindel])
   (:import [java.security MessageDigest]))
 
 ;; ---------------------------------------------------------------------------
@@ -630,7 +630,7 @@
   "Compose `specs` onto the handlers of world `w`: every sandbox that runs
    there, an agent's or an MCP connection's, performs under them."
   [w specs]
-  (v2/update-in-world! w world-path #(compose % specs)))
+  (spindel/update-in-world! w world-path #(compose % specs)))
 
 (defn world-handlers
   "The handler configuration of world `w` (of a closed room's world: as it
@@ -642,7 +642,7 @@
   "Name `id` as the recording of world `w`, for host code that reads what the
    world did (an evaluator's capture)."
   [w id]
-  (v2/assoc-in-world! w [:dvergr/effects :recording] id))
+  (spindel/assoc-in-world! w [:dvergr/effects :recording] id))
 
 ;; world -> receipt sink (an atom: a host object, so not world state, O2/H1).
 ;; Keyed by the exact world (worlds compare by identity): a fork has no sink
@@ -673,7 +673,7 @@
 (defn world-recording
   "The entries recorded in world `w` (`recorded`), or nil."
   [w]
-  (when-let [id (v2/get-in-world w [:dvergr/effects :recording])]
+  (when-let [id (spindel/get-in-world w [:dvergr/effects :recording])]
     (try (recorded id) (catch clojure.lang.ExceptionInfo _ nil))))
 
 (defn fetched-pages

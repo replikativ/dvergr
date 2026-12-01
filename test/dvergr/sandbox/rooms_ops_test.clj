@@ -8,7 +8,7 @@
             [dvergr.runtime.ctx :as rctx]
             [dvergr.sandbox :as sandbox]
             [dvergr.test-support :as ts]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (defn- room [id] (d/make-room {:id (keyword (str id "-" (random-uuid))) :ctx (rctx/world) :store (memory/make)}))
 
@@ -37,7 +37,7 @@
           (is (= :ok (first (ev i (str "(dvergr.room/merge! " (pr-str (:id parent)) " " (pr-str (:id view)) ")")))))))
       (testing "forks are host operations"
         (is (re-find #"host operation"
-                     (str (ev i (str "(require '[org.replikativ.spindel.v2.core :refer [task]]) "
+                     (str (ev i (str "(require '[org.replikativ.spindel.core :refer [task]]) "
                                      "@(task (dvergr.room/fork! " (pr-str (:id parent)) " {:isolation :none}))"))))))
       (finally (d/close-room! parent)))))
 

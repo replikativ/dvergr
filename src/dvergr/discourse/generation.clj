@@ -23,7 +23,7 @@
    adapter is a particular λ that fits its F-side. Swap adapters to
    change F's shape without touching the agent's G-side spin."
   (:require [dvergr.runtime.host :as host]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [taoensso.telemere :as tel]))
 
 ;; ============================================================================
@@ -36,7 +36,7 @@
    ;; Mailbox / aseq of tool-call requests + results; nil if no tool use.
             tool-calls
    ;; spindel v2 deferred (in the handle's world) — delivered with the final
-   ;; result or error map. Await it in a body, `v2/value` it on the host.
+   ;; result or error map. Await it in a body, `spindel/value` it on the host.
             done
    ;; (fn [] -> nil) — best-effort abort. May be no-op for sync adapters.
             cancel!])
@@ -57,15 +57,15 @@
 
    Use for scripted bots, mocks, fast non-blocking generation."
   [w f]
-  (let [done (v2/deferred w)]
-    (binding [v2/*world* w]
-      (v2/task
-       (v2/deliver! done
-                    (try (f)
-                         (catch Throwable t
-                           (tel/log! {:level :error :id ::sync-handle-error
-                                      :data {:err (.getMessage t)}})
-                           {::error (.getMessage t)})))))
+  (let [done (spindel/deferred w)]
+    (binding [spindel/*world* w]
+      (spindel/task
+       (spindel/deliver! done
+                         (try (f)
+                              (catch Throwable t
+                                (tel/log! {:level :error :id ::sync-handle-error
+                                           :data {:err (.getMessage t)}})
+                                {::error (.getMessage t)})))))
     (->GenerationHandle nil nil done (constantly nil))))
 
 (defn future-handle
@@ -81,25 +81,25 @@
    This is the current llm-agent shape: the blocking LLM call kept off the
    world so the participant stays reactive."
   [w f]
-  (let [done (v2/deferred w)
-        t (binding [v2/*world* w]
-            (v2/task
+  (let [done (spindel/deferred w)
+        t (binding [spindel/*world* w]
+            (spindel/task
              (try
                ;; a provider stream or subprocess registers its close with
                ;; host/on-cancel! (K4) and its stall bound with
                ;; host/watch-stream! (K5)
-               (v2/deliver! done (host/stall-bounded (f)))
+               (spindel/deliver! done (host/stall-bounded (f)))
                (catch Throwable t
-                 (when-not (v2/cancelled? t)
+                 (when-not (spindel/cancelled? t)
                    (tel/log! {:level :warn :id ::future-handle-error
                               :data {:err (.getMessage t)}})
-                   (v2/deliver! done {::error (.getMessage t)}))
+                   (spindel/deliver! done {::error (.getMessage t)}))
                  (throw t)))))]
     ;; a cancelled call (also one cancelled before it started) delivers an
     ;; error once it has joined
-    (host/after-join! t #(try (v2/deliver! done {::error "cancelled"}) (catch Throwable _ nil)))
+    (host/after-join! t #(try (spindel/deliver! done {::error "cancelled"}) (catch Throwable _ nil)))
     (->GenerationHandle nil nil done
-                        (fn [] (try (v2/cancel-task! t) (catch Throwable _ nil)) nil))))
+                        (fn [] (try (spindel/cancel-task! t) (catch Throwable _ nil)) nil))))
 
 (defn external-handle
   "F is fed in by external post! to `done-deferred`. Use when the
@@ -107,7 +107,7 @@
    a slow async LLM that emits via callback, an oracle bot in another
    process.
 
-   Caller is responsible for `(v2/deliver! done-deferred result)`.
+   Caller is responsible for `(spindel/deliver! done-deferred result)`.
    :cancel! is provided by the caller."
   [done-deferred {:keys [cancel! token-source tool-calls]
                   :or {cancel! (constantly nil)}}]
@@ -122,25 +122,25 @@
    `accumulate-fn` is (fn [acc delta] -> new-acc); `acc0` is the initial
    accumulator."
   [w token-source accumulate-fn acc0]
-  (let [done (v2/deferred w)
-        t (binding [v2/*world* w]
-            (v2/task
+  (let [done (spindel/deferred w)
+        t (binding [spindel/*world* w]
+            (spindel/task
              (try
-               (v2/deliver!
+               (spindel/deliver!
                 done
                 (loop [p token-source acc acc0]
-                  (if-let [[delta nx] (v2/await p)]
+                  (if-let [[delta nx] (spindel/await p)]
                     (recur nx (accumulate-fn acc delta))
                     acc)))
                (catch Throwable t
-                 (when-not (v2/cancelled? t)
+                 (when-not (spindel/cancelled? t)
                    (tel/log! {:level :warn :id ::streaming-handle-error
                               :data {:err (.getMessage t)}})
-                   (v2/deliver! done {::error (.getMessage t)}))
+                   (spindel/deliver! done {::error (.getMessage t)}))
                  (throw t)))))]
-    (host/after-join! t #(try (v2/deliver! done {::cancelled true}) (catch Throwable _ nil)))
+    (host/after-join! t #(try (spindel/deliver! done {::cancelled true}) (catch Throwable _ nil)))
     (->GenerationHandle token-source nil done
-                        (fn [] (try (v2/cancel-task! t) (catch Throwable _ nil)) nil))))
+                        (fn [] (try (spindel/cancel-task! t) (catch Throwable _ nil)) nil))))
 
 ;; ============================================================================
 ;; Combinators
@@ -152,12 +152,12 @@
 
    :cancel! cancels all underlying handles."
   [w & handles]
-  (let [done (v2/deferred w)]
-    (binding [v2/*world* w]
-      (v2/task
-       (let [tagged (vec (map-indexed (fn [i h] (v2/spin [i (v2/await (:done h))])) handles))
-             [winner v] (v2/await-any tagged)]
-         (v2/deliver! done v)
+  (let [done (spindel/deferred w)]
+    (binding [spindel/*world* w]
+      (spindel/task
+       (let [tagged (vec (map-indexed (fn [i h] (spindel/spin [i (spindel/await (:done h))])) handles))
+             [winner v] (spindel/await-any tagged)]
+         (spindel/deliver! done v)
          (doseq [[i loser] (map-indexed vector handles)
                  :when (not= i winner)]
            ((:cancel! loser))))))
@@ -168,13 +168,13 @@
   "Try `primary`; if its :done resolves with an error, run `recover-fn`
    to construct a second handle and use its :done."
   [w primary recover-fn]
-  (let [done (v2/deferred w)]
-    (binding [v2/*world* w]
-      (v2/task
-       (let [v (v2/await (:done primary))]
+  (let [done (spindel/deferred w)]
+    (binding [spindel/*world* w]
+      (spindel/task
+       (let [v (spindel/await (:done primary))]
          (if (error-result? v)
            (let [secondary (recover-fn v)]
-             (v2/deliver! done (v2/await (:done secondary))))
-           (v2/deliver! done v)))))
+             (spindel/deliver! done (spindel/await (:done secondary))))
+           (spindel/deliver! done v)))))
     (->GenerationHandle nil nil done
                         (fn [] ((:cancel! primary))))))

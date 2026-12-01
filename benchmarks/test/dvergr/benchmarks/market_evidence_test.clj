@@ -9,7 +9,7 @@
             [dvergr.room.store :as store]
             [dvergr.room.store.memory :as memory]
             [dvergr.runtime.ctx :as ctx]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (def fixture-answer
   {:room-boundaries {:label :supported :source :authorization
@@ -72,11 +72,11 @@
                                   {:id :fixture
                                    :program {:kind :scripted :reply reply}})]
       (try
-        (binding [v2/*world* (:ctx room)]
+        (binding [spindel/*world* (:ctx room)]
           (let [computation (evaluation/evaluate room team :fixture
                                                  (evidence/definition)
                                                  (evidence/evaluator))
-                result (v2/value computation)
+                result (spindel/value computation)
                 receipt (:attempt-receipt result)]
             (is (= :completed (:attempt/status receipt)))
             (is (= reward (:attempt/reward receipt)))

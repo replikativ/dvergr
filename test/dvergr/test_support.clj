@@ -5,7 +5,7 @@
             [dvergr.runtime.ctx :as rctx]
             [dvergr.substrate.systems :as systems]
             [geschichte.repo :as repo]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [yggdrasil.adapters.datahike :as dh-adapter]
             [yggdrasil.adapters.geschichte :as gy]))
 
@@ -23,19 +23,19 @@
 
 (defn call-with-room-world
   "Call `(f w)` with a fresh room world `w` (`dvergr.runtime.ctx/world`) bound
-   as `v2/*world*`; release it afterwards and join it: the running test fails
+   as `spindel/*world*`; release it afterwards and join it: the running test fails
    when the world does not complete (something it ran outlived the test)."
   [f]
   (let [w (rctx/world)]
-    (try (binding [v2/*world* w] (f w))
+    (try (binding [spindel/*world* w] (f w))
          (finally
-           (v2/release-world! w)
-           (t/is (true? (v2/await-complete w join-ms false))
+           (spindel/release-world! w)
+           (t/is (true? (spindel/await-complete w join-ms false))
                  "the test's room world completed after its release")))))
 
 (defmacro with-room-world
   "`(with-room-world [w] body…)`: body with a fresh room world `w`, bound as
-   `v2/*world*`, released and joined afterwards."
+   `spindel/*world*`, released and joined afterwards."
   [[sym] & body]
   `(call-with-room-world (fn [~sym] ~@body)))
 

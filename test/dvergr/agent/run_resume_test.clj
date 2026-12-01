@@ -23,7 +23,7 @@
             [dvergr.runtime.ctx :as rctx]
             [dvergr.sandbox]
             [kontor.governance :as kontor-governance]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (defn- durable-room [id]
   (let [cfg {:store {:backend :memory :id (random-uuid)} :keep-history? false :schema-flexibility :write}]
@@ -52,7 +52,7 @@
   (chat-context/add-message! chat-ctx {:role :assistant :content "The result is 2."})
   :complete)
 
-(defn- in-world [room f] (binding [v2/*world* (:ctx room)] (f)))
+(defn- in-world [room f] (binding [spindel/*world* (:ctx room)] (f)))
 
 (defn- await-handle [room h] (in-world room #(deref h 60000 ::timeout)))
 

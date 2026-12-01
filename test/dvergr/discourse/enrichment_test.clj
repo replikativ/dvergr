@@ -9,22 +9,22 @@
             [dvergr.discourse :as d]
             [dvergr.discourse.enrichment :as enr]
             [dvergr.runtime.ctx :as runtime]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 ;; ============================================================================
 ;; Helpers
 ;; ============================================================================
 
 (defn- ask [room text timeout-ms]
-  (binding [v2/*world* (:ctx room)]
-    (v2/value (d/ask room :a {:content text}) timeout-ms ::timeout)))
+  (binding [spindel/*world* (:ctx room)]
+    (spindel/value (d/ask room :a {:content text}) timeout-ms ::timeout)))
 
 (defn- recording-participant [events delivered]
   (d/participant
    {:id :a
     :on-message
     (fn [_p env]
-      (v2/task
+      (spindel/task
        (swap! events conj env)
        (when (= :driver (:from env)) (deliver delivered true))
        nil))}))
@@ -75,7 +75,7 @@
                        {:id :a
                         :on-message
                         (fn [_ msg]
-                          (v2/task
+                          (spindel/task
                            {:to (:from msg)
                             :content (case (:content msg)
                                        "skip" "[SKIP] nothing"

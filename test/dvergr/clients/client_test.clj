@@ -16,7 +16,7 @@
             [dvergr.system.db :as sdb]
             [dvergr.runtime.control :as control]
             [dvergr.runtime.ctx :as runtime]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (def ^:dynamic *conn* nil)
 
@@ -68,21 +68,21 @@
       (let [left (d/room :client-close-left (runtime/world))
             right (d/room :client-close-right (runtime/world))]
         (is (= :closed (client/close! left)))
-        (is (true? (v2/await-complete (:ctx left) 1000 false)))
+        (is (true? (spindel/await-complete (:ctx left) 1000 false)))
         (is (identical? right (registry/lookup (:id right))))
-        (is (false? (v2/await-complete (:ctx right) 0 false)))
+        (is (false? (spindel/await-complete (:ctx right) 0 false)))
         (is (= :closed (client/close! right)))
-        (is (true? (v2/await-complete (:ctx right) 1000 false)))
-        (is (false? (v2/await-complete root 0 false)))
-        (is (= :alive (binding [v2/*world* root]
-                        (v2/value (v2/task :alive) 3000 ::timeout)))))
+        (is (true? (spindel/await-complete (:ctx right) 1000 false)))
+        (is (false? (spindel/await-complete root 0 false)))
+        (is (= :alive (binding [spindel/*world* root]
+                        (spindel/value (spindel/task :alive) 3000 ::timeout)))))
       (finally (control/stop! plane)))))
 
 (deftest closing-a-standalone-client-room-releases-its-own-world
   (let [room (d/room :client-close-standalone (runtime/world))]
     (try
       (is (= :closed (client/close! room)))
-      (is (true? (v2/await-complete (:ctx room) 1000 false)))
+      (is (true? (spindel/await-complete (:ctx room) 1000 false)))
       (finally (d/close-room! room)))))
 
 ;; ============================================================================

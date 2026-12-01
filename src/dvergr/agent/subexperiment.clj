@@ -13,7 +13,7 @@
             [dvergr.jobs :as jobs]
             [dvergr.resource :as resource]
             [dvergr.resource.lifecycle :as lifecycle]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (defn start!
   "Start a preflighted child Job and return a task (a child of the caller's
@@ -56,7 +56,7 @@
          parent (:parent-run authority)
          ctx (:ctx work-room)
          world-parent (get host-options :world-parent work-room)
-         done (v2/deferred ctx)
+         done (spindel/deferred ctx)
          settled (promise)
          allocation (atom (if (seq resources) :not-started :not-requested))
          admit!
@@ -70,14 +70,14 @@
                                                       :experiment (:experiment/content-id definition)}))
                   ;; the Job's work: a task in the control room's world (J2)
                   (fn [id]
-                    (v2/task
+                    (spindel/task
                      (host/blocking
                       (when-let [admit! (:admit! host-options)] (admit! id))
                       (when (seq resources)
                         (reset! allocation :attempting)
                         (resource/allocate-run! control-room id parent resources)
                         (reset! allocation :allocated)))
-                     (v2/await
+                     (spindel/await
                       (experiment/run
                        control-room team definition (:evaluators capabilities)
                        (merge candidate-options
@@ -97,10 +97,10 @@
                        ;; acknowledgement held. Never publish before this hook.
                       (settled! status value))
                     (try
-                      (v2/deliver! done (cond-> {:status status}
-                                          (= :completed status)
-                                          (merge (select-keys value [:scorecard :incomplete :refused :stale-cells]))
-                                          (instance? Throwable value) (assoc :error (ex-message value))))
+                      (spindel/deliver! done (cond-> {:status status}
+                                               (= :completed status)
+                                               (merge (select-keys value [:scorecard :incomplete :refused :stale-cells]))
+                                               (instance? Throwable value) (assoc :error (ex-message value))))
                       (finally (deliver settled true)))))]
              {:run/id (:id job)
               ::program/on-settled! (fn [acknowledge!] (host/submit! #(do @settled (acknowledge!))))
@@ -114,4 +114,4 @@
                                   #(run/cancel-room-run! (:id control-room) id)))
      (if (:return-receipt? host-options)
        {:job id :owner-run parent :invocation (:observation-ref host-options)}
-       (d/owned-task work-room #(v2/task (assoc (v2/await done) :job id)))))))
+       (d/owned-task work-room #(spindel/task (assoc (spindel/await done) :job id)))))))

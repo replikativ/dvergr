@@ -44,7 +44,7 @@
             [dvergr.tools :as tools]
             [malli.core :as m]
             [malli.error :as me]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [taoensso.telemere :as tel]))
 
 (def ^:private world-path [::world])
@@ -53,18 +53,18 @@
 ;; Episode state
 
 (defn- world [room]
-  (v2/get-in-world (:ctx room) world-path))
+  (spindel/get-in-world (:ctx room) world-path))
 
 (defn- set-world! [room w]
-  (v2/assoc-in-world! (:ctx room) world-path w)
+  (spindel/assoc-in-world! (:ctx room) world-path w)
   w)
 
 (defn- update-cell! [ctx path f & args]
-  (get-in (apply v2/update-in-world! ctx path f args) path))
+  (get-in (apply spindel/update-in-world! ctx path f args) path))
 
 (deftype CtxAtom [ctx path]
   clojure.lang.IDeref
-  (deref [_] (v2/get-in-world ctx path))
+  (deref [_] (spindel/get-in-world ctx path))
   clojure.lang.IAtom
   (swap [_ f] (update-cell! ctx path f))
   (swap [_ f x] (update-cell! ctx path f x))
@@ -75,7 +75,7 @@
       (update-cell! ctx path (fn [cur]
                                (if (vreset! matched? (= cur old)) new cur)))
       @matched?))
-  (reset [_ new] (v2/assoc-in-world! ctx path new) new))
+  (reset [_ new] (spindel/assoc-in-world! ctx path new) new))
 
 (defn- ctx-atom
   "Episode state cell `k` in `room`'s execution context."
@@ -490,7 +490,7 @@
        :ctx (:ctx room)
        :on-message
        (fn [p msg]
-         (v2/task
+         (spindel/task
           (let [run-id (:run/id (host/blocking (run/start! room :agent msg nil)))
                 ;; the participant settles the Run with the reply, or when the
                 ;; turn ends any other way (it threw, or the agent left)
@@ -513,7 +513,7 @@
                                     (fn [h] {:system system :messages h :tools tools})
                                     history :assistant)))
                 _ (host/blocking (run/register-cancel-hook! run-id ::model-call (:cancel! h)))
-                reply (v2/await (:done h))]
+                reply (spindel/await (:done h))]
             (host/blocking
              (let [open? (not (ended? episode))]
                (cond
@@ -561,7 +561,7 @@
       :ctx (:ctx room)
       :on-message
       (fn [_p msg]
-        (v2/task
+        (spindel/task
          (when (and (= :agent (:from msg)) (not (ended? episode)))
            (let [text (str (:content msg))]
              (host/blocking (record-message! episode :assistant text))
@@ -577,7 +577,7 @@
                                          (fn [h] (cond-> {:system system :messages h}
                                                    user-tools (assoc :tools user-tools)))
                                          history :user)))
-                     reply (v2/await (:done h))]
+                     reply (spindel/await (:done h))]
                  (host/blocking
                   (cond
                     (ended? episode) nil
@@ -680,7 +680,7 @@
         candidate (case (get-in agent [:agent/metadata :conversation/harness] :dvergr)
                     :dvergr (dvergr-candidate episode agent)
                     :reference (reference-candidate episode agent agent-generate))]
-    (binding [v2/*world* (:ctx room)]
+    (binding [spindel/*world* (:ctx room)]
       ;; Branches attach fresh handlers bound to their own episode.
       (d/join room (assoc (:participant candidate) :factory nil))
       (d/join room (customer episode user)))
@@ -789,7 +789,7 @@
       (try
         (let [candidate (attach! episode agent agent-generate user)]
           (vreset! candidate* candidate)
-          (binding [v2/*world* (:ctx room)]
+          (binding [spindel/*world* (:ctx room)]
             ;; The customer logs the greeting on arrival like every candidate
             ;; message, which counts a step; the greeting is not a tau2 step.
             (swap! (:state episode) update :steps dec)
@@ -864,7 +864,7 @@
             candidate (attach! episode agent agent-generate user)]
         (try
           (set-world! room ((:initial-world domain) task))
-          (binding [v2/*world* (:ctx room)]
+          (binding [spindel/*world* (:ctx room)]
             ;; The customer logs the greeting on arrival like every candidate
             ;; message, which counts a step; the greeting is not a tau2 step.
             (swap! (:state episode) update :steps dec)
@@ -936,7 +936,7 @@
                  candidate (attach! episode agent agent-generate user)]
              (try
                ((:after-greeting candidate))
-               (binding [v2/*world* (:ctx room)]
+               (binding [spindel/*world* (:ctx room)]
                  (d/post! room (d/message :customer :agent (:content pending) nil {:role :user :plain? true})))
                (when (= ::timeout (deref (:ended episode) timeout-ms ::timeout))
                  (end! episode :timeout))

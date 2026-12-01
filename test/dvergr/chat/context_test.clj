@@ -8,7 +8,7 @@
             [dvergr.test-support :as ts]
             [dvergr.runtime.ctx :as runtime-ctx]
             [dvergr.sandbox :as sandbox]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (deftest ambient-selection-only-refines-into-descendants
   (let [parent (runtime-ctx/world)
@@ -17,17 +17,17 @@
         descendant (runtime-ctx/fork-world! owner)]
     (try
       (is (identical? owner (runtime-ctx/selected-world owner)))
-      (binding [v2/*world* parent]
+      (binding [spindel/*world* parent]
         (is (identical? owner (runtime-ctx/selected-world owner))))
-      (binding [v2/*world* sibling]
+      (binding [spindel/*world* sibling]
         (is (identical? owner (runtime-ctx/selected-world owner))))
-      (binding [v2/*world* descendant]
+      (binding [spindel/*world* descendant]
         (is (identical? descendant (runtime-ctx/selected-world owner))))
       (finally
-        (v2/release-world! descendant)
-        (v2/release-world! sibling)
-        (v2/release-world! owner)
-        (v2/release-world! parent)))))
+        (spindel/release-world! descendant)
+        (spindel/release-world! sibling)
+        (spindel/release-world! owner)
+        (spindel/release-world! parent)))))
 
 (deftest sci-interpreter-is-selected-by-world
   (testing "one stable ChatContext ref resolves independent SCI heaps after fork"

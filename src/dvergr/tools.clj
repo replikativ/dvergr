@@ -21,7 +21,7 @@
             [geschichte.content]
             [geschichte.repo]
             [muschel.fs :as mfs]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [dvergr.agent.persona :as persona]
             [dvergr.agent.roster :as roster]
             [dvergr.chat.accounting :as accounting]
@@ -1193,7 +1193,7 @@
                      ;; (spec H2, Z#79) and never waits unboundedly on the
                      ;; world: registration and completion are queued writes,
                      ;; status reads are bounded
-                     [p ok] (v2/no-inline
+                     [p ok] (spindel/no-inline
                              (let [p (proc/register! chat-ctx {:description desc :grace-ms 30000})
                                    proc-aborted? (fn []
                                                    (or (and cancel? (cancel?))
@@ -2288,7 +2288,7 @@ Note: changes take effect on the next agent restart or reload."
                          :program {:kind :llm
                                    :budget-dollars (or budget 0.50)
                                    :max-model-steps default-delegate-model-steps}})
-          handle       (binding [v2/*world* ctx]
+          handle       (binding [spindel/*world* ctx]
                          (let [admit-child!
                                #(hire-in! control-room room roster agent-id
                                           (cond-> {:task task
@@ -2301,7 +2301,7 @@ Note: changes take effect on the next agent restart or reload."
                              (own-child! admit-child!)
                              (admit-child!))))]
       (try
-        (let [result (binding [v2/*world* ctx] @handle)]
+        (let [result (binding [spindel/*world* ctx] @handle)]
           {:type :success
            :content (if (= :completed (:run/status result))
                       (str "Sub-agent (" profile-name ") result:\n\n"
@@ -2314,7 +2314,7 @@ Note: changes take effect on the next agent restart or reload."
                       :world (:run/world result)
                       :settlement (:run/settlement-status result)}})
         (catch InterruptedException e
-          (binding [v2/*world* ctx]
+          (binding [spindel/*world* ctx]
             (cancel! control-room handle))
           (.interrupt (Thread/currentThread))
           (throw e))))))

@@ -38,7 +38,7 @@
   (:require [dvergr.discourse :as d]
             [clojure.string :as str]
             [taoensso.telemere :as tel]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [dvergr.runtime.host :as host]))
 
 (defn make-adapter
@@ -123,10 +123,10 @@
           (tel/log! {:level :debug :id :egress/relay
                      :data {:chat-id chat-id :from from :chars (count out)}}))
         ;; The BLOCKING send goes to the adapter's ordered sender thread, or
-        ;; off the world (`v2/blocking`) — never on the room's world, isolated
+        ;; off the world (`spindel/blocking`) — never on the room's world, isolated
         ;; so a send failure (e.g. a Telegram 429) can't stop this participant.
         ;; No reply of our own.
-        (v2/task
+        (spindel/task
          (when relay?
            (if ex
              (.submit ex ^Runnable send!)

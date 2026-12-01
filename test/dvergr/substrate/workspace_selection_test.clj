@@ -20,8 +20,8 @@
             [dvergr.runtime.ctx :as rctx]
             [dvergr.substrate.systems :as systems]
             [dvergr.test-support :as test-support]
-            [org.replikativ.spindel.v2.core :as v2]
-            [org.replikativ.spindel.v2.yggdrasil :as ygg]
+            [org.replikativ.spindel.core :as spindel]
+            [org.replikativ.spindel.yggdrasil :as ygg]
             [yggdrasil.adapters.geschichte :as gy]
             [yggdrasil.protocols :as protocols]))
 
@@ -55,15 +55,15 @@
 (defn- corrupt-selection! [w value]
   ;; Corrupt the containing map, so even nil is genuinely present and cannot
   ;; enable fallback.
-  (v2/update-in-world! w (pop @#'g/selection-path) #(assoc % (peek @#'g/selection-path) value))
-  (is (contains? (v2/get-in-world w (pop @#'g/selection-path)) (peek @#'g/selection-path))))
+  (spindel/update-in-world! w (pop @#'g/selection-path) #(assoc % (peek @#'g/selection-path) value))
+  (is (contains? (spindel/get-in-world w (pop @#'g/selection-path)) (peek @#'g/selection-path))))
 
 (deftest every-resolution-refuses-a-missing-world
   ;; P6: the world is the first argument; nil is refused, never replaced by
   ;; an ambient world
   (with-workspaces ["room-repo-owned"]
     (fn [w _]
-      (binding [v2/*world* w]
+      (binding [spindel/*world* w]
         (doseq [f [#(g/current-system nil) #(g/current-workspace nil) #(g/selected-system-id nil)
                    #(g/workspace-selected? nil) #(g/select-workspace! nil "room-repo-owned")]]
           (is (= ::systems/no-world (:type (ex-data (try (f) nil (catch Throwable t t)))))))
@@ -124,8 +124,8 @@
         (doseq [value [nil "missing"]]
           (corrupt-selection! w value)
           (doseq [resolve-workspace [#(g/optional-workspace w)
-                                     #(binding [v2/*world* w] (bash/default-workspace))
-                                     #(binding [v2/*world* w] (sandbox-workspace/workspace-root))
+                                     #(binding [spindel/*world* w] (bash/default-workspace))
+                                     #(binding [spindel/*world* w] (sandbox-workspace/workspace-root))
                                      #(#'tools/resolve-default-workspace w)
                                      #(sandbox/setup-agent-namespaces! sci w)]]
             (is (thrown? clojure.lang.ExceptionInfo (resolve-workspace)))))))))
@@ -137,7 +137,7 @@
         (with-redefs [g/current-workspace (fn [_] (throw failure))
                       git/safe-workspace-root (constantly "/isolated-legacy-test")]
           (is (nil? (g/optional-workspace w)))
-          (binding [v2/*world* w]
+          (binding [spindel/*world* w]
             (is (= "/isolated-legacy-test" (bash/default-workspace)))
             (is (= "/isolated-legacy-test" (str (sandbox-workspace/workspace-root)))))
           (is (nil? (#'tools/resolve-default-workspace w))))
@@ -145,7 +145,7 @@
           (is (identical? failure (try (g/optional-workspace w) nil (catch Throwable e e)))))))))
 
 (deftest worldless-legacy-consumers-retain-their-existing-native-fallback
-  (binding [v2/*world* nil]
+  (binding [spindel/*world* nil]
     (with-redefs [git/safe-workspace-root (constantly "/isolated-unbound-test")]
       (is (nil? (g/optional-workspace nil)))
       (is (= "/isolated-unbound-test" (bash/default-workspace)))

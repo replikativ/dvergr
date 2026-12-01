@@ -131,9 +131,9 @@ workspace and at least one commit. Each candidate forks that revision.
 (def comparison
   (coding-tool-comparison/plan
    {:provider :codex-subscription :model "codex-subscription-luna"}))
-(require '[org.replikativ.spindel.v2.core :as v2]
+(require '[org.replikativ.spindel.core :as spindel]
          '[org.replikativ.spindel.blocking])
-(def results (v2/value (coding-tool-comparison/run room comparison)))
+(def results (spindel/value (coding-tool-comparison/run room comparison)))
 ```
 
 The order is REPL → editing → editing → REPL, implemented as two serial ordinary

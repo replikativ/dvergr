@@ -221,7 +221,7 @@ clock; everything else waits on joins.
 **F1 Two kinds.** A `:none` fork is a message-only probe living in its parent's world under its own
 owner task; the parent may await its asks. A `:ctx` fork is a v2 host fork of the room's world,
 owned by the parent's root scope, plus a fork of the yggdrasil-on-v2 layer
-(`org.replikativ.spindel.v2.yggdrasil`): the layer records each store's base at the fork, and a store
+(`org.replikativ.spindel.yggdrasil`): the layer records each store's base at the fork, and a store
 branches the first time the fork resolves it (`system`); `view` reads without branching. Side effects
 are isolated until settlement.
 

@@ -25,8 +25,8 @@
             [dvergr.rooms.forks :as forks]
             [dvergr.substrate.systems :as systems]
             [hasch.core :as hasch]
-            [org.replikativ.spindel.v2.core :as v2]
-            [org.replikativ.spindel.v2.yggdrasil :as vygg]
+            [org.replikativ.spindel.core :as spindel]
+            [org.replikativ.spindel.yggdrasil :as ygg]
             [taoensso.telemere :as tel]))
 
 (defrecord Evaluator [ref observe verify capture tier])
@@ -68,10 +68,10 @@
 (defn- discard-checkpoint-world!
   "Discard `fork` with one deadline; nil when it is discarded and cleaned,
    else the error (the record stays `:incomplete` or its cleanup `:failed`
-   or `:pending`, for `vygg/recover!`)."
+   or `:pending`, for `ygg/recover!`)."
   [fork]
   (try
-    (let [{:keys [status cleanup]} (vygg/discard! fork {:deadline-ms checkpoint-discard-deadline-ms})]
+    (let [{:keys [status cleanup]} (ygg/discard! fork {:deadline-ms checkpoint-discard-deadline-ms})]
       (when-not (and (= :discarded status) (not (#{:failed :pending} cleanup)))
         (ex-info "Checkpoint world discard did not finish"
                  {:type ::checkpoint-discard-incomplete :status status :cleanup cleanup})))
@@ -79,7 +79,7 @@
 
 (defn recover-native-cleanup!
   "HOST-only retry of a retained checkpoint world's cleanup, by its cleanup
-   token: `vygg/recover!` of the layer fork whose discard did not finish (an
+   token: `ygg/recover!` of the layer fork whose discard did not finish (an
    `:incomplete` discard resumes, a failed cleanup reruns). Never exposed to
    SCI. True once the world is discarded and cleaned."
   [room token]
@@ -89,7 +89,7 @@
     (when-not fork
       (throw (ex-info "Unknown native cleanup token" {:type ::unknown-native-cleanup :cleanup/token token})))
     (let [error (try
-                  (let [{:keys [status cleanup]} (vygg/recover! fork)]
+                  (let [{:keys [status cleanup]} (ygg/recover! fork)]
                     (when-not (and (= :discarded status) (not (#{:failed :pending} cleanup)))
                       (ex-info "Checkpoint world discard did not finish"
                                {:type ::checkpoint-discard-incomplete :status status :cleanup cleanup})))
@@ -102,7 +102,7 @@
 
 (defn- with-owned-checkpoint-world!
   [purpose room world-parent checkpoints f]
-  (when (v2/active-run)
+  (when (spindel/active-run)
     (throw (ex-info "Checkpoint computation must run off the engine drain" {:type ::native-on-drain})))
   (when-not (fn? f) (throw (ex-info "Checkpoint computation requires a host function" {:type ::invalid-native-computation})))
   (let [prediction? (= purpose :input-prediction)
@@ -126,7 +126,7 @@
                                   :meta {:purpose purpose :room-id (:id room) :cleanup/token token}})
                   (catch Throwable error (throw (failure nil error))))
         outcome (try
-                  {:ok (binding [v2/*world* (:world fork)]
+                  {:ok (binding [spindel/*world* (:world fork)]
                          (let [value (f)]
                            (when-not (roster/data-value? value)
                              (throw (ex-info (str label " must return portable metadata")
@@ -145,7 +145,7 @@
 (defn with-checkpoint-world!
   "HOST-only blocking metadata computation in a checkpoint world: a layer
    fork of `world-parent`'s world whose stores start at `checkpoints`, with
-   `v2/*world*` bound to it while `f` runs, then discarded with one
+   `spindel/*world*` bound to it while `f` runs, then discarded with one
    deadline. No Run, Room, wallet, preparer or provider dispatch is created.
    A discard that does not finish leaves the fork held under the failure's
    `:cleanup/token` for `recover-native-cleanup!`. Never call in a body."
@@ -659,7 +659,7 @@
         (when-not result
           (run/cancel-room-run! (:run/room handle) id))
         (let [result (or result
-                         (try (binding [v2/*world* w] @handle)
+                         (try (binding [spindel/*world* w] @handle)
                               (catch Throwable _ nil)))]
           (when-let [fork (some-> result (uncertified-world id))]
             (try (discard-uncertified! fork :evaluation-cancelled)
@@ -886,11 +886,11 @@
            state (atom {:phase :admitting})
            ;; the world-parent's runtime owns it on the host (F9)
            owner-room (or world-parent room)
-           w (if (v2/active-run) (v2/current-world) (:ctx owner-room))
+           w (if (spindel/active-run) (spindel/current-world) (:ctx owner-room))
            task
            (d/owned-task
             owner-room
-            (fn [] (v2/task
+            (fn [] (spindel/task
                     (let [started-at (System/currentTimeMillis)
                           started-nanos (System/nanoTime)
                           deadline-nanos (+ started-nanos (* 1000000 timeout-ms))
@@ -978,15 +978,15 @@
                   ;; finished, and a late Run is cancelled (settle-abandoned!).
                           left (remaining-ms deadline-nanos)
                           handle (if (pos? left)
-                                   (v2/await-any [(v2/task (host/uninterrupted (admit!)))
-                                                  (v2/task (v2/sleep left) ::admission-timeout)])
+                                   (spindel/await-any [(spindel/task (host/uninterrupted (admit!)))
+                                                       (spindel/task (spindel/sleep left) ::admission-timeout)])
                                    ::admission-timeout)
                           _ (when (= ::admission-timeout handle)
                               (throw (ex-info "Environment deadline expired during admission; late Run cleanup remains owned"
                                               {:type ::admission-timeout :timeout-ms timeout-ms
                                                :phase :admission})))
                   ;; the evaluation owns the Run: cancelling it cancels the Run
-                          result (v2/await (program/owned-result handle))
+                          result (spindel/await (program/owned-result handle))
                           _ (swap! state assoc :result result)
                           run-id (program/run-id handle)
                           durable (host/blocking (program/observe room handle))

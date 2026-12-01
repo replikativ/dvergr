@@ -11,7 +11,7 @@
    cron (\"every day at 09:00\", \"every 15 min\"): these fire LLM turns, not
    μs jobs."
   (:require [dvergr.runtime.host :as host]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (def ^:private tick-ms 60000)
 
@@ -35,12 +35,12 @@
    minute boundary and appends the minute. `spawn` runs a task-creating
    function in the room's scope (`dvergr.discourse/spawn-in!`). Host only."
   [w spawn]
-  (let [ticks (v2/stream w)
-        start (v2/position ticks)
-        ticker (spawn #(v2/task
+  (let [ticks (spindel/stream w)
+        start (spindel/position ticks)
+        ticker (spawn #(spindel/task
                         (loop []
-                          (v2/sleep (ms-to-next-minute))
-                          (v2/append! ticks (minute-now))
+                          (spindel/sleep (ms-to-next-minute))
+                          (spindel/append! ticks (minute-now))
                           (recur))))]
     (->Clock ticks start ticker)))
 
@@ -48,7 +48,7 @@
   "Append a tick for `d` (a `java.util.Date`) now, ahead of the ticker: tests
    and manual nudges drive the due-check to an arbitrary minute. Host only."
   [clock ^java.util.Date d]
-  (v2/append! (:ticks clock) d)
+  (spindel/append! (:ticks clock) d)
   d)
 
 (defn tick!
@@ -64,8 +64,8 @@
    resources, or let the Room join its whole scope. Tick values may repeat."
   [clock spawn on-tick!]
   (let [start (:start clock)]
-    (spawn #(v2/task
+    (spawn #(spindel/task
              (loop [position start]
-               (when-let [[now next] (v2/await position)]
+               (when-let [[now next] (spindel/await position)]
                  (host/blocking (on-tick! now))
                  (recur next)))))))

@@ -5,7 +5,7 @@
             [dvergr.agent.experiment :as experiment]
             [dvergr.agent.roster :as roster]
             [dvergr.benchmarks.rss :as rss]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (defn plan [model-policy]
   (let [base {:model-policy model-policy
@@ -35,10 +35,10 @@
   [room {:keys [team blocks]}]
   (d/owned-task
    room
-   #(v2/task
+   #(spindel/task
      (loop [remaining blocks results []]
        (if-let [block (first remaining)]
-         (let [result (v2/await
+         (let [result (spindel/await
                        (experiment/run
                         room team block {rss/verifier-ref (rss/evaluator)}
                         {:parallelism 1 :max-parallelism 1 :max-attempts 2

@@ -22,7 +22,7 @@
             [dvergr.room.store.datahike :as datahike-store]
             [dvergr.runtime.ctx :as rctx]
             [kontor.governance :as kontor-governance]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [dvergr.agent.wait-support :refer [await! await-latch!]]))
 
 (def ^:private team
@@ -52,7 +52,7 @@
 (defn- say [chat-ctx content]
   (chat-context/add-message! chat-ctx {:role :assistant :content content}))
 
-(defn- in-world [room f] (binding [v2/*world* (:ctx room)] (f)))
+(defn- in-world [room f] (binding [spindel/*world* (:ctx room)] (f)))
 
 (defn- await-handle [room h] (in-world room #(deref h 60000 ::timeout)))
 

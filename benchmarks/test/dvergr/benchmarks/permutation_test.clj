@@ -16,7 +16,7 @@
             [muschel.fs :as fs]
             [muschel.fs.geschichte :as gfs]
             [dvergr.runtime.ctx :as ctx]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [dvergr.catalog.workspace :as catalog-workspace]))
 
 (deftest reference-checks-distinguish-the-seeded-regression
@@ -42,7 +42,7 @@
     (try
       (with-redefs [g/current-workspace (constantly {})
                     g/filesystem (constantly filesystem)]
-        (binding [v2/*world* runtime]
+        (binding [spindel/*world* runtime]
           ((:prepare (p/world-setup)) {:room room})
           (is (= p/seeded-source (fs/read-file filesystem p/source-path)))
           (is (= :file (:type (fs/stat filesystem p/test-path))))
@@ -54,7 +54,7 @@
           (is (= p/seeded-source (get-in capture [:files p/source-path :source])))
           (is (= :ok (get-in capture [:files p/test-path :status])))))
       (finally
-        (v2/release-world! runtime) (v2/await-complete runtime)
+        (spindel/release-world! runtime) (spindel/await-complete runtime)
         (close!)))))
 
 (deftest capture-rejects-files-before-reading
@@ -76,7 +76,7 @@
                     fs/read-file (fn [& _] "ééé")]
         (is (= :size-rejected (get-in (workspace/capture {:ctx runtime} ["/file"] 4)
                                       [:files "/file" :status]))))
-      (finally (v2/release-world! runtime) (v2/await-complete runtime)))))
+      (finally (spindel/release-world! runtime) (spindel/await-complete runtime)))))
 
 (deftest execution-status-is-not-inferred-from-correct-source
   (let [check (p/evaluator)
@@ -107,7 +107,7 @@
                     "(load-string (slurp " (pr-str p/test-path) ")) "
                     "(clojure.test/run-tests 'permutation-repair-test)")]
       (try
-        (binding [v2/*world* (:ctx room)]
+        (binding [spindel/*world* (:ctx room)]
           (let [ws (catalog-workspace/ensure-workspace! room)]
             (fs/write-string! (g/filesystem ws) "/README" "Permutation benchmark baseline" false)
             (doseq [argv [["add" "."] ["commit" "-m" "Parent fixture"]]]
@@ -129,7 +129,7 @@
                                  :usage {:input-tokens 0 :output-tokens 0} :stop-reason :end-turn}))))]
             (let [computation (evaluation/evaluate room team :coder (p/definition) (p/evaluator)
                                                    {:world-setup (p/world-setup)})
-                  result (v2/value computation)]
+                  result (spindel/value computation)]
               (let [receipt (:attempt-receipt result)
                     persisted (first (store/-list-attempts (:store room) (:id room) {}))]
                 (is (= (if fail? :failed :completed) (:attempt/status receipt)))

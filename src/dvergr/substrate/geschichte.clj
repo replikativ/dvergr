@@ -19,8 +19,8 @@
             [geschichte.query :as query]
             [muschel.fs.geschichte :as mgeschichte]
             [dvergr.substrate.systems :as systems]
-            [org.replikativ.spindel.v2.core :as v2]
-            [org.replikativ.spindel.v2.yggdrasil :as ygg]
+            [org.replikativ.spindel.core :as spindel]
+            [org.replikativ.spindel.yggdrasil :as ygg]
             [taoensso.telemere :as tel]
             [yggdrasil.adapters.geschichte :as gy]
             [yggdrasil.protocols :as p]
@@ -322,7 +322,7 @@
    against concurrent unregistration."
   [w id]
   (selected-system! w id)
-  (v2/assoc-in-world! w selection-path id))
+  (spindel/assoc-in-world! w selection-path id))
 
 (defn current-system
   "The selected Geschichte system of world `w`. An explicit host selection

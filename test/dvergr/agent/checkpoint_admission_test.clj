@@ -20,7 +20,7 @@
             [dvergr.sandbox.ns.agent :as sci-agent]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.substrate.systems :as systems]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [yggdrasil.adapters.geschichte :as gy]))
 
 (defn- origin []
@@ -84,7 +84,7 @@
     (let [conn (db/connect config)]
       (try
         (repo/init! conn)
-        (binding [v2/*world* (:ctx room)]
+        (binding [spindel/*world* (:ctx room)]
           (registry/register! room)
           (systems/register! (:ctx room) (gy/create conn {:system-name "workspace"}) :repo)
           (gs/select-workspace! (:ctx room) "workspace")
@@ -125,9 +125,9 @@
                                      :program {:kind :scripted :result :done}})]
         (commit! conn "C2")
         (let [branches (db/branches conn)
-              result (binding [v2/*world* (:ctx room)]
-                       (v2/value (evaluation/evaluate room team :candidate env setup-evaluator
-                                                      {:world-setup capability})))]
+              result (binding [spindel/*world* (:ctx room)]
+                       (spindel/value (evaluation/evaluate room team :candidate env setup-evaluator
+                                                           {:world-setup capability})))]
           (is (= {:exact? true} (get-in result [:attempt-receipt :attempt/checks])))
           (is (= :discarded (get-in result [:run/result :run/settlement-status])))
           (is (= "C2" (bytes/decode-utf8 (repo/read conn "state.md"))))

@@ -8,7 +8,7 @@
             [dvergr.room.registry :as rreg]
             [dvergr.runtime.control :as control]
             [dvergr.runtime.ctx :as rctx]
-            [org.replikativ.spindel.v2.core :as v2])
+            [org.replikativ.spindel.core :as spindel])
   (:import [java.util.concurrent CountDownLatch]))
 
 (defn- await-uninterruptibly! [^CountDownLatch gate interrupted]
@@ -45,18 +45,18 @@
           (is (= :stuck @status)))
         (testing "nothing a later stop needs is torn down"
           (is (identical? room (rreg/lookup (:id room))))
-          (is (not (v2/complete? (:ctx room))))
+          (is (not (spindel/complete? (:ctx room))))
           (is (identical? ctl (control/current)) "the control world lives on")
-          (is (not (v2/complete? (:world ctl))))
+          (is (not (spindel/complete? (:world ctl))))
           (is (identical? root (rreg/discourse-root))))
         (testing "a later stop resumes the join"
           (.countDown gate)
           (is (= :stopped (daemon/stop! dmn {:deadline-ms 5000})))
           (is (= :stopped @status))
           (is (nil? (rreg/lookup (:id room))))
-          (is (v2/complete? (:ctx room)))
+          (is (spindel/complete? (:ctx room)))
           (is (nil? (control/current)))
-          (is (v2/complete? (:world ctl)))
+          (is (spindel/complete? (:world ctl)))
           (is (nil? (rreg/discourse-root)))))
       (finally
         (.countDown gate)

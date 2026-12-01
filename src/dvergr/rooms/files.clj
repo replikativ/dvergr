@@ -32,7 +32,7 @@
             [geschichte.query :as query]
             [jsonista.core :as json]
             [muschel.fs :as mfs]
-            [org.replikativ.spindel.v2.core :as v2])
+            [org.replikativ.spindel.core :as spindel])
   (:import [java.nio ByteBuffer]
            [java.nio.charset CharacterCodingException CodingErrorAction StandardCharsets]
            [java.util Base64]))
@@ -894,7 +894,7 @@
         error (volatile! nil)
         closed (volatile! nil)]
     (try
-      (when (v2/active-run)
+      (when (spindel/active-run)
         (throw (ex-info "Native file completion requires a host worker"
                         {:type ::blocking-completion})))
       (vreset! result (write-workspace! room (gs/workspace-for-system! (:ctx room) system) files opts gate source-plan))

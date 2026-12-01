@@ -31,13 +31,13 @@
             [org.replikativ.foerster.measure :as m]
             [org.replikativ.foerster.inference.steer :as steer]
             [org.replikativ.foerster.weights :as weights]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [clojure.string :as str]))
 
 (defn- off-thread
   "A task that owns a blocking model call in its particle world."
   [f]
-  (v2/task (host/blocking (f))))
+  (spindel/task (host/blocking (f))))
 
 (defn- gold-of
   "The gold answer cells and the sheet names of `task`, read once."
@@ -163,8 +163,8 @@
         final (kinds reward)
         ;; a potential may be a spin: the judge's, for a state it has not seen
         score (fn [state]
-                (binding [v2/*world* world]
-                  (let [v (final state)] (if (number? v) v (v2/value v)))))
+                (binding [spindel/*world* world]
+                  (let [v (final state)] (if (number? v) v (spindel/value v)))))
         model (fn []
                 (steer/model (cond-> {:init (provider/initial-state task)
                                       :step (fn [state]
@@ -176,11 +176,11 @@
                                value (assoc :value value)
                                final (assoc :reward final))))]
     (try
-      (let [measure (binding [v2/*world* world]
-                      (v2/value (infer/smc-infer model particles
-                                                 {:resample-threshold resample-threshold
-                                                  :resampling :stratified})
-                                (* 30 60 1000) ::timeout))
+      (let [measure (binding [spindel/*world* world]
+                      (spindel/value (infer/smc-infer model particles
+                                                      {:resample-threshold resample-threshold
+                                                       :resampling :stratified})
+                                     (* 30 60 1000) ::timeout))
             _ (when (= ::timeout measure) (throw (ex-info "SMC search timed out" {:type ::timeout})))
             _ (when on-trajectories (on-trajectories (learn/trajectories measure)))
             ps (m/get-particles measure)
@@ -199,7 +199,7 @@
                         :weights weights
                         :judge-calls (:n @judge-calls 0)
                         :judge-usage (:usage @judge-calls {})}))
-      (finally (v2/release-world! world) (v2/await-complete world)))))
+      (finally (spindel/release-world! world) (spindel/await-complete world)))))
 
 (def success-question
   {:type :noul

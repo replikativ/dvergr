@@ -18,7 +18,7 @@
             [dvergr.resource.lifecycle :as lifecycle]
             [dvergr.room.registry :as registry]
             [dvergr.room.store.memory :as memory]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [dvergr.runtime.ctx :as rctx]))
 
 (deftest job-ownership-needs-both-publication-and-durable-terminality
@@ -84,12 +84,12 @@
           (try
             ;; the allocation is host work of the Job's task: its failure ends
             ;; the Job, whose wallet closes before the result is published
-            (binding [v2/*world* (:ctx room)]
-              (let [result (v2/value (subexperiment/start!
-                                      room room team definition {:resources grant}
-                                      {:experiment-capabilities {:evaluators {(evaluation/evaluator-ref scorer) scorer}
-                                                                 :world-setups {}}})
-                                     10000 ::timeout)
+            (binding [spindel/*world* (:ctx room)]
+              (let [result (spindel/value (subexperiment/start!
+                                           room room team definition {:resources grant}
+                                           {:experiment-capabilities {:evaluators {(evaluation/evaluator-ref scorer) scorer}
+                                                                      :world-setups {}}})
+                                          10000 ::timeout)
                     wallet (resource/run-wallet-id (deref job-id 0 nil))]
                 (is (= :failed (:status result)))
                 (is (re-find #"lost allocation acknowledgement" (str (:error result))))
@@ -103,7 +103,7 @@
       ;; the result is published before the Job releases its live lease
       (is (loop [n 0] (or (empty? (run/active-runs (:id room)))
                           (when (< n 500) (Thread/sleep 10) (recur (inc n))))))
-      (binding [v2/*world* (:ctx room)]
+      (binding [spindel/*world* (:ctx room)]
         (let [job (first (run/runs room))]
           (is (= :failed (:run/status job)))
           (is (= {} (resource/run-balance room (:run/id job))))))
@@ -142,12 +142,12 @@
                                         {:world-parent clean}))
         authority {:parent-run parent :experiment-capabilities (assoc scope :invocations {offer handler})}]
     (try
-      (binding [v2/*world* (:ctx control)] (registry/register! control))
-      (binding [v2/*world* (:ctx clean)] (registry/register! clean))
+      (binding [spindel/*world* (:ctx control)] (registry/register! control))
+      (binding [spindel/*world* (:ctx clean)] (registry/register! clean))
       (resource/mint! control {:id (random-uuid) :resources grant})
       (resource/allocate-run! control parent nil grant)
-      (binding [v2/*world* (:ctx control)]
-        (let [result (v2/value (invocations/invoke! control control authority offer team {:resources grant}))]
+      (binding [spindel/*world* (:ctx control)]
+        (let [result (spindel/value (invocations/invoke! control control authority offer team {:resources grant}))]
           (is (= :completed (:status result)))
           (is (= [(:id clean)] @seen))
           (is (= 1.0 (get-in result [:scorecard :scorecard/entries 0 :reward])))
@@ -199,7 +199,7 @@
                              (when (.compareAndSet acquired true false)
                                (.release gate) (swap! releases inc)))}]
     (try
-      (binding [v2/*world* (:ctx room)]
+      (binding [spindel/*world* (:ctx room)]
         (registry/register! room)
         (let [result (subexperiment/start! room room team definition {} authority options)]
           (is (true? (deref held 10000 false)))
@@ -207,9 +207,9 @@
           (is (false? (:settled? (dvergr.jobs/status @job-id 0))))
           (is (not (realized? acknowledged)))
           (is (= 0 (.availablePermits gate)))
-          (is (= ::pending (v2/value result 20 ::pending)) "Failed release cannot publish a result")
+          (is (= ::pending (spindel/value result 20 ::pending)) "Failed release cannot publish a result")
           (dvergr.jobs/recover! @job-id (dvergr.jobs/recovery-state @job-id) :retry)
-          (is (= :completed (:status (v2/value result))))
+          (is (= :completed (:status (spindel/value result))))
           (is (true? (deref acknowledged 10000 false)))
           (is (= 1 @admissions @releases (.availablePermits gate)))
           (is (= 2 @settlements))))

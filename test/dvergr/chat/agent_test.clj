@@ -10,7 +10,7 @@
             [dvergr.model.registry :as model-registry]
             [dvergr.model.chat :as model-chat]
             [dvergr.runtime.ctx :as runtime]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (defn- make-chat [title]
   (let [world (runtime/world)
@@ -19,7 +19,7 @@
       (chat-ctx/create-chat-context {:title title :with-sci? false
                                      :execution-context world :chat-id id})
       (catch Throwable error
-        (v2/release-world! world)
+        (spindel/release-world! world)
         (let [config {:store {:backend :memory :id id}}]
           (when (dh/database-exists? config)
             (dh/delete-database config)))
@@ -30,7 +30,7 @@
     (chat-ctx/close-chat! ctx)
     (finally
       (try
-        (v2/release-world! (:spindel-ctx ctx))
+        (spindel/release-world! (:spindel-ctx ctx))
         (finally
           (dh/delete-database {:store {:backend :memory :id (:chat-id ctx)}}))))))
 

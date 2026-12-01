@@ -4,8 +4,8 @@
             [dvergr.catalog.workspace :as ws]
             [dvergr.runtime.ctx :as ctx]
             [dvergr.substrate.systems :as systems]
-            [org.replikativ.spindel.v2.core :as v2]
-            [org.replikativ.spindel.v2.yggdrasil :as ygg]))
+            [org.replikativ.spindel.core :as spindel]
+            [org.replikativ.spindel.yggdrasil :as ygg]))
 
 (deftest adopted-workspace-lives-until-its-owner-discards
   (let [root (ctx/world)]
@@ -24,7 +24,7 @@
         (is (= {"/out/value" "edited"} (ws/read-tree {:ctx (:world owner)} "/out")))
         (ygg/discard! owner {})
         (is (false? (d/database-exists? cfg))))
-      (finally (v2/release-world! root)))))
+      (finally (spindel/release-world! root)))))
 
 (deftest failed-registration-releases-unpublished-workspace
   (let [cfg (atom nil)]

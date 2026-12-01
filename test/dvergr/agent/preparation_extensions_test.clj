@@ -14,14 +14,14 @@
             [dvergr.sandbox.interpreters :as interpreters]
             [dvergr.sandbox.extensions :as extensions]
             [dvergr.tools :as tools]
-            [org.replikativ.spindel.v2.core :as v2])
+            [org.replikativ.spindel.core :as spindel])
   (:import [java.util.concurrent CountDownLatch]))
 
 (defn- prepare! [room participant ids before-publish]
   (let [owner (promise)]
     (try
-      (binding [v2/*world* (:ctx room)]
-        (v2/value
+      (binding [spindel/*world* (:ctx room)]
+        (spindel/value
          (#'llm/prepare-participant
           participant
           (fn [lease own-cleanup!]
@@ -59,7 +59,7 @@
         (try
           (extensions/register! :test/owned-a (owned-extension resources :test/owned-a nil))
           (extensions/register! :test/owned-b (owned-extension resources :test/owned-b fail?))
-          (let [participant (d/join room (d/participant {:id :agent :on-message (fn [_ _] (v2/task nil))}))]
+          (let [participant (d/join room (d/participant {:id :agent :on-message (fn [_ _] (spindel/task nil))}))]
             (f room participant resources fail?))
           (finally (d/close-room! room)))))))
 
@@ -150,11 +150,11 @@
     (fn [room participant resources _]
       (prepare! room participant #{:test/owned-a} nil)
       (let [expanded (prepare! room participant #{:test/owned-a :test/owned-b} nil)
-            child (binding [v2/*world* (:ctx room)]
+            child (binding [spindel/*world* (:ctx room)]
                     (d/fork-room room {:isolation :ctx :clone-participants? true}))
             discarded? (atom false)]
         (try
-          (let [projected (binding [v2/*world* (:ctx child)]
+          (let [projected (binding [spindel/*world* (:ctx child)]
                             (room-context/fork-ctx! room child :agent))]
             (is (= 1 (count (:extension-owners projected))))
             (is (every? #(identical? (:ctx child) (:execution-context %))
@@ -233,12 +233,12 @@
               (is (= true (deref entered 3000 ::timeout)))
               (is (nil? (room-context/lookup (:id room) :agent)))
               (is (= [:room-cleanup] (mapv :kind (vals (get @(:meta room) preparation/leases-key)))))
-              (let [replacement (d/join room (d/participant {:id :agent :on-message (fn [_ _] (v2/task nil))}))
+              (let [replacement (d/join room (d/participant {:id :agent :on-message (fn [_ _] (spindel/task nil))}))
                     fresh (prepare! room replacement #{:test/owned-a} nil)]
                 (is (not= (:capability-id original) (:capability-id fresh)))
                 (is (identical? fresh (room-context/lookup (:id room) :agent)))
                 (is (= ::preparation/not-quiescent
-                       (try (binding [v2/*world* (:ctx room)]
+                       (try (binding [spindel/*world* (:ctx room)]
                               (d/fork-room room {:clone-participants? false}))
                             nil
                             (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))))
@@ -270,7 +270,7 @@
                       (fn [target agent opts lease own!]
                         (let [stage (stage! target agent opts lease own!)]
                           (own! #(deliver cleaned true))
-                          (deliver staged {:world (:ctx target) :in-run? (boolean (v2/active-run))})
+                          (deliver staged {:world (:ctx target) :in-run? (boolean (spindel/active-run))})
                           (loop []
                             (when-not (try (.await gate) true
                                            (catch InterruptedException _
@@ -280,9 +280,9 @@
                           stage))]
           (d/post! room (d/message :human :agent "prepare"))
           (is (= {:world world :in-run? false} (deref staged 30000 ::timeout)))
-          (binding [v2/*world* world]
+          (binding [spindel/*world* world]
             (is (= "echo: progress"
-                   (:content (v2/value (d/ask room :sibling {:content "progress"}) 5000 nil))))
+                   (:content (spindel/value (d/ask room :sibling {:content "progress"}) 5000 nil))))
             (is (= ::preparation/not-quiescent
                    (try (d/fork-room room {:clone-participants? false}) nil
                         (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))))
@@ -300,9 +300,9 @@
                 (d/leave room :agent (:participant/incarnation original))
                 (is (= (:participant/incarnation fresh)
                        (:participant/incarnation (get @(:participants room) :agent))))
-                (binding [v2/*world* world]
+                (binding [spindel/*world* world]
                   (is (= "echo: replacement"
-                         (:content (v2/value (d/ask room :agent {:content "replacement"}) 5000 nil)))))
+                         (:content (spindel/value (d/ask room :agent {:content "replacement"}) 5000 nil)))))
                 (is (zero? @model-calls))
                 (is (nil? (room-context/lookup (:id room) :agent))))
               (finally (.countDown gate) (deref left 5000 nil))))))
@@ -328,16 +328,16 @@
                                   (throw (ex-info "release failed" {}))))))
                       (own! #(swap! calls conj :last))
                       (stage! room agent opts lease own!))]
-        (binding [v2/*world* (:ctx room)]
+        (binding [spindel/*world* (:ctx room)]
           (is (= ::preparation/cleanup-failed
-                 (try (v2/value (d/ask room :agent {:content "prepare"}) 30000 ::timeout)
+                 (try (spindel/value (d/ask room :agent {:content "prepare"}) 30000 ::timeout)
                       (catch clojure.lang.ExceptionInfo error (:type (ex-data error))))))))
       (is (zero? @model-calls))
       (is (= [:last :retryable :first] @calls))
       (is (= 1 (count (preparation/join-room! room 100))))
-      (binding [v2/*world* (:ctx room)]
+      (binding [spindel/*world* (:ctx room)]
         (is (= ::preparation/cleanup-failed
-               (try (v2/value (d/ask room :agent {:content "retry too early"}) 5000 ::timeout)
+               (try (spindel/value (d/ask room :agent {:content "retry too early"}) 5000 ::timeout)
                     (catch clojure.lang.ExceptionInfo error (:type (ex-data error)))))))
       (is (zero? @model-calls))
       (is (= [:last :retryable :first] @calls))

@@ -13,7 +13,7 @@
             [dvergr.room.store.memory :as mem]
             [dvergr.runtime.ctx :as ctx]
             [konserve.memory :as k]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (defn- run-chat! [room task]
   (let [team (roster/make-agent (roster/make-roster)
@@ -23,9 +23,9 @@
                   chat-agent/messages->api-format (fn [messages _ _] messages)
                   model/chat (fn [_ _] {:content task :usage {:input-tokens 1 :output-tokens 1}
                                         :stop-reason :end-turn})]
-      (binding [v2/*world* (:ctx room)]
+      (binding [spindel/*world* (:ctx room)]
         (let [h (program/hire! room team :writer {:task task :settlement :discard})]
-          (is (= :completed (:run/status (v2/value (program/owned-result h) 30000 ::timeout))))
+          (is (= :completed (:run/status (spindel/value (program/owned-result h) 30000 ::timeout))))
           (program/run-chat-id (program/run-id h)))))))
 
 (defn- answer [conn chat-id]

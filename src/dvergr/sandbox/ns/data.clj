@@ -9,10 +9,10 @@
             [dvergr.sandbox.ns.doc :as doc]
             [dvergr.sandbox.work :as sandbox-work]
             [dvergr.runtime.host :as host]
-            [org.replikativ.spindel.v2.core :as v2]
-            [org.replikativ.spindel.v2.combinators :as comb]
+            [org.replikativ.spindel.core :as spindel]
+            [org.replikativ.spindel.combinators :as comb]
             [org.replikativ.spindel.incremental.interval :as iv]
-            [org.replikativ.spindel.v2.sci :as v2sci]
+            [org.replikativ.spindel.sci :as spindel-sci]
             [org.replikativ.foerster.core :as foerster]
             [org.replikativ.foerster.dist]
             [org.replikativ.foerster.effects]
@@ -46,7 +46,7 @@
 (defn- posterior-spin
   "A task of the portable posterior of foerster's inference task `native`."
   [native]
-  (v2/task (portable-posterior (v2/await native))))
+  (spindel/task (portable-posterior (spindel/await native))))
 
 (defn- posterior-query [posterior query-fn]
   (let [values  (mapv query-fn (:posterior/values posterior))
@@ -81,9 +81,9 @@
 
 (defn- in-current
   "`(f world & args)` in the world the calling code acts in: the slice's in a
-   body, else `v2/*world*` (bound by the evaluation)."
+   body, else `spindel/*world*` (bound by the evaluation)."
   [f]
-  (fn [& args] (apply f (v2/current-world) args)))
+  (fn [& args] (apply f (spindel/current-world) args)))
 
 (def ^:private sci-helpers
   "Agent fns a host combinator would call outside the v2.sci adapter (no
@@ -91,15 +91,15 @@
    in the interpreter instead: a `spindel.work` item (calls the work fn in an
    SCI task), `absolve` and `throttle` (call an agent fn in an SCI spin)."
   "[(fn [handle? f v]
-      (org.replikativ.spindel.v2.core/task
-        (let [x (f v)] (if (handle? x) (org.replikativ.spindel.v2.core/await x) x))))
+      (org.replikativ.spindel.core/task
+        (let [x (f v)] (if (handle? x) (org.replikativ.spindel.core/await x) x))))
     (fn [h]
-      (org.replikativ.spindel.v2.core/spin ((org.replikativ.spindel.v2.core/await h))))
+      (org.replikativ.spindel.core/spin ((org.replikativ.spindel.core/await h))))
     (fn [handle? source ms merge-fn]
       (if (handle? source)
-        (org.replikativ.spindel.v2.core/spin (org.replikativ.spindel.v2.core/sleep ms)
-                                             (merge-fn nil (org.replikativ.spindel.v2.core/await source)))
-        (org.replikativ.spindel.v2.core/spin (org.replikativ.spindel.v2.core/sleep ms)
+        (org.replikativ.spindel.core/spin (org.replikativ.spindel.core/sleep ms)
+                                             (merge-fn nil (org.replikativ.spindel.core/await source)))
+        (org.replikativ.spindel.core/spin (org.replikativ.spindel.core/sleep ms)
                                              (merge-fn nil source))))]")
 
 (defn add-spindel-extras-ns!
@@ -108,7 +108,7 @@
    - `sync`         — deferred, deliver!, mailbox, post!, semaphore, release!,
                       permits, stream, append!, close! (`await`, `take!` and
                       `acquire!` act on them in a body)
-   - `spindel.comb` — org.replikativ.spindel.v2.combinators: parallel, race,
+   - `spindel.comb` — org.replikativ.spindel.combinators: parallel, race,
                       timeout, sleep, attempt, absolve, debounce, throttle
    - `spindel.sig`  — signal, value, write!, swap! (in a body
                       `(value (track s))` reads it)
@@ -122,13 +122,13 @@
   ([sci-ctx spindel-ctx {:keys [room-id room-incarnation ceiling world-binding]}]
    (let [;; v2 `task`, when the interpreter has the v2 body surface (v2.sci)
          task-var (try (allocation/call-with-scope
-                        #(sci/eval-string* sci-ctx "(var org.replikativ.spindel.v2.core/task)"))
+                        #(sci/eval-string* sci-ctx "(var org.replikativ.spindel.core/task)"))
                        (catch clojure.lang.ExceptionInfo _ nil))
          [run-item absolve* throttle*] (when task-var
                                          (allocation/call-with-scope #(sci/eval-string* sci-ctx sci-helpers)))
          ;; the work fn runs in an SCI task (budget, boundary), not in the
          ;; controller's host item task
-         in-sci (fn [work-fn] (if run-item (fn [v] (run-item v2/handle? work-fn v)) work-fn))
+         in-sci (fn [work-fn] (if run-item (fn [v] (run-item spindel/handle? work-fn v)) work-fn))
          create-work (fn [strategy opts work-fn]
                        ;; starts work in the room: a host operation (Q-6c-6)
                        (host/refuse-in-body! (str "spindel.work/" (name strategy)) {})
@@ -143,16 +143,16 @@
                       ([opts work-fn] (create-work strategy opts work-fn))))]
      (sci/add-namespace! sci-ctx 'sync
                          (doc/with-docs
-                           {'deferred  (in-current v2/deferred)
-                            'deliver!  v2/deliver!
-                            'mailbox   (in-current v2/mailbox)
-                            'post!     v2/post!
-                            'semaphore (fn [n] (v2/semaphore (v2/current-world) n))
-                            'release!  v2/sem-release!
-                            'permits   v2/permits
-                            'stream    (in-current v2/stream)
-                            'append!   v2/append!
-                            'close!    v2/close!}
+                           {'deferred  (in-current spindel/deferred)
+                            'deliver!  spindel/deliver!
+                            'mailbox   (in-current spindel/mailbox)
+                            'post!     spindel/post!
+                            'semaphore (fn [n] (spindel/semaphore (spindel/current-world) n))
+                            'release!  spindel/sem-release!
+                            'permits   spindel/permits
+                            'stream    (in-current spindel/stream)
+                            'append!   spindel/append!
+                            'close!    spindel/close!}
                            '{deferred  [([]) "A deferred, delivered once with deliver!; await it in a body, or deref it at the top level."]
                              deliver!  [([d v]) "Deliver a deferred once; a second delivery throws."]
                              mailbox   [([]) "A FIFO mailbox: post! adds, take! (in a body) removes the oldest."]
@@ -168,12 +168,12 @@
                            {'parallel comb/parallel
                             'race     comb/race
                             'timeout  comb/timeout
-                            'sleep    comb/sleep
+                            'sleep    comb/timer
                             'attempt  comb/attempt
                             'absolve  (if absolve* (fn [h] (absolve* h)) comb/absolve)
                             'debounce comb/debounce
                             'throttle (if throttle*
-                                        (fn [source max-hz merge-fn] (throttle* v2/handle? source (/ 1000 max-hz) merge-fn))
+                                        (fn [source max-hz merge-fn] (throttle* spindel/handle? source (/ 1000 max-hz) merge-fn))
                                         comb/throttle)}
                            '{parallel [([& hs]) "A computation of the vector of the values of hs, failing on the first error."]
                              race     [([& hs]) "A task of the first completion of hs (errors included). It never cancels a task passed in; a losing computation only loses demand. To race hired Runs with cancellation use dvergr.agent/race-runs."]
@@ -185,10 +185,10 @@
                              throttle [([source max-hz merge-fn]) "A computation that waits 1000/max-hz ms, then delivers (merge-fn nil value)."]}))
      (sci/add-namespace! sci-ctx 'spindel.sig
                          (doc/with-docs
-                           {'signal (in-current v2/signal)
+                           {'signal (in-current spindel/signal)
                             'value  iv/get-new
-                            'write! v2/write!
-                            'swap!  v2/swap-changed?}
+                            'write! spindel/write!
+                            'swap!  spindel/swap-changed?}
                            '{signal [([v]) "A signal with initial value v: in a body (track s) returns an Interval, (spindel.sig/value (track s)) its current value; write it with write!/swap!."]
                              value  [([interval]) "The current value of the Interval track returns."]
                              write! [([s v]) "Set the signal's value."]
@@ -222,7 +222,7 @@
                                                   [:function [:=> [:cat ifn?] :any] [:=> [:cat :map ifn?] :any]]]
                                      controller  [([work-fn] [opts work-fn]) "Admission with explicit :strategy (:latest :serial :busy :parallel)."
                                                   [:function [:=> [:cat ifn?] :any] [:=> [:cat :map ifn?] :any]]]
-                                     task        [([& body]) "org.replikativ.spindel.v2.core/task: the work fn returns a task (or computation, or a plain value) per item."]
+                                     task        [([& body]) "org.replikativ.spindel.core/task: the work fn returns a task (or computation, or a plain value) per item."]
                                      submit!     [([controller value] [controller id value]) "Hand a value to the controller without waiting; its id, or nil when closed or full."
                                                   [:function [:=> [:cat :any :any] [:maybe :uuid]]
                                                    [:=> [:cat :any :any :any] :any]]]
@@ -279,7 +279,7 @@
 
 (def ^:private foerster-effects
   "The foerster effects agent models call: SCI name -> the name foerster
-   registered it under (`v2/register-effect!`; foerster.core re-registers
+   registered it under (`spindel/register-effect!`; foerster.core re-registers
    the modelling primitives under its own names)."
   (merge (into {} (for [n '[choose sample observe factor deterministic]]
                     [(symbol "org.replikativ.foerster.effects" (name n))
@@ -359,7 +359,7 @@
         ;; a model is a fn of no arguments returning a task (its effects
         ;; need a task body; a computation body refuses them)
         model (fn [m]
-                (if (and (ifn? m) (not (v2/handle? m)))
+                (if (and (ifn? m) (not (spindel/handle? m)))
                   m
                   (throw (ex-info "A model is a function of no arguments that returns a task, e.g. (infer/smc-infer (fn [] (task ...)) 100): each particle runs it in its own world"
                                   {:type ::model-not-a-function}))))]
@@ -409,7 +409,7 @@
   ;; after the host entries: an exposed effect's namespace is read-only to
   ;; SCI code, the host still adds to it
   (doseq [[sci-sym registered] foerster-effects]
-    (v2sci/expose-effect! sci-ctx sci-sym registered))
+    (spindel-sci/expose-effect! sci-ctx sci-sym registered))
   sci-ctx)
 
 (defonce ^:private foerster-sessions

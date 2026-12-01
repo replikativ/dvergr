@@ -8,7 +8,7 @@
             [dvergr.room.store.memory :as memory]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.runtime.host :as host]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (defn- with-room
   ([f] (with-room identity f))
@@ -22,7 +22,7 @@
 (defn- ready
   "Job work (called in the job task's body): a task of the job with value :done."
   [_room]
-  (v2/task :done))
+  (spindel/task :done))
 
 (defn- active? [room id]
   (boolean (some #(= id (:run/id %)) (run/active-runs (:id room)))))
@@ -234,15 +234,15 @@
       (let [exited (atom false) observed (atom []) started (promise)
             job (jobs/start! room {:kind :workflow}
                              (fn [_]
-                               (v2/task
+                               (spindel/task
                                 ;; a child the work leaves running: cancelled at its end
-                                (v2/task (host/blocking (deliver started true)
-                                                        (try (Thread/sleep 60000)
-                                                             (finally (Thread/sleep 50) (reset! exited true)))))
+                                (spindel/task (host/blocking (deliver started true)
+                                                             (try (Thread/sleep 60000)
+                                                                  (finally (Thread/sleep 50) (reset! exited true)))))
                                 (host/blocking (deref started 5000 nil))
                                 :done))
-                             :before-finish (fn [& _] (swap! observed conj [(boolean (v2/active-run)) @exited]))
-                             :settled (fn [& _] (swap! observed conj [(boolean (v2/active-run)) @exited])))]
+                             :before-finish (fn [& _] (swap! observed conj [(boolean (spindel/active-run)) @exited]))
+                             :settled (fn [& _] (swap! observed conj [(boolean (spindel/active-run)) @exited])))]
         (try
           (let [status (jobs/status (:id job) 5000)]
             (is (= :completed (:status status)))
@@ -389,8 +389,8 @@
               experiment (random-uuid) card (random-uuid)
               job (jobs/start! room {:kind :experiment :parent parent
                                      :observation {:offer (random-uuid) :experiment experiment}}
-                               (fn [_] (v2/task {:scorecard {:scorecard/content-id card
-                                                             :scorecard/experiment {:experiment/content-id experiment}}})))
+                               (fn [_] (spindel/task {:scorecard {:scorecard/content-id card
+                                                                  :scorecard/experiment {:experiment/content-id experiment}}})))
               id (:id job)]
           (try
             (let [expected (held! id)]

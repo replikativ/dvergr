@@ -5,7 +5,7 @@
             [dvergr.runtime.preparation :as preparation]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.sandbox.work :as work]
-            [org.replikativ.spindel.v2.core :as v2])
+            [org.replikativ.spindel.core :as spindel])
   (:import [java.util.concurrent CountDownLatch Executors Callable TimeUnit]))
 
 (defn- failure-type [f]
@@ -187,8 +187,8 @@
       ;; a task of the room's world: its body may not block on a HOST operation
       (discourse/spawn-in!
        room
-       #(v2/task
-         (deliver result {:in-body? (boolean (v2/active-run))
+       #(spindel/task
+         (deliver result {:in-body? (boolean (spindel/active-run))
                           :type (failure-type (fn [] (preparation/with-host-operation!
                                                        room (fn [_] (reset! dispatched true)))))})))
       (is (= {:in-body? true :type ::preparation/blocking-host-operation} (deref result 3000 ::timeout)))

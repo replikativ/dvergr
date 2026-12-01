@@ -13,7 +13,7 @@
             [sci.core :as sci]
             [dvergr.sandbox.deps :as deps]
             [dvergr.runtime.ctx :as runtime]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (defmacro with-ctx
   "Policy WRITES go through the spindel execution context (so a forked room
@@ -22,8 +22,8 @@
   [& body]
   `(let [world# (runtime/world)]
      (try
-       (binding [v2/*world* world#] ~@body)
-       (finally (v2/release-world! world#)))))
+       (binding [spindel/*world* world#] ~@body)
+       (finally (spindel/release-world! world#)))))
 
 (deftest denies-by-default
   (testing "a namespace nobody enumerated is NOT mirrorable"

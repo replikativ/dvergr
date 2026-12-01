@@ -18,8 +18,8 @@
             [dvergr.runtime.host :as host]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.substrate.systems :as systems]
-            [org.replikativ.spindel.v2.core :as v2]
-            [org.replikativ.spindel.v2.yggdrasil :as vygg]))
+            [org.replikativ.spindel.core :as spindel]
+            [org.replikativ.spindel.yggdrasil :as ygg]))
 
 (defn- team []
   (roster/make-agent (roster/make-roster) {:id :worker :program {:kind :echo}}))
@@ -96,9 +96,9 @@
   (@#'fixture/with-room
    (fn [room]
      (let [parent (:run/id (run/start! room :test (random-uuid) nil {}))
-           native v2/swap-world! fail? (atom true)]
+           native spindel/swap-world! fail? (atom true)]
        (try
-         (with-redefs [v2/swap-world!
+         (with-redefs [spindel/swap-world!
                        (fn [w f & args]
                          (if (and (some #{:dvergr/run-id} args) (compare-and-set! fail? true false))
                            (throw (ex-info "Setup failed after Room return" {::program/admission-cleanup :acknowledged}))
@@ -132,7 +132,7 @@
                         (program/hire-prepared-in! room room (team) :worker
                                                    {:task :done :parent-run parent :settlement :discard} nil))))
          (is (nil? (obligation room parent)))
-         (is (= :discarded (:status (vygg/status @handle))))
+         (is (= :discarded (:status (ygg/status @handle))))
          (is (nil? (obligation room parent)))
          (finally
            (recover! room parent)
@@ -214,7 +214,7 @@
               :world {:isolation :ctx :settlement :discard}
               :limits {:timeout-ms 5000 :cancel-timeout-ms 5000}})]
     (try
-      (binding [v2/*world* (:ctx room)]
+      (binding [spindel/*world* (:ctx room)]
         (registry/register! room)
         (resource/install-unit! room {:symbol "model-dispatch" :name "Dispatches" :precision 0})
         (resource/mint! room {:id (random-uuid) :resources grant})
@@ -228,10 +228,10 @@
                            room {:kind :workflow}
                            (fn [id]
                              (reset! job-id id)
-                             (v2/task
+                             (spindel/task
                               (host/blocking (resource/allocate-run! room id nil grant))
-                              (v2/await (evaluation/evaluate room (team) :worker env scorer
-                                                             {:parent-run id}))))
+                              (spindel/await (evaluation/evaluate room (team) :worker env scorer
+                                                                  {:parent-run id}))))
                            :before-finish (fn [id _ _]
                                             (lifecycle/close-wallet! room id)))
                       status (jobs/status (:id job) 5000)]
@@ -282,13 +282,13 @@
     (let [w (rctx/world)]
       (try
         (let [original (ex-info "Refused" {})
-              failure (binding [v2/*world* w]
-                        (v2/value (v2/task (@#'program/failed-world-construction original #(swap! disposed inc)))
-                                  5000 ::timeout))]
+              failure (binding [spindel/*world* w]
+                        (spindel/value (spindel/task (@#'program/failed-world-construction original #(swap! disposed inc)))
+                                       5000 ::timeout))]
           (is (= 1 @disposed) "No blocking disposer executes on the engine")
           (is (= "Constructor disposal requires a HOST worker" (ex-message (first (.getSuppressed original)))))
           (is (nil? (::program/admission-cleanup (ex-data failure)))))
-        (finally (v2/release-world! w))))
+        (finally (spindel/release-world! w))))
     (let [original (ex-info "Same error from disposal" {})
           failure (@#'program/failed-world-construction original #(throw original))]
       (is (= "Same error from disposal" (ex-message failure)))

@@ -18,7 +18,7 @@
   (:require [dvergr.room.registry :as rreg]
             [dvergr.room.store :as store]
             [dvergr.runtime.room-scope :as room-scope]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [dvergr.runtime.host :as host]
             [org.replikativ.spindel.incremental.interval :as iv]
             [taoensso.telemere :as tel]
@@ -35,7 +35,7 @@
 (defn- stop-watcher!
   "Cancel a watcher's task (K1); a closed room's world has joined it."
   [task]
-  (try (v2/cancel-task! task) (catch Throwable _ nil)))
+  (try (spindel/cancel-task! task) (catch Throwable _ nil)))
 
 (defn- stop-feed!
   "Stop a feed record: its watchers and its store listener."
@@ -64,7 +64,7 @@
       (let [st (:store room)]
         (when (satisfies? store/PFactFeed st)
           (let [w (:ctx room)
-                signal (v2/signal w {:version 0})
+                signal (spindel/signal w {:version 0})
                 k (feed-key room)
                 [old _] (swap-vals! feeds (fn [m]
                                             (if (= incarnation (:incarnation (get m id)))
@@ -79,7 +79,7 @@
                   (store/-listen! st k
                                   (fn []
                                     (try
-                                      (v2/send-world! w #(swap! signal update :version inc))
+                                      (spindel/send-world! w #(swap! signal update :version inc))
                                       (catch Throwable t
                                         (tel/log! {:level :warn :id ::bump-failed
                                                    :data {:room id :error (ex-message t)}}
@@ -91,21 +91,21 @@
    durable change of `room`: a view of its facts (for example
    `(view room experiment/progress)`). `f` reads the store, off the world.
    Track or await it from a body of the room's world, or read it from the
-   host with `v2/value` / `v2/observe!`."
+   host with `spindel/value` / `spindel/observe!`."
   [room f]
   (when-let [signal (facts-signal room)]
-    (binding [v2/*world* (:ctx room)]
-      (v2/spin
-       (v2/track signal)
+    (binding [spindel/*world* (:ctx room)]
+      (spindel/spin
+       (spindel/track signal)
        (host/blocking (f room))))))
 
 (defn- next-version
   "A computation of `signal`'s version once it is past `seen` (it re-runs on
    every bump until then)."
   [signal seen never]
-  (v2/spin
-   (let [version (:version (iv/get-new (v2/track signal)))]
-     (if (> version seen) version (v2/await never)))))
+  (spindel/spin
+   (let [version (:version (iv/get-new (spindel/track signal)))]
+     (if (> version seen) version (spindel/await never)))))
 
 (defn watch!
   "Call `(f)` after durable changes of `room`, at most every `min-interval-ms`
@@ -120,20 +120,20 @@
   (when-let [signal (facts-signal room)]
     (let [w (:ctx room)
           ;; changes after the watch starts are reported, not the current state
-          subscribed (:version (v2/value signal))
-          never (v2/deferred w)
+          subscribed (:version (spindel/value signal))
+          never (spindel/deferred w)
           task (room-scope/spawn!
                 w (some-> (:runtime room) deref)
-                #(v2/task
+                #(spindel/task
                   (loop [seen subscribed]
-                    (let [version (v2/await (next-version signal seen never))]
+                    (let [version (spindel/await (next-version signal seen never))]
                       (try (host/blocking (f))
                            (catch Throwable t
-                             (when (v2/cancelled? t) (throw t))
+                             (when (spindel/cancelled? t) (throw t))
                              (tel/log! {:level :warn :id ::watcher-failed
                                         :data {:room (:id room) :error (ex-message t)}}
                                        "Room facts watcher failed")))
-                      (v2/sleep min-interval-ms)
+                      (spindel/sleep min-interval-ms)
                       (recur version)))))]
       (swap! feeds #(if (= (:incarnation room) (get-in % [(:id room) :incarnation]))
                       (assoc-in % [(:id room) :watchers key] task)

@@ -26,7 +26,7 @@
             [kontor.governance :as kontor-governance]
             [kontor.resource]
             [kontor.resource.identity :as kontor]
-            [org.replikativ.spindel.v2.core :as v2])
+            [org.replikativ.spindel.core :as spindel])
   (:import [java.io IOException]))
 
 (def ^:private usd resource/microdollars)
@@ -1104,8 +1104,8 @@
   (let [[room conn] (ledger-room {usd 1000M})
         entered (promise)
         exit (promise)
-        gate (v2/deferred (:ctx room))
-        job (jobs/start! room {:kind :workflow} (fn [_] (v2/task (v2/await gate)))
+        gate (spindel/deferred (:ctx room))
+        job (jobs/start! room {:kind :workflow} (fn [_] (spindel/task (spindel/await gate)))
                          :settled (fn [& _]
                                     (deliver entered true)
                                     (when-not (deref exit 5000 nil)

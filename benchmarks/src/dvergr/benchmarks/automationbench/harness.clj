@@ -26,7 +26,7 @@
             [dvergr.resource :as resource]
             [dvergr.sandbox :as sandbox]
             [dvergr.sandbox.ns.doc :as ns-doc]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (defn- json-tools
   "Upstream's tool schemas as Dvergr tools calling through the service."
@@ -164,7 +164,7 @@
                 (>= turn max-turns) [:max-turns turn]
                 :else
                 (let [failure (volatile! nil)
-                      outcome (binding [v2/*world* (:ctx room)
+                      outcome (binding [spindel/*world* (:ctx room)
                                         resource/*model-scope* model-scope
                                         chat-agent/*turn-failure* failure]
                                 (chat-agent/run-agent-turn!

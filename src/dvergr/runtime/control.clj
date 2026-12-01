@@ -20,7 +20,7 @@
    without a daemon (tests, library use) find none and relay nowhere."
   (:require [dvergr.runtime.bus :as bus]
             [dvergr.runtime.ctx :as rctx]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [taoensso.telemere :as tel]))
 
 (defrecord Control [world peer-bus tree])
@@ -44,9 +44,9 @@
   (let [w (rctx/world)
         c (->Control w
                      (bus/create-bus {:ctx w})
-                     (v2/signal w {:roots [] :agents [] :built-at (java.util.Date.)}))]
+                     (spindel/signal w {:roots [] :agents [] :built-at (java.util.Date.)}))]
     (when-not (compare-and-set! current* nil c)
-      (v2/release-world! w)
+      (spindel/release-world! w)
       (throw (ex-info "A daemon control plane is already running in this process"
                       {:type ::already-running})))
     (tel/log! {:id ::created} "Daemon control plane created")
@@ -61,5 +61,5 @@
   ([control timeout-ms]
    (when control
      (compare-and-set! current* control nil)
-     (v2/release-world! (:world control))
-     (true? (v2/await-complete (:world control) timeout-ms false)))))
+     (spindel/release-world! (:world control))
+     (true? (spindel/await-complete (:world control) timeout-ms false)))))

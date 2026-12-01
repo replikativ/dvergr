@@ -18,7 +18,7 @@
   (:require [clojure.test :refer [deftest is testing]]
             [dvergr.sandbox :as sandbox]
             [dvergr.runtime.ctx :as runtime]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (defn- eval-in [sci-ctx code]
   (let [result (sandbox/eval-code sci-ctx code :timeout-ms 10000)]
@@ -51,7 +51,7 @@
         (let [r (eval-in sci-ctx "(babashka.process/sh \"id\")")]
           (is (:err r) "no host shell as the daemon user")))
 
-      (finally (v2/release-world! ec)))))
+      (finally (spindel/release-world! ec)))))
 
 (deftest mirroring-still-works-for-namespaces-the-sandbox-does-not-provide
   ;; The guard is "already provided", not "reload is bad" — an agent must still
@@ -63,4 +63,4 @@
       (sandbox/setup-agent-namespaces! sci-ctx ec)
       (testing "a plain require of an unprovided host namespace still mirrors"
         (is (nil? (:err (eval-in sci-ctx "(require '[clojure.set :as s]) (s/union #{1} #{2})")))))
-      (finally (v2/release-world! ec)))))
+      (finally (spindel/release-world! ec)))))

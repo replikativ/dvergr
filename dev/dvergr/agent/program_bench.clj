@@ -26,7 +26,7 @@
             [dvergr.runtime.ctx :as rctx]
             [kontor.governance :as kontor-governance]
             [kontor.resource :as kontor-resource]
-            [org.replikativ.spindel.v2.core :as v2])
+            [org.replikativ.spindel.core :as spindel])
   (:import [java.io PushbackReader StringReader]))
 
 (def task-v1
@@ -627,9 +627,9 @@
    only once `t` has joined: the join is the cleanup barrier. A join that
    does not come within `join-ms` fails the call."
   [t]
-  (let [outcome (try {:value (v2/value t)}
+  (let [outcome (try {:value (spindel/value t)}
                      (catch Throwable error {:error error}))
-        join-error (when-not (true? (v2/await-joined t join-ms false))
+        join-error (when-not (true? (spindel/await-joined t join-ms false))
                      (ex-info "The experiment did not join" {:type ::not-joined}))]
     (if-let [error (:error outcome)]
       (do (when join-error (.addSuppressed ^Throwable error ^Throwable join-error))
@@ -650,7 +650,7 @@
   [opts]
   (let [room-id (keyword (str "paired-bench-" (random-uuid)))
         room (d/make-room {:id room-id :ctx (rctx/world) :store (memory/make)})
-        t (try (binding [v2/*world* (:ctx room)]
+        t (try (binding [spindel/*world* (:ctx room)]
                  (paired-experiment room opts))
                (catch Throwable error
                  (d/close-room! room)
@@ -729,18 +729,18 @@
         started-at (System/currentTimeMillis)
         started-nanos (System/nanoTime)]
     (try
-      (let [handle (binding [v2/*world* (:ctx room)]
+      (let [handle (binding [spindel/*world* (:ctx room)]
                      (program/hire! room team :orchestrator
                                     (merge hire-opts
                                            {:task task :settlement settlement})))
-            initial-result (binding [v2/*world* (:ctx room)]
+            initial-result (binding [spindel/*world* (:ctx room)]
                              (deref handle timeout-ms ::timeout))
             timed-out? (= ::timeout initial-result)
             _ (when timed-out?
-                (binding [v2/*world* (:ctx room)]
+                (binding [spindel/*world* (:ctx room)]
                   (program/cancel! handle)))
             result (if timed-out?
-                     (binding [v2/*world* (:ctx room)]
+                     (binding [spindel/*world* (:ctx room)]
                        (deref handle cancel-timeout-ms
                               {:run/id (program/run-id handle)
                                :run/status :failed

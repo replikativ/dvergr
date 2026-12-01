@@ -28,8 +28,8 @@
             [dvergr.runtime.ctx :as rctx]
             [dvergr.system.forks :as forks]
             [kontor.governance :as kontor-governance]
-            [org.replikativ.spindel.v2.core :as v2]
-            [org.replikativ.spindel.v2.yggdrasil :as v2-ygg])
+            [org.replikativ.spindel.core :as spindel]
+            [org.replikativ.spindel.yggdrasil :as ygg])
   (:import [java.io IOException]))
 
 (def ^:private usd resource/microdollars)
@@ -127,13 +127,13 @@
                              (when charged (resource/charge-spend! charged))
                              {:done true})}]
         (try
-          (let [handle (binding [v2/*world* (:ctx room)]
+          (let [handle (binding [spindel/*world* (:ctx room)]
                          (program/hire-prepared-in! room room team :candidate
                                                     {:task "one model call" :settlement :discard
                                                      :resources {usd 1000000M dispatch 2M}}
                                                     nil protocol))
-                result (binding [v2/*world* (:ctx room)]
-                         (try (v2/value (program/owned-result handle) 30000 ::timeout)
+                result (binding [spindel/*world* (:ctx room)]
+                         (try (spindel/value (program/owned-result handle) 30000 ::timeout)
                               (catch Throwable t t)))
                 run-id (program/run-id handle)]
             (is (= :completed (:run/status result)) (pr-str result))
@@ -166,7 +166,7 @@
               (throw (IOException. "store unavailable"))
               (commit!)))
           (fn []
-            (binding [v2/*world* (:ctx child)
+            (binding [spindel/*world* (:ctx child)
                       resource/*model-scope* {:dispatch-owner owner}
                       dispatch/*dispatch-bound* 5000M
                       gateway/*request-fn* (constantly {:status 200})]
@@ -224,9 +224,9 @@
             (let [built (future (try (d/fork-room parent {:isolation :ctx :fork-opts {:grant {usd 3000M}}})
                                      (catch Throwable t t)))
                   [fork-id child] (deref entered 10000 nil)
-                  discarded (future (v2-ygg/discard! (v2-ygg/fork-of child) {:deadline-ms 10000}))]
+                  discarded (future (ygg/discard! (ygg/fork-of child) {:deadline-ms 10000}))]
               (try
-                (is (true? (v2/await-complete child 10000 false))
+                (is (true? (spindel/await-complete child 10000 false))
                     "the fork's world completed before its wallet's custody began")
                 (is (= fork-id (deref hooked 10000 nil))
                     "its settlement hook ran before the grant, and found no wallet to close")
@@ -247,9 +247,9 @@
   (let [[room conn] (ledger-room {usd 10000M dispatch 2M})]
     (try
       (let [fork-id (random-uuid)
-            w (v2/fork! (:ctx room))]
-        (v2/release-world! w)
-        (is (true? (v2/await-complete w 10000 false)))
+            w (spindel/fork! (:ctx room))]
+        (spindel/release-world! w)
+        (is (true? (spindel/await-complete w 10000 false)))
         ;; the funding commits; recording it in the released world then fails
         (is (thrown? clojure.lang.ExceptionInfo (forks/grant! room fork-id (:ctx room) w {usd 3000M})))
         (is (= :sealed (:state (lifecycle/await-closed! room (forks/wallet-id fork-id) 10000))))

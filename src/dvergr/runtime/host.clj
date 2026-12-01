@@ -14,15 +14,15 @@
    The host executor (`executor`, `settle!`, `submit!`, O1a) runs host work no
    task can own: bookkeeping after a join and the I/O pumps of processes.
    `stall-bounded` keeps a stream's stall bound as an owned timer task (K5)."
-  (:require [org.replikativ.spindel.v2.core :as v2]))
+  (:require [org.replikativ.spindel.core :as spindel]))
 
 (defmacro blocking
   "Run `body` off the world as the `offload` effect of the enclosing task or
    computation, with the caller's dynamic bindings, and return its value
    (rethrowing its exception). Lexical inside the body (it is an effect, like
-   `v2/await`)."
+   `spindel/await`)."
   [& body]
-  `(v2/offload (bound-fn* (fn [] ~@body))))
+  `(spindel/offload (bound-fn* (fn [] ~@body))))
 
 (def ^:private ^:dynamic *cancel-scope*
   "The hooks of the `cancellable` work running on this thread."
@@ -40,12 +40,12 @@
           gate (Object.)
           live (volatile! true)
           scope {:gate gate :cancelled (volatile! false) :hooks (volatile! [])}]
-      (v2/on-cancel! (fn []
-                       (let [hooks (locking gate
-                                     (vreset! (:cancelled scope) true)
-                                     (let [hs @(:hooks scope)] (vreset! (:hooks scope) []) hs))]
-                         (doseq [h hooks] (h))
-                         (locking gate (when @live (.interrupt t))))))
+      (spindel/on-cancel! (fn []
+                            (let [hooks (locking gate
+                                          (vreset! (:cancelled scope) true)
+                                          (let [hs @(:hooks scope)] (vreset! (:hooks scope) []) hs))]
+                              (doseq [h hooks] (h))
+                              (locking gate (when @live (.interrupt t))))))
       (try (resolve (binding [*cancel-scope* scope] (f)))
            (catch Throwable e (reject e))
            (finally
@@ -55,12 +55,12 @@
              (Thread/interrupted))))))
 
 (defmacro cancellable
-  "Run `body` as host work of the enclosing task through `v2/await-op` and
+  "Run `body` as host work of the enclosing task through `spindel/await-op` and
    return its value: like `blocking`, but code inside it can register what
    stops it on cancel (`on-cancel!`: close a stream, kill a subprocess), for
    host work an interrupt does not reach (K4). Lexical inside the body."
   [& body]
-  `(v2/await-op (cancellable* (fn [] ~@body))))
+  `(spindel/await-op (cancellable* (fn [] ~@body))))
 
 (defn on-cancel!
   "Inside `cancellable` host work: run `(f)` once if that work is cancelled
@@ -70,18 +70,18 @@
   (if-let [{:keys [gate cancelled hooks]} *cancel-scope*]
     (when (locking gate (or @cancelled (do (vswap! hooks conj f) false)))
       (f))
-    (when v2/*op-ctl* (v2/on-cancel! f)))
+    (when spindel/*op-ctl* (spindel/on-cancel! f)))
   nil)
 
 (defmacro uninterrupted
-  "Run `body` as host work of the enclosing task through `v2/await-op` and
+  "Run `body` as host work of the enclosing task through `spindel/await-op` and
    return its value, like `cancellable`, but a cancel does not interrupt it:
    the task joins once the work has finished. For host work that must not be
    cut short (a store sweep). Lexical inside the body."
   [& body]
-  `(v2/await-op (fn [resolve# reject#]
-                  (try (resolve# (do ~@body))
-                       (catch Throwable e# (reject# e#))))))
+  `(spindel/await-op (fn [resolve# reject#]
+                       (try (resolve# (do ~@body))
+                            (catch Throwable e# (reject# e#))))))
 
 ;; ---------------------------------------------------------------------------
 ;; The host executor (spec-v2 O1a)
@@ -123,7 +123,7 @@
    ran have stopped), off the world's processing thread. Returns a fn that
    withdraws it."
   [h f]
-  (v2/on-joined h #(settle! f)))
+  (spindel/on-joined h #(settle! f)))
 
 ;; ---------------------------------------------------------------------------
 ;; Stall bounds (spec-v2 K5): a stream that sends nothing for its bound stalls
@@ -204,15 +204,15 @@
    `::stalled` when the armed stream of `w` stalled, and runs the arm's soft
    stop when its `:stop?` holds. It never ends otherwise."
   [w]
-  (v2/task
+  (spindel/task
    (loop [stopped nil]
      (let [[step x ms] (watch-step w stopped)]
        (cond
          (= :stalled step) (throw (stalled-ex x))
-         (= :sleep step) (do (v2/sleep x) (recur stopped))
+         (= :sleep step) (do (spindel/sleep x) (recur stopped))
          :else (if (blocking ((:stop? x)))
                  (do (blocking ((:stop! x))) (recur x))
-                 (do (v2/sleep ms) (recur stopped))))))))
+                 (do (spindel/sleep ms) (recur stopped))))))))
 
 (defmacro stall-bounded
   "Run `body` as `cancellable` host work of a child task, raced against the
@@ -225,14 +225,14 @@
   ;; the stall reaches the caller as the timer's failure, through the race
   ;; (an effect), not as a throw after it
   `(let [w# (watch)]
-     (v2/await-any [(v2/task (cancellable (binding [*watch* w#] ~@body)))
-                    (stall-timer w#)])))
+     (spindel/await-any [(spindel/task (cancellable (binding [*watch* w#] ~@body)))
+                         (stall-timer w#)])))
 
 (defn refuse-in-body!
   "Throw `::requires-host` when called inside a body: `operation` is host
    only (it spawns or joins work, or blocks)."
   [operation data]
-  (when (v2/active-run)
+  (when (spindel/active-run)
     (throw (ex-info (str operation " is a host operation: it cannot run inside a body")
                     (merge {:type ::requires-host :operation operation} data)))))
 

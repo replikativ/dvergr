@@ -2,7 +2,7 @@
   "Tests for dvergr.discourse.llm — the LLM-backed participant constructor.
    Uses a mock run-turn-fn to simulate LLM responses; no real API calls."
   (:require [clojure.test :refer [deftest is testing]]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [dvergr.discourse :as d]
             [dvergr.discourse.attention :as attention]
             [dvergr.discourse.llm :as llm]
@@ -80,8 +80,8 @@
    promise of its value."
   [room spin-fn]
   (let [p (promise)]
-    (binding [v2/*world* (:ctx room)]
-      (v2/value-async (spin-fn room) (fn [v _err?] (deliver p v))))
+    (binding [spindel/*world* (:ctx room)]
+      (spindel/value-async (spin-fn room) (fn [v _err?] (deliver p v))))
     p))
 
 (defn- await-spin
@@ -150,7 +150,7 @@
           parent-db (random-uuid)
           fork* (atom nil)]
       (try
-        (binding [v2/*world* (:ctx parent)]
+        (binding [spindel/*world* (:ctx parent)]
           (d/join parent
                   (llm/llm-agent
                    {:id :researcher
@@ -302,7 +302,7 @@
   (testing "Agent replies after a single :complete turn"
     (let [r (test-room :t)
           script (atom [[:complete "Hello, I'm ready to help."]])]
-      (binding [v2/*world* (:ctx r)]
+      (binding [spindel/*world* (:ctx r)]
         (d/join r (llm/llm-agent
                    {:id :researcher
                     :spec {:provider :mock :model "mock"
@@ -332,7 +332,7 @@
                       (do
                         (cc/add-message! chat-ctx {:role :assistant :content "done"})
                         :complete)))]
-      (binding [v2/*world* (:ctx r)]
+      (binding [spindel/*world* (:ctx r)]
         (d/join r (llm/llm-agent {:id :researcher
                                   :spec {:provider :mock :model "mock"}
                                   :run-turn-fn turn-fn})))
@@ -379,7 +379,7 @@
               (do
                 (cc/add-message! chat-ctx {:role :assistant :content "second completed"})
                 :complete)))]
-      (binding [v2/*world* (:ctx r)]
+      (binding [spindel/*world* (:ctx r)]
         (d/join r (llm/llm-agent {:id :worker
                                   :spec {:provider :mock :model "mock"}
                                   :run-turn-fn turn-fn})))
@@ -427,7 +427,7 @@
                        (some #(and (= (:run/id run) (get-in % [:metadata :run-id]))
                                    (= :worker (:from %)))
                              (d/messages r {:limit 20})))))))
-        (binding [v2/*world* (:ctx r)]
+        (binding [spindel/*world* (:ctx r)]
           (d/join r (llm/llm-agent {:id :worker
                                     :spec {:provider :mock :model "mock"}
                                     :run-turn-fn turn-fn})))
@@ -446,7 +446,7 @@
           turn-fn (fn [chat-ctx _opts]
                     (cc/add-message! chat-ctx {:role :assistant :content "lost output"})
                     :complete)]
-      (binding [v2/*world* (:ctx r)]
+      (binding [spindel/*world* (:ctx r)]
         (d/join r (llm/llm-agent {:id :worker
                                   :spec {:provider :mock :model "mock"}
                                   :run-turn-fn turn-fn})))
@@ -470,7 +470,7 @@
           turn-fn (fn [chat-ctx _opts]
                     (cc/add-message! chat-ctx {:role :assistant :content "[SKIP]"})
                     :complete)]
-      (binding [v2/*world* (:ctx r)]
+      (binding [spindel/*world* (:ctx r)]
         (d/join r (llm/llm-agent {:id :worker
                                   :spec {:provider :mock :model "mock"}
                                   :run-turn-fn turn-fn})))
@@ -498,8 +498,8 @@
                                 :run-turn-fn turn-fn})
           inner (:on-message agent)
           dropping (assoc agent :on-message
-                          (fn [p msg] (v2/task (do (v2/await (inner p msg)) nil))))]
-      (binding [v2/*world* (:ctx r)]
+                          (fn [p msg] (spindel/task (do (spindel/await (inner p msg)) nil))))]
+      (binding [spindel/*world* (:ctx r)]
         (d/join r dropping))
       (try
         (d/post! r (d/message :alice :worker "go"))
@@ -515,7 +515,7 @@
           r (test-room-opts {:id :run-leave-mid-turn :store st})
           entered (promise)
           turn-fn (block-until-cancelled-step entered wait-ms)]
-      (binding [v2/*world* (:ctx r)]
+      (binding [spindel/*world* (:ctx r)]
         (d/join r (llm/llm-agent {:id :worker
                                   :spec {:provider :mock :model "mock"}
                                   :run-turn-fn turn-fn})))
@@ -550,7 +550,7 @@
                             (throw (ex-info "the blocked call was never released" {})))
                           (recur))))
                     :complete)]
-      (binding [v2/*world* (:ctx r)]
+      (binding [spindel/*world* (:ctx r)]
         (d/join r (llm/llm-agent {:id :worker
                                   :spec {:provider :mock :model "mock"}
                                   :run-turn-fn turn-fn})))
@@ -582,7 +582,7 @@
           claim! @#'d/claim-obligation!
           paused (promise)
           gate (promise)]
-      (binding [v2/*world* (:ctx r)]
+      (binding [spindel/*world* (:ctx r)]
         (d/join r (llm/llm-agent {:id :worker :spec {:provider :mock :model "mock"} :run-turn-fn turn-fn})))
       ;; the turn has joined and handed its reply over; the participant's
       ;; emission is held just before it claims the reply's obligation, and
@@ -640,7 +640,7 @@
           turn-fn (fn [chat-ctx _opts]
                     (cc/add-message! chat-ctx {:role :assistant :content "[SKIP]"})
                     :complete)]
-      (binding [v2/*world* (:ctx r)]
+      (binding [spindel/*world* (:ctx r)]
         (d/join r (llm/llm-agent {:id :worker
                                   :spec {:provider :mock :model "mock"}
                                   :run-turn-fn turn-fn})))
@@ -658,7 +658,7 @@
           script (atom [[:continue "Step 1: thinking..."]
                         [:continue "Step 2: refining..."]
                         [:complete "Final answer."]])]
-      (binding [v2/*world* (:ctx r)]
+      (binding [spindel/*world* (:ctx r)]
         (d/join r (llm/llm-agent
                    {:id :worker
                     :spec {:provider :mock :model "mock"}
@@ -689,7 +689,7 @@
       (run/watch-runs! key (fn [{:keys [type run]}]
                              (when (and (= :run/finished type) (= (:id r) (:run/room run)))
                                (deliver stopped run))))
-      (binding [v2/*world* (:ctx r)]
+      (binding [spindel/*world* (:ctx r)]
         (d/join r (llm/llm-agent {:id :worker :spec {:provider :mock :model "mock"} :run-turn-fn turn-fn})))
       (d/post! r (d/message :human :worker "first request"))
       (let [record (deref stopped wait-ms ::timeout)]
@@ -722,7 +722,7 @@
                         (reset! stopping nil)
                         (run/cancel-run! id))
                       (apply release args))]
-        (binding [v2/*world* (:ctx r)]
+        (binding [spindel/*world* (:ctx r)]
           (d/join r (llm/llm-agent {:id :worker :spec {:provider :mock :model "mock"} :run-turn-fn turn-fn})))
         (d/post! r (d/message :human :worker "cancel at finalization"))
         (let [record (deref stopped wait-ms ::timeout)]
@@ -737,7 +737,7 @@
     (let [r (test-room :t)
           script (atom [[:continue "partial work"]
                         [:error nil]])]
-      (binding [v2/*world* (:ctx r)]
+      (binding [spindel/*world* (:ctx r)]
         (d/join r (llm/llm-agent
                    {:id :flaky
                     :spec {:provider :mock :model "mock"}
@@ -754,7 +754,7 @@
           ;; message added, no error tag) — the shape a missing provider makes.
           script (atom [[:complete "First answer."]
                         [:complete nil]])]
-      (binding [v2/*world* (:ctx r)]
+      (binding [spindel/*world* (:ctx r)]
         (d/join r (llm/llm-agent
                    {:id :quiet
                     :spec {:provider :mock :model "mock"}
@@ -774,7 +774,7 @@
                                  [:complete "draft v2 with fix"]])
           reviewer-script (atom [[:complete "needs work"]
                                  [:complete "lgtm"]])]
-      (binding [v2/*world* (:ctx r)]
+      (binding [spindel/*world* (:ctx r)]
         (d/join r (llm/llm-agent
                    {:id :coder
                     :spec {:provider :mock :model "mock"}
@@ -797,7 +797,7 @@
   (testing "Theory-of-mind probe on an llm-agent leaves parent state intact"
     (let [r (test-room :t)
           script (atom [[:complete "Hi from the agent"]])]
-      (binding [v2/*world* (:ctx r)]
+      (binding [spindel/*world* (:ctx r)]
         (d/join r (llm/llm-agent
                    {:id :a
                     :spec {:provider :mock :model "mock"}
@@ -873,7 +873,7 @@
           steps    (atom [(block-until-cancelled-step entered wait-ms)
                           (reply-step "steered answer")])
           calls    (atom [])]
-      (binding [v2/*world* (:ctx r)]
+      (binding [spindel/*world* (:ctx r)]
         (d/join r (llm/llm-agent {:id :steer-worker
                                   :spec {:provider :mock :model "mock"}
                                   :budget {:dollars 10.0}
@@ -902,7 +902,7 @@
                          (reply-step "third answer")
                          (reply-step "fourth answer")])
           calls   (atom [])]
-      (binding [v2/*world* (:ctx r)]
+      (binding [spindel/*world* (:ctx r)]
         (d/join r (llm/llm-agent {:id :thread-worker
                                   :spec {:provider :mock :model "mock"}
                                   :budget {:dollars 10.0}
@@ -944,7 +944,7 @@
                              (= :peer (:from incoming-message)))
                       (attention/enqueue :test/peer-chatter)
                       (llm/default-attention-policy context)))]
-      (binding [v2/*world* (:ctx r)]
+      (binding [spindel/*world* (:ctx r)]
         (d/join r (llm/llm-agent {:id :policy-worker
                                   :spec {:provider :mock :model "mock"}
                                   :budget {:dollars 10.0}
@@ -985,7 +985,7 @@
                                       :at :now
                                       :reason :test/authorized-cancel}))]
     (try
-      (binding [v2/*world* (:ctx r)]
+      (binding [spindel/*world* (:ctx r)]
         (d/join r (llm/llm-agent {:id :policy-cancel-worker
                                   :spec {:provider :mock :model "mock"}
                                   :budget {:dollars 10.0}
@@ -1028,7 +1028,7 @@
                                       :at :next-safe-boundary
                                       :reason :test/wait}))]
     (try
-      (binding [v2/*world* (:ctx r)]
+      (binding [spindel/*world* (:ctx r)]
         (d/join r (llm/llm-agent {:id :policy-suspend-worker
                                   :spec {:provider :mock :model "mock"}
                                   :budget {:dollars 10.0}
@@ -1070,7 +1070,7 @@
                                       :at :next-safe-boundary
                                       :reason :test/include-next-round}))]
     (try
-      (binding [v2/*world* (:ctx r)]
+      (binding [spindel/*world* (:ctx r)]
         (d/join r (llm/llm-agent {:id :include-worker
                                   :spec {:provider :mock :model "mock"}
                                   :budget {:dollars 10.0}
@@ -1113,7 +1113,7 @@
                                       :at :after-tool
                                       :reason :test/provider-boundary}))]
     (try
-      (binding [v2/*world* (:ctx r)]
+      (binding [spindel/*world* (:ctx r)]
         (d/join r (llm/llm-agent {:id :deferred-worker
                                   :spec {:provider :mock :model "mock"}
                                   :attention-policy policy
@@ -1163,7 +1163,7 @@
                                       :at :now
                                       :reason :test/include-now}))]
     (try
-      (binding [v2/*world* (:ctx r)]
+      (binding [spindel/*world* (:ctx r)]
         (d/join r (llm/llm-agent {:id :now-worker
                                   :spec {:provider :mock :model "mock"}
                                   :attention-policy policy
@@ -1214,7 +1214,7 @@
                                       :at :now
                                       :reason :test/restart-now}))]
     (try
-      (binding [v2/*world* (:ctx r)]
+      (binding [spindel/*world* (:ctx r)]
         (d/join r (llm/llm-agent {:id :restart-now-worker
                                   :spec {:provider :mock :model "mock"}
                                   :attention-policy policy
@@ -1266,7 +1266,7 @@
                                       :at :quiescent
                                       :reason :test/include-quiescent}))]
     (try
-      (binding [v2/*world* (:ctx r)]
+      (binding [spindel/*world* (:ctx r)]
         (d/join r (llm/llm-agent {:id :quiescent-worker
                                   :spec {:provider :mock :model "mock"}
                                   :attention-policy policy
@@ -1300,7 +1300,7 @@
           entered (promise)
           steps   (atom [(block-until-cancelled-step entered wait-ms)])
           calls   (atom [])]
-      (binding [v2/*world* (:ctx r)]
+      (binding [spindel/*world* (:ctx r)]
         (d/join r (llm/llm-agent {:id :cancel-worker
                                   :spec {:provider :mock :model "mock"}
                                   :budget {:dollars 10.0}
@@ -1321,7 +1321,7 @@
           gate    (promise)
           steps   (atom [(gated-reply-step gate "done under new budget")])
           calls   (atom [])]
-      (binding [v2/*world* (:ctx r)]
+      (binding [spindel/*world* (:ctx r)]
         (d/join r (llm/llm-agent {:id :budget-worker
                                   :spec {:provider :mock :model "mock"}
                                   :budget {:dollars 1.0}
@@ -1344,7 +1344,7 @@
           steps   (atom [(block-until-cancelled-step entered wait-ms)
                          (reply-step "answer from new model")])
           calls   (atom [])]
-      (binding [v2/*world* (:ctx r)]
+      (binding [spindel/*world* (:ctx r)]
         (d/join r (llm/llm-agent {:id :switch-worker
                                   :spec {:provider :mock :model "mock-1"}
                                   :budget {:dollars 10.0}
@@ -1377,7 +1377,7 @@
                         (cc/add-message! chat-ctx
                                          {:role :assistant :content "switched"})
                         :complete)]
-          (binding [v2/*world* (:ctx r)]
+          (binding [spindel/*world* (:ctx r)]
             (d/join r (llm/llm-agent
                        {:id :switch-worker
                         :spec {:provider :old-provider :model "old-model"}})))
@@ -1405,7 +1405,7 @@
                       (cc/add-message! chat-ctx
                                        {:role :assistant :content "inferred"})
                       :complete)]
-        (binding [v2/*world* (:ctx r)]
+        (binding [spindel/*world* (:ctx r)]
           (d/join r (llm/llm-agent
                      {:id :inferred-worker
                       :spec {:model "gpt-5.6-sol"}})))
@@ -1451,7 +1451,7 @@
                            :tool-calls []
                            :usage {:input-tokens 1 :output-tokens 1}
                            :stop-reason :end-turn})]
-            (binding [v2/*world* (:ctx r)]
+            (binding [spindel/*world* (:ctx r)]
               (d/join r (llm/llm-agent
                          {:id :formatter-worker
                           :spec {:model model-id}
@@ -1493,14 +1493,14 @@
         calls (atom [])
         turn-fn (fn [chat-ctx opts]
                   (swap! calls conj
-                         {:ctx (v2/current-world)
+                         {:ctx (spindel/current-world)
                           :provider (:provider opts)
                           :model (:model opts)
                           :model-policy (get-in opts [:tool-ctx :model-policy])})
                   (cc/add-message! chat-ctx {:role :assistant :content "ok"})
                   :complete)]
     (try
-      (binding [v2/*world* (:ctx parent)]
+      (binding [spindel/*world* (:ctx parent)]
         (d/join parent
                 (llm/llm-agent {:id :fork-worker
                                 :spec {:provider :mock :model "mock-1"}
@@ -1552,7 +1552,7 @@
           captured (atom [])
           orig llm/llm-agent]
       (try
-        (binding [v2/*world* (:ctx r)]
+        (binding [spindel/*world* (:ctx r)]
           (let [bare (llm/llm-agent {:id :bare :spec {:provider :mock :model "mock"}
                                      :room-safe? false :on-reply hook
                                      :run-turn-fn (make-mock-turn-fn (atom []))})
@@ -1575,7 +1575,7 @@
     (doseq [[safe? expected] [[true "hi"] [false "[bob · 10:00] hi"]]]
       (let [r (test-room (keyword (str "llm-clone-" safe?)))]
         (try
-          (binding [v2/*world* (:ctx r)]
+          (binding [spindel/*world* (:ctx r)]
             (let [p (llm/llm-agent {:id :cl :spec {:provider :mock :model "mock"}
                                     :room-safe? safe?
                                     :run-turn-fn (make-mock-turn-fn (atom [[:complete "[bob · 10:00] hi"]]))})]

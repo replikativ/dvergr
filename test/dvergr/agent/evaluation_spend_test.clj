@@ -15,7 +15,7 @@
             [dvergr.room.store.datahike :as datahike-store]
             [kontor.governance :as kontor-governance]
             [kontor.resource :as kontor]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [dvergr.runtime.ctx :as rctx]))
 
 (defn- ledger-room [id]
@@ -68,8 +68,8 @@
       (resource/mint! room {:id (random-uuid) :resources {resource/microdollars 100000M}})
       ;; $1 per 1M input tokens, $2 per 1M output: a call costs 200 microdollars
       (with-redefs [registry/pricing-of (fn [_] {:input 1 :output 2})]
-        (let [result (binding [v2/*world* (:ctx room)]
-                       (v2/value (evaluation/evaluate room team :candidate env evaluator {:protocol protocol})))
+        (let [result (binding [spindel/*world* (:ctx room)]
+                       (spindel/value (evaluation/evaluate room team :candidate env evaluator {:protocol protocol})))
               run-id (:run/id result)
               receipt (fn [scope] (room-store/-resource-receipt
                                    (:store room) (resource/spend-debit-id scope 1)))]

@@ -53,7 +53,7 @@
             [dvergr.agent.process :as proc]
             [dvergr.orchestration.stats :as stats]
             [dvergr.rooms.tree :as rooms-tree]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [clojure.string :as str]
             [dvergr.rooms :as rooms]
             [dvergr.tools :as tools]
@@ -122,7 +122,7 @@
                        (ns-io/add-bash-ns! c chat-ctx)
                        (swap! room-sandboxes assoc rid c)
                        c))]
-    (binding [v2/*world* world]
+    (binding [spindel/*world* world]
       (allocation/call-with-scope (fn [] (sci/eval-string* sci-ctx code))))))
 
 (defn- room-post!
@@ -981,7 +981,7 @@
 (defn- run-fork-action!
   "Execute a confirmed fork action and show the result in the tree footer."
   [signals action room]
-  (let [res (binding [v2/*world* (:ctx room)]
+  (let [res (binding [spindel/*world* (:ctx room)]
               (case action
                 :merge   (forks/merge! room)
                 :discard (forks/discard! room)))
@@ -1019,7 +1019,7 @@
                (and text room)
                (do
                  (room-post! room (str "🎤 " text)
-                             #(when (= rid (v2/value (:current-room signals) 5000 nil))
+                             #(when (= rid (spindel/value (:current-room signals) 5000 nil))
                                 (publish! (fn [] (reset! (:status signals) :running)))))
                  (publish! #(reset! rsig nil)))
 
@@ -1113,7 +1113,7 @@
         ;; so it can be merged or discarded later.
         (= key "f")
         (when-let [room (selected-room (tree-c/selected-node @(:tree signals)))]
-          (binding [v2/*world* (:ctx room)]
+          (binding [spindel/*world* (:ctx room)]
             (forks/fork! room)))
 
         ;; `m` — merge the selected FORK back into its parent. Pressing `m` IS the
@@ -1133,7 +1133,7 @@
                   (submit!
                    (fn []
                      (let [res (try
-                                 (binding [v2/*world* (:ctx room)] (forks/reconcile-merge! room))
+                                 (binding [spindel/*world* (:ctx room)] (forks/reconcile-merge! room))
                                  (catch Exception t {:ok? false :error (.getMessage t)}))
                            msg (cond
                                  (and (:ok? res) (:reconciled res))
@@ -1415,30 +1415,30 @@
     (when failure (throw failure))))
 
 (defn- own-task! [own! task]
-  (own! #(v2/release! task))
+  (own! #(spindel/release! task))
   (own! #(do
-           (v2/cancel-task! task)
-           (when-not (v2/await-joined task shutdown-timeout-ms false)
+           (spindel/cancel-task! task)
+           (when-not (spindel/await-joined task shutdown-timeout-ms false)
              (throw (ex-info "TUI task did not join" {}))))))
 
 (defn- publish-to-ui! [world accepting? f]
   (when @accepting?
     (try
-      (v2/send-world! world #(when @accepting? (f)))
+      (spindel/send-world! world #(when @accepting? (f)))
       (catch clojure.lang.ExceptionInfo e
         (when (or @accepting? (not (:spindel/released (ex-data e))))
           (throw e))))))
 
 (defn- start-spinner-driver! [{:keys [world signals]} own!]
   (let [{:keys [status spinner]} signals]
-    (binding [v2/*world* world]
+    (binding [spindel/*world* world]
       (own-task! own!
-                 (v2/task-with {:fork-local true}
-                               (loop []
-                                 (v2/sleep 80)
-                                 (when (= :running (v2/await status))
-                                   (swap! spinner spinner/tick))
-                                 (recur)))))))
+                 (spindel/task-with {:fork-local true}
+                                    (loop []
+                                      (spindel/sleep 80)
+                                      (when (= :running (spindel/await status))
+                                        (swap! spinner spinner/tick))
+                                      (recur)))))))
 
 (defn- start-room-mirror!
   "Follow the selected room's shared transcript and turn lifecycle."
@@ -1448,7 +1448,7 @@
         current-id (atom ::uninitialized)
         selection-watch (Object.)
         unobserve (atom nil)
-        retargets (v2/mailbox world)
+        retargets (spindel/mailbox world)
         watch-key (random-uuid)
         show! (fn [token rid messages]
                 (publish!
@@ -1464,23 +1464,23 @@
                       (if-let [room (when rid (rreg/lookup rid))]
                         (try
                           (reset! unobserve
-                                  (v2/observe! (rmsg/messages-signal room)
-                                               (fn [messages error?]
-                                                 (when-not error?
-                                                   (show! token rid (vec messages))))))
+                                  (spindel/observe! (rmsg/messages-signal room)
+                                                    (fn [messages error?]
+                                                      (when-not error?
+                                                        (show! token rid (vec messages))))))
                           (catch clojure.lang.ExceptionInfo error
                             (when-not (:spindel/released (ex-data error))
                               (throw error))
                             (show! token rid [])))
                         (show! token rid []))))]
-    (own! #(v2/release! retargets))
+    (own! #(spindel/release! retargets))
     (own! #(when-let [withdraw @unobserve] (withdraw)))
     ;; Invalidate queued deliveries at the write, even if the selector spin
     ;; has yet to publish the new room and retarget its source observer.
     (add-watch current-room selection-watch (fn [_ _ _ rid] (reset! current-id rid)))
     (own! #(remove-watch current-room selection-watch))
     (compare-and-set! current-id ::uninitialized
-                      (v2/value current-room shutdown-timeout-ms ::uninitialized))
+                      (spindel/value current-room shutdown-timeout-ms ::uninitialized))
     (turn/watch-room-turns!
      watch-key
      (fn [rid running?]
@@ -1489,25 +1489,25 @@
            (publish! #(when (and (identical? token @selected) (= rid @current-id))
                         (reset! status :idle)))))))
     (own! #(turn/unwatch-room-turns! watch-key))
-    (binding [v2/*world* world]
+    (binding [spindel/*world* world]
       (own-task! own!
-                 (v2/task-with {:fork-local true}
-                               (loop []
-                                 (let [target (v2/take! retargets)]
-                                   (v2/offload #(retarget! target)))
-                                 (recur))))
-      (let [selection (v2/spin (iv/get-new (v2/track current-room)))]
-        (own! #(v2/release! selection))
-        (own! (v2/observe! selection
-                           (fn [rid error?]
-                             (when-not error?
-                               (let [token (Object.)]
-                                 (reset! selected token)
-                                 (v2/post! retargets [token rid]))))))))))
+                 (spindel/task-with {:fork-local true}
+                                    (loop []
+                                      (let [target (spindel/take! retargets)]
+                                        (spindel/offload #(retarget! target)))
+                                      (recur))))
+      (let [selection (spindel/spin (iv/get-new (spindel/track current-room)))]
+        (own! #(spindel/release! selection))
+        (own! (spindel/observe! selection
+                                (fn [rid error?]
+                                  (when-not error?
+                                    (let [token (Object.)]
+                                      (reset! selected token)
+                                      (spindel/post! retargets [token rid]))))))))))
 
 (defn- room-view-data [rid expanded?]
   (when-let [room (rreg/lookup rid)]
-    (binding [v2/*world* (:ctx room)]
+    (binding [spindel/*world* (:ctx room)]
       {:room-id rid
        :title (:title room)
        :participants (vec (keys @(:participants room)))
@@ -1516,12 +1516,12 @@
        :fork-detail (forks/detail room)})))
 
 (defn- tree-view-data [daemon-world tree]
-  (binding [v2/*world* daemon-world]
+  (binding [spindel/*world* daemon-world]
     (let [room-stats (into {}
                            (keep (fn [node]
                                    (when-let [room (rreg/lookup (:id node))]
                                      [(:id node)
-                                      (binding [v2/*world* (:ctx room)]
+                                      (binding [spindel/*world* (:ctx room)]
                                         (rstats/room-stats room))])))
                            (mapcat #(tree-seq (comp seq :children) :children %) (:roots tree)))
           agent-stats (into {} (map (fn [{:keys [id]}] [id (stats/get-stats id {:summary? false})])) (:agents tree))]
@@ -1568,58 +1568,58 @@
                          (tel/log! {:level :warn :id ::snapshot-failed :error e}
                                    "TUI display data refresh failed")))))]
     (when-let [source-signal (rooms-tree/tree-signal)]
-      (own! (v2/observe! source-signal
-                         (fn [value error?]
-                           (when-not error?
-                             (reset! source value)
-                             (wake!))))))
-    (binding [v2/*world* world]
-      (let [selection (v2/spin
-                       [(iv/get-new (v2/track view-mode))
-                        (iv/get-new (v2/track current-room))
-                        (iv/get-new (v2/track ctx-expanded?))
-                        (iv/get-new (v2/track config-agent))
-                        (iv/get-new (v2/track config-field-idx))
-                        (iv/get-new (v2/track config-editing?))
-                        (iv/get-new (v2/track chat-ctx))])]
-        (own! #(v2/release! selection))
-        (own! (v2/observe! selection
-                           (fn [value error?]
-                             (when-not error?
-                               (reset! latest [(Object.) value])
-                               (wake!))))))
+      (own! (spindel/observe! source-signal
+                              (fn [value error?]
+                                (when-not error?
+                                  (reset! source value)
+                                  (wake!))))))
+    (binding [spindel/*world* world]
+      (let [selection (spindel/spin
+                       [(iv/get-new (spindel/track view-mode))
+                        (iv/get-new (spindel/track current-room))
+                        (iv/get-new (spindel/track ctx-expanded?))
+                        (iv/get-new (spindel/track config-agent))
+                        (iv/get-new (spindel/track config-field-idx))
+                        (iv/get-new (spindel/track config-editing?))
+                        (iv/get-new (spindel/track chat-ctx))])]
+        (own! #(spindel/release! selection))
+        (own! (spindel/observe! selection
+                                (fn [value error?]
+                                  (when-not error?
+                                    (reset! latest [(Object.) value])
+                                    (wake!))))))
       (own-task! own!
-                 (v2/task-with {:fork-local true}
-                               (loop []
-                                 (v2/offload #(do
-                                                (.poll wake 2500 TimeUnit/MILLISECONDS)
-                                                (when @latest (refresh!))))
-                                 (recur)))))))
+                 (spindel/task-with {:fork-local true}
+                                    (loop []
+                                      (spindel/offload #(do
+                                                          (.poll wake 2500 TimeUnit/MILLISECONDS)
+                                                          (when @latest (refresh!))))
+                                      (recur)))))))
 
 (defn- start-background-work! [world publish! own!]
-  (let [jobs (v2/mailbox world)]
-    (own! #(v2/release! jobs))
-    (binding [v2/*world* world]
+  (let [jobs (spindel/mailbox world)]
+    (own! #(spindel/release! jobs))
+    (binding [spindel/*world* world]
       (own-task! own!
-                 (v2/task-with {:fork-local true}
-                               (loop []
-                                 (let [job (v2/take! jobs)]
-                                   (v2/release!
-                                    (v2/task
-                                     (try
-                                       (v2/offload job)
-                                       (catch InterruptedException e (throw e))
-                                       (catch Exception e
-                                         (tel/log! {:level :warn :id ::background-failed :error e}
-                                                   "TUI background operation failed"))))))
-                                 (recur)))))
-    (fn [job] (publish! #(v2/post! jobs job)))))
+                 (spindel/task-with {:fork-local true}
+                                    (loop []
+                                      (let [job (spindel/take! jobs)]
+                                        (spindel/release!
+                                         (spindel/task
+                                          (try
+                                            (spindel/offload job)
+                                            (catch InterruptedException e (throw e))
+                                            (catch Exception e
+                                              (tel/log! {:level :warn :id ::background-failed :error e}
+                                                        "TUI background operation failed"))))))
+                                      (recur)))))
+    (fn [job] (publish! #(spindel/post! jobs job)))))
 
 (defn run
   "Run the dashboard until the user quits. Dvergr owns its UI world because
    its spinner, room mirror and snapshot driver share it with the controller."
   [daemon]
-  (let [world (v2/world {:inline? false})
+  (let [world (spindel/world {:inline? false})
         accepting? (atom true)
         controller (atom nil)
         cleanups (atom [])
@@ -1683,8 +1683,8 @@
            (concat
             (when-let [app @controller] [(:stop! app)])
             (rseq @cleanups)
-            [#(v2/release-world! world)
-             #(when-not (v2/await-complete world shutdown-timeout-ms false)
+            [#(spindel/release-world! world)
+             #(when-not (spindel/await-complete world shutdown-timeout-ms false)
                 (throw (ex-info "dvergr TUI world did not complete" {})))]))
           (catch Throwable error
             (if-let [^Throwable primary @failure]

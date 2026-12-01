@@ -27,7 +27,7 @@
             [dvergr.model.registry :as registry]
             [dvergr.room.store.memory :as memory]
             [dvergr.tools :as tools]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (defn- sorted-log [log] (sort-by :seq log))
 
@@ -108,7 +108,7 @@
       (chat-context/add-message! chat-ctx {:role :assistant :content t2/first-agent-message})
       (doseq [m history] (chat-context/add-message! chat-ctx m))
       (let [outcome (loop [step 0]
-                      (let [o (binding [v2/*world* (:ctx room)]
+                      (let [o (binding [spindel/*world* (:ctx room)]
                                 (chat-agent/run-agent-turn!
                                  chat-ctx {:provider provider :model model :tools tool-map
                                            :tool-ctx tool-ctx :auto-compact? false :turn-number step}))]

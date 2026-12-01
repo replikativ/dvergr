@@ -7,7 +7,7 @@
             [dvergr.sandbox :as sandbox]
             [malli.core :as m]
             [dvergr.runtime.ctx :as runtime]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (defn- eval-in [sci-ctx world code]
   (let [r (sandbox/eval-code sci-ctx code :execution-context world)]
@@ -49,7 +49,7 @@
         (let [doc (eval-in sci-ctx ec "(sandbox/doc 'user)")]
           (is (str/includes? doc "schema: [:=> [:cat [:map"))
           (is (str/includes? doc "schema: [:=> [:cat :string] :string]"))))
-      (finally (v2/release-world! ec)))))
+      (finally (spindel/release-world! ec)))))
 
 (deftest registrations-fork-with-the-world
   (let [parent (runtime/world)
@@ -63,5 +63,5 @@
           (eval-in sci-ctx child "(m/=> only-in-child [:=> [:cat :int] :int])")
           (is (= '#{available-count only-in-child} (registered child)) "the child inherits and extends")
           (is (= '#{available-count} (registered parent)) "the parent never sees the child's registration")
-          (finally (v2/release-world! child))))
-      (finally (v2/release-world! parent)))))
+          (finally (spindel/release-world! child))))
+      (finally (spindel/release-world! parent)))))

@@ -33,7 +33,7 @@
         ;; Published SCI sources verified against the reviewed SCI#5 fix.
         ;; replikativ.9: forks and retire never wait for an evaluation (a fork
         ;; may be taken from inside one), read-only host namespaces; what
-        ;; spindel's v2.sci needs (port step 6).
+        ;; org.replikativ.spindel.sci needs.
         ;; 0.15.60-replikativ.1: upstream 0.15.60 merged (ns introspection
         ;; under :deny, built-in multimethods need :unrestricted, known issues
         ;; in its CHANGELOG).
@@ -51,78 +51,12 @@
         ;; class file names stay under the 255-byte limit (build-harness).
         org.replikativ/partial-cps {:mvn/version "0.1.74"}
 
-        ;; Spindel — Reactive runtime with CoW forking.
-        ;; 0.1.35 (#27 lost-wakeup redesign + follow-ups): continuation
-        ;; failures reject the owning spin (spawn!/supervisor observe
-        ;; them), one-shot waiter handoffs run as :cont-resume events
-        ;; with a transactional pop+enqueue, engine-wide fault hook
-        ;; (engine.fault/set-fault-reporter!). Forks inherit NO events —
-        ;; an event is delivered in exactly one world; in-flight mailbox
-        ;; claims are undone in the fork (spindel#30, fixes the
-        ;; duplicate room-log writes 0.1.31 caused in hire!). Node-record
-        ;; invariant enforced at field-write sites (spindel#31/#32).
-        ;; Pubsub buffers are atom-backed (spindel#34/#35): the JVM
-        ;; LinkedList buffers were a cross-thread data race that could
-        ;; silently lose one delivery in exactly OUR bus topology
-        ;; (mailbox→mult→tap→pub→topic-mult→tap) under load.
-        ;; Substrate for the durable-cursor bus pump + supervisor
-        ;; restart.
-        ;; 0.1.44 includes structured work admission, cancellation hand-back,
-        ;; canonical inference worlds, and forkable SCI world components.
-        ;; 0.1.48 adds falsey deferred values (#50), spawn success
-        ;; observation (#49), reusable affine world scopes (#51), and seeded
-        ;; inference draws with correct MCMC replay (#54).
-        ;; 0.1.49 adds world-backed finite MCTS (`spindel.search.mcts`, #52).
-        ;; 0.1.52 fixes overlay tombstones reviving as {} instead of nil in a
-        ;; fork (#53): a reaped spin node re-registered under the same id threw
-        ;; at settlement and left the room unable to heal.
-        ;; 0.1.53 adds savepoints, traces and replay, portable savepoints, a
-        ;; resource authority on world.scope, pinned components; MCMC on traces;
-        ;; pubsub pulls from the first demand (`start-mult!`/`start-pub!` for
-        ;; buffer-only taps); needs partial-cps 0.1.63 (lost-continuation fixes).
-        ;; 0.1.54 signals an access to a runtime atom, deferred or mailbox from
-        ;; a world with no state for it (`spindel.missing-state`; the tests throw).
-        ;; 0.1.85: settlement by intent (`register!` :intents/:stamp/
-        ;; :parent-footprint; merge-fork!, copy families and checkpoint!
-        ;; replay a room's :book instead of merging datoms), and review sees
-        ;; intents and the parent's claims; inference measures of pure
-        ;; particles hold Samples (read worlds via `measure/world-descriptors`).
-        ;; 0.1.88: every inference method runs on savepoints, :world-policy
-        ;; :fork included (the coordinator is retired): each canonical
-        ;; particle runs the whole model in a fork of the caller's world; a
-        ;; particle's slot is [:inference :slot]. world.scope/copy! splits a
-        ;; world's budget between copies.
-        ;; 0.1.89: canonical particles are copies of worlds; 0.1.90: effect
-        ;; adapters as functions (foerster's effects in ClojureScript).
-        ;; 0.1.96: trace :until and replay :seed, O(log n) world release,
-        ;; runs release what they held (resample-move SMC).
-        ;; 0.1.106: awaiting a queued mailbox message or an assigned deferred
-        ;; no longer nests a trampoline per iteration (a work/parallel runner
-        ;; with a backlog died of StackOverflowError and hung its completion);
-        ;; a dead work runner fails its completion.
-        ;; 0.1.107: a body started inside another body (spawn!, an inline
-        ;; executor's child, a generator step) runs in its own trampoline, so
-        ;; its loop no longer stops at the first synchronous await.
-        ;; 0.1.110/0.1.111: cancellation is claimed exactly once. A spin that
-        ;; parks while it is cancelled is rejected (#116, a cancelled job
-        ;; stayed :running); child awaits, inline child completion and a
-        ;; directly cancelled race no longer strand or double-run their
-        ;; continuations (#118).
-        ;; 0.1.113: SCI code gets an opaque name for its world, not the
-        ;; ExecutionContext; clojure.lang.Var/Namespace are closed classes;
-        ;; bound-fn runs in the fork it is called in (#121).
-        ;; Nil-grant authority initialization is required, including forks of
-        ;; plain Room contexts, source-preserving failed-copy recovery, and
-        ;; independent Sessions at fork creation (spindel#145/#146).
-        ;; Reviewed staged-interpreter publication API (Spindel PR #147).
-        ;; Historical savepoint forks own isolated workspaces; settlement joins
-        ;; native overlay disposal. 0.1.148 adds exact native checkpoint
-        ;; admission, construction recovery and reactive lifetime corrections.
-        ;; 0.1.149 retains failed SCI construction cleanup for retry;
-        ;; 0.1.150 fixes await/mult lost wakeups and untap cancellation races.
-        ;; Engine v2: Z#66 cleanup (slices 1+2), no-change refusals (§5.1), restart rule.
+        ;; Spindel — world-based reactive runtime with copy-on-write forks.
+        ;; 041e3dbb: the single runtime under its final namespaces
+        ;; (org.replikativ.spindel.{core,combinators,seq,sci,yggdrasil,...});
+        ;; the legacy runtime and the interim names are gone.
         org.replikativ/spindel     {:git/url "https://github.com/replikativ/spindel"
-                                    :git/sha "787e501adf9a4288df80e6f71fdb8c0d6293e50e"
+                                    :git/sha "041e3dbbb1014aa5b5daeef195f20870b3280d57"
                                     :exclusions [org.replikativ/yggdrasil]}
         ;; probabilistic inference in forkable worlds, split out of spindel:
         ;; the sandbox's infer/ and dist/ namespaces (foerster.core, .dist).
@@ -133,14 +67,14 @@
         ;; 0.1.114: particle MCMC, exact enumeration and PMMH in foerster.sandbox, foerster.core's
         ;; re-exported effects, the current distributions; MIT licence.
         ;; The engine-v2 Foerster port joins inference work on sandbox cancellation.
+        ;; 7b67d0be: Foerster on Spindel's final namespaces.
         org.replikativ/foerster    {:git/url "https://github.com/replikativ/foerster"
-                                    :git/sha "047110f2c23b5454cc800de046f85973494e6451"
+                                    :git/sha "7b67d0be75a12094f114d12f87bc62f9279ab876"
                                     :exclusions [org.replikativ/spindel]}
 
         ;; muschel — bash → AST → safely runnable shell.
-        ;; muschel.session.spindel is fork-aware via spindel/fork-context
-        ;; so a forked chat-ctx gets an isolated muschel session
-        ;; (jobs, cd, env) for free.
+        ;; Its optional muschel.session.spindel targets the retired Spindel
+        ;; runtime; Dvergr never loads it (muschel's own port owns it).
         ;; 0.2.18 is the release that carries the Geschichte-workspace mount
         ;; API this branch's agent workspaces are built on (isolated worktrees,
         ;; checkout semantics delegated to Geschichte, Git served from a virtual
@@ -237,7 +171,7 @@
         org.replikativ/katzen      {:mvn/version "0.1.11"}}
 
  :aliases
- ;; spindel-tui stays pinned to engine-v2 until its consolidation release.
+ ;; spindel-tui is pinned to its engine-v2 on Spindel's final namespaces.
  ;; :dev, :test, :benchmarks, :repl and :cli cap the heap, so those JVMs
  ;; cannot grow to the JVM's default (a quarter of RAM) beside other JVMs on a
  ;; shared machine. Other aliases and plain invocations are not capped. An
@@ -252,7 +186,7 @@
                        io.forward/clojure-mail {:mvn/version "1.0.8"} ; mail intake
                        org.replikativ/briefkasten {:mvn/version "0.1.2"} ; briefkasten (mail)
                        org.replikativ/spindel-tui {:git/url "https://github.com/replikativ/spindel-tui"
-                                                   :git/sha "f2b4855603dc17dc0631d3720ec3701973277568"}
+                                                   :git/sha "92f19902ff3c029b20fb8ed70064e0bbec8c7002"}
                        org.replikativ/pg-datahike {:mvn/version "0.1.319"}
                        org.xerial/sqlite-jdbc {:mvn/version "3.50.3.0"}
                        org.replikativ/rechentafel {:mvn/version "0.1.11"} ; SpreadsheetBench
@@ -270,7 +204,7 @@
                        io.forward/clojure-mail {:mvn/version "1.0.8"} ; mail intake
                        org.replikativ/briefkasten {:mvn/version "0.1.2"} ; briefkasten (mail)
                        org.replikativ/spindel-tui {:git/url "https://github.com/replikativ/spindel-tui"
-                                                   :git/sha "f2b4855603dc17dc0631d3720ec3701973277568"}
+                                                   :git/sha "92f19902ff3c029b20fb8ed70064e0bbec8c7002"}
                        org.replikativ/pg-datahike {:mvn/version "0.1.319"}
                        org.xerial/sqlite-jdbc {:mvn/version "3.50.3.0"}
                        org.replikativ/rechentafel {:mvn/version "0.1.11"} ; SpreadsheetBench
@@ -314,9 +248,9 @@
                      io.github.nextjournal/markdown {:mvn/version "0.7.222"}}}
 
   ;; Drop back to sibling repos when opening upstream PRs.
-  ;; spindel is not here: on migration/spindel-v2 it is pinned to an
-  ;; engine-v2 git sha that foerster shares; a local checkout must be on that
-  ;; branch, so override it explicitly with -Sdeps when needed.
+  ;; spindel is not here: it is pinned to a git sha that foerster shares; a
+  ;; local checkout must be at that commit, so override it explicitly with
+  ;; -Sdeps when needed.
   ;; Also includes muschel — `:deps` pins the published version, but
   ;; if you need to develop muschel-side fixes in parallel, activate
   ;; this alias to override.
@@ -332,7 +266,7 @@
                        org.replikativ/scriptum    {:local/root "../scriptum"}
                        org.replikativ/yggdrasil   {:local/root "../yggdrasil" :exclusions [is.simm/partial-cps]}
                        org.replikativ/spindel-tui {:git/url "https://github.com/replikativ/spindel-tui"
-                                                   :git/sha "f2b4855603dc17dc0631d3720ec3701973277568"}
+                                                   :git/sha "92f19902ff3c029b20fb8ed70064e0bbec8c7002"}
                        org.replikativ/muschel     {:local/root "../muschel"}}}
 
   ;; CLI: the user-facing entry. Starts daemon + nREPL + TUI.
@@ -342,7 +276,7 @@
   ;; because spindel-tui is on the classpath via this alias.
   :cli {:extra-paths ["src-clients"]
         :extra-deps  {org.replikativ/spindel-tui {:git/url "https://github.com/replikativ/spindel-tui"
-                                                  :git/sha "f2b4855603dc17dc0631d3720ec3701973277568"}
+                                                  :git/sha "92f19902ff3c029b20fb8ed70064e0bbec8c7002"}
                       metosin/reitit-ring {:mvn/version "0.7.2"} metosin/reitit-malli {:mvn/version "0.7.2"} metosin/reitit-middleware {:mvn/version "0.7.2"} metosin/reitit-swagger {:mvn/version "0.7.2"} io.github.nextjournal/markdown {:mvn/version "0.7.222"} ; web (reitit, sans swagger-ui — add reitit-swagger-ui for the /docs page)
                       io.forward/clojure-mail    {:mvn/version "1.0.8"}    ; mail intake
                       org.replikativ/briefkasten {:mvn/version "0.1.2"} ; briefkasten (mail)

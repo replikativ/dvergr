@@ -22,7 +22,7 @@
             [clojure.test :refer [deftest is testing]]
             [dvergr.sandbox :as sandbox]
             [dvergr.runtime.ctx :as ctx]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (def ^:private agent-facing-namespaces
   "dvergr's own vocabulary — the namespaces an agent is pointed at that we
@@ -55,7 +55,7 @@
                    "(clojure.repl/doc …) and (find-doc …) answer nothing for "
                    "them. Document them with dvergr.sandbox.ns.doc/with-docs:\n  "
                    (str/join "\n  " missing)))))
-      (finally (v2/release-world! ec)))))
+      (finally (spindel/release-world! ec)))))
 
 (deftest documentation-is-actually-reachable-from-inside
   (let [ec      (ctx/world)
@@ -73,4 +73,4 @@
               "a documented fn must not render as the hollow fallback")
           (is (not (re-find #"no docstring" (str (:value doc-out))))
               "…nor claim it has no docstring")))
-      (finally (v2/release-world! ec)))))
+      (finally (spindel/release-world! ec)))))

@@ -24,7 +24,7 @@
             [dvergr.substrate.store-ids :as store-ids]
             [dvergr.system.db :as sdb]
             [dvergr.test-support :as ts]
-            [org.replikativ.spindel.v2.core :as v2])
+            [org.replikativ.spindel.core :as spindel])
   (:import [java.lang.ref WeakReference]))
 
 (defn- closed-room-with-a-finished-run
@@ -173,7 +173,7 @@
       (data-ns/install-foerster! interpreter root)
       (is (some? (.get ^java.util.Map @#'data-ns/foerster-sessions (:env interpreter))))
       (WeakReference. (:env interpreter))
-      (finally (v2/release-world! root)))))
+      (finally (spindel/release-world! root)))))
 
 (deftest a-dropped-interpreters-foerster-session-is-collected
   ;; foerster-sessions is weakly keyed by the interpreter's env: its value
@@ -210,8 +210,8 @@
 
 (defn- spawned-in-the-room [room n]
   (vec (for [_ (range n)]
-         (let [h (room-scope/spawn! (:ctx room) @(:runtime room) #(v2/task (Object.)))]
-           (is (true? (v2/await-joined h 5000 false)))
+         (let [h (room-scope/spawn! (:ctx room) @(:runtime room) #(spindel/task (Object.)))]
+           (is (true? (spindel/await-joined h 5000 false)))
            (WeakReference. h)))))
 
 (deftest a-rooms-owner-keeps-no-task-it-spawned

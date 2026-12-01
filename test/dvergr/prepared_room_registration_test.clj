@@ -14,7 +14,7 @@
             [dvergr.system.room-preparation :as preparation]
             [dvergr.system.rooms :as systems]
             [dvergr.runtime.ctx :as rctx]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 ;; Immutable Datahike values, no native store leases. Real Room constructors,
 ;; registry hooks, the room's tasks and Run admission live in the prepared
@@ -46,16 +46,16 @@
          (finally
            (doseq [room (registry/list-rooms) :when (identical? ctx (:ctx room))]
              (is (nil? (discourse/close-room! room))))
-           (v2/release-world! ctx))))))
+           (spindel/release-world! ctx))))))
 
 (defn- in-body
   "`(f)` called inside a v2 task body (of a world of its own); its value."
   [f]
-  (let [w (v2/world) result (promise)]
-    (binding [v2/*world* w]
-      (v2/task (deliver result (f))))
+  (let [w (spindel/world) result (promise)]
+    (binding [spindel/*world* w]
+      (spindel/task (deliver result (f))))
     (try (deref result 3000 ::timeout)
-         (finally (v2/release-world! w)))))
+         (finally (spindel/release-world! w)))))
 
 (defn- attempt [f] (try (f) nil (catch Throwable error error)))
 
@@ -153,7 +153,7 @@
      (with-redefs [db/all-rooms (fn [] [(dh/pull @control '[*] [:room/id id])])
                    db/room-by-slug (fn [_] (dh/pull @control '[*] [:room/id id]))
                    ;; a world dvergr did not make for a room
-                   systems/provision-room! (fn [_] {:room-ctx (v2/world)})
+                   systems/provision-room! (fn [_] {:room-ctx (spindel/world)})
                    systems/default-workspace (fn [& _] (throw (AssertionError. "No foreign source IO")))
                    rooms/room-store (fn [& _] (throw (AssertionError. "No foreign messages IO")))]
        (rooms/hydrate-registry! (host-policy (fn [& _] (throw (AssertionError. "No foreign attestation")))))
@@ -236,7 +236,7 @@
   (fixture
    (fn [{:keys [id ctx contexts errors makes]}]
      ;; a world dvergr did not make for a room
-     (let [foreign (v2/world)]
+     (let [foreign (spindel/world)]
        (try
          (swap! contexts assoc-in [id :ctx] foreign)
          (is (= ::rooms/not-prepared
@@ -245,7 +245,7 @@
          (is (empty? @errors))
          (finally
            (swap! contexts assoc-in [id :ctx] ctx)
-           (v2/release-world! foreign))))
+           (spindel/release-world! foreign))))
      (let [room (rooms/register-prepared-room! id)
            foreign (assoc room :ctx (rctx/world))]
        ;; Other lifecycle hooks correctly refuse replacing a live incarnation.
@@ -269,7 +269,7 @@
            (is (identical? failure (.getCause error)))
            (is (identical? error (get @errors id)))
            (is (= :closed (run/admission {:id (store/slug->room-id slug) :ctx ctx})))
-           (is (nil? (v2/get-in-world ctx [:dvergr/run-admissions])) "no admission flag in world state")
+           (is (nil? (spindel/get-in-world ctx [:dvergr/run-admissions])) "no admission flag in world state")
            (is (nil? (registry/lookup (store/slug->room-id slug))))
            (is (some? (attempt #(rooms/register-prepared-room! id))))
            (is (= 1 @makes))

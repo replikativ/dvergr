@@ -44,7 +44,7 @@
    On fork-room, the agent is re-created fresh (no history carryover; this
    matches ToM probe semantics). Future: snapshot-based history carryover."
   (:require [clojure.string :as str]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [dvergr.runtime.host :as host]
             [dvergr.discourse :as d]
             [dvergr.discourse.attention :as attention]
@@ -119,25 +119,25 @@
    failed releases for its next explicit close. A room-less participant has no lease."
   [participant construct publish]
   (let [room (:room participant)
-        lease-d (v2/deferred (v2/current-world))
+        lease-d (spindel/deferred (spindel/current-world))
         cleanups (atom ())
         initial (promise)
         current (atom initial)
-        prepared (v2/task
-                  (let [lease (v2/await lease-d)]
+        prepared (spindel/task
+                  (let [lease (spindel/await lease-d)]
                     (host/blocking
                      (let [value (construct lease (fn [f] (swap! cleanups conj f) nil))]
                        (if lease
                          (preparation/with-current! lease #(publish value))
                          (publish value))))))]
     (host/after-join! prepared #(release-preparation! cleanups participant initial))
-    (v2/task
+    (spindel/task
      (let [lease (when room
                    (try
                      (host/blocking
                       (preparation/admit!
                        room participant
-                       {:cancel! #(v2/cancel-task! prepared)
+                       {:cancel! #(spindel/cancel-task! prepared)
                         :cleanup-error #(let [result (deref initial 0 nil)]
                                           (when (instance? Throwable result) result))
                         :retry-cleanup!
@@ -154,10 +154,10 @@
                                                                        {:type ::preparation-not-joined})))))
                         :finished? #(true? (deref @current 0 nil))}))
                      (catch Throwable t
-                       (v2/cancel-task! prepared)
+                       (spindel/cancel-task! prepared)
                        (throw t))))]
-       (v2/deliver! lease-d lease)
-       (let [value (v2/await prepared)
+       (spindel/deliver! lease-d lease)
+       (let [value (spindel/await prepared)
              acknowledgement (host/blocking @initial)]
          (when (instance? Throwable acknowledgement) (throw acknowledgement))
          value)))))
@@ -507,7 +507,7 @@
    settles its Run itself (`run/settle!`)."
   [{:keys [p room id msg run-id obligation chat-ctx runtime turn-ctx spec-atom
            compaction-opts race-compaction? run-turn-fn tools on-reply attention-policy]}]
-  (v2/task
+  (spindel/task
    (let [compaction (atom nil)]
      (let [posted   (atom (host/blocking (turn/tool-activity-count chat-ctx)))
            pending-safe-inclusions (atom [])
@@ -656,7 +656,7 @@
              (when (and race-compaction? (nil? @compaction)
                         (host/blocking (compaction/should-compact? chat-ctx)))
                (reset! compaction
-                       (v2/task
+                       (spindel/task
                         (host/blocking
                          (try (compaction/maybe-compact!
                                chat-ctx :model (:model compaction-opts))
@@ -695,9 +695,9 @@
                    (if-let [start @ahead]
                                    ;; Arbiter: reads the inbox ahead of the
                                    ;; participant until the call settles.
-                     (let [done (v2/spin {::llm-done (v2/await (:done h))})]
+                     (let [done (spindel/spin {::llm-done (spindel/await (:done h))})]
                        (loop [pos start]
-                         (let [r (v2/await-any [pos done])]
+                         (let [r (spindel/await-any [pos done])]
                            (cond
                              (and (map? r) (contains? r ::llm-done))
                              (do (reset! ahead pos)
@@ -706,7 +706,7 @@
                                              ;; the room's log ended: wait for the call
                              (nil? r)
                              (do (reset! ahead nil)
-                                 {:tag :llm-done :result (v2/await (:done h))})
+                                 {:tag :llm-done :result (spindel/await (:done h))})
 
                              :else
                              (let [[m nx] r]
@@ -764,7 +764,7 @@
                                              (recur nx))))))))))))
                                    ;; No inbox (room-less participant that was
                                    ;; never joined): plain await, no steering.
-                     {:tag :llm-done :result (v2/await (:done h))})]
+                     {:tag :llm-done :result (spindel/await (:done h))})]
                          ;; Mirror this turn's tool calls into the room as 🔧
                          ;; play-by-play rows (same as daemon agents).
                (when room
@@ -787,7 +787,7 @@
                                      ;; a steer: the call settles softly (the
                                      ;; :cancel? poll), keeping history coherent
                      (host/blocking (cc/set-status! chat-ctx :cancelled)))
-                   (v2/await (:done h))
+                   (spindel/await (:done h))
                    (host/blocking
                     (cc/set-status! chat-ctx :active)
                                    ;; `:next-safe-boundary` is reached when the
@@ -849,7 +849,7 @@
                              (host/blocking (drain-inclusions! pending-safe-inclusions))
                              (recur (inc turn)))))))))
                        ;; a compaction still in flight ends with the turn
-         (when-let [c @compaction] (v2/await c))
+         (when-let [c @compaction] (spindel/await c))
 
                      ;; Resolve the final safe boundary, then quiescence. Keeping
                      ;; these queues distinct makes `:quiescent` strictly later
@@ -939,7 +939,7 @@
            ;; (:dev-toolbelt / :knowledge-worker) or an explicit tool set.
            tools       tools/minimal-coding-tools}}]
   {:pre [(keyword? id) (map? spec)]}
-  (let [ctx       (or ctx (v2/current-world))
+  (let [ctx       (or ctx (spindel/current-world))
         sandbox   (some-> sandbox extensions/checked-ids)
         ;; Room-less FALLBACK working ctx (sidecar / tests). When the
         ;; agent is joined to a ROOM, the per-[room,agent] room-context ctx is
@@ -974,7 +974,7 @@
             :ctx ctx
             :on-message
             (fn [p msg]
-              (v2/task
+              (spindel/task
                (let [room     (:room p)        ; the Room this participant is joined to
                      turn-ctx (if room (:ctx room) ctx)  ; run the turn in the ROOM's world
                    ;; Per-[room,agent] working chat-ctx (design D): seeded from the
@@ -982,7 +982,7 @@
                    ;; persistence across restart/fork). Room-less → the fallback ctx.
                    ;; Directives AND the turn loop share this resolved chat-ctx.
                      runtime
-                     (v2/await
+                     (spindel/await
                       (prepare-participant
                        p
                        (fn [lease own-cleanup!]
@@ -1066,7 +1066,7 @@
                                           :attention-policy attention-policy})]
                      ;; before `work` runs: it starts after this slice
                      (when run-id (run/own! run-id work))
-                     (v2/await work))))))
+                     (spindel/await work))))))
 
             :factory
             (fn [new-ctx]

@@ -9,7 +9,7 @@
 
    Budget tracking uses microdollars (μ$) as the numéraire:
    1 USD = 1,000,000 μ$"
-  (:require [org.replikativ.spindel.v2.core :as v2]
+  (:require [org.replikativ.spindel.core :as spindel]
             [dvergr.runtime.ctx :as runtime-ctx]
             [dvergr.chat.schema :as schema]
             [dvergr.chat.accounting :as acct]
@@ -71,7 +71,7 @@
   [chat-ctx k]
   (let [h (get chat-ctx k)
         w (selected-execution-context chat-ctx)]
-    (if (identical? w (:spindel-ctx chat-ctx)) h (v2/in-world w h))))
+    (if (identical? w (:spindel-ctx chat-ctx)) h (spindel/in-world w h))))
 
 (defn sci-context
   "Resolve `chat-ctx`'s SCI interpreter in the bound world, falling back to
@@ -486,9 +486,9 @@
 
         ;; Signals of the owning world.
         [messages-signal budget-signal status-signal]
-        [(v2/signal spindel-ctx [])
-         (v2/signal spindel-ctx initial-budget)
-         (v2/signal spindel-ctx :active)]
+        [(spindel/signal spindel-ctx [])
+         (spindel/signal spindel-ctx initial-budget)
+         (spindel/signal spindel-ctx :active)]
 
         ;; Create chat entity in datahike — only when fresh; on restore
         ;; we don't want :chat/budget-total / :chat/budget-used clobbered.

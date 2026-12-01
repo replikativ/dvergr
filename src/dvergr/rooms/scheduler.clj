@@ -26,8 +26,8 @@
             [dvergr.room.registry :as rreg]
             [dvergr.sandbox :as sandbox]
             [dvergr.scheduler.cron :as cron]
-            [org.replikativ.spindel.v2.core :as v2]
-            [org.replikativ.spindel.v2.combinators :as vc]
+            [org.replikativ.spindel.core :as spindel]
+            [org.replikativ.spindel.combinators :as comb]
             [dvergr.runtime.room-scope :as room-scope]
             [dvergr.runtime.host :as host]
             [hasch.core :as hasch]
@@ -94,9 +94,9 @@
    room as :_activity (transcript, no agent turn). Called in the scheduler
    task's body."
   [room aid s]
-  (v2/task
-   (let [outcome (v2/await-any [(v2/task (host/blocking (code-outcome room aid s)))
-                                (vc/sleep code-task-ms ::timeout)])]
+  (spindel/task
+   (let [outcome (spindel/await-any [(spindel/task (host/blocking (code-outcome room aid s)))
+                                     (comb/timer code-task-ms ::timeout)])]
      (disc/post room (disc/message :scheduler :_activity
                                    (if (= ::timeout outcome)
                                      (str "⏱ " (or (:schedule/description s) "code task")
@@ -171,7 +171,7 @@
    already joined them)."
   [{:keys [clock task]}]
   (doseq [h [task (:ticker clock)] :when h]
-    (try (v2/cancel-task! h) (catch Throwable _ nil)))
+    (try (spindel/cancel-task! h) (catch Throwable _ nil)))
   nil)
 
 (defn- drop-record!
@@ -207,9 +207,9 @@
         start (:start c)
         task (disc/spawn-in!
               room
-              #(v2/task
+              #(spindel/task
                 (loop [p start]
-                  (when-let [[now nx] (v2/await p)]
+                  (when-let [[now nx] (spindel/await p)]
                       ;; fire-due! blocks (store reads, posts): off the world.
                       ;; Error-isolated: a failed tick never stops the scheduler.
                     (let [code (host/blocking

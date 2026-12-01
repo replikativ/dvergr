@@ -19,7 +19,7 @@
   (:require [clojure.test :refer [deftest is testing]]
             [dvergr.runtime.ctx :as ctx]
             [dvergr.agent.room-context :as rc]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [dvergr.discourse :as d]
             [dvergr.discourse.llm :as llm]
             [dvergr.chat.accounting :as acct]
@@ -39,7 +39,7 @@
   (fn [chat-ctx _opts]
     (swap! calls inc)
     (reset! seen-ctx chat-ctx)
-    (binding [v2/*world* (:spindel-ctx chat-ctx)]
+    (binding [spindel/*world* (:spindel-ctx chat-ctx)]
       (swap! (:budget-signal chat-ctx) update :used
              + (long (* per-turn acct/MICRODOLLARS-PER-DOLLAR))))
     (cc/add-message! chat-ctx {:role :assistant :content "still working…"})
@@ -51,8 +51,8 @@
    which, before the fix, is exactly what a budget-exhausted agent did."
   [room agent-id wait-ms]
   (let [start (System/nanoTime)
-        reply (binding [v2/*world* (:ctx room)]
-                (v2/value (d/ask room agent-id {:content "go"}) wait-ms ::timeout))]
+        reply (binding [spindel/*world* (:ctx room)]
+                (spindel/value (d/ask room agent-id {:content "go"}) wait-ms ::timeout))]
     (is (not= ::timeout reply) "the turn completed")
     [reply (/ (- (System/nanoTime) start) 1e6)]))
 
@@ -61,7 +61,7 @@
          ~calls (atom 0)
          ~seen-ctx (atom nil)]
      (try
-       (binding [v2/*world* (:ctx ~room)]
+       (binding [spindel/*world* (:ctx ~room)]
          (d/join ~room (llm/llm-agent
                         {:id :spender
                          :spec {:provider :mock :model "mock" :system-prompt "spend"}

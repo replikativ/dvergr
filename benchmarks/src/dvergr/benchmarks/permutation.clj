@@ -13,7 +13,7 @@
             [hasch.core :as hasch]
             [muschel.fs :as fs]
             [dvergr.runtime.ctx :as ctx]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (def source-path "/src/org/replikativ/spindel/incremental/permutation.cljc")
 (def test-path "/test/permutation_repair_test.clj")
@@ -138,7 +138,7 @@
                 (map (fn [[k value]]
                        [k (and (true? (:success result)) (= value (get (:value result) k)))]))
                 expected))
-        (finally (v2/release-world! runtime) (v2/await-complete runtime))))))
+        (finally (spindel/release-world! runtime) (spindel/await-complete runtime))))))
 
 (defn evaluator []
   (evaluation/make-evaluator

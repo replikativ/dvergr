@@ -5,7 +5,7 @@
             [datahike.api :as dh]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.sandbox.ns.datahike :as ns-datahike]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (defn- with-scratch [w cfg]
   (dh/create-database cfg)
@@ -20,10 +20,10 @@
         (is (= (rctx/update-sandbox-binding! world :cap identity) (rctx/sandbox-binding world :cap))
             "an update returns the binding"))
       (let [fork (rctx/fork-world! w)]
-        (binding [v2/*world* fork]
+        (binding [spindel/*world* fork]
           (is (empty? (ns-datahike/dispose-ephemeral-databases!
                        (rctx/sandbox-binding-resolver fork :cap)
                        (fn [f & args] (apply rctx/update-sandbox-binding! fork :cap f args))))
               "the fork's cleanup owns the entries it read"))
         (is (not (dh/database-exists? cfg))))
-      (finally (v2/release-world! w)))))
+      (finally (spindel/release-world! w)))))

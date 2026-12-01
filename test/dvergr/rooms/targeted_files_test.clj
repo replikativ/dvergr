@@ -11,7 +11,7 @@
             [dvergr.runtime.ctx :as rctx]
             [dvergr.substrate.systems :as systems]
             [muschel.fs :as fs]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [yggdrasil.adapters.geschichte :as gy]
             [yggdrasil.protocols :as protocols]))
 
@@ -61,7 +61,7 @@
    :worktree (repo/worktree conn)
    :index (repo/index-tree conn)})
 
-(defn- selection [] (v2/get-in-world *w* [:dvergr :workspace]))
+(defn- selection [] (spindel/get-in-world *w* [:dvergr :workspace]))
 
 (defn- error-type [f]
   (try (f) nil (catch clojure.lang.ExceptionInfo error (:type (ex-data error)))))

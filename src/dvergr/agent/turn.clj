@@ -12,7 +12,7 @@
    - `cancel?-fn` — the SSE-abort predicate threaded into `run-agent-turn!`"
   (:require [clojure.string :as str]
             [dvergr.activity :as activity]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [dvergr.discourse :as d]
             [dvergr.chat.context :as chat-ctx]
             [dvergr.effects :as effects]
@@ -71,7 +71,7 @@
                                   [:effects :handlers])
                           effects))
        fork-projection? (assoc :ephemeral-databases {})))
-    (binding [v2/*world* execution-ctx]
+    (binding [spindel/*world* execution-ctx]
       (when-let [sci (chat-ctx/sci-context-in cctx execution-ctx)]
         (sandbox/setup-agent-namespaces! sci execution-ctx
                                          :room-conn db-conn :kb-conn kb-conn :room-id room-id
@@ -241,7 +241,7 @@
   ([chat-ctx execution-ctx run-cancelled?]
    (fn []
      (or (boolean (and run-cancelled? (run-cancelled?)))
-         (binding [v2/*world* execution-ctx]
+         (binding [spindel/*world* execution-ctx]
            (= :cancelled (chat-ctx/get-status chat-ctx)))))))
 
 ;; ----------------------------------------------------------------------------

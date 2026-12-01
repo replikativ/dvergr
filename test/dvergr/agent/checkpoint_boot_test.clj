@@ -34,8 +34,8 @@
             [geschichte.repo :as repo]
             [geschichte.workspace :as gworkspace]
             [konserve.core :as k]
-            [org.replikativ.spindel.v2.core :as v2]
-            [org.replikativ.spindel.v2.yggdrasil :as vygg]
+            [org.replikativ.spindel.core :as spindel]
+            [org.replikativ.spindel.yggdrasil :as ygg]
             [yggdrasil.gc :as yg]
             [yggdrasil.protocols :as yp]))
 
@@ -67,7 +67,7 @@
   "A Run world of `room` that writes a KB commit and committed, staged and
    uncommitted workspace files; returns its world and bases."
   [room {:keys [kb repo]} tag]
-  (let [rw (binding [v2/*world* (:ctx room)] (world/open! room (random-uuid) :review))
+  (let [rw (binding [spindel/*world* (:ctx room)] (world/open! room (random-uuid) :review))
         ww (:ctx (:work rw))
         hk (systems/system ww kb)
         conn (gs/gy-connection (systems/system ww repo))]
@@ -145,7 +145,7 @@
                     (is (= locator (get-in (discourse/fork-descriptor fork-room)
                                            [:fork/locators (:repo sids)])))
                     (testing "a missing workspace diff still fails the merge grant check"
-                      (with-redefs [vygg/diff (constantly {})
+                      (with-redefs [ygg/diff (constantly {})
                                     rooms/system-write-check (fn [_ _] #(not= (:repo sids) %))]
                         (is (thrown-with-msg? clojure.lang.ExceptionInfo #"may not write"
                                               (rooms/assert-merge-permitted! slug fork)))))

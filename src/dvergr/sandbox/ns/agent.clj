@@ -14,7 +14,7 @@
             [dvergr.runtime.ctx :as runtime-ctx]
             [dvergr.sandbox.ns.doc :as doc]
             [dvergr.runtime.host :as host]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [dvergr.activity :as activity]
             [dvergr.actors :as actors]
             [dvergr.agent.environment :as environment]
@@ -455,7 +455,7 @@
 (defn ^:no-doc await-deferred
   "A task yielding what `d` is delivered, with the job `job-id` it reports on."
   [d job-id]
-  (v2/task (assoc (v2/await d) :job job-id)))
+  (spindel/task (assoc (spindel/await d) :job job-id)))
 
 (defn- gated
   "`f`, performing the effect `(apply effect-of args)` through the boundary
@@ -484,7 +484,7 @@
 
    Join usage:
      (require '[dvergr.agent :as agent]
-              '[org.replikativ.spindel.v2.core :refer [task await]])
+              '[org.replikativ.spindel.core :refer [task await]])
      (let [team (-> (agent/roster)
                     (agent/make-agent
                      {:id :analyst
@@ -543,7 +543,7 @@
                              room-id)
         current-room   (fn []
                          (when-let [room-id (current-room-id)]
-                           (binding [v2/*world* (selected-ctx)]
+                           (binding [spindel/*world* (selected-ctx)]
                              (room-lookup* room-id))))
         room!          (fn []
                          (or (current-room)
@@ -603,7 +603,7 @@
                                      {:type ::parent-run-exceeds-authority
                                       :parent-run (:parent-run opts)
                                       :current-run ambient-parent})))
-                           (binding [v2/*world* (:ctx work-room)]
+                           (binding [spindel/*world* (:ctx work-room)]
                              (let [admit-child!
                                    #(hire-in* control-room work-room roster agent-ref
                                               (if (and ambient-parent
@@ -620,18 +620,18 @@
           ([roster experiment opts]
            (let [work-room (room!)
                  control-room (control-room! work-room)]
-             (binding [v2/*world* (:ctx work-room)]
+             (binding [spindel/*world* (:ctx work-room)]
                (start-experiment* control-room work-room roster experiment opts agent-program-ceiling)))))
         invoke-experiment-fn
         (fn [ref roster opts]
           (let [work-room (room!)
                 control-room (control-room! work-room)]
-            (binding [v2/*world* (:ctx work-room)]
+            (binding [spindel/*world* (:ctx work-room)]
               (invoke-experiment* control-room work-room agent-program-ceiling ref roster opts))))
         observe-fn     (fn [handle-or-id]
                          (let [work-room (room!)
                                control-room (control-room! work-room)]
-                           (binding [v2/*world* (:ctx work-room)]
+                           (binding [spindel/*world* (:ctx work-room)]
                              (when-let [scope (:parent-run agent-program-ceiling)]
                                (require-scoped-run!* control-room scope (if (uuid? handle-or-id) handle-or-id (run-id* handle-or-id))))
                              (observe* control-room handle-or-id))))
@@ -646,7 +646,7 @@
                                (ex-info
                                 "agent/inspect requires an ambient Run scope"
                                 {:type ::inspection-scope-required})))
-                            (binding [v2/*world* (:ctx work-room)]
+                            (binding [spindel/*world* (:ctx work-room)]
                               (let [view (snapshot* control-room scope-run-id opts)
                                     receipt-id (issue-receipt* scope-run-id)
                                     receipt
@@ -674,7 +674,7 @@
           ([id opts]
            (let [work-room (room!)
                  control-room (control-room! work-room)]
-             (binding [v2/*world* (:ctx work-room)]
+             (binding [spindel/*world* (:ctx work-room)]
                (read-output* control-room (:parent-run agent-program-ceiling) id opts)))))
         cancel-fn      (fn [handle-or-id]
                          ;; Run cancellation tokens are process-local. Binding
@@ -682,7 +682,7 @@
                          ;; hire/observe and ready for a Spindel-local registry.
                          (let [work-room (room!)
                                control-room (control-room! work-room)]
-                           (binding [v2/*world* (:ctx work-room)]
+                           (binding [spindel/*world* (:ctx work-room)]
                              (when-let [scope (:parent-run agent-program-ceiling)]
                                (require-scoped-run!* control-room scope (if (uuid? handle-or-id) handle-or-id (run-id* handle-or-id))))
                              (cancel* control-room handle-or-id))))
@@ -705,10 +705,10 @@
             ;; the branches are created in the race's body: its children, so
             ;; the losers (no other creditor) are cancelled when one wins
             ;; (T6), and with them their Runs (`owned-result`, K1)
-            (v2/task
+            (spindel/task
              (let [branches (cond-> (mapv owned-result-spin-fn handles)
-                              timeout-ms (conj (v2/task (v2/sleep timeout-ms) ::timeout)))
-                   v (v2/await-any branches)]
+                              timeout-ms (conj (spindel/task (spindel/sleep timeout-ms) ::timeout)))
+                   v (spindel/await-any branches)]
                (if (= ::timeout v)
                  (throw (ex-info "No raced Run finished in time"
                                  {:type ::race-timeout :timeout-ms timeout-ms}))
@@ -933,7 +933,7 @@
         utf8        (fn [x] (alength (.getBytes (str x) "UTF-8")))
         skill-resource (fn [skill-name]
                          ;; step 6 names the sandbox's world; the current one until then
-                         (let [workspace (some-> (v2/current-world)
+                         (let [workspace (some-> (spindel/current-world)
                                                  (geschichte/optional-workspace))
                                id (sys-rooms/connection-system-id
                                    (:world workspace) (:conn workspace))]

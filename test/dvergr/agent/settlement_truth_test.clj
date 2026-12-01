@@ -19,7 +19,7 @@
             [dvergr.runtime.ctx :as rctx]
             [dvergr.substrate.datahike :as substrate]
             [dvergr.substrate.systems :as systems]
-            [org.replikativ.spindel.v2.yggdrasil :as ygg]))
+            [org.replikativ.spindel.yggdrasil :as ygg]))
 
 (defn- with-world [f]
   (let [room (d/make-room {:id (keyword (str "settlement-truth-" (random-uuid))) :ctx (rctx/world)

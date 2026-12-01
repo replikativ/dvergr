@@ -4,7 +4,7 @@
             [dvergr.sandbox :as sandbox]
             [dvergr.sandbox.ns.datahike :as database]
             [dvergr.runtime.ctx :as rctx]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [sci.core :as sci]
             [sci.fork :as fork]))
 
@@ -12,10 +12,10 @@
   (let [runtime (rctx/world)
         interpreter (sandbox/fork-for-session runtime)]
     (try
-      (binding [v2/*world* runtime] (f runtime interpreter))
+      (binding [spindel/*world* runtime] (f runtime interpreter))
       (finally
         (sci/retire! interpreter)
-        (v2/release-world! runtime)))))
+        (spindel/release-world! runtime)))))
 
 (deftest regex-results-are-immutable-sequences-across-forks
   (with-interpreter
