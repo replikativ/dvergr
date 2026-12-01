@@ -70,7 +70,7 @@
   (if-let [{:keys [gate cancelled hooks]} *cancel-scope*]
     (when (locking gate (or @cancelled (do (vswap! hooks conj f) false)))
       (f))
-    (when spindel/*op-ctl* (spindel/on-cancel! f)))
+    (when (spindel/can-register-cancel-hook?) (spindel/on-cancel! f)))
   nil)
 
 (defmacro uninterrupted
@@ -232,7 +232,7 @@
   "Throw `::requires-host` when called inside a body: `operation` is host
    only (it spawns or joins work, or blocks)."
   [operation data]
-  (when (spindel/active-run)
+  (when (spindel/in-run?)
     (throw (ex-info (str operation " is a host operation: it cannot run inside a body")
                     (merge {:type ::requires-host :operation operation} data)))))
 

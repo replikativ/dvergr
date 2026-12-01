@@ -18,7 +18,7 @@
                  (identical? control-room (:control-room agent-program-ceiling)))
     (refuse! :missing-native-scope))
   (run/assert-unlocked-host-thread! control-room ::worker-required)
-  (when (or (spindel/active-run) (.isInterrupted (Thread/currentThread)))
+  (when (or (spindel/in-run?) (.isInterrupted (Thread/currentThread)))
     (throw (InterruptedException. "Child observation cannot execute on this thread")))
   (when (or (run/cancel-requested? run-id) (>= (System/nanoTime) deadline-nanos))
     (refuse! :owner-expired))

@@ -37,7 +37,7 @@
       (with-redefs [load/require!
                     (fn [symbol]
                       (when (= 'dvergr.intake.bash symbol)
-                        (deliver entered {:ctx spindel/*world* :in-run? (boolean (spindel/active-run))})
+                        (deliver entered {:ctx spindel/*world* :in-run? (spindel/in-run?)})
                         (wait-for-release! gate))
                       (require! symbol))]
         (d/join room (d/echo :sibling (:ctx room)))
@@ -618,7 +618,7 @@
                     d/fork-room (fork-recorder fork! child finalizing)
                     d/discard-outcome
                     (fn [fork]
-                      (deliver outer {:thread (Thread/currentThread) :in-run? (boolean (spindel/active-run))})
+                      (deliver outer {:thread (Thread/currentThread) :in-run? (spindel/in-run?)})
                       (discard! fork))]
         (d/join room (llm/llm-agent {:id :agent :tools #{}
                                      :spec {:provider :test :model "fixture"}

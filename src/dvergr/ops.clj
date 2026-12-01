@@ -258,7 +258,7 @@
     (when (and (contains? config :room-files)
                (or (not (map? files-config)) (contains? files-config :resolve-read)))
       (let [resolver (:resolve-read files-config)]
-        (when (or (spindel/active-run) (not (fn? resolver)))
+        (when (or (spindel/in-run?) (not (fn? resolver)))
           (file-read-error! :unavailable nil))
         (when-not (and (map? authenticated-principal) (:principal/id authenticated-principal)
                        (host-read-request? operation args))

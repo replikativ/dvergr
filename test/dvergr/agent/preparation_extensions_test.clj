@@ -270,7 +270,7 @@
                       (fn [target agent opts lease own!]
                         (let [stage (stage! target agent opts lease own!)]
                           (own! #(deliver cleaned true))
-                          (deliver staged {:world (:ctx target) :in-run? (boolean (spindel/active-run))})
+                          (deliver staged {:world (:ctx target) :in-run? (spindel/in-run?)})
                           (loop []
                             (when-not (try (.await gate) true
                                            (catch InterruptedException _

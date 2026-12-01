@@ -894,7 +894,7 @@
         error (volatile! nil)
         closed (volatile! nil)]
     (try
-      (when (spindel/active-run)
+      (when (spindel/in-run?)
         (throw (ex-info "Native file completion requires a host worker"
                         {:type ::blocking-completion})))
       (vreset! result (write-workspace! room (gs/workspace-for-system! (:ctx room) system) files opts gate source-plan))

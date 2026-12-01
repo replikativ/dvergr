@@ -25,7 +25,7 @@
                                          pending @(:resource lease)
                                          before @releases]
                                      (preparation/drain-room! room)
-                                     {:world spindel/*world* :active? (boolean (spindel/active-run))
+                                     {:world spindel/*world* :active? (spindel/in-run?)
                                       :pending pending :before before})))})))
             {:keys [refusal worker]} (spindel/value task 3000 ::timeout)]
         (is (= ::preparation/blocking-cleanup refusal))

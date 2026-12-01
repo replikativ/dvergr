@@ -347,7 +347,7 @@
    is sent (`send-world!`)."
   [bus msg]
   (let [w (:world bus) s (:stream bus)
-        current (spindel/cw)]
+        current (spindel/processing-world)]
     (if (and current (not (identical? current w)))
       (spindel/send-world! w #(spindel/append! s msg))
       (spindel/append! s msg))

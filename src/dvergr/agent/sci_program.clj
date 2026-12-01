@@ -113,7 +113,7 @@
             memory-check! (sandbox/make-resource-limits)
            ;; the program's own code only: inside a run's slice (one of its
            ;; tasks) only the slice budget applies (`make-resource-limits`)
-            check! #(if (spindel/active-run)
+            check! #(if (spindel/in-run?)
                       (memory-check!)
                       (do (when-let [e @failure] (throw e)) (check-run!) (memory-check!)))
             out (diagnostic-writer failure)

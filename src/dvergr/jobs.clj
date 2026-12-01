@@ -188,7 +188,7 @@
    that stage's physical outcome, without calling it again). Successful stages
    never repeat. No timers, new execution or recovery from replacement Rooms."
   [id expected action]
-  (when (spindel/active-run)
+  (when (spindel/in-run?)
     (throw (ex-info "Job recovery requires a HOST worker thread" {:type ::engine-thread})))
   (when-not (#{:retry :acknowledge} action)
     (throw (ex-info "Invalid Job recovery action" {:type ::invalid-recovery})))

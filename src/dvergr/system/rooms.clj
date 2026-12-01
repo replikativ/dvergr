@@ -71,7 +71,7 @@
 (defn- assert-host!
   "Refuse inside a v2 body: room lifecycle runs on host threads."
   [msg]
-  (when (spindel/active-run)
+  (when (spindel/in-run?)
     (throw (ex-info msg {:type ::requires-host}))))
 
 (defn- cache-context! [id ctx owner]
@@ -120,7 +120,7 @@
    the exact registered Room once; never attach a later replacement to it."
   [id room]
   (let [entry (assert-readable-entry! id (get @room-ctxs id))]
-    (when-not (and (uuid? id) entry (not (spindel/active-run))
+    (when-not (and (uuid? id) entry (not (spindel/in-run?))
                    (canonical-world? (:ctx entry))
                    (identical? (:ctx entry) (:ctx room))
                    (= (:slug entry) (:slug room))
@@ -143,7 +143,7 @@
    files, commits, control rows and permanent checkpoint pins are preserved.
    Missing ownership or uncertain release is a hold, never guessed success."
   [id room]
-  (when-not (and (uuid? id) room (not (spindel/active-run)) (canonical-world? (:ctx room)))
+  (when-not (and (uuid? id) room (not (spindel/in-run?)) (canonical-world? (:ctx room)))
     (throw (ex-info "Room retirement requires a host thread and the room's own world"
                     {:type ::requires-host})))
   (room-registry/with-close-reservation!

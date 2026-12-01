@@ -263,7 +263,7 @@
    the Room's lock first waits for the admitted posts (`with-room-lock`), so
    it still sees no post in flight."
   [room msg]
-  (when (spindel/active-run)
+  (when (spindel/in-run?)
     (throw (ex-info "post! blocks: inside a body use dvergr.discourse/post"
                     {:type ::post-in-body :room (:id room)})))
   (let [[msg' done] (locking (:meta room)
@@ -303,7 +303,7 @@
    and the append. Admitted together under the Room's lock, so they share a
    group commit. Returns the posted messages."
   [room msgs]
-  (when (spindel/active-run)
+  (when (spindel/in-run?)
     (throw (ex-info "post-batch! blocks: inside a body use dvergr.discourse/post"
                     {:type ::post-in-body :room (:id room)})))
   (let [routed (locking (:meta room)
@@ -350,7 +350,7 @@
    world: every fork of that world (a Run world, a `:ctx` fork) would
    inherit it and run it again (F9)."
   [room f]
-  (if (spindel/active-run) (f) (spawn-in! room f)))
+  (if (spindel/in-run?) (f) (spawn-in! room f)))
 
 (defn- bus-with-peer-relay
   "Build a bus that mirrors every message to the daemon-wide peer-bus
@@ -1446,7 +1446,7 @@
   ([room {:keys [deadline-ms] :or {deadline-ms default-close-deadline-ms}}]
    (when (and room (not (room-closed? room)))
      (preparation/assert-not-host-owner! room)
-     (when (spindel/active-run)
+     (when (spindel/in-run?)
        (throw (ex-info "close-room! joins: call it from the host"
                        {:type ::close-in-body :room-id (:id room)})))
      (let [removed? (true? (get-in @(:meta room) [fork-transfer-state-key :registry-removed?]))]
@@ -2302,7 +2302,7 @@
 
 (defn- ctx-fork-room! [room opts]
   (host/refuse-in-body! "fork-room" {:room-id (:id room)})
-  (when (spindel/cw)
+  (when (spindel/processing-world)
     (throw (ex-info "A Room fork is constructed off every world's gate" {:type ::gate-held})))
   (preparation/with-fork-construction!
     room

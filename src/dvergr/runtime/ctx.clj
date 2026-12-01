@@ -95,7 +95,7 @@
   [w]
   (when w
     (or (peek (.get lineages w))
-        (when (identical? w (spindel/cw))
+        (when (identical? w (spindel/processing-world))
           (birth-of w (spindel/get-in-world w birth-path))))))
 
 (defn- lineage-state
@@ -105,10 +105,10 @@
    wait for `w` (B7), and a released `w` answers no host item."
   [w]
   (cond
-    (identical? w (spindel/cw)) (spindel/world-state w)
-    (nil? (spindel/cw)) (try (spindel/world-state w)
-                             (catch clojure.lang.ExceptionInfo e
-                               (if (:spindel/released (ex-data e)) ::unknown (throw e))))
+    (identical? w (spindel/processing-world)) (spindel/world-state w)
+    (nil? (spindel/processing-world)) (try (spindel/world-state w)
+                                           (catch clojure.lang.ExceptionInfo e
+                                             (if (:spindel/released (ex-data e)) ::unknown (throw e))))
     :else ::unknown))
 
 (defn- lineage
@@ -194,7 +194,7 @@
       (nil? current) owner
       (descendant-world? current owner) current
       (descendant-world? owner current) owner
-      (spindel/active-run)
+      (spindel/in-run?)
       (throw (ex-info (str "A model in a fresh inference world cannot reach room state; "
                            "run it with {:world-policy :fork}")
                       {:type ::isolated-inference-world}))

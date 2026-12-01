@@ -548,7 +548,7 @@
             {:fixture/run-id run-id
              :ambient-is-work-context?
              (identical? (spindel/current-world) (:ctx work-room))
-             :ambient-spin-detached? (not (spindel/active-run))
+             :ambient-spin-detached? (not (spindel/in-run?))
              :work-state (spindel/get-in-world (spindel/current-world) [:test :world-setup])
              :parent-state (spindel/get-in-world (:ctx room) [:test :world-setup])})})
         evaluator

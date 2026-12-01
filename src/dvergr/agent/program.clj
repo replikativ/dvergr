@@ -1502,7 +1502,7 @@
   (let [acknowledged?
         (when cleanup!
           (try
-            (when (spindel/active-run)
+            (when (spindel/in-run?)
               (throw (ex-info "Constructor disposal requires a HOST worker"
                               {:type ::construction-cleanup-on-engine})))
             (cleanup!)

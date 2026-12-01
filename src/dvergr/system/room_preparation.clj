@@ -76,7 +76,7 @@
    `spec` may name the system's `:type` (registration metadata,
    `dvergr.substrate.systems`)."
   [ctx {:keys [id type acquire! prepare!] :as spec} current!]
-  (when (spindel/active-run) (refuse! :requires-host-thread))
+  (when (spindel/in-run?) (refuse! :requires-host-thread))
   (when-not (and ctx (rctx/world-token ctx) (spec-keys? spec)
                  (string? id) (not (str/blank? id)) (<= (count id) 256)
                  (every? fn? [acquire! prepare! current!]))
@@ -144,7 +144,7 @@
    adapters prepare before registration. publish! transfers ownership; once it
    starts, failure is uncertain and NEVER triggers compensating teardown."
   [ctx specs publish!]
-  (when (spindel/active-run) (refuse! :requires-host-thread))
+  (when (spindel/in-run?) (refuse! :requires-host-thread))
   (when-not (and ctx (rctx/world-token ctx) (vector? specs) (<= 1 (count specs) 32) (fn? publish!)
                  (every? (fn [spec]
                            (and (spec-keys? spec)
@@ -262,7 +262,7 @@
    caller's permission predicate. Uncertain releases remain held."
   [w owner current!]
   (when-not (and (instance? PublishedOwner owner) (fn? current!)
-                 (not (spindel/active-run)))
+                 (not (spindel/in-run?)))
     (refuse! :invalid-retirement-owner))
   (let [ctx (.-ctx ^PublishedOwner owner)
         state (.-state ^PublishedOwner owner)]

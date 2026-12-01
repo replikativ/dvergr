@@ -241,8 +241,8 @@
                                                                   (finally (Thread/sleep 50) (reset! exited true)))))
                                 (host/blocking (deref started 5000 nil))
                                 :done))
-                             :before-finish (fn [& _] (swap! observed conj [(boolean (spindel/active-run)) @exited]))
-                             :settled (fn [& _] (swap! observed conj [(boolean (spindel/active-run)) @exited])))]
+                             :before-finish (fn [& _] (swap! observed conj [(spindel/in-run?) @exited]))
+                             :settled (fn [& _] (swap! observed conj [(spindel/in-run?) @exited])))]
         (try
           (let [status (jobs/status (:id job) 5000)]
             (is (= :completed (:status status)))

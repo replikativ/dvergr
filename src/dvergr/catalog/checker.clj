@@ -181,7 +181,7 @@
           {:present? true :value result})))))
 
 (defn- invoke! [source fname input options validate]
-  (when (spindel/active-run)
+  (when (spindel/in-run?)
     (refuse! :engine-drain "Checker execution must run off the engine drain"))
   (let [p (options! options)
         run #(invoke-on-worker! source fname input p validate)]

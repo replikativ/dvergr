@@ -47,7 +47,7 @@
    spawn requests from its control stream and runs each in its body, so
    every task of the room's runtime is a fork-local child of it. Host only."
   [w]
-  (when (spindel/active-run)
+  (when (spindel/in-run?)
     (throw (ex-info "A room task is started from the host" {:type ::in-body})))
   (let [control (spindel/stream w)
         pos (spindel/position control)

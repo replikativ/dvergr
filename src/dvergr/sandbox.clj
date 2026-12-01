@@ -161,7 +161,7 @@
    inline by a host call of the evaluation, a task's finalizer when it
    cancels one) belongs to that task, not to the evaluation."
   []
-  (when-not (spindel/active-run)
+  (when-not (spindel/in-run?)
     (when-let [stop (.get evaluation-stop)] (stop))))
 
 (defn- interrupted!
@@ -169,7 +169,7 @@
    reports it): it stays stopped, also when its code catches the exception
    and goes on."
   [t]
-  (when-not (spindel/active-run)
+  (when-not (spindel/in-run?)
     (when-let [stop (.get evaluation-stop)] (stop :interrupted t))))
 
 (def ^:private wait-slice-ms 50)
@@ -181,7 +181,7 @@
    thread is interrupted, a task `h` names is cancelled before this throws:
    the work an evaluation awaited stops with it."
   [h timeout-ms timeout-val]
-  (when (spindel/active-run)
+  (when (spindel/in-run?)
     (throw (ex-info "A blocking deref inside a body (B7): use await" {:type ::deref-in-body})))
   (let [p (promise)
         unawait (spindel/value-async h (fn [v err?] (deliver p [v err?])))
@@ -275,7 +275,7 @@
   [& {:keys [max-bytes] :or {max-bytes (* 4 1024 1024 1024)}}]
   (let [limits (allocation/interrupt-policy max-bytes)]
     (fn []
-      (if (spindel/active-run)
+      (if (spindel/in-run?)
         ;; a run's slice, maybe another task's running inline on this
         ;; thread: the thread's state (its interrupt flag, allocation scope,
         ;; the evaluation's stop) is not its; only the slice budget applies
@@ -564,7 +564,7 @@
    other task's slice runs on its thread with its interrupt, allocation scope
    or stop."
   [sci-ctx code & opts]
-  (when (spindel/active-run)
+  (when (spindel/in-run?)
     (throw (ex-info "SCI evaluation is host work: it cannot run inside a body"
                     {:type ::engine-thread})))
   (spindel/without-inline-turns #(apply eval-code* sci-ctx code opts)))

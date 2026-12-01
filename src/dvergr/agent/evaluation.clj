@@ -102,7 +102,7 @@
 
 (defn- with-owned-checkpoint-world!
   [purpose room world-parent checkpoints f]
-  (when (spindel/active-run)
+  (when (spindel/in-run?)
     (throw (ex-info "Checkpoint computation must run off the engine drain" {:type ::native-on-drain})))
   (when-not (fn? f) (throw (ex-info "Checkpoint computation requires a host function" {:type ::invalid-native-computation})))
   (let [prediction? (= purpose :input-prediction)
@@ -886,7 +886,7 @@
            state (atom {:phase :admitting})
            ;; the world-parent's runtime owns it on the host (F9)
            owner-room (or world-parent room)
-           w (if (spindel/active-run) (spindel/current-world) (:ctx owner-room))
+           w (if (spindel/in-run?) (spindel/current-world) (:ctx owner-room))
            task
            (d/owned-task
             owner-room

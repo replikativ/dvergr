@@ -114,7 +114,7 @@
   "A spin continuation runs on the drain, which `op`'s teardown needs: it is
    refused there, as `@spin` is."
   [op]
-  (when (spindel/active-run)
+  (when (spindel/in-run?)
     (throw (ex-info (str op " waits for the room's teardown, which cannot happen"
                          " inside a spin body; call it outside the spin, e.g. on"
                          " the value of @(spin …)")

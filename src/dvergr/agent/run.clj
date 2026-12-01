@@ -460,7 +460,7 @@
   "Refuse a blocking native observation while holding execution or lifecycle
    locks needed by the operation being observed. ERROR-TYPE belongs to the caller."
   [room error-type]
-  (when (or (spindel/active-run) (.get held-run) (Thread/holdsLock lifecycle-lock)
+  (when (or (spindel/in-run?) (.get held-run) (Thread/holdsLock lifecycle-lock)
             (pos? (.getReadHoldCount (room-lock (:id room))))
             (.isWriteLockedByCurrentThread (room-lock (:id room))))
     (throw (ex-info "Native wait requires an external unlocked HOST thread" {:type error-type}))))
@@ -1273,7 +1273,7 @@
    Expected launch/phase tokens are coordination facts, never permission. No
    new inference, grant, worker code or replacement Room may be supplied."
   [room run-id expected]
-  (when (or (spindel/active-run) (.get held-run) (Thread/holdsLock lifecycle-lock))
+  (when (or (spindel/in-run?) (.get held-run) (Thread/holdsLock lifecycle-lock))
     (throw (ex-info "Native settlement recovery requires an unlocked HOST worker" {:type ::engine-thread})))
   (if (= :child-admission (:kind expected))
     (reconcile-child-admission! room run-id expected)

@@ -86,7 +86,7 @@
                   (fn [& args]
                     ;; the gap's own write, held: it runs as host work, off
                     ;; the engine
-                    (deliver entered {:in-run? (boolean (spindel/active-run))})
+                    (deliver entered {:in-run? (spindel/in-run?)})
                     (try
                       (let [interrupted? (volatile! false)]
                         ;; held until the test releases it; an interrupt (the

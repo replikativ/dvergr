@@ -573,7 +573,7 @@
                   review/model-reviewer
                   (fn [daemon room world spec caller]
                     (swap! workers conj {:delegation (:principal/delegation caller)
-                                         :active-body? (boolean (spindel/active-run))
+                                         :active-body? (spindel/in-run?)
                                          :settlement-owned?
                                          (boolean (some #(= :settlement (:run/kind %))
                                                         (run/active-runs (:id room))))})
