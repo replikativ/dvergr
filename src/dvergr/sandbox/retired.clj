@@ -39,8 +39,8 @@
                     \" (do (.append sb c) (recur (inc i) :string))
                     \; (recur (inc i) :comment)
                     \\ (do (.append sb c)
-                            (when (< (inc i) n) (.append sb (.charAt source (inc i))))
-                            (recur (+ i 2) :code))
+                           (when (< (inc i) n) (.append sb (.charAt source (inc i))))
+                           (recur (+ i 2) :code))
                     (do (.append sb c) (recur (inc i) :code)))
             :string (case c
                       \\ (recur (+ i 2) :string)
