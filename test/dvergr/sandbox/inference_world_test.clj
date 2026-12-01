@@ -1,6 +1,6 @@
 (ns dvergr.sandbox.inference-world-test
-  "Dvergr's SCI inference surface on engine v2 (port step 6c): foerster's
-   registered effects exposed to agent models (`v2.sci/expose-effect!`),
+  "Dvergr's SCI inference surface on Spindel (port step 6c): foerster's
+   registered effects exposed to agent models (`spindel.sci/expose-effect!`),
    effectful particles in canonical forks of the room world on request."
   (:require [clojure.test :refer [deftest is testing]]
             [dvergr.runtime.ctx :as rctx]
@@ -21,7 +21,7 @@
   (let [root (rctx/world)]
     (try
       ;; The room state the particles touch is world state: a yggdrasil
-      ;; system's handle is host-only on engine v2 and refused in a body (B7).
+      ;; system's handle is host-only on Spindel and refused in a body (B7).
       (let [_ (spindel/swap-world! root assoc :kb #{"root"})
             sci-ctx (sandbox/fork-for-session root)]
         (data-ns/add-inference-ns! sci-ctx)
@@ -59,7 +59,7 @@
           (testing "portable inference projections contain no live authority"
             (is (= 4 (count weights)))
             (is (number? ess))
-            ;; foerster on v2 discards particle copies before the measure is
+            ;; foerster discards particle copies before the measure is
             ;; complete: no descriptor needs retaining here
             (is (and (vector? worlds) (every? map? worlds)) (pr-str worlds))
             (is (nil? raw-particles))
@@ -94,7 +94,7 @@
 
 (deftest a-grant-funds-forked-particles-from-the-calling-world
   ;; doc/design/speculation.md: :grant-microdollars becomes the ledger
-  ;; authority of the calling world's savepoint session. On engine v2 no
+  ;; authority of the calling world's savepoint session. On Spindel no
   ;; world has a savepoint session before port step 7, so every grant is
   ;; refused for want of a budget (the funded case is step 7).
   (let [funded @#'dvergr.sandbox.ns.data/funded-world-opts

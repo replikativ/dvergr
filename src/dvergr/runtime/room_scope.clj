@@ -1,7 +1,7 @@
 (ns dvergr.runtime.room-scope
   "Who owns what a room runs (port step 3, research F2; F9).
 
-   A room is a v2 world. Everything a room runs (participants, listeners,
+   A room is a world. Everything a room runs (participants, listeners,
    the relay, projections, the scheduler, the clock, Run tasks) is a task in
    the room's runtime: the subtree of one owner task (`start!`), started
    **fork-local** (spec F9, engine Z#77). Every task the owner's runs create

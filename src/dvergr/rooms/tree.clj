@@ -1,6 +1,6 @@
 (ns dvergr.rooms.tree
   "Signal-backed view of the room registry: the rooms tree of the running
-   daemon, a v2 signal in the daemon's control world
+   daemon, a signal in the daemon's control world
    (`dvergr.runtime.control`).
 
    `dvergr.room.registry` is the single source of truth for which Rooms
@@ -24,7 +24,7 @@
 ;; =============================================================================
 
 (defn tree-signal
-  "The rooms-tree signal (a v2 handle in the daemon's control world), or nil
+  "The rooms-tree signal (a handle in the daemon's control world), or nil
    when no daemon runs."
   []
   (some-> (control/current) :tree))

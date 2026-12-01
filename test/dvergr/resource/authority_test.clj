@@ -1,5 +1,5 @@
 (ns dvergr.resource.authority-test
-  "dvergr's conserved budgets for v2 worlds (B1-B4): a granted `:ctx` fork
+  "dvergr's conserved budgets for worlds (B1-B4): a granted `:ctx` fork
    owns a wallet keyed by its world, funded from its parent's in one ledger
    transfer and returned at its settlement; a fork that only inherited a
    wallet cannot spend or return it; spend in a funded world is taken from

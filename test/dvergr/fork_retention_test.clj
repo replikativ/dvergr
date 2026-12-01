@@ -1,6 +1,6 @@
 (ns dvergr.fork-retention-test
   "What an ended fork or a finished future must not keep alive: a fork's own
-   timers (an armed timer held the whole fork until it fired; on v2 a timer
+   timers (an armed timer held the whole fork until it fired; on Spindel a timer
    is a task's, so an ended fork's world completes with none left), and the
    bindings a future conveyed to its pool thread."
   (:require [clojure.test :refer [deftest is testing]]

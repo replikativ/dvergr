@@ -1,6 +1,6 @@
 (ns dvergr.runtime.ctx
-  "dvergr's worlds on spindel engine v2: a room is a v2 world, a fork of a
-   room is a v2 fork of it.
+  "dvergr's worlds on Spindel: a room is a world, a fork of a
+   room is a fork of it.
 
    Host code takes the world as an explicit argument; a body acts in
    `spindel/current-world`; `spindel/*world*` is bound only at entry points (daemon
@@ -33,18 +33,18 @@
     w))
 
 (defn world
-  "A new dvergr world: a v2 world (`opts` as for `spindel/world`) with a token of
+  "A new dvergr world: a world (`opts` as for `spindel/world`) with a token of
    its own."
   ([] (world {}))
   ([opts] (stamp! (spindel/world opts))))
 
 (defn fork-world!
-  "A v2 fork of `w` (`opts` as for `spindel/fork!`) with a token of its own."
+  "A fork of `w` (`opts` as for `spindel/fork!`) with a token of its own."
   ([w] (fork-world! w nil))
   ([w opts] (stamp! (spindel/fork! w opts))))
 
 (defn stamp-fork!
-  "Give `w`, a fork another layer made of a dvergr world (the v2 yggdrasil
+  "Give `w`, a fork another layer made of a dvergr world (Spindel's yggdrasil
    layer's `fork!`, for a `:ctx` fork room), a token of its own, as
    `fork-world!` does. Returns `w`."
   [w]

@@ -73,7 +73,7 @@
                 :ctx (rctx/world)}))
 
 (defn- await-spin
-  "Host read of `(spin-fn room)` (a v2 handle made in `room`'s world), up to
+  "Host read of `(spin-fn room)` (a handle made in `room`'s world), up to
    wait-ms. Returns its value or ::timeout."
   ([room spin-fn] (await-spin room spin-fn 2000))
   ([room spin-fn wait-ms]

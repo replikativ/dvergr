@@ -4,7 +4,7 @@
 
    A room's own KB (datahike) and repo (a Geschichte workspace) are registered as **yggdrasil
    systems** in the room's world (`dvergr.substrate.systems`, over spindel's
-   v2 layer), so they fork + merge with the room (as its messages store does)
+   yggdrasil layer), so they fork + merge with the room (as its messages store does)
    and resolve **fork-aware**. The registry (`dvergr.system.db`) records *which*
    systems a room owns/attaches and with what permission; this namespace turns
    that into the concrete, world-resolved stores the sandbox/tools use:
@@ -52,7 +52,7 @@
             [yggdrasil.protocols :as ygg-protocols]
             [dvergr.substrate.load :as load]))
 
-;; room-id → the room's OWN world (RF5 S2): an independent v2 world holding
+;; room-id → the room's OWN world (RF5 S2): an independent world holding
 ;; ONLY this room's systems (msgs/kb/repo), so forking the room branches just
 ;; those — not the whole daemon. A daemon-global host atom (it must NOT itself
 ;; fork). The room RUNS in this world; its identity is in the host registry.
@@ -69,7 +69,7 @@
   (some? (rctx/world-token ctx)))
 
 (defn- assert-host!
-  "Refuse inside a v2 body: room lifecycle runs on host threads."
+  "Refuse inside a body: room lifecycle runs on host threads."
   [msg]
   (when (spindel/in-run?)
     (throw (ex-info msg {:type ::requires-host}))))
@@ -545,7 +545,7 @@
       nil)))
 
 (defn- fork-room-ctx
-  "A new room's own world: an independent v2 world (`dvergr.runtime.ctx/world`).
+  "A new room's own world: an independent world (`dvergr.runtime.ctx/world`).
    It inherits nothing from the daemon; the room registers its own systems
    into it afterwards."
   []
@@ -693,7 +693,7 @@
 (defn provision-profiled-room!
   "HOST ONLY explicit creation, not a transport/authorization API. Options are
    the closed room-intent/create! input; trusted policies are a separate host
-   argument. Requires a host thread (not a v2 body).
+   argument. Requires a host thread (not a body).
    :type defaults to :project; :personal-ai requires :owner-id. The requested
    type is recorded before native initialization and retained at publication.
 
@@ -757,10 +757,10 @@
           (throw error))))))
 
 (defn provision-room!
-  "Create a room/project with its OWN execution context (RF5 S2) holding its own
+  "Create a room/project with its OWN world (RF5 S2) holding its own
    messages store + KB + repo as yggdrasil systems, recorded in the system DB and
    attached `:owner`. The room runs on this ctx (its bus/turn/composite), so a
-   later `fork-context (:ctx room)` branches ONLY these systems. Idempotent on
+   later fork of `(:ctx room)` branches ONLY these systems. Idempotent on
    `slug`. Host only; the room gets a world of its own.
    Returns `{:room-id … :room-ctx …}` (`:existing? true` if already provisioned).
 

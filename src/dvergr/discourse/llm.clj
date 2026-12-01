@@ -1,7 +1,7 @@
 (ns dvergr.discourse.llm
   "LLM-backed participant constructor for `dvergr.discourse` rooms.
 
-   `(llm-agent {…})` returns a Participant whose `on-message` handler (a v2
+   `(llm-agent {…})` returns a Participant whose `on-message` handler (a
    task in the room's world) runs one or more LLM turns via
    `dvergr.chat.agent/run-agent-turn!`. The blocking LLM call is bridged in
    as host work of a child task (`dvergr.discourse.generation/future-handle`);
@@ -924,7 +924,7 @@
                   Override to distinguish human correction from peer chatter
                   using the deployment's authoritative actor identity. See
                   dvergr.discourse.attention.
-   :ctx         — world for a room-less agent (defaults to the current v2 world)"
+   :ctx         — world for a room-less agent (defaults to the current world)"
   [{:keys [id spec tools sandbox db-conn budget compaction
            chat-ctx participant-context tool-ctx run-turn-fn ctx room-safe? on-reply
            attention-policy]

@@ -11,7 +11,7 @@
      ask, fan-out, race, quorum, pipeline
 
    Fork (`:none` probes in the parent's world; `:ctx` forks settled through
-   the v2 yggdrasil layer's record):
+   Spindel's yggdrasil layer's record):
      fork-room, merge-room, discard (transfer/partition: port step 5c-3)
 
    Patterns (decomposing to the algebra):
@@ -67,7 +67,7 @@
            [id from to content ts in-reply-to thread-root-id metadata])
 
 (defrecord Participant
-  ;; on-message :: (fn [participant envelope] -> v2 handle of ReplySpec | nil)
+  ;; on-message :: (fn [participant envelope] -> handle of ReplySpec | nil)
   ;;   a computation (`spindel/spin`) or task (`spindel/task`), awaited by the
   ;;   participant's task. envelope is a Message from the participant's inbox.
   ;;   Periodic / scheduled work is delivered the same way — as a Message
@@ -104,7 +104,7 @@
   ;; parent-id     : keyword/nil — parent Room's :id (nesting + forks).
   ;; participants  : atom of {id → Participant}
   ;; bus           : dvergr.runtime.bus.Bus — the routing substrate
-  ;; ctx           : the room's v2 world (dvergr.runtime.ctx/world)
+  ;; ctx           : the room's world (dvergr.runtime.ctx/world)
   ;; forked-at-len : index into bus's log at fork time (nil/0 for root rooms)
   ;; store         : nil or PRoomStore for durability. When non-nil, the
   ;;                 bus persists every message-shaped event inside
@@ -139,7 +139,7 @@
                  (when (:store r) ", :store true")
                  "}")))
 
-;; A v2 handle implements IDeref, so the default record printer would wait on
+;; A handle implements IDeref, so the default record printer would wait on
 ;; the participant process. Print a compact summary instead.
 (defmethod print-method Participant [^Participant p ^java.io.Writer w]
   (.write w (str "#Participant{:id " (pr-str (:id p))
@@ -273,7 +273,7 @@
     msg'))
 
 (defmacro post
-  "`post!` from a v2 body (a task or computation): the post blocks (the Room's
+  "`post!` from a body (a task or computation): the post blocks (the Room's
    lock, the store write, group commit), so it runs off the world through
    `spindel/blocking`. Must be lexical inside the body. Returns the posted
    message."
@@ -437,7 +437,7 @@
      :slug      — string slug (default: (name id))
      :title     — display title (default: slug)
      :parent-id — parent room id keyword (default: nil)
-     :ctx       — the room's world (required): a v2 world from
+     :ctx       — the room's world (required): a world from
                   `dvergr.runtime.ctx/world`, or a fork of one. Exactly one
                   Room owns it. Use a :none fork for a child sharing its world.
      :store     — optional PRoomStore for durability. When provided,
@@ -478,7 +478,7 @@
   "Construct a Participant.
 
    :id          — keyword identifier (unique per room)
-   :on-message  — (fn [p envelope] -> v2 handle of ReplySpec | nil): a
+   :on-message  — (fn [p envelope] -> handle of ReplySpec | nil): a
                   `spindel/spin` or `spindel/task` whose value is the reply.
                   envelope is a Message; ReplySpec is {:to id :content str} or
                   nil for no reply. Scheduled work arrives as a Message too
@@ -1683,8 +1683,8 @@
 ;; of its own there (D1); merge appends its log to the parent's, discard
 ;; drops it. Its settlement claim is a host record in its meta.
 ;;
-;; `:ctx` — a v2 host fork of the parent's world, owned by the parent's root
-;; scope, made by the v2 yggdrasil layer (`org.replikativ.spindel.yggdrasil`):
+;; `:ctx` — a host fork of the parent's world, owned by the parent's root
+;; scope, made by Spindel's yggdrasil layer (`org.replikativ.spindel.yggdrasil`):
 ;; the layer records each store's base at the fork and branches a store the
 ;; first time the fork resolves it. The fork room owns its world and runs a
 ;; runtime owner of its own (F9: the parent's, fork-local, is retired in the
@@ -2538,7 +2538,7 @@
          (post! room (message :you :agent \"hi\")))
 
    Room operations take the room explicitly and need no binding; this is for
-   blocks that create v2 tasks, computations or positions in the room's
+   blocks that create tasks, computations or positions in the room's
    world."
   [room & body]
   `(let [r# ~room]
@@ -3053,7 +3053,7 @@
      (spindel/value (ask fork other-id hypothetical-msg)))))
 
 (defn imagine-conversation
-  "Fork, run a workflow function (Room → v2 handle) in the fork, capture the
+  "Fork, run a workflow function (Room → handle) in the fork, capture the
    imagined log, discard. Returns a shared computation of
    {:outcome any :imagined-log [Message]}. A failed discard keeps the child
    registered for explicit retry."

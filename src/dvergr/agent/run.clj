@@ -575,7 +575,7 @@
                      :family-signal (promise)
                      :chat-ctx live-chat-ctx
                      ;; Process-local: what stops the Run's work. A Run whose
-                     ;; work is a v2 task (`own!`) is stopped by cancelling the
+                     ;; work is a task (`own!`) is stopped by cancelling the
                      ;; task (K1); the hooks remain only for interpreters whose
                      ;; workers are not tasks yet (the program supervisor).
                      ;; Never durable Run state.
@@ -1081,7 +1081,7 @@
 ;; ---------------------------------------------------------------------------
 ;; Runs owned by a task (R6, R7, R9)
 ;;
-;; A Run's work is a v2 task (`own!`). Cancelling the Run cancels the task
+;; A Run's work is a task (`own!`). Cancelling the Run cancels the task
 ;; (K1); the Run ends when two things are known: the task has joined (K3: it
 ;; and everything it ran have stopped) and the Run's outcome (`settle!`: the
 ;; work's own end, or the reply obligation's). Whichever comes second writes
@@ -1124,7 +1124,7 @@
     true))
 
 (defn own!
-  "The work of live Run `run-id` is task `h` (a v2 task handle), started for
+  "The work of live Run `run-id` is task `h` (a task handle), started for
    it. Cancelling the Run cancels `h` (R7); a request made before is applied
    at once (sticky). The Run ends once `h` has joined and its outcome is
    known (`settle!`, R9). With `:on-joined`, the caller's owner ends the Run

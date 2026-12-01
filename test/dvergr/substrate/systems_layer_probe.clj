@@ -1,5 +1,5 @@
 (ns dvergr.substrate.systems-layer-probe
-  "The scenarios of `dvergr.substrate.systems-test` that hold the v2
+  "The scenarios of `dvergr.substrate.systems-test` that hold Spindel's
    yggdrasil layer's lifecycle work. The layer's executor is process-wide
    configuration (`ygg/set-executor!`), so these run in a process of their
    own (`-main`, started by the test): holding it there delays no other

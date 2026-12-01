@@ -260,7 +260,7 @@
 
 (defn- start-unowned!
   "Start `(work job-id)` as one durable Job Run. `work` runs in the body of
-   the job's task, in `room`'s world (J2), and returns a v2 handle (a task,
+   the job's task, in `room`'s world (J2), and returns a handle (a task,
    computation or deferred) whose value is the job's; what it creates is the
    job task's child, cancelled and joined with it. Host work inside it goes
    through `dvergr.runtime.host/blocking`. A failure constructing the work is

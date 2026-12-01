@@ -49,7 +49,7 @@
            (spindel/release-world! ctx))))))
 
 (defn- in-body
-  "`(f)` called inside a v2 task body (of a world of its own); its value."
+  "`(f)` called inside a task body (of a world of its own); its value."
   [f]
   (let [w (spindel/world) result (promise)]
     (binding [spindel/*world* w]

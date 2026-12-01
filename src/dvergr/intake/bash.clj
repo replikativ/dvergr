@@ -435,7 +435,7 @@
                       :data {:error (.getMessage t)}})
            nil))))
 
-;; A muschel session on engine v2: its env and job table live in world state
+;; A muschel session on Spindel: its env and job table live in world state
 ;; under `path` of the world `world-of` selects at each use, so a fork of
 ;; that world has its own copy (cd/export in a fork stay there). muschel's
 ;; own SpindelSession is built on the old engine.

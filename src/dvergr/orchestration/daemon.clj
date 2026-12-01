@@ -3,7 +3,7 @@
 
    The daemon is the long-running process that holds the control plane (its
    control world with the peer bus and the rooms tree), the rooms (each an
-   independent v2 world), and channel connections. It's the 'main' of dvergr
+   independent world), and channel connections. It's the 'main' of dvergr
    when running as a service.
 
    Responsibilities:

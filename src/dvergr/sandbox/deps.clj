@@ -133,7 +133,7 @@
 ;; ============================================================================
 
 (defn- await-on-thread
-  "Block the calling thread (a top-level evaluation: host work) until the v2
+  "Block the calling thread (a top-level evaluation: host work) until the
    deferred `d` is delivered; return its value. The evaluation's deadline
    and cancellation interrupt the wait."
   [d]
@@ -144,7 +144,7 @@
    on the peer-bus, and block until someone calls `decide!`. Returns
    the decision map (:approve | {:deny reason}).
 
-   A v2 deferred of the current world (not a Clojure promise) keeps the
+   A deferred of the current world (not a Clojure promise) keeps the
    request with the world and lets task code observe / compose with it.
    Host only: it waits."
   [coord policy-ctx]

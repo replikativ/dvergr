@@ -11,7 +11,7 @@
 
      - `:participant-id`  — stable id, matches the discourse Participant.
      - `:role`            — :llm | :human | :hybrid | :scripted.
-     - `:ctx`             — the world (v2) the participant's signals
+     - `:ctx`             — the world the participant's signals
                             live in: the one passed to
                             `create-human-context`, or the chat-ctx's
                             (`create-llm-context`). `dvergr.discourse/
@@ -55,7 +55,7 @@
 (defrecord ParticipantContext
            [participant-id
             role             ;; :llm | :human | :hybrid | :scripted
-            ctx              ;; the world (v2) of the signals
+            ctx              ;; the world of the signals
             memory-signal
             budget-signal
             status-signal

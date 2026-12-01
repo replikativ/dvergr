@@ -102,7 +102,7 @@
                           ;;   :notification/task)
       :status  (fn [])    ;; → :running | :complete | :failed | :cancelled
       :cancel! (fn [])    ;; cancel the task (and its ask)
-      :task    <v2 task handle>}
+      :task    <task handle>}
 
    The task is listed by `list-tasks` and can be cancelled by id
    (`cancel-task!`) without holding the handle. Cancelling it stops the ask

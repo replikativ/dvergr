@@ -1,5 +1,5 @@
 (ns dvergr.sandbox.rooms-ops-test
-  "Rooms operations and the mailbox from agent SCI code on engine v2 (port
+  "Rooms operations and the mailbox from agent SCI code on Spindel (port
    step 6c): `dvergr.room/fork!` policy until 6d, `dvergr.mail` resolution."
   (:require [clojure.test :refer [deftest is testing]]
             [datahike.api :as dh]

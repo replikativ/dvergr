@@ -360,15 +360,13 @@
     {:exit exit :out out}))
 
 (defn diff-since-fork
-  "Compute the diff that a fork-context's branch has accumulated over
+  "Compute the diff that a fork world's branch has accumulated over
    its parent branch. Used by `dvergr.discourse/propose-merge!` to
    build a payload the human (or another agent) can scan before
    approving a merge.
 
-   `fork-ctx` is the spindel execution context returned by
-   `ctx/fork-context` (i.e. the `:child-ctx` of a yggdrasil
-   ForkHandle, or `(:ctx fork-room)` after `fork-room :isolation
-   :ctx`).
+   `fork-ctx` is the fork's world (`(:ctx fork-room)` after `fork-room
+   :isolation :ctx`).
 
    Returns a map:
      {:branch         \"main-fork-…\"           ; fork's branch

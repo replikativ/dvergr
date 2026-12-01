@@ -527,7 +527,7 @@
         post*          (load/resolve! 'dvergr.discourse/post!)
         cancel*        (load/resolve! 'dvergr.agent.program/cancel!)
         run-id*        (load/resolve! 'dvergr.agent.program/run-id)
-        ;; the v2 result (a deferred) and owned result (a task); the agent
+        ;; the result (a deferred) and owned result (a task); the agent
         ;; surface keeps the old names until port step 6c
         result-spin*   (load/resolve! 'dvergr.agent.program/result)
         owned-result-spin* (load/resolve! 'dvergr.agent.program/owned-result)

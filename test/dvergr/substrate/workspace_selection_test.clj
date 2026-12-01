@@ -153,7 +153,7 @@
       (is (nil? (#'tools/resolve-default-workspace nil))))))
 
 (deftest selection-inherits-through-nested-forks-without-entangling-parents
-  ;; layer forks (v2 yggdrasil): the selection is world state and forks by
+  ;; layer forks (Spindel yggdrasil): the selection is world state and forks by
   ;; value; each fork branches the selected store at its recorded base
   (with-workspaces ["room-repo-attached" "room-repo-owned"]
     (fn [w conns]
@@ -221,7 +221,7 @@
             "world state does not merge (F7): only stores do")))))
 
 (deftest explicit-run-local-selection-does-not-follow-later-parent-choices
-  ;; v2 forks are frozen: an explicit selection in the fork, and an
+  ;; forks are frozen: an explicit selection in the fork, and an
   ;; untouched one alike (`a-fork-does-not-follow-later-parent-choices`),
   ;; keep the fork's choice whatever the parent selects after
   (with-workspaces ["room-repo-attached" "room-repo-owned"]

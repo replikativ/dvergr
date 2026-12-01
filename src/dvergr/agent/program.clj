@@ -5,7 +5,7 @@
    durable Run, posts its precise task trigger, and starts the Run's work.
 
    A Run's world is a `:ctx` fork room of its world parent (`agent/world`).
-   Its work is one v2 task in that fork room's runtime (O1): host work
+   Its work is one task in that fork room's runtime (O1): host work
    (world setup, resource allocation, provider calls, a protocol's `:run`)
    runs in `blocking` inside it (K4), its deadline is one race inside it
    (K5), and cancelling the Run cancels it (K1). Once it has joined (K3) the
@@ -266,7 +266,7 @@
   (:run/id handle))
 
 (defn result
-  "The Run's result, a v2 deferred of the world that hired it, delivered
+  "The Run's result, a deferred of the world that hired it, delivered
    once the Run has ended (its task joined, its world settled, its end
    durable): `(spindel/await (result h))` in a body of that world. Awaiting it is
    a passive observation: cancelling the awaiting work never cancels the Run

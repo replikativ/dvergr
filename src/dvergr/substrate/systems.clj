@@ -1,5 +1,5 @@
 (ns dvergr.substrate.systems
-  "The yggdrasil systems (stores) a world holds, over spindel's v2 layer
+  "The yggdrasil systems (stores) a world holds, over spindel's yggdrasil layer
    (`org.replikativ.spindel.yggdrasil`).
 
    Every function takes the world as its first argument and refuses nil:

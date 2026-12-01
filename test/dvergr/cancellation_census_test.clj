@@ -4,7 +4,7 @@
    and by the room's close — nothing is live and every Run is terminal with
    the right status; `:cancelled` is read only after the work joined (R2).
 
-   Turns use a SCI-free working context (the sandbox on v2 is port step 6).
+   Turns use a SCI-free working context (the sandbox on Spindel is port step 6).
    A second burst cancels evaluations (port step 5d): their Runs run in
    `:ctx` fork rooms, and none of those worlds outlives the burst."
   (:require [clojure.test :refer [deftest is testing]]

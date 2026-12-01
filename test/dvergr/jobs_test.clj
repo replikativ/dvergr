@@ -28,7 +28,7 @@
   (fn [_] (spindel/task (host/blocking (f)))))
 
 (defn- gated-work
-  "Job work: a task of the job that waits for `gate` (a v2 deferred) and
+  "Job work: a task of the job that waits for `gate` (a deferred) and
    returns `value`."
   [gate value]
   (fn [_] (spindel/task (spindel/await gate) value)))

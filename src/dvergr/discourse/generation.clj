@@ -5,9 +5,9 @@
    A `GenerationHandle` exposes the deciding process as a small reactive
    subsystem rather than a single return value:
 
-     :token-source  — v2 position of partial-output deltas (or nil)
+     :token-source  — position of partial-output deltas (or nil)
      :tool-calls    — mailbox/aseq of tool-call requests + results (or nil)
-     :done          — v2 deferred resolving to the final result (or error map)
+     :done          — deferred resolving to the final result (or error map)
      :cancel!       — 0-arg fn to abort the generation early
 
    The G-coalgebra side (participant's spin-race body) awaits :done while
@@ -31,11 +31,11 @@
 ;; ============================================================================
 
 (defrecord GenerationHandle
-           [;; v2 position of partial output deltas; nil if non-streaming.
+           [;; position of partial output deltas; nil if non-streaming.
             token-source
    ;; Mailbox / aseq of tool-call requests + results; nil if no tool use.
             tool-calls
-   ;; spindel v2 deferred (in the handle's world) — delivered with the final
+   ;; Spindel deferred (in the handle's world) — delivered with the final
    ;; result or error map. Await it in a body, `spindel/value` it on the host.
             done
    ;; (fn [] -> nil) — best-effort abort. May be no-op for sync adapters.
@@ -114,7 +114,7 @@
   (->GenerationHandle token-source tool-calls done-deferred cancel!))
 
 (defn streaming-handle
-  "F streams deltas from the v2 position `token-source` (in world `w`).
+  "F streams deltas from the position `token-source` (in world `w`).
    Result is the accumulator the streaming task builds; delivered to :done
    when the source ends. :cancel! cancels the task (K1): :done receives
    `{::cancelled true}`.

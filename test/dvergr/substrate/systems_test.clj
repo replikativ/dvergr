@@ -1,5 +1,5 @@
 (ns dvergr.substrate.systems-test
-  "A world's stores over the v2 layer: the world is the first argument and
+  "A world's stores over Spindel's yggdrasil layer: the world is the first argument and
    nil is refused (P6), registrations carry their type and merge rank, and a
    closed room's stores stay reachable for their release (L6)."
   (:require [clojure.edn :as edn]

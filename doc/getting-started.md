@@ -106,12 +106,11 @@ Start a Clojure REPL with dvergr on the classpath and follow along:
 ### Step 1 — make a room
 
 A `Room` is a discourse substrate: participants exchange tagged
-messages on a small pub/sub bus. Every Room has its own spindel
-execution context, so reactivity, atoms, and signals stay isolated.
+messages on a small pub/sub bus. Every Room has its own Spindel
+world, so reactivity, state, and signals stay isolated.
 
 ```clojure
 (require '[dvergr.core :as d])
-(require '[org.replikativ.spindel.engine.core :as ec])
 
 (def room (d/room :scratch))
 ```
@@ -123,7 +122,7 @@ A participant is just a value with `:id` and `:on-message`. The
 prompt and a sandboxed SCI context for `clojure_eval`/`write_file`/etc:
 
 ```clojure
-(binding [ec/*execution-context* (:ctx room)]
+(d/with-room room
   (d/join room (d/coder {:id :coder})))
 ```
 
@@ -139,11 +138,11 @@ inbox, the audit log, anyone else listening) wake up:
 (mapv (juxt :from :content) (d/log room))
 ```
 
-To wait for the reply instead, `d/ask` posts a message and returns a Spin of
+To wait for the reply instead, `d/ask` posts a message and returns a task of
 the answer; deref it at the REPL:
 
 ```clojure
-(binding [ec/*execution-context* (:ctx room)]
+(d/with-room room
   (:content @(d/ask room :coder {:content "What is 2 + 2?"})))
 ;; => "4."
 ```
@@ -160,8 +159,8 @@ subscribe by message **type** for cross-cutting concerns. An
 (def escalations (atom []))
 (def sub (bus/subscribe! (:bus room) [:type :escalation/budget]))
 
-;; Drain it in a fire-and-forget spin (see `examples/scenario_auditor.clj`
-;; for the full pattern).
+;; Read it in a room-owned task (see `examples/scenario_auditor.clj` for the
+;; full pattern).
 ```
 
 The bus's `:partial/*`, `:directive/*`, `:escalation/*`,
@@ -172,12 +171,11 @@ table.
 ### Step 5 — the streaming primitive
 
 The bus can carry token/chunk streams as `:partial/token` messages, with a
-**per-consumer buffer SLA**: `fixed-buffer 256` by default (tokens are discrete
-data — nothing is dropped), or override to sample only the latest state:
+**per-reader policy**: `:all` by default (tokens are discrete data — nothing is
+dropped), or override to read only the latest token:
 
 ```clojure
-(require '[org.replikativ.spindel.pubsub.buffer :as buf])
-(bus/subscribe! (:bus room) [:type :partial/token] (buf/sliding-buffer 1))  ; latest-only
+(bus/subscribe! (:bus room) [:type :partial/token] {:policy :latest})  ; latest-only
 ```
 
 This is a bus primitive — see [`examples/scenario_streaming_partial.clj`](../examples/scenario_streaming_partial.clj)
@@ -191,8 +189,8 @@ something inside it (write files, change state in a branched datahike, etc.),
 inspect the result, then **merge** or **discard** through its affine handle.
 
 ```clojure
-;; Fork the room. :ctx creates one Spindel ForkHandle over the execution
-;; context + registered Geschichte/datahike systems, so the worker's side effects are
+;; Fork the room. :ctx creates one Spindel fork handle over the room's world +
+;; registered Geschichte/datahike systems, so the worker's side effects are
 ;; held in isolation until you decide.
 (def fork (d/fork-room room {:isolation :ctx}))
 
@@ -201,7 +199,7 @@ inspect the result, then **merge** or **discard** through its affine handle.
 (require '[dvergr.discourse :as discourse])
 (discourse/fork-descriptor fork)
 
-(binding [ec/*execution-context* (:ctx fork)]
+(d/with-room fork
   (d/join fork (d/coder {:id :coder}))
   (d/post! fork (d/message :you :coder "Add input validation to src/app.clj")))
 

@@ -93,7 +93,7 @@
       state)))
 
 (defn world-wallet
-  "The wallet account v2 world `w` spends from (B1): the one it owns (a
+  "The wallet account world `w` spends from (B1): the one it owns (a
    granted `:ctx` fork's, a Run world's: `[:dvergr/wallet]` naming `w`'s
    world-id), else the ledger Room's root wallet when `w` has none. A world
    that inherited a wallet it does not own (any fork of a funded world, a

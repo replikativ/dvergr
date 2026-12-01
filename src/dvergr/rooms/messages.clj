@@ -1,5 +1,5 @@
 (ns dvergr.rooms.messages
-  "Room-level reactive message view: ONE v2 signal per room holding the room's
+  "Room-level reactive message view: ONE signal per room holding the room's
    transcript (render shape), seeded once and kept current by a fold over the
    room's log.
 

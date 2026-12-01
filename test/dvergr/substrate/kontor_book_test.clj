@@ -2,7 +2,7 @@
   "A room's business book settles by replay: a fork books as the root does,
    the parent renumbers what it takes in, review sees intents and the
    parent's claims, and a claim both sides made blocks the merge. The forks
-   are the v2 yggdrasil layer's, the book's settlement its policy hooks."
+   are Spindel's yggdrasil layer's, the book's settlement its policy hooks."
   (:require [clojure.test :refer [deftest is testing]]
             [datahike.api :as d]
             [dvergr.substrate.kontor-book :as book]

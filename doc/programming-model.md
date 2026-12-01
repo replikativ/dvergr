@@ -229,23 +229,25 @@ Participants can subscribe to extra tag-channels at any time during
 their lifetime. A monitor agent that watches every escalation:
 
 ```clojure
+(require '[org.replikativ.spindel.core :as spindel])
+
 (def auditor
   (d/participant
     {:id :auditor
      :on-message
      (fn [_p msg]
-       (sp/spin
+       (spindel/task
          (swap! audit-log conj (select-keys msg [:from :to :type]))
          nil))}))
 
-(binding [ec/*execution-context* (:ctx room)]
+(d/with-room room
   (d/join room auditor)
   (d/subscribe! room auditor [:type :escalation/budget]))
 ```
 
 Both subscriptions (the default `[:to :auditor]` inbox AND the
 extra `[:type :escalation/budget]`) pump into one merge mailbox the
-auditor's spin drains. Same on-message handler for both shapes.
+auditor's task drains. Same on-message handler for both shapes.
 
 ## The compositional kernel
 

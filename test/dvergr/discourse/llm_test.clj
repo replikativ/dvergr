@@ -76,7 +76,7 @@
   (test-room (:id opts) (dissoc opts :id)))
 
 (defn- ask-promise
-  "Start `(spin-fn room)` (a v2 handle made in the room's world) and return a
+  "Start `(spin-fn room)` (a handle made in the room's world) and return a
    promise of its value."
   [room spin-fn]
   (let [p (promise)]
@@ -290,7 +290,7 @@
                 (is (not (dh/database-exists? physical-config))
                     "dropping a world deletes its process-global scratch database"))
               ;; the child's interpreter is released with its working context
-              ;; (engine v2: the registry has no entry, no exception)
+              ;; (Spindel: the registry has no entry, no exception)
               (is (nil? (cc/sci-context-in child-working (:ctx fork))))
               (is (some? (cc/sci-context-in working (:ctx parent))) "the parent's stays"))))
         (finally

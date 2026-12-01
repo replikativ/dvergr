@@ -3,9 +3,9 @@
 
    A daemon holds no root execution context. What used to live in it lives
    here, in a control world of the daemon's own:
-     - the peer bus: a bus (a v2 stream) every room relays into
+     - the peer bus: a bus (a stream) every room relays into
        (`dvergr.runtime.peer-bus`);
-     - the rooms tree: a v2 signal, recomputed in the control world whenever
+     - the rooms tree: a signal, recomputed in the control world whenever
        a room changes (`dvergr.rooms.tree` feeds it with `send-world!`).
    The room registry stays the host registry (`dvergr.room.registry`): Room
    records are host objects keyed by room id, never world state.

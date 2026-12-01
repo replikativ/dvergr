@@ -39,7 +39,7 @@
 
 ;; macros can't be re-exported via (def … @#'…) — delegate explicitly
 (defmacro with-room
-  "Bind a room's world (`v2/*world*`) for a block. See `dvergr.discourse/with-room`."
+  "Bind a room's world (`org.replikativ.spindel.core/*world*`) for a block. See `dvergr.discourse/with-room`."
   [room & body]
   `(dvergr.discourse/with-room ~room ~@body))
 
@@ -104,7 +104,7 @@
 (def from-chat-context       @#'dvergr.participant.context/from-chat-context)
 
 ;; ============================================================================
-;; Bus (the room log, a v2 stream with routing views — usually accessed via
+;; Bus (the room log, a stream with routing views — usually accessed via
 ;; Room, but useful for tag-routed readers that don't need a full Participant)
 ;; ============================================================================
 

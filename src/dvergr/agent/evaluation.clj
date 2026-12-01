@@ -5,7 +5,7 @@
    `evaluate` returns a task which admits an ordinary isolated Run, observes
    its durable outcome, invokes a matching host-owned verifier, and produces
    an attempt receipt. Parallelism, races, quorums, and later inference
-   policies compose these tasks with v2's `await-all`/`await-any` and
+   policies compose these tasks with Spindel's `await-all`/`await-any` and
    semaphores; cancelling an evaluation is cancelling its task (K1), and it
    has stopped once that task joined (K3)."
   (:require [dvergr.runtime.host :as host]

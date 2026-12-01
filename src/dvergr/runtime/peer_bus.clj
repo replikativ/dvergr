@@ -1,5 +1,5 @@
 (ns dvergr.runtime.peer-bus
-  "Daemon-wide pub/sub bus: the bus (a v2 stream) of the running daemon's
+  "Daemon-wide pub/sub bus: the bus (a stream) of the running daemon's
    control plane (`dvergr.runtime.control`), in the daemon's control world.
    Every per-room bus (and every fork bus) is created with
    `:relay-to <peer-bus>` so messages mirror up automatically, tagged

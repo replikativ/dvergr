@@ -31,9 +31,9 @@
             title
 
      ;; Spindel
-            spindel-ctx       ; the owning world (v2) of the reactive state
+            spindel-ctx       ; the owning world of the reactive state
 
-     ;; Reactive signals: v2 signal handles of spindel-ctx
+     ;; Reactive signals: signal handles of spindel-ctx
             messages-signal   ; vector of messages
             budget-signal     ; {:total :used :by-type}
             status-signal     ; :active :paused :completed etc

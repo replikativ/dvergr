@@ -1,11 +1,11 @@
 (ns dvergr.sandbox.work
   "Room-owned work admission for agent SCI code: the `spindel.work`
-   namespace on engine v2 (port step 6c, D4/W3).
+   namespace on Spindel (port step 6c, D4/W3).
 
    A controller is one task in its room's runtime (`dvergr.discourse/
    spawn-in!`): a fork-local child of the room's runtime owner, so no fork
    inherits it (F9) and closing the room joins it. Values reach it through a
-   v2 mailbox; each accepted value becomes an item task, a child of the
+   mailbox; each accepted value becomes an item task, a child of the
    controller, that calls the work fn and awaits what it returns (a task or
    computation, or a plain value). Strategies:
    - `:serial`   FIFO, one item at a time;
@@ -34,7 +34,7 @@
    :ingress-capacity 1024
    :event-taps 8})
 
-;; the v2 controller: its task, ingress mailbox and a host atom of counters
+;; the controller: its task, ingress mailbox and a host atom of counters
 ;; and lifecycle (the controller task is the only writer of :active/:waiting/
 ;; :phase after creation; submitters count :queued)
 (deftype Native [task ingress state])
@@ -336,7 +336,7 @@
     c))
 
 (defn not-ported
-  "Event taps (`events`, `next-event`, `untap!`) are not ported to engine v2
+  "Event taps (`events`, `next-event`, `untap!`) are not ported to Spindel
    (port step 6c, W3)."
   [& _]
   (throw (ex-info "spindel.work event taps are not available on this engine; use completion and snapshot"

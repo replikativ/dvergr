@@ -17,7 +17,7 @@
    `:private` (the fork gets nothing; inherited code of the key refuses).
 
    `own` is the exact lookup host management uses. `resolve` is the lookup of
-   the v2.sci resolver (`resolver`): the world's own entry; else the lineage
+   the spindel.sci resolver (`resolver`): the world's own entry; else the lineage
    tokens newest first up to the nearest SCI boundary (a managed fork's own
    token: there a missing key refuses; through other tokens an unmanaged
    fork reads through, D7); else, after a lineage with no boundary, the
@@ -448,6 +448,6 @@
       captured (registered m key captured))))
 
 (defn resolver
-  "The v2.sci resolver of the interpreters of `key`."
+  "The spindel.sci resolver of the interpreters of `key`."
   [key]
   (fn [w captured] (resolve key w captured)))

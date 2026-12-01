@@ -1,5 +1,5 @@
 (ns dvergr.runtime.bus
-  "A room's message log as one spindel v2 stream, with routing views.
+  "A room's message log as one Spindel stream, with routing views.
 
    `post!` makes a message durable when the bus carries a durability hook
    (rooms with a store: durability BEFORE visibility, group commit), then
@@ -87,9 +87,9 @@
 ;; ============================================================================
 
 (defrecord Bus
-           [;; the owning v2 world
+           [;; the owning world
             world
-            ;; the log: a v2 stream in `world`
+            ;; the log: a stream in `world`
             stream
             ;; a position at the stream's start: `log` reads the history from it
             root
