@@ -400,7 +400,7 @@
      ;; "(- inner-w 36)" was off by one (the text is 37 visible chars), making this
      ;; line width+1 → it overflowed by a column and the terminal wrapped the box.
      (box-line (s/render (s/style :fg (s/ansi256 240))
-                         "Enter:create  Esc:cancel  Ctrl+C:quit")
+                         (clip "Enter:create  Esc:cancel  Ctrl+C:quit" inner-w))
                inner-w)
      (footer-line width)]))
 
@@ -419,7 +419,7 @@
      (box-line "" inner-w)
      (separator-line width)
      (box-line (s/render (s/style :fg (s/ansi256 240))
-                         "Enter:create  Esc:cancel  Ctrl+C:quit")
+                         (clip "Enter:create  Esc:cancel  Ctrl+C:quit" inner-w))
                inner-w)
      (footer-line width)]))
 
@@ -545,11 +545,11 @@
          confirm        [(box-line (s/render (s/style :fg (s/ansi256 214)) confirm) inner-w)]
          (and editing? opts)
          [(box-line (s/render (s/style :fg (s/ansi256 240))
-                              "↑/↓ or j/k:choose  Enter:select  Esc:cancel") inner-w)]
+                              (clip "↑/↓ or j/k:choose  Enter:select  Esc:cancel" inner-w)) inner-w)]
          editing?       [(box-line (s/render (s/style :fg (s/ansi256 240))
-                                             "Enter:save  Esc:cancel edit") inner-w)]
+                                             (clip "Enter:save  Esc:cancel edit" inner-w)) inner-w)]
          :else          [(box-line (s/render (s/style :fg (s/ansi256 240))
-                                             "j/k:field  e/Enter:edit  p:prompt($EDITOR)  c:chat  x:delete  Esc:back") inner-w)])
+                                             (clip "j/k:field  e/Enter:edit  p:prompt($EDITOR)  c:chat  x:delete  Esc:back" inner-w)) inner-w)])
        [(footer-line width)]))))
 
 ;; ============================================================================
@@ -807,10 +807,11 @@
                     "") inner-w)
       (box-line input-line inner-w)
       (separator-line width)
-      (pad-line (str "│ " (s/render (s/style :fg (s/ansi256 240))
-                                    "Enter:send  Esc:back  ↑/↓:scroll  ^R:voice  ^T:trace  ^E:ctx  ^O:mouse  ^C:quit")
-                     (apply str (repeat (max 0 (- inner-w 80)) " ")) " │")
-                width)
+      ;; clipped to the box: a narrow terminal shows a prefix of the hints
+      (box-line (s/render (s/style :fg (s/ansi256 240))
+                          (clip "Enter:send  Esc:back  ↑/↓:scroll  ^R:voice  ^T:trace  ^E:ctx  ^O:mouse  ^C:quit"
+                                inner-w))
+                inner-w)
       (footer-line width)])))
 
 ;; ============================================================================
@@ -891,11 +892,9 @@
                             "No active processes (select an agent + chat first)")
                   inner-w)])
      [(separator-line width)
-      (pad-line
-       (str "│ " (s/render (s/style :fg (s/ansi256 240))
-                           "Tab:view  j/k:nav  a:abort  c:continue  e:extend $0.10  Ctrl+C:quit")
-            (apply str (repeat (max 0 (- inner-w 70)) " ")) " │")
-       width)
+      (box-line (s/render (s/style :fg (s/ansi256 240))
+                          (clip "Tab:view  j/k:nav  a:abort  c:continue  e:extend $0.10  Ctrl+C:quit" inner-w))
+                inner-w)
       (footer-line width)])))
 
 ;; ============================================================================

@@ -170,6 +170,28 @@
           ((:stop! hh))
           (d/close-room! room))))))
 
+(deftest room-view-fits-the-terminal-width
+  (testing "every line of the :room view, hints included, fits the terminal after a resize"
+    (let [room (d/room :tg-width (runtime/world))
+          _ (d/post! room (d/message :alice :var "width probe"))
+          hh (room-harness :tg-width nil)
+          stop-mirror! (start-mirror! hh)]
+      (try
+        (is (wait-frame hh #(str/includes? % "width probe")))
+        (doseq [[w h] [[80 30] [50 20]]]
+          ((:resize hh) w h)
+          (is ((:await-frame hh)
+               (fn [{:keys [lines width]}]
+                 (and (= w width)
+                      (str/includes? (strip (str/join "\n" lines)) "width probe")
+                      (every? #(<= (count (strip %)) w) lines)))
+               timeout-ms nil)
+              (str "no line wider than " w)))
+        (finally
+          (stop-mirror!)
+          ((:stop! hh))
+          (d/close-room! room))))))
+
 (deftest room-mirror-rerenders-on-new-message
   (testing "a new bus message re-renders the :room view with no keypress/resize"
     (let [room (d/room :tg-watch (runtime/world))
