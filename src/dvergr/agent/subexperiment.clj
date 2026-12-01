@@ -2,6 +2,7 @@
   "An SCI child experiment uses ordinary Jobs, evaluation and conserved wallets.
    This adapter owns no candidate state and introduces no new execution engine."
   (:require [dvergr.runtime.host :as host]
+            [dvergr.runtime.host-scope :as host-scope]
             [dvergr.agent.experiment-admission :as admission]
             [dvergr.agent.authority :as authority]
             [dvergr.agent.invocations :as invocations]
@@ -103,7 +104,7 @@
                                                (instance? Throwable value) (assoc :error (ex-message value))))
                       (finally (deliver settled true)))))]
              {:run/id (:id job)
-              ::program/on-settled! (fn [acknowledge!] (host/submit! #(do @settled (acknowledge!))))
+              ::program/on-settled! (fn [acknowledge!] (host-scope/submit! #(do @settled (acknowledge!))))
               ::program/cancel! #(run/cancel-room-run! (:id control-room) (:id job))}))
          handle (if-let [own! (:own-child! authority)] (own! admit!) (admit!))
          id (:run/id handle)]

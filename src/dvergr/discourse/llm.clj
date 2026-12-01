@@ -46,6 +46,7 @@
   (:require [clojure.string :as str]
             [org.replikativ.spindel.core :as spindel]
             [dvergr.runtime.host :as host]
+            [dvergr.runtime.host-scope :as host-scope]
             [dvergr.discourse :as d]
             [dvergr.discourse.attention :as attention]
             [dvergr.discourse.enrichment :as enr]
@@ -146,7 +147,7 @@
                             (when (instance? Throwable (deref previous 0 nil))
                               (let [next-pass (promise)]
                                 (when (compare-and-set! current previous next-pass)
-                                  (host/settle! #(release-preparation! cleanups participant next-pass)))))))
+                                  (host-scope/settle! #(release-preparation! cleanups participant next-pass)))))))
                         :join! (fn [timeout-ms]
                                  (let [result (deref @current timeout-ms nil)]
                                    (cond (instance? Throwable result) (throw result)

@@ -5,6 +5,7 @@
   (:require [clojure.test :refer [deftest is]]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.runtime.host :as host]
+            [dvergr.runtime.host-scope :as host-scope]
             [org.replikativ.spindel.core :as spindel])
   (:import [java.net ServerSocket Socket]))
 
@@ -16,7 +17,7 @@
               (spindel/task
                (host/cancellable
                 (let [sock (Socket. "127.0.0.1" (.getLocalPort server))]
-                  (host/on-cancel! #(.close sock))
+                  (host-scope/on-cancel! #(.close sock))
                   (deliver reading true)
                   ;; blocks: the server never writes, and an interrupt does
                   ;; not reach a socket read
@@ -31,7 +32,7 @@
       (is (true? (spindel/await-complete w 5000 false))))))
 
 (deftest on-cancel-outside-cancellable-work-does-nothing
-  (is (nil? (host/on-cancel! #(throw (ex-info "never" {}))))))
+  (is (nil? (host-scope/on-cancel! #(throw (ex-info "never" {}))))))
 
 (deftest cancellable-work-returns-its-value-and-rethrows
   (let [w (rctx/world)]

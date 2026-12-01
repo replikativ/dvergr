@@ -19,7 +19,7 @@
    `configure!` pins the CLI binary and appends an optional note to every
    system prompt (the CLI injects host context -- the account email and the
    current date -- that cannot be switched off)."
-  (:require [dvergr.runtime.host :as host]
+  (:require [dvergr.runtime.host-scope :as host-scope]
             [dvergr.model.provider :as p]
             [dvergr.model.quirks :as quirks]
             [dvergr.model.subscription :as subscription]
@@ -113,8 +113,8 @@
                  argv [(:path binary) "--version"]
                  process (.start (doto (ProcessBuilder. ^java.util.List (if owned? (cli-process/command argv) argv))
                                    (.redirectErrorStream true)))
-                 output (host/submit! #(with-open [reader (java.io.InputStreamReader. (.getInputStream process))]
-                                         (cli-process/read-bounded reader 4096 (fn [] (stop! process)))))]
+                 output (host-scope/submit! #(with-open [reader (java.io.InputStreamReader. (.getInputStream process))]
+                                               (cli-process/read-bounded reader 4096 (fn [] (stop! process)))))]
              (try
                (when (and (.waitFor process 2000 TimeUnit/MILLISECONDS) (zero? (.exitValue process)))
                  (let [out (deref output 1000 nil)]
@@ -791,7 +791,7 @@
         ;; Claude can fill the OS stderr pipe before producing stdout. Drain it
         ;; from process start so neither stream can block the other.
         ;; an I/O pump of the process, on the host executor (O1a)
-        stderr-future (host/submit! #(cli-process/read-bounded stderr-reader 2097152 (fn [] (terminate-process! process))))
+        stderr-future (host-scope/submit! #(cli-process/read-bounded stderr-reader 2097152 (fn [] (terminate-process! process))))
         stdout-remaining (volatile! 16777216)
         cancelled? (atom false)
         cancel? (:cancel? opts)
@@ -804,12 +804,12 @@
     ;; a cancelled call (its task cancelled, K1, or its output stalled, K5)
     ;; kills the subprocess; the call returns, and its task joins, once the
     ;; CLI has exited (K4)
-    (host/on-cancel! stop!)
+    (host-scope/on-cancel! stop!)
     ;; the stall bound of the CLI's output, kept by the call's task (K5); its
     ;; timer also polls the steering stop (`:cancel?`) while the CLI is silent
-    (host/watch-stream! (cond-> {:stall-ms stall-ms
-                                 :data {:type ::stalled :status 504 :stall-timeout-ms stall-ms}}
-                          cancel? (assoc :stop? cancel? :stop! stop!)))
+    (host-scope/watch-stream! (cond-> {:stall-ms stall-ms
+                                       :data {:type ::stalled :status 504 :stall-timeout-ms stall-ms}}
+                                cancel? (assoc :stop? cancel? :stop! stop!)))
     (try
       (stage! :stall-bound-armed {:stall-timeout-ms stall-ms})
       ;; Check once synchronously so an already-cancelled request cannot feed
@@ -834,7 +834,7 @@
                            (if (nil? line)
                              result
                              (let [_ (when first-line? (stage! :first-stdout-line {}))
-                                   _ (host/progress!)
+                                   _ (host-scope/progress!)
                                    _ (when (and cancel? (cancel?)) (stop!))
                                    event (parse-json-line line)]
                                (when (= "rate_limit_event" (:type event))
@@ -892,7 +892,7 @@
                    (.initCause t)))
           (throw t)))
       (finally
-        (host/unwatch-stream!)
+        (host-scope/unwatch-stream!)
         ;; Process termination plus closing all streams releases reader
         ;; futures on success, cancellation, callback failure, and malformed
         ;; output. Terminate first: closing a reader waits for the reader's

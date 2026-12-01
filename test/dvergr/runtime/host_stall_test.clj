@@ -5,6 +5,7 @@
   (:require [clojure.test :refer [deftest is testing]]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.runtime.host :as host]
+            [dvergr.runtime.host-scope :as host-scope]
             [org.replikativ.spindel.core :as spindel]))
 
 (defn- silent-stream
@@ -37,8 +38,8 @@
            in (silent-stream closed)
            t (spindel/task
               (host/stall-bounded
-               (host/on-cancel! #(.close in))
-               (host/watch-stream! {:stall-ms 300 :data {:provider :test}})
+               (host-scope/on-cancel! #(.close in))
+               (host-scope/watch-stream! {:stall-ms 300 :data {:provider :test}})
                (try (.read in)
                     (finally (deliver returned true)))))
            r (outcome t)]
@@ -54,9 +55,9 @@
    (fn []
      (let [t (spindel/task
               (host/stall-bounded
-               (host/watch-stream! {:stall-ms 400})
-               (dotimes [_ 8] (Thread/sleep 150) (host/progress!))
-               (host/unwatch-stream!)
+               (host-scope/watch-stream! {:stall-ms 400})
+               (dotimes [_ 8] (Thread/sleep 150) (host-scope/progress!))
+               (host-scope/unwatch-stream!)
                ;; nothing armed: a long pause (a tool running) is no stall
                (Thread/sleep 1200)
                :done))]
@@ -72,9 +73,9 @@
            in (silent-stream closed)
            t (spindel/task
               (host/stall-bounded
-               (host/watch-stream! {:stall-ms 60000
-                                    :stop? #(deref stop?)
-                                    :stop! #(do (swap! stops inc) (.close in))})
+               (host-scope/watch-stream! {:stall-ms 60000
+                                          :stop? #(deref stop?)
+                                          :stop! #(do (swap! stops inc) (.close in))})
                (try (.read in) :read
                     (catch java.io.IOException _ :stopped))))]
        (Thread/sleep 200)
@@ -91,8 +92,8 @@
            started (promise)
            t (spindel/task
               (host/stall-bounded
-               (host/on-cancel! #(.close in))
-               (host/watch-stream! {:stall-ms 60000})
+               (host-scope/on-cancel! #(.close in))
+               (host-scope/watch-stream! {:stall-ms 60000})
                (deliver started true)
                (.read in)))]
        (is (true? (deref started 5000 false)))
@@ -102,16 +103,16 @@
 
 (deftest outside-stall-bounded-work-the-watch-is-a-no-op
   (testing "host code that arms with no watch bound"
-    (is (nil? (host/watch-stream! {:stall-ms 1})))
-    (is (nil? (host/progress!)))
-    (is (nil? (host/unwatch-stream!)))))
+    (is (nil? (host-scope/watch-stream! {:stall-ms 1})))
+    (is (nil? (host-scope/progress!)))
+    (is (nil? (host-scope/unwatch-stream!)))))
 
 (def ^:dynamic *conveyed* nil)
 
 (deftest host-executor-conveys-the-callers-bindings
   (binding [*conveyed* :caller]
-    (is (= :caller @(host/submit! #(do (set! *conveyed* :task) :caller))))
+    (is (= :caller @(host-scope/submit! #(do (set! *conveyed* :task) :caller))))
     (is (= :caller *conveyed*) "a set! in the task stays in the task"))
   (let [seen (promise)]
-    (binding [*conveyed* :caller] (host/settle! #(deliver seen *conveyed*)))
+    (binding [*conveyed* :caller] (host-scope/settle! #(deliver seen *conveyed*)))
     (is (nil? (deref seen 5000 ::timeout)) "settle! runs with no bindings")))

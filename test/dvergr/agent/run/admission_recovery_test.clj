@@ -16,6 +16,7 @@
             [dvergr.room.registry :as registry]
             [dvergr.room.store :as store]
             [dvergr.runtime.host :as host]
+            [dvergr.runtime.host-scope :as host-scope]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.substrate.systems :as systems]
             [org.replikativ.spindel.core :as spindel]
@@ -153,7 +154,7 @@
                          (run/retain-child-preparation! #(do (deliver entered true) @release))
                          (throw (ex-info "Preparation interrupted" {}))))))
          (let [expected (obligation room parent)]
-           (reset! recovery (host/submit! #(run/reconcile-settlement! room parent expected)))
+           (reset! recovery (host-scope/submit! #(run/reconcile-settlement! room parent expected)))
            (is (= true (deref entered 5000 false)))
            (is (thrown? clojure.lang.ExceptionInfo (run/reconcile-settlement! room parent expected)))
            (run/cancel-run! parent)

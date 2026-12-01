@@ -9,6 +9,7 @@
    semaphores; cancelling an evaluation is cancelling its task (K1), and it
    has stopped once that task joined (K3)."
   (:require [dvergr.runtime.host :as host]
+            [dvergr.runtime.host-scope :as host-scope]
             [clojure.string :as str]
             [dvergr.agent.environment :as environment]
             [dvergr.effects :as effects]
@@ -1009,7 +1010,7 @@
                       (swap! state assoc :phase :scoring)
                       (host/cancellable
                ;; a cancelled certification can no longer claim the world
-                       (host/on-cancel! #(swap! state (fn [s] (cond-> s (= :scoring (:phase s)) (assoc :phase :cancelled)))))
+                       (host-scope/on-cancel! #(swap! state (fn [s] (cond-> s (= :scoring (:phase s)) (assoc :phase :cancelled)))))
                        (certify! {:room room :definition definition :evaluator evaluator :agent agent
                                   :result result :durable durable :fork fork :run-id run-id
                                   :handle handle :timeout? timeout?

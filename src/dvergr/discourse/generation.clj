@@ -23,6 +23,7 @@
    adapter is a particular λ that fits its F-side. Swap adapters to
    change F's shape without touching the agent's G-side spin."
   (:require [dvergr.runtime.host :as host]
+            [dvergr.runtime.host-scope :as host-scope]
             [org.replikativ.spindel.core :as spindel]
             [taoensso.telemere :as tel]))
 
@@ -75,7 +76,7 @@
    its owner cancels it. Result is bridged into :done. :cancel! cancels the
    task (K1): its host work is interrupted, the task joins once that work has
    exited (K3), and :done receives an error result. A provider stream `f`
-   reads that stalls (`host/watch-stream!`) cancels the work the same way
+   reads that stalls (`host-scope/watch-stream!`) cancels the work the same way
    (K5) and :done receives the stall error.
 
    This is the current llm-agent shape: the blocking LLM call kept off the
@@ -86,8 +87,8 @@
             (spindel/task
              (try
                ;; a provider stream or subprocess registers its close with
-               ;; host/on-cancel! (K4) and its stall bound with
-               ;; host/watch-stream! (K5)
+               ;; host-scope/on-cancel! (K4) and its stall bound with
+               ;; host-scope/watch-stream! (K5)
                (spindel/deliver! done (host/stall-bounded (f)))
                (catch Throwable t
                  (when-not (spindel/cancelled? t)

@@ -44,6 +44,7 @@
             [dvergr.resource.seal :as seal]
             [dvergr.room.store :as room-store]
             [dvergr.runtime.host :as host]
+            [dvergr.runtime.host-scope :as host-scope]
             [dvergr.system.rooms :as system-rooms]
             [dvergr.tools :as tools]
             [hasch.core :as hasch]
@@ -1006,7 +1007,7 @@
             (let [stopped? (volatile! false)
                   ;; Setup or native work can consume the worker interrupt.
                   ;; Keep the Run cancellation visible to later SCI checkpoints.
-                  _ (host/on-cancel! #(vreset! stopped? true))
+                  _ (host-scope/on-cancel! #(vreset! stopped? true))
                   chat-ctx
                   (new-program-context control-room work-room run-id agent 0.0 chat-id rc)]
               (register-cleanup!
@@ -1698,7 +1699,7 @@
         ;; Cancelling the Run cancels the task (K1, a request made before is
         ;; applied at once); its end is written once it joined (R9).
         (run/own! id started {:on-joined #(finish-run! ctx)})
-        (host/settle! #(finish-run! ctx)))
+        (host-scope/settle! #(finish-run! ctx)))
       (RunHandle. id (:id control-room) (some-> owner-world spindel/world-id) completion started))))
 
 (defn ^:no-doc hire-prepared-in!

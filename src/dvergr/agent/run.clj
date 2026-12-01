@@ -10,6 +10,7 @@
             [org.replikativ.spindel.core :as spindel]
             [dvergr.room.store :as store]
             [dvergr.runtime.host :as host]
+            [dvergr.runtime.host-scope :as host-scope]
             [taoensso.telemere :as tel]))
 
 (def ^:private finish-statuses #{:waiting :completed :failed :cancelled})
@@ -715,7 +716,7 @@
    without throwing. Never gives up: what it retries would otherwise stay
    undone once the store recovers."
   [thread-name pending? attempt! log-data]
-  (host/settle!
+  (host-scope/settle!
    (fn []
      (.setName (Thread/currentThread) thread-name)
      (loop [delay-ms 25 attempt 1]
@@ -1145,8 +1146,8 @@
        (spindel/on-joined h (fn []
                               (let [live? (locking lifecycle-lock (joined! run-id h (some? on-joined)))]
                                 (cond
-                                  on-joined (host/settle! on-joined)
-                                  live? (host/settle! #(end-if-ready! run-id)))))))
+                                  on-joined (host-scope/settle! on-joined)
+                                  live? (host-scope/settle! #(end-if-ready! run-id)))))))
      (some? entry))))
 
 (defn- settle-decision!
@@ -1177,7 +1178,7 @@
      (cond
        (nil? task?) nil
        task? (when (:joined? (get @active run-id))
-               (host/settle! #(end-if-ready! run-id)))
+               (host-scope/settle! #(end-if-ready! run-id)))
        :else (finish-durably! run-id status opts)))
    nil))
 

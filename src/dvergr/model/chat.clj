@@ -3,7 +3,7 @@
 
    This is the main entry point for sending chat requests to any provider.
    Uses the provider abstraction to handle provider-specific details."
-  (:require [dvergr.runtime.host :as host]
+  (:require [dvergr.runtime.host-scope :as host-scope]
             [dvergr.model.provider :as p]
             [dvergr.model.gateway :as gateway]
             [dvergr.model.providers :as providers]
@@ -172,21 +172,21 @@
 
 (def ^:dynamic *stream-idle-ms*
   "How long a response stream may send nothing before it counts as stalled
-   (its stall bound, spec-v2 K5). Inside `host/stall-bounded` work (a provider
+   (its stall bound, spec-v2 K5). Inside `dvergr.runtime.host/stall-bounded` work (a provider
    call's task) a stalled stream cancels the call, which closes the stream.
    A provider that holds a stream open without data otherwise blocks its
    caller until something above gives up."
   180000)
 
 (defn- watched-stream
-  "`in` whose reads are progress of the stall bound (`host/progress!`)."
+  "`in` whose reads are progress of the stall bound (`host-scope/progress!`)."
   ^java.io.InputStream [^java.io.InputStream in]
   (proxy [java.io.FilterInputStream] [in]
     (read
-      ([] (let [b (.read in)] (host/progress!) b))
-      ([bs] (let [n (.read in ^bytes bs)] (host/progress!) n))
+      ([] (let [b (.read in)] (host-scope/progress!) b))
+      ([bs] (let [n (.read in ^bytes bs)] (host-scope/progress!) n))
       ([bs off len] (let [n (.read in ^bytes bs (int off) (int len))]
-                      (host/progress!) n)))))
+                      (host-scope/progress!) n)))))
 
 (defn- stream-chat-impl
   "Internal implementation of streaming chat with a provider."
@@ -208,13 +208,13 @@
         ;; a cancelled call (its task cancelled, K1, or stalled, K5) closes the
         ;; response body: a read blocked on it fails at once (K4). Not the
         ;; reader: a blocked readLine holds its lock.
-        _ (host/on-cancel! #(try (.close raw) (catch Exception _ nil)))
-        _ (host/watch-stream! {:stall-ms *stream-idle-ms*})
+        _ (host-scope/on-cancel! #(try (.close raw) (catch Exception _ nil)))
+        _ (host-scope/watch-stream! {:stall-ms *stream-idle-ms*})
         reader (BufferedReader. (io/reader (watched-stream raw)))]
     {:events (sse-seq reader)
      :reader reader
      :close! (fn []
-               (host/unwatch-stream!)
+               (host-scope/unwatch-stream!)
                (.close reader))}))
 
 (defn- determine-event-type

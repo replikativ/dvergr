@@ -38,6 +38,7 @@
             [dvergr.runtime.ctx :as rctx]
             [dvergr.sandbox.interpreters :as interpreters]
             [dvergr.runtime.host :as host]
+            [dvergr.runtime.host-scope :as host-scope]
             [dvergr.substrate.geschichte :as geschichte]
             [dvergr.runtime.peer-bus :as peer-bus]
             [dvergr.runtime.preparation :as preparation]
@@ -1694,7 +1695,7 @@
 
 ;; the layer's lifecycle work (cleanup, the parent-ended discard) runs on the
 ;; host executor, off the worlds' processing threads (§2.5)
-(defonce ^:private layer-executor (do (ygg/set-executor! host/settle!) true))
+(defonce ^:private layer-executor (do (ygg/set-executor! host-scope/settle!) true))
 
 ;; F6a: the durable fork rows, wallets and store grants of `:ctx` forks are
 ;; `dvergr.system.forks`.

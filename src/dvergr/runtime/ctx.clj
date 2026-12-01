@@ -14,9 +14,36 @@
    to `[:dvergr/lineage]` in its state. A fork dvergr did
    not make (an inference particle's canonical fork) inherits its parent's
    lineage, so it is a descendant too, but has no token of its own: it owns
-   nothing it inherited (`world-token` is nil)."
-  (:require [org.replikativ.spindel.core :as spindel])
+   nothing it inherited (`world-token` is nil).
+
+   Loading this namespace installs the runtime's half of two engine-free
+   seams: the charging world `dvergr.resource` reads
+   (`dvergr.resource.world`), and the engine fallback of
+   `dvergr.runtime.host-scope/on-cancel!`. Every Dvergr world is made here,
+   so a world that carries a wallet exists only once they are installed."
+  (:require [dvergr.resource.world :as resource-world]
+            [dvergr.runtime.host-scope :as host-scope]
+            [org.replikativ.spindel.core :as spindel])
   (:import [java.util Collections Map WeakHashMap]))
+
+(defn- wallet-state [w]
+  (try (spindel/get-in-world w [:dvergr/wallet])
+       (catch clojure.lang.ExceptionInfo _ nil)))
+
+(defn- next-debit! [w]
+  (let [n (volatile! nil)]
+    (spindel/swap-world! w update-in [:dvergr/wallet :debits] #(vreset! n (inc (or % 0))))
+    @n))
+
+(resource-world/install!
+ {;; the running body's world, else the host's bound one
+  :charging-world (fn [] (or (spindel/current-world) spindel/*world*))
+  :wallet-state wallet-state
+  :world-id spindel/world-id
+  :next-debit! next-debit!})
+
+(host-scope/install-engine-hook!
+ (fn [f] (when (spindel/can-register-cancel-hook?) (spindel/on-cancel! f))))
 
 (def ^:private lineage-path [:dvergr/lineage])
 

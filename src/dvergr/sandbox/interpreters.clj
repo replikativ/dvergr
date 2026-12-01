@@ -38,7 +38,7 @@
    pinned revision or a share pointer can never name a later heap."
   (:refer-clojure :exclude [resolve])
   (:require [dvergr.runtime.ctx :as runtime-ctx]
-            [dvergr.runtime.host :as host]
+            [dvergr.runtime.host-scope :as host-scope]
             [org.replikativ.spindel.core :as spindel]
             [sci.core :as sci]
             [taoensso.telemere :as tel]))
@@ -130,7 +130,7 @@
    item, an engine callback, a host thread), `sci/retire!` never runs on its
    thread."
   []
-  (host/settle! drain-retirements!))
+  (host-scope/settle! drain-retirements!))
 
 ;; ---------------------------------------------------------------------------
 ;; World completion → the cleanup owner
@@ -182,7 +182,7 @@
       (let [withdraw (try
                        (spindel/on-complete
                         w (fn []
-                            (host/settle!
+                            (host-scope/settle!
                              #(try (when-not (.containsKey ^java.util.Map room-worlds-closing w)
                                      (@cleanup-owner w))
                                    (catch Throwable t

@@ -17,7 +17,7 @@
 
    Effects are applied by `run-effect!`, a multimethod against
    chat-ctx — unknown ops are logged and skipped, never crash."
-  (:require [dvergr.runtime.host :as host]
+  (:require [dvergr.runtime.host-scope :as host-scope]
             [org.replikativ.spindel.core :as spindel]
             [dvergr.chat.context :as chat-ctx]
             [dvergr.chat.accounting :as acct]
@@ -416,7 +416,7 @@
           :terminated-at-ref (AtomicReference. nil)})]
     (swap-registry! process-chat-ctx assoc pid process)
     ;; host executor, until the process is a task of its owner (step 6)
-    (host/submit!
+    (host-scope/submit!
      (fn []
        (binding [*current-process* process
                  spindel/*world* world]
