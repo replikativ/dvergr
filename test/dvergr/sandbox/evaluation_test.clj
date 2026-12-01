@@ -52,6 +52,9 @@
         (is (str/includes? (get-in r [:error :message]) (str "use " use)) code)
         (is (nil? (:value (sandbox/eval-code i "(resolve 'ran)")))
             (str "nothing of the program ran: " code))))
+    (testing "the check reads long literals (a regex recursing per character would overflow)"
+      (let [text (apply str (repeat 20000 "x\"\n"))]
+        (is (= (count text) (:value (sandbox/eval-code i (str "(count " (pr-str text) ")")))))))
     (sandbox/eval-code i "(def ran :yes) :current")
     (is (some? (:value (sandbox/eval-code i "(resolve 'ran)"))) "the probe sees a definition that ran")))
 
