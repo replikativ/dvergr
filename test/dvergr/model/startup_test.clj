@@ -28,7 +28,7 @@
                        (require 'dvergr.model.gateway 'dvergr.model.chat 'dvergr.model.providers)
                        (doseq [n '[datahike.api kontor.resource dvergr.resource.datahike
                                    dvergr.agent.attempt.governance dvergr.chat.tool-schema.datahike
-                                   sci.core org.replikativ.spindel.engine.impl.simple]]
+                                   sci.core org.replikativ.spindel.sci org.replikativ.spindel.yggdrasil]]
                          (assert (nil? (find-ns n)) (str \"Unexpected model dependency: \" n)))
                        \"model-clients-ready\"
                        (finally (shutdown-agents)))"])))
