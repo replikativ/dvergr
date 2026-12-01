@@ -1,5 +1,5 @@
 (ns dvergr.sandbox.spindel-surface-test
-  "The spindel coordination surface of agent SCI code on engine v2 (port
+  "The spindel coordination surface of agent SCI code on Spindel (port
    step 6c): `sync`, `spindel.comb`, `spindel.sig` and `spindel.work`."
   (:require [clojure.test :refer [deftest is testing]]
             [dvergr.discourse :as d]

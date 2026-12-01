@@ -37,6 +37,7 @@
             [dvergr.discourse :as d]
             [dvergr.discourse.commands :as commands]
             [dvergr.sandbox :as sandbox]
+            [dvergr.sandbox.retired :as retired]
             [dvergr.sandbox.ns.io :as ns-io]
             [dvergr.agent.room-context :as room-context]
             [dvergr.agent.turn :as turn]
@@ -122,6 +123,7 @@
                        (ns-io/add-bash-ns! c chat-ctx)
                        (swap! room-sandboxes assoc rid c)
                        c))]
+    (retired/check! code)
     (binding [spindel/*world* world]
       (allocation/call-with-scope (fn [] (sci/eval-string* sci-ctx code))))))
 

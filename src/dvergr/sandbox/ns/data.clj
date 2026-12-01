@@ -86,7 +86,7 @@
   (fn [& args] (apply f (spindel/current-world) args)))
 
 (def ^:private sci-helpers
-  "Agent fns a host combinator would call outside the v2.sci adapter (no
+  "Agent fns a host combinator would call outside the spindel.sci adapter (no
    slice budget, no interpreter selection or SCI boundary, Z#80), compiled
    in the interpreter instead: a `spindel.work` item (calls the work fn in an
    SCI task), `absolve` and `throttle` (call an agent fn in an SCI spin)."
@@ -98,18 +98,20 @@
     (fn [handle? source ms merge-fn]
       (if (handle? source)
         (org.replikativ.spindel.core/spin (org.replikativ.spindel.core/sleep ms)
-                                             (merge-fn nil (org.replikativ.spindel.core/await source)))
+                                          (merge-fn nil (org.replikativ.spindel.core/await source)))
         (org.replikativ.spindel.core/spin (org.replikativ.spindel.core/sleep ms)
-                                             (merge-fn nil source))))]")
+                                          (merge-fn nil source))))]")
 
 (defn add-spindel-extras-ns!
-  "Expose engine v2 coordination primitives to SCI (port step 6c):
+  "Expose Spindel coordination primitives to SCI:
 
    - `sync`         — deferred, deliver!, mailbox, post!, semaphore, release!,
                       permits, stream, append!, close! (`await`, `take!` and
                       `acquire!` act on them in a body)
    - `spindel.comb` — org.replikativ.spindel.combinators: parallel, race,
-                      timeout, sleep, attempt, absolve, debounce, throttle
+                      timeout, timer, attempt, absolve, debounce, throttle
+                      (`spindel.comb/sleep` is retired:
+                      `dvergr.sandbox.retired`)
    - `spindel.sig`  — signal, value, write!, swap! (in a body
                       `(value (track s))` reads it)
    - `spindel.work` — room-owned latest/serial/busy/parallel admission
@@ -120,7 +122,7 @@
   ([sci-ctx spindel-ctx]
    (add-spindel-extras-ns! sci-ctx spindel-ctx {}))
   ([sci-ctx spindel-ctx {:keys [room-id room-incarnation ceiling world-binding]}]
-   (let [;; v2 `task`, when the interpreter has the v2 body surface (v2.sci)
+   (let [;; `task`, when the interpreter has Spindel's body surface (spindel.sci)
          task-var (try (allocation/call-with-scope
                         #(sci/eval-string* sci-ctx "(var org.replikativ.spindel.core/task)"))
                        (catch clojure.lang.ExceptionInfo _ nil))
@@ -168,7 +170,7 @@
                            {'parallel comb/parallel
                             'race     comb/race
                             'timeout  comb/timeout
-                            'sleep    comb/timer
+                            'timer    comb/timer
                             'attempt  comb/attempt
                             'absolve  (if absolve* (fn [h] (absolve* h)) comb/absolve)
                             'debounce comb/debounce
@@ -178,7 +180,7 @@
                            '{parallel [([& hs]) "A computation of the vector of the values of hs, failing on the first error."]
                              race     [([& hs]) "A task of the first completion of hs (errors included). It never cancels a task passed in; a losing computation only loses demand. To race hired Runs with cancellation use dvergr.agent/race-runs."]
                              timeout  [([h ms fallback]) "A task of h's value, or fallback after ms. Like race, it does not cancel a task passed in."]
-                             sleep    [([ms] [ms value]) "A computation that settles with value (nil) after ms."]
+                             timer    [([ms] [ms value]) "A computation that settles with value (nil) after ms; await it in a body; org.replikativ.spindel.core/sleep suspends the body itself."]
                              attempt  [([h]) "A computation that always succeeds, with a 0-argument fn that returns h's value or throws its error."]
                              absolve  [([h]) "The inverse of attempt: a computation of calling the fn h delivers."]
                              debounce [([source ms]) "A computation that waits ms, then delivers source's value."]
@@ -260,7 +262,7 @@
     (if (nil? amount)
       opts
       (let [;; a Run world's savepoint-session ledger authority: savepoint
-            ;; sessions come to engine v2 with port step 7, until then no
+            ;; sessions come to Spindel with port step 7, until then no
             ;; world has one
             authority nil]
         (when-not (and (number? amount) (pos? amount))
@@ -326,13 +328,13 @@
    - org.replikativ.foerster.effects/ — sample, observe, choose, factor
      (`(factor w :barrier true)` resamples there), deterministic
 
-   The effects are foerster's registered v2 effects, exposed with
-   `v2.sci/expose-effect!` (port step 6c): bodies compiled after this see
+   The effects are foerster's registered effects, exposed with
+   `spindel.sci/expose-effect!` (port step 6c): bodies compiled after this see
    them; `infer` and `org.replikativ.foerster.effects` become read-only to
    SCI code (no `def`, `ns-unmap` or reload there), the host still adds to
    them.
 
-   NOTE: needs an interpreter with v2.sci installed (`sandbox/create-interpreter`)."
+   NOTE: needs an interpreter with spindel.sci installed (`sandbox/create-interpreter`)."
   [sci-ctx]
   ;; Distribution constructors (foerster.dist: raster's names and
   ;; parameterizations; gamma's second parameter is the scale)
@@ -355,7 +357,7 @@
   ;; needs room state asks for :world-policy :fork.
   (let [world-opts  (fn [opts]
                       (funded-world-opts (merge {:world-policy :fresh} (or opts {}))))
-        ;; each particle calls the model in its own world (foerster on v2):
+        ;; each particle calls the model in its own world :
         ;; a model is a fn of no arguments returning a task (its effects
         ;; need a task body; a computation body refuses them)
         model (fn [m]

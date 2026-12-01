@@ -1844,13 +1844,12 @@
                            {:code
                             (str
                              "(require '[dvergr.agent :as agent] "
-                             "         '[org.replikativ.spindel.spin.cps :refer [spin]] "
-                             "         '[org.replikativ.spindel.effects.await :refer [await]]) "
+                             "         '[org.replikativ.spindel.core :refer [task await]]) "
                              "(let [team (-> (agent/roster) "
                              "               (agent/make-agent {:id :child "
                              "                                  :program {:kind :scripted :reply :ok}})) "
                              "      child (agent/hire! team :child {:task :work})] "
-                             "  @(spin (-> (await (agent/result-spin child)) :run/value)))")}}]
+                             "  @(task (-> (await (agent/result-spin child)) :run/value)))")}}]
                          :usage {:input-tokens 0 :output-tokens 0}
                          :stop-reason :tool-use}
                         {:content "done"

@@ -1,5 +1,6 @@
 (ns dvergr.agent.sci-program-test
-  (:require [clojure.test :refer [deftest is testing]]
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]
             [dvergr.agent.authority :as authority]
             [dvergr.agent.evaluation :as evaluation]
             [dvergr.agent.program :as program]
@@ -15,7 +16,8 @@
             [dvergr.room.store.memory :as memory]
             [dvergr.sandbox :as sandbox]
             [dvergr.runtime.ctx :as rctx]
-            [org.replikativ.spindel.core :as spindel]))
+            [org.replikativ.spindel.core :as spindel]
+            [sci.core :as sci]))
 
 (defn definition [body]
   {:kind :sci :source (str "(ns example.program)\n" body)
@@ -114,6 +116,34 @@
             (is (= value (:run/value result)))
             (is (uuid? (get-in result [:run/metrics :inputs-id]))))))
       (finally (discourse/close-room! room)))))
+
+(deftest a-stored-program-with-a-retired-spelling-fails-and-runs-nothing
+  (testing "direct evaluation rejects the source before its first form"
+    (let [ctx (sandbox/create-base-ctx)]
+      (doseq [[body use] [["(def ran? true) (require '[org.replikativ.spindel.spin.cps :refer [spin]]) (defn main [t] @(spin t))"
+                           "org.replikativ.spindel.core/task"]
+                          ["(def ran? true) (require '[spindel.comb :as comb]) (defn main [_] @(comb/sleep 1 :late))"
+                           "spindel.comb/timer"]]]
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo (re-pattern (str "use \\Q" use "\\E"))
+                              (source/execute! ctx (definition body) :task (fn []))))
+        (is (nil? (sci/eval-string* ctx "(find-ns 'example.program)"))))))
+  (testing "a hired Run of the stored revision fails with the current name; a re-authored one runs"
+    (let [room (discourse/make-room {:id :sci-retired-test :ctx (rctx/world) :store (memory/make)})
+          stored (definition (str "(require '[org.replikativ.spindel.effects.await :refer [await]])\n"
+                                  "(defn main [task] (await task))"))
+          revised (definition (str "(require '[org.replikativ.spindel.core :refer [task await]])\n"
+                                   "(defn main [t] @(task (await (task t))))"))]
+      (try
+        (binding [spindel/*world* (:ctx room)]
+          (registry/register! room)
+          (let [failed @(program/hire! room (team stored) :coordinator {:task :work :settlement :discard})]
+            (is (= :failed (:run/status failed)))
+            (is (str/includes? (pr-str (:run/error failed)) "use org.replikativ.spindel.core/await")
+                (pr-str (select-keys failed [:run/error :run/reason]))))
+          (let [result @(program/hire! room (team revised) :coordinator {:task :work :settlement :discard})]
+            (is (= :completed (:run/status result)) (pr-str (select-keys result [:run/error :run/reason])))
+            (is (= :work (:run/value result)))))
+        (finally (discourse/close-room! room))))))
 
 (deftest sci-programs-hire-sci-children-under-the-same-scope
   (let [room (discourse/make-room {:id :sci-recursive-test :ctx (rctx/world) :store (memory/make)})

@@ -443,19 +443,34 @@
         (is (:err (eval-in sci ec "(clojure.lang.Namespace/find 'clojure.core)"))))
       (testing "the host's thread bindings cannot be read"
         (is (:err (eval-in sci ec "(clojure.lang.Var/getThreadBindings)"))))
-      (testing "no world object is reachable from SCI code (engine v2)"
+      (testing "no world object is reachable from SCI code"
+        ;; the host binds `*world*` (eval-in) and has `current-world`; the
+        ;; interpreter's org.replikativ.spindel.core exports neither
+        (is (some? (resolve 'org.replikativ.spindel.core/current-world)))
         (doseq [code ["(org.replikativ.spindel.core/current-world)"
-                      "org.replikativ.spindel.core/*world*"]]
-          (is (:err (eval-in sci ec code)) code)))
-      (testing "the old execution context is not reachable either"
-        ;; a distinct case: SCI code written against the old engine names its
-        ;; context var, directly or through a required alias; neither reaches
-        ;; the host's binding. The positive case below keeps this from passing
-        ;; on an evaluator that refuses everything.
+                      "org.replikativ.spindel.core/*world*"
+                      "(require '[org.replikativ.spindel.core :as c]) c/*world*"]]
+          (let [r (eval-in sci ec code)]
+            (is (:err r) code)
+            (is (not (contains? r :ok)) code))))
+      (testing "the old execution context and the interim names are not reachable either"
+        ;; a distinct case: SCI code written against the retired engines names
+        ;; their world/context vars, directly or through a required alias;
+        ;; none reaches the host's binding. The interim names are registered
+        ;; (read-only, as diagnostics), so their refusal names the current
+        ;; spelling. The positive case below keeps this from passing on an
+        ;; evaluator that refuses everything.
         (doseq [code ["org.replikativ.spindel.engine.core/*execution-context*"
                       "(require '[org.replikativ.spindel.engine.core :as ec]) ec/*execution-context*"]]
           (let [r (eval-in sci ec code)]
             (is (:err r) code)
+            (is (not (contains? r :ok)) code)))
+        (doseq [[code use] [["(org.replikativ.spindel.v2.core/current-world)"
+                             "use org.replikativ.spindel.core/current-world"]
+                            ["(require '[org.replikativ.spindel.v2.core :as v]) v/*world*"
+                             "use org.replikativ.spindel.core"]]]
+          (let [r (eval-in sci ec code)]
+            (is (some-> (:err r) (str/includes? use)) (pr-str r))
             (is (not (contains? r :ok)) code))))
       (testing "tasks still run in the bound world"
         (let [r (eval-in sci ec "(require '[org.replikativ.spindel.core :refer [task]]) @(task (+ 1 2))")]

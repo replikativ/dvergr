@@ -3,6 +3,7 @@
    This host namespace is never injected into SCI."
   (:require [clojure.string :as str]
             [dvergr.sandbox :as sandbox]
+            [dvergr.sandbox.retired :as retired]
             [dvergr.runtime.allocation :as allocation]
             [sci.core :as sci]
             [sci.ctx-store :as ctx-store]
@@ -128,6 +129,7 @@
         (ctx-store/with-ctx interpreter
           (sci/binding [sci/out (:writer out) sci/err (:writer err)]
             (check!)
+            (retired/check! source)
             (sci/eval-string* interpreter source)
             (check!)
             (let [value (sci/eval-form interpreter invocation)

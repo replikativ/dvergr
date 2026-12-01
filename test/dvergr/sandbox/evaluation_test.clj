@@ -1,8 +1,9 @@
 (ns dvergr.sandbox.evaluation-test
-  "`clojure_eval`'s evaluation on engine v2 (port step 6b, K4): inline host
+  "`clojure_eval`'s evaluation (K4): inline host
    work of the caller's task, in the room's world, with a deadline and a
    cancellation that stop the work it awaits."
-  (:require [clojure.test :refer [deftest is testing]]
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]
             [dvergr.agent.process :as proc]
             [dvergr.chat.context :as cc]
             [dvergr.runtime.ctx :as rctx]
@@ -12,8 +13,7 @@
             [sci.core :as sci]))
 
 (def ^:private prelude
-  "(require '[org.replikativ.spindel.core :refer [task await sleep]]
-            '[org.replikativ.spindel.spin.cps :refer [spin]]) ")
+  "(require '[org.replikativ.spindel.core :refer [task await sleep]]) ")
 
 (defn- ev [interpreter code & opts]
   (apply sandbox/eval-code interpreter (str prelude code) opts))
@@ -31,11 +31,29 @@
 
 (deftest code-acts-in-the-interpreters-world
   (with-interpreter [w i]
-    (is (= {:value 3 :success true} (select-keys (ev i "@(spin (+ 1 2))") [:value :success]))
-        "old `spin` is a one-shot task (D8)")
+    (is (= {:value 3 :success true} (select-keys (ev i "@(task (+ 1 2))") [:value :success])))
     (is (= 5 (:value (ev i "@(task (await (task 5)))"))))
     (let [h (:value (ev i "(task (sleep 5) :background)"))]
       (is (= [:value :background] (outcome h)) "a task the code starts runs in the room's world"))))
+
+(deftest retired-spellings-fail-before-any-form-runs
+  (with-interpreter [_ i]
+    (doseq [[code use] [["(require '[org.replikativ.spindel.spin.cps :refer [spin]]) @(spin 1)"
+                         "org.replikativ.spindel.core/task"]
+                        ["@(org.replikativ.spindel.effects.await/await 1)"
+                         "org.replikativ.spindel.core/await"]
+                        ["(require '[org.replikativ.spindel.v2.core :as w]) @(w/task 1)"
+                         "org.replikativ.spindel.core"]
+                        ["@(spindel.comb/sleep 5 :woke)" "spindel.comb/timer"]
+                        ["(require '[spindel.comb :as c]) @(c/sleep 5 :woke)" "spindel.comb/timer"]
+                        ["(require '[spindel.comb :refer [timeout sleep]]) @(sleep 5)" "spindel.comb/timer"]]]
+      (let [r (sandbox/eval-code i (str "(def ran :yes) " code))]
+        (is (false? (:success r)) code)
+        (is (str/includes? (get-in r [:error :message]) (str "use " use)) code)
+        (is (nil? (:value (sandbox/eval-code i "(resolve 'ran)")))
+            (str "nothing of the program ran: " code))))
+    (sandbox/eval-code i "(def ran :yes) :current")
+    (is (some? (:value (sandbox/eval-code i "(resolve 'ran)"))) "the probe sees a definition that ran")))
 
 (deftest a-deadline-stops-the-task-the-code-awaits
   (with-interpreter [w i]

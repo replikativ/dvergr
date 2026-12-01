@@ -98,8 +98,7 @@
                sci-ctx
                (str
                 "(require '[dvergr.agent :as agent] "
-                "         '[org.replikativ.spindel.spin.cps :refer [spin]] "
-                "         '[org.replikativ.spindel.effects.await :refer [await]]) "
+                "         '[org.replikativ.spindel.core :refer [task await]]) "
                 "(let [empty-team (agent/roster {:id :investigation}) "
                 "      team (-> empty-team "
                 "               (agent/make-agent "
@@ -110,7 +109,7 @@
                 "                 :program {:kind :echo}})) "
                 "      analyst (agent/hire! team :analyst {:task \"inspect\"}) "
                 "      reviewer (agent/hire! team :reviewer {:task {:claim 42}}) "
-                "      values @(spin [(-> (await (agent/result-spin analyst)) :run/value) "
+                "      values @(task [(-> (await (agent/result-spin analyst)) :run/value) "
                 "                     (-> (await (agent/result-spin reviewer)) :run/value)])] "
                 "  {:empty-count (count (agent/list empty-team)) "
                 "   :team-count (count (agent/list team)) "
@@ -146,8 +145,7 @@
                sci-ctx
                (str
                 "(require '[dvergr.agent :as agent] "
-                "         '[org.replikativ.spindel.spin.cps :refer [spin]] "
-                "         '[org.replikativ.spindel.effects.await :refer [await]] "
+                "         '[org.replikativ.spindel.core :refer [task await]] "
                 "         '[spindel.comb :as comb]) "
                 "(let [team (-> (agent/roster {:id :particle-eval}) "
                 "               (agent/make-agent {:id :mod-five "
@@ -163,7 +161,7 @@
                 "      a (agent/hire! team :mod-five {:task :candidates}) "
                 "      b (agent/hire! team :mod-seven {:task :candidates}) "
                 "      v (agent/hire! team :verifier {:task :constraints}) "
-                "      [ra rb rv] @(spin (await (comb/parallel "
+                "      [ra rb rv] @(task (await (comb/parallel "
                 "                                  (agent/result-spin a) "
                 "                                  (agent/result-spin b) "
                 "                                  (agent/result-spin v)))) "
@@ -207,15 +205,14 @@
                sci-ctx
                (str
                 "(require '[spindel.work :as work] "
-                "         '[org.replikativ.spindel.spin.cps :refer [spin]] "
-                "         '[org.replikativ.spindel.effects.await :refer [await]]) "
+                "         '[org.replikativ.spindel.core :refer [task await]]) "
                 "(let [seen (atom []) "
                 "      c (work/serial "
                 "         (fn [value] "
                 "           (work/task "
                 "             (swap! seen conj value) "
                 "             value)))] "
-                "  @(spin "
+                "  @(task "
                 "     (work/submit! c :first :first) "
                 "     (work/submit! c :second :second) "
                 "     (work/close! c) "
@@ -253,7 +250,7 @@
                (str
                 "(require '[spindel.work :as work] "
                 "         '[sync :as sync] "
-                "         '[org.replikativ.spindel.effects.await :refer [await]]) "
+                "         '[org.replikativ.spindel.core :refer [await]]) "
                 "(let [started (sync/deferred) "
                 "      never (sync/deferred) "
                 "      c (work/serial "
@@ -311,7 +308,7 @@
                 "  {:too-wide too-wide :taps taps "
                 "   :second-controller second-controller})")))]
         (is (:success result) (pr-str (:error result)))
-        ;; event taps are not ported to engine v2 (W3)
+        ;; event taps are not ported to Spindel (W3)
         (is (= {:too-wide :dvergr.sandbox.work/ceiling-exceeded
                 :taps :dvergr.sandbox.work/not-ported
                 :second-controller :dvergr.sandbox.work/ceiling-exceeded}
@@ -342,7 +339,7 @@
                         (room-registry/lookup (:id room))))
           "a rejected replacement leaves the registered Room untouched")
       ;; (equal Room ids in independent root registries: the registry is
-      ;; one process registry on engine v2, so there are none)
+      ;; one process registry on Spindel, so there are none)
       (finally
         (binding [spindel/*world* (:ctx room)]
           (sandbox-work/close! controller))
@@ -474,8 +471,7 @@
                sci-ctx
                (str
                 "(require '[dvergr.agent :as agent] "
-                "         '[org.replikativ.spindel.spin.cps :refer [spin]] "
-                "         '[org.replikativ.spindel.effects.await :refer [await]] "
+                "         '[org.replikativ.spindel.core :refer [task await]] "
                 "         '[spindel.comb :as comb]) "
                 "(let [team (-> (agent/roster) "
                 "               (agent/make-agent {:id :fast :program {:kind :scripted :delay-ms 10 :reply :fast}}) "
@@ -520,8 +516,7 @@
                sci-ctx
                (str
                 "(require '[dvergr.agent :as agent] "
-                "         '[org.replikativ.spindel.spin.cps :refer [spin]] "
-                "         '[org.replikativ.spindel.effects.await :refer [await]] "
+                "         '[org.replikativ.spindel.core :refer [task await]] "
                 "         '[spindel.comb :as comb]) "
                 "(let [team (-> (agent/roster) "
                 "               (agent/make-agent {:id :fast :program {:kind :scripted :delay-ms 10 :reply :fast}}) "
@@ -605,8 +600,7 @@
        {:program-kinds #{:echo :scripted}})
       (let [prefix (str
                     "(require '[dvergr.agent :as agent] "
-                    "         '[org.replikativ.spindel.spin.cps :refer [spin]] "
-                    "         '[org.replikativ.spindel.effects.await :refer [await]]) "
+                    "         '[org.replikativ.spindel.core :refer [task await]]) "
                     "(def team (-> (agent/roster) "
                     "              (agent/make-agent {:id :pure :program {:kind :echo}}) "
                     "              (agent/make-agent {:id :paid :program {:kind :llm} "
@@ -647,12 +641,11 @@
                sci-ctx
                (str
                 "(require '[dvergr.agent :as agent] "
-                "         '[org.replikativ.spindel.spin.cps :refer [spin]] "
-                "         '[org.replikativ.spindel.effects.await :refer [await]]) "
+                "         '[org.replikativ.spindel.core :refer [task await]]) "
                 "(let [team (agent/make-agent (agent/roster) "
                 "                             {:id :child :program {:kind :echo}}) "
                 "      child (agent/hire! team :child {:task :work})] "
-                "  @(spin (await (agent/result-spin child))) "
+                "  @(task (await (agent/result-spin child))) "
                 "  (:run/parent (agent/observe child)))")))]
         (is (:success result) (pr-str (:error result)))
         (is (= parent-id (:value result)))
@@ -681,12 +674,11 @@
                sci-ctx
                (str
                 "(require '[dvergr.agent :as agent] "
-                "         '[org.replikativ.spindel.spin.cps :refer [spin]] "
-                "         '[org.replikativ.spindel.effects.await :refer [await]]) "
+                "         '[org.replikativ.spindel.core :refer [task await]]) "
                 "(let [team (agent/make-agent (agent/roster) "
                 "                             {:id :analyst :program {:kind :echo}}) "
                 "      child (agent/hire! team :analyst {:task :renewal-risk})] "
-                "  @(spin (await (agent/result-spin child))) "
+                "  @(task (await (agent/result-spin child))) "
                 "  (let [view (agent/inspect)] "
                 "    {:scope (:observation/scope-run-id view) "
                 "     :receipt (:observation/receipt-id view) "
@@ -822,8 +814,7 @@
 (def ^:private nested-experiment-code
   (str
    "(require '[dvergr.agent :as agent] "
-   "         '[org.replikativ.spindel.spin.cps :refer [spin]] "
-   "         '[org.replikativ.spindel.effects.await :refer [await]]) "
+   "         '[org.replikativ.spindel.core :refer [task await]]) "
    "(defn nested-experiment [kind verifier] "
    "  (let [team (agent/make-agent (agent/roster) {:id :cell :program {:kind kind}}) "
    "        env (agent/environment {:id :nested/echo :task :work "

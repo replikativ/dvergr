@@ -28,6 +28,7 @@
             [dvergr.sandbox.ns.doc :as ns-doc]
             [dvergr.sandbox.ns.datahike :as ns-datahike]
             [dvergr.sandbox.workspace :as workspace]
+            [dvergr.sandbox.retired :as retired]
             [dvergr.sandbox.ns.agent :as ns-agent]
             [dvergr.sandbox.ns.io :as ns-io]
             [dvergr.authority :as authority]
@@ -175,7 +176,7 @@
 (def ^:private wait-slice-ms 50)
 
 (defn- host-wait
-  "Wait on this host thread for v2 handle `h` (`spindel/value`), in slices that
+  "Wait on this host thread for handle `h` (`spindel/value`), in slices that
    re-check the evaluation's stop. With `timeout-ms`, returns `timeout-val`
    when it passes. When the evaluation stops (deadline, cancel) or the
    thread is interrupted, a task `h` names is cancelled before this throws:
@@ -203,7 +204,7 @@
         (throw t)))))
 
 (defn- sandbox-deref
-  "`clojure.core/deref` for the sandbox. A v2 handle (`@(task …)`, a
+  "`clojure.core/deref` for the sandbox. A handle (`@(task …)`, a
    deferred, a signal) is a host wait (`spindel/value`); a task it waits for is
    cancelled when the evaluation stops or is interrupted, so the computation
    stops with the evaluation, not only its thread. Inside a body a blocking
@@ -369,7 +370,7 @@
 
 (def ^:dynamic *slice-budget-ms*
   "The hard elapsed-time budget of one adapter activation of an agent task's
-   SCI code (v2.sci `:slice-budget-ms`, spec Z#80), read when an interpreter
+   SCI code (spindel.sci `:slice-budget-ms`, spec Z#80), read when an interpreter
    is created. It bounds how long effect-free SCI code holds its world: an
    activation past it is aborted, its finalizers may be skipped, and its run
    fails with `::spindel-sci/budget-exceeded`. 10 s: legitimate interpreted loops
@@ -379,7 +380,7 @@
   10000)
 
 (defn- slice-abandoned!
-  "v2.sci `:on-abandon`: an activation was hard-aborted past its budget."
+  "spindel.sci `:on-abandon`: an activation was hard-aborted past its budget."
   [{:keys [run-id regions budget-ms]}]
   (tel/log! {:level :warn :id ::slice-abandoned
              :data {:run-id run-id :regions-abandoned regions :budget-ms budget-ms}}
@@ -389,10 +390,10 @@
   "A fresh agent interpreter: a forkable SCI context (`:runtime-mode
    :forkable`) with dvergr's base classes, core shims, denials, the workspace
    `:load-fn`, the resource limits (which also stop an evaluation at its
-   deadline or cancellation) and the engine v2 body surface (`v2.sci`: `spin`,
-   `task`, `await`, … in `org.replikativ.spindel.core`, and the old names
-   `org.replikativ.spindel.spin.cps/spin` (a one-shot task) and
-   `org.replikativ.spindel.effects.await/await`, D8). Its resolver is the
+   deadline or cancellation) and Spindel's body surface
+   (`org.replikativ.spindel.sci`: `task`, `spin`, `await`, … in
+   `org.replikativ.spindel.core`; retired spellings are rejected with the
+   current name, see `dvergr.sandbox.retired`). Its resolver is the
    registry's (`dvergr.sandbox.interpreters`): code resumes in the
    interpreter registered for the world it runs in. Interop stays gated by the
    class allowlist (no `:allow :all`). Agent task code has a hard slice
@@ -405,8 +406,7 @@
                        :namespaces {'clojure.core (core-extras)}
                        :features #{:clj}
                        :interrupt-fn (make-resource-limits)})
-        ctx (spindel-sci/install! ctx {:old-names :task
-                                       :slice-budget-ms *slice-budget-ms*
+        ctx (spindel-sci/install! ctx {:slice-budget-ms *slice-budget-ms*
                                        :on-abandon slice-abandoned!})]
     (spindel-sci/set-resolver! ctx (interpreters/resolver (interpreters/key-of ctx)))
     (sci/merge-opts ctx {:namespaces {'clojure.test (sci-test/ctx-aware-test-namespace ctx)}
@@ -447,7 +447,7 @@
    - clojure.test run-tests/test-ns enumerate vars in THIS forked ctx
 
    With a world, returns a fresh agent interpreter (`create-interpreter`)
-   registered for it (engine v2 bodies; retired when the world completes).
+   registered for it (Spindel bodies; retired when the world completes).
    It is private to that world: a managed fork (a `:ctx` Room fork, a Run)
    refuses its code, unless `{:share-into-forks? true}` (the world needs a
    dvergr token) lets managed descendants share it (port step 6d)."
@@ -495,7 +495,7 @@
    (fn []
      (sci-ctx-store/with-ctx sci-ctx
        (sci/binding [sci/out stdout sci/err stderr]
-         (let [value (sci/eval-string* sci-ctx code)
+         (let [value (do (retired/check! code) (sci/eval-string* sci-ctx code))
                printed (when realize? (print-value value output-limit))]
            (cond-> {:value (if realize? (:text printed) value) :success true}
              (:truncated? printed) (assoc :value-truncated? true))))))))
@@ -554,7 +554,7 @@
    ends that merged with the deadline timer's is the caller's when it says
    so), `:realize?` (print the value
    inside the interpreter, bounded), `:output-limit` (captured output bound,
-   default 64K). A deadline or cancel cancels the v2 task a sandbox deref is
+   default 64K). A deadline or cancel cancels the task a sandbox deref is
    waiting for. The result is returned once the code has stopped; a stopped
    evaluation answers a TimeoutException/CancellationException map with
    `:partial?` and the output captured so far.
@@ -1450,6 +1450,7 @@
 
    Returns the result of the last evaluated form."
   [sci-ctx source]
+  (retired/check! source)
   (allocation/call-with-scope (fn [] (sci/eval-string* sci-ctx source))))
 
 (defn load-file!
