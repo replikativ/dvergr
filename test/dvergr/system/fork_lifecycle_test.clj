@@ -218,6 +218,41 @@
         (spindel/release-world! scratch)
         (close-ledger! ledger)))))
 
+(deftest a-pre-cut-row-round-trips-and-its-cleanup-retries
+  ;; a row as the engine before the namespace cut journaled it: the layer's
+  ;; record minus its own (namespace-qualified) keys, so it holds Dvergr
+  ;; fields and plain keywords only, and no data reader migration applies.
+  ;; An interrupted merge whose first cleanup fails stays open; the next
+  ;; boot's cleanup settles it and reports the same landed stores.
+  (let [{:keys [room] :as ledger} (ledger-room 10)
+        kb (systems/system (:ctx room) "room-kb-ledger")
+        fork-id (random-uuid)
+        pre-cut {:room :crashed-fork :parent-room (:id room) :origin-slug (:slug room)
+                 :status :incomplete :operation :merge :plan ["room-kb-ledger"] :done #{"room-kb-ledger"}
+                 :locators {"room-kb-ledger" {:base {:snapshot "x"} :branch :overlay-pre-cut}}}
+        reports (atom [])
+        resolve (fn [slug sid]
+                  (when (= slug (:slug room))
+                    [(systems/system (:ctx room) sid) (get (systems/metas (:ctx room)) sid)]))]
+    (try
+      (yp/branch! kb :overlay-pre-cut)
+      (sdb/write-fork-row! fork-id pre-cut)
+      (is (= (select-keys pre-cut [:status :operation :plan :done :locators])
+             (select-keys (sdb/fork-row fork-id) [:status :operation :plan :done :locators]))
+          "the durable fields read back as written")
+      (let [cleaned (forks/cleanup-fork-rows! {:report! (fn [_ r] (swap! reports conj r))
+                                               :resolve-system (fn [& _] (throw (ex-info "store unavailable" {})))})]
+        (is (not-any? #{fork-id} cleaned))
+        (is (= :incomplete (:status (sdb/fork-row fork-id))) "a failed cleanup leaves the row for the next boot"))
+      (let [cleaned (forks/cleanup-fork-rows! {:report! (fn [_ r] (swap! reports conj r)) :resolve-system resolve})]
+        (is (some #{fork-id} cleaned))
+        (is (= :cleaned (:status (sdb/fork-row fork-id))))
+        (is (not (contains? (set (yp/branches kb)) :overlay-pre-cut))))
+      (is (= 2 (count (filter #(= {:fork/id fork-id :status :incomplete :operation :merge :landed ["room-kb-ledger"]} %)
+                              @reports)))
+          "each attempt reports the landed stores")
+      (finally (close-ledger! ledger)))))
+
 (deftest boot-cleanup-keeps-a-store-whose-grant-the-merge-committed
   ;; a crash after the merge's settlement hook committed the grant of an
   ;; adopted child-only store, before the row ended: the store is the
