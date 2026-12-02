@@ -99,11 +99,13 @@
       (if-let [stuck (daemon/release-rooms! {})]
         {:status :stuck :rooms stuck}
         (do (try (messages/clear-all!) (catch Throwable _))
-            (control/stop! control)
-            (reset! !lite nil)
-            (daemon/release-home!)
-            (reset! daemon/current-daemon nil)
-            :stopped))
+            (if-not (control/stop! control)
+              ;; the control world still runs: the home stays claimed
+              {:status :stuck :control :running}
+              (do (reset! !lite nil)
+                  (daemon/release-home!)
+                  (reset! daemon/current-daemon nil)
+                  :stopped))))
       :attached-noop)))
 
 ;; ============================================================================

@@ -54,12 +54,14 @@
 
 (defn stop!
   "Release `control`'s world (the peer bus and the tree go with it) and wait
-   up to `timeout-ms` for it to complete; it stops being `current`. Later
-   relays into it are refused (and logged by the relaying room). Returns
-   true when the world completed in time."
+   up to `timeout-ms` for it to complete. Later relays into it are refused
+   (and logged by the relaying room). Returns true when the world completed
+   in time; only then it stops being `current`, so no second plane starts
+   while work of this one still runs. A later call resumes the wait."
   ([control] (stop! control 5000))
   ([control timeout-ms]
    (when control
-     (compare-and-set! current* control nil)
      (spindel/release-world! (:world control))
-     (true? (spindel/await-complete (:world control) timeout-ms false)))))
+     (let [complete? (true? (spindel/await-complete (:world control) timeout-ms false))]
+       (when complete? (compare-and-set! current* control nil))
+       complete?))))

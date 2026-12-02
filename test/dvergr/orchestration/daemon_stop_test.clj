@@ -8,6 +8,8 @@
             [dvergr.room.registry :as rreg]
             [dvergr.runtime.control :as control]
             [dvergr.runtime.ctx :as rctx]
+            [dvergr.runtime.host :as host]
+            [dvergr.system.rooms :as srooms]
             [org.replikativ.spindel.core :as spindel])
   (:import [java.util.concurrent CountDownLatch]))
 
@@ -107,4 +109,61 @@
       (finally
         (when @late (close! @late))
         (close! original)
+        (when (identical? ctl (control/current)) (control/stop! ctl))))))
+
+(deftest stop-keeps-the-stores-while-a-gc-sweep-runs-and-a-later-stop-resumes
+  ;; the sweep outlives the stop's join of it (shortened here): nothing is
+  ;; released under it, and the stop is resumable
+  (let [ctl (control/create!)
+        status (atom :running)
+        dmn {:status status :control ctl}
+        entered (promise) release (promise)
+        releases (atom 0)]
+    (try
+      (with-redefs-fn
+        {#'daemon/run-gc-sweep! (fn [_] (deliver entered true) (deref release 20000 nil))
+         #'daemon/gc-join-ms 200
+         #'srooms/release-room-stores! (fn [] (swap! releases inc))
+         #'daemon/release-home! (fn [] nil)}
+        (fn []
+          (#'daemon/start-gc-loop! ctl {:interval-ms 60000})
+          (is (true? (deref entered 5000 false)))
+          (let [result (daemon/stop! dmn {:deadline-ms 1000})]
+            (is (= {:status :stuck :ingress {:gc :running}} result))
+            (is (= :stuck @status))
+            (is (zero? @releases) "no store released under the sweep")
+            (is (identical? ctl (control/current))))
+          (deliver release true)
+          (is (= :stopped (daemon/stop! dmn {:deadline-ms 5000})))
+          (is (= 1 @releases))
+          (is (nil? (control/current)))))
+      (finally
+        (deliver release true)
+        (when (identical? ctl (control/current)) (control/stop! ctl))))))
+
+(deftest stop-is-stuck-until-the-control-world-completes
+  (let [ctl (control/create!)
+        status (atom :running)
+        dmn {:status status :control ctl}
+        entered (promise) release (promise)
+        home-released (atom 0)
+        real-stop control/stop!]
+    (try
+      ;; control-world work that outlives the control stop's wait (shortened)
+      (binding [spindel/*world* (:world ctl)]
+        (spindel/task (host/uninterrupted (deliver entered true) (deref release 20000 nil))))
+      (is (true? (deref entered 5000 false)))
+      (with-redefs-fn
+        {#'control/stop! (fn [c] (real-stop c 200))
+         #'daemon/release-home! (fn [] (swap! home-released inc))}
+        (fn []
+          (is (= {:status :stuck :control :running} (daemon/stop! dmn {:deadline-ms 1000})))
+          (is (zero? @home-released) "the home stays claimed")
+          (is (identical? ctl (control/current)) "no second plane can start")
+          (deliver release true)
+          (is (= :stopped (daemon/stop! dmn {:deadline-ms 5000})))
+          (is (= 1 @home-released))
+          (is (nil? (control/current)))))
+      (finally
+        (deliver release true)
         (when (identical? ctl (control/current)) (control/stop! ctl))))))
