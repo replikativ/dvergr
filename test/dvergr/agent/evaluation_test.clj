@@ -558,8 +558,14 @@
     (try
       (binding [spindel/*world* (:ctx room)]
         (let [attempt (evaluation/evaluate room team :candidate env evaluator)]
-          (is (wait-until #(pos? (.size ^java.util.concurrent.BlockingQueue held)) 10000)
-              "the commit's start is held")
+          ;; the window, not merely something held: the engine's start of an
+          ;; operation (the commit's, whose first act is the claim) waits in
+          ;; the executor, so the claim has not been made when the cancel comes
+          (is (wait-until #(some (fn [r] (re-find #"spindel\.core\$await_op_effect_BANG_.*\$start__"
+                                                  (.getName (class r))))
+                                 (seq held))
+                          10000)
+              (str "the commit's start is held: " (mapv #(.getName (class %)) held)))
           (spindel/cancel-task! attempt)
           (release!)
           (is (true? (spindel/await-joined attempt 10000 false)))
