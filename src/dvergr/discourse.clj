@@ -1413,6 +1413,32 @@
     (join-room-runs! room admitted remaining)
     (not-empty (open-obligations room admitted scope-joined?))))
 
+(defn- run-world?
+  "Whether `room` is the world of a Run (`dvergr.agent.world/open!`)."
+  [room]
+  (boolean (:run-world? @(:meta room))))
+
+(defn- join-run-world-runs!
+  "Ask the Runs whose worlds are `forks` to stop and wait, until `(remaining)`
+   ms have passed, for each to end: a Run settles its world itself, after its
+   cleanups, so its world is closed by it, not under it. Returns
+   `{fork-id run-id}` of those still live."
+  [forks remaining]
+  (let [run-of (into {} (keep (fn [fork] (when-let [id (:run-id @(:meta fork))] [(:id fork) id]))) forks)
+        ids (set (vals run-of))
+        live #(let [l (into #{} (comp (map :run/id) (filter ids)) (agent-run/active-runs))]
+                (into {} (filter (fn [[_ id]] (contains? l id))) run-of))]
+    (doseq [id ids]
+      (try (agent-run/cancel-run! id) (catch Throwable _ nil)))
+    (if (empty? (live))
+      {}
+      (let [ended (promise)
+            key (Object.)]
+        (agent-run/watch-runs! key (fn [_] (when (empty? (live)) (deliver ended true))))
+        (try (deref ended (remaining) false)
+             (finally (agent-run/unwatch-runs! key)))
+        (live)))))
+
 (defn close-room!
   "Close `room`: everything it ran stops and is joined, then it leaves the
    registry.
@@ -1473,6 +1499,11 @@
                        ;; one is closed again once the room's world joined
                        stuck-forks (into [] (filter #(= :stuck (:status (close-room! % {:deadline-ms (remaining)}))))
                                          (forks-in-world room))
+                       ;; A Run world settles itself: its Run ends it after
+                       ;; its cleanups (an Evaluator's capture reads it there).
+                       ;; Its Run is stopped and joined first; a Run world
+                       ;; whose Run is still live is held, never closed under it
+                       live-run-worlds (join-run-world-runs! (filterv run-world? (ctx-forks-of room)) remaining)
                        ;; L2/F11: the runtimes of its `:ctx` forks end too;
                        ;; they stay unsettled and reviewable, and the end of
                        ;; this room's world discards them (the layer's
@@ -1484,18 +1515,21 @@
                                                                             (if (= ::room-lifecycle-in-progress (:type (ex-data e)))
                                                                               {:status :stuck}
                                                                               (throw e)))))))
-                                         (ctx-forks-of room))
+                                         (remove #(contains? live-run-worlds (:id %)) (ctx-forks-of room)))
                        ;; Ending an ancestor world would cascade through the
-                       ;; still-live substrate of an unpublished descendant.
-                       held (into {} (keep (fn [fork]
-                                             (let [open (get-in @(:meta fork) [fork-transfer-state-key :open])]
-                                               (when (:unpublished-fork open) [(:id fork) open]))))
+                       ;; still-live substrate of an unpublished descendant,
+                       ;; or discard a Run world under its live Run.
+                       held (into (into {} (map (fn [[fork-id run-id]] [fork-id {:run run-id}])) live-run-worlds)
+                                  (keep (fn [fork]
+                                          (let [open (get-in @(:meta fork) [fork-transfer-state-key :open])]
+                                            (when (:unpublished-fork open) [(:id fork) open]))))
                                   stuck-forks)
                        _ (doseq [lease (preparation/open-leases room)]
                            (when-let [retry! (:retry-cleanup! lease)] (retry!)))
                        _ (cancel-room! room admitted-run-ids)
-                       open (if (seq held) {:unpublished-fork true}
-                                (join-room! room admitted-run-ids deadline))
+                       open (cond (seq live-run-worlds) {:run-worlds live-run-worlds}
+                                  (seq held) {:unpublished-fork true}
+                                  :else (join-room! room admitted-run-ids deadline))
                        ;; still stuck: reported, and they stay registered
                        open-forks (into held (keep (fn [fork]
                                                      (let [r (try (close-room! fork {:deadline-ms (remaining)})
@@ -1547,14 +1581,26 @@
   ([] (close-registered-rooms! {}))
   ([{:keys [deadline-ms] :or {deadline-ms default-close-deadline-ms}}]
    (let [deadline (+ (System/nanoTime) (* 1000000 (long deadline-ms)))
-         rooms (vec (rreg/list-rooms))]
-     (doseq [room rooms]
+         ;; Run worlds last: the close of the room each forks stops and
+         ;; joins its Run, which settles it after its cleanups (an
+         ;; Evaluator's capture reads it there); one closed first would be
+         ;; released under them
+         rooms (let [all (rreg/list-rooms)]
+                 (into (vec (remove run-world? all)) (filter run-world?) all))]
+     (doseq [room rooms
+             :when (not (run-world? room))]
        (when-not (room-closed? room)
          (close-room! room {:deadline-ms 0})))
      (let [result
            (reduce (fn [acc room]
-                     (let [result (when-not (room-closed? room)
-                                    (close-room! room {:deadline-ms (max 0 (quot (- deadline (System/nanoTime)) 1000000))}))]
+                     (let [live-run (when (and (run-world? room) (not (room-closed? room)))
+                                      (let [id (:run-id @(:meta room))]
+                                        (when (some #(= id (:run/id %)) (agent-run/active-runs)) id)))
+                           result (cond
+                                    ;; its Run outlived its parent's close: not closed under it
+                                    live-run {:status :stuck :open {:run live-run}}
+                                    (room-closed? room) nil
+                                    :else (close-room! room {:deadline-ms (max 0 (quot (- deadline (System/nanoTime)) 1000000))}))]
                        (if (= :stuck (:status result))
                          (assoc-in acc [:stuck (:id room)] (:open result))
                          (update acc :closed conj (:id room)))))

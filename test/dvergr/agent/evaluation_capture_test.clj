@@ -139,6 +139,52 @@
           (finally
             (d/close-room! room)))))))
 
+(deftest closing-the-control-room-never-captures-a-released-world
+  ;; A close (and a shutdown) stops the evaluation's Run and joins it before
+  ;; it ends the Run's world: the Run settles that world itself, after its
+  ;; cleanups, so the capture reads it unreleased; or the evaluation ends
+  ;; without an Attempt. Never an Attempt certified on a released world.
+  (doseq [how [:close :shutdown]]
+    (testing (name how)
+      (let [room (d/make-room {:id (keyword (str "capture-close-" (name how)))
+                               :ctx (rctx/world) :store (memory/make)})
+            started (promise)
+            seen (atom [])
+            ;; a cleanup that takes a while runs before the capture (LIFO):
+            ;; time for a close that does not wait for the Run to end its world
+            setup (evaluation/make-world-setup
+                   {:id :test/slow-cleanup
+                    :prepare (fn [{:keys [register-cleanup!]}]
+                               (register-cleanup! #(Thread/sleep 1000))
+                               nil)})
+            check (evaluator
+                   (fn [{:keys [world/room]}]
+                     (let [released? (spindel/released? (:ctx room))]
+                       (swap! seen conj released?)
+                       {:released? released?})))]
+        (try
+          (with-redefs-fn
+            {#'program/execute-program
+             (fn [& _] (spindel/task (deliver started true) (spindel/sleep 60000)))}
+            (fn []
+              (let [done (binding [spindel/*world* (:ctx room)]
+                           (launch! room (evaluation/evaluate
+                                          room team :candidate
+                                          (definition {:world {:isolation :ctx :settlement :discard
+                                                               :setup (evaluation/world-setup-ref setup)}})
+                                          check {:world-setup setup})))]
+                (is (= true (deref started 5000 ::timeout)))
+                (case how
+                  :close (is (nil? (d/close-room! room)))
+                  :shutdown (is (not (contains? (:stuck (d/close-registered-rooms!)) (:id room)))))
+                (is (not= ::timeout (deref done 15000 ::timeout)) "the evaluation ended")
+                (is (seq @seen) "the Run's cleanups ran")
+                (is (every? false? @seen) "the capture read the world before its release")
+                (is (every? #(false? (get-in % [:attempt/evidence :captured :released?]))
+                            (store/-list-attempts (:store room) (:id room) {}))))))
+          (finally
+            (d/close-room! room)))))))
+
 (deftest capture-runs-after-resource-cleanup-in-the-work-context
   (let [room (d/make-room {:id :capture-cleanup :ctx (rctx/world) :store (memory/make)})
         setup (evaluation/make-world-setup
