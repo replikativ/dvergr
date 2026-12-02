@@ -57,16 +57,31 @@
              (let [hs @hooks] (vreset! hooks []) hs))]
     (doseq [h hs] (h))))
 
+(defn- in-engine-start?
+  "Whether this thread is in an engine operation's start, where the engine
+   takes cancel hooks: asked of the engine only when it is loaded (this
+   namespace loads none, so a thread of a process without it is in none)."
+  []
+  (if-let [can? (some-> (find-ns 'org.replikativ.spindel.core)
+                        (ns-resolve 'can-register-cancel-hook?))]
+    (boolean (can?))
+    false))
+
 (defn on-cancel!
   "Inside `cancellable` host work: run `(f)` once if that work is cancelled
    (at once if it already is), before its join. Inside an engine operation's
-   start: the engine's cancel hook (installed by the runtime). Elsewhere a
-   no-op. Returns nil."
+   start: the engine's cancel hook (installed by the runtime, loading
+   `dvergr.runtime.ctx`); there a missing hook throws rather than drop `f`.
+   Elsewhere a no-op. Returns nil."
   [f]
   (if-let [{:keys [gate cancelled hooks]} *cancel-scope*]
     (when (locking gate (or @cancelled (do (vswap! hooks conj f) false)))
       (f))
-    (when-let [register @engine-hook] (register f)))
+    (if-let [register @engine-hook]
+      (register f)
+      (when (in-engine-start?)
+        (throw (ex-info "on-cancel! in an engine operation's start, but no engine cancel hook is installed (load dvergr.runtime.ctx)"
+                        {:type ::no-engine-hook})))))
   nil)
 
 ;; ---------------------------------------------------------------------------
