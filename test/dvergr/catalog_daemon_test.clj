@@ -436,6 +436,10 @@
             (testing "its Attempts export as trajectories: turns, tool calls, effects, verdict"
               (let [[t] (ops/invoke *daemon* dvergr.principal/local-principal :attempt/export {:room (:room started) :limit 1})]
                 (is (= 1.0 (:reward t)))
+                (is (= 1 (:schema t)))
+                (is (= (:spend-microdollars t) (get-in t [:spend :microdollars])))
+                (is (= {:input 1100 :output 25} (select-keys (get-in t [:spend :tokens]) [:input :output])))
+                (is (some? (:bundle t)) "a room workflow's bundle")
                 (is (= "room" (:verifier-trust t)))
                 (is (some #(= "tool-result" (:role %)) (:messages t)) (pr-str (:messages t)))
                 (is (some #(= "fs/write" (:effect %)) (:effects t)) (pr-str (:effects t))))

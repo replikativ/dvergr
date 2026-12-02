@@ -400,6 +400,45 @@ one prefix and different rewards are a preference pair. A prefix, its action
 and its reward are a policy-gradient sample. tau2's trajectory log already
 has most of the first half.
 
+### Trajectory export
+
+`attempt_export {room environment? min-reward? limit? file?}`
+(`dvergr.agent.trajectory`) gives one JSON object per certified Attempt, newest
+first; with `file`, one per line under the state root's `exports/`. Each
+object names its `schema`; this is schema 1. Every key below is always present,
+`null` when the Attempt has no value for it. A change to the keys or their
+types is a new schema (`dvergr.agent.trajectory/schema`, pinned by
+`dvergr.agent.trajectory-test`).
+
+| Key | Type | What |
+|---|---|---|
+| `schema` | integer | `1` |
+| `attempt` | uuid string | the Attempt (its Run's id) |
+| `environment` | object | `id` (string), `content-id` (uuid string: the case), `task` |
+| `bundle` | uuid string or null | the workflow bundle's content id, for a catalog room workflow |
+| `candidate` | string | the AgentDef id |
+| `model` | string | the model the candidate ran |
+| `inputs-id` | uuid string or null | what the Run presented to the candidate (`program/run-inputs`: system prompt, tools, resolved model); null for a deterministic program |
+| `status` | string | `completed`, `failed` or `cancelled` |
+| `reward` | number | the verifier's reward |
+| `checks` | object | check name → boolean |
+| `verifier-trust` | string | `trusted`, `room` or `ad-hoc` |
+| `spend-microdollars` | integer | the candidate's bill (also `spend.microdollars`) |
+| `spend` | object | `microdollars`, `tokens` (`input`, `output`, `cache-read`, `cache-write`, `reasoning`, as reported), `by-model` (model id → `microdollars`, `tokens`), `priced?`, and `notional-microdollars` for a subscription model (the same tokens at list price) |
+| `judge-spend` | spend object or null | what judging the Attempt cost (a workflow's judge, tau2's NL assertions): the experiment's cost, not the candidate's |
+| `messages` | array | the candidate's model turns: `role`, `content`, and `tool-uses`, `tool-use-id`, `turn` when present |
+| `effects` | array | the receipts of the effects on its world: `effect`, `resource`, `decision`, `by`, `idempotency`, `digest`, `ms`, `error` (no bodies) |
+
+`messages` is the Run's persisted chat: an `:llm` candidate's turns. A
+protocol-hosted Run (a benchmark provider's protocol) keeps its conversation
+in the Attempt's evidence instead, and its `messages` is empty:
+`attempt_detail {room id}` shows it under `evidence.transcript` (tau2, BIRD,
+SpreadsheetBench, AutomationBench; tau2 also `evidence.trajectory`, its turn
+log with the customer) or, for BFCL's single model step, `evidence.calls`.
+
+A cancelled evaluation can still have committed its Attempt (see above): an
+export reads what the store certified, whatever the tasks' outcomes were.
+
 ## Caveats, stated plainly
 
 - **Terminal-only rewards make SMC equal to best-of-N.** tau2 and the
@@ -419,12 +458,10 @@ has most of the first half.
   real but cannot be requested by a client. `claude -p` gives no logprobs,
   token ids or seeds, ever. So now: export successful trajectories and
   same-prefix preference pairs as data. RL needs a policy we serve.
-  Trajectory export exists: `attempt_export {room min-reward? file?}`
-  (`dvergr.agent.trajectory`) gives one JSON object per certified Attempt with
-  the task, the candidate and model, every model turn with its tool calls and
-  results, the effects on its world (receipts with idempotency and result
-  digests, from the Attempt's effect log) and the verdict (reward, checks,
-  verifier trust, spend). Preference pairs are not built yet.
+  Trajectory export exists (see Trajectory export above, schema 1): one
+  JSON object per certified Attempt with the task, the candidate and model,
+  every model turn with its tool calls and results, the effects on its world
+  and the verdict with its spend. Preference pairs are not built yet.
 - **Providers are nondeterministic.** Branches are samples, not replays.
 
 ## Order of work
