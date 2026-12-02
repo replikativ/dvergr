@@ -57,8 +57,13 @@
         ;; the legacy runtime and the interim names are gone.
         ;; dbe87c11 (#398): a linear check-retired! scanner and the public
         ;; core/released? predicate.
+        ;; 9bb66726: round-based cycle collection (#396); a release refuses
+        ;; savepoint arms and refusals of observe!/pin! reach the caller
+        ;; (#402); a given-back end is silent and a synchronous savepoint
+        ;; completion keeps its continuation's return (#403); formal (#404);
+        ;; task and branch fast paths (#397).
         org.replikativ/spindel     {:git/url "https://github.com/replikativ/spindel"
-                                    :git/sha "dbe87c11f8651f5a72b356d1623323b1ffb024bb"
+                                    :git/sha "9bb66726de13e6b0b21bacde2a46a173c75f211a"
                                     :exclusions [org.replikativ/yggdrasil]}
         ;; probabilistic inference in forkable worlds, split out of spindel:
         ;; the sandbox's infer/ and dist/ namespaces (foerster.core, .dist).
@@ -70,8 +75,9 @@
         ;; re-exported effects, the current distributions; MIT licence.
         ;; The engine-v2 Foerster port joins inference work on sandbox cancellation.
         ;; 7b67d0be: Foerster on Spindel's final namespaces.
+        ;; 5e8b04bb (#120): cancellation at a chain's start.
         org.replikativ/foerster    {:git/url "https://github.com/replikativ/foerster"
-                                    :git/sha "7b67d0be75a12094f114d12f87bc62f9279ab876"
+                                    :git/sha "5e8b04bb19cab97bb1c661d4797fd2d35136bc44"
                                     :exclusions [org.replikativ/spindel]}
 
         ;; muschel — bash → AST → safely runnable shell.
