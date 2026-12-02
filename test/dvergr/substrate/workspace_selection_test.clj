@@ -268,7 +268,7 @@
 
 (defn- sci-team []
   (let [child {:kind :sci :source "(ns selected.child)(defn main [_] (slurp \"/identity.txt\"))"
-               :entrypoint 'selected.child/main :args [] :timeout-ms 30000}
+               :entrypoint 'selected.child/main :args [] :timeout-ms 60000}
         parent {:kind :sci
                 :source (str "(ns selected.parent)(require '[dvergr.agent :as agent])"
                              "(defn main [_] (let [team (agent/make-agent (agent/roster) '"
@@ -276,7 +276,7 @@
                              ") handle (agent/hire! team :child {:task :child :settlement :discard})"
                              " result @(agent/result-spin handle) marker (:run/value result)]"
                              "(spit \"/out/selected.txt\" marker) (slurp \"/out/selected.txt\")))")
-                :entrypoint 'selected.parent/main :args [] :timeout-ms 30000}]
+                :entrypoint 'selected.parent/main :args [] :timeout-ms 60000}]
     (roster/make-agent (roster/make-roster) {:id :candidate :tools #{} :sandbox #{} :program parent})))
 
 (deftest async-sci-parent-child-tools-and-capture-use-the-same-selected-cloned-workspace

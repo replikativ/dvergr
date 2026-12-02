@@ -19,9 +19,14 @@
             [org.replikativ.spindel.core :as spindel]
             [sci.core :as sci]))
 
-(defn definition [body]
+(defn definition
+  "A pinned SCI program running `body`. Its `:timeout-ms` is the Run's
+   deadline: generous, since these tests check ownership, grants and
+   settlement, not speed, and a loaded machine must not cancel them (a test
+   of the deadline itself sets its own)."
+  [body]
   {:kind :sci :source (str "(ns example.program)\n" body)
-   :entrypoint 'example.program/main :args [] :timeout-ms 10000})
+   :entrypoint 'example.program/main :args [] :timeout-ms 60000})
 
 (defn execute [body & [args]]
   (source/execute! (sandbox/create-base-ctx)
