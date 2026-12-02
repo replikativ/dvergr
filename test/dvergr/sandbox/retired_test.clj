@@ -26,18 +26,32 @@
                   "(require '[org.replikativ.spindel.core :refer [sleep]]) (sleep 5)"]]
     (is (nil? (refused source)) source)))
 
+(defn- ms
+  "The fastest of three checks of `source`, in ms."
+  [source]
+  (apply min (repeatedly 3 #(let [t0 (System/nanoTime)]
+                              (retired/check! source)
+                              (/ (- (System/nanoTime) t0) 1e6)))))
+
 (deftest the-scan-is-linear
   ;; Regexes over the source took 16 s for 256 KB of such input and could
   ;; not be interrupted; a token scan reads each character a bounded number
-  ;; of times.
-  (let [n (* 1024 1024)]
-    (doseq [[label source] [["one long name" (apply str (repeat n \a))]
-                            ["long names" (apply str (repeat (quot n 8) "abcdefg "))]
-                            ["libspecs" (apply str (repeat (quot n 14) "[spindel.comb "))]
-                            ["aliases" (apply str (repeat (quot n 10) "(alias 'x "))]
-                            ["unclosed strings" (apply str (repeat (quot n 2) "\"x"))]
-                            ["qualified" (apply str (repeat (quot n 4) "a/b "))]]]
+  ;; of times. Four times the input takes about four times as long (a
+  ;; quadratic scan sixteen): compared as a ratio, so a loaded machine slows
+  ;; both sides alike.
+  (let [n (* 256 1024)
+        shapes {"one long name" #(apply str (repeat % \a))
+                "long names" #(apply str (repeat (quot % 8) "abcdefg "))
+                "libspecs" #(apply str (repeat (quot % 14) "[spindel.comb "))
+                "aliases" #(apply str (repeat (quot % 10) "(alias 'x "))
+                "unclosed strings" #(apply str (repeat (quot % 2) "\"x"))
+                "qualified" #(apply str (repeat (quot % 4) "a/b "))}]
+    (ms ((shapes "long names") n))           ; warm up
+    (doseq [[label shape] shapes]
       (testing label
-        (let [t0 (System/nanoTime)]
-          (is (nil? (refused source)))
-          (is (< (/ (- (System/nanoTime) t0) 1e6) 3000.0) (str label ": a megabyte in under 3 s")))))))
+        (let [small (shape n)
+              large (shape (* 4 n))]
+          (is (nil? (refused large)))
+          (let [t1 (ms small) t4 (ms large)]
+            (is (< t4 (+ (* 8 t1) 50.0))
+                (str label ": " t1 " ms for 256 KB, " t4 " ms for 1 MB"))))))))
