@@ -65,8 +65,10 @@
         ;; e98a3a1d: a release winds the world down: it closes every scope
         ;; and cancels every run not in cleanup (#405); DOM addressing of
         ;; unkeyed `for` items and repeated reads (#406).
+        ;; 6d1210d3: a savepoint's controller holds its publication's cell
+        ;; weakly, so a released world keeps no basis alive (#409).
         org.replikativ/spindel     {:git/url "https://github.com/replikativ/spindel"
-                                    :git/sha "e98a3a1dbff2d89e64e234bf21a15d352f3ab023"
+                                    :git/sha "6d1210d32ba84697e675e3364d32bf3356516caf"
                                     :exclusions [org.replikativ/yggdrasil]}
         ;; probabilistic inference in forkable worlds, split out of spindel:
         ;; the sandbox's infer/ and dist/ namespaces (foerster.core, .dist).
@@ -79,8 +81,9 @@
         ;; The engine-v2 Foerster port joins inference work on sandbox cancellation.
         ;; 7b67d0be: Foerster on Spindel's final namespaces.
         ;; 5e8b04bb (#120): cancellation at a chain's start.
+        ;; d3bd13cc (#121): on Spindel 6d1210d3; a parked inference's cancel.
         org.replikativ/foerster    {:git/url "https://github.com/replikativ/foerster"
-                                    :git/sha "5e8b04bb19cab97bb1c661d4797fd2d35136bc44"
+                                    :git/sha "d3bd13cc5bf610861bcb80540457d53b815a5f3a"
                                     :exclusions [org.replikativ/spindel]}
 
         ;; muschel — bash → AST → safely runnable shell.
