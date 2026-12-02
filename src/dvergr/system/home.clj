@@ -44,8 +44,10 @@
   (let [here (.getCanonicalPath (io/file (paths/home)))
         {:home/keys [id path] :as m} (read-home here)]
     (cond
-      (nil? m)
-      (do (write-home! here {:home/id (random-uuid) :home/path here}) :created)
+      ;; a home.edn without an id (only settings, `enable-fake-models!`) is
+      ;; a new home too: it keeps its settings
+      (nil? id)
+      (do (write-home! here (assoc m :home/id (random-uuid) :home/path here)) :created)
 
       (= path here) :same
 
@@ -59,3 +61,18 @@
       (do (tel/log! {:level :info :id :home/moved :data {:from path :to here}} "Home was moved; adopting it")
           (write-home! here (assoc m :home/path here))
           :moved))))
+
+(defn settings
+  "The settings `home.edn` of the home `dir` (default the current home)
+   holds beside its id and path, e.g. `:home/fake-models?`; `{}` when none."
+  ([] (settings (paths/home)))
+  ([dir] (or (read-home (.getCanonicalPath (io/file dir))) {})))
+
+(defn enable-fake-models!
+  "Let the home `dir` run the deterministic fake models (`dvergr.model.fake`):
+   `:home/fake-models? true` in its `home.edn`, which `claim!` keeps. Call
+   before the home is opened, or while this process holds it."
+  [dir]
+  (let [here (io/file dir)]
+    (.mkdirs here)
+    (write-home! (.getCanonicalPath here) (assoc (settings here) :home/fake-models? true))))

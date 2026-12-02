@@ -464,6 +464,34 @@
     :max-output 128000
     :pricing {:input 0 :output 0}
     :list-price-of "gpt-5.6-sol"  ;; the API model its tokens are worth (notional cost)
+    :quirks {}}
+
+   ;; Deterministic fakes (`dvergr.model.fake`): free, and refused unless the
+   ;; config or the home enables them. `fake/replay` plays the script
+   ;; installed in the world it works in; `fake/judge` answers a bundle's
+   ;; judge requests from recorded judgements.
+   "fake/replay"
+   {:id "fake/replay"
+    :name "Fake replay (scripted candidate)"
+    :provider :fake
+    :api-type :fake
+    :capabilities #{:tools :system-prompt}
+    :context 1000000
+    :max-output 100000
+    :pricing {:input 0 :output 0}
+    :fake? true
+    :quirks {}}
+
+   "fake/judge"
+   {:id "fake/judge"
+    :name "Fake judge (recorded judgements)"
+    :provider :fake
+    :api-type :fake
+    :capabilities #{:system-prompt}
+    :context 1000000
+    :max-output 100000
+    :pricing {:input 0 :output 0}
+    :fake? true
     :quirks {}}})
 
 ;; ============================================================================

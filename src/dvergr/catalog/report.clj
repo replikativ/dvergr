@@ -15,7 +15,9 @@
    - where candidates fail: per check, how often it failed;
    - which cases could not grade an answer, and why (certification);
    - when cells ran again because their inputs changed, a note saying how
-     many (`inputs-note`).
+     many (`inputs-note`);
+   - when fake models ran (`dvergr.model.fake`), a note saying so
+     (`fake-note`).
 
    As Markdown, to read or to publish. `room-report` renders it from what an
    experiment Room stores (its Scorecard and certified Attempts): the
@@ -25,6 +27,7 @@
             [dvergr.agent.experiment :as experiment]
             [dvergr.agent.experiment.stats :as xstats]
             [dvergr.agent.spend :as spend]
+            [dvergr.model.fake :as fake]
             [dvergr.room.store :as store]
             [dvergr.catalog.room :as room]))
 
@@ -383,6 +386,31 @@
                 "count in no Scorecard, frontier or comparison here."))
          "\n\n")))
 
+(defn fake-note
+  "What the report says when any of `models` (candidates' and judges') is a
+   fake model (`dvergr.model.fake`), or nil."
+  [models]
+  (when-let [fakes (seq (sort (distinct (filter #(and (string? %) (fake/fake-model? %)) models))))]
+    (str "**Fake models:** " (str/join ", " fakes) " ran here: scripted answers and recorded "
+         "judgements, free and deterministic. These results test the harness and the bundle, "
+         "not a model.\n\n")))
+
+(defn- experiment-models
+  "The models ExperimentDef `exp` (when given) names, its candidates' and its
+   verifiers' judges, and those the Attempts of `exp-id` in `room` ran and
+   were judged by."
+  [room exp exp-id]
+  (let [st (:store room)]
+    (concat (keep #(get-in % [:agent/model-policy :model]) (:experiment/candidates exp))
+            (keep #(get-in % [:environment/verifier :verifier/basis :judge])
+                  (get-in exp [:experiment/dataset :dataset/environments]))
+            (when (and exp-id (satisfies? store/PAttemptStore st))
+              (mapcat (fn [a]
+                        (let [r (:attempt/receipt a)]
+                          (when (= (str exp-id) (str (get-in r [:attempt/metrics :experiment-content-id])))
+                            (cons (:attempt/model r) (keys (get-in r [:attempt/metrics :judge-spend :by-model]))))))
+                      (store/-list-attempts st (store/conversation-id room) {:limit 1000000}))))))
+
 (defn room-report
   "The report of an experiment kept in `room`, from its store: the Scorecard
    `scorecard` (a content id), else the newest one of the ExperimentDef
@@ -420,6 +448,7 @@
                      (when (= 1 (count ids)) (first ids))))
         inputs (when exp-id (inputs-of exp-id))
         inputs-text (when inputs (inputs-note inputs (boolean (and sc (not (current? sc))))))
+        fake-text (fake-note (experiment-models room exp exp-id))
         st (:store room)
         cid (store/conversation-id room)
         receipts (vec (keep (fn [{:attempt/keys [id]}]
@@ -438,5 +467,5 @@
      :inputs (some-> inputs (dissoc :current))
      :markdown (markdown (cond-> {:title title :result {:scorecard sc :receipts receipts} :paired comparisons}
                            sc (assoc :certification (bundle-certification room exp))
-                           (and sc inputs-text) (assoc :note (str/trimr inputs-text))
-                           (nil? sc) (assoc :note (str inputs-text (progress-note room experiment)))))}))
+                           (and sc (or fake-text inputs-text)) (assoc :note (str/trimr (str fake-text inputs-text)))
+                           (nil? sc) (assoc :note (str fake-text inputs-text (progress-note room experiment)))))}))

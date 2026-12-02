@@ -1,0 +1,9 @@
+{:turns [{:text "I read the matter, then write both files at once."
+          :tool-calls [{:name "read_file" :input {:path "/docs/matter.md"}}]}
+         {:tool-calls [{:name "write_file"
+                        :input {:path "/out/memo.md"
+                                :content "# Memo: Beta Ltd lease\n\n## L1\n\nThe roof is still unrepaired; open.\n\n## L2\n\nThe deposit was returned; closed.\n"}}
+                       {:name "write_file"
+                        :input {:path "/out/tracker.edn" :content "{\"L1\" :open \"L2\" :closed \"L3\" :open}"}}]
+          :usage {:input-tokens 1200 :output-tokens 90}}
+         {:text "Done: memo and tracker written."}]}

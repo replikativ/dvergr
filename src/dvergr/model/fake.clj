@@ -1,0 +1,207 @@
+(ns dvergr.model.fake
+  "Deterministic fake models, so a workflow bundle runs end to end at no cost
+   and the same way every time (CI, harness tests). Two registry models of the
+   provider `:fake`, both priced 0 and marked `:fake? true`:
+
+   - `fake/replay`, a candidate: plays the script installed in the world it
+     works in (`install-script!`; a room workflow installs its case's
+     `cases/<id>/fake.edn`, else the bundle's `fake.edn`). A script is a
+     vector of assistant turns, each text and tool calls with exact inputs;
+     the turn played is the one whose predecessors' tool calls equal the tool
+     results the conversation holds. A conversation the script does not
+     fit fails the turn as `{:kind :fake-script}`, never a hang.
+   - `fake/judge`, a bundle's `:judge`: answers each judge request by its
+     criterion id from recorded judgements (`judgement`); a criterion
+     without one is an error, not a pass.
+
+   Neither runs unless enabled (`enabled?`): `:fake-models? true` in the
+   process config (`dvergr.substrate.config`), or in the home
+   (`dvergr.system.home/enable-fake-models!`). Admission (`admit!`) refuses
+   them otherwise. The model id is part of an experiment's identity, so a
+   fake score never mixes with a real one, and reports say when fakes ran."
+  (:require [clojure.string :as str]
+            [dvergr.model.provider :as p]
+            [dvergr.model.registry :as registry]
+            [dvergr.room.registry :as rreg]
+            [dvergr.substrate.config :as cfg]
+            [dvergr.system.home :as home]
+            [malli.core :as m]
+            [malli.error :as me]
+            [org.replikativ.spindel.core :as spindel]))
+
+(def replay-model "The scripted candidate." "fake/replay")
+(def judge-model "The judge answering from recorded judgements." "fake/judge")
+
+(defn fake-model?
+  "Is `model-id` (or the model an alias names) a fake model?"
+  [model-id]
+  (boolean (some-> model-id registry/resolve-alias registry/get-model :fake?)))
+
+;; ---------------------------------------------------------------------------
+;; Enabling and admission
+;; ---------------------------------------------------------------------------
+
+(defn enabled?
+  "Do the process config or the current home enable the fake models?"
+  []
+  (or (true? (:fake-models? (cfg/config)))
+      (true? (:home/fake-models? (home/settings)))))
+
+(defn admit!
+  "Refuse `model-id` when it is a fake model and fakes are not enabled."
+  [model-id]
+  (when (and (fake-model? model-id) (not (enabled?)))
+    (throw (ex-info (str "Model " model-id " is a fake model and fake models are not enabled here: set "
+                         ":fake-models? true in the config, or enable them on the home "
+                         "(dvergr.system.home/enable-fake-models!, room-run --fake-models)")
+                    {:type ::not-enabled :model model-id})))
+  model-id)
+
+;; ---------------------------------------------------------------------------
+;; Scripts and judgements
+;; ---------------------------------------------------------------------------
+
+(def ToolCall
+  [:map {:closed true} [:name :string] [:input [:map-of :keyword :any]]])
+
+(def Turn
+  "One assistant turn: text, tool calls, or both; `:usage` overrides the
+   synthetic token counts."
+  [:and
+   [:map {:closed true}
+    [:text {:optional true} :string]
+    [:tool-calls {:optional true} [:vector ToolCall]]
+    [:usage {:optional true} [:map {:closed true} [:input-tokens nat-int?] [:output-tokens nat-int?]]]]
+   [:fn {:error/message "a turn needs :text or :tool-calls"}
+    (fn [{:keys [text tool-calls]}] (or (not (str/blank? text)) (seq tool-calls)))]])
+
+(def Script
+  "`fake.edn`: `{:turns [turn …]}`."
+  [:map {:closed true} [:turns [:vector {:min 1} Turn]]])
+
+(def Judgements
+  "`judgements.edn` (and calibration.edn's `:judgements`): criterion id → answer."
+  [:map-of :string :string])
+
+(defn problems
+  "Why `value` read from `file` is not a `schema` (Script or Judgements), as
+   strings; empty when it is."
+  [file schema value]
+  (if (m/validate schema value)
+    []
+    [(str file ": " (pr-str (me/humanize (m/explain schema value))))]))
+
+(defn install-script!
+  "Install `script` in the world `w` (a room's `:ctx`): `fake/replay`
+   working in that world plays it. Forks inherit it."
+  [w script]
+  (when-let [ps (seq (problems "fake script" Script script))]
+    (throw (ex-info (first ps) {:type ::invalid-script})))
+  (spindel/swap-world! w assoc ::script script))
+
+(defn judgement
+  "The recorded answer of criterion `id` in `judgements`, or throws."
+  [judgements id]
+  (or (get judgements id)
+      (throw (ex-info (str "fake/judge has no judgement for criterion " (pr-str id)
+                           " (cases/<id>/judgements.edn or calibration.edn :judgements)")
+                      {:type ::missing-judgement :criterion id}))))
+
+(defn usage
+  "Synthetic, deterministic token counts: a quarter of the characters, at
+   least 1."
+  [in out]
+  {:input-tokens (max 1 (quot (count (str in)) 4))
+   :output-tokens (max 1 (quot (count (str out)) 4))})
+
+;; ---------------------------------------------------------------------------
+;; The replay provider
+;; ---------------------------------------------------------------------------
+
+(defn- script-failure
+  "A turn the script cannot answer: the turn fails as `{:kind :fake-script}`
+   (`dvergr.chat.agent/failure` in the ex-data)."
+  [message data]
+  (ex-info (str "Fake script: " message)
+           (assoc data :type ::script-mismatch
+                  :dvergr.chat.agent/failure {:kind :fake-script :cause message})))
+
+(defn- world-script [room-id]
+  (let [room (when room-id (or (rreg/lookup (keyword room-id)) (rreg/lookup (str room-id))))]
+    (when-not room
+      (throw (script-failure (str "no work room to read the script from (room " (pr-str room-id) ")")
+                             {:room room-id})))
+    (or (spindel/get-in-world (:ctx room) [::script])
+        (throw (script-failure (str "no script is installed in the world of room " room-id
+                                    " (a bundle ships it as cases/<id>/fake.edn or fake.edn)")
+                               {:room room-id})))))
+
+(defn- turn-starts
+  "The tool results each turn of `turns` expects before it."
+  [turns]
+  (vec (reductions + 0 (map #(count (:tool-calls %)) turns))))
+
+(defn replay
+  "The response `script` gives for `messages` (`format-messages` output):
+   turn i, i the assistant turns already played, when the conversation's tool
+   results are the ones turns 0..i-1 called for. Tool calls must name a tool
+   in `tools` (the definitions offered)."
+  [script messages tools]
+  (let [turns (:turns script)
+        played (count (filter #(= :assistant (:role %)) messages))
+        results (count (filter #(= :tool-result (:role %)) messages))
+        offered (set (map :name tools))]
+    (when (>= played (count turns))
+      (throw (script-failure (str "the script has " (count turns) " turns; the model was asked for turn "
+                                  (inc played) " (" results " tool results seen)")
+                             {:turn played :tool-results results})))
+    (let [expected (nth (turn-starts turns) played)
+          {:keys [text tool-calls] :as turn} (nth turns played)]
+      (when (not= expected results)
+        (throw (script-failure (str "turn " (inc played) " expects " expected " tool results before it; the "
+                                    "conversation has " results)
+                               {:turn played :tool-results results :expected expected})))
+      (when-let [missing (seq (remove offered (map :name tool-calls)))]
+        (throw (script-failure (str "turn " (inc played) " calls " (vec missing) ", not offered "
+                                    (vec (sort offered)))
+                               {:turn played :tools (vec missing)})))
+      {:content (or text "")
+       :tool-calls (when (seq tool-calls)
+                     (vec (map-indexed (fn [j {:keys [name input]}]
+                                         {:id (str "fake-" played "-" j) :name name :input input})
+                                       tool-calls)))
+       :usage (or (:usage turn)
+                  (usage (str/join (map :content messages)) (pr-str (select-keys turn [:text :tool-calls]))))
+       :usage-final? true
+       :stop-reason (if (seq tool-calls) :tool-use :end-turn)})))
+
+(defn- role-of [m]
+  (let [r (or (:message/role m) (:role m))] (if (string? r) (keyword r) r)))
+
+(defrecord FakeProvider []
+  p/LLMProvider
+  (provider-id [_] :fake)
+  (api-type [_] :fake)
+  (build-request [_ _ _]
+    (throw (ex-info "The fake provider makes no HTTP requests" {:type ::no-http})))
+  (create-accumulator [_ _] {})
+  (accumulate-event [_ state _ _ _] state)
+  (extract-response [_ state] state)
+
+  p/MessageFormatter
+  (format-messages [_ messages _]
+    (mapv (fn [m] {:role (role-of m)
+                   :content (str (or (:message/content m) (:content m)))})
+          messages))
+
+  p/DirectChat
+  (direct-chat [_ messages opts]
+    (when-not (enabled?)
+      (throw (script-failure "fake models are not enabled here" {})))
+    (if (fake-model? (:model opts))
+      (if (= judge-model (:model opts))
+        (throw (script-failure "fake/judge answers a bundle's judge requests, not chat" {}))
+        (replay (world-script (:room-id opts)) messages (:tools opts)))
+      (throw (ex-info "Not a fake model" {:type ::not-fake :model (:model opts)})))))
+
+(def provider "The `:fake` provider instance." (->FakeProvider))

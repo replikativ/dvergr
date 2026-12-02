@@ -352,9 +352,11 @@
                (:effort model-def) (assoc :effort (:effort model-def)))]
     ;; Response identity is the execution id used for pricing and attribution.
 
-    ;; DirectChat providers bypass the HTTP+SSE path entirely
+    ;; DirectChat providers bypass the HTTP+SSE path entirely. A fake model
+    ;; (`dvergr.model.fake`) dispatches nothing and is free, so a governed
+    ;; Run may call it.
     (if (p/implements-direct-chat? provider)
-      (if resource/*model-scope*
+      (if (and resource/*model-scope* (not (:fake? model-def)))
         (throw (ex-info "Dispatch-governed Runs require a native HTTP provider"
                         {:type ::unsupported-dispatch-accounting
                          :provider provider-key}))

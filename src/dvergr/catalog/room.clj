@@ -18,6 +18,12 @@
                     :damaged {name {:files {path text} :fetched {…} :loses
                     [check …]}}}, how the checker earns
                     trust (`calibrate`, `promote!`)
+     fake.edn       optional: the script `fake/replay` plays
+                    (`dvergr.model.fake/Script`); also, per case,
+                    cases/<id>/fake.edn
+     cases/<id>/judgements.edn optional: {criterion-id answer}, what
+                    `fake/judge` answers for that case (else calibration.edn's
+                    :judgements)
 
    The checker runs in SCI with no effects: it is given the files the attempt
    left under the captured directories and returns a verdict. It cannot read
@@ -35,6 +41,7 @@
             [dvergr.catalog.workspace :as ws]
             [dvergr.effects :as effects]
             [dvergr.io.frozen-web :as frozen-web]
+            [dvergr.model.fake :as fake]
             [dvergr.resource :as resource]
             [dvergr.sandbox.ns.io :as sandbox-io]
             [hasch.core :as hasch]
@@ -90,6 +97,21 @@
            (throw (ex-info (str path ": not EDN (" (.getMessage e) ")")
                            {:type ::invalid-bundle :file path}))))))
 
+(defn- fake-problems
+  "Problems with the fake scripts and judgements of `files`
+   (`dvergr.model.fake`): fake.edn, cases/<id>/fake.edn, cases/<id>/judgements.edn,
+   calibration.edn's :judgements."
+  [files]
+  (vec (for [[path schema] (concat (for [path (keys files)
+                                         :when (or (= path "fake.edn") (re-matches #"cases/[^/]+/fake\.edn" path))]
+                                     [path fake/Script])
+                                   (for [path (keys files)
+                                         :when (re-matches #"cases/[^/]+/judgements\.edn" path)]
+                                     [path fake/Judgements]))
+             problem (try (fake/problems path schema (read-edn files path))
+                          (catch Exception e [(ex-message e)]))]
+         problem)))
+
 (defn check-files
   "Problems with a bundle's files (`{relative-path text}`), as strings; empty
    when it is well formed. Defaults to strict benchmark validation.
@@ -100,7 +122,7 @@
      (throw (ex-info "Unknown workflow validation purpose" {:type ::invalid-purpose})))
    (let [definition (try (read-edn files "workflow.edn") (catch Exception e {::error (ex-message e)}))
          pack-error (try (fixture-pack/decode files) nil (catch Exception e (ex-message e)))]
-     (cond-> []
+     (cond-> (fake-problems files)
        pack-error (conj pack-error)
        (not (contains? files "workflow.edn")) (conj "workflow.edn is missing")
        (::error definition) (conj (::error definition))
@@ -134,6 +156,8 @@
       :checker (get files "checker.clj")
       :gold (read-edn files "gold.edn")
       :calibration (read-edn files "calibration.edn")
+      ;; what `fake/replay` plays where a case brings no script of its own
+      :fake-script (read-edn files "fake.edn")
      ;; a case pack's: which rows became cases, which could not and why
       :certification (read-edn files "certification.edn")
       :web (when (= :frozen (:web definition)) (read-edn files "web.edn"))
@@ -148,6 +172,8 @@
                        (if-let [[_ id rest] (re-find #"^cases/([^/]+)/(.+)$" path)]
                          (cond
                            (= rest "gold.edn") (assoc-in cases [id :gold] (read-edn files path))
+                           (= rest "fake.edn") (assoc-in cases [id :fake-script] (read-edn files path))
+                           (= rest "judgements.edn") (assoc-in cases [id :judgements] (read-edn files path))
                            (str/starts-with? rest "fixtures/")
                            (assoc-in cases [id :fixtures (subs rest (count "fixtures"))] text)
                            :else cases)
@@ -166,6 +192,19 @@
   "The gold an environment is scored against: its case's, else the bundle's."
   [b environment]
   (or (:gold (case-of b environment)) (:gold b)))
+
+(defn fake-script-of
+  "The script `fake/replay` plays in an environment: its case's, else the
+   bundle's; nil when there is none."
+  [b environment]
+  (or (:fake-script (case-of b environment)) (:fake-script b)))
+
+(defn judgements-of
+  "The recorded judgements `fake/judge` answers an environment's judge
+   requests from: its case's judgements.edn, else calibration.edn's
+   :judgements."
+  [b environment]
+  (or (:judgements (case-of b environment)) (get-in b [:calibration :judgements]) {}))
 
 (defn bundle-files
   "The files of `workflows/<name>/` in `room`'s workspace, by path relative to
@@ -325,7 +364,9 @@
   "Installs the bundle's fixtures in each attempt's world (a workspace of its
    own, committed) and, for a frozen web, its pages as the world's web: every
    HTTP request in the world is answered from them. Its evidence is their
-   digest."
+   digest. The environment's fake script, when the bundle ships one, is
+   installed in the world for `fake/replay` (`dvergr.model.fake`); the
+   bundle's content id, in the basis, covers it."
   [{:keys [fixtures id web] :as b}]
   (let [digest (str (hasch/uuid [fixtures (update-vals (:cases b) :fixtures)]))
         transport (when web (frozen-web/transport web))
@@ -336,6 +377,8 @@
       :prepare (fn [{world :room environment :environment}]
                  (ws/ensure-workspace! world)
                  (ws/seed! world (merge fixtures (:fixtures (case-of b environment))))
+                 (when-let [script (fake-script-of b environment)]
+                   (fake/install-script! (:ctx world) script))
                  (when web
                    (sandbox-io/install-http-fixture!
                     (:ctx world)
@@ -418,18 +461,34 @@
                                                            :priced (:priced answer)})
             (let [t (str/trim (str text))] (subs t 0 (min (count t) 500))))))))
 
+(defn- fake-judge
+  "`fake/judge`: each request's recorded judgement (`judgements-of`), by its
+   criterion id; a criterion without one throws. Each answer is recorded as a
+   free call of `fake/judge` with synthetic usage."
+  [b]
+  (fn [environment {:keys [id prompt]}]
+    (let [answer (fake/judgement (judgements-of b environment) id)]
+      (resource/charge-usage! fake/judge-model (fake/usage prompt answer))
+      (let [t (str/trim answer)] (subs t 0 (min (count t) 500))))))
+
 (defn evaluator
   "The bundle's checker as an Evaluator: it captures the files under the
    bundle's `:capture` directories and runs the checker on them. `tier` is
    `:ad-hoc` unless the bundle was promoted. With a `:judge` in workflow.edn,
    the checker's `judge-requests` are answered by that model once, when the
    Attempt is observed, and kept as evidence (`:judgements {id answer}`, given
-   to `check`); `judge-fn` replaces the model (tests)."
+   to `check`); `judge-fn` replaces the model (tests). The judge `fake/judge`
+   answers from recorded judgements (`judgements-of`), and is refused unless
+   fake models are enabled (`dvergr.model.fake/admit!`)."
   [{:keys [definition checker id] :as b} {:keys [params tier judge-fn]}]
   (let [dirs (or (:capture definition) ["/out"])
         params (merge (:params definition) params)
         {judge-model :model max-requests :max-requests :or {max-requests 20}} (:judge definition)
-        judge (or judge-fn (when judge-model (model-judge judge-model)))]
+        judge (cond
+                judge-fn (fn [_ {:keys [prompt]}] (judge-fn prompt))
+                (nil? judge-model) nil
+                (fake/fake-model? (fake/admit! judge-model)) (fake-judge b)
+                :else (let [ask (model-judge judge-model)] (fn [_ {:keys [prompt]}] (ask prompt))))]
     (evaluation/make-evaluator
      {:id (verifier-id b) :version 1 :tier (or tier (dvergr.catalog.room/tier b))
       :basis (cond-> {:bundle (str id) :checker-policy checker/policy-id} judge-model (assoc :judge judge-model))
@@ -446,7 +505,8 @@
                    (cond-> (assoc default :run-status (:run/status result) :timed-out? (boolean timed-out?)
                                   :files (:files captured)
                                   :fetched (:fetched captured {}) :denials (:denials captured {}))
-                     requests (assoc :judgements (into {} (map (fn [{:keys [id prompt]}] [id (judge prompt)]))
+                     requests (assoc :judgements (into {} (map (fn [{:keys [id] :as request}]
+                                                                 [id (judge environment request)]))
                                                        requests)
                                      :judge-requests requests))))
       :verify (fn [environment {:keys [run-status timed-out? files fetched judgements denials]}]

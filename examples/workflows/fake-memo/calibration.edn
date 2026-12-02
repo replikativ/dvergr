@@ -1,0 +1,13 @@
+{:case "alpha"
+ :reference {"/out/memo.md" "# Memo\n\n## I1\n\nLate delivery; open.\n\n## I2\n\nInvoice paid; closed.\n"
+             "/out/tracker.edn" "{\"I1\" :open \"I2\" :closed}"}
+ :judgements {"addresses-I1" "Yes." "addresses-I2" "Yes."}
+ :damaged {:wrong-status {:files {"/out/memo.md" "# Memo\n\n## I1\n\nLate delivery.\n\n## I2\n\nInvoice paid.\n"
+                                  "/out/tracker.edn" "{\"I1\" :closed \"I2\" :closed}"}
+                          :loses [:tracker-right?]}
+           :unaddressed {:files {"/out/memo.md" "# Memo\n\n## I1\n\nLate delivery; open.\n"
+                                 "/out/tracker.edn" "{\"I1\" :open \"I2\" :closed}"}
+                         :judgements {"addresses-I1" "Yes." "addresses-I2" "No."}
+                         :loses [:memo-addresses-all?]}
+           :nothing {:files {} :judgements {}
+                     :loses [:wrote-memo? :tracker-right? :memo-addresses-all?]}}}

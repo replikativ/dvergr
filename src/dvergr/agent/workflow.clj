@@ -23,6 +23,7 @@
             [dvergr.agent.experiment :as experiment]
             [dvergr.agent.roster :as roster]
             [dvergr.agent.program :as program]
+            [dvergr.model.fake :as fake]
             [dvergr.model.providers :as providers]
             [dvergr.principal :as principal]
             [dvergr.resource :as resource]
@@ -66,10 +67,12 @@
 
 (defn admit-model!
   "The same caller admission for candidates and reviewers. Registry aliases
-   are resolved before consulting the caller's model cap and host authorizer."
+   are resolved before consulting the caller's model cap and host authorizer.
+   A fake model (`dvergr.model.fake`) is refused unless enabled."
   [opts model]
   (let [policy (model-policy model)
         caller (:principal opts)]
+    (fake/admit! (:model policy))
     (when caller
       (when-let [allowed (:principal/models caller)]
         (when-not (contains? (set (map registry/resolve-alias allowed)) (:model policy))
