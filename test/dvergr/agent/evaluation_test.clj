@@ -482,7 +482,49 @@
       (finally
         (d/close-room! room)))))
 
-(deftest cancellation-at-the-settlement-gate-wins-before-release
+(deftest a-cancel-at-the-end-of-scoring-persists-nothing
+  ;; The interleaving forced: the cancel is requested while the scoring is
+  ;; still running and that scoring then returns normally. The claim is in
+  ;; the task body, after the scoring, so the engine decides: the body never
+  ;; reaches it, nothing is persisted, and the world is discarded.
+  (let [room (test-room :evaluation-cancel-end-of-scoring)
+        team (roster/make-agent (roster/make-roster)
+                                {:id :candidate :program {:kind :echo}})
+        env (definition :test/cancel-end-of-scoring {})
+        task (promise)
+        observed (atom nil)
+        evaluator
+        (evaluation/make-evaluator
+         {:id :test/exact :version 1 :basis "test:v1"
+          :observe (fn [{:keys [default run-id result]}]
+                     (reset! observed {:run/id run-id :run/world (:run/world result)})
+                     default)
+          :verify (fn [_ _]
+                    (spindel/cancel-task! @task)
+                    {:checks {:verified? true} :reward 1.0})})]
+    (try
+      (binding [spindel/*world* (:ctx room)]
+        (let [attempt (evaluation/evaluate room team :candidate env evaluator)]
+          (deliver task attempt)
+          (is (true? (spindel/await-joined attempt 10000 false)))
+          (is (wait-until
+               #(let [{:run/keys [id world]} @observed
+                      durable (when id (run/run room id))]
+                  (and (= :discarded (:run/settlement-status durable))
+                       (= :evaluation-cancelled (:run/settlement-reason durable))
+                       (nil? (registry/lookup world))))
+               10000)
+              (pr-str (select-keys (run/run room (:run/id @observed))
+                                   [:run/settlement-status :run/settlement-reason])))
+          (is (nil? (store/-load-attempt (:store room) (:id room) (:run/id @observed)))
+              "a cancel before the claim leaves no durable Attempt")))
+      (finally
+        (d/close-room! room)))))
+
+(deftest a-cancel-after-the-claim-waits-for-the-certification
+  ;; Once the task body has claimed the certification, persisting the
+  ;; Attempt and settling the world is not interrupted: a cancel waits for
+  ;; it, and the certification stands.
   (let [room (test-room :evaluation-cancel-release)
         team (roster/make-agent (roster/make-roster)
                                 {:id :candidate :program {:kind :echo}})
@@ -504,7 +546,6 @@
       (with-redefs [forks/release-deferred!
                     (fn [fork reason claim!]
                       (deliver entered true)
-                      ;; the cancelled certification is interrupted here (K1)
                       (try @release
                            (catch InterruptedException e (deliver interrupted true) (throw e)))
                       (original-release fork reason claim!))]
@@ -512,22 +553,15 @@
           (let [attempt (evaluation/evaluate room team :candidate env evaluator)]
             (is (= true (deref entered 5000 ::timeout)))
             (spindel/cancel-task! attempt)
-            (is (= true (deref interrupted 5000 ::timeout)))
+            (is (= ::not-interrupted (deref interrupted 500 ::not-interrupted))
+                "the commit is not interrupted")
+            (is (false? (spindel/await-joined attempt 200 false)) "the cancel waits for the commit")
             (deliver release true)
-            (is (wait-until
-                 #(let [{:run/keys [id world]} @observed
-                        durable (when id (run/run room id))]
-                    (and (= :discarded (:run/settlement-status durable))
-                         (= :evaluation-cancelled
-                            (:run/settlement-reason durable))
-                         (nil? (registry/lookup world))))
-                 10000)
-                (pr-str (select-keys (run/run room (:run/id @observed))
-                                     [:run/settlement-status :run/settlement-reason])
-                        (some-> (registry/lookup (:run/world @observed)) d/fork-status)))
-            (is (nil? (store/-load-attempt (:store room) (:id room)
-                                           (:run/id @observed)))
-                "cancellation at the affine claim gate wins before persistence"))))
+            (is (true? (spindel/await-joined attempt 10000 false)))
+            (let [{:run/keys [id]} @observed]
+              (is (some? (store/-load-attempt (:store room) (:id room) id))
+                  "the claimed certification is durable")
+              (is (= :review (:run/settlement-status (run/run room id))))))))
       (finally
         (d/close-room! room)))))
 
