@@ -254,9 +254,14 @@
    the particles, forked from this world, split the grant and pay their
    model spend from their share, and what they leave returns when they are
    discarded. It needs `:world-policy :fork` and a world whose savepoint
-   session carries the ledger authority (a Run's world). An `:authority`
-   never comes from the sandbox."
+   session carries the ledger authority (a Run's world); no world has one
+   yet, so it is refused. An `:authority` never comes from the sandbox, and
+   neither do fork options: `:world-opts` (the systems, rights and snapshots
+   foerster forwards to the particles' forks) is the host's, and is refused."
   [opts]
+  (when (contains? opts :world-opts)
+    (throw (ex-info ":world-opts is not available in the sandbox: the particles' fork options are the host's"
+                    {:type ::world-opts-refused})))
   (let [opts (dissoc opts :authority :grant)
         amount (:grant-microdollars opts)]
     (if (nil? amount)
@@ -398,7 +403,7 @@
         'log-weights :posterior/log-weights
         'ess         :posterior/ess
         'worlds      :posterior/worlds}
-       '{smc-infer [([model particles] [model particles opts]) "Run SMC over `model`, a fn of no arguments returning a task (each particle calls it in its own world), in fresh worlds by default; pass {:world-policy :fork} for a model that needs room state. With :grant-microdollars n (and :world-policy :fork) the particles split n microdollars of this Run's budget and pay their model calls from their share."]
+       '{smc-infer [([model particles] [model particles opts]) "Run SMC over `model`, a fn of no arguments returning a task (each particle calls it in its own world), in fresh worlds by default; pass {:world-policy :fork} for a model that needs room state. :grant-microdollars (funding the particles from this Run's budget) is not available yet and is refused, as is :world-opts (fork options are the host's)."]
          importance-sampling [([model particles] [model particles opts]) "Run importance sampling with canonical particle worlds by default."]
          kernel-infer [([model kernel particles] [model kernel particles opts]) "Run a Spindel inference kernel with canonical particle worlds by default."]
          steer [([{:keys [init step value reward done? max-steps]}]) "A model that steers a process by SMC: `step` (state → next state, a spin or value; its randomness — a model call, a tool — is the proposal), `value` (state → log ψ, the reward to come: a verifier, judge or process reward), `reward` (final state → log potential), `done?`. Targets p(trajectory)·exp(reward); resamples at every step on the twist log ψ_t − log ψ_{t−1}. Run it with smc-infer, e.g. (infer/smc-infer (infer/steer {...}) 8 {:resampling :stratified})."]
