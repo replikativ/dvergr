@@ -1912,15 +1912,16 @@
    outermost fork of each tree only (the layer takes its forks with it):
    closing a fork's world is the end of its own forks' parent, which would
    start discarding them. Returns `{:abandoned [id …] :not-abandoned [id …]
-   :stuck {id open}}`; `:not-abandoned` names forks whose record was not
-   open, transferred or incomplete when the stop came, or that a
-   settlement took before the layer could abandon them.
+   :stuck {id open} :held {id run-id}}`; `:not-abandoned` names forks whose
+   record was not open, transferred or incomplete when the stop came, or
+   that a settlement took before the layer could abandon them.
 
    A Run's world is its Run's to end (`close-room!`): the Runs of the Run
-   worlds are stopped and joined first (one deadline), so each settles its
-   world after its cleanups. A fork tree holding a Run world whose Run is
-   still live is left untouched and reported under `:stuck` (`{:run
-   run-id}`)."
+   worlds are stopped and joined first, so each settles its world after its
+   cleanups. A fork tree holding a Run world whose Run is still live is left
+   untouched, its forks neither abandoned nor closed, and reported under
+   `:held` (`{fork-id run-id}`): the stop is not done, a later one resumes.
+   One deadline (`:deadline-ms`) covers the joins and every fork's close."
   ([] (stop-forks! {}))
   ([{:keys [deadline-ms] :or {deadline-ms default-close-deadline-ms}}]
    (let [deadline (+ (System/nanoTime) (* 1000000 (long deadline-ms)))
@@ -1944,7 +1945,7 @@
                          forks)]
      (reduce
       (fn [acc fork]
-        (let [r (try (close-room! fork {:deadline-ms deadline-ms})
+        (let [r (try (close-room! fork {:deadline-ms (max 0 (quot (- deadline (System/nanoTime)) 1000000))})
                      (catch clojure.lang.ExceptionInfo e
                        (if (= ::room-lifecycle-in-progress (:type (ex-data e)))
                          {:status :stuck :open {:settling true}}
@@ -1968,8 +1969,7 @@
               (when (get abandoned (:id (root-of fork)))
                 (rreg/unregister! (:id fork)))
               acc))))
-      {:abandoned [] :not-abandoned []
-       :stuck (into {} (map (fn [[fork-id run-id]] [fork-id {:run run-id}])) live)}
+      {:abandoned [] :not-abandoned [] :stuck {} :held live}
           ;; children before their parents
       (sort-by #(- (count (str (:slug %)))) forks)))))
 

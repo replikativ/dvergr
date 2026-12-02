@@ -196,6 +196,46 @@
           (finally
             (d/close-room! room)))))))
 
+(deftest a-daemon-stop-leaves-a-run-that-did-not-stop-to-the-next-stop
+  ;; A Run that outlives the stop's deadline keeps its fork tree as it is: the
+  ;; stop reports it and closes no Room (ending the parent would discard
+  ;; forks never abandoned to boot cleanup). The next stop finishes, and the
+  ;; capture read the world before its release.
+  (let [room (d/make-room {:id :capture-held-at-stop :ctx (rctx/world) :store (memory/make)})
+        started (promise)
+        unblock (promise)
+        seen (atom [])
+        check (evaluator
+               (fn [{:keys [world/room]}]
+                 (let [released? (spindel/released? (:ctx room))]
+                   (swap! seen conj released?)
+                   {:released? released?})))
+        stubs {#'room-context/clear-all! (constantly nil)
+               #'lifecycle/drain! (constantly nil)
+               #'srooms/release-room-stores! (constantly nil)}]
+    (try
+      (with-redefs-fn
+        (assoc stubs #'program/execute-program
+               ;; work a cancel does not stop until it returns
+               (fn [& _] (spindel/task (deliver started true)
+                                       (host/uninterrupted (deref unblock 30000 nil)))))
+        (fn []
+          (let [done (binding [spindel/*world* (:ctx room)]
+                       (launch! room (evaluation/evaluate room team :candidate (definition {}) check)))]
+            (is (= true (deref started 5000 ::timeout)))
+            (let [held (daemon/release-rooms! {:deadline-ms 300})]
+              (is (= 1 (count (:run-worlds held))) (pr-str held))
+              (is (not (d/room-closed? room)) "no Room is closed while a Run lives in a fork")
+              (is (every? #(not (d/room-closed? (registry/lookup %))) (keys (:run-worlds held)))
+                  "nor is its world"))
+            (deliver unblock true)
+            (is (nil? (daemon/release-rooms! {})))
+            (is (not= ::timeout (deref done 15000 ::timeout)))
+            (is (= [false] @seen) "the capture read the world before its release"))))
+      (finally
+        (deliver unblock true)
+        (d/close-room! room)))))
+
 (deftest capture-runs-after-resource-cleanup-in-the-work-context
   (let [room (d/make-room {:id :capture-cleanup :ctx (rctx/world) :store (memory/make)})
         setup (evaluation/make-world-setup
