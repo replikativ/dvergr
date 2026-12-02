@@ -86,19 +86,27 @@
   room-id)
 
 (defn- item!
-  "Start one item, a child of the calling run (the controller): `inner`
-   calls the work fn and awaits what it returns; a second task reports
-   `[::done id outcome]` to the controller's `ingress` when `inner` ended
-   (also cancelled). Returns `inner`. (The controller never awaits its
-   children with `await-any`: that cancels the losing ones, T6.)"
+  "Start one item, a child of the calling run (the controller): a task
+   whose child `inner` calls the work fn and awaits what it returns. It
+   reports `[::done id outcome]` to the controller's `ingress` once it has
+   joined (`on-joined`): `inner` and everything it ran, offloads included,
+   have physically ended, also when it was cancelled. A cancellation alone
+   frees no slot: a cancelled item's waiters hear of it at once, while its
+   host work may still run (T14). Returns the item's task. (The controller
+   never awaits its children with `await-any`: that cancels the losing ones,
+   T6.)"
   [ingress work-fn id value]
-  (let [inner (spindel/task (let [x (work-fn value)]
-                              (if (spindel/handle? x) (spindel/await x) x)))]
-    (spindel/task (spindel/post! ingress (try (spindel/await inner)
-                                              [::done id :completed]
-                                              (catch Throwable t
-                                                [::done id (if (spindel/cancelled? t) :cancelled :failed)]))))
-    inner))
+  (let [outcome (atom :cancelled)
+        item (spindel/task
+              (let [inner (spindel/task (let [x (work-fn value)]
+                                          (if (spindel/handle? x) (spindel/await x) x)))]
+                ;; a cancelled item runs no catch: its outcome stays :cancelled
+                (reset! outcome (try (spindel/await inner)
+                                     :completed
+                                     (catch Throwable t
+                                       (if (spindel/cancelled? t) :cancelled :failed))))))]
+    (spindel/on-joined item #(spindel/post! ingress [::done id @outcome]))
+    item))
 
 (defn- start-items
   "Start waiting values while the strategy allows; returns [active waiting]."
@@ -296,8 +304,13 @@
      :phase (:phase s) :terminal? (= :terminal (:phase s))}))
 
 (defn completion
-  "The controller's task: awaiting it joins the controller's end (passive:
-   it never cancels the controller)."
+  "The controller's task (passive: awaiting it never cancels the
+   controller). A controller counts an item done, and frees its slot, only
+   once the item has physically ended, so when the controller ends by
+   `close!` its value arrives after every item it ran has ended. A
+   cancelled controller (`cancel!`, its room's close) reports the
+   cancellation to its awaiters at once; its physical end is its join
+   (`spindel/on-joined`, `:terminal?` in `snapshot`)."
   [controller]
   (.-task ^Native (native-controller controller)))
 
