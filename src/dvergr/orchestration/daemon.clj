@@ -679,6 +679,12 @@
               false)))
     true))
 
+(defn- control-stopped?
+  "Whether `control` (nil: none was created) has stopped: its world released
+   and complete (`control/stop!`)."
+  [control]
+  (or (nil? control) (true? (control/stop! control))))
+
 (defn- join-ingress!
   "Join the ingress workers that use the stores (the GC loop, the mail
    sync): nil when they ended, else what still runs (`{:gc :running}`,
@@ -1284,7 +1290,7 @@
          (if-let [stuck (release-rooms! opts)]
            (stuck! {:rooms stuck})
            (do (rreg/set-discourse-root! nil)
-               (if-not (control/stop! (:control daemon))
+               (if-not (control-stopped? (:control daemon))
                  (do (tel/log! {:level :warn :id :daemon/control-not-complete}
                                "The control world did not complete: the home stays; stop again to resume")
                      (stuck! {:control :running}))
@@ -1314,7 +1320,7 @@
          {:status :stuck :rooms stuck}
          (do (rreg/set-discourse-root! nil)
              (reset! starting-room nil)
-             (if-not (control/stop! (control/current))
+             (if-not (control-stopped? (control/current))
                {:status :stuck :control :running}
                (do (release-home!)
                    (reset! current-daemon nil)
