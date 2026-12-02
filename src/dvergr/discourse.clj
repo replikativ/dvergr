@@ -1286,8 +1286,10 @@
   (nil? (:scope room)))
 
 (defn room-closed?
-  "Whether this Room's close completed: everything it ran was joined and it
-   left the registry."
+  "Whether this Room's runtime close completed: everything it ran was
+   joined. A closed room has left the registry, except a `:ctx` fork that
+   is not settled (F11): it stays registered, reviewable, until its
+   settlement (merge, discard) removes it, which is the later frontier."
   [room]
   (= :closed (get-in @(:meta room) [fork-transfer-state-key :state])))
 
@@ -1320,7 +1322,8 @@
     (filterv #(and (:scope %) (identical? (:ctx %) (:ctx room)) (below? % #{}))
              (rreg/list-rooms))))
 
-(declare ctx-forks-of fork-handle fork-status unsettled-fork? fork-settled!)
+(declare ctx-forks-of fork-handle fork-status unsettled-fork? fork-settled! resume-settlement-closes!
+         resume-settlement-close! pending-closes)
 
 (defn- cancel-room!
   "Request cancellation before joining the Room's host and runtime work."
@@ -1485,112 +1488,122 @@
      (when (spindel/in-run?)
        (throw (ex-info "close-room! joins: call it from the host"
                        {:type ::close-in-body :room-id (:id room)})))
-     (let [removed? (true? (get-in @(:meta room) [fork-transfer-state-key :registry-removed?]))]
-       (rreg/with-close-reservation!
-         room (if removed? :removed :registered)
-         (fn [{unregister! :unregister! removal-committed? :removed?}]
-           (if removed?
+     (if (contains? @pending-closes (:id room))
+       ;; settled, its settlement's close left work open: closing it is
+       ;; resuming that close
+       (when-let [open (resume-settlement-close! (:id room) deadline-ms)]
+         {:status :stuck :room-id (:id room) :open open})
+       (let [removed? (true? (get-in @(:meta room) [fork-transfer-state-key :registry-removed?]))]
+         (rreg/with-close-reservation!
+           room (if removed? :removed :registered)
+           (fn [{unregister! :unregister! removal-committed? :removed?}]
+             (if removed?
              ;; everything was joined before the removal
-             (mark-closed! room)
-             (let [deadline (+ (System/nanoTime) (* 1000000 (long deadline-ms)))
-                   token* (volatile! nil)]
-               (try
-                 (let [{:keys [token admitted-run-ids]} (begin-room-close! room)
-                       _ (vreset! token* token)
+               (mark-closed! room)
+               (let [deadline (+ (System/nanoTime) (* 1000000 (long deadline-ms)))
+                     token* (volatile! nil)]
+                 (try
+                   (let [{:keys [token admitted-run-ids]} (begin-room-close! room)
+                         _ (vreset! token* token)
                        ;; the admitted Runs are asked to stop first: a Run
                        ;; whose world is one of the `:ctx` forks closed below
                        ;; reads :cancel-requested, not :abandoned (step 4)
-                       _ (doseq [run-id admitted-run-ids]
-                           (try (agent-run/cancel-room-run! (:id room) run-id)
-                                (catch Throwable _ nil)))
-                       remaining #(max 0 (quot (- deadline (System/nanoTime)) 1000000))
+                         _ (doseq [run-id admitted-run-ids]
+                             (try (agent-run/cancel-room-run! (:id room) run-id)
+                                  (catch Throwable _ nil)))
+                         remaining #(max 0 (quot (- deadline (System/nanoTime)) 1000000))
                        ;; the forks in the room's world close first; a stuck
                        ;; one is closed again once the room's world joined
-                       stuck-forks (into [] (filter #(= :stuck (:status (close-room! % {:deadline-ms (remaining)}))))
-                                         (forks-in-world room))
+                         stuck-forks (into [] (filter #(= :stuck (:status (close-room! % {:deadline-ms (remaining)}))))
+                                           (forks-in-world room))
                        ;; L2/F11: the runtimes of its `:ctx` forks end too;
                        ;; they stay unsettled and reviewable, and the end of
                        ;; this room's world discards them (the layer's
                        ;; parent-ended rule)
                        ;; one settling right now is reported like a stuck one
-                       stuck-forks (into stuck-forks
-                                         (filter #(= :stuck (:status (try (close-room! % {:deadline-ms (remaining)})
-                                                                          (catch clojure.lang.ExceptionInfo e
-                                                                            (if (= ::room-lifecycle-in-progress (:type (ex-data e)))
-                                                                              {:status :stuck}
-                                                                              (throw e)))))))
+                         stuck-forks (into stuck-forks
+                                           (filter #(= :stuck (:status (try (close-room! % {:deadline-ms (remaining)})
+                                                                            (catch clojure.lang.ExceptionInfo e
+                                                                              (if (= ::room-lifecycle-in-progress (:type (ex-data e)))
+                                                                                {:status :stuck}
+                                                                                (throw e)))))))
                                          ;; a Run world is its Run's to end (below)
-                                         (remove run-world? (ctx-forks-of room)))
+                                           (remove run-world? (ctx-forks-of room)))
                        ;; Ending an ancestor world would cascade through the
                        ;; still-live substrate of an unpublished descendant.
-                       held (into {} (keep (fn [fork]
-                                             (let [open (get-in @(:meta fork) [fork-transfer-state-key :open])]
-                                               (when (:unpublished-fork open) [(:id fork) open]))))
-                                  stuck-forks)
-                       _ (doseq [lease (preparation/open-leases room)]
-                           (when-let [retry! (:retry-cleanup! lease)] (retry!)))
-                       _ (cancel-room! room admitted-run-ids)
+                         held (into {} (keep (fn [fork]
+                                               (let [open (get-in @(:meta fork) [fork-transfer-state-key :open])]
+                                                 (when (:unpublished-fork open) [(:id fork) open]))))
+                                    stuck-forks)
+                         _ (doseq [lease (preparation/open-leases room)]
+                             (when-let [retry! (:retry-cleanup! lease)] (retry!)))
+                         _ (cancel-room! room admitted-run-ids)
                        ;; A Run world settles itself: its Run ends it after
                        ;; its cleanups (an Evaluator's capture reads it
                        ;; there). Its Run is stopped and joined (once the room
                        ;; has stopped what it might wait on) before the end of
                        ;; this room's world would discard it; a Run world
                        ;; whose Run is still live keeps the room open
-                       live-run-worlds (join-run-world-runs! (filterv run-world? (ctx-forks-of room)) remaining)
+                         live-run-worlds (join-run-world-runs! (filterv run-world? (ctx-forks-of room)) remaining)
                        ;; a Run world its ended Run left open (a refused
                        ;; merge reopens it for review) closes like any fork
-                       stuck-forks (into stuck-forks
-                                         (filter #(= :stuck (:status (try (close-room! % {:deadline-ms (remaining)})
-                                                                          (catch clojure.lang.ExceptionInfo e
-                                                                            (if (= ::room-lifecycle-in-progress (:type (ex-data e)))
-                                                                              {:status :stuck}
-                                                                              (throw e)))))))
-                                         (remove #(contains? live-run-worlds (:id %))
-                                                 (filterv run-world? (ctx-forks-of room))))
-                       held (into held (map (fn [[fork-id run-id]] [fork-id {:run run-id}])) live-run-worlds)
-                       open (cond (seq live-run-worlds) {:run-worlds live-run-worlds}
-                                  (seq held) {:unpublished-fork true}
-                                  :else (join-room! room admitted-run-ids deadline))
+                         stuck-forks (into stuck-forks
+                                           (filter #(= :stuck (:status (try (close-room! % {:deadline-ms (remaining)})
+                                                                            (catch clojure.lang.ExceptionInfo e
+                                                                              (if (= ::room-lifecycle-in-progress (:type (ex-data e)))
+                                                                                {:status :stuck}
+                                                                                (throw e)))))))
+                                           (remove #(contains? live-run-worlds (:id %))
+                                                   (filterv run-world? (ctx-forks-of room))))
+                         held (into held (map (fn [[fork-id run-id]] [fork-id {:run run-id}])) live-run-worlds)
+                       ;; forks settled before whose close left work open:
+                       ;; their worlds are released only once it exited, so
+                       ;; this room's world is not ended under them
+                         settling (resume-settlement-closes! (:id room) (remaining))
+                         open (cond (seq live-run-worlds) {:run-worlds live-run-worlds}
+                                    (seq held) {:unpublished-fork true}
+                                    (seq settling) {:settlement-closes settling}
+                                    :else (join-room! room admitted-run-ids deadline))
                        ;; still stuck: reported, and they stay registered
-                       open-forks (into held (keep (fn [fork]
-                                                     (let [r (try (close-room! fork {:deadline-ms (remaining)})
-                                                                  (catch clojure.lang.ExceptionInfo e
-                                                                    (if (= ::room-lifecycle-in-progress (:type (ex-data e)))
-                                                                      {:status :stuck :open {:settling true}}
-                                                                      (throw e))))]
-                                                       (when (= :stuck (:status r)) [(:id fork) (:open r)]))))
-                                        (remove #(contains? held (:id %)) stuck-forks))
-                       open (cond-> open (seq open-forks) (assoc :forks open-forks))]
-                   (cond
-                     open
-                     (do (swap! (:meta room) update fork-transfer-state-key assoc
-                                :state :stuck :open open
+                         open-forks (into held (keep (fn [fork]
+                                                       (let [r (try (close-room! fork {:deadline-ms (remaining)})
+                                                                    (catch clojure.lang.ExceptionInfo e
+                                                                      (if (= ::room-lifecycle-in-progress (:type (ex-data e)))
+                                                                        {:status :stuck :open {:settling true}}
+                                                                        (throw e))))]
+                                                         (when (= :stuck (:status r)) [(:id fork) (:open r)]))))
+                                          (remove #(contains? held (:id %)) stuck-forks))
+                         open (cond-> open (seq open-forks) (assoc :forks open-forks))]
+                     (cond
+                       open
+                       (do (swap! (:meta room) update fork-transfer-state-key assoc
+                                  :state :stuck :open open
                                 ;; sticky: a resumed close admits no reply (Q11)
-                                :replies-refused? true)
-                         (tel/log! {:level :warn :id ::close-stuck
-                                    :data {:room (:id room) :open open}}
-                                   "Room close missed its deadline; the room stays reachable")
-                         {:status :stuck :room-id (:id room) :open open})
+                                  :replies-refused? true)
+                           (tel/log! {:level :warn :id ::close-stuck
+                                      :data {:room (:id room) :open open}}
+                                     "Room close missed its deadline; the room stays reachable")
+                           {:status :stuck :room-id (:id room) :open open})
 
                      ;; F11/D3: a closed `:ctx` fork that is not settled
                      ;; stays registered and addressable (review, merge,
                      ;; discard); its settlement unregisters it
-                     (unsettled-fork? room)
-                     (do (interpreters/finish-room-cleanup! room)
-                         (mark-closed! room))
+                       (unsettled-fork? room)
+                       (do (interpreters/finish-room-cleanup! room)
+                           (mark-closed! room))
 
-                     :else
-                     (do (when (world-owner? room)
-                           (interpreters/finish-room-cleanup! room))
-                         (try (unregister!)
-                              (finally
-                                (when (removal-committed?)
-                                  (swap! (:meta room) update fork-transfer-state-key assoc
-                                         :registry-removed? true))))
-                         (mark-closed! room))))
-                 (catch Throwable error
-                   (mark-room-recovery-if-owned! room @token* :close error)
-                   (throw error)))))))))))
+                       :else
+                       (do (when (world-owner? room)
+                             (interpreters/finish-room-cleanup! room))
+                           (try (unregister!)
+                                (finally
+                                  (when (removal-committed?)
+                                    (swap! (:meta room) update fork-transfer-state-key assoc
+                                           :registry-removed? true))))
+                           (mark-closed! room))))
+                   (catch Throwable error
+                     (mark-room-recovery-if-owned! room @token* :close error)
+                     (throw error))))))))))))
 
 (defn close-registered-rooms!
   "Host shutdown: close every registered Room against one deadline
@@ -2140,20 +2153,96 @@
                        "A part of a fork's runtime could not be started again"))))
     nil))
 
+;; fork id -> the `:ctx` fork whose settlement's close left work open: its
+;; host operations or admitted Runs had not exited, so its world was not
+;; released (its stores are not cleaned under them). The settlement's
+;; decision stands; this is the close's recovery owner
+;; (`resume-settlement-closes!`): a later close of the fork's parent, the
+;; daemon's stop.
+(defonce ^:private pending-closes (atom {}))
+
 (defn- close-fork-world!
   "Close a `:ctx` fork room's runtime as its settlement's close: fence it
-   unless a stop already did, cancel what it runs, release its world and
-   join it against `deadline-ms`. It stays registered: its settlement
-   unregisters it. Returns nil, or what is still open."
+   unless a stop already did, cancel what it runs, join its host operations
+   and admitted Runs, and only then release its world and join it, all
+   against `deadline-ms`. A host operation or Run still running at the
+   deadline keeps the world unreleased: the layer then defers the stores'
+   cleanup to the world's completion, which comes only once this close is
+   resumed (`resume-settlement-closes!`), so nothing is cleaned under live
+   work. It stays registered: its settlement unregisters it. Returns nil, or
+   what is still open."
   [fork operation deadline-ms]
-  (let [deadline (+ (System/nanoTime) (* 1000000 (long deadline-ms)))]
+  (let [deadline (+ (System/nanoTime) (* 1000000 (long deadline-ms)))
+        remaining #(max 0 (quot (- deadline (System/nanoTime)) 1000000))]
     (when-not (get @(:meta fork) fork-transfer-state-key)
       (begin-room-quiescence! fork operation))
-    (let [admitted (get-in @(:meta fork) [fork-transfer-state-key :admitted-run-ids])]
-      (cancel-room! fork admitted)
-      (if-let [open (join-room! fork admitted deadline)]
-        open
-        (do (interpreters/finish-room-cleanup! fork) nil)))))
+    (let [admitted (set (get-in @(:meta fork) [fork-transfer-state-key :admitted-run-ids]))
+          _ (cancel-room! fork admitted)
+          leases (preparation/join-room! fork (remaining))
+          runs-joined? (join-room-runs! fork admitted remaining)
+          open (if (or (seq leases) (not runs-joined?))
+                 (not-empty (open-obligations fork admitted false))
+                 (join-room! fork admitted deadline))]
+      (if open
+        (do (swap! pending-closes assoc (:id fork) {:fork fork :operation operation})
+            open)
+        (do (swap! pending-closes dissoc (:id fork))
+            (interpreters/finish-room-cleanup! fork)
+            nil)))))
+
+(defn- resume-settlement-close!
+  "Resume the open settlement close of fork `id`; nil once closed (a
+   settlement hook that failed under the open work then runs again, the
+   layer's retry), else what is still open."
+  [id deadline-ms]
+  (when-let [{:keys [fork operation]} (get @pending-closes id)]
+    (or (close-fork-world! fork operation deadline-ms)
+        (do (when-let [f (fork-handle fork)]
+              (when (= :failed (:hook-status (ygg/status f)))
+                (try (ygg/recover! f)
+                     (catch Throwable t
+                       (tel/log! {:level :warn :id ::settlement-hook-not-recovered
+                                  :data {:fork id :error (ex-message t)}}
+                                 "A settled fork's hook failed again")))))
+            nil))))
+
+(defn resume-settlement-closes!
+  "HOST: resume the closes that settlements left open
+   (`close-fork-world!`): of the forks of `parent-id`, or of every fork when
+   nil, each against `deadline-ms`. A close that completes releases the
+   fork's world, and the layer then runs the cleanup it deferred. Returns
+   `{fork-id open}` of those still open (empty when none)."
+  [parent-id deadline-ms]
+  (into {}
+        (keep (fn [[id {:keys [fork]}]]
+                (when (or (nil? parent-id) (= parent-id (:parent-id fork)))
+                  (when-let [open (resume-settlement-close! id deadline-ms)]
+                    [id open]))))
+        @pending-closes))
+
+(defn settlement-report
+  "What the settlement of `:ctx` fork `fork` acknowledged, from its layer
+   record: `:decision` (the record's status: `:open`, `:merged`,
+   `:discarded`, `:incomplete`, ...), `:runtime` (`:closed`, or what its
+   close left open: `{:open ...}`), `:cleanup` of its stores (`:done`,
+   `:pending` until its world completes, `:failed`) and `:hook` (the
+   settlement hook: `:completed`, `:failed`, `:pending`). `:complete?` when
+   all of it finished. Nil for a fork without a layer record."
+  [fork]
+  (when-let [f (fork-handle fork)]
+    (let [{:keys [status cleanup hook-status close-report]} (ygg/status f)
+          runtime (if (or (contains? @pending-closes (:id fork))
+                          (and close-report (not (spindel/complete? (:ctx fork)))))
+                    {:open close-report}
+                    :closed)]
+      {:decision status
+       :runtime runtime
+       :cleanup cleanup
+       :hook hook-status
+       :complete? (and (#{:merged :discarded} status)
+                       (= :closed runtime)
+                       (contains? #{nil :done} cleanup)
+                       (contains? #{nil :completed} hook-status))})))
 
 (defn- fork-new-entries
   "What a fork's bus logged after the fork point (host data, read before
@@ -2732,7 +2821,12 @@
       (ygg/discard! f {:close #(close-fork-world! fork :discard default-close-deadline-ms)
                        :deadline-ms default-close-deadline-ms
                        :on-discard (fn [payload] (fork-discarded! fork true payload))})
-      {:outcome :discarded}
+      (let [report (settlement-report fork)]
+        (when-not (:complete? report)
+          (tel/log! {:level :warn :id ::discard-teardown-incomplete
+                     :data {:fork (:id fork) :report (dissoc report :complete?)}}
+                    "A fork was discarded, but its teardown is not finished"))
+        {:outcome :discarded :settlement report})
       (catch clojure.lang.ExceptionInfo e
         (if-let [[s in-progress?] (held-by fork e)]
           {:outcome :lost :settlement s :in-progress? in-progress?}
@@ -2752,8 +2846,10 @@
 
 (defn discard-outcome
   "`discard` `fork`, returning what happened, decided when the attempt
-   claimed the fork: {:outcome :discarded} (this call or an earlier discard
-   settled it), {:outcome :lost :settlement s :in-progress? b} (a merge holds
+   claimed the fork: {:outcome :discarded :settlement report} (this call or
+   an earlier discard settled it; for a `:ctx` fork `report` is
+   `settlement-report`: whether its runtime closed, its stores were cleaned
+   and its hook ran, `:complete?` when all did), {:outcome :lost :settlement s :in-progress? b} (a merge holds
    or settled it; this call did nothing), or {:outcome :gone} (a `:none`
    fork that left the registry without a recorded settlement)."
   [fork]

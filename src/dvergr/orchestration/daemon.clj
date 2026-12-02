@@ -1159,11 +1159,24 @@
   "`release-rooms!` once the forks stopped: the rooms (with what is left of
    the deadline), then the ledgers and the stores."
   [opts remaining-ms]
-  (let [{:keys [stuck]} (d/close-registered-rooms! {:deadline-ms remaining-ms})]
-    (if (seq stuck)
+  (let [deadline (+ (System/nanoTime) (* 1000000 (long remaining-ms)))
+        {:keys [stuck]} (d/close-registered-rooms! {:deadline-ms remaining-ms})
+        ;; settled forks whose close left work open, of rooms no longer
+        ;; registered: their stores are not released under that work
+        settling (when (empty? stuck)
+                   (d/resume-settlement-closes! nil (max 0 (quot (- deadline (System/nanoTime)) 1000000))))]
+    (cond
+      (seq stuck)
       (do (tel/log! {:level :warn :id :daemon/rooms-stuck :data {:rooms stuck}}
                     "Rooms did not stop in time: they stay registered and reachable; stop again to resume")
           stuck)
+
+      (seq settling)
+      (do (tel/log! {:level :warn :id :daemon/settlement-closes-open :data {:forks settling}}
+                    "Settled forks' work did not stop in time: their stores stay; stop again to resume")
+          {:settlement-closes settling})
+
+      :else
       (do (room-context/clear-all!)
           ;; the wallets' closes drain (to the deadline) on the ledgers of
           ;; the stores released here; a ledger with a live writer, or a

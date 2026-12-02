@@ -171,7 +171,7 @@
           (is (instance? Throwable (deref merging 30000 ::timeout)))
           (is (nil? (d/settlement-claim fork)) "the failed merge gave its claim back")
           (is (empty? @writes) "no :discarded status for a discard that did nothing")))
-      (is (= {:outcome :discarded} (d/discard-outcome fork)) "a later discard settles it")
+      (is (= :discarded (:outcome (d/discard-outcome fork))) "a later discard settles it")
       (finally
         (deliver merge-go true)
         (d/close-room! parent)))))
@@ -380,7 +380,7 @@
             (is (true? (deref entered 30000 ::timeout)))
             (is (= {:op :merged :parent (:id parent)} (d/settlement-claim fork)) "the merge holds its fork")
             (is (nil? (d/settlement-claim child)) "the child is not settled with it")
-            (is (= {:outcome :discarded} (d/discard-outcome child)))
+            (is (= :discarded (:outcome (d/discard-outcome child))))
             (deliver go true)
             (is (= parent (deref merging 30000 ::timeout))))))
       (finally

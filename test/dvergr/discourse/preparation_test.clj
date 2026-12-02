@@ -641,7 +641,7 @@
           (.countDown gate)
           (let [result (deref finished 30000 ::timeout)]
             (if (instance? Throwable result)
-              (is (= {:outcome :discarded} (d/discard-outcome @child)))
+              (is (= :discarded (:outcome (d/discard-outcome @child))))
               (is (= :discarded result))))
           (is (empty? (run/active-runs (:id room))))
           (is (nil? (registry/lookup (:id @child))))))

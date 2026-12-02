@@ -1258,7 +1258,7 @@
   result)
 
 (defn- settlement-result [run-world result]
-  (let [{:keys [status reason]}
+  (let [{:keys [status reason report]}
         (try
           (world/settle! run-world (:run/status result))
           (catch Throwable t
@@ -1268,10 +1268,13 @@
                               :error (ex-message t)}}
                       "Run world settlement failed; retaining its canonical settlement state")
             (world/settlement-failure run-world :settlement-failed t)))]
-    {:result (assoc result
-                    :run/world (:id run-world)
-                    :run/settlement-status status
-                    :run/settlement-reason reason)
+    {:result (cond-> (assoc result
+                            :run/world (:id run-world)
+                            :run/settlement-status status
+                            :run/settlement-reason reason)
+               ;; what the settlement left outstanding (its runtime's close,
+               ;; its stores' cleanup, its hook), when anything
+               report (assoc :run/settlement-report report))
      :finish-opts (cond-> {:settlement-status status}
                     reason (assoc :settlement-reason reason))}))
 
