@@ -1499,11 +1499,6 @@
                        ;; one is closed again once the room's world joined
                        stuck-forks (into [] (filter #(= :stuck (:status (close-room! % {:deadline-ms (remaining)}))))
                                          (forks-in-world room))
-                       ;; A Run world settles itself: its Run ends it after
-                       ;; its cleanups (an Evaluator's capture reads it there).
-                       ;; Its Run is stopped and joined first; a Run world
-                       ;; whose Run is still live is held, never closed under it
-                       live-run-worlds (join-run-world-runs! (filterv run-world? (ctx-forks-of room)) remaining)
                        ;; L2/F11: the runtimes of its `:ctx` forks end too;
                        ;; they stay unsettled and reviewable, and the end of
                        ;; this room's world discards them (the layer's
@@ -1515,18 +1510,25 @@
                                                                             (if (= ::room-lifecycle-in-progress (:type (ex-data e)))
                                                                               {:status :stuck}
                                                                               (throw e)))))))
-                                         (remove #(contains? live-run-worlds (:id %)) (ctx-forks-of room)))
+                                         ;; a Run world is its Run's to end (below)
+                                         (remove run-world? (ctx-forks-of room)))
                        ;; Ending an ancestor world would cascade through the
-                       ;; still-live substrate of an unpublished descendant,
-                       ;; or discard a Run world under its live Run.
-                       held (into (into {} (map (fn [[fork-id run-id]] [fork-id {:run run-id}])) live-run-worlds)
-                                  (keep (fn [fork]
-                                          (let [open (get-in @(:meta fork) [fork-transfer-state-key :open])]
-                                            (when (:unpublished-fork open) [(:id fork) open]))))
+                       ;; still-live substrate of an unpublished descendant.
+                       held (into {} (keep (fn [fork]
+                                             (let [open (get-in @(:meta fork) [fork-transfer-state-key :open])]
+                                               (when (:unpublished-fork open) [(:id fork) open]))))
                                   stuck-forks)
                        _ (doseq [lease (preparation/open-leases room)]
                            (when-let [retry! (:retry-cleanup! lease)] (retry!)))
                        _ (cancel-room! room admitted-run-ids)
+                       ;; A Run world settles itself: its Run ends it after
+                       ;; its cleanups (an Evaluator's capture reads it
+                       ;; there). Its Run is stopped and joined (once the room
+                       ;; has stopped what it might wait on) before the end of
+                       ;; this room's world would discard it; a Run world
+                       ;; whose Run is still live keeps the room open
+                       live-run-worlds (join-run-world-runs! (filterv run-world? (ctx-forks-of room)) remaining)
+                       held (into held (map (fn [[fork-id run-id]] [fork-id {:run run-id}])) live-run-worlds)
                        open (cond (seq live-run-worlds) {:run-worlds live-run-worlds}
                                   (seq held) {:unpublished-fork true}
                                   :else (join-room! room admitted-run-ids deadline))
