@@ -281,6 +281,9 @@
 
 (def ^:private selection-path [:dvergr :workspace :selected-system])
 
+;; a closed fork's workspace selection is still read (F11)
+(systems/retain-path! (pop selection-path))
+
 (defn- selection-state [w]
   ;; also of a closed fork, from the state retained at its close (F11)
   (let [state (systems/get-in-world (systems/require-world! w "workspace selection") (pop selection-path))]

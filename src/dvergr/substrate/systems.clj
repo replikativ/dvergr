@@ -43,8 +43,16 @@
 ;; the layer no longer lists it, the world once none is left: `prune!`)
 (defonce ^:private ^Map unregistered (WeakHashMap.))
 
-;; world -> its state as it was when its runtime closed (weakly held)
+;; world -> the portable part of its state as it was when its runtime closed
+;; (`retained-paths` only; weakly held, and dropped at settlement:
+;; `forget-world-state!`). Never the whole state: world state may hold host
+;; objects (a shell session closing over its chat context, which reaches the
+;; world), and a weak-key value that reaches its own key keeps it forever.
 (defonce ^:private ^Map retained-states (Collections/synchronizedMap (WeakHashMap.)))
+
+;; the world-state paths a closed world is still read at (plain data):
+;; registered by the namespaces that read them (`retain-path!`)
+(defonce ^:private retained-paths (atom #{}))
 
 ;; fork world -> java.lang.ref.WeakReference of its parent world, for the
 ;; forks dvergr made
@@ -143,29 +151,59 @@
         [before _] (swap-vals! (record-of w) dissoc sid)]
     (boolean (or layer? (contains? before sid)))))
 
+(defn retain-path!
+  "Declare that world state at `path` (plain data) is read after the world's
+   runtime closed (`get-in-world`), so a close keeps it. Returns nil."
+  [path]
+  (when-not (and (vector? path) (seq path))
+    (throw (ex-info "A retained world-state path is a non-empty vector" {:type ::invalid-path :path path})))
+  (swap! retained-paths conj path)
+  nil)
+
+(defn- project-state
+  "The parts of `state` at the retained paths, nothing else."
+  [state paths]
+  (reduce (fn [acc path]
+            (let [v (get-in state path ::absent)]
+              (if (= ::absent v) acc (assoc-in acc path v))))
+          {} paths))
+
 (defn retain-world-state!
-  "Keep `w`'s state as it is now, so it can still be read once `w` is
-   released (`get-in-world`): a room's close calls this before it releases
-   its world. Host only."
+  "Keep the retained paths of `w`'s state (`retain-path!`) as they are now,
+   so they can still be read once `w` is released (`get-in-world`): a room's
+   close calls this before it releases its world. Only those plain-data
+   parts are kept, never host objects world state may hold. Host only."
   [w]
   (require-world! w "retain-world-state!")
   (when-not (complete? w)
-    (try (.put retained-states w (spindel/world-state w))
+    (try (.put retained-states w (project-state (spindel/world-state w) @retained-paths))
          (catch clojure.lang.ExceptionInfo e
            (when-not (:spindel/released (ex-data e)) (throw e)))))
   nil)
 
+(defn forget-world-state!
+  "Drop what was retained of `w`'s state at its close: its fork settled, and
+   nothing reviews it any more. Returns nil."
+  [w]
+  (when w (.remove retained-states w))
+  nil)
+
+(defn- retained-at [state path]
+  (when (some #(= % (subvec path 0 (min (count path) (count %)))) @retained-paths)
+    (get-in state path)))
+
 (defn get-in-world
-  "`spindel/get-in-world` that also answers for a released world from the state
-   retained at its close (nil when none was)."
+  "`spindel/get-in-world` that also answers for a released world from what
+   was retained at its close (nil when none was, and for a path below no
+   retained path)."
   [w path]
   (require-world! w "get-in-world")
   (if-let [state (when (complete? w) (.get retained-states w))]
-    (get-in state path)
+    (retained-at state path)
     (try (spindel/get-in-world w path)
          (catch clojure.lang.ExceptionInfo e
            (if (:spindel/released (ex-data e))
-             (some-> (.get retained-states w) (get-in path))
+             (some-> (.get retained-states w) (retained-at path))
              (throw e))))))
 
 (defn fork!

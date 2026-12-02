@@ -1989,6 +1989,8 @@
          (tel/log! {:level :warn :id ::untrack-fork-failed :data {:room (:id fork) :error (ex-message t)}})))
   (when (identical? fork (rreg/lookup (:id fork)))
     (rreg/unregister! (:id fork)))
+  ;; settled: nothing reviews its closed state any more
+  (systems/forget-world-state! (:ctx fork))
   (mark-closed! fork)
   (post-event! fork event))
 

@@ -626,6 +626,9 @@
    handlers of its own."
   [:dvergr/effects :handlers])
 
+;; a closed (unsettled) room's handlers are still read (`world-handlers`)
+(systems/retain-path! world-path)
+
 (defn install-world!
   "Compose `specs` onto the handlers of world `w`: every sandbox that runs
    there, an agent's or an MCP connection's, performs under them."
