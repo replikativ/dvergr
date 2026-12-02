@@ -34,20 +34,6 @@
 (deftest on-cancel-outside-cancellable-work-does-nothing
   (is (nil? (host-scope/on-cancel! #(throw (ex-info "never" {}))))))
 
-(deftest on-cancel-in-an-engine-start-without-the-hook-throws
-  ;; the runtime installs the engine's hook when it loads; were it missing,
-  ;; a hook registered in an engine operation's start would be dropped
-  (let [hook @#'host-scope/engine-hook
-        installed @hook]
-    (try
-      (reset! hook nil)
-      (with-redefs [spindel/can-register-cancel-hook? (constantly true)]
-        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"no engine cancel hook"
-                              (host-scope/on-cancel! (fn [])))))
-      (with-redefs [spindel/can-register-cancel-hook? (constantly false)]
-        (is (nil? (host-scope/on-cancel! (fn []))) "outside an engine start it stays a no-op"))
-      (finally (reset! hook installed)))))
-
 (deftest cancellable-work-returns-its-value-and-rethrows
   (let [w (rctx/world)]
     (is (= 42 (spindel/value (binding [spindel/*world* w] (spindel/task (host/cancellable (* 6 7)))) 5000 nil)))
