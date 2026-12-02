@@ -292,6 +292,22 @@
       (is (= "CancellationException" (get-in r [:error :type])) (pr-str r))
       (is (= :released (get-in r [:error :data :cause]))))))
 
+(deftest a-release-queued-ahead-of-the-watcher-still-stops-the-evaluation
+  ;; the world is busy, so its release is queued; the evaluation's watcher
+  ;; registration comes after it. A refused registration is the release.
+  (let [w (rctx/world)
+        i (sandbox/fork-for-session w)
+        busy (promise)
+        _ (future (spindel/host-call! w #(do (deliver busy true) (Thread/sleep 300))))
+        _ (is (true? (deref busy 5000 false)))
+        _ (spindel/release-world! w)
+        t0 (System/nanoTime)
+        r (ev i "(defn g [] 1) (loop [] (g) (recur))" :timeout-ms 20000)
+        ms (quot (- (System/nanoTime) t0) 1000000)]
+    (is (= "CancellationException" (get-in r [:error :type])) (pr-str r))
+    (is (= :released (get-in r [:error :data :cause])))
+    (is (< ms 10000) "stopped by the release, not by its own deadline")))
+
 ;; ---------------------------------------------------------------------------
 ;; The hard slice budget (spec Z#80): an effect-free SCI task loop no longer
 ;; wedges its world

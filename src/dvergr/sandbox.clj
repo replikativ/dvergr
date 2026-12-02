@@ -527,14 +527,22 @@
 (defn- release-watcher!
   "A task of world `w` that waits forever: it joins only when cancelled, by
    the world's release or by `stop-watching!` at the evaluation's end. Its
-   join calls `(on-join)`, which acts only while the evaluation runs. Under
-   `spindel/without-inline-turns` both creations are queued; the watcher still
-   observes a release committed after them."
+   join calls `(on-join)`, which acts only while the evaluation runs.
+
+   Its registration is acknowledged: the watcher and its join callback are
+   made in one host item of `w`, and the caller waits for that item. Under
+   `spindel/without-inline-turns` a creation the caller only queued could be
+   refused at item time by a release queued ahead of it, leaving an unbound
+   handle whose join never comes; here a release that came first refuses the
+   item itself (`::released`), which the caller treats as the release."
   [w on-join]
-  (let [never (binding [spindel/*world* w] (spindel/deferred))
-        t (binding [spindel/*world* w] (spindel/task (spindel/await never)))]
-    (spindel/on-joined t on-join)
-    t))
+  (spindel/host-call!
+   w
+   (fn []
+     (let [never (binding [spindel/*world* w] (spindel/deferred))
+           t (binding [spindel/*world* w] (spindel/task (spindel/await never)))]
+       (spindel/on-joined t on-join)
+       t))))
 
 (declare eval-code*)
 
