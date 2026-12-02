@@ -521,6 +521,63 @@
       (finally
         (d/close-room! room)))))
 
+(defn- holding-executor
+  "An executor that, once `:hold!` is called, keeps what it is handed until
+   `:release!`: the engine's work after a gate (an operation's start) waits."
+  []
+  (let [inner (java.util.concurrent.Executors/newVirtualThreadPerTaskExecutor)
+        held (java.util.concurrent.LinkedBlockingQueue.)
+        holding? (atom false)]
+    {:executor (reify java.util.concurrent.Executor
+                 (execute [_ r] (if @holding? (.add held r) (.execute inner r))))
+     :held held
+     :hold! #(reset! holding? true)
+     :release! #(do (reset! holding? false)
+                    (loop [] (when-let [r (.poll held)] (.execute inner r) (recur))))}))
+
+(deftest a-cancel-before-the-commit-starts-discards-the-world
+  ;; The window between the scoring's end and the commit's start, forced: the
+  ;; world's executor holds the commit's start while the cancel is processed.
+  ;; The claim is the start's first act, so the cancel wins: no claim, no
+  ;; Attempt, and the held world is discarded (not left held, uncertified).
+  (let [{:keys [executor held hold! release!]} (holding-executor)
+        room (d/make-room {:id :evaluation-cancel-before-commit
+                           :ctx (rctx/world {:executor executor}) :store (memory/make)})
+        team (roster/make-agent (roster/make-roster)
+                                {:id :candidate :program {:kind :echo}})
+        env (definition :test/cancel-before-commit {})
+        observed (atom nil)
+        evaluator
+        (evaluation/make-evaluator
+         {:id :test/exact :version 1 :basis "test:v1"
+          :observe (fn [{:keys [default run-id result]}]
+                     (reset! observed {:run/id run-id :run/world (:run/world result)})
+                     default)
+          ;; the scoring's last step: from here the engine's starts are held
+          :verify (fn [_ _] (hold!) {:checks {:verified? true} :reward 1.0})})]
+    (try
+      (binding [spindel/*world* (:ctx room)]
+        (let [attempt (evaluation/evaluate room team :candidate env evaluator)]
+          (is (wait-until #(pos? (.size ^java.util.concurrent.BlockingQueue held)) 10000)
+              "the commit's start is held")
+          (spindel/cancel-task! attempt)
+          (release!)
+          (is (true? (spindel/await-joined attempt 10000 false)))
+          (is (wait-until
+               #(let [{:run/keys [id world]} @observed
+                      durable (when id (run/run room id))]
+                  (and (= :discarded (:run/settlement-status durable))
+                       (= :evaluation-cancelled (:run/settlement-reason durable))
+                       (nil? (registry/lookup world))))
+               10000)
+              (pr-str (select-keys (run/run room (:run/id @observed))
+                                   [:run/settlement-status :run/settlement-reason])))
+          (is (nil? (store/-load-attempt (:store room) (:id room) (:run/id @observed)))
+              "a cancel before the commit's start leaves no durable Attempt")))
+      (finally
+        (release!)
+        (d/close-room! room)))))
+
 (deftest a-cancel-after-the-claim-waits-for-the-certification
   ;; Once the task body has claimed the certification, persisting the
   ;; Attempt and settling the world is not interrupted: a cancel waits for

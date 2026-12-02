@@ -727,9 +727,9 @@
                         error))))))
 
 (defn- commit!
-  "Host work of the evaluation's task, uninterrupted, once the task body has
-   claimed the certification: persist the Attempt and settle the deferred
-   world. The Attempt is persisted inside the fork's affine settlement lock
+  "Host work of the evaluation's task, uninterrupted, started by the claim
+   (its start is the certification's commit point): persist the Attempt and
+   settle the deferred world. The Attempt is persisted inside the fork's affine settlement lock
    (`settle-certified!`): the world cannot become reviewable or disappear
    before its trusted certification is durable. A cancel that arrives now
    waits for this to finish: the claim was the certification's commit
@@ -863,10 +863,12 @@
    Cancelling the task cancels the Run (it owns it) or the scoring in
    progress: no Attempt is persisted, and the Run's world, when it was held
    uncertified, is discarded once the task has joined. Certification commits
-   at one point, the claim in the task body after scoring, which the engine
-   orders with the task's cancel: a cancel after it waits until the Attempt is
-   persisted and the world settled (the task then joins cancelled; the
-   Attempt stands, and a resumed experiment keeps its cell).
+   at one point, the claim that starts the commit after scoring, which the
+   engine orders with the task's cancel: a cancel after it waits until the
+   Attempt is persisted and the world settled. So a cancelled task can still
+   leave a committed Attempt: callers (experiment runners, RL loops) learn
+   what was certified from the store, not from the task's outcome; a resumed
+   experiment keeps such a cell.
 
    Options may provide `:from` and structural `:parent-run`. `:world-parent`
    (default `room`) is the Room the attempt's world forks: a world inside
@@ -1019,12 +1021,15 @@
                                     ;; is decided by the engine, not by this hook
                                     (host-scope/on-cancel! #(swap! state (fn [s] (cond-> s (= :scoring (:phase s)) (assoc :phase :cancelled)))))
                                     (score! ctx))]
-                        ;; The claim, in the task body: the engine orders it with
-                        ;; the task's cancel. A cancel before it means the body
-                        ;; never gets here (nothing is persisted; the world is
-                        ;; discarded once the task joined, settle-abandoned!); a
-                        ;; cancel after it waits for the commit.
-                        (swap! state assoc :phase :certifying)
-                        (host/uninterrupted (commit! ctx scored)))))))]
+                        ;; The claim is the first act of the commit's start:
+                        ;; the engine arbitrates that start against the task's
+                        ;; cancel (an operation either starts or never does). A
+                        ;; cancel first: no claim, nothing persisted, and the
+                        ;; world is discarded once the task joined
+                        ;; (settle-abandoned!). The start first: the commit
+                        ;; runs, uninterrupted, and the cancel waits for it.
+                        (host/uninterrupted
+                         (swap! state assoc :phase :certifying)
+                         (commit! ctx scored)))))))]
        (host/after-join! task #(settle-abandoned! w state))
        task))))
