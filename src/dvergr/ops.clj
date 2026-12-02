@@ -1249,9 +1249,10 @@
    {:doc (str "A room's certified Attempts as trajectories, training and analysis data: the task, "
               "the candidate and model, every model turn with its tool calls and results, the "
               "effects on the Attempt's world (receipts: kind, resource, decision, idempotency, "
-              "digest) and the verdict (reward, checks, verifier trust, spend with tokens per "
-              "model, the judge's spend), with the inputs id and the workflow bundle. Each "
-              "trajectory names its `schema` (1). Inline (at most "
+              "digest) and the verdict (reward, checks, the verifier's measurements, failure, "
+              "timeout, verifier trust, spend with tokens per model, the judge's spend), timing "
+              "and settlement, and the cell (experiment, repetition, inputs id, bundle, seed). "
+              "Each trajectory names its `schema` (1, doc/evaluation-model.md). Inline (at most "
               "`limit`, default 20), or with `file` written as JSON lines under the state root's "
               "exports/ directory. `min-reward` keeps only Attempts scoring at least that.")
     ;; A write: with `file` it creates or overwrites a file, so it must not be a

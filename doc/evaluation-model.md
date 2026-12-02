@@ -419,15 +419,44 @@ types is a new schema (`dvergr.agent.trajectory/schema`, pinned by
 | `candidate` | string | the AgentDef id |
 | `model` | string | the model the candidate ran |
 | `inputs-id` | uuid string or null | what the Run presented to the candidate (`program/run-inputs`: system prompt, tools, resolved model); null for a deterministic program |
+| `experiment` | uuid string or null | the ExperimentDef's content id, for an experiment's cell |
+| `repetition` | integer or null | the cell's repetition. `experiment`, `candidate`, `environment.content-id` and `repetition` are the cell a resume keys on: one cell may have several Attempts (a cancelled evaluation can still commit, a stale cell re-runs); the newest is the cell's |
+| `parent-run` | uuid string or null | the Run the Attempt's Run ran under (a benchmark job's, a hiring Run's) |
+| `seed` | integer or null | the seed of the faults the environment injects (`:world :effects :faults`), when it injects any |
 | `status` | string | `completed`, `failed` or `cancelled` |
 | `reward` | number | the verifier's reward |
 | `checks` | object | check name → boolean |
+| `verification` | object or null | what the verifier measured beside its checks (its `:metrics`, e.g. cells compared and mismatched), as it reported it; when longer than 16384 characters as EDN, `{truncated: true, chars: n}` |
+| `failure` | object or null | why it did not complete: `kind` (`model`: the candidate's own failure, a verdict; any other kind is a fault of the path to the model, re-run, `experiment/verdict?`) and `cause` (string) |
+| `timed-out?` | boolean | its Run was stopped at the environment's deadline |
 | `verifier-trust` | string | `trusted`, `room` or `ad-hoc` |
+| `started-at` | integer | when the evaluation started, ms since the epoch |
+| `elapsed-ms` | integer | the evaluation's duration |
+| `settlement` | string or null | what became of its world (`discarded`, `review`, `merged`, …), from its Run |
 | `spend-microdollars` | integer | the candidate's bill (also `spend.microdollars`) |
-| `spend` | object | `microdollars`, `tokens` (`input`, `output`, `cache-read`, `cache-write`, `reasoning`, as reported), `by-model` (model id → `microdollars`, `tokens`), `priced?`, and `notional-microdollars` for a subscription model (the same tokens at list price) |
-| `judge-spend` | spend object or null | what judging the Attempt cost (a workflow's judge, tau2's NL assertions): the experiment's cost, not the candidate's |
-| `messages` | array | the candidate's model turns: `role`, `content`, and `tool-uses`, `tool-use-id`, `turn` when present |
-| `effects` | array | the receipts of the effects on its world: `effect`, `resource`, `decision`, `by`, `idempotency`, `digest`, `ms`, `error` (no bodies) |
+| `spend` | spend | what the candidate cost (below) |
+| `judge-spend` | spend or null | what judging the Attempt cost (a workflow's judge, tau2's NL assertions): the experiment's cost, not the candidate's |
+| `messages` | array of messages | the candidate's model turns (below) |
+| `effects` | array of effects | the receipts of the effects on its world (below) |
+
+A **spend** is `microdollars` (integer, what was paid), `tokens` (`input`
+including cached input, `output`, `cache-read`, `cache-write`, `reasoning`:
+each an integer, or null when the provider did not report it), `priced?`
+(boolean: false when a model had no price), `notional-microdollars`
+(integer: the same tokens at list price for a subscription model, else the
+cost) and `by-model` (model id → the same keys but `by-model`).
+
+A **message** is `role` (string), `content` (string), `turn` (integer or
+null), `tool-uses` (array of `{id, name, input}`, the calls as the model made
+them; empty when none), `tool-use-id` (string or null: the call a tool result
+answers), `output-tokens` (integer or null: a model turn's output tokens) and
+`created-at` (integer, ms since the epoch, or null). The chat keeps no
+per-turn cost, latency, input tokens or model; schema 1 has none of them (the
+Attempt's `model` and `spend` cover the whole Run).
+
+An **effect** is `effect` (string, e.g. `fs/write`), `resource` (object),
+`decision`, `by`, `idempotency` (strings), `digest` (string or null), `ms`
+(integer or null) and `error` (string or null); no bodies.
 
 `messages` is the Run's persisted chat: an `:llm` candidate's turns. A
 protocol-hosted Run (a benchmark provider's protocol) keeps its conversation

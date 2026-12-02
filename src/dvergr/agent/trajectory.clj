@@ -14,20 +14,12 @@
             [jsonista.core :as j]
             [dvergr.agent.episode :as episode]
             [dvergr.agent.grounds :as grounds]
+            [dvergr.agent.run :as run]
+            [dvergr.agent.spend :as agent-spend]
+            [dvergr.chat.tool-schema :as tool-schema]
             [dvergr.room.run-traces :as run-traces]
             [dvergr.agent.program :as program]
             [dvergr.chat.context :as chat-context]))
-
-(defn- message [m]
-  (cond-> {:role (some-> (:message/role m) name)
-           :content (:message/content m)}
-    (:message/tool-uses m) (assoc :tool-uses (:message/tool-uses m))
-    (:message/tool-use-id m) (assoc :tool-use-id (:message/tool-use-id m))
-    (:message/turn-number m) (assoc :turn (:message/turn-number m))))
-
-(defn- receipt [r]
-  (-> (select-keys r [:effect :resource :decision :by :idempotency :digest :ms :error])
-      (update :effect #(some-> % str (subs 1)))))
 
 (def schema
   "The version of a trajectory's shape. A trajectory names it (`:schema`); a
@@ -35,13 +27,87 @@
    \"Trajectory export\")."
   1)
 
+(defn- text
+  "A keyword as the export spells it (`:fs/write` → \"fs/write\"); a string
+   as it is; anything else by `str`; nil stays nil."
+  [x]
+  (cond (nil? x) nil
+        (keyword? x) (subs (str x) 1)
+        (string? x) x
+        :else (str x)))
+
+(defn- millis [x]
+  (cond (instance? java.util.Date x) (.getTime ^java.util.Date x)
+        (integer? x) (long x)
+        :else nil))
+
+(defn- tool-use
+  "A stored tool call as the model made it: its id, the tool's name and the
+   arguments (`tool-schema/input-entity->args`)."
+  [tu]
+  {:id (:tool-use/id tu)
+   :name (:tool-use/name tu)
+   :input (tool-schema/input-entity->args (:tool-use/input tu))})
+
+(defn- message
+  "One turn of the Run's persisted chat. Per turn the chat keeps the output
+   tokens of a model turn and when it was written; it keeps no per-turn cost,
+   latency, input tokens or model (the Attempt's `model` and `spend` are the
+   whole Run's)."
+  [m]
+  {:role (text (:message/role m))
+   :content (:message/content m)
+   :turn (:message/turn-number m)
+   :tool-uses (mapv tool-use (:message/tool-uses m))
+   :tool-use-id (:message/tool-use-id m)
+   :output-tokens (:message/tokens m)
+   :created-at (millis (:message/created-at m))})
+
+(defn- receipt [r]
+  {:effect (text (:effect r))
+   :resource (:resource r)
+   :decision (text (:decision r))
+   :by (text (:by r))
+   :idempotency (text (:idempotency r))
+   :digest (some-> (:digest r) text)
+   :ms (:ms r)
+   :error (some-> (:error r) text)})
+
+(def ^:private token-keys
+  "A spend's token dimensions; one not reported is null, not 0."
+  [:input :output :cache-read :cache-write :reasoning])
+
+(defn- spend-part
+  "A spend or one model's part of it: microdollars, tokens, `priced?`, and
+   `notional-microdollars` (what the tokens are worth at list price; the
+   cost when no list price applies)."
+  [s]
+  {:microdollars (:microdollars s 0)
+   :tokens (into {} (map (fn [k] [k (get-in s [:tokens k])])) token-keys)
+   :priced? (boolean (:priced? s))
+   :notional-microdollars (agent-spend/notional-microdollars s)})
+
 (defn- spend
-  "A spend (`dvergr.agent.spend`) as plain data, or nil: its model ids as
-   strings."
+  "A spend (`dvergr.agent.spend`) as plain data, or nil: its parts per model
+   by model id."
   [s]
   (when s
-    (cond-> (select-keys s [:microdollars :tokens :priced? :notional-microdollars])
-      (contains? s :by-model) (assoc :by-model (update-keys (:by-model s) str)))))
+    (assoc (spend-part s)
+           :by-model (into {} (map (fn [[model part]] [(text model) (spend-part part)]))
+                           (:by-model s)))))
+
+(def ^:private max-verification-chars
+  "The most of a verifier's measurements a trajectory carries, as EDN."
+  16384)
+
+(defn- verification
+  "What the verifier measured beside its checks (its `:metrics`), as it is
+   when at most `max-verification-chars` as EDN, else `{:truncated true
+   :chars n}`."
+  [v]
+  (when (some? v)
+    (let [n (count (pr-str v))]
+      (if (<= n max-verification-chars) v {:truncated true :chars n}))))
 
 (defn trajectory
   "The trajectory of certified `attempt` of `room` (its control room), schema
@@ -51,6 +117,7 @@
         env (:attempt/environment receipt*)
         metrics (:attempt/metrics receipt*)
         run-id (:attempt/run-id attempt)
+        durable (when run-id (run/run room run-id))
         messages (when run-id
                    (chat-context/load-messages (run-traces/connection room) (program/run-chat-id run-id)))]
     {:schema schema
@@ -66,10 +133,28 @@
      ;; what the Run presented to the candidate (`program/run-inputs`); nil for
      ;; a deterministic program
      :inputs-id (some-> (:inputs-id metrics) str)
+     ;; its cell in an experiment (what a resume keys on, with the candidate
+     ;; and the environment's content id), and the Run it ran under (a
+     ;; benchmark job's)
+     :experiment (some-> (:experiment-content-id metrics) str)
+     :repetition (:experiment-repetition metrics)
+     :parent-run (some-> (:run/parent durable) str)
+     ;; the seed of the environment's injected faults, when it injects any
+     :seed (get-in attempt [:attempt/environment :environment/world :effects :faults :seed])
      :status (some-> (:attempt/status receipt*) name)
      :reward (:attempt/reward receipt*)
      :checks (:attempt/checks receipt*)
+     :verification (verification (:verification metrics))
+     ;; why it did not complete: :model (the candidate's; a verdict) or a
+     ;; fault of the path to the model (re-run), `experiment/verdict?`
+     :failure (when-let [{:keys [kind cause]} (:failure metrics)]
+                {:kind (text kind) :cause (text cause)})
+     :timed-out? (boolean (:timed-out? metrics))
      :verifier-trust (some-> (:verifier-trust metrics) name)
+     :started-at (millis (:attempt/started-at receipt*))
+     :elapsed-ms (:attempt/elapsed-ms receipt*)
+     ;; what became of its world: discarded, review, merged, ...
+     :settlement (text (:run/settlement-status durable))
      :spend-microdollars (get-in metrics [:spend :microdollars])
      :spend (spend (:spend metrics))
      ;; judging the Attempt: the experiment's cost, not the candidate's
