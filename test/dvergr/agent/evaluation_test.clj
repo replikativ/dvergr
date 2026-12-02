@@ -442,6 +442,7 @@
         env (definition :test/cancel-scoring {})
         entered (promise)
         release (promise)
+        interrupted (promise)
         observed (atom nil)
         evaluator
         (evaluation/make-evaluator
@@ -450,7 +451,9 @@
                      (reset! observed {:run/id run-id
                                        :run/world (:run/world result)})
                      (deliver entered true)
-                     @release
+                     ;; the cancelled scoring is interrupted here (K1)
+                     (try @release
+                          (catch InterruptedException e (deliver interrupted true) (throw e)))
                      default)
           :verify (fn [_ _] {:checks {:verified? true} :reward 1.0})})]
     (try
@@ -458,6 +461,9 @@
         (let [attempt (evaluation/evaluate room team :candidate env evaluator)]
           (is (= true (deref entered 5000 ::timeout)))
           (spindel/cancel-task! attempt)
+          ;; a cancel reaches host work through its hooks, which run on the
+          ;; executor after the cancel: wait for it to arrive, not a race
+          (is (= true (deref interrupted 5000 ::timeout)))
           (deliver release true)
           (is (wait-until
                #(let [{:run/keys [id world]} @observed
