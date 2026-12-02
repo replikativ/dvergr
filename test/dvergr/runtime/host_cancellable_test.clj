@@ -42,3 +42,39 @@
                                          5000 nil)))
     (spindel/release-world! w)
     (is (true? (spindel/await-complete w 5000 false)))))
+
+(deftest a-failing-cancel-hook-keeps-neither-the-later-hooks-nor-the-interrupt
+  ;; the first destructor throws; the second closes what unblocks the work,
+  ;; and the interrupt still reaches the work's thread
+  (let [w (rctx/world)
+        closed (promise) started (promise) seen (atom nil)
+        t (binding [spindel/*world* w]
+            (spindel/task
+             (host/cancellable
+              (host-scope/on-cancel! #(throw (ex-info "first destructor failed" {})))
+              (host-scope/on-cancel! #(deliver closed true))
+              (deliver started true)
+              ;; the close and the interrupt race: the interrupt may end the
+              ;; wait itself
+              (reset! seen (try (let [v (deref closed 10000 :not-closed)]
+                                  (if (Thread/interrupted) :interrupted v))
+                                (catch InterruptedException _ :interrupted))))))]
+    (is (true? (deref started 5000 false)))
+    (binding [spindel/*world* w] (spindel/cancel-task! t))
+    (is (true? (spindel/await-joined t 5000 false)) "joined at once, not after the work's own bound")
+    (is (realized? closed) "the second hook ran")
+    (is (= :interrupted @seen) "the interrupt reached the work")
+    (spindel/release-world! w)
+    (is (true? (spindel/await-complete w 5000 false)))))
+
+(deftest cancel-runs-every-hook-and-reports-the-failures
+  (let [scope (host-scope/cancel-scope)
+        ran (atom [])]
+    (host-scope/call-in-scope
+     scope
+     (fn []
+       (host-scope/on-cancel! #(do (swap! ran conj 1) (throw (ex-info "one" {}))))
+       (host-scope/on-cancel! #(swap! ran conj 2))
+       (host-scope/on-cancel! #(do (swap! ran conj 3) (throw (ex-info "three" {}))))))
+    (is (= ["one" "three"] (mapv ex-message (host-scope/cancel! scope))))
+    (is (= [1 2 3] @ran))))

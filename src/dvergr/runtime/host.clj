@@ -35,17 +35,20 @@
 (defn cancellable*
   "The op of `cancellable`: runs `f` on the world's executor as an `await-op`
    start and settles with its value. On cancel the hooks registered with
-   `host-scope/on-cancel!` run, then the op's thread is interrupted (only
-   while `f` runs): what a hook records is visible to the code the interrupt
-   unwinds. The op settles, and the task joins, once `f` has returned (K3)."
+   `host-scope/on-cancel!` run, each whatever the others did (a failing one
+   is logged), then the op's thread is interrupted (only while `f` runs),
+   also when a hook failed: what a hook records is visible to the code the
+   interrupt unwinds. The op settles, and the task joins, once `f` has
+   returned (K3)."
   [f]
   (fn [resolve reject]
     (let [t (Thread/currentThread)
           live (volatile! true)
           {:keys [gate] :as scope} (host-scope/cancel-scope)]
       (spindel/on-cancel! (fn []
-                            (host-scope/cancel! scope)
-                            (locking gate (when @live (.interrupt t)))))
+                            (try (host-scope/cancel! scope)
+                                 (finally
+                                   (locking gate (when @live (.interrupt t)))))))
       (try (resolve (host-scope/call-in-scope scope f))
            (catch Throwable e (reject e))
            (finally
