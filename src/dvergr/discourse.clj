@@ -1455,6 +1455,15 @@
    and when still stuck it is reported under `:open :forks` and keeps the
    room open. Nothing the room ran outlives the close.
 
+   A Run's world (a `:ctx` fork made by `dvergr.agent.world/open!`) is its
+   Run's to end: the Run settles it after its cleanups, which may read it (an
+   Evaluator's capture). So the close does not close it first: once the room
+   has stopped its own work it stops the Runs whose worlds fork the room and
+   joins them, and only then closes the Run worlds they left open (a refused
+   merge reopens one for review) and ends the room's world. A Run still live
+   at the deadline keeps its world open and the room stuck (`:open
+   :run-worlds {fork-id run-id}`), and a later close resumes.
+
    Closing a `:ctx` fork room ends its runtime only (F11): its world is
    released and joined, its settlement stays open and it stays registered
    (D3), reviewable and addressable by merge and discard, which unregister
@@ -1528,6 +1537,16 @@
                        ;; this room's world would discard it; a Run world
                        ;; whose Run is still live keeps the room open
                        live-run-worlds (join-run-world-runs! (filterv run-world? (ctx-forks-of room)) remaining)
+                       ;; a Run world its ended Run left open (a refused
+                       ;; merge reopens it for review) closes like any fork
+                       stuck-forks (into stuck-forks
+                                         (filter #(= :stuck (:status (try (close-room! % {:deadline-ms (remaining)})
+                                                                          (catch clojure.lang.ExceptionInfo e
+                                                                            (if (= ::room-lifecycle-in-progress (:type (ex-data e)))
+                                                                              {:status :stuck}
+                                                                              (throw e)))))))
+                                         (remove #(contains? live-run-worlds (:id %))
+                                                 (filterv run-world? (ctx-forks-of room))))
                        held (into held (map (fn [[fork-id run-id]] [fork-id {:run run-id}])) live-run-worlds)
                        open (cond (seq live-run-worlds) {:run-worlds live-run-worlds}
                                   (seq held) {:unpublished-fork true}
@@ -1895,12 +1914,28 @@
    start discarding them. Returns `{:abandoned [id …] :not-abandoned [id …]
    :stuck {id open}}`; `:not-abandoned` names forks whose record was not
    open, transferred or incomplete when the stop came, or that a
-   settlement took before the layer could abandon them."
+   settlement took before the layer could abandon them.
+
+   A Run's world is its Run's to end (`close-room!`): the Runs of the Run
+   worlds are stopped and joined first (one deadline), so each settles its
+   world after its cleanups. A fork tree holding a Run world whose Run is
+   still live is left untouched and reported under `:stuck` (`{:run
+   run-id}`)."
   ([] (stop-forks! {}))
   ([{:keys [deadline-ms] :or {deadline-ms default-close-deadline-ms}}]
-   (let [forks (filterv unsettled-fork? (rreg/list-rooms))
-         by-id (into {} (map (juxt :id identity)) forks)
+   (let [deadline (+ (System/nanoTime) (* 1000000 (long deadline-ms)))
+         ;; A Run world is its Run's to end (close-room!): its Run is stopped
+         ;; and joined first, so it settles its world after its cleanups
+         ;; (an Evaluator's capture), before the world's record is abandoned
+         ;; or its runtime closed. A tree holding a Run world whose Run is
+         ;; still live is left as it is (stuck), for a later stop.
+         live (join-run-world-runs! (filterv #(and (run-world? %) (not (room-closed? %))) (rreg/list-rooms))
+                                    #(max 0 (quot (- deadline (System/nanoTime)) 1000000)))
+         unsettled (filterv unsettled-fork? (rreg/list-rooms))
+         by-id (into {} (map (juxt :id identity)) unsettled)
          root-of (fn root-of [f] (if-let [p (get by-id (:parent-id f))] (root-of p) f))
+         held-roots (into #{} (keep #(some-> (get by-id %) root-of :id)) (keys live))
+         forks (filterv #(not (contains? held-roots (:id (root-of %)))) unsettled)
          abandoned (into {}
                          (keep (fn [f]
                                  (when (identical? f (root-of f))
@@ -1933,7 +1968,8 @@
               (when (get abandoned (:id (root-of fork)))
                 (rreg/unregister! (:id fork)))
               acc))))
-      {:abandoned [] :not-abandoned [] :stuck {}}
+      {:abandoned [] :not-abandoned []
+       :stuck (into {} (map (fn [[fork-id run-id]] [fork-id {:run run-id}])) live)}
           ;; children before their parents
       (sort-by #(- (count (str (:slug %)))) forks)))))
 

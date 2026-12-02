@@ -113,3 +113,16 @@
     (with-redefs [d/discard-deferred (constantly nil) d/settlement (constantly nil)]
       (is (= {:status :recovery-required :reason :discard-unacknowledged}
              (world/settle! w :failed))))))
+
+(deftest a-room-close-closes-a-run-world-no-live-run-holds
+  ;; A Run world is its Run's to end; one its Run left open (it ended; a
+  ;; refused merge reopens a world for review) closes with its parent like
+  ;; any `:ctx` fork.
+  (let [parent (d/make-room {:id (keyword (str "run-world-close-" (random-uuid)))
+                             :ctx (rctx/world) :store (memory/make)})
+        w (world/open! parent (random-uuid) :review)]
+    (try
+      (is (not (d/room-closed? (:work w))))
+      (is (nil? (d/close-room! parent)))
+      (is (d/room-closed? (:work w)))
+      (finally (d/close-room! parent)))))

@@ -3,6 +3,10 @@
             [dvergr.agent.environment :as environment]
             [dvergr.agent.evaluation :as evaluation]
             [dvergr.agent.program :as program]
+            [dvergr.agent.room-context :as room-context]
+            [dvergr.orchestration.daemon :as daemon]
+            [dvergr.resource.lifecycle :as lifecycle]
+            [dvergr.system.rooms :as srooms]
             [dvergr.agent.roster :as roster]
             [dvergr.agent.run :as run]
             [dvergr.discourse :as d]
@@ -144,7 +148,7 @@
   ;; it ends the Run's world: the Run settles that world itself, after its
   ;; cleanups, so the capture reads it unreleased; or the evaluation ends
   ;; without an Attempt. Never an Attempt certified on a released world.
-  (doseq [how [:close :shutdown]]
+  (doseq [how [:close :shutdown :daemon-stop]]
     (testing (name how)
       (let [room (d/make-room {:id (keyword (str "capture-close-" (name how)))
                                :ctx (rctx/world) :store (memory/make)})
@@ -176,7 +180,14 @@
                 (is (= true (deref started 5000 ::timeout)))
                 (case how
                   :close (is (nil? (d/close-room! room)))
-                  :shutdown (is (not (contains? (:stuck (d/close-registered-rooms!)) (:id room)))))
+                  :shutdown (is (not (contains? (:stuck (d/close-registered-rooms!)) (:id room))))
+                  ;; a daemon's stop: the forks first (stop-forks!), then the
+                  ;; rooms; what it releases of the process's stores is not
+                  ;; this test's
+                  :daemon-stop (with-redefs [room-context/clear-all! (constantly nil)
+                                             lifecycle/drain! (constantly nil)
+                                             srooms/release-room-stores! (constantly nil)]
+                                 (is (nil? (daemon/release-rooms! {})))))
                 (is (not= ::timeout (deref done 15000 ::timeout)) "the evaluation ended")
                 (is (seq @seen) "the Run's cleanups ran")
                 (is (every? false? @seen) "the capture read the world before its release")
