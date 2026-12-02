@@ -33,6 +33,19 @@
   [room attempt]
   (effect-log room (get-in attempt [:attempt/receipt :attempt/metrics :effects :log])))
 
+(defn attempt-effects
+  "The effect receipts of certified `attempt` of `room` as evidence:
+   `{:receipts [...]}`, or `{:unavailable true}` when its world had effects
+   whose receipts cannot be read (its log is gone, or was never stored: an
+   Attempt certified before the log was written with it, or by a store that
+   keeps no artifacts). A consumer must not read that as no effects."
+  [room attempt]
+  (let [{:keys [log count]} (get-in attempt [:attempt/receipt :attempt/metrics :effects])
+        receipts (effect-log room log)]
+    (if (and (nil? receipts) (pos? (or count 0)))
+      {:unavailable true}
+      {:receipts (vec receipts)})))
+
 (defn- component-bytes
   "The bytes a query component stands for: `%XY` is one byte, `+` a space, any
    other character its UTF-8 bytes. Not decoded as text, so bytes that are not

@@ -539,23 +539,21 @@
 
 (defn- effect-log
   "What an Attempt's world did, for its metrics: how many effects, the
-   denials by who decided them, how many may not be redone (`:once`), and the
-   receipts themselves as a content-addressed artifact of the control room
-   (`:log`), when it has a store."
+   denials by who decided them, how many may not be redone (`:once`), and,
+   when the control room's store keeps artifacts, the content address of the
+   receipts (`:log`). Writes nothing: the receipts are an artifact the
+   Attempt's persistence writes and references under the commit claim
+   (`attempt/persist!`), returned as `:artifact`."
   [room receipts]
   (let [receipts (vec receipts)
-        store (or (some-> room :store :artifacts)
-                  (some-> room :store :conn artifact/datahike-store))
-        log (when store
-              (try (artifact/publish-value! store {:dvergr/effect-log receipts} identity)
-                   (catch Throwable e
-                     (tel/log! {:level :warn :id ::effect-log-not-stored :data {:error (ex-message e)}}
-                               "An Attempt's effect log could not be stored")
-                     nil)))]
-    (cond-> {:count (count receipts)
-             :denials (effects/denials receipts)
-             :once (count (filter #(= :once (:idempotency %)) receipts))}
-      log (assoc :log (str log)))))
+        store? (some? (or (some-> room :store :artifacts)
+                          (some-> room :store :conn)))
+        prepared (when store? (artifact/prepare-value {:dvergr/effect-log receipts}))]
+    {:metrics (cond-> {:count (count receipts)
+                       :denials (effects/denials receipts)
+                       :once (count (filter #(= :once (:idempotency %)) receipts))}
+                prepared (assoc :log (str (:ref prepared))))
+     :artifact prepared}))
 
 (defn- observation-payer
   "Who pays for the model calls an Attempt's observation makes (a judge): the
@@ -607,6 +605,7 @@
         ;; what judging the Attempt cost (the observation's model calls), kept
         ;; apart: it is the experiment's cost, not the candidate's
         judge-spend (some-> (seq @(:calls judging)) spend/of-calls)
+        log (when (seq effect-receipts) (effect-log room effect-receipts))
         elapsed-ms (long (/ (- (System/nanoTime) started-nanos) 1000000))
         receipt
         (environment/make-attempt-receipt
@@ -627,8 +626,7 @@
                              ;; what the verifier measured beside its checks
                              ;; (which cells mismatched, how many compared)
                              (seq verification) (assoc :verification verification)
-                             (seq effect-receipts)
-                             (assoc :effects (effect-log room effect-receipts))
+                             log (assoc :effects (:metrics log))
                              ;; An environment may count a timeout against the
                              ;; candidate (a verdict: it did not finish in time)
                              ;; rather than as a fault to re-run.
@@ -645,36 +643,37 @@
            (contains? evidence :trace) (assoc :trace (:trace evidence))
            (contains? evidence :resources) (assoc :resources
                                                   (:resources evidence))))]
-    {:evidence evidence :receipt receipt}))
+    {:evidence evidence :receipt receipt
+     :artifacts (if-let [a (:artifact log)] [a] [])}))
 
-(defn- settle-abandoned!
-  "Host, once an evaluation's task has joined without certifying its Run's
-   world: cancel the Run when the evaluation never received its result (a
-   late admission, or one cancelled with the evaluation), then discard the
-   Run's world if it is still held, uncertified, behind the deferred gate.
-   A certified world (or one whose settlement needs recovery) is left alone."
-  [w state]
-  (let [{:keys [phase handle result]} @state]
-    (when (and handle (#{:admitting :running :scoring :cancelled} phase))
-      (let [id (program/run-id handle)]
-        (when-not result
-          (run/cancel-room-run! (:run/room handle) id))
-        (let [result (or result
-                         (try (binding [spindel/*world* w] @handle)
-                              (catch Throwable _ nil)))]
-          (when-let [fork (some-> result (uncertified-world id))]
-            (try (discard-uncertified! fork :evaluation-cancelled)
-                 (catch Throwable t
-                   (tel/log! {:level :warn :id ::uncertified-world-not-discarded
-                              :data {:run/id id :error (ex-message t)}}
-                             "An abandoned evaluation's world could not be discarded")))))))))
+(defn- execution-fault
+  "Why the ended Run (`result`, its durable row `durable`) cannot be scored,
+   or nil when its finish acknowledged a scoreable execution
+   (doc/evaluation-model.md, \"What is certified\"): the candidate's program
+   was entered (`:candidate-not-entered`: setup, allocation, a deadline or a
+   cancel before it), every registered cleanup succeeded (`:cleanup-failed`:
+   the evidence may be partial), a completion returned by the deadline
+   (`:overdue-completion`) and a deadline stop found the candidate still
+   running (`:late-publication`: it had returned in time; what missed the
+   deadline was the Run's own output). Capture and the effect log's write
+   are checked where they happen (`score!`, `commit!`)."
+  [result durable execution]
+  (let [{:keys [phase cleanup candidate-returned? overdue-ms]} execution
+        status (:run/status result)
+        deadline? (= :deadline (:run/reason durable))]
+    (cond
+      (not= :candidate phase) :candidate-not-entered
+      (not= :ok cleanup) :cleanup-failed
+      (and (= :completed status) overdue-ms) :overdue-completion
+      (and deadline? candidate-returned? (not overdue-ms)) :late-publication)))
 
-(defn- once-cleanup
-  "Discard `fork` (uncertified) once, whatever asks first; the cleanup's
-   result after."
-  [fork]
+(defn- discard-once
+  "A discard of the uncertified world, run once whatever asks first (the
+   scorer's failure, the custody's abandonment): `(f fork reason)`, the
+   cleanup's result after."
+  []
   (let [cleanup-result (atom ::pending)]
-    (fn [reason]
+    (fn [fork reason]
       (locking cleanup-result
         (if (= ::pending @cleanup-result)
           (let [cleanup (discard-uncertified! fork reason)]
@@ -682,26 +681,86 @@
             cleanup)
           @cleanup-result)))))
 
+(defn- abandon!
+  "Claim the Run's world for abandonment unless the certification's commit
+   claimed it first (`:certifying`, `:certified`): true when this claim won."
+  [state]
+  (let [[old _] (swap-vals! state #(if (#{:certifying :certified} (:phase %)) % (assoc % :phase :abandoned)))]
+    (not (#{:certifying :certified} (:phase old)))))
+
+(defn- settle-abandoned!
+  "The custody's cancel hook, on the host, once the evaluation's body ended
+   without certifying (or was cancelled): its join waits for this. Cancel the
+   Run when the evaluation never received its result (a late admission, or
+   one cancelled with the evaluation), wait for the Run's end through the
+   host's witness (`program/await-ended`, whatever became of the hiring
+   world), then discard the Run's world if it is still held, uncertified,
+   behind the deferred gate. A world the commit claimed is left to it."
+  [state handle discard!]
+  (when (and handle (abandon! state))
+    (let [id (program/run-id handle)
+          seen (:result @state)]
+      (when-not seen
+        (run/cancel-room-run! (:run/room handle) id))
+      (let [result (or seen (program/await-ended handle))]
+        (when-let [fork (some-> result (uncertified-world id))]
+          (try (discard! fork :evaluation-cancelled)
+               (catch Throwable t
+                 (tel/log! {:level :warn :id ::uncertified-world-not-discarded
+                            :data {:run/id id :error (ex-message t)}}
+                           "An abandoned evaluation's world could not be discarded"))))))))
+
+(defn- custody-op
+  "The await-op that holds an evaluation's Run, a child of its task that is
+   never awaited: its start admits the Run (`admit!`, host work, not
+   interrupted) and delivers the outcome to `admitted` (the handle, or
+   `{::admission-error e}`); it settles only when it is cancelled, which
+   happens when the evaluation's body ends however it ends (an unawaited
+   child is cancelled at its parent's completion) or is cancelled. Its cancel
+   hook, which the op's join and so the evaluation's join wait for, runs
+   `settle-abandoned!`: late-admission cancellation, the Run's end and the
+   uncertified world's discard all happen before the evaluation has joined."
+  [admit! admitted state discard!]
+  (fn [resolve _reject]
+    (let [admission (promise)]
+      (spindel/on-cancel! (fn []
+                            (try (settle-abandoned! state @admission discard!)
+                                 (finally (resolve nil)))))
+      (let [outcome (try (admit!) (catch Throwable t {::admission-error t}))
+            handle (when-not (::admission-error outcome) outcome)]
+        (deliver admission handle)
+        ;; the start never settles the op: only its hook does. A hiring
+        ;; world released meanwhile refuses the delivery; its release cancels
+        ;; the evaluation, and so this custody.
+        (try (spindel/deliver! admitted outcome)
+             (catch Throwable t
+               (tel/log! {:level :debug :id ::admission-not-delivered
+                          :data {:error (ex-message t)}})))))))
+
 (defn- score!
   "Host work of the evaluation's task, cancellable: observe and verify a Run
    that ended and make the Attempt it would certify. Persists nothing.
    Returns `{:attempt :evidence :receipt}`; on failure (also a cancel that
    interrupted it) discards the uncertified world and throws."
-  [{:keys [room definition evaluator agent result durable fork run-id timeout?
+  [{:keys [room definition evaluator agent result durable fork run-id handle timeout?
            setup-evidence captured world-sink started-at started-nanos metrics
            settlement state cleanup!]}]
   (try
-    (when (and timeout? (= :completed (:run/status result)))
-      ;; A completed Run whose durable end says its deadline passed cannot
-      ;; support a bounded quality verdict: discard its world.
-      (throw (ex-info "Completed Run was observed beyond its execution deadline"
-                      {:type ::overdue-completion :run/id run-id})))
+    (when-let [fault (execution-fault result durable (program/execution handle))]
+      ;; The Run's finish did not acknowledge a scoreable execution
+      ;; (doc/evaluation-model.md, "What is scored"): no Attempt, the
+      ;; uncertified world is discarded, the terminal Run stays for diagnosis.
+      (throw (ex-info (str "The Run's execution cannot be scored: " (name fault))
+                      {:type (if (= :overdue-completion fault) ::overdue-completion ::unscoreable-execution)
+                       :fault fault :run/id run-id
+                       :run/status (:run/status result) :run/reason (:run/reason durable)
+                       :run/execution (program/execution handle)})))
     (when (and (:capture evaluator)
                (not (and (map? @captured) (contains? @captured :ok))))
       (throw (ex-info "Execution evidence capture failed"
                       {:type ::capture-failed :run/id run-id}
                       (:error @captured))))
-    (let [{:keys [evidence receipt]}
+    (let [{:keys [evidence receipt artifacts]}
           (certification-candidate
            {:room room :definition definition
             :evaluator evaluator :agent agent :run-id run-id
@@ -714,11 +773,12 @@
             :timeout? timeout? :extra-metrics metrics})]
       {:attempt (attempt/make-attempt definition agent receipt evidence settlement)
        :evidence evidence
-       :receipt receipt})
+       :receipt receipt
+       :artifacts artifacts})
     (catch Throwable error
-      (let [cleanup (cleanup! (if (= :cancelled (:phase @state))
-                                :evaluation-cancelled
-                                :evaluation-certification-failed))]
+      (let [cleanup (cleanup! fork (if (#{:cancelled :abandoned} (:phase @state))
+                                     :evaluation-cancelled
+                                     :evaluation-certification-failed))]
         (throw (ex-info "Evaluation certification failed"
                         {:type ::certification-failed
                          :run/id run-id
@@ -735,9 +795,11 @@
    waits for this to finish: the claim was the certification's commit
    point. Returns the evaluation's value."
   [{:keys [room definition result fork run-id handle settlement hold? state cleanup!]}
-   {:keys [attempt evidence receipt]}]
+   {:keys [attempt evidence receipt artifacts]}]
   (let [persisted (atom nil)
-        persist! (fn [] (when-not @persisted (reset! persisted (attempt/persist! room attempt))) true)
+        ;; the Attempt and the artifacts it names (its effect log) in one
+        ;; write: the store references them from the Attempt (GC-tracked)
+        persist! (fn [] (when-not @persisted (reset! persisted (attempt/persist! room attempt artifacts))) true)
         deferred? (= :deferred (:run/settlement-status result))]
     (try
       (let [final-settlement
@@ -775,7 +837,7 @@
                           {:type ::certification-failed
                            :run/id run-id
                            :run/world (:run/world result)
-                           :cleanup (cleanup! :evaluation-certification-failed)}
+                           :cleanup (cleanup! fork :evaluation-certification-failed)}
                           error)))))))
 
 (defn- preflight
@@ -860,9 +922,12 @@
    deadline passed (`:run/reason :deadline`) is `:timed-out?`.
    Verification/certification run after the Run ended, outside the deadline.
 
-   Cancelling the task cancels the Run (it owns it) or the scoring in
-   progress: no Attempt is persisted, and the Run's world, when it was held
-   uncertified, is discarded once the task has joined. Certification commits
+   Cancelling the task cancels the Run (it holds it through a custody, a
+   child of the task) or the scoring in progress: no Attempt is persisted;
+   the Run has ended and its world, when it was held uncertified, is
+   discarded before the task has joined (`custody-op`). Only an execution
+   the Run's finish acknowledged is scored (`execution-fault`,
+   doc/evaluation-model.md \"What is certified\"). Certification commits
    at one point, the claim that starts the commit after scoring, which the
    engine orders with the task's cancel: a cancel after it waits until the
    Attempt is persisted and the world settled. So a cancelled task can still
@@ -884,11 +949,11 @@
    (let [{:keys [world-setup protocol agent timeout-ms settlement resources model-limits]}
          (preflight room team agent-ref definition evaluator opts)]
      (let [;; the evaluation's process-local claim record: who holds the Run's
-           ;; world (admission, the Run, the scorer, a cancellation)
+           ;; world (admission, the Run, the scorer, the commit, the custody)
            state (atom {:phase :admitting})
+           discard! (discard-once)
            ;; the world-parent's runtime owns it on the host (F9)
            owner-room (or world-parent room)
-           w (if (spindel/in-run?) (spindel/current-world) (:ctx owner-room))
            task
            (d/owned-task
             owner-room
@@ -970,25 +1035,33 @@
                                                                 :deadline-nanos deadline-nanos)
                                                    (seq (:checkpoints world-setup))
                                                    (assoc :checkpoints (:checkpoints world-setup))))]
-                             ;; owned from here on, even when the evaluation
-                             ;; lost its admission race (settle-abandoned!)
-                                     (swap! state assoc :handle handle :phase :running)
+                                     (swap! state #(cond-> (assoc % :handle handle)
+                                                     (= :admitting (:phase %)) (assoc :phase :running)))
                                      handle))
                   ;; Admission (fork the world, the Run's durable start) blocks
-                  ;; on the store: host work, raced against the deadline (K5).
-                  ;; It is not interrupted half way: a lost race joins once it
-                  ;; finished, and a late Run is cancelled (settle-abandoned!).
+                  ;; on the store: host work of the custody, raced against the
+                  ;; deadline (K5), not interrupted half way. The custody holds
+                  ;; the Run until this body ends: a late admission's Run is
+                  ;; cancelled, has ended and its world is discarded before the
+                  ;; evaluation has joined.
                           left (remaining-ms deadline-nanos)
-                          handle (if (pos? left)
-                                   (spindel/await-any [(spindel/task (host/uninterrupted (admit!)))
-                                                       (spindel/task (spindel/sleep left) ::admission-timeout)])
-                                   ::admission-timeout)
+                          _ (when-not (pos? left)
+                              (throw (ex-info "Environment deadline expired before admission"
+                                              {:type ::admission-timeout :timeout-ms timeout-ms
+                                               :phase :admission})))
+                          admitted (spindel/deferred (spindel/current-world))
+                          _custody (spindel/task (spindel/await-op (custody-op admit! admitted state discard!)))
+                          handle (spindel/await-any [(spindel/task (spindel/await admitted))
+                                                     (spindel/task (spindel/sleep left) ::admission-timeout)])
                           _ (when (= ::admission-timeout handle)
                               (throw (ex-info "Environment deadline expired during admission; late Run cleanup remains owned"
                                               {:type ::admission-timeout :timeout-ms timeout-ms
                                                :phase :admission})))
-                  ;; the evaluation owns the Run: cancelling it cancels the Run
-                          result (spindel/await (program/owned-result handle))
+                          _ (when-let [e (::admission-error handle)] (throw e))
+                  ;; the evaluation holds the Run through its custody: a cancel
+                  ;; (or this body's end without a certification) cancels the
+                  ;; Run and waits for its end
+                          result (spindel/await (program/result handle))
                           _ (swap! state assoc :result result)
                           run-id (program/run-id handle)
                           durable (host/blocking (program/observe room handle))
@@ -1015,7 +1088,7 @@
                                  :setup-evidence setup-evidence :captured captured :world-sink world-sink
                                  :started-at started-at :started-nanos started-nanos :metrics metrics
                                  :settlement settlement :hold? hold? :state state
-                                 :cleanup! (once-cleanup fork)}
+                                 :cleanup! discard!}
                             scored (host/cancellable
                                     ;; names the cleanup's reason; the claim below
                                     ;; is decided by the engine, not by this hook
@@ -1029,7 +1102,11 @@
                         ;; (settle-abandoned!). The start first: the commit
                         ;; runs, uninterrupted, and the cancel waits for it.
                         (host/uninterrupted
-                         (swap! state assoc :phase :certifying)
+                         (let [[old _] (swap-vals! state #(if (= :abandoned (:phase %)) % (assoc % :phase :certifying)))]
+                           (when (= :abandoned (:phase old))
+                             ;; the custody claimed the world first (the
+                             ;; evaluation was cancelled): nothing persists
+                             (throw (ex-info "Evaluation abandoned before its certification"
+                                             {:type ::certification-failed :run/id run-id}))))
                          (commit! ctx scored)))))))]
-       (host/after-join! task #(settle-abandoned! w state))
        task))))

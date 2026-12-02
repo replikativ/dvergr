@@ -218,7 +218,7 @@
 
 (declare ensure-owner-world!)
 
-(deftype RunHandle [id room-id owner-world-id completion task]
+(deftype RunHandle [id room-id ^java.lang.ref.WeakReference owner completion task ended execution]
   clojure.lang.ILookup
   (valAt [_ k]
     (case k
@@ -249,22 +249,44 @@
   (.write writer (.toString handle)))
 
 (defn- ensure-owner-world!
-  "`handle`, used in the world that hired it (O3: compared by `spindel/world-id`):
-   its result is a source of that world, never awaited from another (H4)."
+  "`handle`, used in the exact world that hired it (O3): its result is a
+   source of that world, never awaited from another (H4). Compared by
+   identity: a world id is unique only within its family, so an unrelated
+   root with the same id is another world. A handle hired with no world
+   bound is used with none. The handle holds its world weakly: a collected
+   world is no current world."
   [^RunHandle handle]
-  (let [owner (.-owner-world-id handle)
-        w (spindel/current-world)
-        current (some-> w spindel/world-id)]
-    (when-not (= owner current)
+  (let [ref (.-owner handle)
+        owner (some-> ref .get)
+        w (spindel/current-world)]
+    (when-not (if ref (and (some? owner) (identical? owner w)) (nil? w))
       (throw (ex-info "RunHandle belongs to another world"
                       {:type ::foreign-world
                        :run/id (:run/id handle)
-                       :owner-world-id owner
-                       :current-world-id current})))
+                       :owner-world-id (some-> owner spindel/world-id)
+                       :current-world-id (some-> w spindel/world-id)})))
     handle))
 
 (defn run-id "The durable Run UUID represented by `handle`." [handle]
   (:run/id handle))
+
+(defn execution
+  "What the finish of the Run of `handle` acknowledged about its execution
+   (`execution-acknowledgement`), set before its result is published; nil
+   before that. For a scorer of the Run (`dvergr.agent.evaluation`)."
+  [^RunHandle handle]
+  @(.-execution handle))
+
+(defn await-ended
+  "HOST: block until the Run of `handle` has ended (its host finish ran: its
+   end durable, its world settled) and return its result; nil when its host
+   finish failed (its live entry stays for recovery). Independent of the
+   hiring world: it answers after that world was released too. Never call
+   it in a body."
+  [^RunHandle handle]
+  (host/refuse-in-body! "program/await-ended" {:run/id (:run/id handle)})
+  (let [r @(.-ended handle)]
+    (when-not (::finish-failed r) r)))
 
 (defn result
   "The Run's result, a deferred of the world that hired it, delivered
@@ -1194,7 +1216,7 @@
    that refuses the write (a full disk, say) is retried rather than given up on.
    It is logged when it starts failing and every minute it goes on failing, with
    a backoff from 25 ms to 5 s: otherwise it would look exactly like a hang."
-  [id completion result finish-opts]
+  [id completion ended result finish-opts]
   (loop [attempt 0 delay-ms 25 failing-since nil logged-at nil]
     (let [retained (try
                      (run/retain-finished! id (:run/status result) finish-opts)
@@ -1227,7 +1249,10 @@
                     (catch Throwable t
                       (tel/log! {:level :debug :id ::result-not-delivered
                                  :data {:run/id id :error (ex-message t)}}))))
-             result))
+             result)
+            ;; the host's witness of the end, whatever became of the hirer's
+            ;; world (`await-ended`)
+            (deliver ended result))
 
         :else nil)))
   result)
@@ -1298,7 +1323,7 @@
    then the program, then the private output. A task (a child of the Run's
    task) of `{:result :finish-opts}`; a cancellation propagates."
   [{:keys [control-room work-room agent task trigger id chat-id parent-run resources
-           rc allocation-state limits prepare-world! phase]}]
+           rc allocation-state limits prepare-world! phase returned]}]
   (spindel/task
    (try
      (when prepare-world!
@@ -1338,11 +1363,21 @@
                              t))))))
      (reset! phase :candidate)
      (let [{status ::status value ::value reason ::reason diagnostic ::diagnostic}
-           (spindel/await
-            (execute-program control-room work-room id chat-id
-                             (cond-> agent
-                               (seq limits) (assoc ::limits limits))
-                             task trigger rc))]
+           ;; the candidate's return (its value or its own failure) is the
+           ;; deadline's boundary: when this task has it, on the monotonic
+           ;; clock (`returned`, read by the Run's finish)
+           (try
+             (let [r (spindel/await
+                      (execute-program control-room work-room id chat-id
+                                       (cond-> agent
+                                         (seq limits) (assoc ::limits limits))
+                                       task trigger rc))]
+               (reset! returned (System/nanoTime))
+               r)
+             (catch Throwable t
+               (rethrow-cancelled t)
+               (reset! returned (System/nanoTime))
+               (throw t)))]
        (when (cancel-requested? rc)
          (cancelled! id))
        (case status
@@ -1409,9 +1444,10 @@
    task (K5): on timeout the pipeline is the loser, cancelled and joined with
    this task; a deadline already expired starts no pipeline. Records the
    outcome in `outcome`; a cancelled Run records none."
-  [{:keys [rc agent outcome phase prepare-world!] :as ctx}]
+  [{:keys [rc agent outcome phase prepare-world! deadline-at] :as ctx}]
   (spindel/task
    (let [deadline (run-deadline rc agent)
+         _ (reset! deadline-at deadline)
          ;; a deadline that expired before the Run's task started (a late
          ;; admission: the deadline covers admission too) leaves no time for
          ;; any work; started anyway, the pipeline would race a zero-length
@@ -1439,6 +1475,22 @@
          ::stopped true}))
      nil)))
 
+(defn- execution-acknowledgement
+  "What the Run's finish acknowledges about its execution, for a scorer
+   (`execution`, on its handle): how far its own work got (`:phase`:
+   `:admitted`, `:world-setup`, `:resource-allocation`, `:candidate` once the
+   candidate's program was entered), whether the candidate's program returned
+   (with its value or its own failure), by how much that return missed the
+   Run's deadline (`:overdue-ms`, monotonic clock, measured when the Run's
+   task had the return), and whether every registered cleanup succeeded
+   (`:cleanup` `:ok` or `:failed`)."
+  [phase returned deadline cleanup-error]
+  (cond-> {:phase phase
+           :candidate-returned? (some? returned)
+           :cleanup (if cleanup-error :failed :ok)}
+    (and returned deadline (> (- (long returned) (long deadline)) 0))
+    (assoc :overdue-ms (long (Math/ceil (/ (- (long returned) (long deadline)) 1000000.0))))))
+
 (defn- finish-run!
   "Host, once the Run's task has joined (R9): the family's return, the
    registered cleanups, dispatch reconciliation, the wallet's close request,
@@ -1446,7 +1498,7 @@
    owns, so their wallets close first), the wallet's seal (or its await
    deadline), then the durable end and the result."
   [{:keys [control-room run-world id rc allocation-state completion outcome
-           phase prepare-world!]}]
+           phase prepare-world! returned deadline-at ended execution]}]
   (try
     ;; a Run its program did not end (an exception, a cancel, its
     ;; deadline; also a task cancelled before it recorded an outcome)
@@ -1473,13 +1525,15 @@
                  {:reason :cleanup-error :error cleanup-error}]
                 (:result o) [(:result o) (:finish-opts o)]
                 :else [{:run/id id :run/status :cancelled} {:reason stopped-reason}])
+              _ (reset! execution (execution-acknowledgement @phase @returned @deadline-at cleanup-error))
               result (cond-> result metrics (assoc :run/metrics metrics))
               {:keys [result finish-opts]} (settlement-result run-world result)
               closure (await-run-wallet! control-room id allocation-state)
               result (cond-> result closure (assoc :run/wallet-closure closure))]
-          (publish-result-and-release! id completion result
+          (publish-result-and-release! id completion ended result
                                        (merge execution-opts finish-opts)))))
     (catch Throwable t
+      (deliver ended {::finish-failed t})
       (tel/log! {:level :error :id ::run-finish-failed
                  :data {:run/id id :error (ex-message t)}}
                 "A Run's host finish failed; its live entry stays for recovery"))))
@@ -1676,6 +1730,8 @@
           (throw t))))
     (let [outcome (atom nil)
           phase (atom :admitted)
+          ended (promise)
+          execution (atom nil)
           ctx {:control-room control-room :work-room work-room :run-world run-world
                :agent (cond-> agent
                         protocol (assoc ::protocol protocol)
@@ -1684,7 +1740,8 @@
                :parent-run parent-run :resources resources :rc rc
                :allocation-state allocation-state :limits limits
                :prepare-world! prepare-world! :completion completion
-               :outcome outcome :phase phase}
+               :outcome outcome :phase phase :ended ended :execution execution
+               :returned (atom nil) :deadline-at (atom nil)}
           started (try
                     ;; the fork room's runtime owns the Run's work (O1, F9)
                     (d/spawn-in! work-room #(run-task-body ctx))
@@ -1700,7 +1757,7 @@
         ;; applied at once); its end is written once it joined (R9).
         (run/own! id started {:on-joined #(finish-run! ctx)})
         (host-scope/settle! #(finish-run! ctx)))
-      (RunHandle. id (:id control-room) (some-> owner-world spindel/world-id) completion started))))
+      (RunHandle. id (:id control-room) (some-> owner-world java.lang.ref.WeakReference.) completion started ended execution))))
 
 (defn ^:no-doc hire-prepared-in!
   "HOST preparation boundary: acquire parent custody before creating a world."

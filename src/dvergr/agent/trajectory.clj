@@ -49,7 +49,10 @@
      :verifier-trust (some-> (:verifier-trust metrics) name)
      :spend-microdollars (get-in metrics [:spend :microdollars])
      :messages (mapv message messages)
-     :effects (mapv receipt (grounds/effect-log room (get-in metrics [:effects :log])))}))
+     ;; null when the world had effects whose receipts cannot be read: not
+     ;; the same as none
+     :effects (let [{:keys [receipts unavailable]} (grounds/attempt-effects room attempt)]
+                (when-not unavailable (mapv receipt receipts)))}))
 
 (defn trajectories
   "The trajectories of `room`'s certified Attempts, newest first; `opts` as

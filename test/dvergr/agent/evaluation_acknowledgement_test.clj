@@ -1,0 +1,278 @@
+(ns dvergr.agent.evaluation-acknowledgement-test
+  "What an evaluation certifies (doc/evaluation-model.md, \"What is
+   certified\"): only an execution the Run's finish acknowledged (the
+   candidate entered, every cleanup succeeded, a completion by the
+   deadline), with its effect log written and referenced with the Attempt;
+   and the evaluation's join waits for what its custody of the Run still has
+   to do (cancel, the Run's end, the uncertified world's discard)."
+  (:require [clojure.core.async :as async]
+            [clojure.test :refer [deftest is testing use-fixtures]]
+            [datahike.api :as dh]
+            [datahike.gc :as gc]
+            [dvergr.agent.environment :as environment]
+            [dvergr.agent.evaluation :as evaluation]
+            [dvergr.agent.grounds :as grounds]
+            [dvergr.agent.program :as program]
+            [dvergr.agent.roster :as roster]
+            [dvergr.agent.run :as run]
+            [dvergr.artifact :as artifact]
+            [dvergr.chat.schema :as chat-schema]
+            [dvergr.discourse :as d]
+            [dvergr.effects :as effects]
+            [dvergr.resource :as resource]
+            [dvergr.room.registry :as registry]
+            [dvergr.room.store :as room-store]
+            [dvergr.room.store.datahike :as datahike-store]
+            [dvergr.room.store.memory :as memory]
+            [dvergr.rooms.forks :as forks]
+            [dvergr.runtime.ctx :as rctx]
+            [dvergr.runtime.host :as host]
+            [dvergr.substrate.paths :as paths]
+            [dvergr.system.db :as sdb]
+            [org.replikativ.spindel.core :as spindel]))
+
+(use-fixtures :once
+  (fn [f]
+    (let [prev (paths/home)]
+      (paths/set-home! (str (System/getProperty "java.io.tmpdir") "/dvergr-evaluation-ack-test-" (random-uuid)))
+      (sdb/reset-conn!)
+      (try (f)
+           (finally (sdb/reset-conn!) (paths/set-home! prev))))))
+
+(defn- test-room [prefix]
+  (d/make-room {:id (keyword (str prefix "-" (random-uuid))) :ctx (rctx/world) :store (memory/make)}))
+
+(defn- definition [id opts]
+  (environment/make-environment
+   (merge {:id id
+           :task {:claim 42}
+           :verifier {:id :test/exact :version 1 :basis "test:v1"}
+           :limits {:timeout-ms 5000 :cancel-timeout-ms 1000}
+           :world {:isolation :ctx :settlement :discard}}
+          opts)))
+
+(defn- evaluator [observed]
+  (evaluation/make-evaluator
+   {:id :test/exact :version 1 :basis "test:v1"
+    :capture (fn [_] {:captured true})
+    :observe (fn [{:keys [default]}] (swap! observed inc) default)
+    :verify (fn [environment evidence]
+              (let [exact? (= (:environment/task environment) (:result evidence))]
+                {:checks {:exact? exact?} :reward (if exact? 1.0 0.0)}))}))
+
+(defn- team [program]
+  (roster/make-agent (roster/make-roster) {:id :candidate :program program}))
+
+(defn- evaluate! [room team env ev opts]
+  (binding [spindel/*world* (:ctx room)]
+    (try {:value (spindel/value (evaluation/evaluate room team :candidate env ev opts) 30000 ::timeout)}
+         (catch clojure.lang.ExceptionInfo e {:error e}))))
+
+(defn- fault [{:keys [error]}]
+  (some-> error ex-cause ex-data))
+
+(defn- only-run [room]
+  (first (run/runs room)))
+
+(deftest a-failed-cleanup-certifies-nothing
+  ;; A trusted setup's final flush throws after the candidate returned. The
+  ;; capture, registered before it, still ran on what was flushed so far.
+  (let [room (test-room "ack-cleanup")
+        observed (atom 0)
+        setup (evaluation/make-world-setup
+               {:id :test/flushing :version 1
+                :prepare (fn [{:keys [register-cleanup!]}]
+                           (register-cleanup! (fn [] (throw (ex-info "final flush failed" {}))))
+                           {})})
+        env (definition :test/flush {:world {:isolation :ctx :settlement :discard
+                                             :setup (evaluation/world-setup-ref setup)}})
+        r (evaluate! room (team {:kind :echo}) env (evaluator observed) {:world-setup setup})]
+    (is (= ::evaluation/certification-failed (:type (ex-data (:error r)))))
+    (is (= :cleanup-failed (:fault (fault r))))
+    (is (zero? @observed) "the observer and verifier never see it")
+    (is (empty? (room-store/-list-attempts (:store room) (room-store/conversation-id room) {})))
+    (testing "the terminal Run stays for diagnosis"
+      (is (= [:failed :cleanup-error] ((juxt :run/status :run/reason) (only-run room)))))))
+
+(deftest an-allocation-that-failed-after-setup-certifies-nothing
+  ;; The memory store keeps no ledger: the Run's allocation fails after its
+  ;; setup succeeded, so the candidate never entered.
+  (let [room (test-room "ack-allocation")
+        observed (atom 0)
+        setup (evaluation/make-world-setup {:id :test/plain :version 1 :prepare (fn [_] {})})
+        env (definition :test/alloc {:world {:isolation :ctx :settlement :discard
+                                             :setup (evaluation/world-setup-ref setup)
+                                             :resources {"microUSD" 1000}}})
+        r (evaluate! room (team {:kind :echo}) env (evaluator observed) {:world-setup setup})]
+    (is (= :candidate-not-entered (:fault (fault r))))
+    (is (zero? @observed))
+    (is (= [:failed :resource-allocation-failed] ((juxt :run/status :run/reason) (only-run room))))))
+
+(deftest a-completion-after-the-deadline-certifies-nothing
+  ;; The deadline's timer is delivered late (simulated: the Run's deadline
+  ;; sleep is 600 ms longer than the time left), and the candidate returns
+  ;; 200 ms after the deadline, before that timer: the Run completes, and the
+  ;; return time at the deadline's boundary says it was overdue.
+  (let [room (test-room "ack-overdue")
+        observed (atom 0)
+        env (definition :test/late {:limits {:timeout-ms 500 :on-timeout :verdict}})
+        real @#'program/remaining-ms
+        r (with-redefs [program/remaining-ms (fn [d] (+ 600 (real d)))]
+            (evaluate! room (team {:kind :echo :delay-ms 700}) env (evaluator observed) {}))]
+    (is (= ::evaluation/overdue-completion (:type (fault r))))
+    (is (pos? (get-in (fault r) [:run/execution :overdue-ms])))
+    (is (zero? @observed) "no quality verdict outside the budget")
+    (is (= :completed (:run/status (only-run room))) "the durable Run is not rewritten")))
+
+(deftest a-completion-by-the-deadline-is-scored
+  (let [room (test-room "ack-in-time")
+        observed (atom 0)
+        r (evaluate! room (team {:kind :echo}) (definition :test/in-time {}) (evaluator observed) {})]
+    (is (= 1.0 (get-in r [:value :attempt-receipt :attempt/reward])))
+    (is (= 1 @observed))))
+
+(defn- slow-start
+  "`run/start!` that signals `entered` and takes 300 ms: an admission in
+   flight. Records the started Run ids in `ids`."
+  [entered ids]
+  (let [real run/start!]
+    (fn [& args]
+      (deliver entered true)
+      (Thread/sleep 300)
+      (let [r (apply real args)] (swap! ids conj (:run/id r)) r))))
+
+(deftest the-join-waits-for-a-late-admissions-run-and-its-discard
+  ;; Cancel the evaluation while its admission is in flight; the admitted
+  ;; Run's cleanup then blocks. The evaluation has not joined before that Run
+  ;; ended and its world was settled.
+  (let [room (test-room "ack-late-admission")
+        release (promise)
+        setup (evaluation/make-world-setup
+               {:id :test/blocking-cleanup :version 1
+                :prepare (fn [{:keys [register-cleanup!]}]
+                           (register-cleanup! (fn [] (deref release 10000 nil) nil))
+                           {})})
+        env (definition :test/late-admission {:world {:isolation :ctx :settlement :discard
+                                                      :setup (evaluation/world-setup-ref setup)}})
+        entered (promise)
+        ids (atom [])]
+    (with-redefs [run/start! (slow-start entered ids)]
+      (binding [spindel/*world* (:ctx room)]
+        (let [task (evaluation/evaluate room (team {:kind :echo :delay-ms 50}) :candidate env (evaluator (atom 0))
+                                        {:world-setup setup})]
+          (is (deref entered 10000 false))
+          (spindel/cancel-task! task)
+          (is (= ::not-joined (spindel/await-joined task 1000 ::not-joined))
+              "the Run's cleanup still blocks: the evaluation has not joined")
+          (deliver release true)
+          (is (true? (spindel/await-joined task 20000 ::not-joined)))
+          (let [id (first @ids)]
+            (is (some? id))
+            (is (not (run/live? id)) "joined after the Run ended")
+            (is (= :discarded (:run/settlement-status (run/run room id))))))))))
+
+(deftest an-abandoned-world-is-discarded-after-its-hiring-world-was-released
+  ;; The evaluation runs in a body of world `w2`, its hiring world. The Run
+  ;; completes (its world held, uncertified, behind the deferred gate); while
+  ;; its finish is in a cleanup the evaluation is cancelled and `w2`
+  ;; released. The custody reads the Run's end from the host's witness, not
+  ;; from `w2`, and discards the world.
+  (let [room (test-room "ack-witness")
+        in-cleanup (promise)
+        release (promise)
+        setup (evaluation/make-world-setup
+               {:id :test/slow-finish :version 1
+                :prepare (fn [{:keys [register-cleanup!]}]
+                           (register-cleanup! (fn [] (deliver in-cleanup true) (deref release 10000 nil) nil))
+                           {})})
+        env (definition :test/witness {:world {:isolation :ctx :settlement :discard
+                                               :setup (evaluation/world-setup-ref setup)}})
+        ids (atom [])
+        real run/start!
+        w2 (rctx/world)]
+    (with-redefs [run/start! (fn [& args] (let [r (apply real args)] (swap! ids conj (:run/id r)) r))]
+      (let [outer (binding [spindel/*world* w2]
+                    (spindel/task
+                     (spindel/await (evaluation/evaluate room (team {:kind :echo}) :candidate env (evaluator (atom 0))
+                                                         {:world-setup setup}))))]
+        (is (deref in-cleanup 10000 false))
+        (binding [spindel/*world* w2] (spindel/cancel-task! outer))
+        (spindel/release-world! w2)
+        (deliver release true)
+        (is (true? (spindel/await-complete w2 20000 ::not-complete))
+            "the hiring world completes once the custody settled the Run")
+        (let [durable (run/run room (first @ids))]
+          (is (= :completed (:run/status durable)))
+          (is (= :discarded (:run/settlement-status durable)))
+          (is (nil? (some-> (:run/world durable) registry/lookup forks/deferred?))
+              "no uncertified world stays held"))))))
+
+;; ---------------------------------------------------------------------------
+;; The effect log is written and referenced with the Attempt
+
+(defn- datahike-room [prefix]
+  (let [id (keyword (str prefix "-" (random-uuid)))
+        cfg {:store {:backend :file :id (random-uuid)
+                     :path (str (java.nio.file.Files/createTempDirectory
+                                 "evaluation-ack-" (make-array java.nio.file.attribute.FileAttribute 0)) "/db")}
+             :keep-history? true :schema-flexibility :write :commit-graph? false
+             :writer {:backend :self :writer-ownership :exclusive}}
+        chat-id (random-uuid)]
+    (dh/create-database cfg)
+    (let [conn (dh/connect cfg)]
+      (chat-schema/ensure-full-schema! conn)
+      (dh/transact conn [(merge (chat-schema/create-chat-entity {:id chat-id :title (name id)})
+                                {:room/slug (room-store/room-id->slug id) :room/type :internal})])
+      (resource/install-connection! conn id chat-id)
+      {:room (d/make-room {:id id :ctx (rctx/world) :store (datahike-store/make conn)})
+       :conn conn :cfg cfg})))
+
+(defn- evaluate-with-an-effect! [room]
+  (let [original @#'program/execute-program]
+    (with-redefs-fn
+      {#'program/execute-program
+       (fn [& args]
+         (spindel/task
+          (host/blocking
+           (let [world (:ctx (second args))
+                 boundary (effects/boundary-resolver nil nil {:world #(effects/world-handlers world)
+                                                              :world-sink #(effects/world-sink world)})]
+             (effects/perform! boundary {:effect :fs/read :resource {:path "a"}} (constantly "content"))))
+          (spindel/await (apply original args))))}
+      #(evaluate! room (team {:kind :echo})
+                  (definition :test/effect-log {:world {:isolation :ctx :settlement :discard :effects {:record true}}})
+                  (evaluator (atom 0)) {}))))
+
+(deftest the-effect-log-is-kept-as-long-as-its-attempt
+  (let [{:keys [room conn cfg]} (datahike-room "ack-log")]
+    (try
+      (let [attempt (get-in (evaluate-with-an-effect! room) [:value :attempt])
+            fx (get-in attempt [:attempt/receipt :attempt/metrics :effects])]
+        (is (= 1 (:count fx)))
+        (is (string? (:log fx)))
+        (is (= 1 (count (:receipts (grounds/attempt-effects room attempt)))))
+        (testing "a storage collection keeps it: the Attempt references it"
+          (let [collected (async/<!! (gc/gc-storage! @conn))]
+            (is (not (instance? Throwable collected)) (str collected))
+            (is (not (contains? (set collected) (parse-uuid (:log fx))))))
+          (is (= 1 (count (:receipts (grounds/attempt-effects room attempt)))))))
+      (finally (dh/release conn) (dh/delete-database cfg)))))
+
+(deftest a-log-that-cannot-be-written-certifies-nothing
+  (let [{:keys [room conn cfg]} (datahike-room "ack-log-failure")
+        real artifact/publish-value!]
+    (try
+      (with-redefs [artifact/publish-value! (fn [store value publish]
+                                              (if (contains? value :dvergr/effect-log)
+                                                (throw (ex-info "store unavailable" {}))
+                                                (real store value publish)))]
+        (let [r (evaluate-with-an-effect! room)]
+          (is (= ::evaluation/certification-failed (:type (ex-data (:error r)))))
+          (is (empty? (room-store/-list-attempts (:store room) (room-store/conversation-id room) {})))))
+      (finally (dh/release conn) (dh/delete-database cfg)))))
+
+(deftest an-unreadable-log-is-unavailable-not-empty
+  (let [attempt {:attempt/receipt {:attempt/metrics {:effects {:count 2 :log (str (random-uuid))}}}}
+        room {:store {:artifacts (artifact/memory-store)}}]
+    (is (= {:unavailable true} (grounds/attempt-effects room attempt)))
+    (is (= {:receipts []} (grounds/attempt-effects room {:attempt/receipt {:attempt/metrics {}}})))))

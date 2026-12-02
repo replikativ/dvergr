@@ -67,6 +67,59 @@ experiment) can still leave committed Attempts: experiment runners and RL
 loops reconcile through the store (`attempt_list`, `experiment_report`, a
 resumed run), not through the task's outcome.
 
+The evaluation holds its Run through a custody, a child of its task: when the
+evaluation is cancelled, or its body ends without a certification (an
+admission that lost the deadline race, a scoring failure), the custody cancels
+the Run if the evaluation never received its result, waits for the Run's end
+(the host's witness, `program/await-ended`, which does not depend on the
+hiring world) and discards the Run's world if it is still held uncertified.
+The evaluation's join waits for all of it: a caller that waits for the join
+(an experiment, an RL loop) finds no Run and no uncertified world of it left.
+Awaiting the evaluation's value is not its join.
+
+### What is certified
+
+Scoring needs a positive acknowledgement from the Run's finish
+(`program/execution`) and complete evidence. Without them the evaluation fails
+as a host fault: no Attempt, nothing is observed or verified, the uncertified
+world is discarded, and the terminal Run stays in the store for diagnosis.
+
+| The Run | Certified? |
+|---|---|
+| ended before its candidate's program was entered: world setup failed or ran out of time, resource allocation failed, its deadline passed before entry (`:candidate-not-entered`) | no |
+| a registered cleanup failed after the candidate (`:cleanup-error`, `:cleanup-failed`): what was captured may be partial | no |
+| the evaluator's capture failed | no |
+| its effect log could not be written with the Attempt | no |
+| completed, but its candidate returned after the deadline (`:overdue-completion`) | no |
+| stopped at the deadline although its candidate had returned in time: the Run's own output missed it (`:late-publication`) | no |
+| completed by the deadline | yes, a verdict |
+| failed through the candidate itself (`:failure {:kind :model}`: no answer after a corrective retry, a step or budget bound) | yes, a verdict |
+| stopped at the deadline while its candidate ran, with `:on-timeout :verdict` | yes, a verdict (a model failure) |
+| stopped at the deadline while its candidate ran, with `:on-timeout :fault` (the default) | yes, a fault |
+| failed on the path to the model (`:failure {:kind :infrastructure}`), or another program error | yes, a fault |
+| cancelled by someone else while its candidate ran | yes, a fault |
+
+A fault Attempt records what happened for diagnosis and for resume (a resumed
+experiment re-runs its cell); it is not a verdict (`experiment/verdict?`), and
+its reward says nothing about the candidate. Consumers that learn from rewards
+(an RL loop, a trajectory export) keep verdicts only: `status`, `failure.kind`
+and `timed-out?` say which an Attempt is.
+
+The deadline's boundary is the candidate's return: the moment the Run's task
+has the candidate program's value (or its own failure), on the monotonic
+clock. The Run records that return against its deadline (`:overdue-ms` in its
+acknowledgement), so an overdue completion is told apart from a late timer,
+whichever the engine processed first. The comparison is made when the Run's
+task has the return, so a busy world can only make a return look later, never
+earlier.
+
+An Attempt's effect log (the receipts of what its world did) is written in the
+same store write as the Attempt, under the commit claim, and referenced from
+it (`:attempt/artifact-refs`, GC-tracked): it lasts as long as the Attempt. A
+log that cannot be read (an Attempt certified before this, or by a store that
+keeps no artifacts) is reported as unavailable (`grounds/attempt-effects`;
+`effects` is null in a trajectory), never as no effects.
+
 ### Two planes
 
 One separation in the existing code makes the rest compositional.

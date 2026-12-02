@@ -833,6 +833,11 @@
     :db/cardinality :db.cardinality/one
     :db/doc "GC-tracked immutable exact Attempt payload"}
 
+   {:db/ident :attempt/artifact-refs
+    :db/valueType :db.type/store-ref
+    :db/cardinality :db.cardinality/many
+    :db/doc "GC-tracked immutable artifacts the Attempt's payload names (its effect log), written with it"}
+
    {:db/ident :attempt/payload-codec
     :db/valueType :db.type/keyword
     :db/cardinality :db.cardinality/one}

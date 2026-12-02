@@ -163,9 +163,15 @@
   ;; the path evaluation stores the log on and workflow results read it from
   (let [room {:store {:artifacts (artifact/memory-store)}}
         receipts [(fetch "https://p/1" "a") (read-file "task.md" "t")]
-        {:keys [log]} (#'evaluation/effect-log room receipts)
-        attempt {:attempt/receipt {:attempt/metrics {:effects {:log log}}}}]
+        {{:keys [log] :as fx} :metrics prepared :artifact} (#'evaluation/effect-log room receipts)
+        attempt {:attempt/receipt {:attempt/metrics {:effects fx}}}]
     (is (some? log))
+    (is (= {:unavailable true} (grounds/attempt-effects room attempt))
+        "named, not yet written with its Attempt: unavailable, not empty")
+    ;; the Attempt's persistence writes it (`attempt/persist!`)
+    (is (= (str (:ref prepared)) log))
+    (artifact/put-value! (:artifacts (:store room)) (:value prepared))
+    (is (= {:receipts receipts} (grounds/attempt-effects room attempt)))
     (is (= receipts (grounds/attempt-receipts room attempt)))
     (is (= {:external 1 :local 1}
            (grounds/summary (grounds/grounds (grounds/attempt-receipts room attempt)))))))
