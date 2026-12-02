@@ -1280,9 +1280,11 @@
                   ts))))}
 
    :attempt/detail
-   {:doc (str "One certified Attempt with its evidence (transcript, calls, traces, result) and "
+   {:doc (str "One certified Attempt with its evidence (transcript, calls, traces, result), "
               "`context`: what its model started with (system prompt, tools offered, task "
-              "prompt), whose content id a trajectory names.")
+              "prompt), and `inputs`: what its Run resolved at its start (the tools with their "
+              "schemas, the model's registry entry, the interpreter version), whose content ids "
+              "a trajectory names (`context.id`, `inputs-id`).")
     :authz {:action :read} ; `id` is looked up in `room` only
     :kind :read
     :schema [:map [:room Room] [:id [:string {:description "attempt id"}]]]
@@ -1291,7 +1293,8 @@
               (let [a (some-> (:store r)
                               (rstore/-load-attempt (rstore/conversation-id r) (uuid-arg id)))]
                 (some-> (attempt-data a {:full? true})
-                        (assoc :context (trajectory/run-context r a))))))}
+                        (assoc :context (trajectory/run-context r a)
+                               :inputs (trajectory/run-inputs r a))))))}
 
    :scorecard/list
    {:doc "Completed Scorecards of a room, newest first, each with its leaderboard (candidates ranked by reward, then cost per pass)."

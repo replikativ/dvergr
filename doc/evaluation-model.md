@@ -414,11 +414,12 @@ types is a new schema (`dvergr.agent.trajectory/schema`, pinned by
 |---|---|---|
 | `schema` | integer | `1` |
 | `attempt` | uuid string | the Attempt (its Run's id) |
-| `environment` | object | `id` (string), `content-id` (uuid string: the case), `task` |
+| `environment` | object | `id` (string), `content-id` (uuid string: the case), `task` (the EnvironmentDef's task: a string, or the provider's task data) |
 | `bundle` | uuid string or null | the workflow bundle's content id, for a catalog room workflow |
 | `candidate` | string | the AgentDef id |
 | `model` | string | the model the candidate ran |
 | `inputs-id` | uuid string or null | the content id of what the Run resolved at its start (`program/run-inputs`: the system prompt's id, the tools offered with their schemas, the model's registry entry, the interpreter version, sandbox extensions; for a protocol Run its ref and `:inputs`); what a resume compares. Null for a deterministic program |
+| `inputs-ref` | string or null | the artifact holding those inputs whole: `attempt_detail {room id}` returns them as `inputs`, so the tools offered (names, descriptions, input schemas) and the model's parameters can be rebuilt from a line; `inputs-id` is their content id |
 | `context` | object or null | what the model started with: `id` (uuid string, the content id of the system prompt as sent, the tools offered and the task prompt) and `ref` (string or null, the artifact that holds it); `attempt_detail {room id}` returns it whole as `context`. Null for a program with no model |
 | `experiment` | uuid string or null | the ExperimentDef's content id, for an experiment's cell |
 | `repetition` | integer or null | the cell's repetition. `experiment`, `candidate`, `environment.content-id` and `repetition` are the cell a resume keys on: one cell may have several Attempts (a cancelled evaluation can still commit, a stale cell re-runs); the newest is the cell's |
@@ -444,10 +445,11 @@ The context a model saw is not a function of `environment.content-id`: the
 system prompt is assembled at the Run's start from the candidate AgentDef
 (its prompt, tools, model), the toolset its runner chose (a catalog
 workflow's profile), Dvergr's own preamble and tool descriptions (its
-version) and the world's workspace (skills, AGENTS.md). `inputs-id` hashes
-most of that but not the task, and its content is not stored. So a
-trajectory names the context by `context.id`, and `attempt_detail` returns
-it: for an LLM Run `{system-prompt, tools, task}`, the tools as Dvergr
+version) and the world's workspace (skills, AGENTS.md). So a Run stores
+what it started with, and a trajectory names it: `inputs-id`/`inputs-ref`
+for its `run-inputs` (everything a resume compares, the model's parameters
+included, the system prompt by id) and `context.id`/`context.ref` for the
+context the model was given, which `attempt_detail` returns as `context`: for an LLM Run `{system-prompt, tools, task}`, the tools as Dvergr
 offers them (name, description, input schema; the provider adapter renders
 them in its wire format); for a protocol Run `{protocol, protocol-inputs,
 task}`. The system prompt and the task prompt are also the first `system`
@@ -460,13 +462,22 @@ each an integer, or null when the provider did not report it), `priced?`
 (integer: the same tokens at list price for a subscription model, else the
 cost) and `by-model` (model id → the same keys but `by-model`).
 
-A **message** is `role` (string), `content` (string), `turn` (integer or
-null), `tool-uses` (array of `{id, name, input}`, the calls as the model made
-them; empty when none), `tool-use-id` (string or null: the call a tool result
-answers), `output-tokens` (integer or null: a model turn's output tokens) and
-`created-at` (integer, ms since the epoch, or null). The chat keeps no
-per-turn cost, latency, input tokens or model; schema 1 has none of them (the
-Attempt's `model` and `spend` cover the whole Run).
+A **message** is `id` (uuid string), `role` (string), `content` (string),
+`turn` (integer or null), `tool-uses` (array of `{id, name, input}`, the
+calls as the model made them; empty when none), `tool-use-id` (string or
+null: the call a tool result answers), `output-tokens` (integer or null: a
+model turn's output tokens), `created-at` (integer, ms since the epoch, or
+null), `compacted?` (boolean) and `compacted-message-ids` (array of message
+ids, or null). The chat keeps no per-turn cost, latency, input tokens or
+model; schema 1 has none of them (the Attempt's `model` and `spend` cover the
+whole Run).
+
+`messages` holds every message of the Run's chat in order, compacted ones
+included. A compaction marks the messages it covered `compacted?` and adds a
+`system` summary, `compacted?` too, whose `compacted-message-ids` lists them:
+from the summary on, the model saw the summary in their place. A message
+with `compacted?` and no `compacted-message-ids` is an original the model no
+longer saw after that point.
 
 An **effect** is `effect` (string, e.g. `fs/write`), `resource` (object),
 `decision`, `by`, `idempotency` (strings), `digest` (string or null), `ms`

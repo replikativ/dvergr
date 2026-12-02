@@ -474,30 +474,44 @@
     (seq sandbox) (assoc :sandbox (extensions/refs sandbox))))
 
 (defn context-id
-  "The content id of a Run's starting context (`publish-context!`)."
+  "The content id of a Run's starting context (`publish-start!`)."
   [context]
   (hasch/uuid [:dvergr/run-context context]))
 
-(defn- publish-context!
-  "The context a Run's model starts with, as plain data: for an LLM Run the
-   system prompt as sent, the tools offered (each one's name, description
-   and input schema, as dvergr offers them; the provider adapter renders them
-   in its wire format) and the task prompt; for a protocol Run what the
-   protocol presents beyond the AgentDef (its `:inputs`, e.g. tau2's system
-   prompt) and the task. Stored as a content-addressed artifact of
-   `control-room` when it has a store; the Run's metrics name it:
-   `{:context-id :context-ref}` (`:context-ref` only when stored)."
-  [control-room context]
-  (let [store (or (some-> control-room :store :artifacts)
-                  (some-> control-room :store :conn artifact/datahike-store))
-        ref (when store
-              (try (artifact/publish-value! store {:dvergr/run-context context} identity)
-                   (catch Throwable e
-                     (tel/log! {:level :warn :id ::context-not-stored :data {:error (ex-message e)}}
-                               "A Run's context could not be stored")
-                     nil)))]
+(defn- publish-artifact!
+  "Store `value` as a content-addressed artifact of `control-room` when it
+   has a store; its ref as a string, else nil (`what` names it in the log)."
+  [control-room value what]
+  (when-let [store (or (some-> control-room :store :artifacts)
+                       (some-> control-room :store :conn artifact/datahike-store))]
+    (try (str (artifact/publish-value! store value identity))
+         (catch Throwable e
+           (tel/log! {:level :warn :id ::run-start-not-stored :data {:what what :error (ex-message e)}}
+                     "What a Run started with could not be stored")
+           nil))))
+
+(defn- publish-start!
+  "What a Run started its model with, stored for a trajectory's consumer
+   (`dvergr.agent.trajectory`), and named in its metrics:
+
+   - `context`, as plain data: for an LLM Run the system prompt as sent, the
+     tools offered (each one's name, description and input schema, as Dvergr
+     offers them; the provider adapter renders them in its wire format) and
+     the task prompt; for a protocol Run what the protocol presents beyond
+     the AgentDef (its `:inputs`, e.g. tau2's system prompt) and the task.
+     `:context-id` is its content id (`context-id`), `:context-ref` its
+     artifact.
+   - `inputs`, the Run's `run-inputs` (its content id is `:inputs-id`): the
+     model's registry entry, the interpreter version, the tools, sandbox
+     extensions; `:inputs-ref` is its artifact.
+
+   The refs are there only when `control-room` has a store."
+  [control-room context inputs]
+  (let [context-ref (publish-artifact! control-room {:dvergr/run-context context} :context)
+        inputs-ref (when inputs (publish-artifact! control-room {:dvergr/run-inputs inputs} :inputs))]
     (cond-> {:context-id (context-id context)}
-      ref (assoc :context-ref (str ref)))))
+      context-ref (assoc :context-ref context-ref)
+      inputs-ref (assoc :inputs-ref inputs-ref))))
 
 (defn- with-experiment-inputs [inputs host-options]
   (cond-> inputs
@@ -697,9 +711,11 @@
       (cond->
        (merge
         ;; what the model starts with, for a trajectory's consumer
-        (publish-context! control-room {:system-prompt sent
-                                        :tools (tool-inputs tool-map)
-                                        :task (result-content task)})
+        (publish-start! control-room
+                        {:system-prompt sent
+                         :tools (tool-inputs tool-map)
+                         :task (result-content task)}
+                        inputs)
         {:prompt-id (:prompt-id inputs)
         ;; what this Run presented to its model, as `run-inputs` predicts
         ;; it: what a resume compares
@@ -980,11 +996,12 @@
               ;; what the protocol presents, as `run-inputs` predicts it
               (update-llm-metrics! rc (constantly
                                        (merge {:inputs-id (inputs-id inputs)}
-                                              (publish-context! control-room
-                                                                (cond-> {:protocol (:protocol inputs)
-                                                                         :task (result-content task)}
-                                                                  (contains? inputs :protocol-inputs)
-                                                                  (assoc :protocol-inputs (:protocol-inputs inputs)))))))
+                                              (publish-start! control-room
+                                                              (cond-> {:protocol (:protocol inputs)
+                                                                       :task (result-content task)}
+                                                                (contains? inputs :protocol-inputs)
+                                                                (assoc :protocol-inputs (:protocol-inputs inputs)))
+                                                              inputs))))
               (let [scope (some-> (resource/model-scope control-room run-id)
                                   (assoc :cancel? #(cancel-requested? rc)
                                          :dispatch-owner (:dispatch-owner rc)))]

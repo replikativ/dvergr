@@ -10,6 +10,8 @@
             [clojure.test :refer [deftest is testing use-fixtures]]
             [dvergr.agent.experiment.runner :as runner]
             [dvergr.agent.program :as program]
+            [dvergr.agent.trajectory-test :as trajectory-test]
+            [jsonista.core]
             [dvergr.agent.review :as review]
             [dvergr.agent.run :as run]
             [dvergr.catalog.room :as room-wf]
@@ -451,9 +453,25 @@
                 (is (= "room" (:verifier-trust t)))
                 (is (some #(= "tool-result" (:role %)) (:messages t)) (pr-str (:messages t)))
                 (is (some #(= "fs/write" (:effect %)) (:effects t)) (pr-str (:effects t))))
-              (let [{:keys [file count]} (ops/invoke *daemon* dvergr.principal/local-principal :attempt/export {:room (:room started) :file "competitors.jsonl"})]
+              (let [{:keys [file count]} (ops/invoke *daemon* dvergr.principal/local-principal :attempt/export {:room (:room started) :file "competitors.jsonl"})
+                    lines (mapv jsonista.core/read-value (clojure.string/split-lines (slurp file)))
+                    line (first lines)]
                 (is (pos? count))
-                (is (= count (clojure.core/count (clojure.string/split-lines (slurp file)))))))
+                (is (= count (clojure.core/count lines)))
+                (testing "a real export is schema 1, its task included"
+                  (is (= [] (trajectory-test/schema-1-problems line)) (pr-str line))
+                  (is (str/includes? (get-in line ["environment" "task"]) "Simmis"))
+                  (is (every? some? (map #(get line %) ["bundle" "experiment" "repetition" "parent-run"
+                                                        "inputs-id" "inputs-ref" "context" "settlement"]))))
+                (testing "a trainer rebuilds the exact tools the model was offered from the line alone"
+                  (let [{:keys [inputs]} (ops/invoke *daemon* dvergr.principal/local-principal :attempt/detail
+                                                     {:room (:room started) :id (get line "attempt")})]
+                    (is (= (get line "inputs-id") (str (program/inputs-id inputs)))
+                        "the stored inputs are the ones the line's inputs id names")
+                    (is (= ["clojure_edit" "clojure_eval" "edit_file" "read_file" "shell" "write_file"]
+                           (mapv :name (:tools inputs))))
+                    (is (every? #(and (string? (:description %)) (map? (:parameters %))) (:tools inputs))
+                        "each with its description and input schema")))))
             (testing "and its Scorecard says who vouches for the rewards"
               (let [[sc] (ops/invoke *daemon* dvergr.principal/local-principal :scorecard/list {:room (:room started)})]
                 (is (= ["room"] (:verifier-trust (ops/invoke *daemon* dvergr.principal/local-principal :scorecard/detail

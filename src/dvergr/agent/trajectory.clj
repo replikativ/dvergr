@@ -50,18 +50,26 @@
    :input (tool-schema/input-entity->args (:tool-use/input tu))})
 
 (defn- message
-  "One turn of the Run's persisted chat. Per turn the chat keeps the output
-   tokens of a model turn and when it was written; it keeps no per-turn cost,
-   latency, input tokens or model (the Attempt's `model` and `spend` are the
-   whole Run's)."
+  "One message of the Run's persisted chat, every one of them in order,
+   compacted ones included. Per turn the chat keeps the output tokens of a
+   model turn and when it was written; it keeps no per-turn cost, latency,
+   input tokens or model (the Attempt's `model` and `spend` are the whole
+   Run's). A compaction marks the messages it covered `compacted?` and adds a
+   `system` summary, also `compacted?`, that lists them
+   (`compacted-message-ids`): what the model saw from then on is the summary
+   in their place."
   [m]
-  {:role (text (:message/role m))
+  {:id (some-> (:message/id m) str)
+   :role (text (:message/role m))
    :content (:message/content m)
    :turn (:message/turn-number m)
    :tool-uses (mapv tool-use (:message/tool-uses m))
    :tool-use-id (:message/tool-use-id m)
    :output-tokens (:message/tokens m)
-   :created-at (millis (:message/created-at m))})
+   :created-at (millis (:message/created-at m))
+   :compacted? (boolean (:message/compacted? m))
+   :compacted-message-ids (when-let [ids (seq (:message/compacted-message-ids m))]
+                            (mapv str ids))})
 
 (defn- receipt [r]
   {:effect (text (:effect r))
@@ -109,9 +117,19 @@
     (let [n (count (pr-str v))]
       (if (<= n max-verification-chars) v {:truncated true :chars n}))))
 
+(defn run-inputs
+  "The `run-inputs` of the Run of certified `attempt` (whose content id is its
+   `inputs-id`), as the Run stored it in `room` (its control room): the tools
+   offered with their schemas, the model's registry entry, the interpreter
+   version, the system prompt's id, sandbox extensions; for a protocol Run its
+   ref and `:inputs`. Nil when the Run stored none."
+  [room attempt]
+  (when-let [ref (get-in attempt [:attempt/receipt :attempt/metrics :inputs-ref])]
+    (:dvergr/run-inputs (grounds/artifact-value room ref))))
+
 (defn run-context
   "The context the Run of certified `attempt` started its model with, as the
-   Run stored it in `room` (its control room, `program/publish-context!`):
+   Run stored it in `room` (its control room, `program/publish-start!`):
    `{:system-prompt :tools :task}` for an LLM Run, `{:protocol
    :protocol-inputs :task}` for a protocol Run; nil when the Run stored none
    (a deterministic or SCI program, an Attempt from before contexts were
@@ -133,9 +151,11 @@
                    (chat-context/load-messages (run-traces/connection room) (program/run-chat-id run-id)))]
     {:schema schema
      :attempt (str (:attempt/id attempt))
+     ;; the receipt names the environment (id, version, content id); its
+     ;; task is the definition's
      :environment {:id (some-> (:environment/id env) str (subs 1))
                    :content-id (some-> (:environment/content-id env) str)
-                   :task (:environment/task env)}
+                   :task (get-in attempt [:attempt/environment :environment/task])}
      ;; the workflow bundle the environment was made from (a catalog room
      ;; workflow's content id), when it was
      :bundle (some-> (get-in attempt [:attempt/environment :environment/metadata :bundle]) str)
@@ -144,6 +164,8 @@
      ;; what the Run presented to the candidate (`program/run-inputs`); nil for
      ;; a deterministic program
      :inputs-id (some-> (:inputs-id metrics) str)
+     ;; the artifact holding those inputs whole (`attempt_detail`'s `inputs`)
+     :inputs-ref (some-> (:inputs-ref metrics) str)
      ;; its cell in an experiment (what a resume keys on, with the candidate
      ;; and the environment's content id), and the Run it ran under (a
      ;; benchmark job's)
