@@ -99,6 +99,46 @@
           (finally
             (d/close-room! room)))))))
 
+(deftest capture-reads-the-work-world-before-its-release
+  ;; The capture is a Run cleanup: it runs in the Run's host finish after the
+  ;; Run's task joined and before the world's settlement releases the Run
+  ;; world (`program/finish-run!`: cleanups, then `world/settle!`). So it
+  ;; reads a live world, whatever a release does to the runs left in it.
+  (doseq [status [:completed :cancelled]]
+    (testing (name status)
+      (let [room (d/make-room {:id (keyword (str "capture-release-" (name status)))
+                               :ctx (rctx/world) :store (memory/make)})
+            work-world (atom nil)
+            started (promise)
+            check (evaluator
+                   (fn [{:keys [world/room]}]
+                     (reset! work-world (:ctx room))
+                     {:released? (spindel/released? (:ctx room))}))
+            original @#'program/execute-program]
+        (try
+          (with-redefs-fn
+            {#'program/execute-program
+             (fn [& args]
+               (spindel/task
+                (deliver started true)
+                (case status
+                  :cancelled (spindel/sleep 60000)
+                  :completed (spindel/await (apply original args)))))}
+            (fn []
+              (let [done (binding [spindel/*world* (:ctx room)]
+                           (launch! room (evaluation/evaluate room team :candidate
+                                                              (definition {}) check)))]
+                (is (= true (deref started 5000 ::timeout)))
+                (when (= :cancelled status)
+                  (is (run/cancel-room-run! (:id room)
+                                            (:run/id (first (run/active-runs (:id room)))))))
+                (let [result (result! done)]
+                  (is (= {:released? false} (get-in result [:evidence :captured])))
+                  (is (spindel/released? @work-world)
+                      "the Run world is released once the evaluation settled it")))))
+          (finally
+            (d/close-room! room)))))))
+
 (deftest capture-runs-after-resource-cleanup-in-the-work-context
   (let [room (d/make-room {:id :capture-cleanup :ctx (rctx/world) :store (memory/make)})
         setup (evaluation/make-world-setup
