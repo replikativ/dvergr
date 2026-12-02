@@ -839,7 +839,11 @@
    `:max-parallelism`, `:max-attempts`, an exact `:world-setups` capability
    map for environments that name setup references, and `:protocols` likewise
    for protocol references. Every cell is the task's child: cancelling the
-   task cancels them, and it has stopped once it joined (K3).
+   task cancels them, and it has stopped once it joined (K3). A cancelled
+   cell can still have committed its Attempt (a cancel that arrives after an
+   evaluation's claim waits for its commit, `evaluation/evaluate`): what was
+   certified is in the store, not in the task's outcome, and a resumed run
+   keeps such a cell.
    Experiment batches initially require discard settlement; retained partial
    experiments need durable execution identity and recovery first.
 

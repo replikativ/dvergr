@@ -305,7 +305,10 @@
    a map from exact setup references to HOST WorldSetup capabilities.
    Optional :experiment-capabilities and :delegation-policy govern the
    candidates' child work, independently of the outer scoring capabilities.
-   Explicit empty scopes remain empty; absence retains trusted-host defaults."
+   Explicit empty scopes remain empty; absence retains trusted-host defaults.
+   A cancelled run can leave committed Attempts behind: read what was
+   certified from the store (`report`, `progress`), not from the task's
+   outcome; running again resumes from it."
   [room {:keys [capabilities team experiment parallelism benchmark parent-run
                 world-parent admit resume?]
          :or {parallelism 1 resume? true} :as options}]
