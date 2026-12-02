@@ -44,6 +44,8 @@
     :attempt/metrics
     {:verifier-trust :room
      :inputs-id #uuid "7e0c2a9b-3f4d-4e5a-b6c7-d8e9f0a1b2c3"
+     :context-id #uuid "3c4d5e6f-7a8b-4c9d-8e0f-1a2b3c4d5e6f"
+     :context-ref "c0ffee11-2233-4455-8677-8899aabbccdd"
      :experiment-content-id #uuid "11111111-2222-4333-8444-555555555555"
      :experiment-candidate :workflow/claude-haiku-4-5-0
      :experiment-repetition 2
@@ -104,7 +106,7 @@
 
 (deftest one-exported-line-has-schema-1-s-keys-and-types
   (let [t (exported-line attempt)]
-    (is (= #{"schema" "attempt" "environment" "bundle" "candidate" "model" "inputs-id"
+    (is (= #{"schema" "attempt" "environment" "bundle" "candidate" "model" "inputs-id" "context"
              "experiment" "repetition" "parent-run" "seed"
              "status" "reward" "checks" "verification" "failure" "timed-out?" "verifier-trust"
              "started-at" "elapsed-ms" "settlement"
@@ -121,13 +123,16 @@
       (is (string? (get t "candidate")))
       (is (string? (get t "model")))
       (is (uuid-string? (get t "inputs-id")))
+      (is (= #{"id" "ref"} (set (keys (get t "context")))))
+      (is (uuid-string? (get-in t ["context" "id"])))
+      (is (string? (get-in t ["context" "ref"])))
       (is (uuid-string? (get t "experiment")))
       (is (= 2 (get t "repetition")))
       (is (uuid-string? (get t "parent-run")))
       (is (= 7 (get t "seed")))
       (is (= "failed" (get t "status")))
-      (is (number? (get t "reward")))
-      (is (every? boolean? (vals (get t "checks"))))
+      (is (= 0.0 (get t "reward")) "the scalar reward, whole")
+      (is (= {"all?" false "completed?" false} (get t "checks")) "per criterion, whole")
       (is (map? (get t "verification")))
       (is (= {"kind" "model" "cause" "timed out after 60000 ms"} (get t "failure")))
       (is (true? (get t "timed-out?")))
@@ -173,13 +178,13 @@
   (let [bare (-> attempt
                  (update :attempt/environment dissoc :environment/metadata :environment/world)
                  (update-in [:attempt/receipt :attempt/metrics] dissoc
-                            :inputs-id :judge-spend :failure :timed-out? :verification
+                            :inputs-id :context-id :context-ref :judge-spend :failure :timed-out? :verification
                             :experiment-content-id :experiment-repetition))
         t (with-redefs [chat-context/load-messages (fn [_ _] [])
                         grounds/effect-log (fn [_ _] nil)
                         run/run (fn [_ _] nil)]
             (j/read-value (j/write-value-as-string (trajectory/trajectory {} bare))))]
-    (doseq [k ["bundle" "inputs-id" "experiment" "repetition" "parent-run" "seed"
+    (doseq [k ["bundle" "inputs-id" "context" "experiment" "repetition" "parent-run" "seed"
                "verification" "failure" "settlement" "judge-spend"]]
       (is (contains? t k) k)
       (is (nil? (get t k)) k))
@@ -194,4 +199,18 @@
                         run/run (fn [_ _] nil)]
             (j/read-value (j/write-value-as-string (trajectory/trajectory {} big))))]
     (is (= true (get-in t ["verification" "truncated"])))
-    (is (< 16384 (get-in t ["verification" "chars"])))))
+    (is (< 16384 (get-in t ["verification" "chars"])))
+    (is (= 0.0 (get t "reward")) "the reward is not part of the bound")
+    (is (= {"all?" false "completed?" false} (get t "checks")) "nor are the checks")))
+
+(deftest a-verdict-always-carries-its-reward-and-checks
+  ;; whatever the verifier measured beside them, and however much
+  (doseq [v [nil {} {:cells 3} {:rows (vec (range 100000))}]]
+    (let [a (assoc-in attempt [:attempt/receipt :attempt/metrics :verification] v)
+          t (with-redefs [chat-context/load-messages (fn [_ _] [])
+                          grounds/effect-log (fn [_ _] nil)
+                          run/run (fn [_ _] nil)]
+              (j/read-value (j/write-value-as-string (trajectory/trajectory {} a))))]
+      (is (number? (get t "reward")))
+      (is (map? (get t "checks")))
+      (is (every? boolean? (vals (get t "checks")))))))

@@ -1251,7 +1251,8 @@
               "effects on the Attempt's world (receipts: kind, resource, decision, idempotency, "
               "digest) and the verdict (reward, checks, the verifier's measurements, failure, "
               "timeout, verifier trust, spend with tokens per model, the judge's spend), timing "
-              "and settlement, and the cell (experiment, repetition, inputs id, bundle, seed). "
+              "and settlement, the cell (experiment, repetition, inputs id, bundle, seed) and the "
+              "content id of the context the model started with (attempt_detail returns it). "
               "Each trajectory names its `schema` (1, doc/evaluation-model.md). Inline (at most "
               "`limit`, default 20), or with `file` written as JSON lines under the state root's "
               "exports/ directory. `min-reward` keeps only Attempts scoring at least that.")
@@ -1279,15 +1280,18 @@
                   ts))))}
 
    :attempt/detail
-   {:doc "One certified Attempt with its evidence: transcript, calls, traces, result."
+   {:doc (str "One certified Attempt with its evidence (transcript, calls, traces, result) and "
+              "`context`: what its model started with (system prompt, tools offered, task "
+              "prompt), whose content id a trajectory names.")
     :authz {:action :read} ; `id` is looked up in `room` only
     :kind :read
     :schema [:map [:room Room] [:id [:string {:description "attempt id"}]]]
     :impl (fn [daemon {:keys [room id]}]
             (when-let [r (resolve-room daemon room)]
-              (attempt-data (some-> (:store r)
-                                    (rstore/-load-attempt (rstore/conversation-id r) (uuid-arg id)))
-                            {:full? true})))}
+              (let [a (some-> (:store r)
+                              (rstore/-load-attempt (rstore/conversation-id r) (uuid-arg id)))]
+                (some-> (attempt-data a {:full? true})
+                        (assoc :context (trajectory/run-context r a))))))}
 
    :scorecard/list
    {:doc "Completed Scorecards of a room, newest first, each with its leaderboard (candidates ranked by reward, then cost per pass)."

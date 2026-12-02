@@ -1746,11 +1746,12 @@
           (is (= "The result is 2." (:run/value result)))
           (is (uuid? (get-in result [:run/metrics :prompt-id])))
           (is (uuid? (get-in result [:run/metrics :inputs-id])))
+          (is (uuid? (get-in result [:run/metrics :context-id])))
           (is (= {:provider :codex-subscription
                   :model "codex-subscription-sol"
                   :model-steps 2
                   :usage {:used 0 :by-type {}}}
-                 (dissoc (:run/metrics result) :prompt-id :inputs-id)))
+                 (dissoc (:run/metrics result) :prompt-id :inputs-id :context-id :context-ref)))
           (is (= :completed (:run/status durable)))
           (is (uuid? (:run/chat-id durable)))
           (is (= 2 (count @calls)))
@@ -2194,7 +2195,7 @@
                       :usage {:used 0 :by-type {}
                               :unreported-types #{:input-tokens :output-tokens}}}
                      (dissoc (:run/metrics result)
-                             :prompt-id :inputs-id :model-steps)))
+                             :prompt-id :inputs-id :context-id :context-ref :model-steps)))
               (is (<= 1 (get-in result [:run/metrics :model-steps]) 2)
                   "cancellation may win before or after the worker acknowledges step two")
               (is (uuid? (get-in result [:run/metrics :prompt-id])))))))

@@ -9,6 +9,7 @@
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing use-fixtures]]
             [dvergr.agent.experiment.runner :as runner]
+            [dvergr.agent.program :as program]
             [dvergr.agent.review :as review]
             [dvergr.agent.run :as run]
             [dvergr.catalog.room :as room-wf]
@@ -440,6 +441,13 @@
                 (is (= (:spend-microdollars t) (get-in t [:spend :microdollars])))
                 (is (= {:input 1100 :output 25} (select-keys (get-in t [:spend :tokens]) [:input :output])))
                 (is (some? (:bundle t)) "a room workflow's bundle")
+                (testing "the context the model started with, by content id, fetched whole by attempt_detail"
+                  (let [{:keys [context]} (ops/invoke *daemon* dvergr.principal/local-principal :attempt/detail
+                                                      {:room (:room started) :id (:attempt t)})]
+                    (is (= #{:system-prompt :tools :task} (set (keys context))))
+                    (is (str/includes? (:task context) "Simmis"))
+                    (is (some #(= "write_file" (:name %)) (:tools context)))
+                    (is (= (get-in t [:context :id]) (str (program/context-id context))))))
                 (is (= "room" (:verifier-trust t)))
                 (is (some #(= "tool-result" (:role %)) (:messages t)) (pr-str (:messages t)))
                 (is (some #(= "fs/write" (:effect %)) (:effects t)) (pr-str (:effects t))))

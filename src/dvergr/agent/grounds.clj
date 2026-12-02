@@ -17,16 +17,21 @@
             [clojure.string :as str]
             [dvergr.artifact :as artifact]))
 
-(defn effect-log
-  "The receipts of an Attempt's effect log `ref` in `room`'s artifact store,
-   or nil when there is none."
+(defn artifact-value
+  "The value of artifact `ref` in `room`'s artifact store, or nil when there
+   is none."
   [room ref]
   (when ref
     (let [store (or (some-> room :store :artifacts)
                     (some-> room :store :conn artifact/datahike-store))]
       (some-> store
-              (artifact/get-value (or (parse-uuid (str ref)) ref))
-              :dvergr/effect-log))))
+              (artifact/get-value (or (parse-uuid (str ref)) ref))))))
+
+(defn effect-log
+  "The receipts of an Attempt's effect log `ref` in `room`'s artifact store,
+   or nil when there is none."
+  [room ref]
+  (:dvergr/effect-log (artifact-value room ref)))
 
 (defn attempt-receipts
   "The effect receipts of certified `attempt` of `room`."

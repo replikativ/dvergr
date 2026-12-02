@@ -109,6 +109,17 @@
     (let [n (count (pr-str v))]
       (if (<= n max-verification-chars) v {:truncated true :chars n}))))
 
+(defn run-context
+  "The context the Run of certified `attempt` started its model with, as the
+   Run stored it in `room` (its control room, `program/publish-context!`):
+   `{:system-prompt :tools :task}` for an LLM Run, `{:protocol
+   :protocol-inputs :task}` for a protocol Run; nil when the Run stored none
+   (a deterministic or SCI program, an Attempt from before contexts were
+   stored, a room without a store)."
+  [room attempt]
+  (when-let [ref (get-in attempt [:attempt/receipt :attempt/metrics :context-ref])]
+    (:dvergr/run-context (grounds/artifact-value room ref))))
+
 (defn trajectory
   "The trajectory of certified `attempt` of `room` (its control room), schema
    `schema`: every key is present, nil when the Attempt has no value for it."
@@ -141,7 +152,14 @@
      :parent-run (some-> (:run/parent durable) str)
      ;; the seed of the environment's injected faults, when it injects any
      :seed (get-in attempt [:attempt/environment :environment/world :effects :faults :seed])
+     ;; what the model started with (system prompt, tools offered, task
+     ;; prompt): its content id, and the artifact that holds it
+     ;; (`attempt_detail`'s `context`); nil for a program with no model
+     :context (when-let [id (:context-id metrics)]
+                {:id (str id) :ref (some-> (:context-ref metrics) str)})
      :status (some-> (:attempt/status receipt*) name)
+     ;; the verdict itself: the verifier's scalar reward and its per-criterion
+     ;; checks, always whole (only `verification` is bounded)
      :reward (:attempt/reward receipt*)
      :checks (:attempt/checks receipt*)
      :verification (verification (:verification metrics))

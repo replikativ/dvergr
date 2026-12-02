@@ -31,6 +31,7 @@
             [dvergr.agent.run :as run]
             [dvergr.agent.turn :as turn]
             [dvergr.agent.world :as world]
+            [dvergr.artifact :as artifact]
             [dvergr.chat.agent :as chat-agent]
             [dvergr.chat.context :as chat-context]
             [dvergr.chat.outcome :as turn-outcome]
@@ -472,6 +473,32 @@
     compaction (assoc :compaction (model-inputs compaction))
     (seq sandbox) (assoc :sandbox (extensions/refs sandbox))))
 
+(defn context-id
+  "The content id of a Run's starting context (`publish-context!`)."
+  [context]
+  (hasch/uuid [:dvergr/run-context context]))
+
+(defn- publish-context!
+  "The context a Run's model starts with, as plain data: for an LLM Run the
+   system prompt as sent, the tools offered (each one's name, description
+   and input schema, as dvergr offers them; the provider adapter renders them
+   in its wire format) and the task prompt; for a protocol Run what the
+   protocol presents beyond the AgentDef (its `:inputs`, e.g. tau2's system
+   prompt) and the task. Stored as a content-addressed artifact of
+   `control-room` when it has a store; the Run's metrics name it:
+   `{:context-id :context-ref}` (`:context-ref` only when stored)."
+  [control-room context]
+  (let [store (or (some-> control-room :store :artifacts)
+                  (some-> control-room :store :conn artifact/datahike-store))
+        ref (when store
+              (try (artifact/publish-value! store {:dvergr/run-context context} identity)
+                   (catch Throwable e
+                     (tel/log! {:level :warn :id ::context-not-stored :data {:error (ex-message e)}}
+                               "A Run's context could not be stored")
+                     nil)))]
+    (cond-> {:context-id (context-id context)}
+      ref (assoc :context-ref (str ref)))))
+
 (defn- with-experiment-inputs [inputs host-options]
   (cond-> inputs
     (and inputs (contains? host-options :experiment-capabilities))
@@ -668,14 +695,19 @@
      rc
      (constantly
       (cond->
-       {:prompt-id (:prompt-id inputs)
+       (merge
+        ;; what the model starts with, for a trajectory's consumer
+        (publish-context! control-room {:system-prompt sent
+                                        :tools (tool-inputs tool-map)
+                                        :task (result-content task)})
+        {:prompt-id (:prompt-id inputs)
         ;; what this Run presented to its model, as `run-inputs` predicts
         ;; it: what a resume compares
-        :inputs-id (inputs-id inputs)
-        :provider (:provider model-spec)
-        :model (:model model-spec)
-        :model-steps 0
-        :usage {}}
+         :inputs-id (inputs-id inputs)
+         :provider (:provider model-spec)
+         :model (:model model-spec)
+         :model-steps 0
+         :usage {}})
         (seq limits) (assoc :limits {:max-model-steps (:max-model-steps limits)
                                      :budget-dollars budget-dollars}))))
     (if resumed
@@ -946,7 +978,13 @@
                   pinned (pin-model (dissoc agent ::limits ::protocol))
                   inputs (run-inputs pinned protocol rc)]
               ;; what the protocol presents, as `run-inputs` predicts it
-              (update-llm-metrics! rc (constantly {:inputs-id (inputs-id inputs)}))
+              (update-llm-metrics! rc (constantly
+                                       (merge {:inputs-id (inputs-id inputs)}
+                                              (publish-context! control-room
+                                                                (cond-> {:protocol (:protocol inputs)
+                                                                         :task (result-content task)}
+                                                                  (contains? inputs :protocol-inputs)
+                                                                  (assoc :protocol-inputs (:protocol-inputs inputs)))))))
               (let [scope (some-> (resource/model-scope control-room run-id)
                                   (assoc :cancel? #(cancel-requested? rc)
                                          :dispatch-owner (:dispatch-owner rc)))]

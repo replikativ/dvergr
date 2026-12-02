@@ -418,14 +418,15 @@ types is a new schema (`dvergr.agent.trajectory/schema`, pinned by
 | `bundle` | uuid string or null | the workflow bundle's content id, for a catalog room workflow |
 | `candidate` | string | the AgentDef id |
 | `model` | string | the model the candidate ran |
-| `inputs-id` | uuid string or null | what the Run presented to the candidate (`program/run-inputs`: system prompt, tools, resolved model); null for a deterministic program |
+| `inputs-id` | uuid string or null | the content id of what the Run resolved at its start (`program/run-inputs`: the system prompt's id, the tools offered with their schemas, the model's registry entry, the interpreter version, sandbox extensions; for a protocol Run its ref and `:inputs`); what a resume compares. Null for a deterministic program |
+| `context` | object or null | what the model started with: `id` (uuid string, the content id of the system prompt as sent, the tools offered and the task prompt) and `ref` (string or null, the artifact that holds it); `attempt_detail {room id}` returns it whole as `context`. Null for a program with no model |
 | `experiment` | uuid string or null | the ExperimentDef's content id, for an experiment's cell |
 | `repetition` | integer or null | the cell's repetition. `experiment`, `candidate`, `environment.content-id` and `repetition` are the cell a resume keys on: one cell may have several Attempts (a cancelled evaluation can still commit, a stale cell re-runs); the newest is the cell's |
 | `parent-run` | uuid string or null | the Run the Attempt's Run ran under (a benchmark job's, a hiring Run's) |
 | `seed` | integer or null | the seed of the faults the environment injects (`:world :effects :faults`), when it injects any |
 | `status` | string | `completed`, `failed` or `cancelled` |
-| `reward` | number | the verifier's reward |
-| `checks` | object | check name → boolean |
+| `reward` | number | the verifier's scalar reward; always present, never truncated |
+| `checks` | object | the verifier's per-criterion checks, check name → boolean; always present, never truncated (only `verification` is bounded) |
 | `verification` | object or null | what the verifier measured beside its checks (its `:metrics`, e.g. cells compared and mismatched), as it reported it; when longer than 16384 characters as EDN, `{truncated: true, chars: n}` |
 | `failure` | object or null | why it did not complete: `kind` (`model`: the candidate's own failure, a verdict; any other kind is a fault of the path to the model, re-run, `experiment/verdict?`) and `cause` (string) |
 | `timed-out?` | boolean | its Run was stopped at the environment's deadline |
@@ -438,6 +439,19 @@ types is a new schema (`dvergr.agent.trajectory/schema`, pinned by
 | `judge-spend` | spend or null | what judging the Attempt cost (a workflow's judge, tau2's NL assertions): the experiment's cost, not the candidate's |
 | `messages` | array of messages | the candidate's model turns (below) |
 | `effects` | array of effects | the receipts of the effects on its world (below) |
+
+The context a model saw is not a function of `environment.content-id`: the
+system prompt is assembled at the Run's start from the candidate AgentDef
+(its prompt, tools, model), the toolset its runner chose (a catalog
+workflow's profile), Dvergr's own preamble and tool descriptions (its
+version) and the world's workspace (skills, AGENTS.md). `inputs-id` hashes
+most of that but not the task, and its content is not stored. So a
+trajectory names the context by `context.id`, and `attempt_detail` returns
+it: for an LLM Run `{system-prompt, tools, task}`, the tools as Dvergr
+offers them (name, description, input schema; the provider adapter renders
+them in its wire format); for a protocol Run `{protocol, protocol-inputs,
+task}`. The system prompt and the task prompt are also the first `system`
+and `user` messages of an LLM Run's `messages`.
 
 A **spend** is `microdollars` (integer, what was paid), `tokens` (`input`
 including cached input, `output`, `cache-read`, `cache-write`, `reasoning`:
