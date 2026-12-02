@@ -99,11 +99,16 @@ world is discarded, and the terminal Run stays in the store for diagnosis.
 | failed on the path to the model (`:failure {:kind :infrastructure}`), or another program error | yes, a fault |
 | cancelled by someone else while its candidate ran | yes, a fault |
 
-A fault Attempt records what happened for diagnosis and for resume (a resumed
-experiment re-runs its cell); it is not a verdict (`experiment/verdict?`), and
-its reward says nothing about the candidate. Consumers that learn from rewards
-(an RL loop, a trajectory export) keep verdicts only: `status`, `failure.kind`
-and `timed-out?` say which an Attempt is.
+A fault Attempt stays certified: it records what happened for diagnosis and
+for resume (a resumed experiment re-runs its cell). It is not a verdict
+(`experiment/verdict?`), and its reward says nothing about the candidate.
+Scorecards built from complete experiments (`:complete-only?`) and the
+report's paired comparisons count verdicts only. The trajectory export
+(`attempt_export`) and `attempt_list` return fault Attempts too, so a
+consumer that learns from rewards (an RL loop, preference pairs) must keep
+verdicts only: an Attempt whose `status` is `completed`, or `failed` or
+`cancelled` with `failure.kind` `model`. `timed-out?` true with any other
+`failure.kind` (or none) is a fault.
 
 The deadline's boundary is the candidate's return: the moment the Run's task
 has the candidate program's value (or its own failure), on the monotonic
