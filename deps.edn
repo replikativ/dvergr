@@ -62,8 +62,11 @@
         ;; (#402); a given-back end is silent and a synchronous savepoint
         ;; completion keeps its continuation's return (#403); formal (#404);
         ;; task and branch fast paths (#397).
+        ;; e98a3a1d: a release winds the world down: it closes every scope
+        ;; and cancels every run not in cleanup (#405); DOM addressing of
+        ;; unkeyed `for` items and repeated reads (#406).
         org.replikativ/spindel     {:git/url "https://github.com/replikativ/spindel"
-                                    :git/sha "9bb66726de13e6b0b21bacde2a46a173c75f211a"
+                                    :git/sha "e98a3a1dbff2d89e64e234bf21a15d352f3ab023"
                                     :exclusions [org.replikativ/yggdrasil]}
         ;; probabilistic inference in forkable worlds, split out of spindel:
         ;; the sandbox's infer/ and dist/ namespaces (foerster.core, .dist).
