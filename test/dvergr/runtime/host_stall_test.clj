@@ -5,7 +5,8 @@
   (:require [clojure.test :refer [deftest is testing]]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.runtime.host :as host]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [dvergr.runtime.host-scope :as host-scope]
+            [org.replikativ.spindel.core :as spindel]))
 
 (defn- silent-stream
   "An input stream that sends nothing until closed (as an HTTP response body
@@ -18,15 +19,15 @@
 
 (defn- in-world [f]
   (let [w (rctx/world)]
-    (try (binding [v2/*world* w] (f))
+    (try (binding [spindel/*world* w] (f))
          (finally
-           (v2/release-world! w)
-           (is (true? (v2/await-complete w 5000 false)) "the world completes")))))
+           (spindel/release-world! w)
+           (is (true? (spindel/await-complete w 5000 false)) "the world completes")))))
 
 (defn- outcome
   "The task's value, or the data of its error."
   [t]
-  (try (v2/value t 10000 ::timeout)
+  (try (spindel/value t 10000 ::timeout)
        (catch clojure.lang.ExceptionInfo e (assoc (ex-data e) :message (ex-message e)))))
 
 (deftest a-stalled-stream-cancels-its-work-which-joins
@@ -35,33 +36,33 @@
      (let [closed (promise)
            returned (promise)
            in (silent-stream closed)
-           t (v2/task
+           t (spindel/task
               (host/stall-bounded
-               (host/on-cancel! #(.close in))
-               (host/watch-stream! {:stall-ms 300 :data {:provider :test}})
+               (host-scope/on-cancel! #(.close in))
+               (host-scope/watch-stream! {:stall-ms 300 :data {:provider :test}})
                (try (.read in)
                     (finally (deliver returned true)))))
            r (outcome t)]
        (is (= ::host/stalled (:type r)) (pr-str r))
        (is (= 300 (:stall-ms r)))
        (is (= :test (:provider r)) "the arm's data is in the error")
-       (is (true? (v2/await-joined t 5000 false)) "the task joins")
+       (is (true? (spindel/await-joined t 5000 false)) "the task joins")
        (is (realized? closed) "the stream was closed")
        (is (realized? returned) "the work returned before the join")))))
 
 (deftest a-stream-that-makes-progress-is-not-stalled
   (in-world
    (fn []
-     (let [t (v2/task
+     (let [t (spindel/task
               (host/stall-bounded
-               (host/watch-stream! {:stall-ms 400})
-               (dotimes [_ 8] (Thread/sleep 150) (host/progress!))
-               (host/unwatch-stream!)
+               (host-scope/watch-stream! {:stall-ms 400})
+               (dotimes [_ 8] (Thread/sleep 150) (host-scope/progress!))
+               (host-scope/unwatch-stream!)
                ;; nothing armed: a long pause (a tool running) is no stall
                (Thread/sleep 1200)
                :done))]
        (is (= :done (outcome t)))
-       (is (true? (v2/await-joined t 5000 false)))))))
+       (is (true? (spindel/await-joined t 5000 false)))))))
 
 (deftest a-soft-stop-runs-once-while-the-stream-is-silent
   (in-world
@@ -70,11 +71,11 @@
            stop? (atom false)
            stops (atom 0)
            in (silent-stream closed)
-           t (v2/task
+           t (spindel/task
               (host/stall-bounded
-               (host/watch-stream! {:stall-ms 60000
-                                    :stop? #(deref stop?)
-                                    :stop! #(do (swap! stops inc) (.close in))})
+               (host-scope/watch-stream! {:stall-ms 60000
+                                          :stop? #(deref stop?)
+                                          :stop! #(do (swap! stops inc) (.close in))})
                (try (.read in) :read
                     (catch java.io.IOException _ :stopped))))]
        (Thread/sleep 200)
@@ -89,29 +90,29 @@
      (let [closed (promise)
            in (silent-stream closed)
            started (promise)
-           t (v2/task
+           t (spindel/task
               (host/stall-bounded
-               (host/on-cancel! #(.close in))
-               (host/watch-stream! {:stall-ms 60000})
+               (host-scope/on-cancel! #(.close in))
+               (host-scope/watch-stream! {:stall-ms 60000})
                (deliver started true)
                (.read in)))]
        (is (true? (deref started 5000 false)))
-       (v2/cancel-task! t)
-       (is (true? (v2/await-joined t 5000 false)) "the timer and the work joined")
+       (spindel/cancel-task! t)
+       (is (true? (spindel/await-joined t 5000 false)) "the timer and the work joined")
        (is (realized? closed))))))
 
 (deftest outside-stall-bounded-work-the-watch-is-a-no-op
   (testing "host code that arms with no watch bound"
-    (is (nil? (host/watch-stream! {:stall-ms 1})))
-    (is (nil? (host/progress!)))
-    (is (nil? (host/unwatch-stream!)))))
+    (is (nil? (host-scope/watch-stream! {:stall-ms 1})))
+    (is (nil? (host-scope/progress!)))
+    (is (nil? (host-scope/unwatch-stream!)))))
 
 (def ^:dynamic *conveyed* nil)
 
 (deftest host-executor-conveys-the-callers-bindings
   (binding [*conveyed* :caller]
-    (is (= :caller @(host/submit! #(do (set! *conveyed* :task) :caller))))
+    (is (= :caller @(host-scope/submit! #(do (set! *conveyed* :task) :caller))))
     (is (= :caller *conveyed*) "a set! in the task stays in the task"))
   (let [seen (promise)]
-    (binding [*conveyed* :caller] (host/settle! #(deliver seen *conveyed*)))
+    (binding [*conveyed* :caller] (host-scope/settle! #(deliver seen *conveyed*)))
     (is (nil? (deref seen 5000 ::timeout)) "settle! runs with no bindings")))

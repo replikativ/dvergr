@@ -23,9 +23,9 @@
             [dvergr.system.rooms :as srooms]
             [dvergr.test-support :as test-support]
             [geschichte.repo :as repo]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [dvergr.rooms :as rooms]
-            [org.replikativ.spindel.v2.yggdrasil :as vygg]))
+            [org.replikativ.spindel.yggdrasil :as ygg]))
 
 ;; The daemon's control plane (its control world, the peer bus, the rooms
 ;; tree) for one test; rooms are worlds of their own, `:ctx` forks are layer
@@ -110,18 +110,18 @@
                    :factory (fn [_]
                               (throw (ex-info "clone failed" {:type ::clone-failed}))))
         discarded (atom [])
-        discard! vygg/discard!]
+        discard! ygg/discard!]
     (d/join parent bad)
     (is (thrown-with-msg?
          clojure.lang.ExceptionInfo #"clone failed"
-         (with-redefs [vygg/discard!
+         (with-redefs [ygg/discard!
                        (fn [fork & args]
                          (swap! discarded conj fork)
                          (apply discard! fork args))]
            (d/fork-room parent {:isolation :ctx}))))
     (is (= 1 (count @discarded)) "the unpublished fork was discarded")
-    (is (= :discarded (:status (vygg/status (first @discarded)))))
-    (is (true? (v2/await-complete (:world (first @discarded)) 10000 false))
+    (is (= :discarded (:status (ygg/status (first @discarded)))))
+    (is (true? (spindel/await-complete (:world (first @discarded)) 10000 false))
         "its world was closed")
     (is (empty? (registry/children (:id parent)))
         "no partially constructed Room became reachable")
@@ -157,7 +157,7 @@
         discarded (atom 0)
         fork (with-redefs [peer-bus/post! (fn [_ _]
                                             (throw (ex-info "observer unavailable" {})))
-                           vygg/discard! (fn [& _] (swap! discarded inc))]
+                           ygg/discard! (fn [& _] (swap! discarded inc))]
                (d/fork-room parent {:isolation :ctx}))]
     (try
       (is (identical? fork (registry/lookup (:id fork)))
@@ -191,7 +191,7 @@
         handle (d/fork-handle fork)]
     (commit-in! fork "m.txt" "m")
     (d/merge-room parent fork)
-    (is (= :merged (:status (vygg/status handle))))
+    (is (= :merged (:status (ygg/status handle))))
     (is (= "m" (String. ^bytes (repo/read (:conn (geschichte/current-workspace (:ctx parent))) "m.txt")
                         "UTF-8"))
         "the fork's commit landed in the parent's workspace")
@@ -209,14 +209,14 @@
     (try
       (with-redefs [peer-bus/current (constantly later-bus)]
         (d/discard fork))
-      (is (= :discarded (:status (vygg/status handle))))
+      (is (= :discarded (:status (ygg/status handle))))
       (let [evts (peer-events-of-type :dvergr/fork-discarded)]
         (is (= 1 (count evts)))
         (is (= (:id fork) (:dvergr/origin (first evts)))))
       (is (empty? (bus/log later-bus)) "a later peer bus never receives the old fork's event")
       (finally
-        (v2/release-world! later-world)
-        (is (true? (v2/await-complete later-world 5000 false)))))
+        (spindel/release-world! later-world)
+        (is (true? (spindel/await-complete later-world 5000 false)))))
     (is (nil? (peer-bus/post! later-bus {:type :dvergr/fork-discarded}))
         "a retired peer bus has no live destination")))
 
@@ -442,7 +442,7 @@
   ;; the caller compensates, and the fork stays open for a later adoption
   (let [parent (two-store-room :transfer-after-prepare)
         fork (worked-fork parent)
-        result (with-redefs [vygg/transfer! (fn [& _] (throw (ex-info "transfer interrupted" {})))]
+        result (with-redefs [ygg/transfer! (fn [& _] (throw (ex-info "transfer interrupted" {})))]
                  (adopt fork [:proposal 10]))]
     (is (= {:ok? false :prepared? true :receipt [:receipt (:fork/id (d/fork-descriptor fork))]}
            (select-keys result [:ok? :prepared? :receipt])))

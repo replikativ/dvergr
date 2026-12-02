@@ -12,7 +12,7 @@
             [dvergr.sandbox.workspace]
             [malli.core :as m]
             [dvergr.runtime.ctx :as runtime]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (def ^:private agent-facing-namespaces
   '#{dvergr.room dvergr.agent dvergr.agents dvergr.actors dvergr.skills dvergr.tasks
@@ -45,7 +45,7 @@
                                     (str/join "\n  " missing))))
         (testing "every schema compiles"
           (is (empty? broken) (str/join "\n  " broken))))
-      (finally (v2/release-world! ec)))))
+      (finally (spindel/release-world! ec)))))
 
 (deftest sandbox-stdlib-schemas-compile-in-sci
   ;; The stdlib's own bb tests compile its schemas under babashka; this checks
@@ -72,4 +72,4 @@
             (let [r (sandbox/eval-code sci-ctx code :execution-context ec)]
               (is (:success r) (str (get-in r [:error :message])))
               (is (= [] (:value r)) "every public stdlib fn has a schema that compiles in SCI")))
-          (finally (v2/release-world! ec)))))))
+          (finally (spindel/release-world! ec)))))))

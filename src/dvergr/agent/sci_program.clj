@@ -3,10 +3,11 @@
    This host namespace is never injected into SCI."
   (:require [clojure.string :as str]
             [dvergr.sandbox :as sandbox]
+            [dvergr.sandbox.retired :as retired]
             [dvergr.runtime.allocation :as allocation]
             [sci.core :as sci]
             [sci.ctx-store :as ctx-store]
-            [org.replikativ.spindel.v2.core :as v2])
+            [org.replikativ.spindel.core :as spindel])
   (:import [java.io Writer]
            [java.nio.charset StandardCharsets]))
 
@@ -105,7 +106,7 @@
   [interpreter {:keys [source entrypoint args] :as program} task check-run!]
   ;; no inline turns (spec H2, Z#79): no other task's slice runs on the
   ;; program's thread
-  (v2/no-inline
+  (spindel/no-inline
    (allocation/call-with-scope
     (fn []
       (validate! program)
@@ -113,7 +114,7 @@
             memory-check! (sandbox/make-resource-limits)
            ;; the program's own code only: inside a run's slice (one of its
            ;; tasks) only the slice budget applies (`make-resource-limits`)
-            check! #(if (v2/active-run)
+            check! #(if (spindel/in-run?)
                       (memory-check!)
                       (do (when-let [e @failure] (throw e)) (check-run!) (memory-check!)))
             out (diagnostic-writer failure)
@@ -128,6 +129,7 @@
         (ctx-store/with-ctx interpreter
           (sci/binding [sci/out (:writer out) sci/err (:writer err)]
             (check!)
+            (retired/check! source)
             (sci/eval-string* interpreter source)
             (check!)
             (let [value (sci/eval-form interpreter invocation)

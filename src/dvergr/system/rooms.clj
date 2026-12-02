@@ -4,7 +4,7 @@
 
    A room's own KB (datahike) and repo (a Geschichte workspace) are registered as **yggdrasil
    systems** in the room's world (`dvergr.substrate.systems`, over spindel's
-   v2 layer), so they fork + merge with the room (as its messages store does)
+   yggdrasil layer), so they fork + merge with the room (as its messages store does)
    and resolve **fork-aware**. The registry (`dvergr.system.db`) records *which*
    systems a room owns/attaches and with what permission; this namespace turns
    that into the concrete, world-resolved stores the sandbox/tools use:
@@ -18,7 +18,7 @@
                           vocabulary through `set-grant-permits!`).
 
    Resolvers take the world as their first argument (a room's `:ctx`, or
-   `v2/current-world` in `offload` work) and refuse nil (P6). No manual conn
+   `spindel/current-world` in `offload` work) and refuse nil (P6). No manual conn
    caching — yggdrasil owns resolution."
   (:require [datahike.api :as d]
             [clojure.java.io :as io]
@@ -45,14 +45,14 @@
             [yggdrasil.adapters.datahike :as dh-adapter]
             [dvergr.substrate.systems :as systems]
             [dvergr.system.forks :as forks]
-            [org.replikativ.spindel.v2.core :as v2]
-            [org.replikativ.spindel.v2.yggdrasil :as v2-ygg]
+            [org.replikativ.spindel.core :as spindel]
+            [org.replikativ.spindel.yggdrasil :as ygg]
             [taoensso.telemere :as tel]
             [yggdrasil.gc :as ygg-gc]
             [yggdrasil.protocols :as ygg-protocols]
             [dvergr.substrate.load :as load]))
 
-;; room-id → the room's OWN world (RF5 S2): an independent v2 world holding
+;; room-id → the room's OWN world (RF5 S2): an independent world holding
 ;; ONLY this room's systems (msgs/kb/repo), so forking the room branches just
 ;; those — not the whole daemon. A daemon-global host atom (it must NOT itself
 ;; fork). The room RUNS in this world; its identity is in the host registry.
@@ -69,9 +69,9 @@
   (some? (rctx/world-token ctx)))
 
 (defn- assert-host!
-  "Refuse inside a v2 body: room lifecycle runs on host threads."
+  "Refuse inside a body: room lifecycle runs on host threads."
   [msg]
-  (when (v2/active-run)
+  (when (spindel/in-run?)
     (throw (ex-info msg {:type ::requires-host}))))
 
 (defn- cache-context! [id ctx owner]
@@ -120,7 +120,7 @@
    the exact registered Room once; never attach a later replacement to it."
   [id room]
   (let [entry (assert-readable-entry! id (get @room-ctxs id))]
-    (when-not (and (uuid? id) entry (not (v2/active-run))
+    (when-not (and (uuid? id) entry (not (spindel/in-run?))
                    (canonical-world? (:ctx entry))
                    (identical? (:ctx entry) (:ctx room))
                    (= (:slug entry) (:slug room))
@@ -143,7 +143,7 @@
    files, commits, control rows and permanent checkpoint pins are preserved.
    Missing ownership or uncertain release is a hold, never guessed success."
   [id room]
-  (when-not (and (uuid? id) room (not (v2/active-run)) (canonical-world? (:ctx room)))
+  (when-not (and (uuid? id) room (not (spindel/in-run?)) (canonical-world? (:ctx room)))
     (throw (ex-info "Room retirement requires a host thread and the room's own world"
                     {:type ::requires-host})))
   (room-registry/with-close-reservation!
@@ -209,11 +209,11 @@
   (assert-host! "Room retirement runs on a host thread")
   (when-let [{:keys [ctx owner] :as entry} (get @room-ctxs id)]
     (when-not owner (assert-readable-entry! id entry))
-    (when (or room (v2/complete? ctx))
+    (when (or room (spindel/complete? ctx))
       (let [room (or room (:room entry))
             row (some-> room :slug sdb/room-by-slug)]
         (when-not (and (= id (:room/id row)) (:room/archived-at row)
-                       (identical? ctx (:ctx room)) (v2/complete? ctx)
+                       (identical? ctx (:ctx room)) (spindel/complete? ctx)
                        (or (nil? (:room entry)) (identical? room (:room entry)))
                        (nil? (room-registry/lookup (:id room))))
           (throw (ex-info "Room release requires its exact archived world"
@@ -545,7 +545,7 @@
       nil)))
 
 (defn- fork-room-ctx
-  "A new room's own world: an independent v2 world (`dvergr.runtime.ctx/world`).
+  "A new room's own world: an independent world (`dvergr.runtime.ctx/world`).
    It inherits nothing from the daemon; the room registers its own systems
    into it afterwards."
   []
@@ -664,7 +664,7 @@
         (catch Throwable error
           (swap! room-hydration-errors assoc id error)
           (when-not (retained-preparation? error)
-            (v2/release-world! room-ctx))
+            (spindel/release-world! room-ctx))
           (throw error)))))
   (room-ctx-for id))
 
@@ -693,7 +693,7 @@
 (defn provision-profiled-room!
   "HOST ONLY explicit creation, not a transport/authorization API. Options are
    the closed room-intent/create! input; trusted policies are a separate host
-   argument. Requires a host thread (not a v2 body).
+   argument. Requires a host thread (not a body).
    :type defaults to :project; :personal-ai requires :owner-id. The requested
    type is recorded before native initialization and retained at publication.
 
@@ -757,10 +757,10 @@
           (throw error))))))
 
 (defn provision-room!
-  "Create a room/project with its OWN execution context (RF5 S2) holding its own
+  "Create a room/project with its OWN world (RF5 S2) holding its own
    messages store + KB + repo as yggdrasil systems, recorded in the system DB and
    attached `:owner`. The room runs on this ctx (its bus/turn/composite), so a
-   later `fork-context (:ctx room)` branches ONLY these systems. Idempotent on
+   later fork of `(:ctx room)` branches ONLY these systems. Idempotent on
    `slug`. Host only; the room gets a world of its own.
    Returns `{:room-id … :room-ctx …}` (`:existing? true` if already provisioned).
 
@@ -1104,7 +1104,7 @@
    metadata, committed when the fork merges (port step 5c), so a discarded
    fork never leaves a grant that `hydrate-rooms!` would resurrect."
   [w room-id grant]
-  (when-not (v2-ygg/fork? w)
+  (when-not (ygg/fork? w)
     (sdb/attach! room-id (sdb/register-system! grant) :owner)))
 
 (defn create-room-book!
@@ -1119,7 +1119,7 @@
             conn (sdh/provision! {:cfg (store-cfg path) :schema? false :register? false})]
         (kontor-book/register-book! w conn (book-system-name path) {:grant (assoc grant :room-id room-id)}
                                     ;; F8: discarding the fork deletes it
-                                    (when (v2-ygg/fork? w) forks/child-only-cleanup))
+                                    (when (ygg/fork? w) forks/child-only-cleanup))
         (grant-system! w room-id grant)
         (room-book-conn w room-id))))
 
@@ -1142,7 +1142,7 @@
                                             :system-name (data-system-name path) :system-type :data
                                             :meta {:grant (assoc grant :room-id room-id)}}
                                      ;; F8: discarding the fork deletes it
-                                     (v2-ygg/fork? w) (assoc :policy {:cleanup forks/child-only-cleanup})))]
+                                     (ygg/fork? w) (assoc :policy {:cleanup forks/child-only-cleanup})))]
         (grant-system! w room-id grant)
         conn)))
 
@@ -1670,8 +1670,8 @@
    deltas omit that). When the diff cannot be read, every inherited system
    maps to nil."
   [fork]
-  (let [locators (v2-ygg/locators fork)
-        diff (try (v2-ygg/diff fork) (catch Throwable _ ::unreadable))
+  (let [locators (ygg/locators fork)
+        diff (try (ygg/diff fork) (catch Throwable _ ::unreadable))
         introduced (into {} (keep (fn [[sid {:keys [child-only]}]] (when child-only [sid ::introduced])))
                          locators)]
     (if (= ::unreadable diff)
@@ -1740,14 +1740,14 @@
    prevent a no-op merge. Discard and persistence-only retries need no
    write grant. A fresh preflight, not a transaction with a grant writer."
   [slug fork]
-  (when-not (v2-ygg/fork-handle? fork)
+  (when-not (ygg/fork-handle? fork)
     (throw (ex-info "Merge permission check requires a layer Fork"
                     {:type ::invalid-fork-handle})))
   (let [room-id (:room/id (sdb/room-by-slug slug))]
     (when-not room-id
       (throw (ex-info "Cannot resolve the adopted world's origin room"
                       {:type ::merge-not-permitted :room/slug slug})))
-    (let [descriptor (v2-ygg/describe fork)
+    (let [descriptor (ygg/describe fork)
           _ (when-not (:partition-of descriptor)
               (throw (ex-info "Merge permission check requires a fixed partition leaf"
                               {:type ::merge-scope-not-fixed})))

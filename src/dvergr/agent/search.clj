@@ -45,7 +45,7 @@
             [dvergr.room.registry :as rreg]
             [dvergr.room.store :as store]
             [dvergr.rooms.forks :as forks]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (def policies #{:automatic :review :keep-all})
 
@@ -329,7 +329,7 @@
   (validate-options! opts)
   (let [search-id (or search-id (random-uuid))]
     (with-search-lock search-id
-      (binding [v2/*world* (:ctx room)]
+      (binding [spindel/*world* (:ctx room)]
         (let [run-ids (mapv run-id-of members)
               _ (let [known (get (swap! search-members update search-id #(or % (set run-ids))) search-id)]
                   (when (not= known (set run-ids))

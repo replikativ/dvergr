@@ -19,7 +19,7 @@
             [dvergr.resource.lifecycle :as lifecycle]
             [dvergr.room.store :as store]
             [konserve.core :as k]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [dvergr.agent.wait-support :refer [await!]]))
 
 (deftest partial-next-step-input-does-not-replace-the-completed-prefix
@@ -86,7 +86,7 @@
                   (fn [& args]
                     ;; the gap's own write, held: it runs as host work, off
                     ;; the engine
-                    (deliver entered {:in-run? (boolean (v2/active-run))})
+                    (deliver entered {:in-run? (spindel/in-run?)})
                     (try
                       (let [interrupted? (volatile! false)]
                         ;; held until the test releases it; an interrupt (the
@@ -110,7 +110,7 @@
                (is (map? entry))
                (is (false? (:in-run? entry)) "the capture is host work, not engine work")
                (discourse/spawn-in! (await! work-room 1000 "the Run's work room")
-                                    #(v2/task (deliver engine-progress :ran))))
+                                    #(spindel/task (deliver engine-progress :ran))))
              (is (= :ran (deref engine-progress 30000 ::timeout))
                  "The Run world's engine remains available while the capture is held")
              (program/cancel! handle)

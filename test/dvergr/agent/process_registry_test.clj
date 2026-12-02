@@ -5,15 +5,15 @@
             [dvergr.agent.process :as proc]
             [dvergr.chat.context :as cc]
             [dvergr.runtime.ctx :as rctx]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (defn- completed-world-ref [register?]
   (let [w (rctx/world)
         c (cc/create-chat-context {:with-sci? false :execution-context w :db-conn nil})]
     (when register? (proc/complete! (proc/register! c {:description "x"})))
     (cc/close-chat! c)
-    (v2/release-world! w)
-    (v2/await-complete w 5000 nil)
+    (spindel/release-world! w)
+    (spindel/await-complete w 5000 nil)
     (java.lang.ref.WeakReference. w)))
 
 (deftest a-completed-world-with-processes-is-collected

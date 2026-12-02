@@ -6,7 +6,7 @@
             [dvergr.chat.schema :as schema]
             [datahike.api :as dh]
             [dvergr.runtime.ctx :as runtime]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 ;; ============================================================================
 ;; Token Estimation Tests
@@ -49,7 +49,7 @@
                    (assoc ~opts :execution-context world# :chat-id id#))]
          (try ~@body (finally (chat-ctx/close-chat! ~ctx))))
        (finally
-         (try (v2/release-world! world#)
+         (try (spindel/release-world! world#)
               (finally (when (dh/database-exists? config#)
                          (dh/delete-database config#))))))))
 

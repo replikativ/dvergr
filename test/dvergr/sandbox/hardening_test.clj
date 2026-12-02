@@ -24,7 +24,7 @@
             [dvergr.tools :as tools]
             [dvergr.tools.llm-call :as llm-call]
             [dvergr.runtime.ctx :as runtime]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [sci.core :as sci]))
 
 (defn- with-sandbox [f]
@@ -33,7 +33,7 @@
     (try
       (sandbox/setup-agent-namespaces! sci-ctx ec)
       (f sci-ctx ec)
-      (finally (v2/release-world! ec)))))
+      (finally (spindel/release-world! ec)))))
 
 (defn- eval-in [sci-ctx ec code]
   (let [r (sandbox/eval-code sci-ctx code :execution-context ec :timeout-ms 10000)]

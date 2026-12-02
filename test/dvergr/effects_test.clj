@@ -31,7 +31,7 @@
             [dvergr.scheduler.core]
             [dvergr.tools.llm-call :as llm-call]
             [sci.core :as sci]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [yggdrasil.gc]))
 
 (defn- boundary
@@ -186,15 +186,15 @@
         sink (effects/make-sink)]
     (try
       (runtime-ctx/install-sandbox-binding! ec cap (assoc binding :capability-id cap))
-      (binding [v2/*world* ec]
+      (binding [spindel/*world* ec]
         (sandbox/setup-agent-namespaces! sci-ctx ec :base-path (str root)
                                          :capability-id cap :receipts sink))
       (f {:root root :sink sink
-          :eval #(binding [v2/*world* ec]
+          :eval #(binding [spindel/*world* ec]
                    (let [r (sandbox/eval-code sci-ctx %)]
                      (if (:success r) {:ok (:value r)} {:err (get-in r [:error :message])})))})
       (finally
-        (v2/release-world! ec)
+        (spindel/release-world! ec)
         (doseq [f (reverse (file-seq root))] (.delete f))))))
 
 (deftest sandbox-files-pass-the-boundary
@@ -243,7 +243,7 @@
         (turn/rebind-working-ctx! cctx {:execution-ctx ec :effects [[:admit effects/all-classes]]})
         (is (= [[:admit #{:read}]] (handlers)) "admitting everything later does not widen")
         (is (some? (:receipts cctx)) "the working context owns its receipts"))
-      (finally (v2/release-world! ec)))))
+      (finally (spindel/release-world! ec)))))
 
 (deftest every-routed-capability-is-decided-before-it-runs
   (let [sink (effects/make-sink)
@@ -296,12 +296,12 @@
             (is (:success r) (pr-str {:opts opts :error (:error r)}))
             (is (nat-int? (get-in r [:meter :cpu-ms])) (str opts))
             (is (<= (get-in r [:meter :cpu-ms]) (+ 50 (get-in r [:meter :wall-ms]))))))
-        (finally (v2/release-world! ec)))))
+        (finally (spindel/release-world! ec)))))
   (testing "clojure_eval records it on the working context's receipts"
     (let [ec (runtime-ctx/world)]
       (try
         (let [cctx (turn/new-working-ctx {:execution-ctx ec :title "meter" :durable? false})
-              r (binding [v2/*world* ec]
+              r (binding [spindel/*world* ec]
                   (tools/execute "clojure_eval" {:code "(+ 1 2)"}
                                  (tools/make-context {:principal dvergr.principal/local-principal :sci-ctx (chat-context/sci-context-in cctx ec)
                                                       :chat-ctx cctx :execution-ctx ec
@@ -310,7 +310,7 @@
           (is (= :success (:type r)))
           (is (= :eval/run (:effect (last @(:receipts cctx)))))
           (is (nat-int? (get-in (last @(:receipts cctx)) [:resource :wall-ms]))))
-        (finally (v2/release-world! ec))))))
+        (finally (spindel/release-world! ec))))))
 
 (deftest database-writes-pass-the-boundary
   (with-world-sandbox {:agent-id :var}
@@ -333,7 +333,7 @@
       (let [other (d/make-room {:id :authority-other :ctx (runtime-ctx/world)
                                 :store (memory/make)})]
         (try
-          (binding [v2/*world* ec]
+          (binding [spindel/*world* ec]
             (let [fx (effects/boundary-resolver (constantly {:agent-id :var :room-runtime-id (:id home)})
                                                 sink
                                                 {:relations #(authority/relations (rreg/list-rooms))})
@@ -462,15 +462,15 @@
           root (.getAbsoluteFile (doto (io/file (System/getProperty "java.io.tmpdir") (str "world-" (random-uuid))) .mkdirs))]
       (try
         (effects/install-world! ec [[:read-only]])
-        (binding [v2/*world* ec]
+        (binding [spindel/*world* ec]
           (sandbox/setup-agent-namespaces! sci-ctx ec :base-path (str root))
           (is (re-find #"read-only" (str (get-in (sandbox/eval-code sci-ctx "(spit \"x\" \"y\")") [:error :message])))))
-        (finally (v2/release-world! ec) (doseq [f (reverse (file-seq root))] (.delete f))))))
+        (finally (spindel/release-world! ec) (doseq [f (reverse (file-seq root))] (.delete f))))))
   (testing "a fork inherits its world's handlers and adds its own without touching the parent"
     (let [home (d/make-room {:id :world-effects-home :ctx (runtime-ctx/world) :store (memory/make)})
           ec (:ctx home)]
       (try
-        (binding [v2/*world* ec]
+        (binding [spindel/*world* ec]
           (effects/install-world! ec [[:admit #{:read :write}]])
           (let [ops (ns-kb/room-ops-map ec nil (select-keys home [:id :incarnation]))
                 fork (rreg/lookup (:id (('fork! ops) (:id home))))]
@@ -528,7 +528,7 @@
         (effects/perform! b {:effect :fs/read :resource {:path "a"}} (constantly "x"))
         (is (= 2 (count @own) (count @world)) "both sinks have every receipt")
         (is (= {:blocked 1} (effects/denials @world))))
-      (finally (v2/release-world! ec)))))
+      (finally (spindel/release-world! ec)))))
 
 (deftest writes-are-bounded-by-a-quota
   (let [q (effects/quota! {:bytes 10})
@@ -558,7 +558,7 @@
       (let [cctx (turn/new-working-ctx {:execution-ctx ec :title "tools" :durable? false :agent-id :mcp/code
                                         :effects [[:read-only]]})
             tctx (tools/make-context {:principal dvergr.principal/local-principal :cwd (str root) :chat-ctx cctx :execution-ctx ec})
-            run #(binding [v2/*world* ec] (tools/execute %1 %2 tctx))]
+            run #(binding [spindel/*world* ec] (tools/execute %1 %2 tctx))]
         (testing "a read runs; a write is refused by the world's read-only mode and never happens"
           (is (re-find #"inside" (str (:content (run "read_file" {:path "notes.md"})))))
           (let [w (run "write_file" {:path "out.md" :content "x"})]
@@ -568,7 +568,7 @@
         (testing "both are receipted on the chat"
           (is (= [:fs/read :fs/write] (mapv :effect (filter #(#{:fs/read :fs/write} (:effect %)) @(:receipts cctx)))))))
       (finally
-        (v2/release-world! ec)
+        (spindel/release-world! ec)
         (doseq [f (reverse (file-seq root))] (.delete f))))))
 
 (defn- with-sys-conn
@@ -604,7 +604,7 @@
                                             :effects [[:read-only]]})
                 tctx (tools/make-context {:principal dvergr.principal/local-principal :cwd (str root) :chat-ctx cctx :execution-ctx ec :db-conn conn
                                           :isolation :native})
-                run #(binding [v2/*world* ec] (tools/execute %1 %2 tctx))]
+                run #(binding [spindel/*world* ec] (tools/execute %1 %2 tctx))]
             (with-redefs [dvergr.agent.persona/write-prompt! (touch :profile)
                           llm-call/cheap-llm-call (fn [& _] (swap! touched conj :model) {:text "x"})
                           dvergr.scheduler.core/create-schedule! (touch :schedule)
@@ -648,7 +648,7 @@
                 (is (re-find #"Seed" (str (:content (run "knowledge_search" {:operation "top"})))))
                 (is (= :success (:type (run "budget" {})))))))))
       (finally
-        (v2/release-world! ec)
+        (spindel/release-world! ec)
         (doseq [f (reverse (file-seq root))] (.delete f))))))
 
 (deftest the-workspace-write-gate-is-one-function
@@ -693,12 +693,12 @@
                                                 "nil-effect" (tool "nil-effect" :effect (fn [_] nil))
                                                 "bogus" (tool "bogus" :effect :bogus)
                                                 "reads" (tool "reads" :effect (fn [_] :reads))}})
-              run #(binding [v2/*world* ec] (tools/execute % {} tctx))]
+              run #(binding [spindel/*world* ec] (tools/execute % {} tctx))]
           (doseq [n ["mystery" "write_file" "nil-effect" "bogus"]]
             (is (denied? (run n)) n))
           (is (= :success (:type (run "reads"))) "a tool that says it reads runs")
           (is (= ["reads"] @ran)))
-        (finally (v2/release-world! ec) (doseq [f (reverse (file-seq root))] (.delete f)))))))
+        (finally (spindel/release-world! ec) (doseq [f (reverse (file-seq root))] (.delete f)))))))
 
 (deftest native-evaluation-needs-every-class
   (let [ec (runtime-ctx/world)
@@ -707,11 +707,11 @@
       (let [cctx (turn/new-working-ctx {:execution-ctx ec :title "native" :durable? false :agent-id :mcp/code
                                         :effects [[:admit #{:process :global}]]})
             tctx (tools/make-context {:principal dvergr.principal/local-principal :cwd (str root) :chat-ctx cctx :execution-ctx ec :isolation :native})
-            r (binding [v2/*world* ec]
+            r (binding [spindel/*world* ec]
                 (tools/execute "clojure_eval" {:code "(+ 1 2)"} tctx))]
         (is (= :error (:type r)))
         (is (re-find #"not granted" (str (:error r)))))
-      (finally (v2/release-world! ec) (doseq [f (reverse (file-seq root))] (.delete f))))))
+      (finally (spindel/release-world! ec) (doseq [f (reverse (file-seq root))] (.delete f))))))
 
 (deftest read-only-denies-every-sandbox-writer
   (testing "actors, tasks and skills: the global registry surface"
@@ -758,7 +758,7 @@
                       "(dvergr.agent/run-experiment! (dvergr.agent/roster) {})"
                       "(dvergr.agent/cancel! #uuid \"00000000-0000-0000-0000-000000000001\")"]]
           (is (thrown-with-msg? Exception #"read-only" (sci/eval-string* sci-ctx code)) code))
-        (finally (v2/release-world! ec)))))
+        (finally (spindel/release-world! ec)))))
   (testing "a sandbox's room GC, dependency loading, mail sync and model calls"
     (let [touched (atom [])
           touch (fn [k] (fn [& _] (swap! touched conj k) :done))]
@@ -876,8 +876,8 @@
   (let [w (runtime-ctx/world) sink (effects/make-sink)]
     (effects/set-world-sink! w sink)
     (is (identical? sink (effects/world-sink w)))
-    (is (nil? (v2/get-in-world w [:dvergr/effects :sink])) "nothing of it is world state")
+    (is (nil? (spindel/get-in-world w [:dvergr/effects :sink])) "nothing of it is world state")
     (let [f (runtime-ctx/fork-world! w)]
       (is (nil? (effects/world-sink f)) "a fork has no sink unless given one")
-      (v2/release-world! f))
-    (v2/release-world! w)))
+      (spindel/release-world! f))
+    (spindel/release-world! w)))

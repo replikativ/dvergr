@@ -4,7 +4,7 @@
             [dvergr.room.store.memory :as memory]
             [dvergr.runtime.bus :as bus]
             [dvergr.runtime.ctx :as rctx]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (deftest one-durable-envelope-reaches-every-selected-inbox-once
   (let [room (d/make-room {:ctx (rctx/world) :id (keyword (str "multicast-" (random-uuid)))
@@ -15,11 +15,11 @@
         barriers (zipmap labels (repeatedly promise))
         subs (mapv #(bus/subscribe! (:bus room)
                                     (if (= :typed %) [:type :user/message] [:to %])) labels)
-        readers (binding [v2/*world* (:ctx room)]
+        readers (binding [spindel/*world* (:ctx room)]
                   (mapv (fn [[label sub]]
-                          (v2/task
+                          (spindel/task
                            (loop [p (:position sub)]
-                             (when-let [[msg more] (v2/await p)]
+                             (when-let [[msg more] (spindel/await p)]
                                (cond
                                  (= (:id message) (:id msg)) (swap! seen update label (fnil conj []) msg)
                                  (= "barrier" (:content msg)) (deliver (get barriers label) true))
@@ -44,7 +44,7 @@
         (is (= 1 (count (filter #(= (:id message) (:id %)) (d/messages room)))))
         (is (= 1 (count (filter #(= (:id message) (:id %)) (bus/log (:bus room)))))))
       (finally
-        (doseq [r readers] (v2/cancel-task! r))
+        (doseq [r readers] (spindel/cancel-task! r))
         (d/close-room! room)))))
 
 (deftest malformed-multicast-is-refused-before-durability
@@ -71,9 +71,9 @@
         b-view (:position (bus/subscribe! b [:to :b]))]
     (bus/post! b message)
     (bus/post! b {:to :a :content "only a"})
-    (let [[first-a rest-a] (v2/value a-view 1000 ::timeout)
-          [again _] (v2/value a-view 1000 ::timeout)
-          [first-b _] (v2/value b-view 1000 ::timeout)]
+    (let [[first-a rest-a] (spindel/value a-view 1000 ::timeout)
+          [again _] (spindel/value a-view 1000 ::timeout)
+          [first-b _] (spindel/value b-view 1000 ::timeout)]
       (is (= first-a again first-b) "the same envelope, read twice and by both")
       (is (= (:id first-a) (:id (first (bus/log b)))))
-      (is (= "only a" (:content (first (v2/value rest-a 1000 ::timeout))))))))
+      (is (= "only a" (:content (first (spindel/value rest-a 1000 ::timeout))))))))

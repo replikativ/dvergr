@@ -21,7 +21,7 @@
   (:require [dvergr.discourse :as d]
             [dvergr.runtime.bus :as bus]
             [dvergr.runtime.ctx :as rctx]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 ;; ============================================================================
 ;; alice — a worker participant with a budget
@@ -33,7 +33,7 @@
    {:id  :alice
     :on-message
     (fn [_p msg]
-      (v2/task
+      (spindel/task
        (case (:type msg)
 
          ;; --- a regular user/agent message ---
@@ -97,9 +97,9 @@
   (let [sub (bus/subscribe! (:bus room) [:type :escalation/budget])]
     (d/spawn-in!
      room
-     #(v2/task
+     #(spindel/task
        (loop [p (:position sub)]
-         (when-let [[msg next-p] (v2/await p)]
+         (when-let [[msg next-p] (spindel/await p)]
            (println "  policy-bot: saw escalation from" (:from msg)
                     "with payload" (:payload msg))
            ;; Decision: always raise the budget by $1.

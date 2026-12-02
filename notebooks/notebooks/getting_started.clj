@@ -5,7 +5,7 @@
   (:require [notebooks.support :refer [settle]]
             [dvergr.discourse :as d]
             [dvergr.runtime.ctx :as rctx]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [scicloj.kindly.v4.kind :as kind]))
 
 ;; # Getting started with dvergr
@@ -34,7 +34,7 @@
 ;; ## A participant
 ;;
 ;; A **Participant** has an `:id` (its routing endpoint) and an `:on-message`
-;; that returns a task (`v2/task`) whose value is a reply-spec `{:to … :content …}`
+;; that returns a task (`spindel/task`) whose value is a reply-spec `{:to … :content …}`
 ;; (or `nil` to stay silent). The task runs in the room's world, inside the
 ;; participant's own task. This one just echoes — swap it for
 ;; `dvergr.discourse.llm/llm-agent` and the shape is identical.
@@ -43,7 +43,7 @@
   (d/participant
    {:id id
     :on-message (fn [_p msg]
-                  (v2/task {:to (:from msg) :content (str "you said: " (:content msg))}))}))
+                  (spindel/task {:to (:from msg) :content (str "you said: " (:content msg))}))}))
 
 (kind/hidden
  (do (d/join room (echo-agent :sage))
@@ -78,7 +78,7 @@
  (let [auditor (d/join room (d/participant
                              {:id :auditor
                               :on-message (fn [_p msg]
-                                            (v2/task (swap! audit-log conj
+                                            (spindel/task (swap! audit-log conj
                                                             (select-keys msg [:type :from :to]))
                                                      nil))}))]
    ;; subscribe the auditor to ALL :metric/cost messages, regardless of :to

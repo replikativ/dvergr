@@ -8,7 +8,7 @@
             [dvergr.agent.roster :as roster]
             [dvergr.sandbox.ns.agent :as agent-ns]
             [dvergr.runtime.ctx :as runtime]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [sci.core :as sci]))
 
 (def ref {:invocation/id :test/fixed-experiment :invocation/version 1
@@ -53,7 +53,7 @@
                                    (is (= parent (get-in host [:authority :parent-run])))
                                    (swap! calls conj [team opts]) :observed)}}]
     (try
-      (binding [v2/*world* ctx]
+      (binding [spindel/*world* ctx]
         (with-redefs [registry/lookup (constantly room)]
           (agent-ns/add-programming-ns! interpreter (:id room) ctx
                                         {:parent-run parent :experiment-capabilities scope}
@@ -65,7 +65,7 @@
                        (sci/eval-string* interpreter
                                          (str "(dvergr.agent/invoke-experiment! " (pr-str (assoc ref :invocation/version 2)) " {} {})"))))
           (is (= 1 (count @calls)))))
-      (finally (v2/release-world! ctx)))))
+      (finally (spindel/release-world! ctx)))))
 
 (deftest native-child-authority-retains-exact-invocation-scope
   (let [scope {:evaluators {} :world-setups {} :invocations {ref (fn [& _] :fixed)}}

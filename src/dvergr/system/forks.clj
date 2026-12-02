@@ -12,7 +12,7 @@
      the orphan GC, and settles every row that did not reach a terminal
      status.
    - **Wallets (B1/B2).** A fork granted resources (`:grant`) gets a wallet
-     of its own, keyed by its fork id and its world (`v2/world-id`), funded
+     of its own, keyed by its fork id and its world (`spindel/world-id`), funded
      from its parent's wallet in one ledger transfer `[fork-id :grant]` and
      refunding there. Merge, discard, daemon stop and boot cleanup ask for
      its close (`lifecycle/request-close!`); the ledger seals it, returning
@@ -31,7 +31,7 @@
             [dvergr.resource.lifecycle :as lifecycle]
             [dvergr.system.db :as sdb]
             [kontor.resource.identity :as kontor]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [taoensso.telemere :as tel]
             [yggdrasil.protocols :as yp]
             [dvergr.substrate.load :as load]
@@ -62,7 +62,7 @@
 
 (defn journal!
   "The layer's `:journal` hook of a fork room: the fork's row from its
-   descriptor (`org.replikativ.spindel.v2.yggdrasil/describe` + `:event`). A
+   descriptor (`org.replikativ.spindel.yggdrasil/describe` + `:event`). A
    throw fails the step the layer journals (durability first)."
   [descriptor]
   (let [{:keys [room-id parent-id origin-slug]} (:meta descriptor)]
@@ -87,25 +87,25 @@
   "The wallet world `w` owns (`[:dvergr/wallet]` naming `w`'s world-id and
    funded), or nil: an inherited one is its parent's."
   [w]
-  (let [state (v2/get-in-world w [:dvergr/wallet])]
-    (when (and state (= (v2/world-id w) (:world-id state)) (:account state)
+  (let [state (spindel/get-in-world w [:dvergr/wallet])]
+    (when (and state (= (spindel/world-id w) (:world-id state)) (:account state)
                (not (contains? #{:pending :refused} (:funding state))))
       state)))
 
 (defn world-wallet
-  "The wallet account v2 world `w` spends from (B1): the one it owns (a
+  "The wallet account world `w` spends from (B1): the one it owns (a
    granted `:ctx` fork's, a Run world's: `[:dvergr/wallet]` naming `w`'s
    world-id), else the ledger Room's root wallet when `w` has none. A world
    that inherited a wallet it does not own (any fork of a funded world, a
    fork someone else made) is refused: it cannot spend or return its
    ancestor's budget."
   [ledger-room w]
-  (let [state (v2/get-in-world w [:dvergr/wallet])]
+  (let [state (spindel/get-in-world w [:dvergr/wallet])]
     (cond
       (nil? state) (kontor/account-ref (resource/room-wallet-id (:id ledger-room)))
       (owned-wallet w) (:account state)
       :else (throw (ex-info "World has no owned funding authority"
-                            {:type ::unfunded-world :world-id (v2/world-id w)})))))
+                            {:type ::unfunded-world :world-id (spindel/world-id w)})))))
 
 (defn grant!
   "Fund fork `fork-id` (world `child`, a fork of `parent-world`) with
@@ -126,13 +126,13 @@
         source (kontor/account-ref source-id)
         wid (wallet-id fork-id)
         account (kontor/account-ref wid)
-        wallet {:kind :world :fork-id fork-id :world-id (v2/world-id child) :room-id (:id ledger-room)
+        wallet {:kind :world :fork-id fork-id :world-id (spindel/world-id child) :room-id (:id ledger-room)
                 :wallet wid :account account :from source}]
     (let [{:keys [funding owner-ended]} (lifecycle/open-wallet! ledger-room wid source-id)]
       ;; the fork's world is the wallet's owner: nothing it runs can charge
       ;; the wallet once it completed, so its completion closes it (at once
       ;; when it completed already)
-      (v2/on-complete child owner-ended)
+      (spindel/on-complete child owner-ended)
       (try (sdb/write-fork-row! fork-id {:wallet (assoc wallet :funding :pending)})
            (catch Throwable t (lifecycle/release-lease! funding) (throw t)))
       (lifecycle/fund! funding
@@ -142,7 +142,7 @@
                             (store/-transfer-resources! (ledger-store ledger-room)
                                                         {:id (grant-transfer-id fork-id) :kind :grant :source source
                                                          :destination account :resources resources}))))
-    (v2/swap-world! child assoc :dvergr/wallet (assoc wallet :funding :funded))
+    (spindel/swap-world! child assoc :dvergr/wallet (assoc wallet :funding :funded))
     (sdb/write-fork-row! fork-id {:wallet (assoc wallet :funding :funded)})
     wallet))
 

@@ -4,7 +4,7 @@
    and by the room's close — nothing is live and every Run is terminal with
    the right status; `:cancelled` is read only after the work joined (R2).
 
-   Turns use a SCI-free working context (the sandbox on v2 is port step 6).
+   Turns use a SCI-free working context (the sandbox on Spindel is port step 6).
    A second burst cancels evaluations (port step 5d): their Runs run in
    `:ctx` fork rooms, and none of those worlds outlives the burst."
   (:require [clojure.test :refer [deftest is testing]]
@@ -21,7 +21,7 @@
             [dvergr.room.store.memory :as memory]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.runtime.host :as host]
-            [org.replikativ.spindel.v2.core :as v2])
+            [org.replikativ.spindel.core :as spindel])
   (:import [java.util.concurrent CountDownLatch TimeUnit]))
 
 (def ^:private wait-ms
@@ -85,7 +85,7 @@
                         (d/post! r (d/message :alice a "work" nil)))
                       {:room r
                        :job (jobs/start! r {:kind :workflow}
-                                         (fn [id] (v2/task (host/blocking (work! id)))))})
+                                         (fn [id] (spindel/task (host/blocking (work! id)))))})
                     rooms)]
           (is (.await started wait-ms TimeUnit/MILLISECONDS) "every turn and job has host work in flight")
           (let [run-of (fn [r actor] (:run/id (first (filter #(= actor (:run/actor %)) (run/active-runs (:id r))))))
@@ -111,7 +111,7 @@
               (is (every? nil? (mapv #(d/close-room! % {:deadline-ms wait-ms}) rooms))))
             (testing "nothing is live"
               (is (empty? @running) "every turn's and job's host work exited")
-              (is (every? #(v2/complete? (:ctx %)) rooms))
+              (is (every? #(spindel/complete? (:ctx %)) rooms))
               (is (every? #(empty? (run/active-runs (:id %))) rooms))
               (is (empty? @early) "R2: no Run read terminal while its work ran"))
             (testing "every Run is terminal with the right status"
@@ -151,7 +151,7 @@
                 :world {:isolation :ctx :settlement :discard
                         :protocol (evaluation/protocol-ref protocol)}}))
         team (roster/make-agent (roster/make-roster) {:id :candidate :program {:kind :echo}})
-        settled (fn [t] (try (v2/value t wait-ms ::timeout) (catch Throwable e e)))]
+        settled (fn [t] (try (spindel/value t wait-ms ::timeout) (catch Throwable e e)))]
     (run/watch-runs! watch-key (fn [{:keys [type run]}]
                                  (when (and (= :run/finished type) (contains? @running (:run/id run)))
                                    (swap! early conj (:run/id run)))))
@@ -160,12 +160,12 @@
                          (d/make-room {:id (keyword (str "eval-census-" (random-uuid)))
                                        :ctx (rctx/world) :store (memory/make)})))
             evaluate (fn [room task timeout-ms]
-                       (binding [v2/*world* (:ctx room)]
+                       (binding [spindel/*world* (:ctx room)]
                          (evaluation/evaluate room team :candidate (env task timeout-ms) evaluator
                                               {:protocol protocol})))
             ;; the limits of the Runs the test stops never expire in it
             by-room (mapv (fn [r]
-                            (binding [v2/*world* (:ctx r)] (registry/register! r))
+                            (binding [spindel/*world* (:ctx r)] (registry/register! r))
                             {:room r
                              :by-evaluation (evaluate r :by-evaluation hold-ms)
                              :by-run (evaluate r :by-run hold-ms)
@@ -184,16 +184,16 @@
             "the deadline's Runs have host work in flight before their deadline")
         (testing "cancel an evaluation, cancel a Run, let one time out"
           (doseq [{:keys [room by-evaluation by-run by-deadline]} by-room]
-            (v2/cancel-task! by-evaluation)
-            (is (true? (v2/await-joined by-evaluation wait-ms false)))
+            (spindel/cancel-task! by-evaluation)
+            (is (true? (spindel/await-joined by-evaluation wait-ms false)))
             (run/cancel-run! (run-of room :by-run))
             (is (map? (settled by-run)) "an evaluation certifies its cancelled Run")
-            (is (map? (try (v2/value by-deadline (+ deadline-ms wait-ms) ::timeout) (catch Throwable e e)))
+            (is (map? (try (spindel/value by-deadline (+ deadline-ms wait-ms) ::timeout) (catch Throwable e e)))
                 "and its timed-out Run")))
         (testing "the rooms close; their close cancels the rest"
           (is (every? nil? (mapv #(d/close-room! % {:deadline-ms wait-ms}) rooms)))
           (doseq [{:keys [by-close]} by-room]
-            (is (true? (v2/await-joined by-close wait-ms false)))))
+            (is (true? (spindel/await-joined by-close wait-ms false)))))
         (testing "nothing is live"
           (is (empty? @running) "every Run's host work exited")
           (is (every? #(empty? (run/active-runs (:id %))) rooms))

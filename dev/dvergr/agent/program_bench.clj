@@ -26,7 +26,7 @@
             [dvergr.runtime.ctx :as rctx]
             [kontor.governance :as kontor-governance]
             [kontor.resource :as kontor-resource]
-            [org.replikativ.spindel.v2.core :as v2])
+            [org.replikativ.spindel.core :as spindel])
   (:import [java.io PushbackReader StringReader]))
 
 (def task-v1
@@ -74,9 +74,8 @@
 (def self-programming-task-v1
   (str "Use clojure_eval to author and execute a recursive Dvergr program. "
        "Use the exact namespaces `[dvergr.agent :as agent]`, "
-       "`[org.replikativ.spindel.spin.cps :refer [spin]]`, "
-       "`[org.replikativ.spindel.effects.await :refer [await]]`, and "
-       "`[spindel.comb :as comb]`; compose the three result Spins with "
+       "`[org.replikativ.spindel.core :refer [task await]]`, and "
+       "`[spindel.comb :as comb]`; compose the three results with "
        "`comb/parallel`. "
        "Construct an immutable roster with three cheap simulated specialists. "
        "A :mod-five particle is scripted to return [8 23 38 53 68 83 98]. "
@@ -84,7 +83,7 @@
        "[2 9 16 23 30 37 44 51 58 65 72 79 86 93]. "
        "A :verifier specialist is scripted to return the independent data "
        "{:moduli [[3 2] [5 3] [7 2]] :upper-bound 100}. Hire all three and "
-       "compositionally await their result Spins in parallel. Intersect the "
+       "compositionally await their results in parallel. Intersect the "
        "particle candidates, interpret the verifier data as executable checks, "
        "and select the unique positive integer satisfying every remainder and "
        "the bound. Return only an EDN map shaped like "
@@ -627,9 +626,9 @@
    only once `t` has joined: the join is the cleanup barrier. A join that
    does not come within `join-ms` fails the call."
   [t]
-  (let [outcome (try {:value (v2/value t)}
+  (let [outcome (try {:value (spindel/value t)}
                      (catch Throwable error {:error error}))
-        join-error (when-not (true? (v2/await-joined t join-ms false))
+        join-error (when-not (true? (spindel/await-joined t join-ms false))
                      (ex-info "The experiment did not join" {:type ::not-joined}))]
     (if-let [error (:error outcome)]
       (do (when join-error (.addSuppressed ^Throwable error ^Throwable join-error))
@@ -650,7 +649,7 @@
   [opts]
   (let [room-id (keyword (str "paired-bench-" (random-uuid)))
         room (d/make-room {:id room-id :ctx (rctx/world) :store (memory/make)})
-        t (try (binding [v2/*world* (:ctx room)]
+        t (try (binding [spindel/*world* (:ctx room)]
                  (paired-experiment room opts))
                (catch Throwable error
                  (d/close-room! room)
@@ -729,18 +728,18 @@
         started-at (System/currentTimeMillis)
         started-nanos (System/nanoTime)]
     (try
-      (let [handle (binding [v2/*world* (:ctx room)]
+      (let [handle (binding [spindel/*world* (:ctx room)]
                      (program/hire! room team :orchestrator
                                     (merge hire-opts
                                            {:task task :settlement settlement})))
-            initial-result (binding [v2/*world* (:ctx room)]
+            initial-result (binding [spindel/*world* (:ctx room)]
                              (deref handle timeout-ms ::timeout))
             timed-out? (= ::timeout initial-result)
             _ (when timed-out?
-                (binding [v2/*world* (:ctx room)]
+                (binding [spindel/*world* (:ctx room)]
                   (program/cancel! handle)))
             result (if timed-out?
-                     (binding [v2/*world* (:ctx room)]
+                     (binding [spindel/*world* (:ctx room)]
                        (deref handle cancel-timeout-ms
                               {:run/id (program/run-id handle)
                                :run/status :failed

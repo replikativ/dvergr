@@ -19,7 +19,7 @@
             [dvergr.sandbox.workspace :as workspace]
             [hasch.core :as hasch]
             [dvergr.runtime.host :as host]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [taoensso.telemere :as tel]))
 
 (defn- invalid! [message type data]
@@ -330,12 +330,12 @@
   [room team evaluators capabilities opts experiment job on-result contain? admit predicted]
   (let [definition (:environment job)
         candidate (:candidate job)]
-    (v2/task
+    (spindel/task
      (if-let [refusal (when admit (host/blocking (admit (experiment-job job))))]
        {:experiment/job (experiment-job job) :refused refusal}
        ;; One cell's failure to certify is that cell's, not the experiment's.
        (let [result (try
-                      (assoc (v2/await
+                      (assoc (spindel/await
                               (evaluation/evaluate room team (:candidate/agent candidate)
                                                    definition (evaluator! evaluators definition)
                                                    (assoc (cell-evaluation-opts capabilities opts definition)
@@ -503,11 +503,11 @@
    start), at most `parallelism` running at a time."
   [task-fns parallelism]
   (let [task-fns (vec task-fns)]
-    (v2/task
+    (spindel/task
      (loop [i 0 acc []]
        (if (< i (count task-fns))
          (let [batch (subvec task-fns i (min (count task-fns) (+ i parallelism)))
-               values (v2/await-all (mapv #(%) batch))]
+               values (spindel/await-all (mapv #(%) batch))]
            (recur (+ i parallelism) (into acc values)))
          acc)))))
 
@@ -526,20 +526,20 @@
   [cell-fns parallelism]
   (let [cell-fns (vec cell-fns)
         n (count cell-fns)]
-    (v2/task
+    (spindel/task
      (if (zero? n)
        []
        (let [taken (atom 0)
              values (atom (vec (repeat n nil)))
              worker (fn []
-                      (v2/task
+                      (spindel/task
                        (loop []
                          (let [i (dec (swap! taken inc))]
                            (when (< i n)
-                             (let [v (v2/await ((nth cell-fns i)))]
+                             (let [v (spindel/await ((nth cell-fns i)))]
                                (swap! values assoc i v)
                                (recur)))))))]
-         (v2/await-all (mapv (fn [_] (worker)) (range (min n (max 1 parallelism)))))
+         (spindel/await-all (mapv (fn [_] (worker)) (range (min n (max 1 parallelism)))))
          @values)))))
 
 (defn passed?
@@ -839,7 +839,11 @@
    `:max-parallelism`, `:max-attempts`, an exact `:world-setups` capability
    map for environments that name setup references, and `:protocols` likewise
    for protocol references. Every cell is the task's child: cancelling the
-   task cancels them, and it has stopped once it joined (K3).
+   task cancels them, and it has stopped once it joined (K3). A cancelled
+   cell can still have committed its Attempt (a cancel that arrives after an
+   evaluation's claim waits for its commit, `evaluation/evaluate`): what was
+   certified is in the store, not in the task's outcome, and a resumed run
+   keeps such a cell.
    Experiment batches initially require discard settlement; retained partial
    experiments need durable execution identity and recovery first.
 
@@ -960,7 +964,7 @@
      ;; the cells' world-parent's runtime owns it on the host (F9)
      (d/owned-task
       (or (:world-parent opts) room)
-      (fn [] (v2/task
+      (fn [] (spindel/task
               (let [{:keys [current done stale]} (host/blocking (plan!))
                     resumed (keep (fn [job]
                                     (when-let [a (get done (cell-key job))]
@@ -980,7 +984,7 @@
                           ;; complete-only cells contain their failures, so
                           ;; every cell runs; a fail-fast experiment stops at
                           ;; the first cell that fails, cancelling the rest
-                                  (v2/await (run-admitted cell-fns parallelism)))
+                                  (spindel/await (run-admitted cell-fns parallelism)))
                     errors (filterv :error results)
                     refused (filterv :refused results)]
                 (when (and (seq errors) (not complete-only?))

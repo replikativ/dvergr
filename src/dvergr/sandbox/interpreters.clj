@@ -17,7 +17,7 @@
    `:private` (the fork gets nothing; inherited code of the key refuses).
 
    `own` is the exact lookup host management uses. `resolve` is the lookup of
-   the v2.sci resolver (`resolver`): the world's own entry; else the lineage
+   the spindel.sci resolver (`resolver`): the world's own entry; else the lineage
    tokens newest first up to the nearest SCI boundary (a managed fork's own
    token: there a missing key refuses; through other tokens an unmanaged
    fork reads through, D7); else, after a lineage with no boundary, the
@@ -38,8 +38,8 @@
    pinned revision or a share pointer can never name a later heap."
   (:refer-clojure :exclude [resolve])
   (:require [dvergr.runtime.ctx :as runtime-ctx]
-            [dvergr.runtime.host :as host]
-            [org.replikativ.spindel.v2.core :as v2]
+            [dvergr.runtime.host-scope :as host-scope]
+            [org.replikativ.spindel.core :as spindel]
             [sci.core :as sci]
             [taoensso.telemere :as tel]))
 
@@ -130,7 +130,7 @@
    item, an engine callback, a host thread), `sci/retire!` never runs on its
    thread."
   []
-  (host/settle! drain-retirements!))
+  (host-scope/settle! drain-retirements!))
 
 ;; ---------------------------------------------------------------------------
 ;; World completion → the cleanup owner
@@ -160,7 +160,7 @@
   ;; Claim before release can schedule the standalone world's cleanup.
   ;; A queued callback may run even after the Room's entire close finished.
   (.put ^java.util.Map room-worlds-closing w true)
-  (v2/release-world! w))
+  (spindel/release-world! w))
 
 (defn finish-room-cleanup! [room]
   ;; Called after physical join. Keep the heaps if native cleanup fails;
@@ -180,9 +180,9 @@
         [old _] (swap-vals! registry (fn [m] (if (contains? (:worlds m) wk) m (assoc-in m [:worlds wk] claim))))]
     (when-not (contains? (:worlds old) wk)
       (let [withdraw (try
-                       (v2/on-complete
+                       (spindel/on-complete
                         w (fn []
-                            (host/settle!
+                            (host-scope/settle!
                              #(try (when-not (.containsKey ^java.util.Map room-worlds-closing w)
                                      (@cleanup-owner w))
                                    (catch Throwable t
@@ -381,9 +381,8 @@
    each, register the batch under `t` with the `:share` pointers; release the
    lease in `finally` (retirement happens off-gate). Returns `t`."
   [parent {:keys [pins shares]} t]
-  ;; no public T21 predicate at this engine pin: the engine's own check,
-  ;; valid under the parent's gate, which this item holds
-  (when (@#'v2/host-released? parent)
+  ;; T21, read under the parent's gate, which this item holds
+  (when (spindel/released? parent)
     (throw (ex-info "The parent world was released before the fork's copy"
                     {:type ::parent-released :spindel/released true})))
   (let [lease-id (random-uuid)
@@ -448,6 +447,6 @@
       captured (registered m key captured))))
 
 (defn resolver
-  "The v2.sci resolver of the interpreters of `key`."
+  "The spindel.sci resolver of the interpreters of `key`."
   [key]
   (fn [w captured] (resolve key w captured)))

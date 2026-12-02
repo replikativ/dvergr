@@ -15,7 +15,7 @@
             [dvergr.runtime.ctx :as rctx]
             [dvergr.substrate.systems :as systems]
             [geschichte.repo :as repo]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (defn- with-profile [f]
   (let [directory (.toFile (java.nio.file.Files/createTempDirectory
@@ -105,7 +105,7 @@
             (is (zero? @calls)))
           (is (identical? (:ctx room) (rooms/room-ctx-for id)))
           (is (true? (rooms/retire-room-runtime! id room)))
-          (finally (v2/release-world! foreign-world)))))))
+          (finally (spindel/release-world! foreign-world)))))))
 
 (deftest replacement-room-is-never-released-or-evicted-by-an-old-receipt
   (with-profile

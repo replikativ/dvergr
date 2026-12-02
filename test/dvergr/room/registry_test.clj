@@ -4,7 +4,7 @@
             [dvergr.room.registry :as registry]
             [dvergr.room.store.memory :as memory]
             [dvergr.runtime.ctx :as rctx]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (deftest fork-registration-runs-admission-fences-before-publication
   (let [child-ctx (rctx/world)
@@ -36,4 +36,4 @@
         ;; Hooks are process-global and keyed for reload; neutralize this
         ;; test-specific fence without disturbing production hooks.
         (registry/add-pre-register-hook! hook-id (constantly nil))
-        (v2/release-world! child-ctx)))))
+        (spindel/release-world! child-ctx)))))

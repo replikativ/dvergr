@@ -158,8 +158,9 @@
 
 (def ^:private allowed-non-vars
   "Backticked qualified names the docs use on purpose without a var behind
-   them."
-  #{})
+   them: the retired interpreter spellings doc/tools-and-sandbox.md names,
+   each with its replacement (`dvergr.sandbox.retired`)."
+  #{"org.replikativ.spindel.spin.cps/spin" "org.replikativ.spindel.effects.await/await"})
 
 (def ^:private checked-ns?
   "The namespaces whose vars the docs are held to."

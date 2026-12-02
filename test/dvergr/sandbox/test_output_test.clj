@@ -19,7 +19,7 @@
    (`with-out-str`, `binding *test-out*`) still behave."
   (:require [clojure.test :refer [deftest is testing]]
             [dvergr.sandbox :as sandbox]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [dvergr.runtime.ctx :as runtime]))
 
 (defn- with-sandbox [f]
@@ -28,7 +28,7 @@
     (try
       (sandbox/setup-agent-namespaces! sci-ctx ec)
       (f sci-ctx ec)
-      (finally (v2/release-world! ec)))))
+      (finally (spindel/release-world! ec)))))
 
 (defn- eval-in
   "Evaluate the way production does — execution context bound — returning the

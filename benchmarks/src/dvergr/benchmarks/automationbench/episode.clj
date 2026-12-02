@@ -6,15 +6,15 @@
    loop is `run-episode!`; Dvergr's is `harness`."
   (:require [dvergr.benchmarks.automationbench.sidecar :as sc]
             [dvergr.benchmarks.pyjson :as pj]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (def ^:private episode-path [::episode])
 
 (defn episode-state [room]
-  (v2/get-in-world (:ctx room) episode-path))
+  (spindel/get-in-world (:ctx room) episode-path))
 
 (defn swap-episode! [room f & args]
-  (get-in (apply v2/update-in-world! (:ctx room) episode-path f args) episode-path))
+  (get-in (apply spindel/update-in-world! (:ctx room) episode-path f args) episode-path))
 
 (defn- add-usage [acc usage]
   (if (map? usage)

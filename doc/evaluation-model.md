@@ -60,6 +60,13 @@ a child of the experiment task. A host that cancels the experiment can observe
 the task's join before releasing its resources. A bounded room close reports
 any work still outstanding so the host can resume the close.
 
+An evaluation certifies at one point: the claim that starts its commit, after
+scoring. A cancel before it leaves no Attempt and discards the world; a cancel
+after it waits until the Attempt is persisted. So a cancelled evaluation (or
+experiment) can still leave committed Attempts: experiment runners and RL
+loops reconcile through the store (`attempt_list`, `experiment_report`, a
+resumed run), not through the task's outcome.
+
 ### Two planes
 
 One separation in the existing code makes the rest compositional.

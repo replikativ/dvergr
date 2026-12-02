@@ -7,9 +7,10 @@
   (:require [clojure.edn]
             [dvergr.chat.context :as chat-ctx]
             [dvergr.agent.run.family :as family]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [dvergr.room.store :as store]
             [dvergr.runtime.host :as host]
+            [dvergr.runtime.host-scope :as host-scope]
             [taoensso.telemere :as tel]))
 
 (def ^:private finish-statuses #{:waiting :completed :failed :cancelled})
@@ -460,7 +461,7 @@
   "Refuse a blocking native observation while holding execution or lifecycle
    locks needed by the operation being observed. ERROR-TYPE belongs to the caller."
   [room error-type]
-  (when (or (v2/active-run) (.get held-run) (Thread/holdsLock lifecycle-lock)
+  (when (or (spindel/in-run?) (.get held-run) (Thread/holdsLock lifecycle-lock)
             (pos? (.getReadHoldCount (room-lock (:id room))))
             (.isWriteLockedByCurrentThread (room-lock (:id room))))
     (throw (ex-info "Native wait requires an external unlocked HOST thread" {:type error-type}))))
@@ -575,7 +576,7 @@
                      :family-signal (promise)
                      :chat-ctx live-chat-ctx
                      ;; Process-local: what stops the Run's work. A Run whose
-                     ;; work is a v2 task (`own!`) is stopped by cancelling the
+                     ;; work is a task (`own!`) is stopped by cancelling the
                      ;; task (K1); the hooks remain only for interpreters whose
                      ;; workers are not tasks yet (the program supervisor).
                      ;; Never durable Run state.
@@ -715,7 +716,7 @@
    without throwing. Never gives up: what it retries would otherwise stay
    undone once the store recovers."
   [thread-name pending? attempt! log-data]
-  (host/settle!
+  (host-scope/settle!
    (fn []
      (.setName (Thread/currentThread) thread-name)
      (loop [delay-ms 25 attempt 1]
@@ -1065,7 +1066,7 @@
     ;; registered hooks. Later registrations observe the sticky request.
     (when-not (contains? finish-statuses (get-in entry [:run :run/status]))
       (when-let [h (:task entry)]
-        (try (v2/cancel-task! h)
+        (try (spindel/cancel-task! h)
              (catch Throwable t
                (tel/log! {:level :debug :id ::cancel-task-refused
                           :data {:run-id run-id :error (ex-message t)}}))))
@@ -1081,7 +1082,7 @@
 ;; ---------------------------------------------------------------------------
 ;; Runs owned by a task (R6, R7, R9)
 ;;
-;; A Run's work is a v2 task (`own!`). Cancelling the Run cancels the task
+;; A Run's work is a task (`own!`). Cancelling the Run cancels the task
 ;; (K1); the Run ends when two things are known: the task has joined (K3: it
 ;; and everything it ran have stopped) and the Run's outcome (`settle!`: the
 ;; work's own end, or the reply obligation's). Whichever comes second writes
@@ -1124,7 +1125,7 @@
     true))
 
 (defn own!
-  "The work of live Run `run-id` is task `h` (a v2 task handle), started for
+  "The work of live Run `run-id` is task `h` (a task handle), started for
    it. Cancelling the Run cancels `h` (R7); a request made before is applied
    at once (sticky). The Run ends once `h` has joined and its outcome is
    known (`settle!`, R9). With `:on-joined`, the caller's owner ends the Run
@@ -1141,12 +1142,12 @@
                    entry))]
      (when entry
        (when (cancel-requested-entry? entry)
-         (try (v2/cancel-task! h) (catch Throwable _ nil)))
-       (v2/on-joined h (fn []
-                         (let [live? (locking lifecycle-lock (joined! run-id h (some? on-joined)))]
-                           (cond
-                             on-joined (host/settle! on-joined)
-                             live? (host/settle! #(end-if-ready! run-id)))))))
+         (try (spindel/cancel-task! h) (catch Throwable _ nil)))
+       (spindel/on-joined h (fn []
+                              (let [live? (locking lifecycle-lock (joined! run-id h (some? on-joined)))]
+                                (cond
+                                  on-joined (host-scope/settle! on-joined)
+                                  live? (host-scope/settle! #(end-if-ready! run-id)))))))
      (some? entry))))
 
 (defn- settle-decision!
@@ -1177,7 +1178,7 @@
      (cond
        (nil? task?) nil
        task? (when (:joined? (get @active run-id))
-               (host/settle! #(end-if-ready! run-id)))
+               (host-scope/settle! #(end-if-ready! run-id)))
        :else (finish-durably! run-id status opts)))
    nil))
 
@@ -1273,7 +1274,7 @@
    Expected launch/phase tokens are coordination facts, never permission. No
    new inference, grant, worker code or replacement Room may be supplied."
   [room run-id expected]
-  (when (or (v2/active-run) (.get held-run) (Thread/holdsLock lifecycle-lock))
+  (when (or (spindel/in-run?) (.get held-run) (Thread/holdsLock lifecycle-lock))
     (throw (ex-info "Native settlement recovery requires an unlocked HOST worker" {:type ::engine-thread})))
   (if (= :child-admission (:kind expected))
     (reconcile-child-admission! room run-id expected)

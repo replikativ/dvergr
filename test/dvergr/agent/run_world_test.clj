@@ -15,7 +15,7 @@
             [dvergr.room.store.memory :as memory]
             [dvergr.rooms.forks :as forks]
             [dvergr.runtime.ctx :as rctx]
-            [org.replikativ.spindel.v2.core :as v2])
+            [org.replikativ.spindel.core :as spindel])
   (:import [java.util.concurrent CountDownLatch TimeUnit]))
 
 (defn- room [] (d/make-room {:id (keyword (str "run-world-" (random-uuid))) :ctx (rctx/world) :store (memory/make)}))
@@ -46,7 +46,7 @@
 (deftest a-runs-deadline-is-one-race-in-its-task
   (let [r (room)]
     (try
-      (binding [v2/*world* (:ctx r)]
+      (binding [spindel/*world* (:ctx r)]
         (let [started (System/nanoTime)
               h (program/hire-prepared-in! r r team :slow {:task :t :settlement :discard} nil nil
                                            {:deadline-nanos (+ started 300000000)})
@@ -61,7 +61,7 @@
   (let [r (room) entered (CountDownLatch. 1) release (CountDownLatch. 1) exited (CountDownLatch. 1)
         protocol (blocking-protocol entered release exited)]
     (try
-      (binding [v2/*world* (:ctx r)]
+      (binding [spindel/*world* (:ctx r)]
         (let [h (program/hire-prepared-in! r r team :quick {:task :t :settlement :discard} nil protocol)]
           (is (.await entered 5000 TimeUnit/MILLISECONDS))
           (reset! interrupted 0)
@@ -86,7 +86,7 @@
         settle world/settle!]
     (try
       (with-redefs [world/settle! (fn [w status] (swap! at-settle conj (.getCount exited)) (settle w status))]
-        (binding [v2/*world* (:ctx r)]
+        (binding [spindel/*world* (:ctx r)]
           (let [h (program/hire-prepared-in! r r team :quick {:task :t :settlement :automatic} nil protocol)]
             (is (.await entered 5000 TimeUnit/MILLISECONDS))
             (is (= [] @at-settle) "no settlement while the work runs")
@@ -98,7 +98,7 @@
 (deftest a-review-run-world-is-closed-and-stays-open
   (let [r (room)]
     (try
-      (binding [v2/*world* (:ctx r)]
+      (binding [spindel/*world* (:ctx r)]
         (let [h (program/hire! r team :quick {:task :t :settlement :review})
               result (deref h 5000 ::timeout)
               fork (registry/lookup (:run/world result))]
@@ -106,7 +106,7 @@
           (is (some? fork) "it stays registered and reviewable")
           (is (= :open (d/fork-status fork)) "unsettled")
           (is (d/room-closed? fork) "its runtime ended with the Run")
-          (is (v2/complete? (:ctx fork)))
+          (is (spindel/complete? (:ctx fork)))
           (is (:ok? (forks/merge! fork)) "and it settles later")
           (is (= :merged (:run/settlement-status (program/observe r h))))))
       (finally (d/close-room! r)))))

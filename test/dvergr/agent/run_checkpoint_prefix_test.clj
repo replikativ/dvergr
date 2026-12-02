@@ -17,7 +17,7 @@
             [dvergr.model.providers :as providers]
             [dvergr.room.store.datahike :as datahike-store]
             [dvergr.runtime.ctx :as rctx]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (def ^:private team
   (roster/make-agent
@@ -46,7 +46,7 @@
                    :ctx (rctx/world)
                    :store (datahike-store/make conn)})]
         (try
-          (binding [v2/*world* (:ctx room)]
+          (binding [spindel/*world* (:ctx room)]
             (f room conn))
           (finally
             (discourse/close-room! room)

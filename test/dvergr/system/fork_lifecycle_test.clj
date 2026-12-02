@@ -26,7 +26,7 @@
             [dvergr.test-support :as test-support]
             [kontor.governance :as kontor-governance]
             [kontor.resource :as kontor]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [yggdrasil.protocols :as yp])
   (:import [java.lang.ref WeakReference]))
 
@@ -83,7 +83,7 @@
         (testing "one transfer from the parent's wallet into the fork's"
           (is (= 3M (wallet-usd room fork)))
           (is (= 7M (room-usd room)))
-          (is (= (v2/world-id (:ctx fork)) (:world-id (forks/owned-wallet (:ctx fork))))
+          (is (= (spindel/world-id (:ctx fork)) (:world-id (forks/owned-wallet (:ctx fork))))
               "the wallet names the fork's world (B1)")
           (is (nil? (forks/owned-wallet (:ctx room)))))
         (testing "the durable row names the wallet"
@@ -186,7 +186,7 @@
   (let [{:keys [room] :as ledger} (ledger-room 10)
         kb (systems/system (:ctx room) "room-kb-ledger")
         fork-id (random-uuid)
-        scratch (v2/fork! (:ctx room))
+        scratch (spindel/fork! (:ctx room))
         reports (atom [])]
     (try
       (yp/branch! kb :overlay-crashed)
@@ -215,8 +215,43 @@
         (is (= :cleaned (:status (sdb/fork-row fork-id))))
         (is (not-any? #(= fork-id (:fork/id %)) (sdb/open-fork-rows)) "no resume, nothing left for the next boot"))
       (finally
-        (v2/release-world! scratch)
+        (spindel/release-world! scratch)
         (close-ledger! ledger)))))
+
+(deftest a-pre-cut-row-round-trips-and-its-cleanup-retries
+  ;; a row as the engine before the namespace cut journaled it: the layer's
+  ;; record minus its own (namespace-qualified) keys, so it holds Dvergr
+  ;; fields and plain keywords only, and no data reader migration applies.
+  ;; An interrupted merge whose first cleanup fails stays open; the next
+  ;; boot's cleanup settles it and reports the same landed stores.
+  (let [{:keys [room] :as ledger} (ledger-room 10)
+        kb (systems/system (:ctx room) "room-kb-ledger")
+        fork-id (random-uuid)
+        pre-cut {:room :crashed-fork :parent-room (:id room) :origin-slug (:slug room)
+                 :status :incomplete :operation :merge :plan ["room-kb-ledger"] :done #{"room-kb-ledger"}
+                 :locators {"room-kb-ledger" {:base {:snapshot "x"} :branch :overlay-pre-cut}}}
+        reports (atom [])
+        resolve (fn [slug sid]
+                  (when (= slug (:slug room))
+                    [(systems/system (:ctx room) sid) (get (systems/metas (:ctx room)) sid)]))]
+    (try
+      (yp/branch! kb :overlay-pre-cut)
+      (sdb/write-fork-row! fork-id pre-cut)
+      (is (= (select-keys pre-cut [:status :operation :plan :done :locators])
+             (select-keys (sdb/fork-row fork-id) [:status :operation :plan :done :locators]))
+          "the durable fields read back as written")
+      (let [cleaned (forks/cleanup-fork-rows! {:report! (fn [_ r] (swap! reports conj r))
+                                               :resolve-system (fn [& _] (throw (ex-info "store unavailable" {})))})]
+        (is (not-any? #{fork-id} cleaned))
+        (is (= :incomplete (:status (sdb/fork-row fork-id))) "a failed cleanup leaves the row for the next boot"))
+      (let [cleaned (forks/cleanup-fork-rows! {:report! (fn [_ r] (swap! reports conj r)) :resolve-system resolve})]
+        (is (some #{fork-id} cleaned))
+        (is (= :cleaned (:status (sdb/fork-row fork-id))))
+        (is (not (contains? (set (yp/branches kb)) :overlay-pre-cut))))
+      (is (= 2 (count (filter #(= {:fork/id fork-id :status :incomplete :operation :merge :landed ["room-kb-ledger"]} %)
+                              @reports)))
+          "each attempt reports the landed stores")
+      (finally (close-ledger! ledger)))))
 
 (deftest boot-cleanup-keeps-a-store-whose-grant-the-merge-committed
   ;; a crash after the merge's settlement hook committed the grant of an
@@ -277,7 +312,7 @@
         fork (d/fork-room parent {:isolation :ctx})
         ticks (atom 0)
         start-ticker! (fn [room]
-                        (d/spawn-in! room #(v2/task (loop [] (swap! ticks inc) (v2/sleep 5) (recur)))))
+                        (d/spawn-in! room #(spindel/task (loop [] (swap! ticks inc) (spindel/sleep 5) (recur)))))
         signal (msgs/messages-signal fork)]
     (try
       (start-ticker! fork)
@@ -324,7 +359,7 @@
       (is (= #{:discarded} (into #{} (map (comp :status row)) forks)) "every fork row is terminal")
       (sealed! room live)
       (is (= 5M (room-usd room)) "the wallets returned")
-      (is (= [true true true true] (mapv #(v2/await-complete % 10000 false) lineage))
+      (is (= [true true true true] (mapv #(spindel/await-complete % 10000 false) lineage))
           "each world of the lineage completes")
       (mapv #(WeakReference. %) lineage)
       (finally (kontor-governance/ungovern! (:conn ledger))))))
@@ -347,7 +382,7 @@
   (let [{:keys [room] :as ledger} (ledger-room 10)
         [p c t] (repeatedly 3 random-uuid)
         worlds (atom [])
-        world! #(let [w (v2/fork! (:ctx room))] (swap! worlds conj w) w)]
+        world! #(let [w (spindel/fork! (:ctx room))] (swap! worlds conj w) w)]
     (try
       (let [pw (world!) cw (world!) tw (world!)]
         (doseq [[id status] [[p :open] [c :open] [t :open]]]
@@ -367,5 +402,5 @@
         (is (= :discarded (:status (sdb/fork-row t))) "the terminal row stays as it was")
         (is (some? (lifecycle/wallet-seal room (forks/wallet-id t)))))
       (finally
-        (doseq [w @worlds] (v2/release-world! w))
+        (doseq [w @worlds] (spindel/release-world! w))
         (close-ledger! ledger)))))

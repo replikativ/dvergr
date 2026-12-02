@@ -12,7 +12,7 @@
             [dvergr.rooms.forks :as forks]
             [dvergr.substrate.systems :as systems]
             [kontor.resource :as kontor]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [taoensso.telemere :as tel]))
 
 (def settlement-policies #{:automatic :review :discard :deferred})
@@ -49,13 +49,13 @@
      (resource/register-ledger-room! record-room)
      ;; A Run owns its payer; never inherit a funded ancestor world's wallet
      ;; (B1, port step 5c-2: keyed by the fork room and world-id)
-     (v2/swap-world! (:ctx work) assoc
-                     :dvergr/run-id run-id
-                     :dvergr/wallet {:kind :run :fork-id (:id (d/fork-handle work))
-                                     :world-id (v2/world-id (:ctx work))
-                                     :run-id run-id :wallet (resource/run-wallet-id run-id)
-                                     :account (kontor/account-ref (resource/run-wallet-id run-id))
-                                     :room-id (:id record-room)})
+     (spindel/swap-world! (:ctx work) assoc
+                          :dvergr/run-id run-id
+                          :dvergr/wallet {:kind :run :fork-id (:id (d/fork-handle work))
+                                          :world-id (spindel/world-id (:ctx work))
+                                          :run-id run-id :wallet (resource/run-wallet-id run-id)
+                                          :account (kontor/account-ref (resource/run-wallet-id run-id))
+                                          :room-id (:id record-room)})
      (swap! (:meta work) assoc
             :run-world? true
             :run-id run-id

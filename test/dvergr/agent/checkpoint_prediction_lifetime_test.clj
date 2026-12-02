@@ -13,7 +13,7 @@
             [dvergr.substrate.geschichte :as gs]
             [dvergr.substrate.systems :as systems]
             [geschichte.query :as query]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [yggdrasil.protocols :as yp])
   (:import [java.util.concurrent CountDownLatch TimeUnit]))
 
@@ -40,7 +40,7 @@
 (defn- branch!
   "In the checkpoint world: resolve the workspace store, which branches it."
   []
-  (systems/system v2/*world* "workspace"))
+  (systems/system spindel/*world* "workspace"))
 
 (def ^:private cleanup-refusal
   "When set, the workspace's settlement cleanup (its overlay's discard)
@@ -101,7 +101,7 @@
            branches (db/branches conn)
            value (evaluation/with-checkpoint-world!
                    room room at-c1
-                   (fn [] (String. ^bytes (geschichte.repo/read (:conn (gs/current-workspace v2/*world*)) "state.md")
+                   (fn [] (String. ^bytes (geschichte.repo/read (:conn (gs/current-workspace spindel/*world*)) "state.md")
                                    "UTF-8")))]
        (is (= "C1" value))
        (is (= branches (db/branches conn)))))))
@@ -145,7 +145,7 @@
    (fn [room conn]
      (#'fixture/commit! conn "C1")
      (let [sel (selected conn)
-           refused (v2/value (binding [v2/*world* (:ctx room)]
-                               (v2/task (try (evaluation/with-checkpoint-world! room room sel (constantly :x))
-                                             (catch Throwable t (:type (ex-data t)))))))]
+           refused (spindel/value (binding [spindel/*world* (:ctx room)]
+                                    (spindel/task (try (evaluation/with-checkpoint-world! room room sel (constantly :x))
+                                                       (catch Throwable t (:type (ex-data t)))))))]
        (is (= ::evaluation/native-on-drain refused))))))

@@ -5,7 +5,7 @@
             [hasch.core :as hasch]
             [dvergr.artifact :as artifact]
             [dvergr.runtime.ctx :as rctx]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (def ^:dynamic *scope*
   "Host-owned tool invocation scope, conveyed by supervised evaluation workers.
@@ -85,7 +85,7 @@
   (if-let [{:keys [conn room-id run-id tool-use-id execution-ctx] :as scope} *scope*]
     (let [id (random-uuid)
           request-origin (origin (:url opts))
-          world (or (v2/current-world) execution-ctx)
+          world (or (spindel/current-world) execution-ctx)
           started (cond-> {:acquisition/id id :acquisition/room-id room-id
                            :acquisition/run-id run-id :acquisition/status :started
                            :acquisition/request-key (request-key opts)

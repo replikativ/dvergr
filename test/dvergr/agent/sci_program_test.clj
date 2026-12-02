@@ -1,5 +1,6 @@
 (ns dvergr.agent.sci-program-test
-  (:require [clojure.test :refer [deftest is testing]]
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]
             [dvergr.agent.authority :as authority]
             [dvergr.agent.evaluation :as evaluation]
             [dvergr.agent.program :as program]
@@ -15,11 +16,17 @@
             [dvergr.room.store.memory :as memory]
             [dvergr.sandbox :as sandbox]
             [dvergr.runtime.ctx :as rctx]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]
+            [sci.core :as sci]))
 
-(defn definition [body]
+(defn definition
+  "A pinned SCI program running `body`. Its `:timeout-ms` is the Run's
+   deadline: generous, since these tests check ownership, grants and
+   settlement, not speed, and a loaded machine must not cancel them (a test
+   of the deadline itself sets its own)."
+  [body]
   {:kind :sci :source (str "(ns example.program)\n" body)
-   :entrypoint 'example.program/main :args [] :timeout-ms 10000})
+   :entrypoint 'example.program/main :args [] :timeout-ms 60000})
 
 (defn execute [body & [args]]
   (source/execute! (sandbox/create-base-ctx)
@@ -104,7 +111,7 @@
 (deftest a-real-sci-run-needs-no-model-and-records-its-inputs
   (let [room (discourse/make-room {:id :sci-value-test :ctx (rctx/world) :store (memory/make)})]
     (try
-      (binding [v2/*world* (:ctx room)]
+      (binding [spindel/*world* (:ctx room)]
         (registry/register! room)
         (doseq [value [nil false :dvergr.agent.program/sci-timeout {:answer 42}]]
           (let [result @(program/hire! room
@@ -114,6 +121,34 @@
             (is (= value (:run/value result)))
             (is (uuid? (get-in result [:run/metrics :inputs-id]))))))
       (finally (discourse/close-room! room)))))
+
+(deftest a-stored-program-with-a-retired-spelling-fails-and-runs-nothing
+  (testing "direct evaluation rejects the source before its first form"
+    (let [ctx (sandbox/create-base-ctx)]
+      (doseq [[body use] [["(def ran? true) (require '[org.replikativ.spindel.spin.cps :refer [spin]]) (defn main [t] @(spin t))"
+                           "org.replikativ.spindel.core/task"]
+                          ["(def ran? true) (require '[spindel.comb :as comb]) (defn main [_] @(comb/sleep 1 :late))"
+                           "spindel.comb/timer"]]]
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo (re-pattern (str "use \\Q" use "\\E"))
+                              (source/execute! ctx (definition body) :task (fn []))))
+        (is (nil? (sci/eval-string* ctx "(find-ns 'example.program)"))))))
+  (testing "a hired Run of the stored revision fails with the current name; a re-authored one runs"
+    (let [room (discourse/make-room {:id :sci-retired-test :ctx (rctx/world) :store (memory/make)})
+          stored (definition (str "(require '[org.replikativ.spindel.effects.await :refer [await]])\n"
+                                  "(defn main [task] (await task))"))
+          revised (definition (str "(require '[org.replikativ.spindel.core :refer [task await]])\n"
+                                   "(defn main [t] @(task (await (task t))))"))]
+      (try
+        (binding [spindel/*world* (:ctx room)]
+          (registry/register! room)
+          (let [failed @(program/hire! room (team stored) :coordinator {:task :work :settlement :discard})]
+            (is (= :failed (:run/status failed)))
+            (is (str/includes? (pr-str (:run/error failed)) "use org.replikativ.spindel.core/await")
+                (pr-str (select-keys failed [:run/error :run/reason]))))
+          (let [result @(program/hire! room (team revised) :coordinator {:task :work :settlement :discard})]
+            (is (= :completed (:run/status result)) (pr-str (select-keys result [:run/error :run/reason])))
+            (is (= :work (:run/value result)))))
+        (finally (discourse/close-room! room))))))
 
 (deftest sci-programs-hire-sci-children-under-the-same-scope
   (let [room (discourse/make-room {:id :sci-recursive-test :ctx (rctx/world) :store (memory/make)})
@@ -125,7 +160,7 @@
                       ") handle (agent/hire! team :child {:task task :role :worker :settlement :discard})"
                       " result @(agent/result-spin handle)] (:run/value result)))"))]
     (try
-      (binding [v2/*world* (:ctx room)]
+      (binding [spindel/*world* (:ctx room)]
         (registry/register! room)
         (let [h (program/hire-in! room room (team parent) :coordinator {:task :work :settlement :discard}
                                   {:delegation-policy policy})
@@ -142,7 +177,7 @@
 (deftest program-kind-refusal-precedes-world-or-wallet-admission
   (let [room (discourse/make-room {:id :sci-refusal-test :ctx (rctx/world) :store (memory/make)})]
     (try
-      (binding [v2/*world* (:ctx room)]
+      (binding [spindel/*world* (:ctx room)]
         (with-redefs [world/open! (fn [& _] (throw (ex-info "unexpected world admission" {})))]
           (is (thrown-with-msg? clojure.lang.ExceptionInfo #"exceeds"
                                 (program/hire-in! room room
@@ -171,7 +206,7 @@
                         result @(agent/run-experiment! team exp {:resources {\"microUSD\" 20M \"model-dispatch\" 1M}})]
                     {:status (:status result) :entries (count (get-in result [:scorecard :scorecard/entries])) :job (:job result)}))")]
     (try
-      (binding [v2/*world* (:ctx room)]
+      (binding [spindel/*world* (:ctx room)]
         (registry/register! room)
         (resource/install-unit! room {:symbol "model-dispatch" :name "Dispatches" :precision 0})
         (resource/mint! room {:id (random-uuid) :resources resources})
@@ -192,7 +227,7 @@
   (let [room (discourse/make-room {:id :sci-private-world-test :ctx (rctx/world) :store (memory/make)})
         code (definition "(def private-counter (atom 0)) (defn main [task] (spit \"/out/value.edn\" (pr-str task)) {:count (swap! private-counter inc) :file (slurp \"/out/value.edn\")})")]
     (try
-      (binding [v2/*world* (:ctx room)]
+      (binding [spindel/*world* (:ctx room)]
         (registry/register! room)
         (workspace/ensure-workspace! room)
         (workspace/seed! room {"/out/value.edn" "trunk"})
@@ -208,7 +243,7 @@
         code (assoc (definition "(defn main [_] (try (loop [] (recur)) (catch Throwable _ :caught)))")
                     :timeout-ms 500)]
     (try
-      (binding [v2/*world* (:ctx room)]
+      (binding [spindel/*world* (:ctx room)]
         (registry/register! room)
         (let [handle (program/hire! room (team code) :coordinator {:task nil :settlement :discard})
               result @handle]
@@ -229,7 +264,7 @@
                     (agent/hire! team :slow {:task :pending :settlement :discard})
                     (throw (ex-info \"source failed\" {}))))")]
     (try
-      (binding [v2/*world* (:ctx room)]
+      (binding [spindel/*world* (:ctx room)]
         (registry/register! room)
         (let [h (program/hire-in! room room (team code) :coordinator {:task nil :settlement :discard}
                                   {:delegation-policy policy})
@@ -245,7 +280,7 @@
         entered (promise) release (promise) interrupted (promise) checked (promise)
         resources {"microUSD" 100M "model-dispatch" 2M}]
     (try
-      (binding [v2/*world* (:ctx room)]
+      (binding [spindel/*world* (:ctx room)]
         (registry/register! room)
         (resource/install-unit! room {:symbol "model-dispatch" :name "Dispatches" :precision 0})
         (resource/mint! room {:id (random-uuid) :resources resources})

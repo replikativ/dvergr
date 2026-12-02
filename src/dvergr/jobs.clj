@@ -30,7 +30,7 @@
             [dvergr.runtime.host :as host]
             [dvergr.runtime.preparation :as preparation]
             [dvergr.runtime.room-scope :as room-scope]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [taoensso.telemere :as tel]))
 
 (def kinds
@@ -188,7 +188,7 @@
    that stage's physical outcome, without calling it again). Successful stages
    never repeat. No timers, new execution or recovery from replacement Rooms."
   [id expected action]
-  (when (v2/active-run)
+  (when (spindel/in-run?)
     (throw (ex-info "Job recovery requires a HOST worker thread" {:type ::engine-thread})))
   (when-not (#{:retry :acknowledge} action)
     (throw (ex-info "Invalid Job recovery action" {:type ::invalid-recovery})))
@@ -260,7 +260,7 @@
 
 (defn- start-unowned!
   "Start `(work job-id)` as one durable Job Run. `work` runs in the body of
-   the job's task, in `room`'s world (J2), and returns a v2 handle (a task,
+   the job's task, in `room`'s world (J2), and returns a handle (a task,
    computation or deferred) whose value is the job's; what it creates is the
    job task's child, cancelled and joined with it. Host work inside it goes
    through `dvergr.runtime.host/blocking`. A failure constructing the work is
@@ -302,7 +302,7 @@
         task (try
                (room-scope/spawn!
                 (:ctx room) (some-> (:runtime room) deref)
-                #(v2/task
+                #(spindel/task
                   (let [h (try (work id)
                                (catch Throwable t
                                  (swap! state assoc :work {:error t})
@@ -310,12 +310,12 @@
                                  (throw t)))]
                     (deliver constructed nil)
                     (try
-                      (let [value (v2/await h)]
+                      (let [value (spindel/await h)]
                         (swap! state assoc :work {:value value})
                         value)
                       (catch Throwable t
                          ;; a cancellation records nothing: the work was stopped
-                        (when-not (v2/cancelled? t) (swap! state assoc :work {:error t}))
+                        (when-not (spindel/cancelled? t) (swap! state assoc :work {:error t}))
                         (throw t))))))
                (catch Throwable t
                  ;; the durable Run exists: the job finishes `:failed` (its
@@ -328,14 +328,14 @@
         subscribed? (volatile! false)]
     (try
       ;; a task that never ran (its world released) constructed nothing
-      (v2/on-joined task #(do (deliver constructed nil) (deliver joined true)))
+      (spindel/on-joined task #(do (deliver constructed nil) (deliver joined true)))
       (vreset! subscribed? true)
       (run/own! id task {:on-joined #(joined! owner)})
       (catch Throwable t
         ;; nothing would finish the job from the task's join: stop the task,
         ;; wait for its join when it is observed (K3), finish the job
         ;; `:failed`, then throw
-        (try (v2/cancel-task! task) (catch Throwable e (.addSuppressed t e)))
+        (try (spindel/cancel-task! task) (catch Throwable e (.addSuppressed t e)))
         (when @subscribed? @joined)
         (fail-unwired! owner t)
         (throw t)))

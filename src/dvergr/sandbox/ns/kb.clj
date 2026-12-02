@@ -10,7 +10,7 @@
             [dvergr.effects :as effects]
             [dvergr.runtime.ctx :as runtime-ctx]
             [dvergr.runtime.host :as host]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [dvergr.sandbox.ns.doc :as doc]
             [dvergr.room.registry :as rreg]
             [dvergr.room.store :as rstore]))
@@ -114,7 +114,7 @@
   "A spin continuation runs on the drain, which `op`'s teardown needs: it is
    refused there, as `@spin` is."
   [op]
-  (when (v2/active-run)
+  (when (spindel/in-run?)
     (throw (ex-info (str op " waits for the room's teardown, which cannot happen"
                          " inside a spin body; call it outside the spin, e.g. on"
                          " the value of @(spin …)")
@@ -171,7 +171,7 @@
                                 source-room))
         ;; Helpers
         resolve-room    (fn [ref]
-                          (binding [v2/*world* (selected-ctx)]
+                          (binding [spindel/*world* (selected-ctx)]
                             (cond
                               (and (map? ref) (:id ref))
                               (rreg-lookup* (:id ref))            ; canonical Room only
@@ -195,7 +195,7 @@
                       ;; room lifecycle (stores, registry): a host operation
                       (host/refuse-in-body! "dvergr.room/create!" {})
                       (let [world (selected-ctx)]
-                        (binding [v2/*world* world]
+                        (binding [spindel/*world* world]
                           (let [aset (set (or agents agent-ids))]
                             (create-room!*
                              (cond-> {:title title
@@ -208,7 +208,7 @@
                             {:slug slug :title (or title slug) :agents aset
                              :room (view (rreg-lookup* (slug->id* slug)))}))))
         list-fn     (fn [& {:keys [where]}]
-                      (binding [v2/*world* (selected-ctx)]
+                      (binding [spindel/*world* (selected-ctx)]
                         ;; the caller's predicate sees views too
                         (cond->> (mapv view (rreg-list*))
                           where (filterv where))))
@@ -223,7 +223,7 @@
                                              (str/join ", " claimed))
                                         {:refused (vec claimed)})))
                       (if-let [room (resolve-room ref)]
-                        (binding [v2/*world* (:ctx room)]
+                        (binding [spindel/*world* (:ctx room)]
                           (post* room (msg* (or (when acting-agent (acting-agent)) :sandbox)
                                             nil content nil {}))
                           {:posted-to (:id room) :content content})
@@ -233,7 +233,7 @@
                         (messages* room (cond-> {} limit (assoc :limit limit)
                                                 since (assoc :since since)))))
         children-fn (fn [ref]
-                      (binding [v2/*world* (selected-ctx)]
+                      (binding [spindel/*world* (selected-ctx)]
                         (when-let [room (resolve-room ref)]
                           (mapv view (rreg-children* (:id room))))))
         set-parent-fn (fn [child-ref parent-ref]
@@ -254,7 +254,7 @@
                         {:left agent-id :room (:id room)}))
         delete-fn   (fn [ref]
                       (host/refuse-in-body! "dvergr.room/delete!" {})
-                      (binding [v2/*world* (selected-ctx)]
+                      (binding [spindel/*world* (selected-ctx)]
                         (if-let [room (resolve-room ref)]
                           (do
                             ;; An SCI evaluation cannot synchronously join its
@@ -284,21 +284,21 @@
                       ([ref] (fork-fn ref {}))
                       ([ref opts]
                        (host/refuse-in-body! "dvergr.room/fork!" {})
-                       (binding [v2/*world* (selected-ctx)]
+                       (binding [spindel/*world* (selected-ctx)]
                          (when-let [room (resolve-room ref)]
                            ;; an isolated fork forks the SCI participants'
                            ;; heaps too (port step 6d), also when the agent
                            ;; forks its own room from its evaluation
-                           (binding [v2/*world* (:ctx room)]
+                           (binding [spindel/*world* (:ctx room)]
                              (view (fork-room* room (merge {:isolation :ctx} opts))))))))
         merge-fn    (fn [parent-ref fork-ref]
                       (host/refuse-in-body! "dvergr.room/merge!" {})
-                      (let [[parent fork] (binding [v2/*world* (selected-ctx)]
+                      (let [[parent fork] (binding [spindel/*world* (selected-ctx)]
                                             [(resolve-room parent-ref) (resolve-room fork-ref)])]
                         (cond
                           (nil? parent) {:error (str "Room not found: " parent-ref)}
                           (nil? fork)   {:error (str "Room not found: " fork-ref)}
-                          :else (let [result (try (binding [v2/*world* (:ctx fork)]
+                          :else (let [result (try (binding [spindel/*world* (:ctx fork)]
                                                     (merge-room* parent fork))
                                                   (catch clojure.lang.ExceptionInfo e
                                                     ;; a discard holds or settled the fork
@@ -310,11 +310,11 @@
                                     result)))))
         discard-fn  (fn [fork-ref]
                       (host/refuse-in-body! "dvergr.room/discard!" {})
-                      (if-let [fork (binding [v2/*world* (selected-ctx)]
+                      (if-let [fork (binding [spindel/*world* (selected-ctx)]
                                       (resolve-room fork-ref))]
                         (let [snapshot (view fork)]
                           (let [{:keys [outcome settlement in-progress?]}
-                                (binding [v2/*world* (:ctx fork)]
+                                (binding [spindel/*world* (:ctx fork)]
                                   (discard-outcome* fork))]
                             ;; a merge holds or settled the fork: this
                             ;; discard did nothing
@@ -326,20 +326,20 @@
                         {:error (str "Room not found: " fork-ref)}))
         ;; Merge review — the per-system diff + tier the agent reads to decide.
         diff-fn     (fn [fork-ref]
-                      (binding [v2/*world* (selected-ctx)]
+                      (binding [spindel/*world* (selected-ctx)]
                         (some-> (resolve-room fork-ref) fork-diff*)))
         review-fn   (fn [fork-ref]
-                      (binding [v2/*world* (selected-ctx)]
+                      (binding [spindel/*world* (selected-ctx)]
                         (some-> (resolve-room fork-ref) fork-review*)))
         forks-fn    (fn []
-                      (binding [v2/*world* (selected-ctx)]
+                      (binding [spindel/*world* (selected-ctx)]
                         (mapv view (rreg-list* :where #(some? (:forked-from @(:meta %)))))))
         participants-fn (fn [ref]
-                          (when-let [room (binding [v2/*world* (selected-ctx)]
+                          (when-let [room (binding [spindel/*world* (selected-ctx)]
                                             (resolve-room ref))]
                             (vec (keys @(:participants room)))))
         root-fn     (fn []
-                      (binding [v2/*world* (selected-ctx)]
+                      (binding [spindel/*world* (selected-ctx)]
                         (view (or (rreg-lookup* :daemon)
                                   (rreg/discourse-root)))))]
     (doc/with-docs

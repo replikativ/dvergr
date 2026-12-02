@@ -20,7 +20,7 @@
             [dvergr.room.registry :as rreg]
             [dvergr.scheduler.cron :as cron]
             [dvergr.scheduler.schema :as schema]
-            [org.replikativ.spindel.v2.core :as v2])
+            [org.replikativ.spindel.core :as spindel])
   (:import [java.util Date]))
 
 (defn- room-conn
@@ -32,7 +32,7 @@
   "The registered room whose world is the current one — i.e. the room a body
    runs in. nil outside a body or when no room owns the world."
   []
-  (when-let [w (v2/current-world)]
+  (when-let [w (spindel/current-world)]
     (first (filter #(identical? (:ctx %) w) (rreg/list-rooms)))))
 
 ;; ============================================================================

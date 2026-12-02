@@ -20,7 +20,7 @@
             [dvergr.rooms.forks :as forks]
             [hasch.core :as hasch]
             [dvergr.runtime.host :as host]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [dvergr.runtime.ctx :as rctx])
   (:import [java.util.concurrent CountDownLatch TimeUnit]))
 
@@ -213,12 +213,12 @@
         room (d/make-room {:id :experiment-world-setups :ctx (rctx/world)
                            :store (memory/make)})]
     (try
-      (binding [v2/*world* (:ctx room)]
+      (binding [spindel/*world* (:ctx room)]
         (let [{:keys [attempts scorecard execution]}
-              (v2/value (experiment/run room team definition
-                                        {(:ref exact-evaluator) exact-evaluator}
-                                        {:parallelism 2
-                                         :world-setups {setup-ref setup}}))]
+              (spindel/value (experiment/run room team definition
+                                             {(:ref exact-evaluator) exact-evaluator}
+                                             {:parallelism 2
+                                              :world-setups {setup-ref setup}}))]
           (is (= 4 (count attempts)))
           (is (= 4 (count @prepared)))
           (is (= (set (map :attempt/run-id attempts)) (set @prepared)))
@@ -252,11 +252,11 @@
         room (d/make-room {:id :experiment-overflow :ctx (rctx/world)
                            :store (memory/make)})]
     (try
-      (binding [v2/*world* (:ctx room)]
+      (binding [spindel/*world* (:ctx room)]
         (is (thrown-with-msg?
              clojure.lang.ExceptionInfo #"aggregates must be finite"
-             (v2/value (experiment/run room team definition
-                                       {(:ref evaluator) evaluator})))))
+             (spindel/value (experiment/run room team definition
+                                            {(:ref evaluator) evaluator})))))
       (is (= 2 (count (store/-list-attempts (:store room) (:id room) {})))
           "every finite cell Attempt remains certified for diagnosis")
       (is (empty? (store/-list-scorecards (:store room) (:id room) {}))
@@ -269,11 +269,11 @@
         room (d/make-room {:id :experiment-run :ctx (rctx/world) :store (memory/make)})
         evaluator-ref (:ref exact-evaluator)]
     (try
-      (binding [v2/*world* (:ctx room)]
+      (binding [spindel/*world* (:ctx room)]
         (let [task (experiment/run room team definition
                                    {evaluator-ref exact-evaluator}
                                    {:parallelism 2})]
-          (let [{:keys [results attempts scorecard execution]} (v2/value task)]
+          (let [{:keys [results attempts scorecard execution]} (spindel/value task)]
             (try
               (is (= 8 (count results) (count attempts)))
               (is (= {:parallelism 2
@@ -401,16 +401,16 @@
                       (throw (ex-info "deliberate verifier failure" {}))
                       {:checks {:first-cell? true} :reward 1.0}))})]
     (try
-      (binding [v2/*world* (:ctx room)]
+      (binding [spindel/*world* (:ctx room)]
         (let [task (experiment/run room team definition
                                    {(:ref failing-evaluator) failing-evaluator}
                                    {:parallelism 1})]
           (is (thrown-with-msg?
                clojure.lang.ExceptionInfo #"certification failed"
-               (v2/value task)))
+               (spindel/value task)))
           ;; fail-fast: the experiment has stopped once its task joined, and
           ;; an abandoned cell's world is discarded by its owner after that
-          (is (true? (v2/await-joined task 10000 false)))
+          (is (true? (spindel/await-joined task 10000 false)))
           (is (wait-until #(and (empty? (run/active-runs (:id room)))
                                 (every? (fn [r] (nil? (registry/lookup (:run/world r))))
                                         (run/runs room {:limit 20})))
@@ -472,16 +472,16 @@
              (discard! fork reason claim!))))]
     (try
       (with-redefs [forks/discard-deferred! failing-discard]
-        (binding [v2/*world* (:ctx room)]
+        (binding [spindel/*world* (:ctx room)]
           (let [task (experiment/run room team definition
                                      {(:ref evaluator) evaluator}
                                      {:parallelism 3})]
             (is (thrown-with-msg?
                  clojure.lang.ExceptionInfo #"certification failed"
-                 (v2/value task)))
+                 (spindel/value task)))
             ;; the slow siblings' certifications were cancelled (their
             ;; verifiers interrupted) and joined with the experiment
-            (is (true? (v2/await-joined task 10000 false)))
+            (is (true? (spindel/await-joined task 10000 false)))
             (is (wait-until #(<= 3 @discard-count) 10000)
                 "every sibling's uncertified world was discarded, one failing"))))
       (is (wait-until #(empty? (run/active-runs (:id room))) 10000))
@@ -491,7 +491,7 @@
                                     (:run/settlement-status %))
                                 runs))))
         ;; Recover the one retained affine world before closing the fixture.
-        (binding [v2/*world* (:ctx room)]
+        (binding [spindel/*world* (:ctx room)]
           (doseq [run runs
                   :let [fork (registry/lookup (:run/world run))]
                   :when fork]
@@ -507,16 +507,16 @@
         admit (fn [_cell] (when (> (swap! admitted inc) 3) {:reason :allowance-used}))
         evaluators {(:ref exact-evaluator) exact-evaluator}]
     (try
-      (binding [v2/*world* (:ctx room)]
-        (let [first-pass (v2/value (experiment/run room team definition evaluators
-                                                   {:resume? true :complete-only? true :admit admit}))]
+      (binding [spindel/*world* (:ctx room)]
+        (let [first-pass (spindel/value (experiment/run room team definition evaluators
+                                                        {:resume? true :complete-only? true :admit admit}))]
           (is (= {:reason :allowance-used} (:refused first-pass)))
           (is (= 3 (count (remove nil? (:attempts first-pass))))
               (str "refused cells do not run " (pr-str (keep :error (:results first-pass)))))
           (is (= {:cells 5 :refused 5} (select-keys (:incomplete (:scorecard first-pass)) [:cells :refused]))
               "and no Scorecard is persisted"))
-        (let [second-pass (v2/value (experiment/run room team definition evaluators
-                                                    {:resume? true :complete-only? true}))]
+        (let [second-pass (spindel/value (experiment/run room team definition evaluators
+                                                         {:resume? true :complete-only? true}))]
           (is (nil? (:refused second-pass)))
           (is (= 8 (count (:attempts second-pass))))
           (is (= 8 (count (:scorecard/entries (:scorecard second-pass)))))
@@ -530,11 +530,11 @@
   ;; slow one runs
   (let [room (d/make-room {:id :experiment-window :ctx (rctx/world) :store (memory/make)})
         order (atom [])
-        slow (fn [k ms] (v2/task (v2/sleep (long ms)) (swap! order conj k) k))]
+        slow (fn [k ms] (spindel/task (spindel/sleep (long ms)) (swap! order conj k) k))]
     (try
-      (binding [v2/*world* (:ctx room)]
+      (binding [spindel/*world* (:ctx room)]
         (let [cells [#(slow :slow 1500) #(slow :q1 100) #(slow :q2 100) #(slow :q3 100) #(slow :q4 100)]
-              result (v2/value (experiment/run-admitted cells 2))]
+              result (spindel/value (experiment/run-admitted cells 2))]
           (is (= [:slow :q1 :q2 :q3 :q4] result) "results in the cells' order")
           (is (= :slow (peek @order)) "the quick ones did not wait for the slow one's batch")))
       (finally (d/close-room! room)))))
@@ -542,12 +542,12 @@
 (deftest at-most-parallelism-cells-run-at-once
   (let [room (d/make-room {:id :experiment-admission-limit :ctx (rctx/world) :store (memory/make)})
         running (atom 0) peak (atom 0)
-        cell (fn [] (v2/task (host/blocking
-                              (swap! peak max (swap! running inc))
-                              (Thread/sleep 100) (swap! running dec) :done)))]
+        cell (fn [] (spindel/task (host/blocking
+                                   (swap! peak max (swap! running inc))
+                                   (Thread/sleep 100) (swap! running dec) :done)))]
     (try
-      (binding [v2/*world* (:ctx room)]
-        (is (= (vec (repeat 12 :done)) (v2/value (experiment/run-admitted (repeat 12 cell) 3))))
+      (binding [spindel/*world* (:ctx room)]
+        (is (= (vec (repeat 12 :done)) (spindel/value (experiment/run-admitted (repeat 12 cell) 3))))
         (is (= 3 @peak) "three slots, all used, never more"))
       (finally (d/close-room! room)))))
 
@@ -556,16 +556,16 @@
   ;; interrupts the running ones and the queued ones never start
   (let [room (d/make-room {:id :experiment-admission-cancel :ctx (rctx/world) :store (memory/make)})
         started (atom 0) interrupted (atom 0)
-        cell (fn [] (v2/task (host/blocking
-                              (swap! started inc)
-                              (try (Thread/sleep 30000) :slept
-                                   (catch InterruptedException _ (swap! interrupted inc) :interrupted)))))]
+        cell (fn [] (spindel/task (host/blocking
+                                   (swap! started inc)
+                                   (try (Thread/sleep 30000) :slept
+                                        (catch InterruptedException _ (swap! interrupted inc) :interrupted)))))]
     (try
-      (binding [v2/*world* (:ctx room)]
+      (binding [spindel/*world* (:ctx room)]
         (let [run (experiment/run-admitted (repeat 6 cell) 2)]
           (is (loop [n 0] (or (= 2 @started) (when (< n 500) (Thread/sleep 10) (recur (inc n))))))
-          (v2/cancel-task! run)
-          (is (true? (v2/await-joined run 5000 false)) "it has stopped once it joined")
+          (spindel/cancel-task! run)
+          (is (true? (spindel/await-joined run 5000 false)) "it has stopped once it joined")
           (is (= 2 @interrupted) "the running cells were interrupted")
           (Thread/sleep 300)
           (is (= 2 @started) "the queued cells never started")))

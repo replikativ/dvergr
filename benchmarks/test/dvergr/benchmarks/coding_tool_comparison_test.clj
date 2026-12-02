@@ -9,7 +9,7 @@
             [dvergr.tools :as tools]
             [muschel.fs :as fs]
             [muschel.fs.geschichte :as gfs]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (load-file "examples/coding_tool_comparison.clj")
 
@@ -31,23 +31,23 @@
   (let [room (d/make-room {:id :coding-comparison :ctx (ctx/world) :store (memory/make)})
         calls (atom [])
         first-started (promise)
-        allow-first (v2/deferred (:ctx room))
+        allow-first (spindel/deferred (:ctx room))
         plan (coding-tool-comparison/plan {:provider :test :model "stub"})]
     (try
       (with-redefs [experiment/run
                     (fn [_ _ block _ options]
-                      (v2/task
+                      (spindel/task
                        (swap! calls conj [(:experiment/id block) options])
                        (when (= :coding/rss-tools-ab (:experiment/id block))
                          (deliver first-started true)
-                         (v2/await allow-first))
+                         (spindel/await allow-first))
                        {:block (:experiment/id block)}))]
         (let [workflow (coding-tool-comparison/run room plan)]
           (is (= true (deref first-started 5000 ::timeout)))
           (is (= [:coding/rss-tools-ab] (mapv first @calls)))
-          (v2/deliver! allow-first true)
+          (spindel/deliver! allow-first true)
           (is (= [{:block :coding/rss-tools-ab} {:block :coding/rss-tools-ba}]
-                 (v2/value workflow)))))
+                 (spindel/value workflow)))))
       (is (= [:coding/rss-tools-ab :coding/rss-tools-ba] (mapv first @calls)))
       (doseq [[_ opts] @calls]
         (is (= {:parallelism 1 :max-parallelism 1 :max-attempts 2}

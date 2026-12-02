@@ -1,5 +1,5 @@
 (ns dvergr.rooms.messages
-  "Room-level reactive message view: ONE v2 signal per room holding the room's
+  "Room-level reactive message view: ONE signal per room holding the room's
    transcript (render shape), seeded once and kept current by a fold over the
    room's log.
 
@@ -21,7 +21,7 @@
             [dvergr.room.registry :as rreg]
             [dvergr.runtime.room-scope :as room-scope]
             [dvergr.room.store :as store]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [taoensso.telemere :as tel]))
 
 ;; room-id → {:incarnation uuid :ready promise}: one record per Room
@@ -113,9 +113,9 @@
   (let [view (bus/filtered (:bus room) position #(= :user/message (:type %)))]
     (d/spawn-in!
      room
-     #(v2/task
+     #(spindel/task
        (loop [p view]
-         (when-let [[m nx] (v2/await p)]
+         (when-let [[m nx] (spindel/await p)]
            (dbg! (:id room) :recv (:id m))
            ;; Error-ISOLATED: a throwing message must NOT stop the fold.
            (try (swap! signal conj (msg->view m))
@@ -135,7 +135,7 @@
 
 (defn- cancel-fold! [record]
   (when-let [{:keys [fold]} (ready-value record)]
-    (try (v2/cancel-task! @fold)
+    (try (spindel/cancel-task! @fold)
          (catch Throwable t
            (tel/log! {:level :debug :id ::fold-cancel-failed :data {:error (ex-message t)}})))))
 
@@ -167,7 +167,7 @@
       (room-scope/on-end! (:ctx room) (:scope room) #(drop-record! id p))
       (try
         (let [[position views] (seed room)
-              signal (v2/signal (:ctx room) views)
+              signal (spindel/signal (:ctx room) views)
               fold (start-fold! room signal position)]
           (dbg! id :spawn nil)
           (deliver p {:signal signal :fold (atom fold)})
@@ -190,7 +190,7 @@
     (when-let [{:keys [signal fold]} (ready-value record)]
       ;; one refresh of this incarnation at a time
       (locking fold
-        (v2/cancel-task! @fold)
+        (spindel/cancel-task! @fold)
         (let [[position views] (seed room)]
           (reset! signal views)
           (reset! fold (start-fold! room signal position))))))

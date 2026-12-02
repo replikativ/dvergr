@@ -40,7 +40,7 @@
             [dvergr.sandbox.workspace :as workspace]
             [muschel.fs :as mfs]
             [dvergr.runtime.peer-bus :as peer-bus]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [taoensso.telemere :as tel]
             [clojure.java.basis :as basis]
             [clojure.repl.deps :as repl-deps]
@@ -72,13 +72,13 @@
 ;; Policy state lives in the current world's state (forked, merged and
 ;; discarded with it): the world the evaluation binds, or a body's.
 (defn- get-state [k]
-  (when-let [w (v2/current-world)] (v2/get-in-world w k)))
+  (when-let [w (spindel/current-world)] (spindel/get-in-world w k)))
 
 (defn- swap-state! [k f]
-  (let [w (or (v2/current-world)
+  (let [w (or (spindel/current-world)
               (throw (ex-info "No world bound: the sandbox's dependency policy lives in a world's state"
                               {:type ::no-world})))]
-    (v2/update-in-world! w k f)))
+    (spindel/update-in-world! w k f)))
 
 (defn install-policy!
   "Install a custom policy fn `(fn [coord ctx])` for the current ctx.
@@ -114,7 +114,7 @@
   [request-id decision]
   (let [{:keys [deferred]} (get (pending-requests) request-id)]
     (when deferred
-      (v2/deliver! deferred decision)
+      (spindel/deliver! deferred decision)
       (remove-pending! request-id)
       decision)))
 
@@ -133,24 +133,24 @@
 ;; ============================================================================
 
 (defn- await-on-thread
-  "Block the calling thread (a top-level evaluation: host work) until the v2
+  "Block the calling thread (a top-level evaluation: host work) until the
    deferred `d` is delivered; return its value. The evaluation's deadline
    and cancellation interrupt the wait."
   [d]
-  (v2/value d))
+  (spindel/value d))
 
 (defn- ask-human
   "Park the decision on a fresh spindel Deferred, log it, surface it
    on the peer-bus, and block until someone calls `decide!`. Returns
    the decision map (:approve | {:deny reason}).
 
-   A v2 deferred of the current world (not a Clojure promise) keeps the
+   A deferred of the current world (not a Clojure promise) keeps the
    request with the world and lets task code observe / compose with it.
    Host only: it waits."
   [coord policy-ctx]
   (host/refuse-in-body! "add-libs approval" {})
   (let [request-id (str (random-uuid))
-        d          (v2/deferred (v2/current-world))
+        d          (spindel/deferred (spindel/current-world))
         req        {:id           request-id
                     :coord        coord
                     :spec         (:spec policy-ctx)

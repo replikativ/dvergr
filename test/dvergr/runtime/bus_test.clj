@@ -2,7 +2,7 @@
   "Tests for dvergr.runtime.bus — the room log underneath discourse.
    No LLM, no participants — exercises just the routing views."
   (:require [clojure.test :refer [deftest is testing]]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [dvergr.runtime.bus :as bus]
             [dvergr.runtime.ctx :as rctx]))
 
@@ -19,10 +19,10 @@
   "Start a task in the bus's world that reads `(:position sub)` into `acc`
    (atom of vector), extracting items with `pick`. Returns the task."
   [bus sub acc pick]
-  (binding [v2/*world* (:world bus)]
-    (v2/task
+  (binding [spindel/*world* (:world bus)]
+    (spindel/task
      (loop [p (:position sub)]
-       (when-let [[m nx] (v2/await p)]
+       (when-let [[m nx] (spindel/await p)]
          (swap! acc conj (pick m))
          (recur nx))))))
 
@@ -31,9 +31,9 @@
    this returns, every reader has read everything it ever will, so what it
    collected is final (no sleeping to check for absence)."
   [bus readers]
-  (v2/close! (:stream bus))
+  (spindel/close! (:stream bus))
   (doseq [t readers]
-    (assert (true? (v2/await-joined t 3000 false)) "reader did not reach the end"))
+    (assert (true? (spindel/await-joined t 3000 false)) "reader did not reach the end"))
   nil)
 
 (defn wait-until
@@ -146,7 +146,7 @@
     (let [b (new-bus)
           s (bus/subscribe! b [:type :tick])]
       (dotimes [i 5] (bus/post! b {:type :tick :n i}))
-      (let [[m _] (v2/value (:position s) 2000 ::timeout)]
+      (let [[m _] (spindel/value (:position s) 2000 ::timeout)]
         (is (= 4 (:n m)))))))
 
 (deftest test-policy-override
@@ -155,7 +155,7 @@
           s (bus/subscribe! b [:type :user/message] {:policy [:take-latest 2]})]
       (is (= [:take-latest 2] (:policy s)))
       (dotimes [i 5] (bus/post! b {:type :user/message :n i}))
-      (let [[batch _] (v2/value (:position s) 2000 ::timeout)]
+      (let [[batch _] (spindel/value (:position s) 2000 ::timeout)]
         (is (= [3 4] (mapv :n batch)))))))
 
 ;; ============================================================================
@@ -187,7 +187,7 @@
       (bus/post! b {:to :alice :type :user/message :n 1})
       (bus/post! b {:to :alice :type :user/message :n 2})
       (is (wait-until #(= 2 (count @got)) 500))
-      (v2/cancel-task! t)
+      (spindel/cancel-task! t)
       (bus/post! b {:to :alice :type :user/message :n 3})
       (bus/post! b {:to :alice :type :user/message :n 4})
       ;; Give time for any errant deliveries.
@@ -265,9 +265,9 @@
         source (new-bus {:relay-to target})
         withdraw! (bus/on-relay-fault! source #(deliver fault %))
         sub (bus/subscribe! source [:to :reader])
-        gate (binding [v2/*world* (:world source)] (v2/deferred))
-        reader (binding [v2/*world* (:world source)]
-                 (v2/task (v2/await gate) (v2/await (:position sub))))
+        gate (binding [spindel/*world* (:world source)] (spindel/deferred))
+        reader (binding [spindel/*world* (:world source)]
+                 (spindel/task (spindel/await gate) (spindel/await (:position sub))))
         message {:id (random-uuid) :to :reader :type :user/message}]
     (try
       (is (= :idle (get-in (bus/health source) [:relay :state])))
@@ -276,21 +276,21 @@
       (is (= :failed (get-in (bus/health source) [:relay :state])))
       (is (= :open (:state (bus/health source))))
       (reset! fail? false)
-      (bus/restart-relay! source (fn [f] (binding [v2/*world* (:world source)] (f))))
-      (let [[relayed next] (v2/value first-at-target 5000 nil)
+      (bus/restart-relay! source (fn [f] (binding [spindel/*world* (:world source)] (f))))
+      (let [[relayed next] (spindel/value first-at-target 5000 nil)
             marker (assoc message :id (random-uuid))]
         (is (= message relayed))
         (bus/post! source marker)
-        (is (= marker (first (v2/value next 5000 nil))))
+        (is (= marker (first (spindel/value next 5000 nil))))
         (is (nil? (get-in (bus/health source) [:relay :fault]))))
-      (v2/deliver! gate true)
-      (is (= message (first (v2/value reader 5000 nil))))
-      (v2/release-world! (:world source))
-      (is (true? (v2/await-complete (:world source) 5000 false)))
+      (spindel/deliver! gate true)
+      (is (= message (first (spindel/value reader 5000 nil))))
+      (spindel/release-world! (:world source))
+      (is (true? (spindel/await-complete (:world source) 5000 false)))
       (is (= :closed (get-in (bus/health source) [:relay :state])))
       (is (pos? (get-in (bus/health source) [:relay :forwarded])))
       (is (= :closed (:state (bus/health source))))
       (finally
         (withdraw!)
-        (v2/release-world! (:world source))
-        (v2/release-world! (:world target))))))
+        (spindel/release-world! (:world source))
+        (spindel/release-world! (:world target))))))

@@ -6,7 +6,7 @@
 
    Two kinds of fork (see `dvergr.discourse/fork-room`):
    - `:isolation :ctx` — a layer fork of the room's world
-     (`org.replikativ.spindel.v2.yggdrasil`) whose Datahike and Geschichte
+     (`org.replikativ.spindel.yggdrasil`) whose Datahike and Geschichte
      stores branch when the fork first uses them; merging collapses those
      branches into the parent. Review (`review`, `state-token`,
      `fork-diff`, `fork-conflicts`, `uncommitted`) reads host data, so it
@@ -23,7 +23,7 @@
             [clojure.string :as str]
             [hasch.core :as hasch]
             [dvergr.substrate.systems :as systems]
-            [org.replikativ.spindel.v2.yggdrasil :as vygg]
+            [org.replikativ.spindel.yggdrasil :as ygg]
             [datahike.api :as datahike-api]
             [dvergr.rooms.messages :as messages]
             [dvergr.tools.llm-call :as llm-call]))
@@ -221,7 +221,7 @@
    host data, so also of a closed or adopted fork."
   [fork]
   (when-let [f (or (:fork/handle fork) (d/fork-handle fork))]
-    (vygg/diff f)))
+    (ygg/diff f)))
 
 (defn fork-conflicts
   "Per-system conflicts of a `:ctx` fork vs its parent, each tagged `:system`.
@@ -229,7 +229,7 @@
    is a fork room or an adoption node (a leaf: its systems only, P3)."
   [fork]
   (when-let [f (or (:fork/handle fork) (d/fork-handle fork))]
-    (vygg/conflicts f)))
+    (ygg/conflicts f)))
 
 (defn- delta-trivial?
   "Did the FORK contribute nothing meaningful in this system? Duck-typed over
@@ -479,7 +479,7 @@
       (str (hasch/uuid
             (cond-> (into (sorted-map)
                           (map (fn [[sid id]] [(str sid) (str id)]))
-                          (vygg/snapshot-ids (:ctx fork)))
+                          (ygg/snapshot-ids (:ctx fork)))
               dirty (assoc "workspace/uncommitted" dirty)))))))
 
 (defn review
@@ -698,24 +698,24 @@
   "The id leaf `leaf-key` of a partition of fork `fork-id` gets: the same for
    every call, so the owner can name its components before partitioning."
   [fork-id leaf-key]
-  (vygg/leaf-id fork-id leaf-key))
+  (ygg/leaf-id fork-id leaf-key))
 
 (def ^:private layer->dvergr
-  {::vygg/not-owner ::not-owner
-   ::vygg/settled ::settled
-   ::vygg/settling ::settling
-   ::vygg/fork-not-open ::fork-not-open
-   ::vygg/open-children ::open-children
-   ::vygg/children-settling ::settling
-   ::vygg/runtime-live ::runtime-live
-   ::vygg/parent-ended ::parent-ended
-   ::vygg/parent-not-open ::parent-ended
-   ::vygg/partitioned ::partitioned
-   ::vygg/invalid-partition ::invalid-partition
-   ::vygg/overlapping-partition ::invalid-partition
-   ::vygg/incomplete-partition ::invalid-partition
-   ::vygg/invalid-owner ::invalid-owner
-   ::vygg/incomplete ::merge-incomplete})
+  {::ygg/not-owner ::not-owner
+   ::ygg/settled ::settled
+   ::ygg/settling ::settling
+   ::ygg/fork-not-open ::fork-not-open
+   ::ygg/open-children ::open-children
+   ::ygg/children-settling ::settling
+   ::ygg/runtime-live ::runtime-live
+   ::ygg/parent-ended ::parent-ended
+   ::ygg/parent-not-open ::parent-ended
+   ::ygg/partitioned ::partitioned
+   ::ygg/invalid-partition ::invalid-partition
+   ::ygg/overlapping-partition ::invalid-partition
+   ::ygg/incomplete-partition ::invalid-partition
+   ::ygg/invalid-owner ::invalid-owner
+   ::ygg/incomplete ::merge-incomplete})
 
 (defn- adoption-error
   "A dvergr exception for the layer's `e` (P4: callers never match the
@@ -723,13 +723,13 @@
   [e extra]
   (let [{t :type :as data} (ex-data e)]
     (cond
-      (= ::vygg/refused t)
+      (= ::ygg/refused t)
       (let [cause (ex-cause e)]
         (ex-info (str "The settlement was refused: " (or (some-> cause ex-message) (name (:reason data))))
                  (merge {:type ::merge-refused :landed? false :reason (:reason data)} extra) e))
       (contains? layer->dvergr t)
       (ex-info (ex-message e)
-               (merge {:type (layer->dvergr t) :landed? (= ::vygg/incomplete t)} (dissoc data :type) extra) e)
+               (merge {:type (layer->dvergr t) :landed? (= ::ygg/incomplete t)} (dissoc data :type) extra) e)
       (and t (= (namespace ::d/x) (namespace t))) (if (seq extra) (ex-info (ex-message e) (merge data extra) e) e)
       (and t (= (namespace ::x) (namespace t))) (if (seq extra) (ex-info (ex-message e) (merge data extra) e) e)
       :else (ex-info (str "Adoption failed: " (ex-message e))
@@ -786,7 +786,7 @@
         (let [receipt (prepare! (assoc (d/settlement-descriptor h) :fork/owner new-owner))]
           (vreset! prepared {:prepared? true :receipt receipt})
           (translating @prepared
-                       (vygg/transfer! h new-owner (cond-> {} on-settled (assoc :on-settled on-settled))))
+                       (ygg/transfer! h new-owner (cond-> {} on-settled (assoc :on-settled on-settled))))
           (let [parent (rreg/lookup (:parent-id fork))
                 run-id (some-> fork :meta deref :run-id)
                 projection-error (when (and parent run-id)
@@ -814,9 +814,9 @@
   ([adoption leaves {:keys [on-settled]}]
    (let [h (:fork/handle adoption)
          owner (:fork/owner (d/settlement-descriptor h))
-         made (try (vygg/partition! h leaves (cond-> {:owner owner} on-settled (assoc :on-settled on-settled)))
+         made (try (ygg/partition! h leaves (cond-> {:owner owner} on-settled (assoc :on-settled on-settled)))
                    (catch clojure.lang.ExceptionInfo e
-                     (throw (if (= ::vygg/partitioned (:type (ex-data e)))
+                     (throw (if (= ::ygg/partitioned (:type (ex-data e)))
                               (ex-info "The adoption is partitioned already, into other leaves"
                                        {:type ::invalid-partition :leaves leaves} e)
                               (adoption-error e {})))))]
@@ -831,7 +831,7 @@
   (rreg/lookup (:fork/room-id node)))
 
 (defn- settled-node [node h operation]
-  (let [{:keys [hook-status status]} (vygg/status h)]
+  (let [{:keys [hook-status status]} (ygg/status h)]
     (assoc node
            :fork/descriptor (d/settlement-descriptor h)
            :fork/settlement {:status (cond (= :incomplete status) :incomplete
@@ -876,16 +876,16 @@
        #(translating {}
                      (case operation
                        :merge
-                       (vygg/merge! h {:owner owner
-                                       :precheck (fn [_] (when prepare! (prepare! descriptor)))
-                                       :guard (fn [sid _]
-                                                (if origin-slug
-                                                  (srooms/assert-system-merge-permitted! origin-slug h sid)
-                                                  true))
-                                       :on-merge (fn [p] (hook :merge p))})
+                       (ygg/merge! h {:owner owner
+                                      :precheck (fn [_] (when prepare! (prepare! descriptor)))
+                                      :guard (fn [sid _]
+                                               (if origin-slug
+                                                 (srooms/assert-system-merge-permitted! origin-slug h sid)
+                                                 true))
+                                      :on-merge (fn [p] (hook :merge p))})
                        :discard
                        (do (when prepare! (prepare! descriptor))
-                           (vygg/discard! h {:owner owner :on-discard (fn [p] (hook :discard p))})))))
+                           (ygg/discard! h {:owner owner :on-discard (fn [p] (hook :discard p))})))))
      (settled-node node h operation))))
 
 (defn retry-settlement-commit!
@@ -894,16 +894,16 @@
   [node]
   (let [h (:fork/handle node)
         owner (:fork/owner (d/settlement-descriptor h))
-        {:keys [status hook-status]} (vygg/status h)]
+        {:keys [status hook-status]} (ygg/status h)]
     (when-not (and (#{:merged :discarded} status) (#{:failed :completed} hook-status))
       (throw (ex-info "Fork has no landed settlement commit to recover"
                       {:type ::not-commit-recoverable :status status})))
     (when (= :failed hook-status)
-      (translating {} (vygg/recover! h {:owner owner})))
+      (translating {} (ygg/recover! h {:owner owner})))
     (settled-node node h (get-in node [:fork/settlement :operation]))))
 
 (defn- terminal? [h]
-  (contains? #{:merged :discarded} (:status (vygg/status h))))
+  (contains? #{:merged :discarded} (:status (ygg/status h))))
 
 (defn release-adoption!
   "Release a whole adoption once every record of it settled: a settled

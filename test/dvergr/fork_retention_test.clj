@@ -1,6 +1,6 @@
 (ns dvergr.fork-retention-test
   "What an ended fork or a finished future must not keep alive: a fork's own
-   timers (an armed timer held the whole fork until it fired; on v2 a timer
+   timers (an armed timer held the whole fork until it fired; on Spindel a timer
    is a task's, so an ended fork's world completes with none left), and the
    bindings a future conveyed to its pool thread."
   (:require [clojure.test :refer [deftest is testing]]
@@ -9,14 +9,14 @@
             [dvergr.runtime.ctx :as rctx]
             [dvergr.runtime.threads :as threads]
             [dvergr.test-support :as test-support]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (defn- arm!
   "A task of `room`'s runtime asleep for ten minutes: an armed timer."
   [room]
-  (d/spawn-in! room #(v2/task (v2/sleep 600000))))
+  (d/spawn-in! room #(spindel/task (spindel/sleep 600000))))
 
-(defn- live? [h] (not (true? (v2/await-joined h 0 false))))
+(defn- live? [h] (not (true? (spindel/await-joined h 0 false))))
 
 (deftest an-ended-fork-leaves-no-armed-timer
   (doseq [[how end!] [["discarded" (fn [_ fork] (d/discard fork))]
@@ -30,7 +30,7 @@
             fork-timer (arm! fork)]
         (try
           (end! parent fork)
-          (is (v2/complete? (:ctx fork)) "the fork's world completed: no timer of it is armed")
+          (is (spindel/complete? (:ctx fork)) "the fork's world completed: no timer of it is armed")
           (is (not (live? fork-timer)))
           (is (live? parent-timer) "the parent's is not touched")
           (finally (d/close-room! parent)))))))
@@ -62,7 +62,7 @@
         (try
           (is (:ok? transfer))
           (is (not (live? fork-timer)) "the adoption ended the fork's runtime")
-          (is (v2/complete? (:ctx fork)))
+          (is (spindel/complete? (:ctx fork)))
           (forks/release-adoption! (forks/settle-adoption! transfer operation))
           (is (nil? (dvergr.room.registry/lookup (:id fork))))
           (finally (d/close-room! parent)))))))

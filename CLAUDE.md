@@ -131,40 +131,42 @@ Claude Code experiment waits while a window is at least `:usage-pause-threshold`
 
 ## Spindel (the FRP runtime)
 
-Namespaces: `org.replikativ.spindel.core :as sp` (facade), `org.replikativ.spindel.engine.core :as
-ec` (`*execution-context*`). Docs: `../spindel/docs/` (`concepts.md`, `engine.md`, `forking.md`,
-`effects.md`).
+Namespaces: `org.replikativ.spindel.core :as spindel` (worlds, tasks, computations, effects),
+`org.replikativ.spindel.combinators :as comb`, `org.replikativ.spindel.yggdrasil :as ygg` (managed
+forks). Docs: `../spindel/docs/` (`concepts.md`, `engine.md`, `forking.md`, `effects.md`).
 
 ```clojure
-(require '[org.replikativ.spindel.core :as sp]
-         '[org.replikativ.spindel.engine.core :as ec])
+(require '[org.replikativ.spindel.core :as spindel])
 
-(def ctx (sp/create-execution-context))
-(binding [ec/*execution-context* ctx]
-  (def total (sp/spin (+ (sp/await a) (sp/await b))))   ; composes; re-runs when a or b change
-  @total)                                               ; deref ONLY at the REPL/test boundary
+(def w (spindel/world))                       ; a room's world: dvergr.runtime.ctx/world
+(binding [spindel/*world* w]
+  (def a (spindel/signal 1))
+  (def total (spindel/spin (* 2 (spindel/await (spindel/task (+ 1 2))))))  ; reactive computation
+  (spindel/value total))                      ; host read, ONLY at the REPL/test/host boundary
+(spindel/release-world! w)
 ```
 
 Rules:
 
-1. **Compose with `await` inside `spin`; never `@deref` inside a spin.** Deref is for the
-   REPL/test/host boundary.
-2. **Never block inside a spin body.** Await continuations and deferred deliveries resume inline on
-   the context's single drain thread, so blocking I/O there stalls every spin of the context. Run
-   blocking work on embedder threads that talk back only through `sp/deliver!`, or wrap it in
-   `org.replikativ.spindel.blocking/blocking` (a Spin of `(f)` run on a worker thread; await
-   it), as dvergr's evaluation and Run code does. A Run's own native work goes through the
-   supervised workers of `dvergr.agent.program` (`start-worker!`, private to that namespace).
-   Engine threads are never interrupt targets; cancel through the engine (`cancel-spin!`, `race`,
-   `timeout`).
-3. **Bind `*execution-context*`** where spins are created; evaluate a room's work in the room's
-   ctx (a daemon-ctx evaluation loses wakeups).
+1. **Compose with `await`/`track` inside `task`/`spin` bodies; never `@deref` there.** `value`
+   and deref are for the REPL/test/host boundary.
+2. **Never block inside a body.** Bodies run on their world's gate, so blocking I/O there stalls
+   the world. Run blocking work as the enclosing task's `offload` (`dvergr.runtime.host/blocking`,
+   `spindel/await-op` for cancellable host work) or as a demanded `comb/blocking` computation, as
+   dvergr's evaluation and Run code does. A Run's own native work goes through the supervised
+   workers of `dvergr.agent.program` (`start-worker!`, private to that namespace). Engine
+   threads are never interrupt targets; cancel through the engine (`spindel/cancel-task!`,
+   `comb/race`, `comb/timeout`).
+3. **Bind `spindel/*world*`** where host code creates tasks, computations or sources; evaluate a
+   room's work in the room's world (`dvergr.discourse/with-room`).
 4. **Signals for the external world** (UI input, clocks, config); **sync primitives for internal
-   coordination**: `sp/deferred`/`deliver!`, `sp/mailbox`/`post!`, `sp/semaphore`/`holding`,
-   `sp/mult`/`tap`, `sp/pub`/`sub`; admission of concurrent work: `org.replikativ.spindel.work`.
-5. **Fork for isolation**: `sp/fork-context` is O(1) copy-on-write; an attempt's world is a fork,
-   certified then discarded or settled.
-6. **Combinators**: `sp/parallel`, `sp/race`, `sp/timeout`, `sp/sleep`, `sp/debounce`, …
+   coordination**: `spindel/deferred`/`deliver!`, `spindel/mailbox`/`post!`,
+   `spindel/semaphore`, `spindel/stream`/`append!`; admission of concurrent work:
+   `dvergr.sandbox.work`.
+5. **Fork for isolation**: `spindel/fork!` is O(1) copy-on-write; an attempt's world is a fork,
+   certified then discarded or settled (`ygg/fork!`, `ygg/merge!`, `ygg/discard!`).
+6. **Combinators**: `comb/parallel`, `comb/race`, `comb/timeout`, `comb/timer` (a computation
+   that settles after ms; `spindel/sleep` suspends a body), `comb/debounce`, …
 
 An agent is a long-lived reactive process (inbox mailbox, outbox, control deferred), not a
 function call; multi-agent patterns (pipeline, fan-out, race, debate, manager–worker,

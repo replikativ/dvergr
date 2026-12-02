@@ -55,7 +55,7 @@
             [muschel.host.builtin :as hb]
             [muschel.host.jvm :as host.jvm]
             [muschel.session :as msession]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [taoensso.telemere :as tel]
             [dvergr.chat.context :as chat-ctx]
             [dvergr.intake.jail :as jail]
@@ -243,7 +243,7 @@
    override this."
   []
   ;; step 6 names the session's world explicitly; the current one until then
-  (or (geschichte/optional-workspace (v2/current-world))
+  (or (geschichte/optional-workspace (spindel/current-world))
       ;; Never use the daemon source checkout as a fallback.
       (dgit/safe-workspace-root)))
 
@@ -435,29 +435,29 @@
                       :data {:error (.getMessage t)}})
            nil))))
 
-;; A muschel session on engine v2: its env and job table live in world state
+;; A muschel session on Spindel: its env and job table live in world state
 ;; under `path` of the world `world-of` selects at each use, so a fork of
 ;; that world has its own copy (cd/export in a fork stay there). muschel's
 ;; own SpindelSession is built on the old engine.
 (deftype WorldSession [world-of path listeners]
   msession/Session
-  (-env [_] (v2/get-in-world (world-of) (conj path :env)))
+  (-env [_] (spindel/get-in-world (world-of) (conj path :env)))
   (-swap-env! [_ f]
     (let [w (world-of)
-          old (v2/get-in-world w (conj path :env))
-          new (get-in (v2/update-in-world! w (conj path :env) f) (conj path :env))]
+          old (spindel/get-in-world w (conj path :env))
+          new (get-in (spindel/update-in-world! w (conj path :env) f) (conj path :env))]
       (doseq [l (vals @listeners)] (try (l old new) (catch Throwable _ nil)))
       new))
   (-fork [this] this)
-  (-jobs [_] (or (v2/get-in-world (world-of) (conj path :jobs)) []))
+  (-jobs [_] (or (spindel/get-in-world (world-of) (conj path :jobs)) []))
   (-track-job! [_ job]
-    (v2/update-in-world! (world-of) (conj path :jobs) (fnil conj []) job)
+    (spindel/update-in-world! (world-of) (conj path :jobs) (fnil conj []) job)
     job)
   (-purge-exited! [_]
     (let [w (world-of)
-          before (count (v2/get-in-world w (conj path :jobs)))
-          after (count (get-in (v2/update-in-world! w (conj path :jobs)
-                                                    (fn [js] (vec (remove #(some? (msession/job-exit %)) js))))
+          before (count (spindel/get-in-world w (conj path :jobs)))
+          after (count (get-in (spindel/update-in-world! w (conj path :jobs)
+                                                         (fn [js] (vec (remove #(some? (msession/job-exit %)) js))))
                                (conj path :jobs)))]
       (- before after)))
   (-on-env-change [_ f]
@@ -466,7 +466,7 @@
       (fn [] (swap! listeners dissoc k)))))
 
 (defn- world-session [world-of path initial-env]
-  (v2/update-in-world! (world-of) (conj path :env) #(or % initial-env))
+  (spindel/update-in-world! (world-of) (conj path :env) #(or % initial-env))
   (WorldSession. world-of path (atom {})))
 
 (defn get-or-create-session!
@@ -484,15 +484,15 @@
   [chat-ctx]
   (let [world-of #(chat-ctx/selected-execution-context chat-ctx)
         world (world-of)]
-    (binding [v2/*world* world]
+    (binding [spindel/*world* world]
       (let [ws (default-workspace)
             key (if (map? ws) (:id ws) ws)
             path (session-path key)]
-        (or (v2/get-in-world world (conj path :session))
+        (or (spindel/get-in-world world (conj path :session))
             ;; cwd is the SANDBOX root "/" (= the worktree via make-host's
             ;; :mount-at "/"); `ws` (the real path) stays only as the cache key.
             (let [s (world-session world-of (conj path :state) (make-sandboxed-env {:cwd "/"}))]
-              (get-in (v2/update-in-world! world (conj path :session) #(or % s))
+              (get-in (spindel/update-in-world! world (conj path :session) #(or % s))
                       (conj path :session))))))))
 
 (defn- jail-config
@@ -512,16 +512,16 @@
    this is keyed by workspace path."
   [chat-ctx]
   (let [world (chat-ctx/selected-execution-context chat-ctx)]
-    (binding [v2/*world* world]
+    (binding [spindel/*world* world]
       (let [ws (default-workspace)
             key (if (map? ws) (:id ws) ws)
             path (host-path key)]
-        (or (v2/get-in-world world path)
+        (or (spindel/get-in-world world path)
             (let [jail (jail-config key)
                   h (make-host (cond-> {:workspace ws
                                         :mounts (resolve-mounts chat-ctx)}
                                  jail (assoc :jail jail)))]
-              (get-in (v2/update-in-world! world path #(or % h)) path)))))))
+              (get-in (spindel/update-in-world! world path #(or % h)) path)))))))
 
 ;; ============================================================================
 ;; Public API

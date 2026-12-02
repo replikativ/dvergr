@@ -1,12 +1,12 @@
 (ns dvergr.runtime.no-inline-dispatch-test
   "Room lifecycle and room-scope work driven from a thread in
-   `v2/without-inline-turns` (spec H2, Z#79), as evaluations and SCI programs
+   `spindel/without-inline-turns` (spec H2, Z#79), as evaluations and SCI programs
    are: bounded joins decide, never zero-timeout snapshots; an abandoned
    spawn request leaves no unowned task."
   (:require [clojure.test :refer [deftest is]]
             [dvergr.discourse :as d]
             [dvergr.runtime.ctx :as rctx]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (deftest a-refused-merge-from-a-no-inline-thread-is-refused-for-its-reason
   ;; F5: the stop joins the fork's runtime with a bounded close; before, a
@@ -16,7 +16,7 @@
         fork (d/fork-room parent {:isolation :ctx})]
     (try
       (is (thrown-with-msg? clojure.lang.ExceptionInfo #"refused for the test"
-                            (v2/no-inline
+                            (spindel/no-inline
                              (d/merge-room parent fork {:precheck #(throw (ex-info "refused for the test" {}))}))))
       (finally
         (when-not (d/room-closed? fork) (d/discard fork))
@@ -26,7 +26,7 @@
   (let [parent (d/room (keyword (str "no-inline-close-" (random-uuid))) (rctx/world))
         fork (d/fork-room parent {:isolation :none})]
     (try
-      (is (nil? (v2/no-inline (d/close-room! fork))) "joined, not stuck")
+      (is (nil? (spindel/no-inline (d/close-room! fork))) "joined, not stuck")
       (finally (d/close-room! parent)))))
 
 (deftest an-interrupted-spawn-request-leaves-no-unowned-task
@@ -38,15 +38,15 @@
     (try
       (.interrupt (Thread/currentThread))
       (is (thrown? InterruptedException
-                   (v2/no-inline
-                    (d/spawn-in! room #(let [t (v2/task (v2/sleep 60000) :ran)]
+                   (spindel/no-inline
+                    (d/spawn-in! room #(let [t (spindel/task (spindel/sleep 60000) :ran)]
                                          (deliver created t)
                                          t)))))
       (Thread/interrupted)
       (let [t (deref created 5000 nil)]
         (is (some? t) "the owner ran the request")
-        (deliver outcome (try (v2/value t 5000 ::timeout)
-                              (catch clojure.lang.ExceptionInfo e (if (v2/cancelled? e) ::cancelled e))))
+        (deliver outcome (try (spindel/value t 5000 ::timeout)
+                              (catch clojure.lang.ExceptionInfo e (if (spindel/cancelled? e) ::cancelled e))))
         (is (= ::cancelled @outcome) "and cancelled the task nobody holds"))
       (finally
         (Thread/interrupted)

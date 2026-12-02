@@ -10,7 +10,7 @@
             [dvergr.substrate.systems :as systems]
             [dvergr.test-support :as test-support]
             [kontor.governance :as governance]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 ;; the room worlds provisioning makes in the running fixture
 (def ^:private ^:dynamic *worlds* nil)
@@ -138,11 +138,11 @@
         ;; body (provisioning is host work)
         (test-support/with-room-world [w]
           (is (= ::rooms/requires-host
-                 (:type (ex-data (try (v2/value (binding [v2/*world* w]
-                                                  (v2/task (rooms/provision-profiled-room!
-                                                            {:slug "child" :repository-profile :fixture/knowledge}
-                                                            (policies events))))
-                                                3000 nil)
+                 (:type (ex-data (try (spindel/value (binding [spindel/*world* w]
+                                                       (spindel/task (rooms/provision-profiled-room!
+                                                                      {:slug "child" :repository-profile :fixture/knowledge}
+                                                                      (policies events))))
+                                                     3000 nil)
                                       nil
                                       (catch Throwable t t)))))))
         (is (= before @conn))

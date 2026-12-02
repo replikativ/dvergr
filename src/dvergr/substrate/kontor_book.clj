@@ -9,8 +9,8 @@
    the fork booked since its base, checks it against what the parent claimed
    meanwhile, and re-posts it through kontor's gate in the parent.
 
-   `settlement-policy` is that settlement as the v2 yggdrasil layer's
-   per-system hooks (`org.replikativ.spindel.v2.yggdrasil`, §2.6):
+   `settlement-policy` is that settlement as Spindel's yggdrasil layer's
+   per-system hooks (`org.replikativ.spindel.yggdrasil`, §2.6):
    `:conflicts` are the fork's intents whose footprint the parent claimed
    since the base, `:diff` is `{:intents …}`, `:merge` stamps the intents
    into the parent's book; the layer then discards the fork's overlay.
@@ -75,7 +75,7 @@
     stamps))
 
 (def settlement-policy
-  "The book's settlement hooks for the v2 yggdrasil layer (`register!`'s
+  "The book's settlement hooks for Spindel's yggdrasil layer (`register!`'s
    `:policy`)."
   {:conflicts conflicts
    :diff (fn [ctx] {:intents (vec (intents ctx))})

@@ -5,18 +5,19 @@
   (:require [clojure.test :refer [deftest is]]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.runtime.host :as host]
-            [org.replikativ.spindel.v2.core :as v2])
+            [dvergr.runtime.host-scope :as host-scope]
+            [org.replikativ.spindel.core :as spindel])
   (:import [java.net ServerSocket Socket]))
 
 (deftest a-cancelled-socket-read-is-closed-and-joined
   (with-open [server (ServerSocket. 0)]
     (let [w (rctx/world)
           reading (promise) exited (atom nil)
-          t (binding [v2/*world* w]
-              (v2/task
+          t (binding [spindel/*world* w]
+              (spindel/task
                (host/cancellable
                 (let [sock (Socket. "127.0.0.1" (.getLocalPort server))]
-                  (host/on-cancel! #(.close sock))
+                  (host-scope/on-cancel! #(.close sock))
                   (deliver reading true)
                   ;; blocks: the server never writes, and an interrupt does
                   ;; not reach a socket read
@@ -24,20 +25,20 @@
                        (catch Exception e (reset! exited (class e)) (throw e)))))))]
       (with-open [_peer (.accept server)]
         (is (true? (deref reading 5000 false)))
-        (v2/cancel-task! t)
-        (is (true? (v2/await-joined t 5000 false)) "joined once the read returned")
+        (spindel/cancel-task! t)
+        (is (true? (spindel/await-joined t 5000 false)) "joined once the read returned")
         (is (= java.net.SocketException @exited)))
-      (v2/release-world! w)
-      (is (true? (v2/await-complete w 5000 false))))))
+      (spindel/release-world! w)
+      (is (true? (spindel/await-complete w 5000 false))))))
 
 (deftest on-cancel-outside-cancellable-work-does-nothing
-  (is (nil? (host/on-cancel! #(throw (ex-info "never" {}))))))
+  (is (nil? (host-scope/on-cancel! #(throw (ex-info "never" {}))))))
 
 (deftest cancellable-work-returns-its-value-and-rethrows
   (let [w (rctx/world)]
-    (is (= 42 (v2/value (binding [v2/*world* w] (v2/task (host/cancellable (* 6 7)))) 5000 nil)))
+    (is (= 42 (spindel/value (binding [spindel/*world* w] (spindel/task (host/cancellable (* 6 7)))) 5000 nil)))
     (is (thrown-with-msg? clojure.lang.ExceptionInfo #"boom"
-                          (v2/value (binding [v2/*world* w] (v2/task (host/cancellable (throw (ex-info "boom" {})))))
-                                    5000 nil)))
-    (v2/release-world! w)
-    (is (true? (v2/await-complete w 5000 false)))))
+                          (spindel/value (binding [spindel/*world* w] (spindel/task (host/cancellable (throw (ex-info "boom" {})))))
+                                         5000 nil)))
+    (spindel/release-world! w)
+    (is (true? (spindel/await-complete w 5000 false)))))

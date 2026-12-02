@@ -18,17 +18,17 @@
             [dvergr.sandbox :as sandbox]
             [dvergr.substrate.git :as git]
             [dvergr.runtime.ctx :as ctx]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (deftest fixture-capabilities-follow-context-forks
   (let [parent (d/make-room {:ctx (ctx/world) :id :fixture-parent :store (memory/make)})]
     (try
-      (binding [v2/*world* (:ctx parent)]
+      (binding [spindel/*world* (:ctx parent)]
         ((:prepare (discovery/world-setup)) {:room parent})
         (let [child (d/fork-room parent {:isolation :ctx})]
           (try
-            (binding [v2/*world* (:ctx child)]
-              (is (= discovery/fixture-id (:id (v2/get-in-world (:ctx child) [:dvergr.sandbox.ns.io/http-fixture]))))
+            (binding [spindel/*world* (:ctx child)]
+              (is (= discovery/fixture-id (:id (spindel/get-in-world (:ctx child) [:dvergr.sandbox.ns.io/http-fixture]))))
               (let [sci (sandbox/fork-for-session (:ctx child))]
                 (sandbox/setup-agent-namespaces! sci (:ctx child))
                 (is (= (:body (get discovery/pages "https://example.org/aster"))
@@ -80,11 +80,11 @@
                             (throw (ex-info "Candidate tool failed" {:content content})))
                           {:content (str/trim (subs content 3)) :tool-calls nil
                            :usage {:input-tokens 0 :output-tokens 0} :stop-reason :end-turn})))]
-        (binding [v2/*world* (:ctx room)]
+        (binding [spindel/*world* (:ctx room)]
           (let [computation (evaluation/evaluate room team :researcher
                                                  (discovery/definition) (discovery/evaluator)
                                                  {:world-setup (discovery/world-setup)})
-                result (v2/value computation)]
+                result (spindel/value computation)]
             (let [receipt (:attempt-receipt result)
                   rows (acquisition/list-for-run conn (:id room) (:run/id result) 10)]
               (is (= 1.0 (:attempt/reward receipt)) (pr-str (:evidence result)))
@@ -92,7 +92,7 @@
               (is (= 3 (count rows)))
               (is (every? #(= discovery/fixture-id (:acquisition/fixture-id %)) rows))
               (is (= :discarded (get-in result [:run/result :run/settlement-status])))
-              (is (nil? (v2/get-in-world (:ctx room) [:dvergr.sandbox.ns.io/http-fixture])))
+              (is (nil? (spindel/get-in-world (:ctx room) [:dvergr.sandbox.ns.io/http-fixture])))
               (is (= 2 @calls))
               (let [run-id (:run/id result)
                     answer (evidence/parse-answer (get-in result [:evidence :result]))

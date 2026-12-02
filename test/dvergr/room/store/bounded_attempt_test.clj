@@ -14,7 +14,7 @@
             [dvergr.room.store :as store]
             [dvergr.room.store.datahike :as native]
             [konserve.core :as k]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [dvergr.runtime.ctx :as rctx]))
 
 (defn- with-certified [f]
@@ -40,9 +40,9 @@
                       :verify (fn [_ evidence]
                                 {:checks {:exact? (= {:answer 42} (:result evidence))} :reward 1.0})})]
       (try
-        (binding [v2/*world* (:ctx room)]
+        (binding [spindel/*world* (:ctx room)]
           (store/-store-message! st (:id room) source-message)
-          (let [result (v2/value (evaluation/evaluate room team :candidate env evaluator))
+          (let [result (spindel/value (evaluation/evaluate room team :candidate env evaluator))
                 id (:run/id result)]
             (is (= :discarded (:run/settlement-status (run/run room id))))
             (is (nil? (registry/lookup (get-in result [:run/result :run/world]))))

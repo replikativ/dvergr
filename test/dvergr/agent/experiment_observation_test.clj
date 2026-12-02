@@ -13,7 +13,7 @@
             [dvergr.agent.subexperiment :as subexperiment]
             [dvergr.jobs :as jobs]
             [dvergr.room.store :as store]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (defn- reason [f]
   (try (f) nil (catch clojure.lang.ExceptionInfo e (or (:reason (ex-data e)) (:type (ex-data e))))))
@@ -38,7 +38,7 @@
                                              :invocations {offer (fn [& _] (throw (AssertionError. "Observation readmitted work")))}}}
         context {:control-room room :run-id parent :agent-program-ceiling authority
                  :deadline-nanos (+ (System/nanoTime) 30000000000)}
-        start #(binding [v2/*world* (:ctx room)]
+        start #(binding [spindel/*world* (:ctx room)]
                  (subexperiment/start! room room team definition {} authority
                                        {:observation-ref offer :return-receipt? true}))]
     (try
@@ -112,7 +112,7 @@
                      :dataset (experiment/make-dataset {:id :feedback/data :environments [env]})
                      :candidates [(roster/agent team :echo)]})]
     (try
-      (let [receipt (binding [v2/*world* (:ctx room)]
+      (let [receipt (binding [spindel/*world* (:ctx room)]
                       (subexperiment/start! room room team definition {} authority
                                             {:observation-ref offer :return-receipt? true}))
             result (observation/await! ctx (:job receipt) 0)
@@ -194,8 +194,8 @@
       (doseq [[failure? expected] [[false :incomplete] [true :unavailable]]]
         (let [job (jobs/start! room {:kind :experiment :parent parent
                                      :observation {:offer (invocations/content-id offer) :experiment (random-uuid)}}
-                               (fn [_] (v2/task (if failure? (throw (ex-info "failed cell" {}))
-                                                    {:scorecard {:incomplete {:missing 1}}}))))
+                               (fn [_] (spindel/task (if failure? (throw (ex-info "failed cell" {}))
+                                                         {:scorecard {:incomplete {:missing 1}}}))))
               result (observation/await! ctx (:id job) 0)]
           (is (:settled? result))
           (is (= expected (:result-state result)))

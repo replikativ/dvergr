@@ -18,7 +18,7 @@
             [geschichte.query :as query]
             [geschichte.repo :as repo]
             [muschel.fs :as fs]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (defn- commit-files! [conn marker]
   (repo/write! conn "AGENTS.md" (bytes/utf8 (str "# Instructions\n" marker "\n")))

@@ -14,7 +14,7 @@
             [dvergr.substrate.paths :as paths]
             [dvergr.system.db :as sdb]
             [dvergr.system.rooms :as rooms]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (def ^:dynamic *daemon* nil)
 
@@ -50,7 +50,7 @@
 (defn- overwrite!
   "Write one entity, then overwrite its value `n` times."
   [{:keys [room id]} n]
-  (binding [v2/*world* (:ctx room)]
+  (binding [spindel/*world* (:ctx room)]
     (let [conn (rooms/room-kb-conn (:ctx room) id)]
       (dh/transact conn schema)
       (dotimes [i n]
@@ -60,7 +60,7 @@
   "Leave orphaned index blobs in the room's KB store, as a dead fork branch
    does: write `n` entities onto a branch of the KB, then delete the branch."
   [{:keys [room id]} n]
-  (binding [v2/*world* (:ctx room)]
+  (binding [spindel/*world* (:ctx room)]
     (let [conn (rooms/room-kb-conn (:ctx room) id)
           db (:db-after (dh/with @conn (mapv (fn [i] {:gc/key (str "branch-" i) :gc/value i}) (range n))))]
       (dv/force-branch! db :gc-dead #{:db})
@@ -71,7 +71,7 @@
    number of commits reachable from its head (history collapse deletes the
    commits before its cutoff)."
   [{:keys [room id]}]
-  (binding [v2/*world* (:ctx room)]
+  (binding [spindel/*world* (:ctx room)]
     (let [conn (rooms/room-kb-conn (:ctx room) id)]
       [(dh/q '[:find ?v . :where [?e :gc/key "k"] [?e :gc/value ?v]] @conn)
        (set (dh/q '[:find [?v ...] :where [?e :gc/key "k"] [?e :gc/value ?v]] (dh/history @conn)))

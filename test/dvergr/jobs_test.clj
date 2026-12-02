@@ -11,7 +11,7 @@
             [dvergr.runtime.ctx :as rctx]
             [dvergr.runtime.host :as host]
             [dvergr.runtime.room-scope :as room-scope]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (defmacro ^:private with-room [[sym id] & body]
   `(let [~sym (d/make-room {:id ~id :ctx (rctx/world) :store (memory/make)})]
@@ -25,13 +25,13 @@
   "Job work: a task of the job that yields `(f)`, host work run off the world
    (`host/blocking`), or throws what it threw."
   [f]
-  (fn [_] (v2/task (host/blocking (f)))))
+  (fn [_] (spindel/task (host/blocking (f)))))
 
 (defn- gated-work
-  "Job work: a task of the job that waits for `gate` (a v2 deferred) and
+  "Job work: a task of the job that waits for `gate` (a deferred) and
    returns `value`."
   [gate value]
-  (fn [_] (v2/task (v2/await gate) value)))
+  (fn [_] (spindel/task (spindel/await gate) value)))
 
 (deftest a-job-is-a-run-of-its-room
   (with-room [room :jobs-run]
@@ -48,7 +48,7 @@
 
 (deftest explicit-room-await-preserves-work-and-requires-settlement
   (with-room [room :jobs-explicit-await]
-    (let [gate (v2/deferred (:ctx room))
+    (let [gate (spindel/deferred (:ctx room))
           job (jobs/start! room {:kind :experiment} (gated-work gate :done))
           id (:id job)
           deadline #(+ (System/nanoTime) (* 1000000 %))]
@@ -69,16 +69,16 @@
       (is (false? (boolean (run/cancel-requested? id))) "observation expiry never cancels work")
       (is (= :running (:status (jobs/status-in room id))))
       (is (= ::jobs/worker-required
-             (v2/value (binding [v2/*world* (:ctx room)]
-                         (v2/task (try (jobs/await-in! room id (deadline 100)) nil
-                                       (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))))
-                       5000 ::timeout))
+             (spindel/value (binding [spindel/*world* (:ctx room)]
+                              (spindel/task (try (jobs/await-in! room id (deadline 100)) nil
+                                                 (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))))
+                            5000 ::timeout))
           "a body never waits on a job")
       (with-room [other :jobs-explicit-other]
         (is (= ::jobs/foreign-owner
                (try (jobs/await-in! other id (deadline 100)) nil
                     (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))))
-      (v2/deliver! gate true)
+      (spindel/deliver! gate true)
       (is (= {:status :completed :settled? true}
              (select-keys (jobs/await-in! room id (deadline 5000)) [:status :settled?])))
       (is (:settled? (jobs/await-in! room id (deadline 5000))) "repeat observation uses durable witnesses")
@@ -91,7 +91,7 @@
 (deftest explicit-room-await-does-not-hide-held-adapter-cleanup
   (with-room [room :jobs-await-held]
     (let [fail? (atom true)
-          job (jobs/start! room {:kind :experiment} (fn [_] (v2/task :done))
+          job (jobs/start! room {:kind :experiment} (fn [_] (spindel/task :done))
                            :settled (fn [& _] (when @fail? (throw (ex-info "hold adapter" {})))))
           id (:id job)
           deadline #(+ (System/nanoTime) 5000000000)]
@@ -108,7 +108,7 @@
 
 (deftest explicit-room-await-interruption-does-not-release-the-job
   (with-room [room :jobs-await-interruption]
-    (let [gate (v2/deferred (:ctx room))
+    (let [gate (spindel/deferred (:ctx room))
           job (jobs/start! room {:kind :experiment} (gated-work gate :done))
           entered (promise) observed (promise)
           worker (Thread. ^Runnable
@@ -129,7 +129,7 @@
         (is (= :running (:status (jobs/status-in room (:id job)))))
         (is (false? (boolean (run/cancel-requested? (:id job)))))
         (finally
-          (v2/deliver! gate true)
+          (spindel/deliver! gate true)
           (jobs/await-in! room (:id job) (+ (System/nanoTime) 5000000000)))))))
 
 (deftest a-failing-job-fails-its-run
@@ -165,13 +165,13 @@
     (let [inner (promise) exited (promise)
           job (jobs/start! room {:kind :workflow}
                            (fn [_]
-                             (v2/task
+                             (spindel/task
                               ;; a grandchild: started by the work, not awaited by it
-                              (v2/task (host/blocking
-                                        (deliver inner (identical? (:ctx room) v2/*world*))
-                                        (try (Thread/sleep 60000)
-                                             (finally (deliver exited true)))))
-                              (v2/await (v2/deferred (:ctx room))))))]
+                              (spindel/task (host/blocking
+                                             (deliver inner (identical? (:ctx room) spindel/*world*))
+                                             (try (Thread/sleep 60000)
+                                                  (finally (deliver exited true)))))
+                              (spindel/await (spindel/deferred (:ctx room))))))]
       (is (true? (deref inner 5000 ::timeout)) "the work runs in the admitting room's world")
       (is (= :cancelled (:status (jobs/cancel! (:id job)))))
       (is (true? (deref exited 0 false)) "the work's own child had exited before the job ended"))))
@@ -193,7 +193,7 @@
                                 h))]
                 (jobs/start! room {:kind :workflow}
                              (fn [id]
-                               (v2/task
+                               (spindel/task
                                 (host/blocking
                                  (deliver observed (:owner-state (jobs/observe-settlement room id))))
                                 :done))))]
@@ -222,14 +222,14 @@
   (doseq [[label redefs]
           [[:run-own (fn [_spawned] {#'run/own! (fn [& _] (throw (ex-info "injected wiring failure" {})))})]
            [:on-joined (fn [spawned]
-                         (let [on-joined v2/on-joined]
-                           {#'v2/on-joined (fn [h f] (if (identical? h @spawned)
-                                                       (throw (ex-info "injected wiring failure" {}))
-                                                       (on-joined h f)))}))]]]
+                         (let [on-joined spindel/on-joined]
+                           {#'spindel/on-joined (fn [h f] (if (identical? h @spawned)
+                                                            (throw (ex-info "injected wiring failure" {}))
+                                                            (on-joined h f)))}))]]]
     (testing label
       (with-room [room (keyword (str "jobs-wiring-fails-" (name label)))]
         (let [id (random-uuid)
-              gate (v2/deferred (:ctx room))
+              gate (spindel/deferred (:ctx room))
               spawned (atom nil)
               spawn! room-scope/spawn!]
           (with-redefs-fn (merge {#'room-scope/spawn! (fn [& args] (reset! spawned (apply spawn! args)))}
@@ -237,7 +237,7 @@
             #(is (thrown-with-msg? clojure.lang.ExceptionInfo #"injected wiring failure"
                                    (jobs/start! room {:kind :workflow :id id} (gated-work gate :never)))))
           (is (finished-failed? room id) (pr-str (jobs/observe-settlement room id)))
-          (is (= ::stopped (try (v2/value @spawned 5000 ::timeout) (catch Throwable _ ::stopped)))
+          (is (= ::stopped (try (spindel/value @spawned 5000 ::timeout) (catch Throwable _ ::stopped)))
               "the work was cancelled"))))))
 
 (deftest the-runs-a-job-starts-are-its-children
@@ -245,7 +245,7 @@
     (let [child (promise)
           job (jobs/start! room {:kind :experiment}
                            (fn [job-id]
-                             (v2/task
+                             (spindel/task
                               (let [c (host/blocking
                                        (run/start! room :worker (random-uuid) nil
                                                    {:kind :agent-task :parent job-id}))]
@@ -261,7 +261,7 @@
   (with-room [room :jobs-physical-boundary]
     (let [entered (promise) release (promise)
           job (jobs/start! room {:kind :experiment}
-                           (fn [_] (v2/task :done))
+                           (fn [_] (spindel/task :done))
                            :before-finish (fn [id status value]
                                             (deliver entered [id status value]) @release))]
       (try
@@ -323,6 +323,6 @@
     (is (true? (deref started 5000 false)))
     (is (nil? (d/close-room! room {:deadline-ms 10000})))
     (is (zero? @running))
-    (is (true? (v2/complete? (:ctx room))))
+    (is (true? (spindel/complete? (:ctx room))))
     (is (= :cancelled (:run/status (run/run room (:id job)))))
     (is (nil? (jobs/status (:id job))) "a closed room's jobs are no longer found by id")))

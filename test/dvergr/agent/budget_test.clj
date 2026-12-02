@@ -15,7 +15,7 @@
             [kontor.governance :as governance]
             [dvergr.runtime.ctx :as rctx]
             [kontor.resource :as kontor]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (defn- ledger-room []
   (let [id :budget-worlds
@@ -79,7 +79,7 @@
         (run/start! room :worker (d/message :test :_runs "reserve" nil) nil {:id id})
         (resource/allocate-run! room id nil {resource/microdollars 100M resource/model-dispatches 10M})
         (reset! run-world (world/open! room id :discard))
-        (binding [v2/*world* (:ctx (:work @run-world))
+        (binding [spindel/*world* (:ctx (:work @run-world))
                   resource/*model-scope* (resource/model-scope room id)
                   resource/*spend-wallet* (resource/spending (resource/spend-wallet room id) [:reservation-test])
                   dispatch/*dispatch-bound* 30M

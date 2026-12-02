@@ -5,7 +5,7 @@
             [dvergr.room.store.memory :as memory]
             [dvergr.runtime.ctx :as ctx]
             [dvergr.runtime.preparation :as preparation]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (deftest task-cleanup-is-refused-and-a-host-worker-can-drain
   (let [world (ctx/world)
@@ -14,20 +14,20 @@
         entries {:agent {:resource :exact-owner}}
         retain! #(preparation/retain-room-cleanup! room entries (fn [_] (swap! releases inc)))]
     (try
-      (let [task (binding [v2/*world* world]
-                   (v2/task
+      (let [task (binding [spindel/*world* world]
+                   (spindel/task
                     (let [refusal (try (retain!) ::unexpected
                                        (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))]
                       {:refusal refusal
-                       :worker (binding [v2/*world* world]
+                       :worker (binding [spindel/*world* world]
                                  (future
                                    (let [lease (retain!)
                                          pending @(:resource lease)
                                          before @releases]
                                      (preparation/drain-room! room)
-                                     {:world v2/*world* :active? (boolean (v2/active-run))
+                                     {:world spindel/*world* :active? (spindel/in-run?)
                                       :pending pending :before before})))})))
-            {:keys [refusal worker]} (v2/value task 3000 ::timeout)]
+            {:keys [refusal worker]} (spindel/value task 3000 ::timeout)]
         (is (= ::preparation/blocking-cleanup refusal))
         (let [result (when worker (deref worker 3000 ::timeout))]
           (is (identical? world (:world result)) "the future inherited the task's world binding")

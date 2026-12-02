@@ -11,7 +11,7 @@
      clojure -M:examples -m scenario-auditor"
   (:require [dvergr.discourse :as d]
             [dvergr.runtime.ctx :as rctx]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (defn make-auditor
   "A participant that logs every message it sees, distinguishing inbox
@@ -22,7 +22,7 @@
    {:id  :auditor
     :on-message
     (fn [_p msg]
-      (v2/task
+      (spindel/task
        (swap! seen-atom conj {:type     (:type msg)
                               :from     (:from msg)
                               :to       (:to msg)
@@ -42,7 +42,7 @@
    {:id id
     :on-message
     (fn [_p msg]
-      (v2/task
+      (spindel/task
        (when (= id (:to msg))
          (d/post room {:type :escalation/budget
                        :from id

@@ -1,5 +1,5 @@
 (ns dvergr.agent.working-context-test
-  "An agent's working context on engine v2 (port step 6b): the sandbox
+  "An agent's working context on Spindel (port step 6b): the sandbox
    surface installs into a fresh registered interpreter of the room's world,
    `clojure_eval` evaluates there, and closing the context retires it."
   (:require [clojure.test :refer [deftest is]]
@@ -29,11 +29,10 @@
       (is (= "=> :ok"
              (:content (eval-tool cctx room
                                   (str "(require '[dvergr.agent :as agent] "
-                                       "'[org.replikativ.spindel.spin.cps :refer [spin]] "
-                                       "'[org.replikativ.spindel.effects.await :refer [await]]) "
+                                       "'[org.replikativ.spindel.core :refer [task await]]) "
                                        "(let [team (-> (agent/roster) (agent/make-agent {:id :child :program {:kind :scripted :reply :ok}})) "
                                        "      child (agent/hire! team :child {:task :work})] "
-                                       "  @(spin (-> (await (agent/result-spin child)) :run/value)))")))))
+                                       "  @(task (-> (await (agent/result-spin child)) :run/value)))")))))
       (cc/close-chat! cctx)
       (is (nil? (interpreters/own k (:ctx room))) "closing the context retires its interpreter")
       (finally

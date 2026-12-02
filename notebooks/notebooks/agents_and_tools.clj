@@ -35,7 +35,7 @@
 ;; `clojure_eval` so it can *compute* the answer in the sandbox rather than guess
 ;; it. `ask` posts a message and awaits exactly one reply (a computation of the
 ;; reply Message); `with-room` binds the room's world where the host creates it,
-;; and `v2/value` demands it.
+;; and `spindel/value` demands it.
 
 (kind/code
  (pr-str
@@ -44,8 +44,8 @@
               '[dvergr.discourse.llm :as llm]
               '[dvergr.model.providers :as providers]
               '[dvergr.runtime.ctx :as rctx]
-              '[org.replikativ.spindel.v2.combinators :as vc]
-              '[org.replikativ.spindel.v2.core :as v2])
+              '[org.replikativ.spindel.combinators :as comb]
+              '[org.replikativ.spindel.core :as spindel])
      (providers/ensure-initialized!)
      (let [room (d/make-room {:id :agent-demo :ctx (rctx/world)})
            spec {:provider :fireworks
@@ -54,10 +54,10 @@
        (try
          (d/join room (llm/llm-agent {:id :coder :spec spec :tools #{:clojure_eval}}))
          (with-room room
-           (-> (vc/timeout (d/ask room :coder
+           (-> (comb/timeout (d/ask room :coder
                                   {:content "What is 17 * 23? Compute it with clojure_eval."})
                            90000 {:content "[timed out]"})
-               v2/value :content))
+               spindel/value :content))
          (finally (d/close-room! room)))))))
 
 ;; ## Example reply

@@ -1,5 +1,5 @@
 (ns dvergr.sandbox.spindel-surface-test
-  "The spindel coordination surface of agent SCI code on engine v2 (port
+  "The spindel coordination surface of agent SCI code on Spindel (port
    step 6c): `sync`, `spindel.comb`, `spindel.sig` and `spindel.work`."
   (:require [clojure.test :refer [deftest is testing]]
             [dvergr.discourse :as d]
@@ -8,11 +8,11 @@
             [dvergr.sandbox :as sandbox]
             [dvergr.sandbox.ns.data :as data-ns]
             [dvergr.sandbox.work :as sandbox-work]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [sci.core :as sci]))
 
 (def ^:private prelude
-  "(require '[org.replikativ.spindel.v2.core :refer [task spin await track take! acquire! sleep]]
+  "(require '[org.replikativ.spindel.core :refer [task spin await track take! acquire! sleep]]
             '[sync] '[spindel.comb :as comb] '[spindel.sig :as sig] '[spindel.work :as work]) ")
 
 (defn- with-room* [opts f]
@@ -47,7 +47,7 @@
     (is (= [1 2] (ev "@(comb/parallel (task 1) (task 2))")))
     (is (= :fast (ev "@(comb/race (task (sleep 2000) :slow) (task :fast))")))
     (is (= :fallback (ev "@(comb/timeout (task (sleep 5000) :late) 50 :fallback)")))
-    (is (= :woke (ev "@(comb/sleep 10 :woke)")))))
+    (is (= :woke (ev "@(comb/timer 10 :woke)")))))
 
 (deftest signals-are-v2
   (with-room [_ ev]
@@ -192,7 +192,7 @@
           (try
             (is (re-find #"cannot drive it"
                          (str (get-in (ev "(work/submit! c :from-fork)" :execution-context fork) [:error :message]))))
-            (finally (v2/release-world! fork)))))
+            (finally (spindel/release-world! fork)))))
       (testing "its own world can"
         (is (:success (ev "(work/submit! c :own) (work/close! c) @(work/completion c) :ok")))
         (is (= [:own] @seen)))

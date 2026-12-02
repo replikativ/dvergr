@@ -12,7 +12,7 @@
             [dvergr.ops :as ops]
             [dvergr.room.registry :as rreg]
             [dvergr.room.store.memory :as memory]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [dvergr.runtime.ctx :as rctx]))
 
 (def ^:private exact-evaluator
@@ -73,9 +73,9 @@
                      :candidates [(roster/agent team :alpha)]})
         room (d/make-room {:id :ops-evaluation-unknown :ctx (rctx/world) :store (memory/make)})]
     (try
-      (binding [v2/*world* (:ctx room)]
+      (binding [spindel/*world* (:ctx room)]
         (rreg/register! room)
-        (let [{:keys [scorecard]} (v2/value (experiment/run room team definition {(:ref evaluator) evaluator}))
+        (let [{:keys [scorecard]} (spindel/value (experiment/run room team definition {(:ref evaluator) evaluator}))
               original-id (:scorecard/content-id scorecard)
               original-summary (:scorecard/summary scorecard)
               detail (@#'ops/scorecard-data scorecard)
@@ -110,11 +110,11 @@
         room (d/make-room {:id :ops-evaluation-test :ctx (rctx/world) :store (memory/make)})
         daemon {:execution-ctx (:ctx room)}]
     (try
-      (binding [v2/*world* (:ctx room)]
+      (binding [spindel/*world* (:ctx room)]
         (rreg/register! room)
-        (let [{:keys [scorecard]} (v2/value (experiment/run room team definition
-                                                            {(:ref exact-evaluator) exact-evaluator}
-                                                            {:parallelism 1}))]
+        (let [{:keys [scorecard]} (spindel/value (experiment/run room team definition
+                                                                 {(:ref exact-evaluator) exact-evaluator}
+                                                                 {:parallelism 1}))]
           (is (some? scorecard))
           (testing "the spec classifies the read model as reads, named for every binding"
             (doseq [op [:run/list :run/detail :attempt/list :attempt/detail

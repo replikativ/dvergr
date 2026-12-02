@@ -13,7 +13,7 @@
             [hasch.core :as hasch]
             [muschel.fs :as fs]
             [dvergr.runtime.ctx :as ctx]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (def source-path "/dvergr/intake/rss.clj")
 (def test-path "/test/rss_repair_test.clj")
@@ -147,7 +147,7 @@
                 (map (fn [{:keys [id expected]}]
                        [id (and (true? (:success result)) (= expected (get (:value result) id)))]))
                 cases))
-        (finally (v2/release-world! runtime) (v2/await-complete runtime))))))
+        (finally (spindel/release-world! runtime) (spindel/await-complete runtime))))))
 
 (defn evaluator []
   (evaluation/make-evaluator

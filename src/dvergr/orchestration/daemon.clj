@@ -3,7 +3,7 @@
 
    The daemon is the long-running process that holds the control plane (its
    control world with the peer bus and the rooms tree), the rooms (each an
-   independent v2 world), and channel connections. It's the 'main' of dvergr
+   independent world), and channel connections. It's the 'main' of dvergr
    when running as a service.
 
    Responsibilities:
@@ -66,7 +66,7 @@
             [dvergr.room.registry :as rreg]
             [dvergr.runtime.control :as control]
             [dvergr.runtime.host :as host]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [dvergr.rooms.tree :as rooms-tree]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.discourse.definitions :as defs]
@@ -649,11 +649,11 @@
    close a channel under the store); the stop waits for it."
   [control {:keys [interval-ms] :or {interval-ms 21600000} :as gc-cfg}]
   (reset! gc-task
-          (binding [v2/*world* (:world control)]
-            (v2/task
+          (binding [spindel/*world* (:world control)]
+            (spindel/task
              (host/uninterrupted (run-gc-sweep! gc-cfg)) ; boot sweep
              (loop []
-               (v2/sleep interval-ms)
+               (spindel/sleep interval-ms)
                (host/uninterrupted (run-gc-sweep! gc-cfg))
                (recur))))))
 
@@ -665,8 +665,8 @@
    boot sweep."
   []
   (when-let [h (first (reset-vals! gc-task nil))]
-    (try (v2/cancel-task! h) (catch Throwable _ nil))
-    (when-not (true? (v2/await-joined h 60000 false))
+    (try (spindel/cancel-task! h) (catch Throwable _ nil))
+    (when-not (true? (spindel/await-joined h 60000 false))
       (tel/log! {:level :warn :id :rooms/gc-not-joined}
                 "A storage GC sweep did not end in time; the control world's stop joins it"))))
 
@@ -1136,23 +1136,11 @@
           (tel/log! {:id :daemon/started :data {:agent-count (count (:agents config))}} "Daemon started")
           daemon-final)))))
 
-(defn release-rooms!
-  "The teardown of a daemon's stop and of the lite client's (spec L7): close
-   every registered Room, then drain the ledgers of the Room stores this
-   process holds (`rooms/released-ledgers`, with those an earlier stuck stop
-   left stopping) and release those stores. Returns nil once released.
-   Otherwise everything a later call needs to resume stays (the room
-   contexts, the stores, the discourse root and the control world) and it
-   returns what is stuck: the Rooms that missed the deadline, or
-   `{:ledgers {ledger why}}` (`lifecycle/drain!`)."
-  [opts]
-  ;; F11: fork runtimes close, their wallets return and their settlement
-  ;; records are left to boot cleanup (F6a), before their parents close
-  (let [{:keys [not-abandoned]} (d/stop-forks! (select-keys opts [:deadline-ms]))]
-    (when (seq not-abandoned)
-      (tel/log! {:level :warn :id :daemon/forks-not-abandoned :data {:forks not-abandoned}}
-                "The layer cannot abandon forks at stop: their parents' end discards them")))
-  (let [{:keys [stuck]} (d/close-registered-rooms! (select-keys opts [:deadline-ms]))]
+(defn- release-rooms-after-forks!
+  "`release-rooms!` once the forks stopped: the rooms (with what is left of
+   the deadline), then the ledgers and the stores."
+  [opts remaining-ms]
+  (let [{:keys [stuck]} (d/close-registered-rooms! {:deadline-ms remaining-ms})]
     (if (seq stuck)
       (do (tel/log! {:level :warn :id :daemon/rooms-stuck :data {:rooms stuck}}
                     "Rooms did not stop in time: they stay registered and reachable; stop again to resume")
@@ -1170,6 +1158,37 @@
                 {:ledgers stuck})
             (do (srooms/release-room-stores!)
                 nil))))))
+
+(defn release-rooms!
+  "The teardown of a daemon's stop and of the lite client's (spec L7): close
+   every registered Room, then drain the ledgers of the Room stores this
+   process holds (`rooms/released-ledgers`, with those an earlier stuck stop
+   left stopping) and release those stores. Returns nil once released.
+   Otherwise everything a later call needs to resume stays (the room
+   contexts, the stores, the discourse root and the control world) and it
+   returns what is stuck: the Rooms that missed the deadline,
+   `{:ledgers {ledger why}}` (`lifecycle/drain!`), or `{:run-worlds {fork-id
+   run-id}}` when a Run in a fork did not stop (`discourse/stop-forks!`
+   leaves its fork tree as it is, and no Room is closed). The forks and the
+   Rooms share one deadline (`:deadline-ms`)."
+  [opts]
+  ;; one deadline for the forks and the rooms; the ledgers' drain has its own
+  (let [deadline (+ (System/nanoTime) (* 1000000 (long (:deadline-ms opts d/default-close-deadline-ms))))
+        remaining #(max 0 (quot (- deadline (System/nanoTime)) 1000000))
+        ;; F11: fork runtimes close, their wallets return and their settlement
+        ;; records are left to boot cleanup (F6a), before their parents close
+        {:keys [not-abandoned held]} (d/stop-forks! {:deadline-ms (remaining)})]
+    (when (seq not-abandoned)
+      (tel/log! {:level :warn :id :daemon/forks-not-abandoned :data {:forks not-abandoned}}
+                "The layer cannot abandon forks at stop: their parents' end discards them"))
+    (if (seq held)
+      ;; a Run still lives in a fork tree, which was neither abandoned nor
+      ;; closed: closing the rooms now would end its parent and discard
+      ;; forks never abandoned to boot cleanup
+      (do (tel/log! {:level :warn :id :daemon/run-worlds-held :data {:run-worlds held}}
+                    "Runs did not stop in time: their fork trees stay; stop again to resume")
+          {:run-worlds held})
+      (release-rooms-after-forks! opts (remaining)))))
 
 (defn- stop-ingress!
   [daemon]

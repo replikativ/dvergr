@@ -7,7 +7,7 @@
             [dvergr.sandbox :as sandbox]
             [dvergr.sandbox.ns.data :as data-ns]
             [dvergr.runtime.ctx :as rctx]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 ;; five fair coin steps tilted by e^{λ·heads}: heads ~ Binomial(5, e^λ/(1+e^λ))
 (def ^:private lambda 0.8)
@@ -32,7 +32,7 @@
           (let [result (sandbox/eval-code
                         sci-ctx
                         (str
-                         "(require '[org.replikativ.spindel.v2.core :refer [task await]] "
+                         "(require '[org.replikativ.spindel.core :refer [task await]] "
                          "         '[infer]) "
                          "(let [lambda " lambda " "
                          "      model (infer/steer {:init 0 "
@@ -53,4 +53,4 @@
             (is (every? #(<= 0 % 5) values))
             (is (< (Math/abs (- mean exact-mean)) tolerance) (str mean " vs " exact-mean)))))
       (finally
-        (v2/release-world! root)))))
+        (spindel/release-world! root)))))

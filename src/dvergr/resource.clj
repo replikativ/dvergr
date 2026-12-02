@@ -9,7 +9,7 @@
             [dvergr.room.registry :as rreg]
             [dvergr.room.store :as store]
             [kontor.resource.identity :as kontor]
-            [org.replikativ.spindel.v2.core :as v2]
+            [dvergr.resource.world :as world]
             [taoensso.telemere :as tel]
             [dvergr.model.pricing :as pricing]
             [dvergr.substrate.load :as load])
@@ -323,20 +323,17 @@
 (rreg/add-unregister-hook! ::ledger-rooms drop-ledger-room!)
 
 (defn- charging-world
-  "The world a charge made now is made in: the running body's, else the
-   host's bound one (`v2/*world*`), or nil."
+  "The world a charge made now is made in (`dvergr.resource.world`), or nil."
   []
-  (or (v2/current-world) v2/*world*))
+  (world/charging-world))
 
 (defn- wallet-state [w]
-  (when w
-    (try (v2/get-in-world w [:dvergr/wallet])
-         (catch clojure.lang.ExceptionInfo _ nil))))
+  (world/wallet-state w))
 
 (defn- owns? [w state]
-  ;; B1: a wallet names the world that owns it (`v2/world-id`); a fork
+  ;; B1: a wallet names the world that owns it (its world id); a fork
   ;; inherits its parent's by value and does not own it
-  (= (v2/world-id w) (:world-id state)))
+  (= (world/world-id w) (:world-id state)))
 
 (defn current-payer
   "Select one owned payer. Copied authority is never a fallback to ambient
@@ -351,7 +348,7 @@
                   (= :unfunded (:kind state))
                   (contains? #{:pending :refused} (:funding state)))
           (throw (ex-info "World has no owned spending authority"
-                          {:type ::unfunded-world :world-id (some-> w v2/world-id)})))
+                          {:type ::unfunded-world :world-id (some-> w world/world-id)})))
         (let [room (or (ledger-room (:room-id state))
                        (lifecycle/leased-room (:wallet state))
                        (when (= (:room-id state) (get-in bound [:room :id])) (:room bound)))]
@@ -405,7 +402,7 @@
                       (and run-id (model-scope room run-id)))]
       (when (and funded? (nil? *model-scope*))
         (throw (ex-info "Funded world dispatch requires a host model-call scope"
-                        {:type ::missing-model-scope :world-id (some-> (charging-world) v2/world-id)}))))))
+                        {:type ::missing-model-scope :world-id (some-> (charging-world) world/world-id)}))))))
 
 (defn- world-charge
   "Where a charge made now goes, and the ordinal of its debit.
@@ -421,24 +418,20 @@
   (let [bound *spend-wallet*
         w (charging-world)
         state (wallet-state w)
-        world-key [(:room-id state) (some-> w v2/world-id)]
+        world-key [(:room-id state) (some-> w world/world-id)]
         payer (monetary-payer)]
     (cond
       (and payer (= :world (:kind state)))
       {:payer payer
        :id (if bound
              (spend-debit-id [(:scope bound) world-key] (swap! (:debits bound) inc))
-             (let [n (volatile! nil)]
-               (v2/swap-world! w update-in [:dvergr/wallet :debits] #(vreset! n (inc (or % 0))))
-               (spend-debit-id [:dvergr/world world-key] @n)))}
+             (spend-debit-id [:dvergr/world world-key] (world/next-debit! w)))}
 
       payer
       {:payer payer
        :id (if bound
              (spend-debit-id (:scope bound) (swap! (:debits bound) inc))
-             (let [n (volatile! nil)]
-               (v2/swap-world! w update-in [:dvergr/wallet :debits] #(vreset! n (inc (or % 0))))
-               (spend-debit-id [:dvergr/run world-key] @n)))})))
+             (spend-debit-id [:dvergr/run world-key] (world/next-debit! w)))})))
 
 (defn funded-grant?
   "Does a child's grant `resources` fund provider calls: money to pay them

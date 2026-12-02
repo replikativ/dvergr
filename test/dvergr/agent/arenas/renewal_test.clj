@@ -22,7 +22,7 @@
             [dvergr.system.rooms :as system-rooms]
             [dvergr.tools :as tools]
             [kontor.governance :as kontor-governance]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (defn- delete-tree! [path]
   (when (.exists (io/file path))
@@ -41,7 +41,7 @@
             room-id (rooms/create-room! {:slug slug :title "Renewal arena" :parent-id false})
             live (registry/lookup room-id)]
         (reset! room live)
-        (binding [v2/*world* (:ctx live)] (f live)))
+        (binding [spindel/*world* (:ctx live)] (f live)))
       (finally
         (when-let [live @room]
           (try (kontor-governance/ungovern! (:conn (:store live)))
@@ -300,11 +300,11 @@
                   (throw (ex-info "deterministic model called too often"
                                   {:calls @calls}))))]
               (let [{:keys [attempts scorecard]}
-                    (v2/value (experiment/run
-                               room team definition
-                               {renewal/verifier-ref (renewal/evaluator)}
-                               {:parallelism 1
-                                :world-setups {renewal/setup-ref (renewal/world-setup)}}))
+                    (spindel/value (experiment/run
+                                    room team definition
+                                    {renewal/verifier-ref (renewal/evaluator)}
+                                    {:parallelism 1
+                                     :world-setups {renewal/setup-ref (renewal/world-setup)}}))
                     attempt (first attempts)
                     checks (get-in attempt [:attempt/receipt :attempt/checks])
                     evidence (:attempt/evidence attempt)

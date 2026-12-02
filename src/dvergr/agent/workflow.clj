@@ -33,7 +33,7 @@
             [dvergr.rooms.forks :as forks]
             [dvergr.tools :as tools]
             [hasch.core :as hasch]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [dvergr.substrate.load :as load]))
 
 (def max-attempts
@@ -347,7 +347,7 @@
   "Start `task` `attempts` times for each of `models` on forks of `room`.
    Returns `{:task t :finish f}`: `t` is a task yielding the evaluations (a
    child of the caller's run in a body; on the host a task in `room`'s
-   runtime, `v2/value` it or `cancel-task!` it), `(f evaluations)` the rows
+   runtime, `spindel/value` it or `cancel-task!` it), `(f evaluations)` the rows
    `attempt!` returns (host). Validates before starting anything.
 
    The evaluations run in `room`'s world: their Runs' results are sources
@@ -416,4 +416,4 @@
    Adopt an open world with `forks/merge!`, drop it with `forks/discard!`."
   [room opts]
   (let [{:keys [task finish]} (start room opts)]
-    (finish (v2/value task))))
+    (finish (spindel/value task))))

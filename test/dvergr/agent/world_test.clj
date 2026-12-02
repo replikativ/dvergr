@@ -12,11 +12,11 @@
             [geschichte.repo :as repo]
             [muschel.fs :as fs]
             [dvergr.runtime.ctx :as rctx]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (defn- with-parent [f]
   (let [parent (d/make-room {:id (keyword (str "workspace-settle-" (random-uuid))) :ctx (rctx/world) :store (memory/make)})
-        connection (binding [v2/*world* (:ctx parent)]
+        connection (binding [spindel/*world* (:ctx parent)]
                      (:conn (catalog/ensure-workspace! parent)))]
     (try
       (catalog/seed! parent {"/old.txt" "remove" "/keep.txt" "unchanged"})
@@ -24,7 +24,7 @@
       (finally (d/close-room! parent) (db/release connection)))))
 
 (defn- pending-files! [room]
-  (binding [v2/*world* (:ctx room)]
+  (binding [spindel/*world* (:ctx room)]
     (let [filesystem (workspace/filesystem (workspace/current-workspace (:ctx room)))]
       (fs/mkdir filesystem "/out")
       (with-open [sink (fs/-open-sink filesystem "/out/run.bin" false)]
@@ -33,7 +33,7 @@
       (fs/delete filesystem "/old.txt"))))
 
 (defn- tree [room]
-  (binding [v2/*world* (:ctx room)]
+  (binding [spindel/*world* (:ctx room)]
     (repo/worktree (:conn (workspace/current-workspace (:ctx room))))))
 
 (deftest automatic-settlement-commits-binary-mode-and-deletion-after-quiescence
@@ -48,7 +48,7 @@
           (let [after (tree parent)]
             (is (= #{"out/run.bin" "keep.txt"} (set (keys after))))
             (is (= 0x81ED (get-in after ["out/run.bin" :mode])))
-            (binding [v2/*world* (:ctx parent)]
+            (binding [spindel/*world* (:ctx parent)]
               (is (= [0 -1 -128 10 42]
                      (vec (content/read-by-id (:conn (workspace/current-workspace (:ctx parent)))
                                               (get-in after ["out/run.bin" :content])))))))
@@ -60,7 +60,7 @@
       (let [w (world/open! parent (random-uuid) :automatic)]
         (try
           (pending-files! (:work w))
-          (binding [v2/*world* (:ctx parent)]
+          (binding [spindel/*world* (:ctx parent)]
             (fs/write-string! (workspace/filesystem (workspace/current-workspace (:ctx parent))) "/dirty.txt" "parent change" false))
           (let [result (world/settle! w :completed)]
             (is (= :review (:status result)))
@@ -113,3 +113,16 @@
     (with-redefs [d/discard-deferred (constantly nil) d/settlement (constantly nil)]
       (is (= {:status :recovery-required :reason :discard-unacknowledged}
              (world/settle! w :failed))))))
+
+(deftest a-room-close-closes-a-run-world-no-live-run-holds
+  ;; A Run world is its Run's to end; one its Run left open (it ended; a
+  ;; refused merge reopens a world for review) closes with its parent like
+  ;; any `:ctx` fork.
+  (let [parent (d/make-room {:id (keyword (str "run-world-close-" (random-uuid)))
+                             :ctx (rctx/world) :store (memory/make)})
+        w (world/open! parent (random-uuid) :review)]
+    (try
+      (is (not (d/room-closed? (:work w))))
+      (is (nil? (d/close-room! parent)))
+      (is (d/room-closed? (:work w)))
+      (finally (d/close-room! parent)))))

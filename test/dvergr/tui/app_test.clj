@@ -10,7 +10,7 @@
             [dvergr.rooms :as rooms]
             [datahike.api :as dh]
             [dvergr.runtime.ctx :as runtime]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [dvergr.orchestration.daemon :as daemon]
             [dvergr.agent.turn :as turn]
             [dvergr.agent.run :as run]
@@ -22,7 +22,7 @@
             [org.replikativ.spindel-tui.harness :as h]
             [org.replikativ.spindel-tui.sinks :as sinks]
             [org.replikativ.spindel-tui.tui :as tui]
-            [org.replikativ.spindel.v2.diagnostics :as diag]))
+            [org.replikativ.spindel.diagnostics :as diag]))
 
 (def ^:private strip h/strip-ansi)
 (def ^:private timeout-ms 10000)
@@ -59,14 +59,14 @@
    ((:await-frame hh) #(pred (strip (str/join "\n" (:lines %)))) timeout-ms nil)))
 
 (defn- signal-value [hh k]
-  (v2/value (get-in hh [:signals k]) timeout-ms ::timeout))
+  (spindel/value (get-in hh [:signals k]) timeout-ms ::timeout))
 
 (defn- await-signal [hh k expected]
   (let [result (promise)
-        withdraw (v2/observe! (get-in hh [:signals k])
-                              (fn [value error?]
-                                (when (and (not error?) (= expected value))
-                                  (deliver result value))))]
+        withdraw (spindel/observe! (get-in hh [:signals k])
+                                   (fn [value error?]
+                                     (when (and (not error?) (= expected value))
+                                       (deliver result value))))]
     (try
       (deref result timeout-ms ::timeout)
       (finally (withdraw)))))
@@ -170,6 +170,28 @@
           ((:stop! hh))
           (d/close-room! room))))))
 
+(deftest room-view-fits-the-terminal-width
+  (testing "every line of the :room view, hints included, fits the terminal after a resize"
+    (let [room (d/room :tg-width (runtime/world))
+          _ (d/post! room (d/message :alice :var "width probe"))
+          hh (room-harness :tg-width nil)
+          stop-mirror! (start-mirror! hh)]
+      (try
+        (is (wait-frame hh #(str/includes? % "width probe")))
+        (doseq [[w h] [[80 30] [50 20]]]
+          ((:resize hh) w h)
+          (is ((:await-frame hh)
+               (fn [{:keys [lines width]}]
+                 (and (= w width)
+                      (str/includes? (strip (str/join "\n" lines)) "width probe")
+                      (every? #(<= (count (strip %)) w) lines)))
+               timeout-ms nil)
+              (str "no line wider than " w)))
+        (finally
+          (stop-mirror!)
+          ((:stop! hh))
+          (d/close-room! room))))))
+
 (deftest room-mirror-rerenders-on-new-message
   (testing "a new bus message re-renders the :room view with no keypress/resize"
     (let [room (d/room :tg-watch (runtime/world))
@@ -254,8 +276,8 @@
           (is (zero? (daemon/cancel-room-turn! nil :r1)) "nothing left to cancel")
           (cctx/close-chat! c)
           (dh/delete-database {:store {:backend :memory :id id}})
-          (v2/release-world! world)
-          (is (v2/await-complete world timeout-ms false)))))))
+          (spindel/release-world! world)
+          (is (spindel/await-complete world timeout-ms false)))))))
 
 (deftest room-escape-cancels-running-turn-else-leaves
   (testing "Esc in :room cancels an in-flight turn (stays in room); when idle
@@ -283,8 +305,8 @@
           ((:stop! hh))
           (cctx/close-chat! turn)
           (dh/delete-database {:store {:backend :memory :id id}})
-          (v2/release-world! world)
-          (is (v2/await-complete world timeout-ms false)))))))
+          (spindel/release-world! world)
+          (is (spindel/await-complete world timeout-ms false)))))))
 
 (deftest create-room-from-dashboard
   (let [requests (atom [])
@@ -333,12 +355,12 @@
         next-room (d/room :tui-next (runtime/world))
         first-signal (messages/messages-signal first-room)
         old-callback (promise)
-        observe! v2/observe!
+        observe! spindel/observe!
         hh (room-harness (:id first-room) nil)
-        stop-mirror! (with-redefs [v2/observe! (fn [signal callback]
-                                                 (when (identical? signal first-signal)
-                                                   (deliver old-callback callback))
-                                                 (observe! signal callback))]
+        stop-mirror! (with-redefs [spindel/observe! (fn [signal callback]
+                                                      (when (identical? signal first-signal)
+                                                        (deliver old-callback callback))
+                                                      (observe! signal callback))]
                        (let [stop! (start-mirror! hh)]
                          (is (ifn? (deref old-callback timeout-ms nil)))
                          stop!))]
@@ -362,7 +384,7 @@
 
 (deftest dashboard-owns-the-world-through-controller-shutdown
   (let [start! tui/start!
-        release! v2/release-world!
+        release! spindel/release-world!
         started (promise)
         runs-at-release (promise)]
     (with-redefs [tui/start! (fn [opts]
@@ -370,11 +392,11 @@
                                      ctrl (start! (assoc opts :sink sink))]
                                  (deliver started ctrl)
                                  ctrl))
-                  v2/release-world! (fn [world]
-                                      (when (identical? world (:world (deref started 0 nil)))
-                                        (deliver runs-at-release
-                                                 (:runs (diag/census world))))
-                                      (release! world))]
+                  spindel/release-world! (fn [world]
+                                           (when (identical? world (:world (deref started 0 nil)))
+                                             (deliver runs-at-release
+                                                      (:runs (diag/census world))))
+                                           (release! world))]
       (let [result (future (app/run {}))
             ctrl (deref started timeout-ms nil)]
         (try
@@ -393,12 +415,12 @@
                     (check!)
                     (is (true? (deref frame timeout-ms false)) title)
                     (finally (remove-watch frames watch-key)))))
-              (is (not (v2/complete? (:world ctrl))))
+              (is (not (spindel/complete? (:world ctrl))))
               (let [advanced (promise)
-                    withdraw (v2/observe! (get-in ctrl [:signals :spinner])
-                                          (fn [state error?]
-                                            (when (and (not error?) (pos? (:frame state)))
-                                              (deliver advanced true))))]
+                    withdraw (spindel/observe! (get-in ctrl [:signals :spinner])
+                                               (fn [state error?]
+                                                 (when (and (not error?) (pos? (:frame state)))
+                                                   (deliver advanced true))))]
                 (try
                   (reset! (get-in ctrl [:signals :status]) :running)
                   (is (true? (deref advanced timeout-ms false)) "owned spinner advanced")
@@ -406,7 +428,7 @@
               ((:post-key! ctrl) {:key "ctrl+c"})
               (is (identical? ctrl (deref result timeout-ms nil)))
               (is (false? @(:running ctrl)))
-              (is (v2/complete? (:world ctrl)))
+              (is (spindel/complete? (:world ctrl)))
               (is (= 0 (deref runs-at-release 0 ::missing)) "all UI runs joined before release")))
           (finally
             (when ctrl ((:stop! ctrl)))
@@ -421,4 +443,4 @@
       (is (identical? failure (try (app/run {}) (catch Throwable t t)))))
     (is (some? @captured))
     (when-let [world @captured]
-      (is (v2/await-complete world timeout-ms false)))))
+      (is (spindel/await-complete world timeout-ms false)))))

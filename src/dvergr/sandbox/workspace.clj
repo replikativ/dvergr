@@ -13,7 +13,8 @@
             [muschel.fs :as mfs]
             [dvergr.substrate.geschichte :as geschichte]
             [dvergr.substrate.git :as git]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [dvergr.sandbox.retired :as retired]
+            [org.replikativ.spindel.core :as spindel]))
 
 (def ^:dynamic *workspace-dir*
   "Explicit override for the directory the sandbox loads code from (mainly for
@@ -27,7 +28,7 @@
    sandbox's world explicitly)."
   []
   (geschichte/optional-workspace
-   (v2/current-world)))
+   (spindel/current-world)))
 
 (defn room-workspace-root
   "The workspace root of the bound ROOM (or fork), or nil when none is in scope:
@@ -159,5 +160,7 @@
   ;; Try the room's own + attached repos first (when bound), then always fall
   ;; back to the base workspace (current worktree / shared `.dvergr/workspace`),
   ;; so a room's agents see their own code but shared library code still resolves.
-  (or (some #(resolve-in-root % namespace) *workspace-roots*)
-      (resolve-in-root (workspace-root) namespace)))
+  (when-let [found (or (some #(resolve-in-root % namespace) *workspace-roots*)
+                       (resolve-in-root (workspace-root) namespace))]
+    (retired/check! (:source found))
+    found))

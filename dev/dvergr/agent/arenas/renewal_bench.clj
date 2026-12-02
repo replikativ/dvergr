@@ -15,7 +15,7 @@
             [dvergr.resource :as resource]
             [dvergr.room.store.datahike]
             [dvergr.tools :as tools]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (def default-prompt
   (str "Work directly through the Dvergr SCI REPL. Execute the portable task "
@@ -83,9 +83,9 @@
    certification or discard) stopped. The join is the cleanup barrier; a
    join that does not come within `join-ms` fails the call."
   [room t]
-  (let [outcome (try {:value (v2/value t)}
+  (let [outcome (try {:value (spindel/value t)}
                      (catch Throwable error {:error error}))
-        join-error (when-not (true? (v2/await-joined t join-ms false))
+        join-error (when-not (true? (spindel/await-joined t join-ms false))
                      (ex-info "The renewal experiment did not join"
                               {:type ::not-joined :room/id (:id room)}))]
     (if-let [error (:error outcome)]
@@ -131,7 +131,7 @@
         result
         (value-then-join
          room
-         (binding [v2/*world* (:ctx room)]
+         (binding [spindel/*world* (:ctx room)]
            (experiment/run
             room team definition
             {renewal/verifier-ref (renewal/evaluator)}

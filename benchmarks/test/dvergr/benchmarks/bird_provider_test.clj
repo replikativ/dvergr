@@ -13,7 +13,7 @@
             [dvergr.discourse :as d]
             [dvergr.room.store.memory :as memory]
             [dvergr.test-support :as support]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (def ^:private answers
   ;; question 747: "What is the total number of superheroes without full name?"
@@ -39,10 +39,10 @@
         caps (provider/capabilities [q] {:agent-generate (scripted steps seen)})
         env (provider/environment-def q caps {:timeout-ms 120000})
         team (provider/candidate-roster [{:id engine :model "claude-code-sonnet" :engine engine}])]
-    (binding [v2/*world* (:ctx room)]
+    (binding [spindel/*world* (:ctx room)]
       (:attempt-receipt
-       (v2/value (evaluation/evaluate room team engine env (:evaluator caps) {:protocol (:protocol caps)})
-                 130000 ::timeout)))))
+       (spindel/value (evaluation/evaluate room team engine env (:evaluator caps) {:protocol (:protocol caps)})
+                      130000 ::timeout)))))
 
 (deftest every-engine-answers-and-is-graded-by-its-rows
   (if-not (bird/available?)
@@ -160,10 +160,10 @@
                       caps (provider/capabilities [q] {:agent-generate (replies contents)})
                       env (provider/environment-def q caps {:timeout-ms 120000})
                       team (provider/candidate-roster [{:id :sqlite :model "claude-code-sonnet" :engine :sqlite}])]
-                  (binding [v2/*world* (:ctx room)]
+                  (binding [spindel/*world* (:ctx room)]
                     (:attempt-receipt
-                     (v2/value (evaluation/evaluate room team :sqlite env (:evaluator caps) {:protocol (:protocol caps)})
-                               130000 ::timeout)))))]
+                     (spindel/value (evaluation/evaluate room team :sqlite env (:evaluator caps) {:protocol (:protocol caps)})
+                                    130000 ::timeout)))))]
       (try
         (is (= {:submitted true :runs true :correct true}
                (:attempt/checks (run ["42" ["submit" (answers :sqlite)]])))

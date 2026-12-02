@@ -44,8 +44,8 @@
             [dvergr.runtime.ctx :as rctx]
             [dvergr.runtime.host :as host]
             [dvergr.substrate.systems :as systems]
-            [org.replikativ.spindel.v2.combinators :as vc]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.combinators :as comb]
+            [org.replikativ.spindel.core :as spindel]
             [yggdrasil.adapters.datahike :as ygg-dh]))
 
 ;; ===========================================================================
@@ -63,7 +63,7 @@
     (d/participant
      {:id id
       :on-message (fn [_p msg]
-                    (v2/task
+                    (spindel/task
                      (when-let [next-reply (first @remaining)]
                        (swap! remaining subvec 1)
                        {:to (:from msg) :content next-reply})))
@@ -99,12 +99,12 @@
 (defn- ask!
   "Ask `target` in `room` from the host and wait for the reply message, or
    `{:content \"[timed out]\"}` after 5 s. `d/ask` and the timeout are
-   created in the room's world (`d/with-room`); `v2/value` is the host's
+   created in the room's world (`d/with-room`); `spindel/value` is the host's
    demand."
   [room target content]
   (d/with-room room
-    (v2/value (vc/timeout (d/ask room target {:content content})
-                          5000 {:content "[timed out]"}))))
+    (spindel/value (comb/timeout (d/ask room target {:content content})
+                                 5000 {:content "[timed out]"}))))
 
 ;; ===========================================================================
 ;; Walk through each piece
@@ -212,10 +212,10 @@
    {:id :indexer
     :on-message
     (fn [_p msg]
-      (v2/task
+      (spindel/task
        ;; only what is addressed to it (a proposal is a broadcast)
        (when (= :indexer (:to msg))
-         (let [w (v2/current-world)]
+         (let [w (spindel/current-world)]
            (host/blocking
             (dh/transact (:conn (systems/system w "worker-kb"))
                          [{:kb/topic "X" :kb/note (:content msg)}]))

@@ -1,11 +1,11 @@
 (ns dvergr.sandbox.work
   "Room-owned work admission for agent SCI code: the `spindel.work`
-   namespace on engine v2 (port step 6c, D4/W3).
+   namespace on Spindel (port step 6c, D4/W3).
 
    A controller is one task in its room's runtime (`dvergr.discourse/
    spawn-in!`): a fork-local child of the room's runtime owner, so no fork
    inherits it (F9) and closing the room joins it. Values reach it through a
-   v2 mailbox; each accepted value becomes an item task, a child of the
+   mailbox; each accepted value becomes an item task, a child of the
    controller, that calls the work fn and awaits what it returns (a task or
    computation, or a plain value). Strategies:
    - `:serial`   FIFO, one item at a time;
@@ -22,7 +22,7 @@
    a stale incarnation, and fences a room's controllers at teardown
    (`close-room-work!` cancels and joins them before a fork's quiescence is
    sealed; `recover-room-work!` reopens admission after a failed teardown)."
-  (:require [org.replikativ.spindel.v2.core :as v2]
+  (:require [org.replikativ.spindel.core :as spindel]
             [dvergr.room.registry :as room-registry]
             [dvergr.runtime.ctx :as runtime-ctx]
             [dvergr.substrate.load :as load]))
@@ -34,7 +34,7 @@
    :ingress-capacity 1024
    :event-taps 8})
 
-;; the v2 controller: its task, ingress mailbox and a host atom of counters
+;; the controller: its task, ingress mailbox and a host atom of counters
 ;; and lifecycle (the controller task is the only writer of :active/:waiting/
 ;; :phase after creation; submitters count :queued)
 (deftype Native [task ingress state])
@@ -92,12 +92,12 @@
    (also cancelled). Returns `inner`. (The controller never awaits its
    children with `await-any`: that cancels the losing ones, T6.)"
   [ingress work-fn id value]
-  (let [inner (v2/task (let [x (work-fn value)]
-                         (if (v2/handle? x) (v2/await x) x)))]
-    (v2/task (v2/post! ingress (try (v2/await inner)
-                                    [::done id :completed]
-                                    (catch Throwable t
-                                      [::done id (if (v2/cancelled? t) :cancelled :failed)]))))
+  (let [inner (spindel/task (let [x (work-fn value)]
+                              (if (spindel/handle? x) (spindel/await x) x)))]
+    (spindel/task (spindel/post! ingress (try (spindel/await inner)
+                                              [::done id :completed]
+                                              (catch Throwable t
+                                                [::done id (if (spindel/cancelled? t) :cancelled :failed)]))))
     inner))
 
 (defn- start-items
@@ -112,7 +112,7 @@
 
 (defn- cancel-items! [active]
   (doseq [inner (vals active)]
-    (try (v2/cancel-task! inner) (catch Throwable _ nil))))
+    (try (spindel/cancel-task! inner) (catch Throwable _ nil))))
 
 (defn- control-task
   "The controller: a task taking from its ingress (submissions, close and
@@ -120,13 +120,13 @@
    and drained, or cancelled and joined. Its loop is lexically inside the
    task body (effects are CPS breakpoints only there)."
   [ingress state strategy concurrency work-fn]
-  (v2/task
+  (spindel/task
    (loop [active {} waiting clojure.lang.PersistentQueue/EMPTY phase :open]
      (let [[active waiting] (start-items ingress strategy concurrency work-fn active waiting)]
        (swap! state assoc :active (count active) :waiting (count waiting) :phase phase)
        (if (and (not= :open phase) (empty? active) (empty? waiting))
          (swap! state assoc :phase :terminal)
-         (let [[op id x] (v2/take! ingress)]
+         (let [[op id x] (spindel/take! ingress)]
            (case op
              :submit
              (if (not= :open phase)
@@ -154,10 +154,10 @@
   [room strategy {:keys [concurrency capacity]} work-fn]
   (let [state (atom {:strategy strategy :capacity capacity :queued 0 :active 0 :waiting 0
                      :completed 0 :failed 0 :cancelled 0 :dropped 0 :phase :open})
-        ingress (v2/mailbox (:ctx room))
+        ingress (spindel/mailbox (:ctx room))
         task ((load/resolve! 'dvergr.discourse/spawn-in!)
               room #(control-task ingress state strategy concurrency work-fn))]
-    (v2/on-joined task #(swap! state assoc :phase :terminal :active 0 :waiting 0))
+    (spindel/on-joined task #(swap! state assoc :phase :terminal :active 0 :waiting 0))
     (Native. task ingress state)))
 
 (defn- bounded-opts [strategy ceiling opts]
@@ -247,7 +247,7 @@
                                       (update-in rooms [key :controllers] disj reservation)
                                       rooms))))]
     (try
-      (let [room (or (binding [v2/*world* owner-context] (room-registry/lookup room-id))
+      (let [room (or (binding [spindel/*world* owner-context] (room-registry/lookup room-id))
                      (throw (ex-info "Room work admission has no live lifecycle owner"
                                      {:type ::room-not-registered :room-id room-id})))
             native (start-native! room strategy opts work-fn)
@@ -261,11 +261,11 @@
                             true)))]
         (if admitted?
           ;; joining releases the controller's slot
-          (v2/on-joined (.-task ^Native native) #(forget-controller! controller))
+          (spindel/on-joined (.-task ^Native native) #(forget-controller! controller))
           ;; the room began its teardown meanwhile: the controller never ran
           ;; admitted work
           (do (release!)
-              (v2/cancel-task! (.-task ^Native native))
+              (spindel/cancel-task! (.-task ^Native native))
               (throw (ex-info "Room work admission is closed for teardown"
                               {:type ::admission-closed :room-id room-id}))))
         controller)
@@ -283,7 +283,7 @@
                           (< (+ (:queued s) (:waiting s)) (:capacity s))))
          [old _] (swap-vals! (.-state n) #(if (ok? %) (update % :queued inc) %))]
      (when (ok? old)
-       (v2/post! (.-ingress n) [:submit id value])
+       (spindel/post! (.-ingress n) [:submit id value])
        id))))
 
 (defn snapshot
@@ -306,7 +306,7 @@
   [controller]
   (let [^Native n (native-controller controller)
         [old _] (swap-vals! (.-state n) assoc ::closing true)]
-    (when-not (::closing old) (v2/post! (.-ingress n) [:close]))
+    (when-not (::closing old) (spindel/post! (.-ingress n) [:close]))
     nil))
 
 (defn cancel!
@@ -315,7 +315,7 @@
   [controller]
   (let [^Native n (native-controller controller)]
     (swap! (.-state n) assoc ::closing true)
-    (v2/post! (.-ingress n) [:cancel])
+    (spindel/post! (.-ingress n) [:cancel])
     nil))
 
 (defn acting!
@@ -336,7 +336,7 @@
     c))
 
 (defn not-ported
-  "Event taps (`events`, `next-event`, `untap!`) are not ported to engine v2
+  "Event taps (`events`, `next-event`, `untap!`) are not ported to Spindel
    (port step 6c, W3)."
   [& _]
   (throw (ex-info "spindel.work event taps are not available on this engine; use completion and snapshot"
@@ -348,7 +348,7 @@
 (defn- await-controller! [^Controller controller deadline-ms]
   (let [^Native n (native-controller controller)
         remaining (max 0 (- deadline-ms (System/currentTimeMillis)))]
-    (when-not (true? (v2/await-joined (.-task n) remaining false))
+    (when-not (true? (spindel/await-joined (.-task n) remaining false))
       (throw (ex-info "Room teardown timed out waiting for SCI work"
                       {:type ::teardown-timeout
                        :room-id (.-room-id controller)

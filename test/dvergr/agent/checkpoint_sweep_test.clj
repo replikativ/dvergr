@@ -28,7 +28,7 @@
             [dvergr.system.db :as sdb]
             [dvergr.system.forks :as forks]
             [dvergr.system.rooms :as rooms]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [yggdrasil.protocols :as yp]
             [dvergr.agent.wait-support :refer [await!]]))
 
@@ -348,11 +348,11 @@
   "Run `f` inside a body in `r`'s Room world: `:ran`, or the type of what it
    threw."
   [{:keys [room]} f]
-  (binding [v2/*world* (:ctx room)]
-    (await! (future (v2/value (binding [v2/*world* (:ctx room)]
-                                (v2/task (try (f) :ran
-                                              (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))))
-                              30000 ::timeout))
+  (binding [spindel/*world* (:ctx room)]
+    (await! (future (spindel/value (binding [spindel/*world* (:ctx room)]
+                                     (spindel/task (try (f) :ran
+                                                        (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))))
+                                   30000 ::timeout))
             60000 "the body")))
 
 (deftest checkpoint-host-operations-refuse-inside-a-body-and-change-nothing

@@ -15,8 +15,8 @@
             [dvergr.discourse.background :as bg]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.substrate.systems :as systems]
-            [org.replikativ.spindel.v2.combinators :as vc]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.combinators :as comb]
+            [org.replikativ.spindel.core :as spindel]
             [yggdrasil.adapters.datahike :as ygg-dh]
             [scicloj.kindly.v4.kind :as kind]
             [humans-and-agents :as ha]))
@@ -41,7 +41,7 @@
 ;;
 ;; To capture what humans *receive* as data, we use a collecting `on-receive`.
 ;; `ask!` asks from the host: `d/ask` and its timeout are created in the room's
-;; world (`d/with-room`), and `v2/value` is the host's demand for the reply.
+;; world (`d/with-room`), and `spindel/value` is the host's demand for the reply.
 
 (defn collecting-receive
   "Returns [received-atom on-receive-fn]. The fn conj's each inbound message
@@ -57,7 +57,7 @@
 
 (defn ask! [room target content]
   (d/with-room room
-    (v2/value (vc/timeout (d/ask room target {:content content})
+    (spindel/value (comb/timeout (d/ask room target {:content content})
                           2000 {:content "[timed out]"}))))
 
 ;; ## Demo 1 — humans + agents, addressed routing
@@ -174,7 +174,7 @@
 ;; just happen in a branched copy of the substrate.
 ;;
 ;; The worker is `ha/make-indexer`: its handler's task names the world it runs
-;; in (`v2/current-world`, the fork's when it is joined to the fork) and writes
+;; in (`spindel/current-world`, the fork's when it is joined to the fork) and writes
 ;; to that world's `worker-kb` off the world (`host/blocking`); the store
 ;; resolves to the fork's branch. A `:ctx` fork has a world of its own, and
 ;; `merge-room` settles it through its yggdrasil record: the branched store

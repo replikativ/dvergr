@@ -8,7 +8,7 @@
             [dvergr.rooms.targeted-files-test :as targeted]
             [dvergr.tools :as tools]
             [geschichte.repo :as repo]
-            [org.replikativ.spindel.v2.core :as v2])
+            [org.replikativ.spindel.core :as spindel])
   (:import [java.util.concurrent CountDownLatch TimeUnit]))
 
 ;; Reuse the exact isolated repository fixture and cleanup ownership already
@@ -336,9 +336,9 @@
     (fn [room {:keys [system conn]} _]
       (let [before (snapshot conn)
             ;; from a body (a task in the room's world): host work refuses
-            closed (v2/value (binding [v2/*world* (:ctx room)]
-                               (v2/task (files/write-to-completion! room system {"out/drain.md" {:text "refuse"}} {})))
-                             10000 ::timeout)]
+            closed (spindel/value (binding [spindel/*world* (:ctx room)]
+                                    (spindel/task (files/write-to-completion! room system {"out/drain.md" {:text "refuse"}} {})))
+                                  10000 ::timeout)]
         (is (= :not-started (:completion closed)))
         (is (= ::files/blocking-completion (:type (ex-data (:error closed)))))
         (is (= before (snapshot conn)))

@@ -2,7 +2,7 @@
   "Process-local, physically joined participant and HOST operation leases.
    These are runtime resources, never copied into a child Room's metadata."
   (:require [dvergr.room.registry :as registry]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (def leases-key ::leases)
 (def ^:private max-room-preparations 64)
@@ -55,7 +55,7 @@
     (f)))
 
 (defn- call-with-host-operation! [room {:keys [exclusive-key] :as options} fork-construction? f]
-  (when (v2/active-run)
+  (when (spindel/in-run?)
     (throw (ex-info "HOST operations require a worker thread"
                     {:type ::blocking-host-operation :room-id (:id room)})))
   (when-not (fn? f)
@@ -189,7 +189,7 @@
 
 (defn- drain! [room leases]
   (assert-not-self-drain! room leases)
-  (when (and (v2/active-run) (seq leases))
+  (when (and (spindel/in-run?) (seq leases))
     (throw (ex-info "Cannot join participant preparation on the engine"
                     {:type ::blocking-drain :room-id (:id room)})))
   (let [deadline (+ (System/nanoTime) 5000000000)
@@ -291,7 +291,7 @@
    Distinct from participant admission: leaving must never interrupt cleanup.
    Caller holds the Room monitor across retention and cache detachment."
   [room agent-id resource]
-  (when (v2/active-run)
+  (when (spindel/in-run?)
     (throw (ex-info "Context retirement requires a host worker"
                     {:type ::blocking-cleanup :room-id (:id room)})))
   (locking (:meta room)
@@ -374,7 +374,7 @@
   ([room entries release!]
    (retain-room-cleanup! room entries release! nil))
   ([room entries release! agent-id]
-   (when (v2/active-run)
+   (when (spindel/in-run?)
      (throw (ex-info "Room cleanup requires a host thread"
                      {:type ::blocking-cleanup :room-id (:id room)})))
    (locking (:meta room)
@@ -418,7 +418,7 @@
    access to transferred entries. Release waits for its physical exit before
    invoking cleanup, and failed entries retain ownership until a later drain."
   [{:keys [room id thread] :as previous} entries release!]
-  (when (v2/active-run)
+  (when (spindel/in-run?)
     (throw (ex-info "HOST cleanup requires a worker thread"
                     {:type ::blocking-cleanup :room-id (:id room)})))
   (when-not (and (map? entries) (seq entries) (fn? release!))

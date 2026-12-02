@@ -17,7 +17,7 @@
             [muschel.fs :as fs]
             [dvergr.catalog.workspace :as workspace]
             [dvergr.runtime.ctx :as ctx]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (def repaired-source
   (str/replace rss/original-source
@@ -41,11 +41,11 @@
 (deftest standalone-setup-requires-a-workspace
   (let [runtime (ctx/world)]
     (try
-      (binding [v2/*world* runtime]
+      (binding [spindel/*world* runtime]
         (with-redefs [g/filesystem (constantly nil)]
           (is (thrown-with-msg? clojure.lang.ExceptionInfo #"registered Geschichte workspace"
                                 ((:prepare (rss/world-setup)) {:room {:ctx runtime}})))))
-      (finally (v2/release-world! runtime)))))
+      (finally (spindel/release-world! runtime)))))
 
 (def regression-source
   (str "(ns rss-repair-test (:require [clojure.test :refer [deftest is]] "
@@ -76,7 +76,7 @@
                       (str "(spit " (pr-str rss/dependency-path) " \"restored upstream dependency\") "))
                     "result)")]
       (try
-        (binding [v2/*world* (:ctx room)]
+        (binding [spindel/*world* (:ctx room)]
           ;; Parent has a different dependency; setup must replace only the fork.
           (fs/write-string! (g/filesystem (g/current-workspace (:ctx room))) rss/dependency-path "parent sentinel" false)
           (let [ws (g/current-workspace (:ctx room))]
@@ -99,7 +99,7 @@
                                  :usage {:input-tokens 0 :output-tokens 0} :stop-reason :end-turn}))))]
             (let [computation (evaluation/evaluate room team :coder (rss/definition) (rss/evaluator)
                                                    {:world-setup (rss/world-setup)})]
-              (let [result (v2/value computation)
+              (let [result (spindel/value computation)
                     receipt (:attempt-receipt result)
                     persisted (first (store/-list-attempts (:store room) (:id room) {}))]
                 (is (= (if (= :failed variant) :failed :completed) (:attempt/status receipt)))

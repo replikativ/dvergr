@@ -11,7 +11,7 @@
             [dvergr.model.subscription :as subscription]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.runtime.host :as host]
-            [org.replikativ.spindel.v2.core :as v2])
+            [org.replikativ.spindel.core :as spindel])
   (:import [java.nio.file Files]
            [java.nio.file.attribute FileAttribute]
            [java.util.concurrent CancellationException]))
@@ -49,13 +49,13 @@
   (future
     (let [w (rctx/world)]
       (try
-        (let [t (binding [v2/*world* w] (v2/task (host/stall-bounded (f))))
-              r (try (v2/value t 30000 ::timeout) (catch Throwable e e))]
-          (v2/await-joined t 30000 false)
+        (let [t (binding [spindel/*world* w] (spindel/task (host/stall-bounded (f))))
+              r (try (spindel/value t 30000 ::timeout) (catch Throwable e e))]
+          (spindel/await-joined t 30000 false)
           r)
         (finally
-          (v2/release-world! w)
-          (v2/await-complete w 5000 false))))))
+          (spindel/release-world! w)
+          (spindel/await-complete w 5000 false))))))
 
 (deftest explicit-text-never-acquires-agent-authority
   (with-redefs-fn {#'claude-code/relay-command (fn [] (throw (AssertionError. "No relay lookup in explicit text mode")))}

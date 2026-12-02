@@ -14,7 +14,7 @@
             [dvergr.io.acquisition :as acquisition]
             [dvergr.io.binary :as binary]
             [dvergr.io.archive :as archive]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [dvergr.sandbox.ns.doc :as doc]
             [dvergr.media.doc :as media-doc]
             [dvergr.media.vision :as vision]
@@ -39,7 +39,7 @@
   (when-not (and (uuid? id) (fn? transport) (map? env)
                  (every? string? (concat (keys env) (vals env))))
     (throw (ex-info "Invalid host HTTP fixture" {})))
-  (v2/swap-world! w assoc ::http-fixture fixture)
+  (spindel/swap-world! w assoc ::http-fixture fixture)
   id)
 
 (defn- fx

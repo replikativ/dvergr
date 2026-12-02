@@ -1,7 +1,7 @@
 (ns dvergr.runtime.room-scope
   "Who owns what a room runs (port step 3, research F2; F9).
 
-   A room is a v2 world. Everything a room runs (participants, listeners,
+   A room is a world. Everything a room runs (participants, listeners,
    the relay, projections, the scheduler, the clock, Run tasks) is a task in
    the room's runtime: the subtree of one owner task (`start!`), started
    **fork-local** (spec F9, engine Z#77). Every task the owner's runs create
@@ -30,10 +30,10 @@
    cancel and join of its owner, without releasing the world.
 
    `spawn!` is the one entry: `(spawn! world owner f)` calls `f`, a function
-   that creates a task (`v2/task`) and returns its handle, in the owner's
+   that creates a task (`spindel/task`) and returns its handle, in the owner's
    scope (the world's root scope when `owner` is nil).
 "
-  (:require [org.replikativ.spindel.v2.core :as v2]
+  (:require [org.replikativ.spindel.core :as spindel]
             [dvergr.runtime.host :as host]
             [taoensso.telemere :as tel]))
 
@@ -47,22 +47,22 @@
    spawn requests from its control stream and runs each in its body, so
    every task of the room's runtime is a fork-local child of it. Host only."
   [w]
-  (when (v2/active-run)
+  (when (spindel/in-run?)
     (throw (ex-info "A room task is started from the host" {:type ::in-body})))
-  (let [control (v2/stream w)
-        pos (v2/position control)
-        task (binding [v2/*world* w]
-               (v2/task-with
+  (let [control (spindel/stream w)
+        pos (spindel/position control)
+        task (binding [spindel/*world* w]
+               (spindel/task-with
                 {:fork-local true}
                 (loop [p pos]
-                  (when-let [[{:keys [f reply claim]} nx] (v2/await p)]
+                  (when-let [[{:keys [f reply claim]} nx] (spindel/await p)]
                     ;; `f` creates its task here: a child of this run's scope
                     (let [r (try [(f) nil] (catch Throwable t [nil t]))]
                       (if (.compareAndSet ^java.util.concurrent.atomic.AtomicReference claim :pending :replied)
                         (deliver reply r)
                         ;; its caller stopped waiting (interrupted): nobody
                         ;; holds the task, so it does not run (no unowned work)
-                        (when-let [h (first r)] (v2/cancel-task! h))))
+                        (when-let [h (first r)] (spindel/cancel-task! h))))
                     (recur nx)))))]
     (->Owner w task control)))
 
@@ -80,10 +80,10 @@
         ;; grows, and through the reply each kept the spawned task's handle
         ;; (a Run's, with its world) alive
         reply* (volatile! reply)
-        withdraw (v2/on-joined task #(some-> @reply* (deliver [nil (ex-info "The room's owner is closed"
-                                                                            {:type ::closed})])))]
+        withdraw (spindel/on-joined task #(some-> @reply* (deliver [nil (ex-info "The room's owner is closed"
+                                                                                 {:type ::closed})])))]
     (try
-      (v2/append! control {:f f :reply reply :claim claim})
+      (spindel/append! control {:f f :reply reply :claim claim})
       (let [[h t] (try @reply
                        (catch InterruptedException e
                          ;; interrupted while waiting (a no-inline caller waits
@@ -91,7 +91,7 @@
                          ;; task is cancelled, by the owner when it has not
                          ;; replied yet, else here
                          (when-not (.compareAndSet claim :pending :abandoned)
-                           (when-let [h (first (deref reply 1000 nil))] (v2/cancel-task! h)))
+                           (when-let [h (first (deref reply 1000 nil))] (spindel/cancel-task! h)))
                          (throw e)))]
         (when t (throw t))
         h)
@@ -106,25 +106,25 @@
   (host/refuse-in-body! "room-scope/spawn!" {})
   (if owner
     (owner-spawn! owner f)
-    (binding [v2/*world* w] (f))))
+    (binding [spindel/*world* w] (f))))
 
 (defn close!
   "Cancel `owner` and wait up to `timeout-ms` until it and everything it ran
    are joined. Returns true when joined in time, else false (the owner stays
    cancelled; a later close joins it again)."
   [{:keys [task]} timeout-ms]
-  (try (v2/cancel-task! task)
+  (try (spindel/cancel-task! task)
        (catch Throwable t
          (tel/log! {:level :debug :id ::cancel-refused :data {:error (ex-message t)}})))
-  (true? (v2/await-joined task timeout-ms false)))
+  (true? (spindel/await-joined task timeout-ms false)))
 
 (defn joined?
   "Whether `owner` and everything it ran are joined (a snapshot, for tests
-   and diagnostics). On a thread in `v2/without-inline-turns` it can answer
+   and diagnostics). On a thread in `spindel/without-inline-turns` it can answer
    false for a joined owner (its join registration is queued); lifecycle code
    uses `close!`'s bounded result instead."
   [{:keys [task]}]
-  (true? (v2/await-joined task 0 false)))
+  (true? (spindel/await-joined task 0 false)))
 
 (defn on-end!
   "Call `(f)` once when the room's scope has ended: world `w` is complete (no
@@ -135,5 +135,5 @@
    that withdraws it."
   [w owner f]
   (if owner
-    (v2/on-joined (:task owner) f)
-    (v2/on-complete w f)))
+    (spindel/on-joined (:task owner) f)
+    (spindel/on-complete w f)))

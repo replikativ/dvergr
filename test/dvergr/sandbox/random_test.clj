@@ -3,7 +3,7 @@
             [dvergr.sandbox :as sandbox]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.sandbox.interpreters :as interpreters]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [sci.core :as sci]))
 
 (defn- value [interpreter runtime code]
@@ -43,4 +43,4 @@
               interpreter (sandbox/sci-context-in runtime ref)]
           (sandbox/setup-agent-namespaces! interpreter runtime)
           (check-random interpreter runtime)))
-      (finally (v2/release-world! runtime)))))
+      (finally (spindel/release-world! runtime)))))

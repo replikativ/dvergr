@@ -7,7 +7,7 @@
             [dvergr.room.store.memory :as memory]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.runtime.host :as host]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (defn- run-room [id]
   (let [st (memory/make)]
@@ -401,10 +401,10 @@
   (let [[room st] (run-room :owned-cancel)
         run-id (:run/id (run/start! room :agent (d/message :alice :agent "work") nil))
         started (promise) exited (atom false)
-        h (binding [v2/*world* (:ctx room)]
-            (v2/task (host/blocking (deliver started true)
-                                    (try (Thread/sleep 60000)
-                                         (finally (Thread/sleep 100) (reset! exited true))))))]
+        h (binding [spindel/*world* (:ctx room)]
+            (spindel/task (host/blocking (deliver started true)
+                                         (try (Thread/sleep 60000)
+                                              (finally (Thread/sleep 100) (reset! exited true))))))]
     (try
       (is (true? (run/own! run-id h)))
       (is (identical? h (run/task run-id)))
@@ -420,18 +420,18 @@
 (deftest an-owned-run-ends-with-its-outcome-once-joined
   (let [[room st] (run-room :owned-outcome)
         run-id (:run/id (run/start! room :agent (d/message :alice :agent "work") nil))
-        owned (v2/deferred (:ctx room))
+        owned (spindel/deferred (:ctx room))
         go (promise)
         ;; own! comes before the work can end: the task waits for it
-        h (binding [v2/*world* (:ctx room)]
-            (v2/task (v2/await owned)
-                     (run/settle! run-id :failed {:reason :error :error (ex-info "boom" {})})
+        h (binding [spindel/*world* (:ctx room)]
+            (spindel/task (spindel/await owned)
+                          (run/settle! run-id :failed {:reason :error :error (ex-info "boom" {})})
                      ;; still running after it settled: the Run stays live
-                     (host/blocking (deref go 5000 nil))
-                     :done))]
+                          (host/blocking (deref go 5000 nil))
+                          :done))]
     (try
       (run/own! run-id h)
-      (v2/deliver! owned true)
+      (spindel/deliver! owned true)
       (is (false? (await-run-end run-id 200)) "the outcome alone does not end it")
       (deliver go true)
       (is (true? (await-run-end run-id 5000)))
@@ -442,12 +442,12 @@
 (deftest an-owned-run-stopped-without-an-outcome-reads-cancelled
   (let [[room st] (run-room :owned-abandoned)
         run-id (:run/id (run/start! room :agent (d/message :alice :agent "work") nil))
-        h (binding [v2/*world* (:ctx room)]
-            (v2/task (v2/await (v2/deferred (:ctx room)))))]
+        h (binding [spindel/*world* (:ctx room)]
+            (spindel/task (spindel/await (spindel/deferred (:ctx room)))))]
     (try
       (run/own! run-id h)
       ;; stopped by its owner, not through the Run
-      (v2/cancel-task! h)
+      (spindel/cancel-task! h)
       (is (true? (await-run-end run-id 5000)))
       (is (= [:cancelled :abandoned]
              ((juxt :run/status :run/reason) (store/-load-run st :owned-abandoned run-id))))
@@ -457,8 +457,8 @@
   (let [[room st] (run-room :owned-sticky)
         run-id (:run/id (run/start! room :agent (d/message :alice :agent "work") nil))
         _ (run/cancel-run! run-id)
-        h (binding [v2/*world* (:ctx room)]
-            (v2/task (v2/await (v2/deferred (:ctx room)))))]
+        h (binding [spindel/*world* (:ctx room)]
+            (spindel/task (spindel/await (spindel/deferred (:ctx room)))))]
     (try
       (run/own! run-id h)
       (is (true? (await-run-end run-id 5000)))

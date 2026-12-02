@@ -41,7 +41,7 @@
    uniform persistence with LLM agents."
   (:require [dvergr.discourse :as d]
             [dvergr.participant.context :as pctx]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [dvergr.runtime.host :as host]))
 
 (defn human-participant
@@ -53,7 +53,7 @@
                     only; return value is ignored. Errors do NOT propagate
                     — the participant catches Throwable so a bad handler
                     doesn't take the participant down. The callback runs
-                    off the room's world (`v2/blocking`), one message at a
+                    off the room's world (`spindel/blocking`), one message at a
                     time, in order.
 
    Optional keys:
@@ -78,7 +78,7 @@
     :ctx ctx
     :on-message
     (fn [_p msg]
-      (v2/task
+      (spindel/task
        (host/blocking
         (try (on-receive msg)
              (catch Throwable _ nil))

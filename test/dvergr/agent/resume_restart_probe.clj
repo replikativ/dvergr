@@ -31,7 +31,7 @@
             [geschichte.bytes :as bytes]
             [geschichte.query :as gquery]
             [geschichte.repo :as repo]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (def ^:private slug "resume-restart")
 
@@ -94,9 +94,9 @@
                                   (chat-context/add-message! c {:role :assistant :content "step 0"})
                                   :continue)
                                 (throw (ex-info "the process stops after its checkpoint" {}))))]
-                (let [h (binding [v2/*world* (:ctx room)]
+                (let [h (binding [spindel/*world* (:ctx room)]
                           (program/hire! room team :worker {:task "restart" :settlement :discard}))
-                      result (binding [v2/*world* (:ctx room)] (deref h 120000 ::timeout))
+                      result (binding [spindel/*world* (:ctx room)] (deref h 120000 ::timeout))
                       id (program/run-id h)
                       record (checkpoint/run-record (run/run room id))]
                   (assert (= :failed (:run/status result)) (pr-str result))
@@ -130,8 +130,8 @@
                                                                   @(gs/gy-connection (systems/system w repo)))))}))
                               (chat-context/add-message! c {:role :assistant :content "resumed"})
                               :complete)]
-                (let [h (binding [v2/*world* (:ctx room)] (program/resume! room room run))
-                      result (binding [v2/*world* (:ctx room)] (deref h 120000 ::timeout))
+                (let [h (binding [spindel/*world* (:ctx room)] (program/resume! room room run))
+                      result (binding [spindel/*world* (:ctx room)] (deref h 120000 ::timeout))
                       s (program/run-id h)]
                   (assert (= :completed (:run/status result)) (pr-str result))
                   (assert (= {:step 1 :kb 0} (select-keys (deref seen 1000 nil) [:step :kb])) (pr-str (deref seen 1000 nil)))

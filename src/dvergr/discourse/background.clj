@@ -28,8 +28,8 @@
   (:require [dvergr.discourse :as d]
             [dvergr.runtime.host :as host]
             [dvergr.runtime.room-scope :as room-scope]
-            [org.replikativ.spindel.v2.core :as v2]
-            [org.replikativ.spindel.v2.combinators :as vc]))
+            [org.replikativ.spindel.core :as spindel]
+            [org.replikativ.spindel.combinators :as comb]))
 
 ;; ===========================================================================
 ;; Notification envelopes
@@ -67,7 +67,7 @@
   "The status of a joined task, from its completion: its value, or
    :cancelled for a task that was stopped."
   [h cb]
-  (try (v2/value-async h (fn [v err?] (cb (if err? :cancelled v))))
+  (try (spindel/value-async h (fn [v err?] (cb (if err? :cancelled v))))
        (catch Throwable _ (cb :cancelled))))
 
 (defn spawn-task!
@@ -102,7 +102,7 @@
                           ;;   :notification/task)
       :status  (fn [])    ;; → :running | :complete | :failed | :cancelled
       :cancel! (fn [])    ;; cancel the task (and its ask)
-      :task    <v2 task handle>}
+      :task    <task handle>}
 
    The task is listed by `list-tasks` and can be cancelled by id
    (`cancel-task!`) without holding the handle. Cancelling it stops the ask
@@ -117,16 +117,16 @@
         ended (atom nil)
         h (d/spawn-in!
            room
-           #(v2/task
+           #(spindel/task
              (let [start-ts (System/currentTimeMillis)
                    ;; one deadline: the ask races the timeout inside this task
-                   reply (v2/await-any
+                   reply (spindel/await-any
                           [(d/ask room agent
                                   (-> task
                                       (update :metadata (fnil merge {})
                                               {:notification/task task-id
                                                :from from})))
-                           (vc/sleep timeout-ms ::timeout)])
+                           (comb/timer timeout-ms ::timeout)])
                    elapsed (- (System/currentTimeMillis) start-ts)
                    timed-out? (= reply ::timeout)]
                (d/post room
@@ -148,7 +148,7 @@
     {:task-id task-id
      :status  (:status entry)
      :task    h
-     :cancel! (fn [] (v2/cancel-task! h) nil)}))
+     :cancel! (fn [] (spindel/cancel-task! h) nil)}))
 
 (defn list-tasks
   "Live background tasks of `room`, as entries
@@ -162,7 +162,7 @@
    found."
   [room task-id]
   (when-let [entry (get-in @registry [(:id room) task-id])]
-    (v2/cancel-task! (:task entry))
+    (spindel/cancel-task! (:task entry))
     true))
 
 ;; ===========================================================================

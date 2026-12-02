@@ -13,7 +13,7 @@
             [geschichte.query :as query]
             [muschel.fs :as mfs]
             [muschel.fs.geschichte :as primary-fs]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [dvergr.substrate.systems :as systems]
             [yggdrasil.adapters.geschichte :as gy]
             [yggdrasil.protocols :as yp]
@@ -141,7 +141,7 @@
    Caller owns authorization/lifetime and discards the temporary world on error;
    this is fixture initialization, not Simmis document projection or a grant."
   [w files limits]
-  (when (v2/active-run) (refuse-seed! :engine-drain))
+  (when (spindel/in-run?) (refuse-seed! :engine-drain))
   (systems/require-world! w "seed-in-context!")
   (when-not (gs/workspace-selected? w) (refuse-seed! :workspace-not-selected))
   (let [entries (prepare-fixture-files files limits)

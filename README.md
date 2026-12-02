@@ -199,7 +199,7 @@ and [doc/running-benchmarks.md](doc/running-benchmarks.md).
 
 ;; Build a room and join a coder agent
 (def room (d/room :scratch))
-(binding [org.replikativ.spindel.engine.core/*execution-context* (:ctx room)]
+(d/with-room room
   (d/join room (d/coder {:id :coder})))
 
 ;; Send a user message; the agent replies asynchronously

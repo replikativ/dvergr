@@ -99,7 +99,7 @@
    {:db/ident :grant/permission :db/valueType :db.type/keyword :db/cardinality :db.cardinality/one} ; :owner | :read | :read-write
    {:db/ident :grant/created    :db/valueType :db.type/instant :db/cardinality :db.cardinality/one}
 
-   ;; --- Fork rows (spec F6a): one per `:ctx` fork, written through the v2
+   ;; --- Fork rows (spec F6a): one per `:ctx` fork, written through Spindel's
    ;; yggdrasil layer's journal, so boot cleanup after a crash reports an
    ;; interrupted settlement, deletes exactly the fork's branches and stores
    ;; and returns its wallet. Rooms and EDN values are stored as pr-str.

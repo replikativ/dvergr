@@ -24,7 +24,7 @@
             [dvergr.room.store.datahike :as datahike-store]
             [dvergr.room.registry :as rreg]
             [dvergr.runtime.ctx :as rctx]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [dvergr.agent.run :as agent-run]
             [dvergr.chat.schema :as chat-schema]
             [taoensso.telemere :as tel]
@@ -74,7 +74,7 @@
    only literal true admits. Ordinary legacy and ready/v1 semantics are retained.
    Caller excludes root teardown/hydration. No authored-file parse is required."
   [control room-id {:keys [repository-profiles]}]
-  (when (v2/active-run)
+  (when (spindel/in-run?)
     (throw (ex-info "Room readiness is read on a host thread" {:type ::requires-host})))
   (let [row (when (uuid? room-id)
               (dh/pull control '[:room/id :room/slug :room/archived-at
@@ -122,7 +122,7 @@
   ([room-id options]
    (when-not (and (map? options) (every? #{:repository-profiles} (keys options)))
      (throw (ex-info "Invalid host registration options" {:type ::invalid-registration-options})))
-   (when (v2/active-run)
+   (when (spindel/in-run?)
      (throw (ex-info "Prepared Room registration runs on a host thread" {:type ::requires-host})))
    (when-not (uuid? room-id) (throw (ex-info "Persistent Room UUID required" {:type ::invalid-room-id})))
    (locking prepared-registration-lock
@@ -205,7 +205,7 @@
    cannot be provisioned is never returned half made."
   [{:keys [title slug type telegram-chat-id agent-ids parent-id repo-source repo-branch]
     :or   {parent-id :default}}]
-  (when (v2/active-run)
+  (when (spindel/in-run?)
     (throw (ex-info "create-room! provisions on a host thread" {:type ::requires-host :slug slug})))
   (let [global-slug (or (:global-room-slug (config/config)) "boardroom")
         ;; Resolve parent-id:
@@ -341,7 +341,7 @@
   ([options]
    (when-not (and (map? options) (every? #{:repository-profiles} (keys options)))
      (throw (ex-info "Invalid host registration options" {:type ::invalid-registration-options})))
-   (when (v2/active-run)
+   (when (spindel/in-run?)
      (throw (ex-info "Room hydration runs on a host thread" {:type ::requires-host})))
    (do
      (let [rooms (sdb/all-rooms)]
@@ -553,7 +553,7 @@
   ([slug] (unarchive-room! slug {}))
   ([slug options]
    (try
-     (when (v2/active-run)
+     (when (spindel/in-run?)
        (throw (ex-info "Room hydration runs on a host thread" {:type ::requires-host})))
      (locking prepared-registration-lock
        (if-let [{:room/keys [id archived-at] :as row} (sdb/room-by-slug slug)]
@@ -561,7 +561,7 @@
                (when archived-at
                  (srooms/release-archived-room! id nil d/default-close-deadline-ms))
                (let [ctx (srooms/hydrate-room! row options)]
-                 (when (v2/complete? ctx)
+                 (when (spindel/complete? ctx)
                    (throw (ex-info "Room hydration still holds a closed world" {:type ::not-prepared :room/id id})))
                  (sdb/unarchive-room! id)
                  (try

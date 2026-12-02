@@ -34,7 +34,7 @@
             [geschichte.query :as gquery]
             [geschichte.workspace :as gworkspace]
             [hasch.core :as hasch]
-            [org.replikativ.spindel.v2.yggdrasil :as vygg]
+            [org.replikativ.spindel.yggdrasil :as ygg]
             [taoensso.telemere :as tel]
             [yggdrasil.adapters.git :as git-adapter]
             [yggdrasil.protocols :as yp]
@@ -213,7 +213,7 @@
    `{:bases {sid base}}`, plus `:inexact {sid reason}` when a system has no
    exact base now (that gap is then not checkpointed). A system the Run world
    branched (`systems/held`) is read from its handle; one it did not branch
-   keeps the base the layer recorded at the fork (`vygg/snapshot-ids`). A
+   keeps the base the layer recorded at the fork (`ygg/snapshot-ids`). A
    system registered in the Run world itself has no base (its parent does
    not hold it) and is left out. `durable` (sid → the durable Room's handle,
    or nil) checks a Datahike system's commit graph where the Run world holds
@@ -236,7 +236,7 @@
              (assoc-in acc [:inexact sid] :commit-graph-disabled)
              (assoc-in acc [:bases sid] (if (map? token) {:checkpoint token} {:snapshot (str token)}))))))
      {:bases {}}
-     (vygg/snapshot-ids w))))
+     (ygg/snapshot-ids w))))
 
 ;; ---------------------------------------------------------------------------
 ;; Pins (§4.3)

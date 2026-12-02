@@ -52,7 +52,7 @@ compose the same Run-producing or provider-free programs with `spindel.work`:
 
 ```clojure
 (require '[spindel.work :as work]
-         '[org.replikativ.spindel.v2.core :refer [task await]])
+         '[org.replikativ.spindel.core :refer [task await]])
 
 (def revisions
   (work/latest
@@ -103,7 +103,7 @@ Inside a room-bound agent sandbox:
 
 ```clojure
 (require '[dvergr.agent :as agent]
-         '[org.replikativ.spindel.v2.core :refer [task await]])
+         '[org.replikativ.spindel.core :refer [task await]])
 
 (let [team (-> (agent/roster {:id :investigation})
                (agent/make-agent
@@ -184,11 +184,11 @@ ordinary immutable program data:
 
 The entrypoint receives the task followed by the optional argument vector's
 elements. Inputs are passed as data, not interpolated into executable source.
-It returns portable data synchronously; a pending Spin, RunHandle, function,
-atom or record is not a result. Finite lazy sequences are realized inside the
-SCI context. Orchestration may await owned child result Spins from this native
-worker boundary, or compose `spin`/`await` and dereference the outer Spin here;
-it must never block inside a Spin body.
+It returns portable data synchronously; a pending task or computation,
+RunHandle, function, atom or record is not a result. Finite lazy sequences are
+realized inside the SCI context. Orchestration may await owned child results
+from this native worker boundary, or compose `task`/`await` and dereference the
+outer task here; it must never block inside a body.
 
 The interpreter uses the same fork-local working context, namespace extensions,
 effects, child ownership and resource ledger as the LLM interpreter. Direct
@@ -557,14 +557,14 @@ repetition count:
                    :candidates [(agent/lookup team :codex)
                                 (agent/lookup team :claude)]
                    :repetitions 5})]
-  (org.replikativ.spindel.v2.core/value
+  (org.replikativ.spindel.core/value
    (experiment/run room team experiment evaluator-map
                    {:parallelism 2 :max-attempts 100})))
 ```
 
 The host supplies the evaluator map. For asynchronous use, keep the task
 returned by `experiment/run`. Cancelling that task cancels its child cells.
-Use `org.replikativ.spindel.v2.core/on-joined` to observe physical completion
+Use `org.replikativ.spindel.core/on-joined` to observe physical completion
 before releasing resources that those cells use.
 
 Dataset and experiment construction is pure and available inside SCI. Execution
@@ -767,9 +767,9 @@ The evaluation path follows the same placement rule end to end:
 
 | State | Representation |
 |---|---|
-| workflow dependency, awaiting, cancellation | Spin nodes and continuations in the execution context |
-| changing beliefs, populations, queues, or search policy | Spindel signals/runtime atoms in the execution context |
-| Room, Run, message, ledger, and certified Attempt facts | the Datahike Yggdrasil system registered in that context |
+| workflow dependency, awaiting, cancellation | tasks, computations and their continuations in the Room's world |
+| changing beliefs, populations, queues, or search policy | Spindel signals and world state in that world |
+| Room, Run, message, ledger, and certified Attempt facts | the Datahike Yggdrasil system registered in that world |
 | files and other world substrates | their registered Yggdrasil systems |
 | Roster, AgentDef, EnvironmentDef, evidence, receipt | immutable values flowing through Spins |
 | provider stream, native worker, verifier function, live Run/Fork handle | process-local capability, never semantic or portable state |
@@ -842,10 +842,10 @@ durable or reviewable meaning still belongs in Room substrates and Run/effect
 records.
 
 A RunHandle is intentionally not durable state and should not be stored inside
-an AgentDef. Its awaitable result/cache belongs to the Spindel execution graph;
+an AgentDef. Its awaitable result belongs to the Room's Spindel world;
 provider streams and cancellation capabilities remain process-local. The
 completion value and admission fence are allocated in the Room's Spindel
-context, so those runtime values follow copy-on-write fork semantics. The live
+world, so those runtime values follow copy-on-write fork semantics. The live
 Run registry is likewise an explicitly process-local control plane, not
 workflow state: moving only one token into a forkable cell would not make native
 handles serializable or restorable. Durable meaning belongs to the Room's
@@ -853,7 +853,7 @@ messages, Run projection, artifacts, and later
 effect receipts. Rehydrate those facts and construct fresh live handles rather
 than serializing a native handle.
 
-A live handle is confined to the Spindel execution-context fork that created it.
+A live handle is confined to the Spindel world (fork) that created it.
 Using it from a child or sibling fork fails explicitly: observe the durable Run
 facts there, or start a branch-local Run. A future cross-context result bridge
 must copy values deliberately rather than sharing continuations across forks.

@@ -13,7 +13,7 @@
             [dvergr.runtime.bus-test :refer [new-bus]]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.runtime.host :as host]
-            [org.replikativ.spindel.v2.core :as v2])
+            [org.replikativ.spindel.core :as spindel])
   (:import [java.util.concurrent CountDownLatch]))
 
 (defn- post-at-once!
@@ -300,14 +300,14 @@
                   statuses))
         b (new-bus {:durable-append! (fn [m] (first (write [m]))) :durable-append-batch! write})
         body-id (random-uuid)
-        poster (binding [v2/*world* (:world b)]
-                 (v2/task (host/blocking (bus/post! b {:id body-id :to :x :content "body"}))))]
+        poster (binding [spindel/*world* (:world b)]
+                 (spindel/task (host/blocking (bus/post! b {:id body-id :to :x :content "body"}))))]
     (is (true? (deref entered 2000 ::timeout)) "the body's post is being committed")
     (let [others (mapv (fn [i] (future (try (bus/post! b {:id (random-uuid) :to :x :content i}) nil
                                             (catch Throwable t t))))
                        (range 4))]
-      (v2/cancel-task! poster)
-      (is (true? (v2/await-joined poster 2000 false)) "the cancelled poster stopped waiting")
+      (spindel/cancel-task! poster)
+      (is (true? (spindel/await-joined poster 2000 false)) "the cancelled poster stopped waiting")
       (deliver release true)
       (is (every? nil? (mapv #(deref % 5000 ::hung) others)) "the other posters succeed")
       (let [log-ids (mapv :id (bus/log b))]

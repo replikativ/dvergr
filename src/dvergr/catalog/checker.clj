@@ -6,7 +6,7 @@
    This function never returns a cancellation acknowledgement in place of exit."
   (:require [dvergr.sandbox :as sandbox]
             [hasch.core :as hasch]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [sci.core :as sci])
   (:import [java.math BigDecimal BigInteger]
            [java.util Date]
@@ -181,7 +181,7 @@
           {:present? true :value result})))))
 
 (defn- invoke! [source fname input options validate]
-  (when (v2/active-run)
+  (when (spindel/in-run?)
     (refuse! :engine-drain "Checker execution must run off the engine drain"))
   (let [p (options! options)
         run #(invoke-on-worker! source fname input p validate)]

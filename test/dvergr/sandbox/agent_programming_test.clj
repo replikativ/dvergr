@@ -21,7 +21,7 @@
             [dvergr.system.db :as sdb]
             [dvergr.system.rooms :as srooms]
             [dvergr.runtime.ctx :as rctx]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [sci.core :as sci]))
 
 (defn- wait-until [pred timeout-ms]
@@ -93,13 +93,12 @@
           (is (re-find #"parallel" guide))
           (is (re-find #"completion" guide))))
       (let [result
-            (binding [v2/*world* (:ctx room)]
+            (binding [spindel/*world* (:ctx room)]
               (sandbox/eval-code
                sci-ctx
                (str
                 "(require '[dvergr.agent :as agent] "
-                "         '[org.replikativ.spindel.spin.cps :refer [spin]] "
-                "         '[org.replikativ.spindel.effects.await :refer [await]]) "
+                "         '[org.replikativ.spindel.core :refer [task await]]) "
                 "(let [empty-team (agent/roster {:id :investigation}) "
                 "      team (-> empty-team "
                 "               (agent/make-agent "
@@ -110,7 +109,7 @@
                 "                 :program {:kind :echo}})) "
                 "      analyst (agent/hire! team :analyst {:task \"inspect\"}) "
                 "      reviewer (agent/hire! team :reviewer {:task {:claim 42}}) "
-                "      values @(spin [(-> (await (agent/result-spin analyst)) :run/value) "
+                "      values @(task [(-> (await (agent/result-spin analyst)) :run/value) "
                 "                     (-> (await (agent/result-spin reviewer)) :run/value)])] "
                 "  {:empty-count (count (agent/list empty-team)) "
                 "   :team-count (count (agent/list team)) "
@@ -141,13 +140,12 @@
         :parent-run parent-id})
       (data-ns/add-spindel-extras-ns! sci-ctx (:ctx room))
       (let [result
-            (binding [v2/*world* (:ctx room)]
+            (binding [spindel/*world* (:ctx room)]
               (sandbox/eval-code
                sci-ctx
                (str
                 "(require '[dvergr.agent :as agent] "
-                "         '[org.replikativ.spindel.spin.cps :refer [spin]] "
-                "         '[org.replikativ.spindel.effects.await :refer [await]] "
+                "         '[org.replikativ.spindel.core :refer [task await]] "
                 "         '[spindel.comb :as comb]) "
                 "(let [team (-> (agent/roster {:id :particle-eval}) "
                 "               (agent/make-agent {:id :mod-five "
@@ -163,7 +161,7 @@
                 "      a (agent/hire! team :mod-five {:task :candidates}) "
                 "      b (agent/hire! team :mod-seven {:task :candidates}) "
                 "      v (agent/hire! team :verifier {:task :constraints}) "
-                "      [ra rb rv] @(spin (await (comb/parallel "
+                "      [ra rb rv] @(task (await (comb/parallel "
                 "                                  (agent/result-spin a) "
                 "                                  (agent/result-spin b) "
                 "                                  (agent/result-spin v)))) "
@@ -202,20 +200,19 @@
                                       {:room-id (:id room)
                                        :room-incarnation (:incarnation room)})
       (let [result
-            (binding [v2/*world* (:ctx room)]
+            (binding [spindel/*world* (:ctx room)]
               (sandbox/eval-code
                sci-ctx
                (str
                 "(require '[spindel.work :as work] "
-                "         '[org.replikativ.spindel.spin.cps :refer [spin]] "
-                "         '[org.replikativ.spindel.effects.await :refer [await]]) "
+                "         '[org.replikativ.spindel.core :refer [task await]]) "
                 "(let [seen (atom []) "
                 "      c (work/serial "
                 "         (fn [value] "
                 "           (work/task "
                 "             (swap! seen conj value) "
                 "             value)))] "
-                "  @(spin "
+                "  @(task "
                 "     (work/submit! c :first :first) "
                 "     (work/submit! c :second :second) "
                 "     (work/close! c) "
@@ -235,7 +232,7 @@
 (deftest fork-discard-cancels-and-joins-room-owned-sci-work
   (let [parent  (d/make-room {:id :sci-work-parent :ctx (rctx/world)
                               :store (memory/make)})
-        fork    (binding [v2/*world* (:ctx parent)]
+        fork    (binding [spindel/*world* (:ctx parent)]
                   (d/fork-room parent {:isolation :ctx}))
         sci-ctx (sandbox/fork-for-session (:ctx fork))
         cleanup (promise)]
@@ -247,13 +244,13 @@
       ;; to the host
       (sci/intern sci-ctx (sci/create-ns 'user nil) 'cleaned! #(deliver cleanup true))
       (let [created
-            (binding [v2/*world* (:ctx fork)]
+            (binding [spindel/*world* (:ctx fork)]
               (sandbox/eval-code
                sci-ctx
                (str
                 "(require '[spindel.work :as work] "
                 "         '[sync :as sync] "
-                "         '[org.replikativ.spindel.effects.await :refer [await]]) "
+                "         '[org.replikativ.spindel.core :refer [await]]) "
                 "(let [started (sync/deferred) "
                 "      never (sync/deferred) "
                 "      c (work/serial "
@@ -267,11 +264,11 @@
                 "  {:started started :controller c})")))]
         (is (:success created) (pr-str (:error created)))
         (let [{:keys [started controller]} (:value created)]
-          (binding [v2/*world* (:ctx fork)]
-            (is (true? (v2/value started 5000 nil))))
+          (binding [spindel/*world* (:ctx fork)]
+            (is (true? (spindel/value started 5000 nil))))
           (d/discard fork)
           (is (true? (deref cleanup 0 false)) "task finally runs before the fork substrate is discarded")
-          (binding [v2/*world* (:ctx fork)]
+          (binding [spindel/*world* (:ctx fork)]
             (is (true? (:terminal? (sandbox-work/snapshot controller)))))))
       (finally
         (d/close-room! parent)))))
@@ -291,7 +288,7 @@
                   :ingress-capacity 4
                   :event-taps 1}})
       (let [result
-            (binding [v2/*world* (:ctx room)]
+            (binding [spindel/*world* (:ctx room)]
               (sandbox/eval-code
                sci-ctx
                (str
@@ -311,7 +308,7 @@
                 "  {:too-wide too-wide :taps taps "
                 "   :second-controller second-controller})")))]
         (is (:success result) (pr-str (:error result)))
-        ;; event taps are not ported to engine v2 (W3)
+        ;; event taps are not ported to Spindel (W3)
         (is (= {:too-wide :dvergr.sandbox.work/ceiling-exceeded
                 :taps :dvergr.sandbox.work/not-ported
                 :second-controller :dvergr.sandbox.work/ceiling-exceeded}
@@ -326,7 +323,7 @@
                     (:id room) (:incarnation room) (:ctx room) {:controllers 1}
                     :serial {} (fn [value] value))]
     (try
-      (binding [v2/*world* (:ctx room)]
+      (binding [spindel/*world* (:ctx room)]
         (room-registry/register! room))
       (is (thrown-with-msg?
            clojure.lang.ExceptionInfo #"controller limit"
@@ -335,16 +332,16 @@
           "an idempotent registry refresh does not forget live controllers")
       (is (thrown-with-msg?
            clojure.lang.ExceptionInfo #"another live incarnation"
-           (binding [v2/*world* (:ctx room)]
+           (binding [spindel/*world* (:ctx room)]
              (room-registry/register! (assoc room :incarnation (random-uuid))))))
       (is (identical? room
-                      (binding [v2/*world* (:ctx room)]
+                      (binding [spindel/*world* (:ctx room)]
                         (room-registry/lookup (:id room))))
           "a rejected replacement leaves the registered Room untouched")
       ;; (equal Room ids in independent root registries: the registry is
-      ;; one process registry on engine v2, so there are none)
+      ;; one process registry on Spindel, so there are none)
       (finally
-        (binding [v2/*world* (:ctx room)]
+        (binding [spindel/*world* (:ctx room)]
           (sandbox-work/close! controller))
         (d/close-room! room)))))
 
@@ -385,9 +382,9 @@
 (deftest sci-room-deletion-uses-lifecycle-aware-supervisor-path
   (let [parent (d/make-room {:id :sci-delete-parent :ctx (rctx/world)
                              :store (memory/make)})
-        child (binding [v2/*world* (:ctx parent)]
+        child (binding [spindel/*world* (:ctx parent)]
                 (d/fork-room parent {:isolation :ctx}))
-        shared-child (binding [v2/*world* (:ctx parent)]
+        shared-child (binding [spindel/*world* (:ctx parent)]
                        (d/fork-room parent {:isolation :none}))
         deleted (atom nil)]
     (try
@@ -469,13 +466,12 @@
       (agent-ns/add-programming-ns! sci-ctx (:id room) (:ctx room) nil)
       (data-ns/add-spindel-extras-ns! sci-ctx (:ctx room))
       (let [result
-            (binding [v2/*world* (:ctx room)]
+            (binding [spindel/*world* (:ctx room)]
               (sandbox/eval-code
                sci-ctx
                (str
                 "(require '[dvergr.agent :as agent] "
-                "         '[org.replikativ.spindel.spin.cps :refer [spin]] "
-                "         '[org.replikativ.spindel.effects.await :refer [await]] "
+                "         '[org.replikativ.spindel.core :refer [task await]] "
                 "         '[spindel.comb :as comb]) "
                 "(let [team (-> (agent/roster) "
                 "               (agent/make-agent {:id :fast :program {:kind :scripted :delay-ms 10 :reply :fast}}) "
@@ -506,7 +502,7 @@
                  :parent-run parent-id}
         sci-ctx (sandbox/fork-for-session (:ctx work-room))]
     (try
-      (binding [v2/*world* (:ctx room)]
+      (binding [spindel/*world* (:ctx room)]
         (run/start! room :orchestrator trigger nil
                     {:id parent-id :kind :workflow})
         (d/post! room trigger))
@@ -515,13 +511,12 @@
                                       {:room-id (:id work-room)
                                        :room-incarnation (:incarnation work-room)})
       (let [result
-            (binding [v2/*world* (:ctx work-room)]
+            (binding [spindel/*world* (:ctx work-room)]
               (sandbox/eval-code
                sci-ctx
                (str
                 "(require '[dvergr.agent :as agent] "
-                "         '[org.replikativ.spindel.spin.cps :refer [spin]] "
-                "         '[org.replikativ.spindel.effects.await :refer [await]] "
+                "         '[org.replikativ.spindel.core :refer [task await]] "
                 "         '[spindel.comb :as comb]) "
                 "(let [team (-> (agent/roster) "
                 "               (agent/make-agent {:id :fast :program {:kind :scripted :delay-ms 10 :reply :fast}}) "
@@ -552,7 +547,7 @@
           (is (= :cancelled (get-in by-actor [:slow :run/status])))
           (is (= :merged (get-in by-actor [:fast :run/settlement-status])))
           (is (= :discarded (get-in by-actor [:slow :run/settlement-status])))
-          (binding [v2/*world* (:ctx room)]
+          (binding [spindel/*world* (:ctx room)]
             (is (nil? (room-registry/lookup
                        (get-in by-actor [:fast :run/world]))))
             (is (nil? (room-registry/lookup
@@ -562,7 +557,7 @@
           nil
           (finally
             (try
-              (binding [v2/*world* (:ctx room)]
+              (binding [spindel/*world* (:ctx room)]
                 (when (some #(= parent-id (:run/id %))
                             (run/active-runs (:id room)))
                   (run/finish! parent-id :cancelled)))
@@ -593,7 +588,7 @@
         (is (false? (:success effect)))
         (is (re-find #"room-scoped" (get-in effect [:error :message]))))
       (finally
-        (v2/release-world! ctx)))))
+        (spindel/release-world! ctx)))))
 
 (deftest delegation-ceiling-allows-pure-children-but-rejects-paid-children
   (let [room    (d/make-room {:id :sci-agent-delegation-ceiling :ctx (rctx/world)
@@ -605,20 +600,19 @@
        {:program-kinds #{:echo :scripted}})
       (let [prefix (str
                     "(require '[dvergr.agent :as agent] "
-                    "         '[org.replikativ.spindel.spin.cps :refer [spin]] "
-                    "         '[org.replikativ.spindel.effects.await :refer [await]]) "
+                    "         '[org.replikativ.spindel.core :refer [task await]]) "
                     "(def team (-> (agent/roster) "
                     "              (agent/make-agent {:id :pure :program {:kind :echo}}) "
                     "              (agent/make-agent {:id :paid :program {:kind :llm} "
                     "                                 :model-policy {:provider :test :model \"stub\"}}))) ")
-            pure (binding [v2/*world* (:ctx room)]
+            pure (binding [spindel/*world* (:ctx room)]
                    (sandbox/eval-code
                     sci-ctx
                     (str prefix
                          ;; hire! starts work: at the top level (Q-6c-6)
                          "(let [h (agent/hire! team :pure {:task :ok})] "
                          "  (-> @(agent/result h) :run/value))")))
-            paid (binding [v2/*world* (:ctx room)]
+            paid (binding [spindel/*world* (:ctx room)]
                    (sandbox/eval-code
                     sci-ctx
                     (str prefix
@@ -642,17 +636,16 @@
        {:program-kinds #{:echo :scripted}
         :parent-run parent-id})
       (let [result
-            (binding [v2/*world* (:ctx room)]
+            (binding [spindel/*world* (:ctx room)]
               (sandbox/eval-code
                sci-ctx
                (str
                 "(require '[dvergr.agent :as agent] "
-                "         '[org.replikativ.spindel.spin.cps :refer [spin]] "
-                "         '[org.replikativ.spindel.effects.await :refer [await]]) "
+                "         '[org.replikativ.spindel.core :refer [task await]]) "
                 "(let [team (agent/make-agent (agent/roster) "
                 "                             {:id :child :program {:kind :echo}}) "
                 "      child (agent/hire! team :child {:task :work})] "
-                "  @(spin (await (agent/result-spin child))) "
+                "  @(task (await (agent/result-spin child))) "
                 "  (:run/parent (agent/observe child)))")))]
         (is (:success result) (pr-str (:error result)))
         (is (= parent-id (:value result)))
@@ -676,17 +669,16 @@
        {:program-kinds #{:echo :scripted}
         :parent-run parent-id})
       (let [result
-            (binding [v2/*world* (:ctx room)]
+            (binding [spindel/*world* (:ctx room)]
               (sandbox/eval-code
                sci-ctx
                (str
                 "(require '[dvergr.agent :as agent] "
-                "         '[org.replikativ.spindel.spin.cps :refer [spin]] "
-                "         '[org.replikativ.spindel.effects.await :refer [await]]) "
+                "         '[org.replikativ.spindel.core :refer [task await]]) "
                 "(let [team (agent/make-agent (agent/roster) "
                 "                             {:id :analyst :program {:kind :echo}}) "
                 "      child (agent/hire! team :analyst {:task :renewal-risk})] "
-                "  @(spin (await (agent/result-spin child))) "
+                "  @(task (await (agent/result-spin child))) "
                 "  (let [view (agent/inspect)] "
                 "    {:scope (:observation/scope-run-id view) "
                 "     :receipt (:observation/receipt-id view) "
@@ -719,7 +711,7 @@
     (try
       (agent-ns/add-programming-ns!
        sci-ctx (:id room) (:ctx room) {:program-kinds #{:echo}})
-      (let [result (binding [v2/*world* (:ctx room)]
+      (let [result (binding [spindel/*world* (:ctx room)]
                      (sandbox/eval-code
                       sci-ctx
                       "(require '[dvergr.agent :as agent]) (agent/inspect)"))]
@@ -740,7 +732,7 @@
        {:program-kinds #{:echo :scripted}
         :parent-run parent-id})
       (let [result
-            (binding [v2/*world* (:ctx room)]
+            (binding [spindel/*world* (:ctx room)]
               (sandbox/eval-code
                sci-ctx
                (str
@@ -775,7 +767,7 @@
          sci-ctx (:id room) (:ctx room)
          {:program-kinds #{:echo}
           :parent-run parent-id})
-        (let [result (binding [v2/*world* (:ctx room)]
+        (let [result (binding [spindel/*world* (:ctx room)]
                        (sandbox/eval-code
                         sci-ctx
                         "(require '[dvergr.agent :as agent]) (agent/balance)"))]
@@ -793,7 +785,7 @@
        sci-ctx nil nil (:id room) (:ctx room)
        {:program-kinds #{:echo :scripted}})
       (let [result
-            (binding [v2/*world* (:ctx room)]
+            (binding [spindel/*world* (:ctx room)]
               (sandbox/eval-code
                sci-ctx
                "(require '[dvergr.room :as room]) (room/hire :sci-legacy-hire-ceiling {:goal :forbidden})"))]
@@ -817,13 +809,12 @@
           (is (re-find #"provider effects.*delegation ceiling"
                        (get-in result [:error :message])))))
       (finally
-        (v2/release-world! ctx)))))
+        (spindel/release-world! ctx)))))
 
 (def ^:private nested-experiment-code
   (str
    "(require '[dvergr.agent :as agent] "
-   "         '[org.replikativ.spindel.spin.cps :refer [spin]] "
-   "         '[org.replikativ.spindel.effects.await :refer [await]]) "
+   "         '[org.replikativ.spindel.core :refer [task await]]) "
    "(defn nested-experiment [kind verifier] "
    "  (let [team (agent/make-agent (agent/roster) {:id :cell :program {:kind kind}}) "
    "        env (agent/environment {:id :nested/echo :task :work "
@@ -846,12 +837,12 @@
         sci-ctx   (sandbox/fork-for-session (:ctx room))
         parent-id (:run/id (run/start! room :outer (random-uuid) nil))]
     (try
-      (binding [v2/*world* (:ctx room)] (room-registry/register! room))
+      (binding [spindel/*world* (:ctx room)] (room-registry/register! room))
       (agent-ns/add-programming-ns!
        sci-ctx (:id room) (:ctx room)
        {:program-kinds #{:echo :scripted}
         :parent-run parent-id})
-      (binding [v2/*world* (:ctx room)]
+      (binding [spindel/*world* (:ctx room)]
         (is (:success (sandbox/eval-code sci-ctx nested-experiment-code)))
         (let [result (sandbox/eval-code
                       sci-ctx
@@ -892,7 +883,7 @@
     (try
       (agent-ns/add-programming-ns! sci-ctx (:id room) (:ctx room) nil)
       (let [result
-            (binding [v2/*world* (:ctx room)]
+            (binding [spindel/*world* (:ctx room)]
               (sandbox/eval-code
                sci-ctx
                (str "(require '[dvergr.agent :as agent]) "
@@ -906,7 +897,7 @@
         (is (wait-until #(= :judge (:run/role (run/run room (get-in result [:value :run])))) 5000)
             "the role reaches the durable Run"))
       (testing "a role must be a keyword"
-        (is (not (:success (binding [v2/*world* (:ctx room)]
+        (is (not (:success (binding [spindel/*world* (:ctx room)]
                              (sandbox/eval-code
                               sci-ctx
                               (str "(require '[dvergr.agent :as agent]) "

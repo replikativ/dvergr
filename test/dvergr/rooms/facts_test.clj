@@ -12,7 +12,7 @@
             [dvergr.room.store.memory :as memory]
             [dvergr.rooms.facts :as facts]
             [dvergr.runtime.ctx :as rctx]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (defn- wait-until [pred ms]
   (let [deadline (+ (System/currentTimeMillis) ms)]
@@ -28,7 +28,7 @@
          (d/close-room! ~sym)))))
 
 (defn- version [room]
-  (:version (v2/value (facts/facts-signal room) 1000 nil)))
+  (:version (spindel/value (facts/facts-signal room) 1000 nil)))
 
 (deftest every-durable-change-bumps-the-feed
   (with-room [room :facts-bump]
@@ -45,7 +45,7 @@
           count-runs #(count (run/runs %))
           v (facts/view room count-runs)]
       ;; a frontend reads the view with a host observer
-      (v2/observe! v (fn [x err?] (when-not err? (swap! seen conj x))))
+      (spindel/observe! v (fn [x err?] (when-not err? (swap! seen conj x))))
       (is (wait-until #(= [0] @seen) 2000) (pr-str @seen))
       (run/finish! (:run/id (run/start! room :worker (random-uuid) nil)) :completed)
       (is (wait-until #(= 1 (last @seen)) 2000)

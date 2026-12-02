@@ -1,12 +1,12 @@
 (ns dvergr.runtime.bus
-  "A room's message log as one spindel v2 stream, with routing views.
+  "A room's message log as one Spindel stream, with routing views.
 
    `post!` makes a message durable when the bus carries a durability hook
    (rooms with a store: durability BEFORE visibility, group commit), then
    appends it to the bus's stream. Log order = append order = post order.
 
-   Readers hold positions. A position is a value: `(v2/await p)` in a body,
-   or `(v2/value p)` on the host, returns `[msg next-position]` (nil at the
+   Readers hold positions. A position is a value: `(spindel/await p)` in a body,
+   or `(spindel/value p)` on the host, returns `[msg next-position]` (nil at the
    end). Reading consumes nothing, so every reader sees every message it
    reaches, once, in log order; there is no pump, no fan-out topology and no
    redelivery.
@@ -29,10 +29,10 @@
    history.
 
    A body must never call `post!` (it blocks on the store and the commit
-   lock): use `dvergr.discourse/post`, which runs it through `v2/blocking`."
-  (:require [org.replikativ.spindel.v2.core :as v2]
+   lock): use `dvergr.discourse/post`, which runs it through `spindel/blocking`."
+  (:require [org.replikativ.spindel.core :as spindel]
             [dvergr.runtime.host :as host]
-            [org.replikativ.spindel.v2.seq :as vseq]
+            [org.replikativ.spindel.seq :as spindel-seq]
             [taoensso.telemere :as tel]))
 
 ;; ============================================================================
@@ -87,9 +87,9 @@
 ;; ============================================================================
 
 (defrecord Bus
-           [;; the owning v2 world
+           [;; the owning world
             world
-            ;; the log: a v2 stream in `world`
+            ;; the log: a stream in `world`
             stream
             ;; a position at the stream's start: `log` reads the history from it
             root
@@ -131,13 +131,13 @@
   "Call `f` with the bus's world bound for host-created positions (a body
    creates them in its own run)."
   [bus f]
-  (binding [v2/*world* (:world bus)] (f)))
+  (binding [spindel/*world* (:world bus)] (f)))
 
 (defn tail-position
   "A position at the bus's tail: a reader there sees every message appended
    after it."
   [bus]
-  (v2/position (:stream bus)))
+  (spindel/position (:stream bus)))
 
 (declare post!)
 
@@ -155,7 +155,7 @@
   (try
     (post! target (merge tag msg))
     ;; Include the target's queued stream append in the handoff.
-    (v2/host-call! (:world target) (constantly nil))
+    (spindel/host-call! (:world target) (constantly nil))
     (swap! relay #(-> % (assoc :pos next :state :idle) (update :forwarded inc)))
     true
     (catch InterruptedException e (throw e))
@@ -174,9 +174,9 @@
       (let [{start :pos target :target tag :tag} previous
             task (try
                    (spawn
-                    #(v2/task
+                    #(spindel/task
                       (loop [position start]
-                        (when-let [[msg next] (v2/await position)]
+                        (when-let [[msg next] (spindel/await position)]
                           (if (history? msg)
                             (do (swap! relay assoc :pos next) (recur next))
                             (do
@@ -186,19 +186,19 @@
                    (catch Throwable t
                      (swap! relay assoc :state :stopped)
                      (throw t)))]
-        (v2/on-joined task
-                      #(swap! relay (fn [state]
-                                      (if (and (identical? generation (:generation state))
-                                               (not= :failed (:state state)))
-                                        (assoc state :state :stopped)
-                                        state))))))))
+        (spindel/on-joined task
+                           #(swap! relay (fn [state]
+                                           (if (and (identical? generation (:generation state))
+                                                    (not= :failed (:state state)))
+                                             (assoc state :state :stopped)
+                                             state))))))))
 
 (defn restart-relay!
   "Resume a failed or stopped room relay from its last acknowledged
    position. `spawn` creates the task in the owning room scope, as for
    `create-bus`. An already running relay is left in place. Host only."
   [bus spawn]
-  (when (and (:relay bus) (not (v2/complete? (:world bus))))
+  (when (and (:relay bus) (not (spindel/complete? (:world bus))))
     (start-relay! bus spawn))
   nil)
 
@@ -224,7 +224,7 @@
    `:fault` until restarted. Subscriber positions
    are independent of this health. A completed world reports `:closed`."
   [bus]
-  (let [closed? (v2/complete? (:world bus))
+  (let [closed? (spindel/complete? (:world bus))
         {:keys [state forwarded fault]} (some-> (:relay bus) deref)
         pending @(:pending bus)
         committing @(:committing bus)]
@@ -261,8 +261,8 @@
                         default: the root scope of `:ctx`"
   [{:keys [ctx durable-append! durable-append-batch! history relay-to relay-tag spawn]}]
   (assert ctx ":ctx (the owning world) is required")
-  (let [s (v2/stream ctx)
-        root (v2/position s)
+  (let [s (spindel/stream ctx)
+        root (spindel/position s)
         history (vec history)
         b (->Bus ctx s root history durable-append! durable-append-batch!
                  (atom []) (java.util.concurrent.locks.ReentrantLock.) (atom [])
@@ -347,10 +347,10 @@
    is sent (`send-world!`)."
   [bus msg]
   (let [w (:world bus) s (:stream bus)
-        current (v2/cw)]
+        current (spindel/processing-world)]
     (if (and current (not (identical? current w)))
-      (v2/send-world! w #(v2/append! s msg))
-      (v2/append! s msg))
+      (spindel/send-world! w #(spindel/append! s msg))
+      (spindel/append! s msg))
     nil))
 
 (defn- commit-pending!
@@ -556,7 +556,7 @@
    `(pred msg)` is truthy. Created in the running body, else in the bus's
    world."
   [bus position pred]
-  (in-bus-world bus #(vseq/afilter (fn [m] (and (map? m) (not (history? m)) (pred m))) position)))
+  (in-bus-world bus #(spindel-seq/afilter (fn [m] (and (map? m) (not (history? m)) (pred m))) position)))
 
 (defn- newest-view
   "A view of the raw stream `position`: each read waits for a message
@@ -569,18 +569,18 @@
         out (fn [acc] (if one? (peek acc) acc))]
     (in-bus-world
      bus
-     #(v2/aseq [p position]
-               (when p
-                 (loop [p p]
-                   (when-let [[v nx] (v2/await p)]
-                     (if (pred v)
-                       (loop [acc [v] nx nx]
-                         (if (v2/ready? nx)
-                           (if-let [[v' nx'] (v2/await nx)]
-                             (recur (if (pred v') (keep-n (conj acc v')) acc) nx')
-                             [(out acc) nil])
-                           [(out acc) nx]))
-                       (recur nx)))))))))
+     #(spindel/aseq [p position]
+                    (when p
+                      (loop [p p]
+                        (when-let [[v nx] (spindel/await p)]
+                          (if (pred v)
+                            (loop [acc [v] nx nx]
+                              (if (spindel/ready? nx)
+                                (if-let [[v' nx'] (spindel/await nx)]
+                                  (recur (if (pred v') (keep-n (conj acc v')) acc) nx')
+                                  [(out acc) nil])
+                                [(out acc) nx]))
+                            (recur nx)))))))))
 
 (defn subscribe!
   "Subscribe to `topic` from the tail. Returns a `Subscription` whose
@@ -628,7 +628,7 @@
     (locking cache
       (let [{:keys [pos entries]} @cache]
         (loop [p pos acc (transient entries)]
-          (let [r (try (when (v2/ready? p) (v2/value p))
+          (let [r (try (when (spindel/ready? p) (spindel/value p))
                        (catch clojure.lang.ExceptionInfo e
                          (if (:spindel/released (ex-data e)) nil (throw e))))]
             (if r

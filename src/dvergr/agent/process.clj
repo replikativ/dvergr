@@ -17,8 +17,8 @@
 
    Effects are applied by `run-effect!`, a multimethod against
    chat-ctx — unknown ops are logged and skipped, never crash."
-  (:require [dvergr.runtime.host :as host]
-            [org.replikativ.spindel.v2.core :as v2]
+  (:require [dvergr.runtime.host-scope :as host-scope]
+            [org.replikativ.spindel.core :as spindel]
             [dvergr.chat.context :as chat-ctx]
             [dvergr.chat.accounting :as acct]
             [taoensso.telemere :as tel])
@@ -44,7 +44,7 @@
                              [a false]
                              (let [a (atom {})] (.put registries w a) [a true])))]
           ;; outside the lock: at once when the world is already complete
-          (when fresh? (v2/on-complete w #(.remove registries w)))
+          (when fresh? (spindel/on-complete w #(.remove registries w)))
           a))))
 
 (defn- registry
@@ -74,7 +74,7 @@
   (let [delta (long (* (or dollars 0) acct/MICRODOLLARS-PER-DOLLAR))]
     (let [w (chat-ctx/selected-execution-context chat-ctx)
           h (:budget-signal chat-ctx)]
-      (swap! (if (identical? w (:spindel-ctx chat-ctx)) h (v2/in-world w h)) update :total + delta))
+      (swap! (if (identical? w (:spindel-ctx chat-ctx)) h (spindel/in-world w h)) update :total + delta))
     {:op :extend-budget :delta-microdollars delta}))
 
 (defmethod run-effect! :inject-message
@@ -296,8 +296,8 @@
           :chat-ctx        process-chat-ctx
           :description     description
           :grace-ms        grace-ms
-          :status-signal   (v2/signal world :running)
-          :progress-signal (v2/signal world {})
+          :status-signal   (spindel/signal world :running)
+          :progress-signal (spindel/signal world {})
           :directive-ref     (AtomicReference. nil)
           :directive-latch   (CountDownLatch. 1)
           :started-at        (System/currentTimeMillis)
@@ -379,7 +379,7 @@
    at safe points. With `timeout-ms`, a read the world does not answer in
    time counts as not aborted."
   ([process] (= :aborted @(:status-signal process)))
-  ([process timeout-ms] (= :aborted (v2/value (:status-signal process) timeout-ms ::unknown))))
+  ([process timeout-ms] (= :aborted (spindel/value (:status-signal process) timeout-ms ::unknown))))
 
 (defn ->process
   "Wrap a spin body as a Process registered on chat-ctx. Starts the
@@ -408,18 +408,18 @@
           :chat-ctx        process-chat-ctx
           :description     description
           :grace-ms        grace-ms
-          :status-signal   (v2/signal world :running)
-          :progress-signal (v2/signal world {})
+          :status-signal   (spindel/signal world :running)
+          :progress-signal (spindel/signal world {})
           :directive-ref     (AtomicReference. nil)
           :directive-latch   (CountDownLatch. 1)
           :started-at        (System/currentTimeMillis)
           :terminated-at-ref (AtomicReference. nil)})]
     (swap-registry! process-chat-ctx assoc pid process)
     ;; host executor, until the process is a task of its owner (step 6)
-    (host/submit!
+    (host-scope/submit!
      (fn []
        (binding [*current-process* process
-                 v2/*world* world]
+                 spindel/*world* world]
          (try
            (let [result (body-fn)]
              (reset! (:status-signal process) :completed)

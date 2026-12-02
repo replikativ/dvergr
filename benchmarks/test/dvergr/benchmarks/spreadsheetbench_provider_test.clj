@@ -15,7 +15,7 @@
             [rechentafel.eval]
             [rechentafel.rc]
             [rechentafel.unparse]
-            [org.replikativ.spindel.v2.core :as v2])
+            [org.replikativ.spindel.core :as spindel])
   (:import (org.apache.poi.ss.util CellReference)))
 
 (deftest the-grading-rules-are-upstreams
@@ -62,10 +62,10 @@
   (let [caps (provider/capabilities [task] {:agent-generate (scripted steps)})
         env (provider/environment-def task caps {:timeout-ms 300000})
         team (provider/candidate-roster [{:id :scripted :model "claude-code-sonnet"}])]
-    (binding [v2/*world* (:ctx room)]
+    (binding [spindel/*world* (:ctx room)]
       (:attempt-receipt
-       (v2/value (evaluation/evaluate room team :scripted env (:evaluator caps) {:protocol (:protocol caps)})
-                 310000 ::timeout)))))
+       (spindel/value (evaluation/evaluate room team :scripted env (:evaluator caps) {:protocol (:protocol caps)})
+                      310000 ::timeout)))))
 
 (deftest a-range-write-fills-it
   (let [wb (:wb (provider/apply-writes (rechentafel.eval/empty-workbook ["S"])

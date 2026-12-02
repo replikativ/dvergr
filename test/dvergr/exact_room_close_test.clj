@@ -21,9 +21,9 @@
             [dvergr.substrate.geschichte :as geschichte]
             [dvergr.test-support :as test-support]
             [geschichte.repo :as repo]
-            [org.replikativ.spindel.v2.core :as v2]
-            [org.replikativ.spindel.v2.combinators :as vc]
-            [org.replikativ.spindel.v2.yggdrasil :as vygg])
+            [org.replikativ.spindel.core :as spindel]
+            [org.replikativ.spindel.combinators :as comb]
+            [org.replikativ.spindel.yggdrasil :as ygg])
   (:import [java.util.concurrent CountDownLatch]))
 
 (defn- failure [f] (try (f) nil (catch Throwable error error)))
@@ -80,11 +80,11 @@
        (discourse/join room (discourse/participant
                              {:id :worker
                               :on-message (fn [_ _]
-                                            (vc/blocking #(blocker handler-started handler-interrupted)))}))
+                                            (comb/blocking #(blocker handler-started handler-interrupted)))}))
        ;; a listener whose callback is running
        (discourse/on-each-message room (fn [_] (blocker listener-started listener-interrupted)))
        ;; a task the room runs on its own
-       (let [task (discourse/spawn-in! room #(v2/task (deliver host-task-started true) (v2/sleep 600000)))]
+       (let [task (discourse/spawn-in! room #(spindel/task (deliver host-task-started true) (spindel/sleep 600000)))]
          (discourse/post! room (discourse/message :human :worker "work" nil))
          (is (true? (deref handler-started 3000 ::timeout)))
          (is (true? (deref listener-started 3000 ::timeout)))
@@ -95,13 +95,13 @@
          (testing "everything it ran was cancelled and has physically exited"
            (is (true? (deref handler-interrupted 0 ::not-interrupted)))
            (is (true? (deref listener-interrupted 0 ::not-interrupted)))
-           (is (true? (v2/await-joined task 0 false)))
-           (is (v2/complete? (:ctx room)) "the room's world is complete")))
+           (is (true? (spindel/await-joined task 0 false)))
+           (is (spindel/complete? (:ctx room)) "the room's world is complete")))
        (testing "nothing outlives a closed room"
          (is (nil? (registry/lookup (:id room))))
          (is (discourse/room-closed? room))
          (is (some? (failure #(discourse/post! room (discourse/message :human nil "late" nil)))))
-         (is (some? (failure #(discourse/spawn-in! room (fn [] (v2/task nil)))))
+         (is (some? (failure #(discourse/spawn-in! room (fn [] (spindel/task nil)))))
              "the released world admits no new work"))))))
 
 (deftest a-stuck-close-reports-what-is-open-and-keeps-the-room-reachable
@@ -121,12 +121,12 @@
        (testing "the room stays registered, fenced and reachable"
          (is (identical? room (registry/lookup (:id room))))
          (is (= :stuck (get-in @(:meta room) [:dvergr/fork-transfer-state :state])))
-         (is (not (v2/complete? (:ctx room))))
+         (is (not (spindel/complete? (:ctx room))))
          (is (some? (failure #(discourse/post! room (discourse/message :human nil "late" nil))))))
        (testing "a later close joins it"
          (.countDown gate)
          (is (nil? (discourse/close-room! room {:deadline-ms 5000})))
-         (is (v2/complete? (:ctx room)))
+         (is (spindel/complete? (:ctx room)))
          (is (nil? (registry/lookup (:id room))))
          (is (discourse/room-closed? room)))))))
 
@@ -158,7 +158,7 @@
        (is (nil? (registry/lookup (:id fork))))
        (is (discourse/room-closed? fork))
        (is (room-scope/joined? (:scope fork)))
-       (is (v2/complete? (:ctx parent)))))))
+       (is (spindel/complete? (:ctx parent)))))))
 
 (deftest closing-a-none-fork-leaves-its-parent-running
   (fixture
@@ -170,7 +170,7 @@
        (discourse/post! fork (discourse/message :human :echo "x" nil))
        (is (nil? (discourse/close-room! fork)))
        (is (room-scope/joined? (:scope fork)) "the fork's owner and its work are joined")
-       (is (not (v2/complete? (:ctx parent))))
+       (is (not (spindel/complete? (:ctx parent))))
        (discourse/post! parent (discourse/message :human :echo "x" nil))
        (let [deadline (+ (System/currentTimeMillis) 3000)]
          (while (and (zero? (replies parent)) (< (System/currentTimeMillis) deadline))
@@ -198,7 +198,7 @@
                                                     (deliver entered true)
                                                     (try (await-uninterruptibly! gate interrupted)
                                                          (finally (deliver exited true))))})]
-                        (v2/task (discourse/carry-obligation {:content "r"} token))))})]
+                        (spindel/task (discourse/carry-obligation {:content "r"} token))))})]
        (discourse/join fork prober)
        (discourse/post! fork (discourse/message :human :prober "x" nil))
        (is (true? (deref entered 3000 ::timeout)))
@@ -214,7 +214,7 @@
          (is (nil? (discourse/close-room! fork {:deadline-ms 5000})))
          (is (realized? exited) "the host work exited before the close returned")
          (is (room-scope/joined? (:scope fork))))
-       (is (not (v2/complete? (:ctx parent))) "the parent runs on")))))
+       (is (not (spindel/complete? (:ctx parent))) "the parent runs on")))))
 
 (deftest replies-are-admitted-while-tearing-down-and-refused-once-stuck
   ;; M10, Q11: a reply to a message admitted before the fence is admitted
@@ -222,14 +222,14 @@
   (fixture
    (fn [make!]
      (let [parent (make! (keyword (str "replies-" (random-uuid))))
-           gate (v2/deferred (:ctx parent))
+           gate (spindel/deferred (:ctx parent))
            entered (promise)
            bot (discourse/join parent (discourse/participant
                                        {:id :bot
                                         :on-message (fn [_ _]
-                                                      (v2/task (deliver entered true)
-                                                               (v2/await gate)
-                                                               {:content "late reply"}))}))
+                                                      (spindel/task (deliver entered true)
+                                                                    (spindel/await gate)
+                                                                    {:content "late reply"}))}))
            ;; a fork in the parent's world whose close is held by host work
            ;; that ignores interruption: the parent's close stays fenced
            ;; (tearing down) while it closes the fork
@@ -247,8 +247,8 @@
        (let [pos (bus/tail-position (:bus parent))
              closing (future (discourse/close-room! parent {:deadline-ms 1500}))]
          (is (true? (deref tearing-down 3000 ::timeout)))
-         (v2/deliver! gate true)
-         (let [[reply] (v2/value pos 3000 nil)]
+         (spindel/deliver! gate true)
+         (let [[reply] (spindel/value pos 3000 nil)]
            (is (= "late reply" (:content reply)) "the reply is admitted while the room tears down"))
          (is (= :stuck (:status (deref closing 5000 ::timeout)))))
        (remove-watch (:meta parent) ::tearing-down)
@@ -272,9 +272,9 @@
        (is (= (:id root) (:thread-root-id c)) "the child takes its parent's root from the same batch")
        (is (= [(:id root) (:id root)] (mapv :thread-root-id (filter #(#{(:id root) (:id child)} (:id %)) (discourse/log room)))))
        (is (= ::discourse/post-in-body
-              (:type (ex-data (failure #(v2/value (binding [v2/*world* (:ctx room)]
-                                                    (v2/task (discourse/post-batch! room [(discourse/message :human :x "b" nil)])))
-                                                  3000 nil))))))
+              (:type (ex-data (failure #(spindel/value (binding [spindel/*world* (:ctx room)]
+                                                         (spindel/task (discourse/post-batch! room [(discourse/message :human :x "b" nil)])))
+                                                       3000 nil))))))
        (is (nil? (discourse/close-room! room)))
        (is (some? (failure #(discourse/post-batch! room [(discourse/message :human :x "late" nil)]))))))))
 
@@ -295,7 +295,7 @@
          (is (= :stuck status))
          (is (= [:host-operation] (mapv :kind (get-in open [:forks (:id fork) :host-operations])))
              "the stuck fork is reported in the parent's :open")
-         (is (v2/complete? (:ctx parent)) "the parent's own world joined"))
+         (is (spindel/complete? (:ctx parent)) "the parent's own world joined"))
        (is (identical? parent (registry/lookup (:id parent))))
        (is (identical? fork (registry/lookup (:id fork))) "the fork stays registered, not orphaned")
        (.countDown gate)
@@ -311,10 +311,10 @@
   (fixture
    (fn [make!]
      (let [room (make! (keyword (str "host-only-" (random-uuid))))
-           in-body (fn [f] (:type (ex-data (failure #(v2/value (binding [v2/*world* (:ctx room)]
-                                                                 (v2/task (f)))
-                                                               3000 nil)))))]
-       (is (= ::host/requires-host (in-body #(room-scope/spawn! (:ctx room) nil (fn [] (v2/task nil))))))
+           in-body (fn [f] (:type (ex-data (failure #(spindel/value (binding [spindel/*world* (:ctx room)]
+                                                                      (spindel/task (f)))
+                                                                    3000 nil)))))]
+       (is (= ::host/requires-host (in-body #(room-scope/spawn! (:ctx room) nil (fn [] (spindel/task nil))))))
        (is (= ::host/requires-host (in-body #(discourse/join room (discourse/echo :bot)))))
        (is (= ::host/requires-host (in-body #(discourse/on-each-message room identity))))
        (is (= ::host/requires-host (in-body #(bus/post! (:bus room) {:to nil :content "x"}))))
@@ -344,8 +344,8 @@
                    :scheduler (:incarnation replacement)}]
          (is (not (identical? signal (msgs/messages-signal replacement))))
          (is (= mine (current)))
-         (v2/release-world! (:ctx room))
-         (is (true? (v2/await-complete (:ctx room) 3000 false)))
+         (spindel/release-world! (:ctx room))
+         (is (true? (spindel/await-complete (:ctx room) 3000 false)))
          (is (= mine (current)) "the predecessor's end drops nothing of the replacement's")))
      (testing "a stuck room's records go when its world completes, before any unregister"
        (let [room (make! (keyword (str "stuck-records-" (random-uuid))))
@@ -356,7 +356,7 @@
          (is (true? (deref entered 3000 ::timeout)))
          (is (= :stuck (:status (discourse/close-room! room {:deadline-ms 200}))))
          (.countDown gate)
-         (is (true? (v2/await-complete (:ctx room) 3000 false)))
+         (is (true? (spindel/await-complete (:ctx room) 3000 false)))
          (is (identical? room (registry/lookup (:id room))) "still registered: no unregister hook ran")
          (is (= {:messages nil :facts nil :scheduler nil} (dissoc (host-records (:id room)) :tree)))
          (is (some? (get (.getWatches ^clojure.lang.IRef (:meta room)) :dvergr.rooms.tree/tree)))
@@ -369,13 +369,13 @@
   ;; K5, review item 4: no hard deref timeout and no lost wakeup
   (let [w (rctx/world) owner (room-scope/start! w)]
     (try
-      (is (some? (room-scope/spawn! w owner #(v2/task nil))) "a running owner runs the request")
+      (is (some? (room-scope/spawn! w owner #(spindel/task nil))) "a running owner runs the request")
       (is (true? (room-scope/close! owner 2000)))
       (let [t0 (System/nanoTime)
-            error (failure #(room-scope/spawn! w owner (fn [] (v2/task nil))))]
+            error (failure #(room-scope/spawn! w owner (fn [] (spindel/task nil))))]
         (is (= ::room-scope/closed (:type (ex-data error))))
         (is (< (/ (- (System/nanoTime) t0) 1e6) 1000.0) "it fails at once, not after a timeout"))
-      (finally (v2/release-world! w)))))
+      (finally (spindel/release-world! w)))))
 
 (deftest leave-joins-the-host-work-it-cancels
   (fixture
@@ -386,7 +386,7 @@
                    room (discourse/participant
                          {:id :worker
                           :on-message (fn [_ _]
-                                        (v2/task
+                                        (spindel/task
                                          (host/blocking
                                           (deliver entered true)
                                           (try (await-uninterruptibly! gate interrupted)
@@ -397,7 +397,7 @@
        (is (nil? (discourse/leave room :worker)))
        (is (true? (deref interrupted 0 ::not-interrupted)) "the work was interrupted")
        (is (realized? exited) "leave returned after the work exited")
-       (is (true? (v2/await-joined (:process joined) 0 false)) "the participant is joined")))))
+       (is (true? (spindel/await-joined (:process joined) 0 false)) "the participant is joined")))))
 
 ;; ---------------------------------------------------------------------------
 ;; The registry slot: exactly the registered incarnation
@@ -505,7 +505,7 @@
        (is (true? (with-lost-removal-ack id
                     (is (some? (failure #(discourse/close-room! room)))))))
        (is (true? (get-in @(:meta room) [:dvergr/fork-transfer-state :registry-removed?])))
-       (is (v2/complete? (:ctx room)) "everything was joined before the removal")
+       (is (spindel/complete? (:ctx room)) "everything was joined before the removal")
        (is (nil? (discourse/close-room! room)))
        (is (discourse/room-closed? room))
        ;; Post-removal hooks ran despite the lost ACK, so the old sandbox-work
@@ -587,7 +587,7 @@
          (is (nil? (discourse/close-room! fork)))
          (testing "its runtime ended"
            (is (discourse/room-closed? fork))
-           (is (v2/complete? (:ctx fork)))
+           (is (spindel/complete? (:ctx fork)))
            (is (empty? @(:participants fork))))
          (testing "it stays unsettled, registered and reviewable (F11, D3)"
            (is (= :open (discourse/fork-status fork)))
@@ -616,12 +616,12 @@
        (registry/add-unregister-hook! ::forks-gone #(swap! discarded conj %))
        (try
          (is (nil? (discourse/close-room! parent)))
-         (is (v2/complete? (:ctx parent)))
-         (is (v2/complete? (:ctx live)) "the close ended the fork's runtime (L2)")
+         (is (spindel/complete? (:ctx parent)))
+         (is (spindel/complete? (:ctx live)) "the close ended the fork's runtime (L2)")
          (testing "the end of the parent's world discards them (F11)"
            (is (= :discarded (await-status live :discarded)))
            (is (= :discarded (await-status closed :discarded)))
-           (is (= :parent-ended (:reason (vygg/status (discourse/fork-handle live)))))
+           (is (= :parent-ended (:reason (ygg/status (discourse/fork-handle live)))))
            (is (nil? (registry/lookup (:id live))))
            (is (nil? (registry/lookup (:id closed))))
            (is (= #{(:id live) (:id closed)} (into #{} (filter #{(:id live) (:id closed)}) @discarded))))
@@ -656,29 +656,29 @@
      (let [room (make! (keyword (str "runtime-" (random-uuid))))
            finals (atom [])
            ticks (atom [])
-           never (v2/deferred (:ctx room))]
-       (is (true? (v2/fork-local? (:task (discourse/runtime-owner room))))
+           never (spindel/deferred (:ctx room))]
+       (is (true? (spindel/fork-local? (:task (discourse/runtime-owner room))))
            "the room's runtime owner is fork-local")
-       (discourse/spawn-in! room #(v2/task (try (v2/await never)
-                                                (finally (swap! finals conj (v2/current-world))))))
-       (discourse/spawn-in! room #(v2/task (loop []
-                                             (swap! ticks conj (v2/current-world))
-                                             (v2/sleep 10)
-                                             (recur))))
+       (discourse/spawn-in! room #(spindel/task (try (spindel/await never)
+                                                     (finally (swap! finals conj (spindel/current-world))))))
+       (discourse/spawn-in! room #(spindel/task (loop []
+                                                  (swap! ticks conj (spindel/current-world))
+                                                  (spindel/sleep 10)
+                                                  (recur))))
        (Thread/sleep 50)
        (let [fork (discourse/fork-room room {:isolation :ctx})
              ;; a fork the layer and dvergr did not make (foerster's, SCI's)
-             foreign (v2/fork! (:ctx room))
+             foreign (spindel/fork! (:ctx room))
              in (fn [w] (count (filter #(identical? w %) @ticks)))]
-         (v2/swap-world! foreign assoc ::touched true)
-         (binding [v2/*world* foreign] (v2/task :touched))
+         (spindel/swap-world! foreign assoc ::touched true)
+         (binding [spindel/*world* foreign] (spindel/task :touched))
          (Thread/sleep 200)
          (is (pos? (in (:ctx room))) "the room's runtime runs in its world")
          (is (zero? (in (:ctx fork))) "nor in the fork room's world")
          (is (zero? (in foreign)) "nor in a fork someone else made")
          (discourse/discard fork)
-         (v2/release-world! foreign)
-         (is (true? (v2/await-complete foreign 10000 false)))
+         (spindel/release-world! foreign)
+         (is (true? (spindel/await-complete foreign 10000 false)))
          (is (empty? @finals) "no runtime finalizer ran in either fork")
          (is (nil? (discourse/close-room! room)))
          (is (= [(:ctx room)] @finals) "it runs once, in the room's world, at its close"))))))

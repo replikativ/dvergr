@@ -1,19 +1,19 @@
 (ns dvergr.sandbox.evaluation-test
-  "`clojure_eval`'s evaluation on engine v2 (port step 6b, K4): inline host
+  "`clojure_eval`'s evaluation (K4): inline host
    work of the caller's task, in the room's world, with a deadline and a
    cancellation that stop the work it awaits."
-  (:require [clojure.test :refer [deftest is testing]]
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]
             [dvergr.agent.process :as proc]
             [dvergr.chat.context :as cc]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.sandbox :as sandbox]
             [dvergr.tools :as tools]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [sci.core :as sci]))
 
 (def ^:private prelude
-  "(require '[org.replikativ.spindel.v2.core :refer [task await sleep]]
-            '[org.replikativ.spindel.spin.cps :refer [spin]]) ")
+  "(require '[org.replikativ.spindel.core :refer [task await sleep]]) ")
 
 (defn- ev [interpreter code & opts]
   (apply sandbox/eval-code interpreter (str prelude code) opts))
@@ -22,20 +22,41 @@
   `(let [~w (rctx/world)
          ~i (sandbox/fork-for-session ~w)]
      (try ~@body
-          (finally (v2/release-world! ~w)))))
+          (finally (spindel/release-world! ~w)))))
 
 (defn- outcome [h]
-  (try [:value (v2/value h 2000 ::timeout)]
+  (try [:value (spindel/value h 2000 ::timeout)]
        (catch clojure.lang.ExceptionInfo e
-         (if (v2/cancelled? e) [:cancelled] [:failed (ex-message e)]))))
+         (if (spindel/cancelled? e) [:cancelled] [:failed (ex-message e)]))))
 
 (deftest code-acts-in-the-interpreters-world
   (with-interpreter [w i]
-    (is (= {:value 3 :success true} (select-keys (ev i "@(spin (+ 1 2))") [:value :success]))
-        "old `spin` is a one-shot task (D8)")
+    (is (= {:value 3 :success true} (select-keys (ev i "@(task (+ 1 2))") [:value :success])))
     (is (= 5 (:value (ev i "@(task (await (task 5)))"))))
     (let [h (:value (ev i "(task (sleep 5) :background)"))]
       (is (= [:value :background] (outcome h)) "a task the code starts runs in the room's world"))))
+
+(deftest retired-spellings-fail-before-any-form-runs
+  (with-interpreter [_ i]
+    (doseq [[code use] [["(require '[org.replikativ.spindel.spin.cps :refer [spin]]) @(spin 1)"
+                         "org.replikativ.spindel.core/task"]
+                        ["@(org.replikativ.spindel.effects.await/await 1)"
+                         "org.replikativ.spindel.core/await"]
+                        ["(require '[org.replikativ.spindel.v2.core :as w]) @(w/task 1)"
+                         "org.replikativ.spindel.core"]
+                        ["@(spindel.comb/sleep 5 :woke)" "spindel.comb/timer"]
+                        ["(require '[spindel.comb :as c]) @(c/sleep 5 :woke)" "spindel.comb/timer"]
+                        ["(require '[spindel.comb :refer [timeout sleep]]) @(sleep 5)" "spindel.comb/timer"]]]
+      (let [r (sandbox/eval-code i (str "(def ran :yes) " code))]
+        (is (false? (:success r)) code)
+        (is (str/includes? (get-in r [:error :message]) (str "use " use)) code)
+        (is (nil? (:value (sandbox/eval-code i "(resolve 'ran)")))
+            (str "nothing of the program ran: " code))))
+    (testing "the check reads long literals (a regex recursing per character would overflow)"
+      (let [text (apply str (repeat 20000 "x\"\n"))]
+        (is (= (count text) (:value (sandbox/eval-code i (str "(count " (pr-str text) ")")))))))
+    (sandbox/eval-code i "(def ran :yes) :current")
+    (is (some? (:value (sandbox/eval-code i "(resolve 'ran)"))) "the probe sees a definition that ran")))
 
 (deftest a-deadline-stops-the-task-the-code-awaits
   (with-interpreter [w i]
@@ -98,7 +119,7 @@
 
 (deftest evaluation-is-refused-inside-a-body
   (with-interpreter [w i]
-    (let [t (binding [v2/*world* w] (v2/task (sandbox/eval-code i "1")))]
+    (let [t (binding [spindel/*world* w] (spindel/task (sandbox/eval-code i "1")))]
       (is (re-find #"host work" (second (outcome t)))))))
 
 (deftest result-maps-keep-their-shape
@@ -123,7 +144,7 @@
     (let [r (ev i "(def t (task (sleep 60000))) (deref t 10 :later)" :timeout-ms 30000)
           h (:value (ev i "t"))]
       (is (= :later (:value r)) (pr-str r))
-      (is (= ::pending (v2/value h 100 ::pending)) "the task still runs"))))
+      (is (= ::pending (spindel/value h 100 ::pending)) "the task still runs"))))
 
 (deftest clojure-eval-is-a-process-an-abort-directive-stops
   (let [w (rctx/world)
@@ -146,7 +167,7 @@
             (is (= [:cancelled] (outcome (:value (ev i "t")))) "the awaited task stopped with it"))))
       (finally
         (cc/close-chat! c)
-        (v2/release-world! w)))))
+        (spindel/release-world! w)))))
 
 (deftest clojure-eval-keeps-its-callers-interruption
   ;; the tool's caller (a turn's host work) is interrupted when its task is
@@ -168,7 +189,7 @@
       (is (= [::interrupted true] (deref f 10000 ::stuck)))
       (finally
         (cc/close-chat! c)
-        (v2/release-world! w)))))
+        (spindel/release-world! w)))))
 
 (deftest only-the-deadline-timers-interrupt-is-cleared
   ;; a blocking host call that ignores interrupts outlives the deadline; the
@@ -202,13 +223,13 @@
 
 (deftest an-interrupt-of-an-evaluation-never-lands-in-a-detached-tasks-slice
   (with-interpreter [w i]
-    (let [d (binding [v2/*world* w] (v2/deferred))
+    (let [d (binding [spindel/*world* w] (spindel/deferred))
           user (sci/create-ns 'user nil)
           bg-started (promise)
           thread (promise)]
       (sci/intern i user 'd d)
       (sci/intern i user 'bg-started #(deliver bg-started (Thread/currentThread)))
-      (sci/intern i user 'release #(v2/deliver! d 1))
+      (sci/intern i user 'release #(spindel/deliver! d 1))
       (let [bg (:value (ev i "(defn g [] 1)
                               (def bg (task (await d) (bg-started)
                                             (loop [n 0] (g) (if (< n 2000000) (recur (inc n)) :bg-done))))
@@ -222,22 +243,22 @@
         (is (not (identical? @bg-started @thread)) "the detached task's slice ran off the evaluating thread")
         (.interrupt ^Thread @thread)
         (is (= :interrupted (deref f 20000 ::stuck)) "the evaluation saw its interruption")
-        (is (= [:value :bg-done] (try [:value (v2/value bg 20000 ::timeout)]
+        (is (= [:value :bg-done] (try [:value (spindel/value bg 20000 ::timeout)]
                                       (catch Throwable t [:failed (ex-message t)])))
             "the detached task was not failed by it")))))
 
 (deftest a-later-evaluations-deadline-neither-kills-nor-charges-a-detached-task
   (with-interpreter [w i]
-    (let [d (binding [v2/*world* w] (v2/deferred))
+    (let [d (binding [spindel/*world* w] (spindel/deferred))
           user (sci/create-ns 'user nil)]
       (sci/intern i user 'd d)
-      (sci/intern i user 'release #(v2/deliver! d 1))
+      (sci/intern i user 'release #(spindel/deliver! d 1))
       (let [bg (:value (ev i "(defn g [] 1)
                               (def bg (task (await d) (loop [n 0] (g) (if (< n 3000000) (recur (inc n)) :bg-done))))
                               bg"))
             r (ev i "(release) (loop [] (g) (recur))" :timeout-ms 300)]
         (is (= "TimeoutException" (get-in r [:error :type])) (pr-str r))
-        (is (= :bg-done (try (v2/value bg 30000 ::timeout) (catch Throwable t (ex-message t)))))))))
+        (is (= :bg-done (try (spindel/value bg 30000 ::timeout) (catch Throwable t (ex-message t)))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; The evaluation's deadline is a host timer (A2): it stops an evaluation
@@ -247,7 +268,7 @@
   (do
     (with-interpreter [w i]
       (let [started (promise)]
-        (sci/intern i (sci/create-ns 'user nil) 'hc #(v2/get-in-world w [:x]))
+        (sci/intern i (sci/create-ns 'user nil) 'hc #(spindel/get-in-world w [:x]))
         (sci/intern i (sci/create-ns 'user nil) 'started #(deliver started true))
         ;; the host call is queued behind the loop only once the loop runs
         (sci/intern i (sci/create-ns 'user nil) 'wait-started #(deref started 5000 nil)))
@@ -257,7 +278,7 @@
             ms (quot (- (System/nanoTime) t0) 1000000)]
         (is (= "TimeoutException" (get-in r [:error :type])) (pr-str r))
         (is (< ms 3000) "returned at its deadline, not when the loop ended")
-        (v2/cancel-task! (:value (ev i "t")))))))
+        (spindel/cancel-task! (:value (ev i "t")))))))
 
 (deftest a-released-world-stops-the-evaluation
   (let [w (rctx/world)
@@ -266,7 +287,7 @@
         _ (sci/intern i (sci/create-ns 'user nil) 'started #(deliver started true))
         f (future (ev i "(defn g [] 1) (started) (loop [] (g) (recur))" :timeout-ms 30000))]
     (is (true? (deref started 10000 false)))
-    (v2/release-world! w)
+    (spindel/release-world! w)
     (let [r (deref f 10000 ::stuck)]
       (is (= "CancellationException" (get-in r [:error :type])) (pr-str r))
       (is (= :released (get-in r [:error :data :cause]))))))
@@ -285,9 +306,9 @@
           t (:value (ev i "t"))]
       (is (= "TimeoutException" (get-in r [:error :type])) (pr-str r))
       (is (< ms 3000) "the evaluation returned at its deadline")
-      (is (= {:type :org.replikativ.spindel.v2.sci/budget-exceeded :hard true}
-             (try (v2/value t 10000 ::timeout) nil
+      (is (= {:type :org.replikativ.spindel.sci/budget-exceeded :hard true}
+             (try (spindel/value t 10000 ::timeout) nil
                   (catch clojure.lang.ExceptionInfo e (select-keys (ex-data e) [:type :hard]))))
           "the looping task failed with the budget error")
-      (v2/release-world! w)
-      (is (not= ::timeout (v2/await-complete w 10000 ::timeout)) "the world completes"))))
+      (spindel/release-world! w)
+      (is (not= ::timeout (spindel/await-complete w 10000 ::timeout)) "the world completes"))))

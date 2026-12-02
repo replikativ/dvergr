@@ -10,7 +10,7 @@
             [dvergr.room.store.memory :as memory]
             [dvergr.sandbox :as sandbox]
             [dvergr.sandbox.ns.agent :as agent-ns]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [dvergr.runtime.ctx :as rctx]))
 
 (defn- with-certified-output [publish? value f]
@@ -29,8 +29,8 @@
                                  publish? (assoc :agent/output value)))
                     :verify (fn [_ _] {:checks {:done true} :reward 1.0})})]
     (try
-      (binding [v2/*world* (:ctx room)]
-        (let [result (v2/value (evaluation/evaluate room team :worker env evaluator {:parent-run parent}))]
+      (binding [spindel/*world* (:ctx room)]
+        (let [result (spindel/value (evaluation/evaluate room team :worker env evaluator {:parent-run parent}))]
           (f room parent sibling (:run/id result))))
       (finally
         (run/finish! parent :completed)

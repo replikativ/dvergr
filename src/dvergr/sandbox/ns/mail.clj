@@ -4,7 +4,7 @@
    capabilities select (`dvergr.substrate.systems`; fork-aware, sees a mailbox
    attached after this ctx was built); nil when none is attached. `*inbox*`
    is the same handle (kept for the seed's usage). A system handle is host
-   only on engine v2: use them at the top level of an evaluation. Read
+   only on Spindel: use them at the top level of an evaluation. Read
    helpers (recent/search/unread) are agent-readable stdlib SOURCE in
    dvergr/mail/inbox.clj."
   (:require [sci.core :as sci]

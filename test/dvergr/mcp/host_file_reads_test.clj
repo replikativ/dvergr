@@ -15,7 +15,7 @@
             [jsonista.core :as json]
             [muschel.fs :as fs]
             [muschel.fs.geschichte :as mounted]
-            [org.replikativ.spindel.v2.core :as v2])
+            [org.replikativ.spindel.core :as spindel])
   (:import [java.util.concurrent CountDownLatch]))
 
 (def ^:private versions ["2024-11-05" "2025-03-26" "2025-06-18" "2025-11-25" "2026-07-28"])
@@ -203,10 +203,10 @@
           (is (get-in (tool send "room_read" {:room handle :path "identity.txt"}) [:result :isError]))
           (is (:error (send "resources/read" {:uri (str "room://" handle "/files/identity.txt")})))
           (is (= n (count @calls))))
-        (binding [v2/*world* (:ctx room)]
+        (binding [spindel/*world* (:ctx room)]
           (let [before @calls
-                result (v2/value
-                        (v2/task
+                result (spindel/value
+                        (spindel/task
                          (try
                            (ops/room-file-read host alice :read {:room handle :path "identity.txt"})
                            (catch clojure.lang.ExceptionInfo e (:reason (ex-data e))))))]

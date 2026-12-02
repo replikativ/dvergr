@@ -11,7 +11,7 @@
             [dvergr.effects :as effects]
             [dvergr.room.store.memory :as memory]
             [dvergr.runtime.host :as host]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [dvergr.runtime.ctx :as rctx]))
 
 (def ^:private team
@@ -27,8 +27,8 @@
                :reward (if (:completed? evidence) 1.0 0.0)})}))
 
 (defn- run! [room definition]
-  (let [r (binding [v2/*world* (:ctx room)]
-            (v2/value (evaluation/evaluate room team :candidate definition evaluator) 15000 ::timeout))]
+  (let [r (binding [spindel/*world* (:ctx room)]
+            (spindel/value (evaluation/evaluate room team :candidate definition evaluator) 15000 ::timeout))]
     (when (= ::timeout r) (throw (ex-info "Test timed out" {})))
     r))
 
@@ -45,7 +45,7 @@
     (with-redefs-fn
       {#'program/execute-program
        (fn [& args]
-         (v2/task
+         (spindel/task
           (host/blocking
            (let [world (:ctx (second args))
                  specs (effects/world-handlers world)
@@ -58,7 +58,7 @@
                                        (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))
                            :read (effects/perform! boundary {:effect :fs/read :resource {:path "a"}}
                                                    (constantly "content"))})))
-          (v2/await (apply original args))))}
+          (spindel/await (apply original args))))}
       (fn []
         (let [result (run! room definition)]
           (testing "the Attempt ran in a world with the environment's handlers"

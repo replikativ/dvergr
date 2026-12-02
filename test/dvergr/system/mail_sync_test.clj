@@ -6,7 +6,7 @@
   (:require [clojure.test :refer [deftest is]]
             [dvergr.runtime.control :as control]
             [dvergr.system.mail :as mail]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (defn- wait-until [pred ms]
   (let [deadline (+ (System/currentTimeMillis) ms)]
@@ -34,7 +34,7 @@
           (is (some? h) "started as a task")
           (is (wait-until #(pos? @calls) 5000) "it syncs after its interval")
           (is (true? (control/stop! c 5000)) "the control world completes")
-          (is (true? (v2/await-joined h 1000 false)) "the sync task joined")
+          (is (true? (spindel/await-joined h 1000 false)) "the sync task joined")
           (is (zero? @interrupted) "the sync in flight was not interrupted")
           (is (= @calls @finished) "it ran to its end before the join")
           (let [n @calls]
@@ -52,7 +52,7 @@
         (let [h (mail/start-sync! :test-account 20)]
           (is (wait-until #(pos? @calls) 5000))
           (is (true? (mail/stop-sync! 5000)) "joined")
-          (is (true? (v2/await-joined h 0 false)))
+          (is (true? (spindel/await-joined h 0 false)))
           (is (zero? @interrupted) "not interrupted")
           (is (= @calls @finished) "the sync in flight finished first")
           (is (true? (mail/stop-sync! 1000)) "stopping again does nothing")))

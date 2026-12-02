@@ -28,7 +28,7 @@
             [dvergr.model.registry :as registry]
             [dvergr.room.store.memory :as memory]
             [dvergr.sandbox :as sandbox]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (defn- call-recorder
   "A function executing one tool call against the shared world, logging the
@@ -138,7 +138,7 @@
        (chat-context/add-message! chat-ctx {:role :user :content message})
        (let [outcome (loop [step 0]
                        (let [failure (volatile! nil)
-                             o (binding [v2/*world* (:ctx room)
+                             o (binding [spindel/*world* (:ctx room)
                                          chat-agent/*turn-failure* failure]
                                  (chat-agent/run-agent-turn!
                                   chat-ctx {:provider provider :model model-id

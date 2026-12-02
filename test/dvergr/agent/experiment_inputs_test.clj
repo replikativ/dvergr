@@ -24,7 +24,7 @@
             [dvergr.substrate.git]
             [dvergr.substrate.paths :as paths]
             [dvergr.tools]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [dvergr.runtime.ctx :as rctx]))
 
 (def ^:private evaluator
@@ -88,9 +88,9 @@
      ~@body))
 
 (defn- run! [room team definition & [opts]]
-  (binding [v2/*world* (:ctx room)]
-    (v2/value (experiment/run room team definition evaluators
-                              (merge {:resume? true :complete-only? true} opts)))))
+  (binding [spindel/*world* (:ctx room)]
+    (spindel/value (experiment/run room team definition evaluators
+                                   (merge {:resume? true :complete-only? true} opts)))))
 
 (defn- with-room [id f]
   (let [room (d/make-room {:id id :ctx (rctx/world) :store (memory/make)})

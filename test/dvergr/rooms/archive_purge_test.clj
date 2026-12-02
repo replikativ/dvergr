@@ -9,7 +9,7 @@
             [dvergr.substrate.paths :as paths]
             [dvergr.system.db :as sdb]
             [dvergr.system.rooms :as srooms]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (def ^:dynamic *daemon* nil)
 
@@ -42,7 +42,7 @@
              (select-keys (ops/invoke *daemon* dvergr.principal/local-principal :room/delete {:room "archived-room"}) [:deleted :archived])))
       (is (not (live? "archived-room")))
       (is (not (listed? "archived-room")))
-      (is (v2/complete? old-world))
+      (is (spindel/complete? old-world))
       (is (nil? (srooms/room-ctx-for room-id)))
       (is (:room/archived-at (sdb/room-by-slug "archived-room"))))
     (testing "unarchive brings it back with its history"

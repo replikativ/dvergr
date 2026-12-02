@@ -41,7 +41,7 @@
             [dvergr.test-support :as support]
             [malli.core :as m]
             [dvergr.runtime.ctx :as rctx]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [sci.core :as sci]))
 
 ;; ---------------------------------------------------------------------------
@@ -189,9 +189,9 @@
     (try
       (let [cctx (turn/new-working-ctx {:execution-ctx ec :title "prompt-examples"
                                         :durable? false})]
-        (binding [v2/*world* ec]
+        (binding [spindel/*world* ec]
           (f (chat-context/sci-context-in cctx ec))))
-      (finally (v2/release-world! ec)))))
+      (finally (spindel/release-world! ec)))))
 
 (def ^:private stdlib-prefixes ["dvergr.intake." "dvergr.mail."])
 
@@ -497,7 +497,7 @@
         (data-ns/add-spindel-extras-ns! sci-ctx (:ctx room)
                                         {:room-id (:id room)
                                          :room-incarnation (:incarnation room)})
-        (binding [v2/*world* (:ctx room)]
+        (binding [spindel/*world* (:ctx room)]
           (let [run (fn [n]
                       (let [example (second (get @#'sandbox/ns-guide n))]
                         ;; from the code on: the agent example opens with prose

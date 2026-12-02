@@ -15,7 +15,7 @@
      - `with-silence`     — treat [SKIP] or blank replies as no-reply"
   (:require [clojure.string :as str]
             [dvergr.discourse :as d]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [dvergr.runtime.host :as host]))
 
 ;; ============================================================================
@@ -51,10 +51,10 @@
     (wrap-on-message
      p
      (fn [pp env]
-       (v2/task
+       (spindel/task
         (if (= my-id (:from env))
           nil
-          (v2/await (orig pp env)))))
+          (spindel/await (orig pp env)))))
      with-self-filter)))
 
 ;; ============================================================================
@@ -89,8 +89,8 @@
     (wrap-on-message
      p
      (fn [pp env]
-       (v2/task
-        (let [reply (v2/await (orig pp env))]
+       (spindel/task
+        (let [reply (spindel/await (orig pp env))]
           (if (and reply (silent-reply? (:content reply)))
             ;; settling the obligation is host work (a durable Run write)
             (host/blocking (d/withhold-reply! pp reply :silent))
@@ -127,8 +127,8 @@
     (wrap-on-message
      p
      (fn [pp env]
-       (v2/task
-        (let [reply (v2/await (orig pp env))]
+       (spindel/task
+        (let [reply (spindel/await (orig pp env))]
           (if (and reply (string? (:content reply)))
             (update reply :content strip-context-annotation)
             reply))))

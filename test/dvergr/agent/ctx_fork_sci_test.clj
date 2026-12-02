@@ -11,7 +11,7 @@
             [dvergr.runtime.ctx :as rctx]
             [dvergr.sandbox :as sandbox]
             [dvergr.sandbox.interpreters :as interpreters]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [sci.core :as sci]))
 
 (defn- room [id]
@@ -23,7 +23,7 @@
   [id opts f]
   (let [r (room id)]
     (try
-      (binding [v2/*world* (:ctx r)]
+      (binding [spindel/*world* (:ctx r)]
         (d/join r (llm/llm-agent {:id :agent :spec {:provider :mock :model "mock"}
                                   :run-turn-fn (fn [_ _] :complete)})))
       (let [working (room-context/ensure-ctx! r :agent (merge {:budget-dollars 1.0} opts))]
@@ -57,7 +57,7 @@
             child-i (cc/sci-context-in (room-context/lookup (:id fork) :agent) (:ctx fork))
             stopped (promise)]
         (sci/intern child-i (sci/create-ns 'user nil) 'stopped! #(deliver stopped true))
-        (ev child-i (:ctx fork) "(require '[org.replikativ.spindel.v2.core :refer [task sleep]])
+        (ev child-i (:ctx fork) "(require '[org.replikativ.spindel.core :refer [task sleep]])
                                  (def bg (task (try (sleep 60000) (finally (stopped!))))) :ok")
         (d/discard fork)
         (is (true? (deref stopped 5000 false)) "the fork's SCI task was joined (its finally ran)")
@@ -70,7 +70,7 @@
       (sandbox/setup-agent-namespaces! parent-i (:ctx r) :room-id (:id r))
       (let [view (ev parent-i (:ctx r) (str "(def mine :parent-def) (dvergr.room/fork! " (pr-str (:id r)) ")"))]
         (is (:fork? view) (pr-str view))
-        (let [fork (binding [v2/*world* (:ctx r)] (dvergr.room.registry/lookup (:id view)))
+        (let [fork (binding [spindel/*world* (:ctx r)] (dvergr.room.registry/lookup (:id view)))
               child-i (cc/sci-context-in (room-context/lookup (:id view) :agent) (:ctx fork))]
           (is (= :parent-def (ev child-i (:ctx fork) "mine")) "the fork's heap has the agent's defs")
           (is (map? (ev parent-i (:ctx r) (str "(dvergr.room/discard! " (pr-str (:id view)) ")")))))))))
@@ -102,12 +102,12 @@
   ;; R4: a parent task the fork inherited resumes in the child's interpreter
   (with-agent :fork-r4 {}
     (fn [r _working parent-i]
-      (ev parent-i (:ctx r) "(require '[org.replikativ.spindel.v2.core :refer [task sleep]])
+      (ev parent-i (:ctx r) "(require '[org.replikativ.spindel.core :refer [task sleep]])
                              (def ticks (atom 0)) (def bg (task (loop [] (sleep 20) (swap! ticks inc) (recur)))) :ok")
       (Thread/sleep 200)
       (let [fork (d/fork-room r {:isolation :ctx})
             child-i (cc/sci-context-in (room-context/lookup (:id fork) :agent) (:ctx fork))]
-        (v2/cancel-task! (ev parent-i (:ctx r) "bg"))
+        (spindel/cancel-task! (ev parent-i (:ctx r) "bg"))
         (Thread/sleep 200)
         (let [p1 (ev parent-i (:ctx r) "@ticks") c1 (ev child-i (:ctx fork) "@ticks")]
           (Thread/sleep 300)

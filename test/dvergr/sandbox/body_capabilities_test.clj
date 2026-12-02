@@ -7,7 +7,7 @@
             [dvergr.sandbox :as sandbox]
             [dvergr.sandbox.ns.io :as io]
             [dvergr.test-support :as ts]
-            [org.replikativ.spindel.v2.core :as v2]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (deftest blocking-capabilities-refuse-inside-a-body
   (let [w (rctx/world)
@@ -15,7 +15,7 @@
     (try
       (sandbox/setup-agent-namespaces! i w)
       (io/add-bash-ns! i {:spindel-ctx w})
-      (let [in-body #(sandbox/eval-code i (str "(require '[org.replikativ.spindel.v2.core :refer [task]]) @(task " % ")")
+      (let [in-body #(sandbox/eval-code i (str "(require '[org.replikativ.spindel.core :refer [task]]) @(task " % ")")
                                         :timeout-ms 20000)]
         (doseq [code ["(babashka.process/shell \"echo hi\")"
                       "(dvergr.shell/run \"echo hi\")"
@@ -28,7 +28,7 @@
           (is (:success (in-body "(env/keys)"))))
         (testing "at the top level the shell runs"
           (is (= "hi\n" (:value (sandbox/eval-code i "(:out (babashka.process/shell \"echo hi\"))"))))))
-      (finally (v2/release-world! w)))))
+      (finally (spindel/release-world! w)))))
 
 ;; review 6c, finding 5: subprocesses (git and its hooks), IMAP, Maven
 ;; fetches and room lifecycle refuse inside a body too
@@ -40,7 +40,7 @@
     (try
       (sandbox/setup-agent-namespaces! i w)
       (is (map? (:value (sandbox/eval-code i "(git/status)"))) "git runs at the top level")
-      (let [in-body #(sandbox/eval-code i (str "(require '[org.replikativ.spindel.v2.core :refer [task]]) @(task " % ")")
+      (let [in-body #(sandbox/eval-code i (str "(require '[org.replikativ.spindel.core :refer [task]]) @(task " % ")")
                                         :timeout-ms 20000)]
         (doseq [code ["(git/status)"
                       "(clojure.repl.deps/add-libs '{org.example/none {:mvn/version \"0.0.1\"}})"
@@ -49,4 +49,4 @@
                       "(dvergr.room/delete! :nothing)"]]
           (testing code
             (is (re-find #"host operation|inside a spin body" (str (get-in (in-body code) [:error :message])))))))
-      (finally (v2/release-world! w)))))
+      (finally (spindel/release-world! w)))))

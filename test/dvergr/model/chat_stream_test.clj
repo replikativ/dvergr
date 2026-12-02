@@ -7,7 +7,7 @@
             [dvergr.model.chat :as chat]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.runtime.host :as host]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as spindel]
             [dvergr.model.provider :as p]
             [dvergr.model.gateway :as gateway])
   (:import [java.io ByteArrayInputStream]
@@ -61,18 +61,18 @@
         (fn []
           (let [started (System/currentTimeMillis)
                 t (binding [chat/*stream-idle-ms* 300
-                            v2/*world* w]
-                    (v2/task (host/stall-bounded
-                              (chat/chat [{:role "user" :content "hi"}] {:model "m" :provider :test-stream}))))
-                e (try (v2/value t 10000 ::timeout) (catch clojure.lang.ExceptionInfo e e))]
+                            spindel/*world* w]
+                    (spindel/task (host/stall-bounded
+                                   (chat/chat [{:role "user" :content "hi"}] {:model "m" :provider :test-stream}))))
+                e (try (spindel/value t 10000 ::timeout) (catch clojure.lang.ExceptionInfo e e))]
             (is (= ::host/stalled (:type (ex-data e))) (pr-str e))
-            (is (true? (v2/await-joined t 5000 false)) "the call joined")
+            (is (true? (spindel/await-joined t 5000 false)) "the call joined")
             (is (realized? closed) "the stalled stream was closed")
             (is (= 1 @calls) "a stalled call is not asked again inside the call")
             (is (< (- (System/currentTimeMillis) started) 10000) "within the stall bound, not forever"))))
       (finally
-        (v2/release-world! w)
-        (is (true? (v2/await-complete w 5000 false)))))))
+        (spindel/release-world! w)
+        (is (true? (spindel/await-complete w 5000 false)))))))
 
 (deftest a-stalled-generation-delivers-its-error
   (let [closed (promise)
@@ -84,15 +84,15 @@
           (let [h (binding [chat/*stream-idle-ms* 300]
                     (gen/future-handle w #(chat/chat [{:role "user" :content "hi"}]
                                                      {:model "m" :provider :test-stream})))
-                v (v2/value (:done h) 10000 ::timeout)]
+                v (spindel/value (:done h) 10000 ::timeout)]
             (is (gen/error-result? v) (pr-str v))
             (is (re-find #"timed out" (str (::gen/error v))))
             ;; :done is delivered at once (Q8 (a)); the stalled call is
             ;; closed by its cancellation right after
             (is (true? (deref closed 5000 false))))))
       (finally
-        (v2/release-world! w)
-        (is (true? (v2/await-complete w 5000 false)))))))
+        (spindel/release-world! w)
+        (is (true? (spindel/await-complete w 5000 false)))))))
 
 (deftest a-stream-that-sends-is-read-to-its-end
   (with-stub-provider
@@ -100,12 +100,12 @@
     (fn []
       (let [w (rctx/world)]
         (try
-          (is (= "ok" (:content (v2/value (binding [v2/*world* w]
-                                            (v2/task (host/stall-bounded
-                                                      (chat/chat [{:role "user" :content "hi"}]
-                                                                 {:model "m" :provider :test-stream}))))
-                                          10000 ::timeout))))
-          (finally (v2/release-world! w)))))))
+          (is (= "ok" (:content (spindel/value (binding [spindel/*world* w]
+                                                 (spindel/task (host/stall-bounded
+                                                                (chat/chat [{:role "user" :content "hi"}]
+                                                                           {:model "m" :provider :test-stream}))))
+                                               10000 ::timeout))))
+          (finally (spindel/release-world! w)))))))
 
 (defn- http-server [handler]
   (let [server (HttpServer/create (InetSocketAddress. "127.0.0.1" 0) 0)]

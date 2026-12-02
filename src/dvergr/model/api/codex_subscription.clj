@@ -5,7 +5,7 @@
    ChatGPT Codex Responses endpoint. The trusted gateway injects file-backed
    subscription credentials. `create-cli` retains the earlier isolated
    `codex exec` adapter for keyring logins and wire-compatibility fallback."
-  (:require [dvergr.runtime.host :as host]
+  (:require [dvergr.runtime.host-scope :as host-scope]
             [clojure.string :as str]
             [dvergr.chat.tool-schema :as tool-schema]
             [dvergr.model.api.codex-auth :as codex-auth]
@@ -160,7 +160,7 @@
 (defn- default-runner [command prompt]
   (let [process (.start (doto (ProcessBuilder. ^java.util.List command)
                           (.redirectErrorStream false)))
-        stderr-future (host/submit! #(slurp (.getErrorStream process)))]
+        stderr-future (host-scope/submit! #(slurp (.getErrorStream process)))]
     (try
       (with-open [stdin (.getOutputStream process)]
         (.write stdin (.getBytes ^String prompt StandardCharsets/UTF_8)))

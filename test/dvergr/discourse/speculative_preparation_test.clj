@@ -5,7 +5,7 @@
             [dvergr.discourse :as d]
             [dvergr.room.registry :as registry]
             [dvergr.runtime.ctx :as ctx]
-            [org.replikativ.spindel.v2.core :as v2])
+            [org.replikativ.spindel.core :as spindel])
   (:import [java.util.concurrent CountDownLatch TimeUnit]))
 
 (deftest shared-and-independent-speculations-retire-their-exact-forks
@@ -16,22 +16,22 @@
           gate (CountDownLatch. 1)
           children (atom [])]
       (try
-        (binding [v2/*world* (:ctx room)]
+        (binding [spindel/*world* (:ctx room)]
           (let [workflow (fn [child]
                            (swap! children conj child)
                            (.countDown entered)
                            (.await gate)
-                           (v2/task :done))
+                           (spindel/task :done))
                 first-work (d/imagine-conversation room workflow)
                 other-work (if shared? first-work (d/imagine-conversation room workflow))]
             (is (empty? @children))
-            (let [first-waiter (v2/task (v2/await first-work))
-                  other-waiter (v2/task (v2/await other-work))]
+            (let [first-waiter (spindel/task (spindel/await first-work))
+                  other-waiter (spindel/task (spindel/await other-work))]
               (is (.await entered 10 TimeUnit/SECONDS))
               (is (= expected (count @children)))
               (.countDown gate)
               (doseq [waiter [first-waiter other-waiter]]
-                (is (= :done (:outcome (v2/value waiter 10000 nil)))))
+                (is (= :done (:outcome (spindel/value waiter 10000 nil)))))
               (is (= expected (count (set (map :id @children)))))
               (is (every? #(nil? (registry/lookup (:id %))) @children))
               (is (empty? (d/log room))))))
@@ -54,15 +54,15 @@
                       (let [outcome (discard! fork)]
                         (deliver discarded (= :discarded (:outcome outcome)))
                         outcome))]
-        (binding [v2/*world* (:ctx room)]
+        (binding [spindel/*world* (:ctx room)]
           (let [work (d/imagine-conversation
                       room (fn [fork]
                              (deliver child fork)
-                             (v2/task (v2/await (v2/deferred (v2/current-world))))))
-                waiter (v2/task (v2/await work))]
+                             (spindel/task (spindel/await (spindel/deferred (spindel/current-world))))))
+                waiter (spindel/task (spindel/await work))]
             (let [fork (deref child 10000 nil)]
               (is (some? fork))
-              (v2/cancel-task! waiter)
+              (spindel/cancel-task! waiter)
               (is (identical? fork (deref cleaning 5000 ::timeout)))
               (is (identical? fork (registry/lookup (:id fork))))
               (is (not (realized? discarded)))
@@ -77,10 +77,10 @@
         held {:outcome :lost :settlement {:op :merged} :in-progress? true}]
     (try
       (with-redefs [d/discard-outcome (constantly held)]
-        (binding [v2/*world* (:ctx room)]
+        (binding [spindel/*world* (:ctx room)]
           (let [work (d/imagine-conversation
-                      room (fn [fork] (deliver child fork) (v2/task :complete)))
-                error (try (v2/value work 10000 ::timeout) nil
+                      room (fn [fork] (deliver child fork) (spindel/task :complete)))
+                error (try (spindel/value work 10000 ::timeout) nil
                            (catch clojure.lang.ExceptionInfo e (ex-data e)))]
             (is (= ::d/speculative-discard-unconfirmed (:type error)))
             (is (= held (:settlement error)))
@@ -104,14 +104,14 @@
                         (when (and (= id (:first @entries)) @fail?)
                           (throw (ex-info "fixture cleanup failed" {})))
                         (release! cctx world)))]
-        (binding [v2/*world* (:ctx room)]
+        (binding [spindel/*world* (:ctx room)]
           (let [work (d/imagine-conversation
                       room (fn [fork]
                              (deliver child fork)
                              (doseq [id [:first :second]]
                                (swap! entries assoc id (:capability-id (room-context/ensure-ctx! fork id {}))))
-                             (v2/task :done)))]
-            (is (thrown? Exception (v2/value work 30000 ::timeout)))))
+                             (spindel/task :done)))]
+            (is (thrown? Exception (spindel/value work 30000 ::timeout)))))
         (let [fork (deref child 0 nil)]
           (is (some? fork))
           (is (identical? fork (registry/lookup (:id fork))))
