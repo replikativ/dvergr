@@ -1501,20 +1501,24 @@
    owns, so their wallets close first), the wallet's seal (or its await
    deadline), then the durable end and the result."
   [{:keys [control-room run-world id rc allocation-state completion outcome
-           phase prepare-world! returned deadline-at ended execution]}]
+           phase prepare-world! returned deadline-at ended execution world-finish]}]
   (try
-    ;; a Run its program did not end (an exception, a cancel, its
-    ;; deadline; also a task cancelled before it recorded an outcome)
-    ;; cancels the children it still owns before it waits for them (R6),
-    ;; as the supervisor did; a program that ended (completed, :waiting,
-    ;; or its own :failed) waits for them as they are
-    (let [o @outcome]
-      (when (or (nil? o) (::stopped o))
-        (run/cancel-family! control-room id)))
-    (run/await-family! control-room id)
-    (let [cleanup-error (run-cleanups! rc)]
-      (dispatch/reconcile-dispatch-owner! (:dispatch-owner rc) control-room (resource/run-wallet-id id))
-      (close-run-wallet! control-room id allocation-state)
+    (let [cleanup-error
+          (try
+            ;; A Run whose program did not end stops its children before
+            ;; joining them. A completed, waiting or program-failed Run
+            ;; waits for its children as they are.
+            (let [o @outcome]
+              (when (or (nil? o) (::stopped o))
+                (run/cancel-family! control-room id)))
+            (run/await-family! control-room id)
+            (let [cleanup-error (run-cleanups! rc)]
+              (dispatch/reconcile-dispatch-owner! (:dispatch-owner rc) control-room (resource/run-wallet-id id))
+              (close-run-wallet! control-room id allocation-state)
+              cleanup-error)
+            ;; Settlement may already hold the fork. Publish the last-use
+            ;; acknowledgement before trying to acquire that same claim.
+            (finally (deliver world-finish true)))]
       (let [o @outcome]
         (let [metrics @(:metrics rc)
               stopped-reason (cond
@@ -1639,6 +1643,7 @@
                     (catch Throwable error
                       (throw (failed-world-construction error @construction-cleanup))))
         work-room (:work run-world)
+        world-finish (promise)
         rc (run-context control-room id host-options)
         dispose-world! #((if (= :deferred settlement) d/discard-deferred d/discard) work-room)
         ;; The handle's completion lives in the hiring world and is made
@@ -1678,7 +1683,8 @@
       (run/start! control-room actor trigger nil
                   (cond-> {:id id :kind :agent-task :provenance provenance
                            :native-controls
-                           {:settlement-observer
+                           {:world-finish world-finish
+                            :settlement-observer
                             #(dispatch/dispatch-accounting-state (:dispatch-owner rc))}}
                     parent-run (assoc :parent parent-run)
                     ;; a resumed Run's successor: admitted by the claim of its
@@ -1701,6 +1707,7 @@
     (try
       (d/post! control-room trigger)
       (catch Throwable t
+        (deliver world-finish true)
         (let [{:keys [result finish-opts]}
               (settlement-result
                run-world
@@ -1723,8 +1730,10 @@
           ;; before publishing the failed Run; hire! retains its synchronous
           ;; admission-failure contract without leaking a committed grant.
           (when (seq resources) (reset! allocation-state :uncertain))
-          (close-run-wallet! control-room id allocation-state)
-          (await-run-wallet! control-room id allocation-state)
+          (try
+            (close-run-wallet! control-room id allocation-state)
+            (await-run-wallet! control-room id allocation-state)
+            (finally (deliver world-finish true)))
           (let [{:keys [status reason]} (world/settle! run-world :failed)]
             (run/finish! id :failed {:reason :resource-allocation-failed
                                      :error t
@@ -1744,10 +1753,11 @@
                :allocation-state allocation-state :limits limits
                :prepare-world! prepare-world! :completion completion
                :outcome outcome :phase phase :ended ended :execution execution
+               :world-finish world-finish
                :returned (atom nil) :deadline-at (atom nil)}
           started (try
                     ;; the fork room's runtime owns the Run's work (O1, F9)
-                    (d/spawn-in! work-room #(run-task-body ctx))
+                    (d/spawn-run-in! work-room #(run-task-body ctx))
                     (catch Throwable t
                       ;; Not started: nothing executed. The grant returns to
                       ;; where it came from, and the world is settled as failed.

@@ -1,0 +1,61 @@
+(ns dvergr.agent.run-world-discard-test
+  (:require [clojure.test :refer [deftest is]]
+            [datahike.api :as db]
+            [dvergr.agent.checkpoint-admission-test :as fixture]
+            [dvergr.agent.program :as program]
+            [dvergr.agent.roster :as roster]
+            [dvergr.discourse :as d]
+            [dvergr.substrate.systems :as systems]
+            [geschichte.repo :as repo]
+            [org.replikativ.spindel.core :as spindel]))
+
+(defn- discard-during-owner-cleanup [cascade?]
+  (#'fixture/with-room-workspace
+   (fn [room conn]
+     (#'fixture/commit! conn "still readable")
+     (let [parent (if cascade? (d/fork-room room {:isolation :ctx}) room)
+           initial-branches (db/branches conn)
+           team (roster/make-agent (roster/make-roster)
+                                   {:id :candidate :program {:kind :echo}})
+           entered (promise)
+           release (promise)
+           read-value (promise)]
+       (try
+         (let [handle (program/hire-prepared-in!
+                       room parent team :candidate {:task :work :settlement :review}
+                       (fn [{work-room :room register! :register-cleanup!}]
+                         (let [workspace (:conn (systems/system (:ctx work-room) "workspace"))]
+                           (register! (fn []
+                                        (deliver entered work-room)
+                                        @release
+                                        (deliver read-value
+                                                 (String. ^bytes (repo/read workspace "state.md")
+                                                          "UTF-8")))))))
+               fork (deref entered 5000 nil)]
+           (when (is (some? fork) "the owner reached its host cleanup")
+             (let [branches (db/branches conn)]
+               (is (> (count branches) (count initial-branches)) "the Run holds a real overlay")
+               (let [target (if cascade? parent fork)]
+                 (try
+                   (let [error (with-redefs [d/default-close-deadline-ms 0]
+                                 (try (d/discard-outcome target)
+                                      (catch clojure.lang.ExceptionInfo e e)))]
+                     (is (= ::d/run-drain-timeout (:type (ex-data error))))
+                     (is (= :open (d/fork-status target))))
+                   (is (false? (spindel/released? (:ctx fork))))
+                   (is (= branches (db/branches conn)) "the overlay is held through the blocked cleanup")
+                   (finally (deliver release true)))
+                 (is (= "still readable" (deref read-value 5000 nil)))
+                 (is (= :completed (:run/status (deref handle 5000 nil))))
+                 (is (= :discarded (:outcome (d/discard-outcome target)))))
+               (is (= initial-branches (db/branches conn)) "the overlay was deleted after cleanup"))))
+         (finally
+           (deliver release true)
+           (when cascade?
+             (d/discard-outcome parent))))))))
+
+(deftest direct-discard-retains-the-run-world-through-its-owners-cleanup
+  (discard-during-owner-cleanup false))
+
+(deftest cascading-discard-retains-the-run-world-through-its-owners-cleanup
+  (discard-during-owner-cleanup true))

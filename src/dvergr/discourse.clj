@@ -1421,6 +1421,11 @@
   [room]
   (boolean (:run-world? @(:meta room))))
 
+(defn- join-run-world-finish! [room remaining]
+  (if-let [id (:run-id @(:meta room))]
+    (agent-run/join-world-finish! id (:id room) (remaining))
+    true))
+
 (defn- join-run-world-runs!
   "Ask the Runs whose worlds are `forks` to stop and wait, until `(remaining)`
    ms have passed, for each to end: a Run settles its world itself, after its
@@ -1563,6 +1568,8 @@
                          open (cond (seq live-run-worlds) {:run-worlds live-run-worlds}
                                     (seq held) {:unpublished-fork true}
                                     (seq settling) {:settlement-closes settling}
+                                    (not (join-run-world-finish! room remaining))
+                                    {:owning-run (:run-id @(:meta room))}
                                     :else (join-room! room admitted-run-ids deadline))
                        ;; still stuck: reported, and they stay registered
                          open-forks (into held (keep (fn [fork]
@@ -2180,8 +2187,10 @@
           _ (cancel-room! fork admitted)
           leases (preparation/join-room! fork (remaining))
           runs-joined? (join-room-runs! fork admitted remaining)
-          open (if (or (seq leases) (not runs-joined?))
-                 (not-empty (open-obligations fork admitted false))
+          owner-joined? (join-run-world-finish! fork remaining)
+          open (if (or (seq leases) (not runs-joined?) (not owner-joined?))
+                 (cond-> (open-obligations fork admitted false)
+                   (not owner-joined?) (assoc :owning-run (:run-id @(:meta fork))))
                  (join-room! fork admitted deadline))]
       (if open
         (do (swap! pending-closes assoc (:id fork) {:fork fork :operation operation})
@@ -2346,9 +2355,17 @@
           :when f]
     (let [{:keys [operation status]} (ygg/status f)]
       (when (and (= :discard operation) (#{:settling :discarded :incomplete} status))
-        (throw (ex-info "Ancestor discard holds fork construction"
+        (throw (ex-info "Ancestor discard holds world admission"
                         {:type ::ancestor-discard :room-id (:id room)
                          :ancestor-id owner}))))))
+
+(defn ^:no-doc spawn-run-in!
+  "Start the Run's task after its world-finish witness is visible. A
+   concurrent discard either sees that witness or prevents the task from
+   entering a world it is about to tear down."
+  [room f]
+  (assert-no-ancestor-discard! room)
+  (spawn-in! room f))
 
 (defn- journal-room-fork! [descriptor]
   ;; :claimed is after the layer checks authority and before its first
@@ -2356,9 +2373,19 @@
   (when (and (= :claimed (:event descriptor)) (= :discard (:operation descriptor)))
     (when-let [owner (rreg/lookup (get-in descriptor [:meta :room-id]))]
       (when (= (:fork/id descriptor) (:id (fork-handle owner)))
-        (doseq [room (rreg/list-rooms)
-                :when (some #(identical? % (:ctx owner)) (fork-world-ancestry room))]
-          (preparation/drain-fork-constructions! room)))))
+        (let [deadline (+ (System/nanoTime) (* 1000000 (long default-close-deadline-ms)))
+              remaining #(max 0 (quot (- deadline (System/nanoTime)) 1000000))]
+          (doseq [room (rreg/list-rooms)
+                  :when (some #(identical? % (:ctx owner)) (fork-world-ancestry room))]
+            (preparation/drain-fork-constructions! room)
+            ;; The layer's default descendant close cannot see Dvergr's
+            ;; host finish. Check every owner before any cascading close
+            ;; and leave the claim retryable if a Run still needs its stores.
+            (when-not (join-run-world-finish! room remaining)
+              (throw (ex-info "Discard timed out waiting for a Run to finish using its world"
+                              {:type ::run-drain-timeout
+                               :room-id (:id room)
+                               :run-ids #{(:run-id @(:meta room))}}))))))))
   (forks/journal! descriptor))
 
 (defn- construct-ctx-fork!

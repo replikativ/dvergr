@@ -583,6 +583,7 @@
                      :cancel-hooks (or (:cancel-hooks native-controls) {})
                      :own-child! (:own-child! native-controls)
                      :settlement-observer (:settlement-observer native-controls)
+                     :world-finish (:world-finish native-controls)
                      :store (:store room)
                      :store-room-id (store/conversation-id room)}]
      (call-with-run-lock
@@ -1319,6 +1320,17 @@
   becomes `:cancelled` only when the executor acknowledges via `finish!`."
   [run-id]
   (request-cancel! run-id nil))
+
+(defn join-world-finish!
+  "Request cancellation of the Run that owns work world `world-id` and
+   join its physical use of that world. The witness is delivered before
+   settlement, so the Run can settle its own world."
+  [run-id world-id timeout-ms]
+  (let [{:keys [run world-finish]} (get @active run-id)]
+    (if (and (= world-id (:run/world run)) world-finish (not (realized? world-finish)))
+      (do (cancel-run! run-id)
+          (deref world-finish timeout-ms false))
+      true)))
 
 (defn cancel-room-run!
   "Request cancellation only when `run-id` is live in `room-id`. This is the
