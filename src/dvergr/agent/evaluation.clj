@@ -227,7 +227,8 @@
   "Create a process-local trusted preparer for one exact world setup.
 
    `prepare` runs after the candidate Run and its isolated world exist, but
-   before resource allocation or candidate work. Its private causal trigger is
+   before resource allocation or candidate work. This is host work with the
+   candidate's world bound to `spindel/*world*`. Its private causal trigger is
    already durable. It receives
    `{:room isolated-work-room :run/id uuid :environment EnvironmentDef}` and may
    transact only against that fork-local world. Its optional return value must

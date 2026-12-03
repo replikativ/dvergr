@@ -167,10 +167,12 @@
                            (fn [_]
                              (spindel/task
                               ;; a grandchild: started by the work, not awaited by it
-                              (spindel/task (host/blocking
-                                             (deliver inner (identical? (:ctx room) spindel/*world*))
-                                             (try (Thread/sleep 60000)
-                                                  (finally (deliver exited true)))))
+                              (spindel/task
+                               (let [in-room? (identical? (:ctx room) (spindel/current-world))]
+                                 (host/blocking
+                                  (deliver inner in-room?)
+                                  (try (Thread/sleep 60000)
+                                       (finally (deliver exited true))))))
                               (spindel/await (spindel/deferred (:ctx room))))))]
       (is (true? (deref inner 5000 ::timeout)) "the work runs in the admitting room's world")
       (is (= :cancelled (:status (jobs/cancel! (:id job)))))

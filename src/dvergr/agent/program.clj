@@ -1356,13 +1356,14 @@
        (reset! phase :world-setup)
        (try
          (host/blocking
-          (prepare-world!
-           {:room work-room
-            :run/id id
-            ;; Host-only affine registrar. WorldSetup code may acquire several
-            ;; live resources, but cannot transfer this process-local
-            ;; authority to SCI or durable definitions.
-            :register-cleanup! (fn [cleanup] (register-cleanup! rc cleanup))}))
+          (d/with-room work-room
+            (prepare-world!
+             {:room work-room
+              :run/id id
+              ;; Host-only affine registrar. WorldSetup code may acquire several
+              ;; live resources, but cannot transfer this process-local
+              ;; authority to SCI or durable definitions.
+              :register-cleanup! (fn [cleanup] (register-cleanup! rc cleanup))})))
          (catch Throwable t
            (rethrow-cancelled t)
            (throw (ex-info (str "Run world setup failed: " (ex-message t))
