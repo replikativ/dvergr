@@ -1470,6 +1470,23 @@
                      :room-id (:id room)
                      :run-id (:run-id @(:meta work-room))}))))
 
+(defn ^:no-doc with-settlement-record-use!
+  "Keep the exact Run record Room alive through a synchronous settlement and
+   its compensation. A terminal retry stays owned by the pending close."
+  [record-room fork f]
+  (if (:store record-room)
+    (preparation/with-host-operation!
+      record-room {:exclusive-key [::settlement-record (:incarnation fork)]} (fn [_] (f)))
+    (f)))
+
+(defn- join-settlement-record-users! [room remaining]
+  (let [users #(filterv (fn [{:keys [exclusive-key]}]
+                          (and (vector? exclusive-key) (= ::settlement-record (first exclusive-key))))
+                        (preparation/open-leases room))]
+    (doseq [lease (users)]
+      (try ((:join! lease) (remaining)) (catch Throwable _ nil)))
+    (mapv (comp second :exclusive-key) (users))))
+
 (defn close-room!
   "Close `room`: everything it ran stops and is joined, then it leaves the
    registry.
@@ -1588,10 +1605,12 @@
                        ;; forks settled before whose close left work open:
                        ;; their worlds are released only once it exited, so
                        ;; this room's world is not ended under them
+                         record-users (join-settlement-record-users! room remaining)
                          settling (resume-settlement-closes! room (remaining))
                          open (cond (seq live-run-worlds) {:run-worlds live-run-worlds}
                                     (seq held) {:unpublished-fork true}
                                     (seq settling) {:settlement-closes settling}
+                                    (seq record-users) {:settlement-record-users record-users}
                                     (not (join-run-world-finish! room remaining))
                                     {:owning-run (:run-id @(:meta room))}
                                     :else (join-room! room admitted-run-ids deadline))

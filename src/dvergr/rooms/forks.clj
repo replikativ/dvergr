@@ -116,13 +116,16 @@
            (when record
              (agent-run/update-durable-settlement! record run-id :discarded reason)))]
      (try
-       (d/discard-deferred fork durable-claim! durable-abort!
-                           (when record
-                             {:record-room record
-                              :mark-pending! #(agent-run/update-durable-settlement!
-                                               record run-id :discarded :discard-recovery-required)
-                              :after-discard! durable-complete!}))
-       (discard-result fork)
+       (d/with-settlement-record-use!
+         record fork
+         (fn []
+           (d/discard-deferred fork durable-claim! durable-abort!
+                               (when record
+                                 {:record-room record
+                                  :mark-pending! #(agent-run/update-durable-settlement!
+                                                   record run-id :discarded :discard-recovery-required)
+                                  :after-discard! durable-complete!}))
+           (discard-result fork)))
        (catch Throwable error
          (assoc (discard-result fork) :ok? false :error (ex-message error)))))))
 
@@ -715,35 +718,37 @@
            complete! (fn []
                        (when record
                          (agent-run/update-durable-settlement! record run-id :discarded reason)))
-           {:keys [outcome settlement in-progress?]}
-           (d/discard-outcome fork
-                              (when record
-                                {:record-room record
-                                 :claim! #(agent-run/update-durable-settlement!
-                                           record run-id :recovery-required :discard-recovery-required)
-                                 :mark-pending! #(agent-run/update-durable-settlement!
-                                                  record run-id :discarded :discard-recovery-required)
-                                 :after-discard! complete!}))]
-       (cond
-         (and (= :lost outcome) (or in-progress? (not= :discarded (:op settlement))))
-         {:ok? false
-          :error (str "fork " (:id fork) (if in-progress? " is being " " was ") (name (:op settlement)))}
+           opts (when record
+                  {:record-room record
+                   :claim! #(agent-run/update-durable-settlement!
+                             record run-id :recovery-required :discard-recovery-required)
+                   :mark-pending! #(agent-run/update-durable-settlement!
+                                    record run-id :discarded :discard-recovery-required)
+                   :after-discard! complete!})]
+       (d/with-settlement-record-use!
+         record fork
+         (fn []
+           (let [{:keys [outcome settlement in-progress?]} (d/discard-outcome fork opts)]
+             (cond
+               (and (= :lost outcome) (or in-progress? (not= :discarded (:op settlement))))
+               {:ok? false
+                :error (str "fork " (:id fork) (if in-progress? " is being " " was ") (name (:op settlement)))}
 
-         (or (= :discarded outcome)
-             (and (= :lost outcome) (not in-progress?) (= :discarded (:op settlement))))
-         (if (d/settlement-report fork)
-           (let [result (discard-result fork)]
-             (if (:ok? result)
-               (do
-                 ;; A completed low-level discard may have no Run projection.
-                 ;; Preserve the reason a previous workflow already recorded.
-                 (when (and record (not= :discarded (:run/settlement-status (agent-run/run record run-id))))
-                   (complete!))
-                 {:ok? true})
-               result))
-           (do (complete!) {:ok? true}))
+               (or (= :discarded outcome)
+                   (and (= :lost outcome) (not in-progress?) (= :discarded (:op settlement))))
+               (if (d/settlement-report fork)
+                 (let [result (discard-result fork)]
+                   (if (:ok? result)
+                     (do
+                       ;; A completed low-level discard may have no Run projection.
+                       ;; Preserve the reason a previous workflow already recorded.
+                       (when (and record (not= :discarded (:run/settlement-status (agent-run/run record run-id))))
+                         (complete!))
+                       {:ok? true})
+                     result))
+                 (do (complete!) {:ok? true}))
 
-         :else {:ok? false :error "fork has no completed discard acknowledgement"}))
+               :else {:ok? false :error "fork has no completed discard acknowledgement"})))))
      (catch Throwable t
        {:ok? false :error (ex-message t) :settlement (d/settlement-report fork)}))))
 

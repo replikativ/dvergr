@@ -438,7 +438,11 @@
                   (fn [owner id status reason]
                     (when (and (= id run-id) (= :review-rejected reason))
                       (deliver entered true)
-                      (deref unblock 10000 nil))
+                      (loop []
+                        (when (= ::interrupted
+                                 (try (deref unblock 10000 nil)
+                                      (catch InterruptedException _ ::interrupted)))
+                          (recur))))
                     (original owner id status reason))]
       (let [discarding (future (forks/discard! fork))]
         (try
@@ -447,6 +451,39 @@
           (let [close (d/close-room! record-room {:deadline-ms 300})]
             (is (= :stuck (:status close)))
             (is (contains? (get-in close [:open :settlement-closes]) (:id fork)))
+            (is (not (spindel/released? (:ctx record-room)))))
+          (finally (deliver unblock true)))
+        (is (:ok? (deref discarding 5000 {})))))))
+
+(deftest a-record-rooms-close-cannot-release-stores-during-discard-preparation
+  (let [record-room (test-room "ack-discard-preparation-record")
+        world-parent (test-room "ack-discard-preparation-parent")
+        r (evaluate! record-room (team {:kind :echo})
+                     (definition :test/discard-preparation-record {:world {:isolation :ctx :settlement :review}})
+                     (evaluator (atom 0)) {:world-parent world-parent})
+        run-id (get-in r [:value :run/id])
+        fork (registry/lookup (get-in r [:value :run/result :run/world]))
+        original run/update-durable-settlement!
+        entered (promise)
+        unblock (promise)]
+    (with-redefs [run/update-durable-settlement!
+                  (fn [owner id status reason]
+                    (when (and (= id run-id) (= :recovery-required status)
+                               (= :discard-recovery-required reason))
+                      (deliver entered true)
+                      (loop []
+                        (when (= ::interrupted
+                                 (try (deref unblock 10000 nil)
+                                      (catch InterruptedException _ ::interrupted)))
+                          (recur))))
+                    (original owner id status reason))]
+      (let [discarding (future (forks/discard! fork))]
+        (try
+          (is (true? (deref entered 5000 false)))
+          (is (= :settling (d/fork-status fork)))
+          (let [close (d/close-room! record-room {:deadline-ms 300})]
+            (is (= :stuck (:status close)))
+            (is (= [(:incarnation fork)] (get-in close [:open :settlement-record-users])))
             (is (not (spindel/released? (:ctx record-room)))))
           (finally (deliver unblock true)))
         (is (:ok? (deref discarding 5000 {})))))))
