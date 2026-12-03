@@ -49,6 +49,11 @@
   [scope f]
   (binding [*cancel-scope* scope] (f)))
 
+(defn cancelled?
+  "Whether the current cancellable host work has received cancellation."
+  []
+  (boolean (some-> *cancel-scope* :cancelled deref)))
+
 (defn- run-hook
   "Run cancel hook `h`; its failure, logged, or nil. One failing hook never
    keeps the others (or the interrupt after them) from running."

@@ -7,6 +7,7 @@
             [dvergr.model.chat :as chat]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.runtime.host :as host]
+            [dvergr.runtime.host-scope :as host-scope]
             [org.replikativ.spindel.core :as spindel]
             [dvergr.model.provider :as p]
             [dvergr.model.gateway :as gateway])
@@ -50,26 +51,36 @@
     f))
 
 (deftest a-stalled-stream-cancels-the-call-and-is-closed
-  ;; spec-v2 K5: the stall bound is an owned timer task in the provider call's
-  ;; task; the stalled call is cancelled, its on-cancel! closes the stream
   (let [calls (atom 0)
         closed (promise)
+        worker-exited (promise)
+        exited-before-interrupt (promise)
+        cancel! host-scope/cancel!
         w (rctx/world)]
     (try
-      (with-stub-provider
-        (fn [& _] (swap! calls inc) {:status 200 :body (silent-stream closed)})
-        (fn []
-          (let [started (System/currentTimeMillis)
-                t (binding [chat/*stream-idle-ms* 300
-                            spindel/*world* w]
-                    (spindel/task (host/stall-bounded
-                                   (chat/chat [{:role "user" :content "hi"}] {:model "m" :provider :test-stream}))))
-                e (try (spindel/value t 10000 ::timeout) (catch clojure.lang.ExceptionInfo e e))]
-            (is (= ::host/stalled (:type (ex-data e))) (pr-str e))
-            (is (true? (spindel/await-joined t 5000 false)) "the call joined")
-            (is (realized? closed) "the stalled stream was closed")
-            (is (= 1 @calls) "a stalled call is not asked again inside the call")
-            (is (< (- (System/currentTimeMillis) started) 10000) "within the stall bound, not forever"))))
+      (with-redefs-fn
+        {#'chat/calculate-backoff (constantly 0)
+         #'host-scope/cancel! (fn [scope]
+                                (let [result (cancel! scope)]
+                                  ;; Let the worker see the failed read before
+                                  ;; the host cancellation path interrupts it.
+                                  (deliver exited-before-interrupt (deref worker-exited 5000 false))
+                                  result))}
+        #(with-stub-provider
+           (fn [& _] (swap! calls inc) {:status 200 :body (silent-stream closed)})
+           (fn []
+             (let [t (binding [chat/*stream-idle-ms* 300
+                               spindel/*world* w]
+                       (spindel/task (host/stall-bounded
+                                      (try
+                                        (chat/chat [{:role "user" :content "hi"}] {:model "m" :provider :test-stream})
+                                        (finally (deliver worker-exited true))))))
+                   e (try (spindel/value t 10000 ::timeout) (catch clojure.lang.ExceptionInfo e e))]
+               (is (= ::host/stalled (:type (ex-data e))) (pr-str e))
+               (is (true? (spindel/await-joined t 5000 false)) "the call joined")
+               (is (realized? closed) "the stalled stream was closed")
+               (is (true? (deref exited-before-interrupt 5000 false)))
+               (is (= 1 @calls) "closing a stalled stream does not dispatch again")))))
       (finally
         (spindel/release-world! w)
         (is (true? (spindel/await-complete w 5000 false)))))))
