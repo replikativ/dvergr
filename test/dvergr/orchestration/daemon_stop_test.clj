@@ -3,8 +3,10 @@
    registered and reachable with the control world and the root discourse
    room; a later stop resumes its join."
   (:require [clojure.test :refer [deftest is testing]]
+            [dvergr.actors :as actors]
             [dvergr.discourse :as d]
             [dvergr.orchestration.daemon :as daemon]
+            [dvergr.orchestration.stats :as stats]
             [dvergr.room.registry :as rreg]
             [dvergr.runtime.control :as control]
             [dvergr.runtime.ctx :as rctx]
@@ -167,3 +169,86 @@
       (finally
         (deliver release true)
         (when (identical? ctl (control/current)) (control/stop! ctl))))))
+
+(deftest stop-keeps-the-stores-while-dashboard-stats-refresh-and-a-later-stop-resumes
+  (let [ctl (control/create!)
+        status (atom :running)
+        dmn {:status status :control ctl}
+        room (d/room :held-stats-at-stop (rctx/world))
+        gate (CountDownLatch. 1)
+        entered (promise)
+        interrupted (promise)
+        refreshes (atom [])
+        releases (atom 0)
+        real-stop control/stop!]
+    (try
+      (with-redefs-fn
+        {#'stats/query-cost (fn [agent-id]
+                              (swap! refreshes conj agent-id)
+                              (deliver entered true)
+                              (await-uninterruptibly! gate interrupted)
+                              0.0)
+         #'control/stop! (fn [c] (real-stop c 200))
+         #'srooms/release-room-stores! (fn [] (swap! releases inc))
+         #'daemon/release-home! (fn [] nil)}
+        (fn []
+          (stats/get-stats :held-stats {:summary? false})
+          (is (true? (deref entered 5000 false)))
+          (is (= {:status :stuck :rooms {:stats :running}}
+                 (daemon/stop! dmn {:deadline-ms 200})))
+          (is (true? (deref interrupted 1000 false)))
+          (is (zero? @releases) "no store released under the refresh")
+          (is (identical? room (rreg/lookup (:id room))))
+          (is (identical? ctl (control/current)))
+          (stats/get-stats :late-stats {:summary? false})
+          (.countDown gate)
+          (is (= :stopped (daemon/stop! dmn {:deadline-ms 5000})))
+          (is (= [:held-stats] @refreshes))
+          (is (= 1 @releases))
+          (is (nil? (rreg/lookup (:id room))))
+          (is (nil? (control/current)))))
+      (finally
+        (.countDown gate)
+        (when (identical? ctl (control/current)) (control/stop! ctl))
+        (d/close-room! room)
+        (stats/clear-cache!)))))
+
+(deftest abort-start-keeps-the-stores-while-a-forced-refresh-runs
+  (let [ctl (control/create!)
+        room (d/room :held-forced-stats-at-abort (rctx/world))
+        gate (CountDownLatch. 1)
+        entered (promise)
+        finished (promise)
+        interrupted (promise)
+        releases (atom 0)
+        real-stop control/stop!]
+    (try
+      (with-redefs-fn
+        {#'actors/online-ids (constantly [:forced-stats])
+         #'stats/query-cost (fn [_]
+                              (deliver entered true)
+                              (await-uninterruptibly! gate interrupted)
+                              0.0)
+         #'control/stop! (fn [c] (real-stop c 200))
+         #'srooms/release-room-stores! (fn [] (swap! releases inc))
+         #'daemon/release-home! (fn [] nil)}
+        (fn []
+          (future (stats/refresh-all!) (deliver finished true))
+          (is (true? (deref entered 5000 false)))
+          (is (= {:status :stuck :rooms {:stats :running}}
+                 (daemon/abort-start! {:deadline-ms 200})))
+          (is (not (realized? finished)) "the forced refresh still blocks its caller")
+          (is (zero? @releases) "no store released under the forced refresh")
+          (is (identical? room (rreg/lookup (:id room))))
+          (is (identical? ctl (control/current)))
+          (.countDown gate)
+          (is (true? (deref finished 5000 false)))
+          (is (= :aborted (daemon/abort-start! {:deadline-ms 5000})))
+          (is (= 1 @releases))
+          (is (nil? (rreg/lookup (:id room))))
+          (is (nil? (control/current)))))
+      (finally
+        (.countDown gate)
+        (when (identical? ctl (control/current)) (control/stop! ctl))
+        (d/close-room! room)
+        (stats/clear-cache!)))))

@@ -169,15 +169,39 @@
                  :data {:agent-id agent-id :error (.getMessage e)}}
                 "Stats cost refresh failed"))))
 
+(defn- start-refresh! [{:keys [world stats-refreshes]} start!]
+  ;; Shutdown fences admission under this lock before it snapshots the tasks.
+  (locking stats-refreshes
+    (when-not (:stopping? @stats-refreshes)
+      (let [task (binding [spindel/*world* world] (start!))]
+        (swap! stats-refreshes update :tasks conj task)
+        (spindel/on-joined task #(swap! stats-refreshes update :tasks disj task))
+        task))))
+
+(defn stop-refreshes!
+  "Fence new refreshes and cancel and join the admitted tasks before room
+   teardown. A refresh still running at the deadline stays tracked for the
+   next stop. Other control-world work can continue during room shutdown."
+  [timeout-ms]
+  (if-let [refreshes (:stats-refreshes (control/current))]
+    (let [deadline (+ (System/nanoTime) (* 1000000 (long timeout-ms)))
+          tasks (locking refreshes (:tasks (swap! refreshes assoc :stopping? true)))]
+      (doseq [task tasks]
+        (try (spindel/cancel-task! task) (catch Throwable _ nil)))
+      (every? (fn [task]
+                (let [remaining (max 0 (quot (- deadline (System/nanoTime)) 1000000))]
+                  (true? (spindel/await-joined task remaining false))))
+              tasks))
+    true))
+
 (defn- refresh-async!
   "Run `(f)` as host work of a task in the daemon's control world (O1, Q5):
-   its stop joins it; a model stream it reads has its stall bound (K5).
+   store teardown joins it; a model stream it reads has its stall bound (K5).
    Without a running daemon nothing is refreshed in the background (the
    cached stats are served)."
-  [f]
-  (when-let [c (control/current)]
-    (try (binding [spindel/*world* (:world c)]
-           (spindel/task (host/stall-bounded (f))))
+  [control f]
+  (when control
+    (try (start-refresh! control #(spindel/task (host/stall-bounded (f))))
          ;; a stopping daemon's world refuses new work
          (catch Throwable _ nil)))
   nil)
@@ -219,21 +243,26 @@
    The cache is a host registry: no world needs to be bound."
   ([agent-id] (get-stats agent-id {:summary? true}))
   ([agent-id {:keys [summary?]}]
-   (let [cached (cache-get agent-id)
+   (let [control (control/current)
+         cached (cache-get agent-id)
          now (System/currentTimeMillis)
          cost-stale? (> (- now (or (:cost-refreshed-at cached) 0)) cost-ttl-ms)]
      (when cost-stale?
-       (refresh-async! #(refresh-cost! agent-id)))
+       (refresh-async! control #(refresh-cost! agent-id)))
      (when (and summary?
                 (or (nil? (:summary cached))
                     (> (- now (or (:summary-refreshed-at cached) 0)) summary-ttl-ms)))
-       (refresh-async! #(refresh-summary! agent-id)))
+       (refresh-async! control #(refresh-summary! agent-id)))
      (or cached {:cost-dollars nil :last-active nil :last-active-str nil :summary nil}))))
 
 (defn refresh-all!
   "Force-refresh stats for all registered agents. Blocks for cost queries,
    fires async for LLM summaries."
   []
-  (doseq [agent-id (actors/online-ids)]
-    (refresh-cost! agent-id)
-    (refresh-async! #(refresh-summary! agent-id))))
+  (let [control (control/current)]
+    (doseq [agent-id (actors/online-ids)]
+      (if control
+        (when-let [task (start-refresh! control #(spindel/task (host/uninterrupted (refresh-cost! agent-id))))]
+          (spindel/await-joined task))
+        (refresh-cost! agent-id))
+      (refresh-async! control #(refresh-summary! agent-id)))))

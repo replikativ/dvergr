@@ -37,6 +37,7 @@
             [dvergr.channels.core :as channels]
             [dvergr.channels.telegram :as tg]
             [dvergr.actors :as actors]
+            [dvergr.orchestration.stats :as stats]
             [dvergr.agent.ops :as ops]
             [dvergr.model.registry :as registry]
             [dvergr.model.api.claude-code :as cc]
@@ -1198,35 +1199,40 @@
                 nil))))))
 
 (defn release-rooms!
-  "The teardown of a daemon's stop and of the lite client's (spec L7): close
-   every registered Room, then drain the ledgers of the Room stores this
-   process holds (`rooms/released-ledgers`, with those an earlier stuck stop
-   left stopping) and release those stores. Returns nil once released.
+  "The teardown of a daemon's stop and of the lite client's (spec L7): join
+   dashboard stats refreshes, close every registered Room, then drain the
+   ledgers of the Room stores this process holds (`rooms/released-ledgers`,
+   including those from an earlier stuck stop) and release those stores.
+   Returns nil once released.
    Otherwise everything a later call needs to resume stays (the room
    contexts, the stores, the discourse root and the control world) and it
-   returns what is stuck: the Rooms that missed the deadline,
-   `{:ledgers {ledger why}}` (`lifecycle/drain!`), or `{:run-worlds {fork-id
-   run-id}}` when a Run in a fork did not stop (`discourse/stop-forks!`
-   leaves its fork tree as it is, and no Room is closed). The forks and the
-   Rooms share one deadline (`:deadline-ms`)."
+   returns what is stuck: `{:stats :running}` for a live refresh, the Rooms
+   that missed the deadline, `{:ledgers {ledger why}}` (`lifecycle/drain!`),
+   or `{:run-worlds {fork-id run-id}}` for a Run still active in a fork
+   (`discourse/stop-forks!` preserves its fork tree). Stats refreshes,
+   forks and Rooms share one deadline (`:deadline-ms`)."
   [opts]
-  ;; one deadline for the forks and the rooms; the ledgers' drain has its own
+  ;; one deadline through room close; the ledgers' drain has its own
   (let [deadline (+ (System/nanoTime) (* 1000000 (long (:deadline-ms opts d/default-close-deadline-ms))))
-        remaining #(max 0 (quot (- deadline (System/nanoTime)) 1000000))
-        ;; F11: fork runtimes close, their wallets return and their settlement
-        ;; records are left to boot cleanup (F6a), before their parents close
-        {:keys [not-abandoned held]} (d/stop-forks! {:deadline-ms (remaining)})]
-    (when (seq not-abandoned)
-      (tel/log! {:level :warn :id :daemon/forks-not-abandoned :data {:forks not-abandoned}}
-                "The layer cannot abandon forks at stop: their parents' end discards them"))
-    (if (seq held)
-      ;; a Run still lives in a fork tree, which was neither abandoned nor
-      ;; closed: closing the rooms now would end its parent and discard
-      ;; forks never abandoned to boot cleanup
-      (do (tel/log! {:level :warn :id :daemon/run-worlds-held :data {:run-worlds held}}
-                    "Runs did not stop in time: their fork trees stay; stop again to resume")
-          {:run-worlds held})
-      (release-rooms-after-forks! opts (remaining)))))
+        remaining #(max 0 (quot (- deadline (System/nanoTime)) 1000000))]
+    (if-not (stats/stop-refreshes! (remaining))
+      (do (tel/log! {:level :warn :id :daemon/stats-running}
+                    "Stats refreshes did not stop in time; stop again to resume")
+          {:stats :running})
+      ;; F11: fork runtimes close, their wallets return and their settlement
+      ;; records are left to boot cleanup (F6a), before their parents close
+      (let [{:keys [not-abandoned held]} (d/stop-forks! {:deadline-ms (remaining)})]
+        (when (seq not-abandoned)
+          (tel/log! {:level :warn :id :daemon/forks-not-abandoned :data {:forks not-abandoned}}
+                    "The layer cannot abandon forks at stop: their parents' end discards them"))
+        (if (seq held)
+          ;; a Run still lives in a fork tree, which was neither abandoned nor
+          ;; closed: closing the rooms now would end its parent and discard
+          ;; forks never abandoned to boot cleanup
+          (do (tel/log! {:level :warn :id :daemon/run-worlds-held :data {:run-worlds held}}
+                        "Runs did not stop in time: their fork trees stay; stop again to resume")
+              {:run-worlds held})
+          (release-rooms-after-forks! opts (remaining)))))))
 
 (defn- stop-ingress!
   [daemon]
@@ -1267,16 +1273,17 @@
   "Orderly shutdown of the daemon (spec L7).
 
    1. Stop ingress: the GC loop, agents, HTTP, MCP, mail, channels
-   2. Ask every Room to close and join each with the time left
+   2. Join stats refreshes, then close and join every Room with the time left
    3. Clear the host slots (root discourse room) and stop the control plane
 
    Returns `:stopped`. Otherwise it returns `{:status :stuck …}` and a later
    `stop!` resumes (ingress is already stopped): `:ingress` when a GC sweep
    or a mail sync still runs (nothing is released under it); `:rooms` when
-   some Rooms miss the deadline (they stay registered and reachable, and
-   the daemon keeps their contexts and stores, the root discourse room and
-   the control world); `:control` when the control world did not complete
-   (the home stays claimed). Opts: `:deadline-ms` for the rooms' joins
+   a stats refresh or room teardown misses the deadline (open Rooms stay
+   registered and reachable, and the daemon keeps their contexts and stores,
+   the root discourse room and the control world); `:control` when the
+   control world did not complete (the home stays claimed). Opts:
+   `:deadline-ms` for stats and room joins
    (default `d/default-close-deadline-ms`)."
   ([daemon] (stop! daemon {}))
   ([daemon opts]

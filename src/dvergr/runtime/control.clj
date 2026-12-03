@@ -23,7 +23,7 @@
             [org.replikativ.spindel.core :as spindel]
             [taoensso.telemere :as tel]))
 
-(defrecord Control [world peer-bus tree])
+(defrecord Control [world peer-bus tree stats-refreshes])
 
 (defmethod print-method Control [_ ^java.io.Writer w]
   (.write w "#Control{}"))
@@ -44,7 +44,8 @@
   (let [w (rctx/world)
         c (->Control w
                      (bus/create-bus {:ctx w})
-                     (spindel/signal w {:roots [] :agents [] :built-at (java.util.Date.)}))]
+                     (spindel/signal w {:roots [] :agents [] :built-at (java.util.Date.)})
+                     (atom {:stopping? false :tasks #{}}))]
     (when-not (compare-and-set! current* nil c)
       (spindel/release-world! w)
       (throw (ex-info "A daemon control plane is already running in this process"
