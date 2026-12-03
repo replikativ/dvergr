@@ -1484,6 +1484,17 @@
       (try ((:join! lease) (remaining)) (catch Throwable _ nil)))
     (mapv :settlement-record (users))))
 
+(defn- open-child-settlements [room remaining]
+  (when (and (world-owner? room) (nil? (fork-handle room)) (spindel/complete? (:ctx room)))
+    ;; Engine completion starts the parent-ended cascade. A child hook may
+    ;; still use the root's stores. Return a portable, per-child close report.
+    (into {}
+          (map (fn [[id {:keys [meta last-error hook-error] :as status}]]
+                 [(get meta :room-id id)
+                  (cond-> (select-keys status [:fork/id :status :cleanup :hook-status :pending-children])
+                    (or hook-error last-error) (assoc :error (ex-message (or hook-error last-error))))]))
+          (ygg/await-child-settlements! (:ctx room) (remaining)))))
+
 (defn close-room!
   "Close `room`: everything it ran stops and is joined, then it leaves the
    registry.
@@ -1620,18 +1631,10 @@
                                                                         (throw e))))]
                                                          (when (= :stuck (:status r)) [(:id fork) (:open r)]))))
                                           (remove #(contains? held (:id %)) stuck-forks))
-                         ;; Engine completion starts the adapter's parent-ended cascade.
-                         ;; Its hooks may still need this root's stores and registry entry.
-                         children (when (and (world-owner? room) (nil? (fork-handle room))
-                                             (spindel/complete? (:ctx room)))
-                                    (ygg/await-child-settlements! (:ctx room) (remaining)))
+                         children (open-child-settlements room remaining)
                          open (cond-> open
                                 (seq open-forks) (assoc :forks open-forks)
-                                (seq children)
-                                (update :settlement-closes merge
-                                        (into {} (map (fn [[id status]]
-                                                        [(get-in status [:meta :room-id] id) status]))
-                                              children)))]
+                                (seq children) (update :settlement-closes merge children))]
                      (cond
                        open
                        (do (swap! (:meta room) update fork-transfer-state-key assoc
@@ -2073,6 +2076,27 @@
                       {:type ::settlement-close-pending :fork/id (:id fork)
                        :open open :cleanup cleanup})))))
 
+(defn- project-parent-ended-run! [fork reason]
+  (when-let [{:keys [id room-id incarnation]} (:dvergr/recorded-run @(:meta fork))]
+    (let [record (rreg/lookup room-id)
+          project! #(agent-run/update-durable-settlement! record id :discarded reason)]
+      (when-not (and record (= incarnation (:incarnation record)))
+        (throw (ex-info "The Run's original record room is unavailable"
+                        {:type ::settlement-record-unavailable :run/id id :room-id room-id
+                         :incarnation incarnation})))
+      (if (or (and (world-owner? record)
+                   (some #(identical? (:ctx record) %) (rest (fork-world-ancestry fork))))
+              (identical? record (:record-room (get @pending-closes (:incarnation fork)))))
+        ;; The ancestor obligation or a previously admitted receipt retains it.
+        (project!)
+        (with-settlement-record-use!
+          record fork
+          (fn []
+            ;; A failed write hands custody from this lease to the recovery
+            ;; receipt before the lease exits and the record room can close.
+            (track-settlement-close! fork :discard record)
+            (project!)))))))
+
 (defn- settlement-hooks!
   "What a settled fork owes beyond the layer (`dvergr.system.forks/settled!`):
    on a merge into a durable room the grants of the adopted child-only
@@ -2088,11 +2112,7 @@
                      (some? (fork-handle parent)))]
     (forks/settled! operation (:id (fork-handle fork)) payload into-fork?))
   (when (and (= :discard operation) (#{:parent-ended :parent-discarded} (:reason payload)))
-    (when-let [run-id (:run-id @(:meta fork))]
-      (when-let [record (rreg/lookup (or (:record-room-id @(:meta fork)) (:parent-id fork)))]
-        ;; Failed construction can leave a fork without an admitted Run.
-        (when (agent-run/run record run-id)
-          (agent-run/update-durable-settlement! record run-id :discarded (:reason payload)))))))
+    (project-parent-ended-run! fork (:reason payload))))
 
 (defn- fork-discarded!
   "The layer's `:on-discard` of a `:ctx` fork room."
@@ -2343,7 +2363,7 @@
    without a layer record."
   [fork]
   (when-let [f (fork-handle fork)]
-    (let [{:keys [status cleanup hook-status close-report last-error pending-children acknowledged?]} (ygg/status f)
+    (let [{:keys [status cleanup hook-status close-report last-error hook-error pending-children acknowledged?]} (ygg/status f)
           pending (get @pending-closes (:incarnation fork))
           runtime (cond
                     (:open pending) {:open (:open pending)}
@@ -2362,7 +2382,9 @@
                :cleanup cleanup
                :hook hook-status
                :complete? (and (true? acknowledged?) (= :closed runtime))}
-        (seq pending-children) (assoc :pending-children pending-children)))))
+        (seq pending-children) (assoc :pending-children pending-children)
+        (= ::settlement-record-unavailable (:type (ex-data hook-error)))
+        (assoc :hook-error (ex-data hook-error))))))
 
 (defn- fork-new-entries
   "What a fork's bus logged after the fork point (host data, read before
@@ -2645,7 +2667,7 @@
                            fork-store
                            (atom (assoc (dissoc @(:meta room) :dvergr/owned-listeners
                                                 preparation/leases-key fork-transfer-state-key
-                                                none-claim-key ::stopped)
+                                                none-claim-key ::stopped :dvergr/recorded-run)
                                         :forked-from (:id room)
                                         ;; the durable room whose grants govern
                                         ;; every fork below it

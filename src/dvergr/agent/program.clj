@@ -1718,6 +1718,7 @@
                       (cond-> {:id id :kind :agent-task :provenance provenance
                                :native-controls
                                {:world-finish world-finish
+                                :work-room-meta (:meta work-room)
                                 :settlement-observer
                                 #(dispatch/dispatch-accounting-state (:dispatch-owner rc))}}
                         parent-run (assoc :parent parent-run)

@@ -599,6 +599,11 @@
         ;; fence check: teardown can see either no Run or the fully admitted
         ;; Run, never a durable-but-unowned half-admission.
         (admit-durable! entry run resume)
+        ;; Only a durably admitted Run owes its control room a later
+        ;; parent-ended projection. Keep its identity without holding its store.
+        (when-let [world-meta (and (:store room) (:work-room-meta native-controls))]
+          (swap! world-meta assoc :dvergr/recorded-run
+                 {:id (:run/id run) :room-id (:id room) :incarnation (:incarnation room)}))
         (locking lifecycle-lock
           (publish-admitted! room parent run entry))))
      (replay-child-cancellation! room parent (:run/id run))

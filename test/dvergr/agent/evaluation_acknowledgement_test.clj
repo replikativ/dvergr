@@ -18,6 +18,7 @@
             [dvergr.agent.roster :as roster]
             [dvergr.agent.run :as run]
             [dvergr.agent.trajectory :as trajectory]
+            [dvergr.agent.world :as world]
             [dvergr.artifact :as artifact]
             [dvergr.chat.agent :as chat-agent]
             [dvergr.chat.schema :as chat-schema]
@@ -459,6 +460,71 @@
     (is (nil? (registry/lookup (:id fork))))
     (is (= [:discarded :parent-ended]
            ((juxt :run/settlement-status :run/settlement-reason) (run/run record-room run-id))))))
+
+(deftest an-implicit-settlement-retains-its-independent-record-room-through-the-write
+  (let [record-room (test-room "implicit-record")
+        parent (test-room "implicit-fixture")
+        result (evaluate! record-room (team {:kind :echo})
+                          (definition :test/implicit-record {:world {:isolation :ctx :settlement :review}})
+                          (evaluator (atom 0)) {:world-parent parent})
+        id (get-in result [:value :run/id])
+        entered (promise)
+        unblock (promise)
+        write! run/update-durable-settlement!]
+    (with-redefs [run/update-durable-settlement!
+                  (fn [room run-id status reason]
+                    (when (and (= id run-id) (= :parent-ended reason))
+                      (deliver entered true)
+                      (loop []
+                        (when (= ::interrupted
+                                 (try (deref unblock 10000 nil)
+                                      (catch InterruptedException _ ::interrupted)))
+                          (recur))))
+                    (write! room run-id status reason))]
+      (let [closing (future (d/close-room! parent {:deadline-ms 5000}))]
+        (try
+          (is (true? (deref entered 5000 false)))
+          (is (= :stuck (:status (d/close-room! record-room {:deadline-ms 100}))))
+          (is (identical? record-room (registry/lookup (:id record-room))))
+          (is (not (spindel/released? (:ctx record-room))))
+          (finally (deliver unblock true)))
+        (is (nil? (deref closing 10000 ::timeout)))))
+    (is (= :parent-ended (:run/settlement-reason (run/run record-room id))))
+    (is (nil? (d/close-room! record-room)))))
+
+(deftest an-implicit-settlement-requires-its-original-record-incarnation
+  (let [record-room (test-room "implicit-original")
+        parent (test-room "implicit-fixture")
+        result (evaluate! record-room (team {:kind :echo})
+                          (definition :test/implicit-replacement {:world {:isolation :ctx :settlement :review}})
+                          (evaluator (atom 0)) {:world-parent parent})
+        id (get-in result [:value :run/id])
+        fork (registry/lookup (get-in result [:value :run/result :run/world]))
+        stuck! #(do (is (= :stuck (:status (d/close-room! parent {:deadline-ms 5000}))))
+                    (is (= ::d/settlement-record-unavailable
+                           (get-in (d/settlement-report fork) [:hook-error :type]))))]
+    ;; Remove the registry entry while keeping the original fixture store
+    ;; alive, so the same incarnation can return after the two refusals.
+    (registry/unregister! (:id record-room))
+    (try
+      (stuck!)
+      (let [replacement (d/make-room {:id (:id record-room) :ctx (rctx/world) :store (memory/make)})]
+        (try
+          (stuck!)
+          (is (nil? (run/run replacement id)))
+          (is (= :review (:run/settlement-status (run/run record-room id))))
+          (finally (d/close-room! replacement))))
+      (finally (registry/register! record-room)))
+    (is (nil? (d/close-room! parent {:deadline-ms 5000})))
+    (is (= :parent-ended (:run/settlement-reason (run/run record-room id))))))
+
+(deftest a-workspace-without-an-admitted-run-owes-no-record-projection
+  (let [record-room (test-room "unused-record")
+        parent (test-room "unused-fixture")
+        fork (:work (world/open! parent (random-uuid) :review record-room))]
+    (is (nil? (d/close-room! record-room)))
+    (is (nil? (d/close-room! parent)))
+    (is (:complete? (d/settlement-report fork)))))
 
 (deftest a-record-rooms-close-waits-for-a-discard-acknowledgment
   (let [record-room (test-room "ack-discard-record")
