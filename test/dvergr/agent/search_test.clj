@@ -414,6 +414,27 @@
           (is (= [:merged :settled] ((juxt :search/outcome :search/status) done)))
           (is (nil? (:search/settlement done))))))))
 
+(deftest search-fallback-writes-do-not-replace-a-concurrent-recovery-marker
+  (with-room :search-settlement-marker-race
+    (fn [room]
+      (let [[member] (held room 1 search/speculative-effects)
+            run-id (get-in member [:attempt :attempt/receipt :attempt/run-id])
+            update! run/update-durable-settlement!
+            race #(update! room run-id :merged :merge-recovery-required)
+            check #(let [row (run/run room run-id)]
+                     (is (= [:merged :merge-recovery-required]
+                            ((juxt :run/settlement-status :run/settlement-reason) row))))]
+        (with-redefs [run/update-durable-settlement!
+                      (fn [& args]
+                        (race)
+                        (apply update! args))]
+          (is (false? (#'search/project-merged! room member)))
+          (check)
+          (update! room run-id :review :test-reset)
+          (is (= :merge-recovery-required
+                 (:recovery-reason (#'search/recovery-result! room member nil))))
+          (check))))))
+
 (deftest only-a-landed-merge-is-evidence
   ;; a message-only fork's settlement claim (a :ctx fork's is its layer
   ;; record, port step 5c)

@@ -194,20 +194,23 @@
    the Run's settlement was not written: true once its Run reads `:merged`."
   [room member]
   (let [run-id (run-id-of member)]
-    (try (let [row (durable-run room run-id)]
-           (when (and (not= :merged (:run/settlement-status row))
-                      (not (teardown-recovery-reason row)))
-             (run/update-durable-settlement! room run-id :merged :search-selected)))
+    (try (run/update-durable-settlement! room run-id :merged :search-selected
+                                         #(and (not (contains? #{:merged :discarded} (:run/settlement-status %)))
+                                               (not (teardown-recovery-reason %))))
          (catch Throwable _ nil))
     (let [row (durable-run room run-id)]
       (and (= :merged (:run/settlement-status row))
            (not (teardown-recovery-reason row))))))
 
 (defn- recovery-result! [room member error]
-  (run/update-durable-settlement! room (run-id-of member)
-                                  :recovery-required :settlement-incomplete)
-  (cond-> {:outcome :recovery-required :status :incomplete}
-    error (assoc :error error)))
+  (let [row (run/update-durable-settlement! room (run-id-of member)
+                                            :recovery-required :settlement-incomplete
+                                            #(and (not (contains? #{:merged :discarded} (:run/settlement-status %)))
+                                                  (not (teardown-recovery-reason %))))
+        recovery (teardown-recovery-reason row)]
+    (cond-> {:outcome :recovery-required :status :incomplete}
+      error (assoc :error error)
+      recovery (assoc :recovery-reason recovery))))
 
 (defn- pending-teardown
   "A terminal layer decision and its outstanding teardown are separate.
@@ -219,7 +222,9 @@
         prior-report (:search/settlement prior)]
     (when (or reason
               (and (contains? #{:discarded :merged} decision) (false? (:complete? report)))
-              (and (nil? report) prior-report (not= status (:decision prior-report))))
+              (and (nil? report)
+                   (false? (:complete? prior-report))
+                   (not= status (:decision prior-report))))
       (cond-> {:status :incomplete
                :outcome (or (when (contains? #{:discarded :merged} decision) decision)
                             (when (contains? #{:discarded :merged} status) status)
@@ -254,26 +259,26 @@
                  (let [merged (attempt #(forks/merge! fork :expect-state (get-in member [:review :state])))
                        ;; the evidence first, before any store access can fail
                        substrate-merged? (confirmed-merged? fork)
-                       _ (when substrate-merged? (swap! merged-worlds conj (:world member)))
-                       run (durable)
                        report (or (:settlement merged) (d/settlement-report fork))
+                       joined? (and substrate-merged?
+                                    (or (not (d/fork-handle fork)) (:complete? report)))
+                       _ (when joined? (swap! merged-worlds conj (:world member)))
+                       run (durable)
                        pending (pending-teardown run report nil)]
                    (cond
                      pending
                      (assoc pending :error (:error merged))
                      (incomplete? fork)
                      (assoc (recovery-result! room member (:error merged)) :settlement report)
-                     (and (:ok? merged) (= :merged (:run/settlement-status run)) (nil? (rreg/lookup (:world member))))
+                     (and joined? (:ok? merged) (= :merged (:run/settlement-status run))
+                          (nil? (rreg/lookup (:world member))))
                      {:outcome :merged :status :settled}
                      ;; the substrate merged, its cleanup or projection did
                      ;; not: project the settlement again, never merge again
                      substrate-merged?
-                     (do (swap! merged-worlds conj (:world member))
-                         (if (and (project-merged! room member) (nil? (rreg/lookup (:world member))))
-                           {:outcome :merged :status :settled :error (:error merged)}
-                           ;; its cleanup did not finish (the world is still
-                           ;; registered): kept incomplete for the host
-                           {:outcome :merged :status :incomplete :error (:error merged)}))
+                     (if (and joined? (project-merged! room member) (nil? (rreg/lookup (:world member))))
+                       {:outcome :merged :status :settled :error (:error merged)}
+                       {:outcome :merged :status :incomplete :error (:error merged) :settlement report})
                      ;; another caller discarded it between release and merge
                      (= :discarded (:op (d/settlement fork)))
                      {:outcome :discarded :status :settled :error (:error merged)}
@@ -305,7 +310,8 @@
       (and (= :merged status) (nil? fork)) :merged
       ;; its substrate merged (recorded, or seen by this process), and its
       ;; settlement and cleanup have finished since
-      (or (and (= :merged (:search/outcome prior)) (= :incomplete (:search/status prior)))
+      (or (and (= :merged (:search/outcome prior))
+               (true? (:complete? (:search/settlement prior))))
           (contains? @merged-worlds (:world member)))
       (when (and (project-merged! room member) (nil? fork)) :merged)
       (= :discarded status) :discarded

@@ -852,8 +852,10 @@
 (defn update-durable-settlement!
   "Update the settlement axis of an already-quiesced Run. This is the durable
    half of a later human/agent decision on a retained review world. Execution
-   identity and status are preserved."
-  [room run-id status & [reason]]
+   identity and status are preserved. An optional predicate receives the
+   current Run under the same write lock. When it returns false, the Run
+   is returned without writing."
+  [room run-id status & [reason update?]]
   (when-not (keyword? status)
     (throw (ex-info "Run settlement status must be a keyword"
                     {:type ::invalid-settlement-status :status status})))
@@ -868,15 +870,17 @@
                           {:type ::run-not-found
                            :run/id run-id
                            :run/room (:id room)})))
-        (let [updated (cond-> (assoc existing
-                                     :run/settlement-status status
-                                     :run/updated-at (java.util.Date.))
-                        reason (assoc :run/settlement-reason reason))]
-          (or (store/-store-run! room-store room-id updated)
-              (throw (ex-info "Run settlement update was not durable"
-                              {:type ::settlement-not-durable
-                               :run/id run-id
-                               :run/settlement-status status}))))))))
+        (if (and update? (not (update? existing)))
+          existing
+          (let [updated (cond-> (assoc existing
+                                       :run/settlement-status status
+                                       :run/updated-at (java.util.Date.))
+                          reason (assoc :run/settlement-reason reason))]
+            (or (store/-store-run! room-store room-id updated)
+                (throw (ex-info "Run settlement update was not durable"
+                                {:type ::settlement-not-durable
+                                 :run/id run-id
+                                 :run/settlement-status status})))))))))
 
 (defn acknowledge-job-cleanup!
   "Record one configured native Job cleanup boundary while its original
