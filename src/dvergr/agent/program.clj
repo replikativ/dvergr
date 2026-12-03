@@ -341,15 +341,21 @@
 
 (defn- candidate-clock [] (System/nanoTime))
 
-(defn- enter-candidate! [{:keys [run-id phase deadline-at] :as rc}]
-  (when (cancel-requested? rc)
+(defn- check-candidate-entry! [{:keys [run-id deadline-at] :as rc}]
+  (when (or (cancel-requested? rc) (.isInterrupted (Thread/currentThread)))
     (cancelled! run-id))
-  (when-not (= :candidate @phase)
-    (when-let [deadline @deadline-at]
-      (when (not (pos? (- deadline (candidate-clock))))
-        (throw (ex-info "Run deadline expired before candidate entry"
-                        {:type ::candidate-entry-expired :run/id run-id}))))
-    (reset! phase :candidate)))
+  (when-let [deadline @deadline-at]
+    (when (not (pos? (- deadline (candidate-clock))))
+      (throw (ex-info "Run deadline expired before candidate entry"
+                      {:type ::candidate-entry-expired :run/id run-id})))))
+
+(defn- enter-candidate! [{:keys [phase] :as rc}]
+  (check-candidate-entry! rc)
+  (reset! phase :candidate))
+
+(defn- enter-provider! [{:keys [provider-entered?] :as rc}]
+  (check-candidate-entry! rc)
+  (reset! provider-entered? true))
 
 (defn- execute-deterministic-program
   "Interpret the deterministic program vocabulary. Returns a task of a
@@ -821,6 +827,7 @@
                                       ;; is a model integration step.
                                       :turn-number model-step
                                       :run-id run-id
+                                      :before-dispatch #(enter-provider! rc)
                                       ;; The world this Run works in, for an adapter
                                       ;; whose model is an external agent (claude -p):
                                       ;; it invokes that agent INTO this room over MCP.
@@ -1501,12 +1508,14 @@
    candidate's program was entered), whether the candidate's program returned
    (with its value or its own failure), by how much that return missed the
    Run's deadline (`:overdue-ms`, monotonic clock, measured when the Run's
-   task had the return), and whether every registered cleanup succeeded
+   task had the return), whether an LLM candidate reached the transport
+   (`:provider-entered?`), and whether every registered cleanup succeeded
    (`:cleanup` `:ok` or `:failed`)."
-  [phase returned deadline cleanup-error]
+  [phase returned deadline provider-entry cleanup-error]
   (cond-> {:phase phase
            :candidate-returned? (some? returned)
            :cleanup (if cleanup-error :failed :ok)}
+    provider-entry (assoc :provider-entered? @provider-entry)
     (and returned deadline (> (- (long returned) (long deadline)) 0))
     (assoc :overdue-ms (long (Math/ceil (/ (- (long returned) (long deadline)) 1000000.0))))))
 
@@ -1551,7 +1560,7 @@
                  {:reason :cleanup-error :error cleanup-error}]
                 (:result o) [(:result o) (:finish-opts o)]
                 :else [{:run/id id :run/status :cancelled} {:reason stopped-reason}])
-              _ (reset! execution (execution-acknowledgement @phase @returned @deadline-at cleanup-error))
+              _ (reset! execution (execution-acknowledgement @phase @returned @deadline-at (:provider-entered? rc) cleanup-error))
               result (cond-> result metrics (assoc :run/metrics metrics))
               {:keys [result finish-opts]} (settlement-result run-world result)
               closure (await-run-wallet! control-room id allocation-state)
@@ -1776,7 +1785,9 @@
                         resume (assoc ::resume (select-keys resume [:from :step :messages])))
                :task task :trigger trigger :id id :chat-id chat-id
                :parent-run parent-run :resources resources
-               :rc (assoc rc :phase phase :deadline-at deadline-at)
+               :rc (cond-> (assoc rc :phase phase :deadline-at deadline-at)
+                     (and (nil? protocol) (= :llm (get-in agent [:agent/program :kind])))
+                     (assoc :provider-entered? (atom false)))
                :allocation-state allocation-state :limits limits
                :prepare-world! prepare-world! :completion completion
                :outcome outcome :phase phase :ended ended :execution execution

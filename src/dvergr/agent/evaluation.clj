@@ -607,7 +607,7 @@
                   :elapsed-ms elapsed-ms
                   ;; Host-supplied metrics (e.g. an experiment's cell
                   ;; identity) never override what the evaluation measured.
-                  :metrics (cond-> (assoc (merge extra-metrics metrics)
+                  :metrics (cond-> (assoc (merge (dissoc extra-metrics :failure) metrics)
                                           :timed-out? timeout?
                                           :verifier-trust (:tier evaluator)
                                           :spend attempt-spend
@@ -619,9 +619,11 @@
                              ;; An environment may count a timeout against the
                              ;; candidate (a verdict: it did not finish in time)
                              ;; rather than as a fault to re-run.
+                             (and timeout? (= :model (get-in metrics [:failure :kind])))
+                             (dissoc :failure)
                              (and timeout?
                                   (= :verdict (get-in definition [:environment/limits :on-timeout]))
-                                  (not (:failure metrics)))
+                                  (contains? #{nil :model} (get-in metrics [:failure :kind])))
                              (assoc :failure {:kind :model
                                               :cause (str "timed out after "
                                                           (get-in definition [:environment/limits :timeout-ms])
@@ -641,13 +643,14 @@
    (doc/evaluation-model.md, \"What is certified\"): the candidate's program
    was entered (`:candidate-not-entered`: setup, allocation, a deadline or a
    cancel before it), every registered cleanup succeeded (`:cleanup-failed`:
-   the evidence may be partial), a completion returned by the deadline
-   (`:overdue-completion`) and a deadline stop found the candidate still
-   running (`:late-publication`: it had returned in time; what missed the
-   deadline was the Run's own output). Capture and the effect log's write
+   the evidence may be partial), and a completion or model failure returned
+   by the deadline (`:overdue-completion`, `:overdue-model-failure`). A
+   deadline verdict requires that the Run was still waiting on the candidate
+   (`:late-publication`) and, for an LLM program, that it reached its
+   transport (`:provider-not-entered`). Capture and the effect log's write
    are checked where they happen (`score!`, `commit!`)."
   [result durable execution]
-  (let [{:keys [phase cleanup candidate-returned? overdue-ms]} execution
+  (let [{:keys [phase cleanup candidate-returned? overdue-ms provider-entered?]} execution
         status (:run/status result)
         model-failure? (= :model (get-in result [:run/metrics :failure :kind]))
         deadline? (= :deadline (:run/reason durable))]
@@ -656,7 +659,8 @@
       (not= :ok cleanup) :cleanup-failed
       (and (= :completed status) overdue-ms) :overdue-completion
       (and (= :failed status) model-failure? overdue-ms) :overdue-model-failure
-      (and deadline? candidate-returned?) :late-publication)))
+      (and deadline? candidate-returned?) :late-publication
+      (and deadline? (false? provider-entered?)) :provider-not-entered)))
 
 (defonce ^:private settlement-outcomes
   (java.util.Collections/synchronizedMap (java.util.WeakHashMap.)))

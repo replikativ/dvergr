@@ -23,6 +23,8 @@
             [dvergr.chat.outcome :as turn-outcome]
             [dvergr.discourse :as d]
             [dvergr.effects :as effects]
+            [dvergr.model.api.openai :as openai]
+            [dvergr.model.gateway :as gateway]
             [dvergr.model.providers :as providers]
             [dvergr.resource :as resource]
             [dvergr.room.registry :as registry]
@@ -184,6 +186,42 @@
     (is (zero? @observed))
     (is (= [:failed :repeated-tool-call] ((juxt :run/status :run/reason) (only-run room))))
     (is (empty? (room-store/-list-attempts (:store room) (room-store/conversation-id room) {})))))
+
+(deftest llm-timeout-verdict-requires-transport-handoff
+  (let [agent (roster/make-agent
+               (roster/make-roster)
+               {:id :candidate :tools #{}
+                :model-policy {:provider :openai :model "gpt-5.6-luna"}
+                :program {:kind :llm :max-model-steps 1 :auto-compact? false}})
+        fake-provider (openai/create {:api-key "fixture"})
+        format-messages chat-agent/messages->api-format]
+    (doseq [stall-at [:formatting :transport]]
+      (let [room (test-room (str "ack-llm-deadline-" (name stall-at)))
+            env (definition :test/llm-timeout {:limits {:timeout-ms 20000 :on-timeout :verdict}})
+            observed (atom 0)
+            formatting? (promise)
+            dispatches (atom 0)
+            r (with-redefs [program/remaining-ms (constantly 3500)
+                            providers/ensure-initialized! (constantly nil)
+                            providers/get-provider! (constantly fake-provider)
+                            chat-agent/messages->api-format
+                            (fn [& args]
+                              (deliver formatting? true)
+                              (when (= :formatting stall-at) (Thread/sleep 10000))
+                              (apply format-messages args))
+                            gateway/*request-fn* (fn [_]
+                                                   (swap! dispatches inc)
+                                                   (Thread/sleep 10000))]
+                (evaluate! room agent env (evaluator observed) {}))]
+        (is (realized? formatting?))
+        (if (= :formatting stall-at)
+          (do (is (= :provider-not-entered (:fault (fault r))))
+              (is (zero? @dispatches))
+              (is (zero? @observed))
+              (is (empty? (room-store/-list-attempts (:store room) (room-store/conversation-id room) {}))))
+          (do (is (= 1 @dispatches) (some-> (:error r) ex-message))
+              (is (= :model (get-in r [:value :attempt-receipt :attempt/metrics :failure :kind])))
+              (is (= 1 @observed))))))))
 
 (deftest a-completion-by-the-deadline-is-scored
   (let [room (test-room "ack-in-time")

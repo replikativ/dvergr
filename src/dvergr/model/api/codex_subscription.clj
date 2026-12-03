@@ -249,7 +249,9 @@
                          (make-array java.nio.file.OpenOption 0))
       (let [runner (or (:runner config) default-runner)
             command (build-command (str schema-path) (str workspace) opts)
-            {:keys [exit-code lines stderr]} (runner command (build-prompt messages opts))
+            prompt (build-prompt messages opts)
+            _ (p/before-dispatch!)
+            {:keys [exit-code lines stderr]} (runner command prompt)
             state (reduce accumulate-event
                           {:messages [] :native-effects []}
                           (keep parse-json-line lines))]

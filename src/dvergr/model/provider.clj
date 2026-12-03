@@ -4,6 +4,16 @@
    Providers implement these protocols to integrate with the unified chat interface.
    This allows adding new providers without modifying core code.")
 
+(def ^:dynamic *before-dispatch*
+  "Trusted caller hook immediately before the model transport is invoked."
+  nil)
+
+(defn before-dispatch!
+  "Acknowledge the handoff to the transport. This hook may refuse a late or
+   cancelled dispatch. It establishes no claim about remote execution."
+  []
+  (when *before-dispatch* (*before-dispatch*)))
+
 ;; ============================================================================
 ;; Core Provider Protocol
 ;; ============================================================================
@@ -181,7 +191,9 @@
   "Protocol for providers that handle chat directly (e.g., CLI-based).
 
    When implemented, the chat function bypasses the HTTP+SSE streaming
-   path and delegates entirely to the provider."
+   path and delegates entirely to the provider. Call `before-dispatch!`
+   after preparation and immediately before entering the native transport,
+   so a Run can acknowledge candidate entry at its deadline."
 
   (direct-chat [this messages opts]
     "Execute a chat completion directly, returning the standard response map.
