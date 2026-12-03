@@ -39,8 +39,19 @@
       (try (f)
            (finally (sdb/reset-conn!) (paths/set-home! prev))))))
 
+;; the rooms a test made: closed after it, so none stays registered
+(def ^:private ^:dynamic *rooms* nil)
+
+(use-fixtures :each
+  (fn [f]
+    (binding [*rooms* (atom [])]
+      (try (f)
+           (finally (doseq [room @*rooms*] (d/close-room! room)))))))
+
 (defn- test-room [prefix]
-  (d/make-room {:id (keyword (str prefix "-" (random-uuid))) :ctx (rctx/world) :store (memory/make)}))
+  (let [room (d/make-room {:id (keyword (str prefix "-" (random-uuid))) :ctx (rctx/world) :store (memory/make)})]
+    (swap! *rooms* conj room)
+    room))
 
 (defn- definition [id opts]
   (environment/make-environment
@@ -256,7 +267,7 @@
             (is (not (instance? Throwable collected)) (str collected))
             (is (not (contains? (set collected) (parse-uuid (:log fx))))))
           (is (= 1 (count (:receipts (grounds/attempt-effects room attempt)))))))
-      (finally (dh/release conn) (dh/delete-database cfg)))))
+      (finally (d/close-room! room) (dh/release conn) (dh/delete-database cfg)))))
 
 (deftest a-log-that-cannot-be-written-certifies-nothing
   (let [{:keys [room conn cfg]} (datahike-room "ack-log-failure")
@@ -269,7 +280,7 @@
         (let [r (evaluate-with-an-effect! room)]
           (is (= ::evaluation/certification-failed (:type (ex-data (:error r)))))
           (is (empty? (room-store/-list-attempts (:store room) (room-store/conversation-id room) {})))))
-      (finally (dh/release conn) (dh/delete-database cfg)))))
+      (finally (d/close-room! room) (dh/release conn) (dh/delete-database cfg)))))
 
 (deftest an-unreadable-log-is-unavailable-not-empty
   (let [attempt {:attempt/receipt {:attempt/metrics {:effects {:count 2 :log (str (random-uuid))}}}}
