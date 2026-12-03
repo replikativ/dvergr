@@ -51,95 +51,72 @@
     (when (= ::timeout result) (throw (ex-info "Test timed out" {})))
     (if-let [error (:error result)] (throw error) (:ok result))))
 
+(defn- run-capture-case! [room status check edit!]
+  (let [entered (promise)
+        protocol (evaluation/make-protocol
+                  {:id :test/capture-work
+                   :run (fn [{work-room :room}]
+                          (edit! work-room)
+                          (deliver entered true)
+                          (case status
+                            :failed (throw (ex-info "Candidate failed after edit" {}))
+                            :cancelled (deref (promise) 30000 :cancel-missed)
+                            :completed :done))})
+        env (definition {:world {:isolation :ctx :settlement :discard
+                                 :protocol (evaluation/protocol-ref protocol)}})
+        done (binding [spindel/*world* (:ctx room)]
+               (launch! room (evaluation/evaluate room team :candidate env check {:protocol protocol})))]
+    (is (= true (deref entered 5000 ::timeout)))
+    (when (= :cancelled status)
+      (is (run/cancel-room-run! (:id room) (:run/id (first (run/active-runs (:id room)))))))
+    (result! done)))
+
 (deftest capture-preserves-failed-and-cancelled-work-without-retaining-worlds
   (doseq [status [:completed :failed :cancelled]]
     (testing (name status)
       (let [room (d/make-room {:id (keyword (str "capture-" (name status)))
                                :ctx (rctx/world) :store (memory/make)})
-            wrote (promise)
             captured (atom [])
             check (evaluator
                    (fn [{:keys [world/room run-id]}]
                      (let [value (spindel/get-in-world (:ctx room) [:test :source])]
                        (swap! captured conj run-id)
-                       {:source value :run-id run-id})))
-            original @#'program/execute-program]
+                       {:source value :run-id run-id})))]
         (try
-          (with-redefs-fn
-            {#'program/execute-program
-             (fn [& args]
-               (spindel/task
-                ;; the candidate's edit lands in its work world
-                (host/blocking
-                 (spindel/assoc-in-world! (:ctx (second args)) [:test :source] "(def answer 42)"))
-                (deliver wrote true)
-                (case status
-                  :failed (throw (ex-info "Candidate failed after edit" {}))
-                  :cancelled (spindel/sleep 60000)
-                  :completed (spindel/await (apply original args)))))}
-            (fn []
-              (let [done (binding [spindel/*world* (:ctx room)]
-                           (launch! room (evaluation/evaluate room team :candidate
-                                                              (definition {}) check)))]
-                (is (= true (deref wrote 5000 ::timeout)))
-                (when (= :cancelled status)
-                  (is (run/cancel-room-run! (:id room)
-                                            (:run/id (first (run/active-runs (:id room)))))))
-                (let [result (result! done)
-                      id (:run/id result)
-                      evidence {:source "(def answer 42)" :run-id id}]
-                  (is (= status (get-in result [:attempt-receipt :attempt/status])))
-                  (is (= evidence (get-in result [:evidence :captured])))
-                  (is (= evidence (get-in result [:attempt :attempt/evidence :captured])))
-                  (is (= evidence
-                         (-> (store/-list-attempts (:store room) (:id room) {})
-                             first :attempt/evidence :captured)))
-                  (is (= [id] @captured))
-                  (is (= :discarded (get-in result [:run/result :run/settlement-status])))
-                  (binding [spindel/*world* (:ctx room)]
-                    (is (nil? (registry/lookup (get-in result [:run/result :run/world])))))
-                  (is (nil? (spindel/get-in-world (:ctx room) [:test :source])))
-                  (is (empty? (run/active-runs (:id room))))))))
+          (let [result (run-capture-case! room status check
+                                          #(spindel/assoc-in-world! (:ctx %) [:test :source] "(def answer 42)"))
+                id (:run/id result)
+                evidence {:source "(def answer 42)" :run-id id}]
+            (is (= status (get-in result [:attempt-receipt :attempt/status])))
+            (is (= evidence (get-in result [:evidence :captured])))
+            (is (= evidence (get-in result [:attempt :attempt/evidence :captured])))
+            (is (= evidence
+                   (-> (store/-list-attempts (:store room) (:id room) {})
+                       first :attempt/evidence :captured)))
+            (is (= [id] @captured))
+            (is (= :discarded (get-in result [:run/result :run/settlement-status])))
+            (binding [spindel/*world* (:ctx room)]
+              (is (nil? (registry/lookup (get-in result [:run/result :run/world])))))
+            (is (nil? (spindel/get-in-world (:ctx room) [:test :source])))
+            (is (empty? (run/active-runs (:id room)))))
           (finally
             (d/close-room! room)))))))
 
 (deftest capture-reads-the-work-world-before-its-release
-  ;; The capture is a Run cleanup: it runs in the Run's host finish after the
-  ;; Run's task joined and before the world's settlement releases the Run
-  ;; world (`program/finish-run!`: cleanups, then `world/settle!`). So it
-  ;; reads a live world, whatever a release does to the runs left in it.
   (doseq [status [:completed :cancelled]]
     (testing (name status)
       (let [room (d/make-room {:id (keyword (str "capture-release-" (name status)))
                                :ctx (rctx/world) :store (memory/make)})
             work-world (atom nil)
-            started (promise)
             check (evaluator
                    (fn [{:keys [world/room]}]
                      (reset! work-world (:ctx room))
-                     {:released? (spindel/released? (:ctx room))}))
-            original @#'program/execute-program]
+                     {:released? (spindel/released? (:ctx room))}))]
         (try
-          (with-redefs-fn
-            {#'program/execute-program
-             (fn [& args]
-               (spindel/task
-                (deliver started true)
-                (case status
-                  :cancelled (spindel/sleep 60000)
-                  :completed (spindel/await (apply original args)))))}
-            (fn []
-              (let [done (binding [spindel/*world* (:ctx room)]
-                           (launch! room (evaluation/evaluate room team :candidate
-                                                              (definition {}) check)))]
-                (is (= true (deref started 5000 ::timeout)))
-                (when (= :cancelled status)
-                  (is (run/cancel-room-run! (:id room)
-                                            (:run/id (first (run/active-runs (:id room)))))))
-                (let [result (result! done)]
-                  (is (= {:released? false} (get-in result [:evidence :captured])))
-                  (is (spindel/released? @work-world)
-                      "the Run world is released once the evaluation settled it")))))
+          (let [result (run-capture-case! room status check (constantly nil))]
+            (is (= {:released? false} (get-in result [:evidence :captured])))
+            (is (spindel/released? @work-world)
+                "the Run world is released once the evaluation settled it"))
           (finally
             (d/close-room! room)))))))
 
@@ -217,8 +194,10 @@
       (with-redefs-fn
         (assoc stubs #'program/execute-program
                ;; work a cancel does not stop until it returns
-               (fn [& _] (spindel/task (deliver started true)
-                                       (host/uninterrupted (deref unblock 30000 nil)))))
+               (fn [& _] (spindel/task
+                          (host/uninterrupted
+                           (deliver started true)
+                           (deref unblock 30000 nil)))))
         (fn []
           (let [done (binding [spindel/*world* (:ctx room)]
                        (launch! room (evaluation/evaluate room team :candidate (definition {}) check)))]
