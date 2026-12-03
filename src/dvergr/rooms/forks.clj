@@ -104,8 +104,8 @@
          (fn []
            (when (claim!)
              (when record
-               (agent-run/update-durable-settlement! record run-id :discarded :discard-recovery-required))
-             (reset! prepared? true)
+               (reset! prepared? true)
+               (agent-run/update-durable-settlement! record run-id :recovery-required :discard-recovery-required))
              true))
          durable-abort!
          (fn []
@@ -116,7 +116,12 @@
            (when record
              (agent-run/update-durable-settlement! record run-id :discarded reason)))]
      (try
-       (d/discard-deferred fork durable-claim! durable-abort! durable-complete!)
+       (d/discard-deferred fork durable-claim! durable-abort!
+                           (when record
+                             {:record-room record
+                              :mark-pending! #(agent-run/update-durable-settlement!
+                                               record run-id :discarded :discard-recovery-required)
+                              :after-discard! durable-complete!}))
        (discard-result fork)
        (catch Throwable error
          (assoc (discard-result fork) :ok? false :error (ex-message error)))))))
@@ -694,8 +699,11 @@
            {:keys [outcome settlement in-progress?]}
            (d/discard-outcome fork
                               (when record
-                                {:claim! #(agent-run/update-durable-settlement!
-                                           record run-id :discarded :discard-recovery-required)
+                                {:record-room record
+                                 :claim! #(agent-run/update-durable-settlement!
+                                           record run-id :recovery-required :discard-recovery-required)
+                                 :mark-pending! #(agent-run/update-durable-settlement!
+                                                  record run-id :discarded :discard-recovery-required)
                                  :after-discard! complete!}))]
        (cond
          (and (= :lost outcome) (or in-progress? (not= :discarded (:op settlement))))

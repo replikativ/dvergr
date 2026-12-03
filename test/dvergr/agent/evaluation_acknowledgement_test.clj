@@ -364,6 +364,16 @@
                                        (original owner id status reason)))]
                        (f)))]
         (is (some? fork) (pr-str (:error r)))
+        (testing "lost preparation acknowledgment does not publish a discard decision"
+          (with-redefs [run/update-durable-settlement!
+                        (fn [owner id status reason]
+                          (original owner id status reason)
+                          (when (and (= id run-id) (= :recovery-required status))
+                            (throw (ex-info "lost preparation acknowledgment" {}))))]
+            (let [result (forks/discard! fork :not-claimed)]
+              (is (false? (:ok? result)))
+              (is (= :open (get-in result [:settlement :decision])))
+              (is (= :recovery-required (:run/settlement-status (run/run room run-id)))))))
         (failed
          (fn []
            (is (false? (:ok? (forks/discard! fork :first-reason))))
@@ -376,7 +386,8 @@
                (try
                  (is (not (identical? conn reader)))
                  (let [reopened (assoc room :store (datahike-store/make reader))]
-                   (is (= :discard-recovery-required (:run/settlement-reason (run/run reopened run-id)))))
+                   (is (= [:discarded :discard-recovery-required]
+                          ((juxt :run/settlement-status :run/settlement-reason) (run/run reopened run-id)))))
                  (finally (dh/release reader)))))))
         (let [replacement (d/make-room {:id (:id fork) :ctx (rctx/world)})]
           (try

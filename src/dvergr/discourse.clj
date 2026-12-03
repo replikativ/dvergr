@@ -2038,9 +2038,12 @@
   (post-event! fork event))
 
 (defn- assert-settlement-close-joined! [fork]
-  (when-let [open (:open (get @pending-closes (:incarnation fork)))]
-    (throw (ex-info "Fork settlement close requires recovery"
-                    {:type ::settlement-close-pending :fork/id (:id fork) :open open}))))
+  (let [open (:open (get @pending-closes (:incarnation fork)))
+        cleanup (:cleanup (ygg/status (fork-handle fork)))]
+    (when (or open (#{:pending :failed} cleanup))
+      (throw (ex-info "Fork settlement close requires recovery"
+                      {:type ::settlement-close-pending :fork/id (:id fork)
+                       :open open :cleanup cleanup})))))
 
 (defn- settlement-hooks!
   "What a settled fork owes beyond the layer (`dvergr.system.forks/settled!`):
@@ -2067,8 +2070,10 @@
   "The layer's `:on-discard` of a `:ctx` fork room."
   ([fork published? payload]
    (fork-discarded! fork published? payload nil))
-  ([fork published? payload after-discard]
+  ([fork published? payload {:keys [record-room mark-pending! after-discard!]}]
    (try
+     (when record-room (track-settlement-close! fork :discard record-room))
+     (when mark-pending! (mark-pending!))
      (assert-settlement-close-joined! fork)
      (settlement-hooks! :discard fork payload)
      (when (and published?
@@ -2077,7 +2082,7 @@
        (fork-settled! fork {:type :dvergr/fork-discarded
                             :dvergr/origin (:id fork)
                             :reason (:reason payload)}))
-     (when after-discard (after-discard))
+     (when after-discard! (after-discard!))
      (catch Throwable t
        (when published? (track-settlement-close! fork :discard))
        (throw t)))))
@@ -2973,7 +2978,7 @@
   "Discard a `:ctx` fork through the layer: its forks first, then the close
    of its runtime (unless closed), the cleanup of its branches, and its
    `:on-discard` (it leaves the registry)."
-  [fork {:keys [claim! after-discard!]}]
+  [fork {:keys [claim!] :as opts}]
   (let [f (fork-handle fork)]
     (try
       (binding [*discard-claim* (when claim! {:fork-id (:id f) :claim! claim!})]
@@ -2987,17 +2992,19 @@
                                                   (not (::settlement-runtime-closed? @(:meta fork)))
                                                   (nil? (:open (get @pending-closes (:incarnation fork)))))
                                          (close-fork-world! fork :discard default-close-deadline-ms))
-                                       (fork-discarded! fork true payload after-discard!))}))
+                                       (fork-discarded! fork true payload opts))}))
       (let [report (settlement-report fork)]
-        (when-not (:complete? report)
-          (track-settlement-close! fork :discard)
-          (tel/log! {:level :warn :id ::discard-teardown-incomplete
+        (if (:complete? report)
+          (swap! pending-closes dissoc (:incarnation fork))
+          (do
+            (track-settlement-close! fork :discard (:record-room opts))
+            (tel/log! {:level :warn :id ::discard-teardown-incomplete
                      :data {:fork (:id fork) :report (dissoc report :complete?)}}
-                    "A fork was discarded, but its teardown is not finished"))
+                      "A fork was discarded, but its teardown is not finished")))
         {:outcome :discarded :settlement report})
       (catch clojure.lang.ExceptionInfo e
         (when (= :incomplete (fork-status fork))
-          (track-settlement-close! fork :discard))
+          (track-settlement-close! fork :discard (:record-room opts)))
         (if-let [[s in-progress?] (held-by fork e)]
           {:outcome :lost :settlement s :in-progress? in-progress?}
           (if (#{::ygg/not-owner ::ygg/partitioned} (layer-type e))
@@ -3052,44 +3059,50 @@
    (discard-deferred fork claim! (constantly nil)))
   ([fork claim! abort!]
    (discard-deferred fork claim! abort! nil))
-  ([fork claim! abort! after-discard!]
+  ([fork claim! abort! opts]
    (assert-not-run-world-user! fork)
-   (with-room-lock fork
-     (let [meta @(:meta fork)
-           live (rreg/lookup (:id fork))]
-       (when-not (and (= fork live)
-                      (= :deferred (:settlement-policy meta))
-                      (not (:settlement-released? meta))
-                      (nil? (:settlement-claim meta)))
-         (throw (ex-info "Deferred discard authority is no longer current"
-                         {:type ::stale-deferred-settlement
-                          :fork/id (:id fork)
-                          :run/id (:run-id meta)})))
-       (when-not (claim!)
-         (throw (ex-info "Deferred discard lost its settlement race"
-                         {:type ::deferred-settlement-aborted
-                          :fork/id (:id fork)})))
-       (swap! (:meta fork) assoc :settlement-claim :discard)))
-   (try
-     (binding [*deferred-settlement-authority* (:id fork)]
-       (discard-outcome fork {:after-discard! after-discard!}))
-     (catch Throwable error
-       (if (#{:incomplete :discarded} (fork-status fork))
-         (throw error)
-         ;; If its durable compensation fails, retain a closed recovery claim.
-         (let [abort-error (try (abort!) nil
-                                (catch Throwable abort-error abort-error))]
-           (if abort-error
-             (swap! (:meta fork) assoc :settlement-claim :discard-recovery)
-             (swap! (:meta fork) dissoc :settlement-claim))
-           (throw (if abort-error
-                    (ex-info "Deferred discard requires durable abort recovery"
-                             {:type ::deferred-discard-recovery-required
+   (let [claimed? (volatile! false)]
+     (try
+       (with-room-lock fork
+         (let [meta @(:meta fork)
+               live (rreg/lookup (:id fork))]
+           (when-not (and (identical? fork live)
+                          (= :deferred (:settlement-policy meta))
+                          (not (:settlement-released? meta))
+                          (nil? (:settlement-claim meta)))
+             (throw (ex-info "Deferred discard authority is no longer current"
+                             {:type ::stale-deferred-settlement
                               :fork/id (:id fork)
-                              :abort-error (ex-message abort-error)}
-                             error)
-                    error))))))
-   fork))
+                              :run/id (:run-id meta)})))
+           ;; Keep the live fork fenced if the durable preparation commits
+           ;; but its caller receives an exception rather than its acknowledgment.
+           (swap! (:meta fork) assoc :settlement-claim :discard)
+           (vreset! claimed? true)
+           (when-not (claim!)
+             (throw (ex-info "Deferred discard lost its settlement race"
+                             {:type ::deferred-settlement-aborted
+                              :fork/id (:id fork)})))))
+       (binding [*deferred-settlement-authority* (:id fork)]
+         (let [result (discard-outcome fork opts)]
+           (when-not (= :discarded (:outcome result))
+             (throw (ex-info "Deferred discard did not claim the fork"
+                             {:type ::deferred-settlement-aborted :fork/id (:id fork)})))))
+       (catch Throwable error
+         (if (or (not @claimed?) (#{:incomplete :discarded} (fork-status fork)))
+           (throw error)
+           (let [abort-error (try (abort!) nil
+                                  (catch Throwable abort-error abort-error))]
+             (if abort-error
+               (swap! (:meta fork) assoc :settlement-claim :discard-recovery)
+               (swap! (:meta fork) dissoc :settlement-claim))
+             (throw (if abort-error
+                      (ex-info "Deferred discard requires durable abort recovery"
+                               {:type ::deferred-discard-recovery-required
+                                :fork/id (:id fork)
+                                :abort-error (ex-message abort-error)}
+                               error)
+                      error))))))
+     fork)))
 
 (defn- merge-none!
   "Merge a `:none` fork: its log after the fork point is appended to the

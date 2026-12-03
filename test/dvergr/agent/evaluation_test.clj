@@ -1119,6 +1119,14 @@
               result @handle
               run-id (program/run-id handle)
               fork (registry/lookup (:run/world result))]
+          (with-redefs [run/update-durable-settlement!
+                        (fn [owner id status reason]
+                          (original-update owner id status reason)
+                          (when (= :recovery-required status)
+                            (throw (ex-info "lost preparation acknowledgment" {}))))]
+            (is (false? (:ok? (forks/discard-deferred! fork :test-discard))))
+            (is (= :open (d/fork-status fork)))
+            (is (= :deferred (:run/settlement-status (run/run room run-id)))))
           (with-redefs [ygg/discard!
                         (fn [& _] (throw (ex-info "substrate failed" {})))]
             (is (false? (:ok? (forks/discard-deferred!
@@ -1136,7 +1144,7 @@
                             (original-update parent id status reason)))]
             (is (false? (:ok? (forks/discard-deferred!
                                fork :test-discard))))
-            (is (= :discarded
+            (is (= :recovery-required
                    (:run/settlement-status (run/run room run-id))))
             (is (thrown-with-msg? clojure.lang.ExceptionInfo
                                   #"not awaiting deferred settlement"
