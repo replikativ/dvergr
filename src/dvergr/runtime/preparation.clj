@@ -88,7 +88,7 @@
       (when-not (and (identical? room (registry/lookup (:id room)))
                      ;; The constructor checks ancestor discard as soon as
                      ;; its lease is visible, with its own structured refusal.
-                     (if fork-construction?
+                     (if (= :fork-construction purpose)
                        (registry/admitted-incarnation? room)
                        (admitted? room))
                      (nil? (:dvergr/fork-transfer-state @(:meta room))))
