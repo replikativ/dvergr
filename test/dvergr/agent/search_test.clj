@@ -290,7 +290,7 @@
             id (random-uuid)
             select! (fn [] (search/select! room members {:policy :automatic :search-id id}))
             winner #(some (fn [member] (when (= :merge (:search/decision member)) member))
-                           (:search/members %))
+                          (:search/members %))
             outcome (with-redefs [run/update-durable-settlement!
                                   (fn [r rid status & more]
                                     (if (= :review-approved (first more))
