@@ -2367,6 +2367,39 @@
   (assert-no-ancestor-discard! room)
   (spawn-in! room f))
 
+(defonce ^:private deferred-store-users (atom {}))
+
+(defn ^:no-doc with-deferred-store-use!
+  "Keep an evaluation's fork stores available until its scorer exits.
+   Deferred stores can be read after the Run's runtime has closed. Publish
+   the same exit witness that evaluation custody waits on before checking
+   for a discard claim, so a concurrent discard either sees the witness or
+   prevents the scorer from entering."
+  [fork exited f]
+  (let [incarnation (:incarnation fork)]
+    (try
+      (when fork
+        (with-room-lock fork
+          (let [{:keys [settlement-policy settlement-released? settlement-claim]} @(:meta fork)]
+            (when-not (and (identical? fork (rreg/lookup (:id fork)))
+                           (= :deferred settlement-policy)
+                           (not settlement-released?)
+                           (nil? settlement-claim)
+                           (nil? (get @deferred-store-users incarnation)))
+              (throw (ex-info "Deferred fork stores are no longer available to the scorer"
+                              {:type ::deferred-store-use-refused :fork/id (:id fork)})))
+            (swap! deferred-store-users assoc incarnation exited)))
+        (assert-no-ancestor-discard! fork)
+        (when-not (= :open (fork-status fork))
+          (throw (ex-info "Deferred fork is already settling"
+                          {:type ::deferred-store-use-refused :fork/id (:id fork)}))))
+      (f)
+      (finally
+        (deliver exited true)
+        (when fork
+          (swap! deferred-store-users
+                 #(if (identical? exited (get % incarnation)) (dissoc % incarnation) %)))))))
+
 (defn- journal-room-fork! [descriptor]
   ;; :claimed is after the layer checks authority and before its first
   ;; descendant discard. Throwing here returns the claim for a later retry.
@@ -2385,7 +2418,11 @@
               (throw (ex-info "Discard timed out waiting for a Run to finish using its world"
                               {:type ::run-drain-timeout
                                :room-id (:id room)
-                               :run-ids #{(:run-id @(:meta room))}}))))))))
+                               :run-ids #{(:run-id @(:meta room))}})))
+            (when-let [exited (get @deferred-store-users (:incarnation room))]
+              (when-not (deref exited (remaining) false)
+                (throw (ex-info "Discard timed out waiting for a scorer to exit"
+                                {:type ::scorer-drain-timeout :room-id (:id room)})))))))))
   (forks/journal! descriptor))
 
 (defn- construct-ctx-fork!

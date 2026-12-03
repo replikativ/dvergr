@@ -784,10 +784,11 @@
     (when-not (identical? exited (:scorer-exited held))
       (throw (ex-info "Evaluation abandoned before scoring" {:run/id run-id})))
     (try
-      (try
-        (host-scope/on-cancel! #(swap! state (fn [s] (cond-> s (= :scoring (:phase s)) (assoc :phase :cancelled)))))
-        (scored-attempt ctx)
-        (finally (deliver exited true)))
+      (d/with-deferred-store-use!
+        fork exited
+        (fn []
+          (host-scope/on-cancel! #(swap! state (fn [s] (cond-> s (= :scoring (:phase s)) (assoc :phase :cancelled)))))
+          (scored-attempt ctx)))
       (catch Throwable error
         (let [cleanup (cleanup! fork (if (#{:cancelled :abandoned} (:phase @state))
                                        :evaluation-cancelled
