@@ -109,6 +109,10 @@
       (binding [spindel/*world* w]
         (is (thrown-with-msg? clojure.lang.ExceptionInfo #"no budget"
                               (funded {:world-policy :fork :grant-microdollars 10}))))
+      (is (= ::data-ns/world-opts-refused
+             (try (funded {:world-policy :fork :world-opts {:rights #{:write}}}) nil
+                  (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))
+          "fork options are the host's: the sandbox cannot pass them to foerster")
       (finally
         (spindel/release-world! w)))))
 

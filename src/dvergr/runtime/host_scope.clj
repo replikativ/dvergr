@@ -13,7 +13,8 @@
      task can own.
 
    Provider clients (`dvergr.model.*`) call these and load no engine; the
-   engine half (`dvergr.runtime.host`) runs the work that binds them.")
+   engine half (`dvergr.runtime.host`) runs the work that binds them."
+  (:require [taoensso.telemere :as tel]))
 
 ;; ---------------------------------------------------------------------------
 ;; Cancel hooks
@@ -48,14 +49,31 @@
   [scope f]
   (binding [*cancel-scope* scope] (f)))
 
+(defn cancelled?
+  "Whether the current cancellable host work has received cancellation."
+  []
+  (boolean (some-> *cancel-scope* :cancelled deref)))
+
+(defn- run-hook
+  "Run cancel hook `h`; its failure, logged, or nil. One failing hook never
+   keeps the others (or the interrupt after them) from running."
+  [h]
+  (try (h) nil
+       (catch Throwable t
+         (tel/log! {:level :warn :id ::cancel-hook-failed :data {:error (ex-message t)}}
+                   "A cancel hook failed; the remaining hooks still run")
+         t)))
+
 (defn cancel!
-  "Mark `scope` cancelled and run the hooks registered so far, once each;
-   a hook registered later runs at once (`on-cancel!`)."
+  "Mark `scope` cancelled and run the hooks registered so far, once each, in
+   registration order; a hook registered later runs at once (`on-cancel!`).
+   Each hook runs whatever the others did: returns the failures (a vector
+   of Throwables, empty when every hook returned)."
   [{:keys [gate cancelled hooks]}]
   (let [hs (locking gate
              (vreset! cancelled true)
              (let [hs @hooks] (vreset! hooks []) hs))]
-    (doseq [h hs] (h))))
+    (into [] (keep run-hook) hs)))
 
 (defn on-cancel!
   "Inside `cancellable` host work: run `(f)` once if that work is cancelled
@@ -71,7 +89,7 @@
   [f]
   (if-let [{:keys [gate cancelled hooks]} *cancel-scope*]
     (when (locking gate (or @cancelled (do (vswap! hooks conj f) false)))
-      (f))
+      (when-let [t (run-hook f)] (throw t)))
     (when-let [register @engine-hook] (register f)))
   nil)
 

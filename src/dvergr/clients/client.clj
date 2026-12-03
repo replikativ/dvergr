@@ -99,11 +99,13 @@
       (if-let [stuck (daemon/release-rooms! {})]
         {:status :stuck :rooms stuck}
         (do (try (messages/clear-all!) (catch Throwable _))
-            (control/stop! control)
-            (reset! !lite nil)
-            (daemon/release-home!)
-            (reset! daemon/current-daemon nil)
-            :stopped))
+            (if-not (control/stop! control)
+              ;; the control world still runs: the home stays claimed
+              {:status :stuck :control :running}
+              (do (reset! !lite nil)
+                  (daemon/release-home!)
+                  (reset! daemon/current-daemon nil)
+                  :stopped))))
       :attached-noop)))
 
 ;; ============================================================================
@@ -259,6 +261,11 @@
                      (throw (ex-info (str "Fork " (:id fork) (if in-progress? " is being " " was ")
                                           (name (:op settlement)))
                                      {:type ::discard-refused :settlement settlement})))
+                   (when (and (= :discarded outcome) settlement (not (:complete? settlement)))
+                     (throw (ex-info (str "Discard of " (:id fork) " requires teardown recovery")
+                                     {:type ::discard-recovery-required
+                                      :fork/id (:id fork)
+                                      :settlement settlement})))
                    :discarded))))
 
 (defn- promise-watching-log

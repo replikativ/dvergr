@@ -37,6 +37,7 @@
             [dvergr.channels.core :as channels]
             [dvergr.channels.telegram :as tg]
             [dvergr.actors :as actors]
+            [dvergr.orchestration.stats :as stats]
             [dvergr.agent.ops :as ops]
             [dvergr.model.registry :as registry]
             [dvergr.model.api.claude-code :as cc]
@@ -657,18 +658,43 @@
                (host/uninterrupted (run-gc-sweep! gc-cfg))
                (recur))))))
 
+(def ^:private gc-join-ms
+  "How long one stop waits for a storage GC sweep in flight (K6)."
+  60000)
+
 (defn- stop-gc-loop!
-  "Stop the GC loop: cancel its task and join it, waiting (a minute at most,
-   a step of the daemon's stop, K6) for a sweep in flight: the stores it
-   sweeps are released next, and a daemon that stops right after it started
-   (an experiment's home, `runner/open-home!`) would pull them from under its
-   boot sweep."
+  "Stop the GC loop: cancel its task and join it, waiting (`gc-join-ms` at
+   most, a step of the daemon's stop, K6) for a sweep in flight: the stores
+   it sweeps are released next, and a daemon that stops right after it
+   started (an experiment's home, `runner/open-home!`) would pull them from
+   under its boot sweep. True once joined (or when nothing ran); a sweep
+   that did not end in time stays owned here, and the next stop joins it
+   again."
   []
-  (when-let [h (first (reset-vals! gc-task nil))]
-    (try (spindel/cancel-task! h) (catch Throwable _ nil))
-    (when-not (true? (spindel/await-joined h 60000 false))
-      (tel/log! {:level :warn :id :rooms/gc-not-joined}
-                "A storage GC sweep did not end in time; the control world's stop joins it"))))
+  (if-let [h @gc-task]
+    (do (try (spindel/cancel-task! h) (catch Throwable _ nil))
+        (if (true? (spindel/await-joined h gc-join-ms false))
+          (do (compare-and-set! gc-task h nil) true)
+          (do (tel/log! {:level :warn :id :rooms/gc-not-joined}
+                        "A storage GC sweep did not end in time; it stays owned for the next stop")
+              false)))
+    true))
+
+(defn- control-stopped?
+  "Whether `control` (nil: none was created) has stopped: its world released
+   and complete (`control/stop!`)."
+  [control]
+  (or (nil? control) (true? (control/stop! control))))
+
+(defn- join-ingress!
+  "Join the ingress workers that use the stores (the GC loop, the mail
+   sync): nil when they ended, else what still runs (`{:gc :running}`,
+   `{:mail :running}`). Repeatable: a worker that did not end stays owned
+   until a later call joins it."
+  []
+  (not-empty (cond-> {}
+               (not (stop-gc-loop!)) (assoc :gc :running)
+               (not (try (mail/stop-sync!) (catch Throwable _ false))) (assoc :mail :running))))
 
 (defn check-telegram-owners!
   "Refuse `:telegram {:owners …}` entries that are not numeric Telegram user
@@ -1140,11 +1166,24 @@
   "`release-rooms!` once the forks stopped: the rooms (with what is left of
    the deadline), then the ledgers and the stores."
   [opts remaining-ms]
-  (let [{:keys [stuck]} (d/close-registered-rooms! {:deadline-ms remaining-ms})]
-    (if (seq stuck)
+  (let [deadline (+ (System/nanoTime) (* 1000000 (long remaining-ms)))
+        {:keys [stuck]} (d/close-registered-rooms! {:deadline-ms remaining-ms})
+        ;; settled forks whose close left work open, of rooms no longer
+        ;; registered: their stores are not released under that work
+        settling (when (empty? stuck)
+                   (d/resume-settlement-closes! nil (max 0 (quot (- deadline (System/nanoTime)) 1000000))))]
+    (cond
+      (seq stuck)
       (do (tel/log! {:level :warn :id :daemon/rooms-stuck :data {:rooms stuck}}
                     "Rooms did not stop in time: they stay registered and reachable; stop again to resume")
           stuck)
+
+      (seq settling)
+      (do (tel/log! {:level :warn :id :daemon/settlement-closes-open :data {:forks settling}}
+                    "Settled forks' work did not stop in time: their stores stay; stop again to resume")
+          {:settlement-closes settling})
+
+      :else
       (do (room-context/clear-all!)
           ;; the wallets' closes drain (to the deadline) on the ledgers of
           ;; the stores released here; a ledger with a live writer, or a
@@ -1159,25 +1198,10 @@
             (do (srooms/release-room-stores!)
                 nil))))))
 
-(defn release-rooms!
-  "The teardown of a daemon's stop and of the lite client's (spec L7): close
-   every registered Room, then drain the ledgers of the Room stores this
-   process holds (`rooms/released-ledgers`, with those an earlier stuck stop
-   left stopping) and release those stores. Returns nil once released.
-   Otherwise everything a later call needs to resume stays (the room
-   contexts, the stores, the discourse root and the control world) and it
-   returns what is stuck: the Rooms that missed the deadline,
-   `{:ledgers {ledger why}}` (`lifecycle/drain!`), or `{:run-worlds {fork-id
-   run-id}}` when a Run in a fork did not stop (`discourse/stop-forks!`
-   leaves its fork tree as it is, and no Room is closed). The forks and the
-   Rooms share one deadline (`:deadline-ms`)."
-  [opts]
-  ;; one deadline for the forks and the rooms; the ledgers' drain has its own
-  (let [deadline (+ (System/nanoTime) (* 1000000 (long (:deadline-ms opts d/default-close-deadline-ms))))
-        remaining #(max 0 (quot (- deadline (System/nanoTime)) 1000000))
-        ;; F11: fork runtimes close, their wallets return and their settlement
-        ;; records are left to boot cleanup (F6a), before their parents close
-        {:keys [not-abandoned held]} (d/stop-forks! {:deadline-ms (remaining)})]
+(defn- release-forks-and-rooms! [opts remaining]
+  ;; F11: fork runtimes close, their wallets return and their settlement
+  ;; records are left to boot cleanup (F6a), before their parents close
+  (let [{:keys [not-abandoned held]} (d/stop-forks! {:deadline-ms (remaining)})]
     (when (seq not-abandoned)
       (tel/log! {:level :warn :id :daemon/forks-not-abandoned :data {:forks not-abandoned}}
                 "The layer cannot abandon forks at stop: their parents' end discards them"))
@@ -1190,10 +1214,33 @@
           {:run-worlds held})
       (release-rooms-after-forks! opts (remaining)))))
 
+(defn release-rooms!
+  "The teardown of a daemon's stop and of the lite client's (spec L7): join
+   dashboard stats refreshes, close every registered Room, then drain the
+   ledgers of the Room stores this process holds (`rooms/released-ledgers`,
+   including those from an earlier stuck stop) and release those stores.
+   Returns nil once released.
+   Otherwise everything a later call needs to resume stays (the room
+   contexts, the stores, the discourse root and the control world) and it
+   returns what is stuck: `{:stats :running}` for a live refresh, the Rooms
+   that missed the deadline, `{:ledgers {ledger why}}` (`lifecycle/drain!`),
+   or `{:run-worlds {fork-id run-id}}` for a Run still active in a fork
+   (`discourse/stop-forks!` preserves its fork tree). Stats refreshes,
+   forks and Rooms share one deadline (`:deadline-ms`)."
+  [opts]
+  ;; one deadline through room close; the ledgers' drain has its own
+  (let [deadline (+ (System/nanoTime) (* 1000000 (long (:deadline-ms opts d/default-close-deadline-ms))))
+        remaining #(max 0 (quot (- deadline (System/nanoTime)) 1000000))
+        result (stats/with-refreshes-drained! remaining #(release-forks-and-rooms! opts remaining))]
+    (if (= ::stats/running result)
+      (do (tel/log! {:level :warn :id :daemon/stats-running}
+                    "Stats refreshes did not stop in time; stop again to resume")
+          {:stats :running})
+      result)))
+
 (defn- stop-ingress!
   [daemon]
   (reset! (:status daemon) :stopping)
-  (stop-gc-loop!)
   (srooms/enable-storage-gc! false)
 
   ;; Participants are not ingress: the rooms' close cancels and joins them
@@ -1210,8 +1257,7 @@
   (when (:mcp-server daemon)
     (try (server/stop!) (catch Throwable _ nil)))
 
-  ;; Stop the mail IMAP sync loop (if running)
-  (mail/stop-sync!)
+  ;; the GC loop and the mail sync are joined by the stop (`join-ingress!`)
 
   ;; Disconnect Telegram
   (when-let [tg-ch (:telegram-ch daemon)]
@@ -1231,56 +1277,65 @@
   "Orderly shutdown of the daemon (spec L7).
 
    1. Stop ingress: the GC loop, agents, HTTP, MCP, mail, channels
-   2. Ask every Room to close and join each with the time left
+   2. Join stats refreshes, then close and join every Room with the time left
    3. Clear the host slots (root discourse room) and stop the control plane
 
-   Returns `:stopped`. When some Rooms miss the deadline it returns
-   `{:status :stuck :rooms …}`: those Rooms stay registered and reachable,
-   and the daemon keeps their contexts and stores, the root discourse room
-   and the control world. A later `stop!` resumes their joins (ingress is
-   already stopped). Opts: `:deadline-ms` for the rooms' joins (default
-   `d/default-close-deadline-ms`)."
+   Returns `:stopped`. Otherwise it returns `{:status :stuck …}` and a later
+   `stop!` resumes (ingress is already stopped): `:ingress` when a GC sweep
+   or a mail sync still runs (nothing is released under it); `:rooms` when
+   a stats refresh or room teardown misses the deadline (open Rooms stay
+   registered and reachable, and the daemon keeps their contexts and stores,
+   the root discourse room and the control world); `:control` when the
+   control world did not complete (the home stays claimed). Opts:
+   `:deadline-ms` for stats and room joins
+   (default `d/default-close-deadline-ms`)."
   ([daemon] (stop! daemon {}))
   ([daemon opts]
    (locking lifecycle-lock
      (tel/log! {:id :daemon/stopping} "Stopping daemon")
      (when-not (= :stuck @(:status daemon))
        (stop-ingress! daemon))
-     (if-let [stuck (release-rooms! opts)]
-       (do (reset! (:status daemon) :stuck)
-           {:status :stuck :rooms stuck})
-       (do (rreg/set-discourse-root! nil)
-           (control/stop! (:control daemon))
-           (reset! (:status daemon) :stopped)
-           ;; the home is free for a later start (also in this process)
-           ;; before this daemon stops being the current one
-           (release-home!)
-           (reset! current-daemon nil)
-           (tel/log! {:id :daemon/stopped} "Daemon stopped")
-           :stopped)))))
+     (let [stuck! (fn [what] (reset! (:status daemon) :stuck) (assoc what :status :stuck))]
+       (if-let [ingress (join-ingress!)]
+         (stuck! {:ingress ingress})
+         (if-let [stuck (release-rooms! opts)]
+           (stuck! {:rooms stuck})
+           (do (rreg/set-discourse-root! nil)
+               (if-not (control-stopped? (:control daemon))
+                 (do (tel/log! {:level :warn :id :daemon/control-not-complete}
+                               "The control world did not complete: the home stays; stop again to resume")
+                     (stuck! {:control :running}))
+                 (do (reset! (:status daemon) :stopped)
+                     ;; the home is free for a later start (also in this
+                     ;; process) before this daemon stops being the current one
+                     (release-home!)
+                     (reset! current-daemon nil)
+                     (tel/log! {:id :daemon/stopped} "Daemon stopped")
+                     :stopped)))))))))
 
 (defn abort-start!
   "Undo what a `start!` that threw had begun, with no daemon to `stop!`: the
    GC loop, every registered room (closed), the room worlds' stores, the root
    discourse room slot and the control plane. For a host that retries in the
-   same process (`runner/open-home!`). Returns `:aborted`, or
-   `{:status :stuck :rooms …}` when some Rooms missed the deadline: as with
-   `stop!`, they stay reachable with the control world, and a later
-   `abort-start!` resumes their joins. Opts: `:deadline-ms` as for `stop!`."
+   same process (`runner/open-home!`). Returns `:aborted`, or `{:status
+   :stuck …}` as `stop!` does (`:ingress`, `:rooms`, `:control`): nothing is
+   released under live work, and a later `abort-start!` resumes. Opts:
+   `:deadline-ms` as for `stop!`."
   ([] (abort-start! {}))
   ([opts]
    (locking lifecycle-lock
-     (stop-gc-loop!)
      (srooms/enable-storage-gc! false)
-     (try (mail/stop-sync!) (catch Throwable _ nil))
-     (if-let [stuck (release-rooms! opts)]
-       {:status :stuck :rooms stuck}
-       (do (rreg/set-discourse-root! nil)
-           (reset! starting-room nil)
-           (control/stop! (control/current))
-           (release-home!)
-           (reset! current-daemon nil)
-           :aborted)))))
+     (if-let [ingress (join-ingress!)]
+       {:status :stuck :ingress ingress}
+       (if-let [stuck (release-rooms! opts)]
+         {:status :stuck :rooms stuck}
+         (do (rreg/set-discourse-root! nil)
+             (reset! starting-room nil)
+             (if-not (control-stopped? (control/current))
+               {:status :stuck :control :running}
+               (do (release-home!)
+                   (reset! current-daemon nil)
+                   :aborted))))))))
 
 ;; ============================================================================
 ;; Inspection

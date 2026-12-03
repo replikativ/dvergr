@@ -422,6 +422,7 @@
                :provider     (id->str (:attempt/provider receipt))
                :model        (:attempt/model receipt)
                :status       (some-> (:attempt/status receipt) name)
+               :verdict?     (boolean (experiment/verdict? a))
                :started-at   (:attempt/started-at receipt)
                :elapsed-ms   (:attempt/elapsed-ms receipt)
                :reward       (:attempt/reward receipt)
@@ -784,13 +785,17 @@
    worlds, reviews and grounds, the pairs that read the same external sources
    (`:shared-sources`, indexing `:attempts`), the per-model table, and the room's wallet after."
   [daemon room task rows]
-  (let [gs (mapv #(grounds/grounds (grounds/attempt-receipts room (:attempt %))) rows)
-        attempts (mapv (fn [{:keys [attempt world review]} g]
+  (let [effect-evidence (mapv #(grounds/attempt-effects room (:attempt %)) rows)
+        gs (mapv (fn [{:keys [status receipts]}]
+                   (when (= :complete status) (grounds/grounds receipts)))
+                 effect-evidence)
+        attempts (mapv (fn [{:keys [attempt world review]} g {:keys [status]}]
                          (assoc (attempt-data attempt)
                                 :world (id->str world)
                                 :review review
-                                :grounds (grounds/summary g)))
-                       rows gs)
+                                :grounds-status (name status)
+                                :grounds (some-> g grounds/summary)))
+                       rows gs effect-evidence)
         shared (grounds/shared-sources gs)]
     {:task task
      :attempts attempts
@@ -803,9 +808,11 @@
           (mapv (fn [[model xs]]
                   (let [measured (spend/measurements (map :spend xs))
                         md (:microdollars measured)
-                        ok (count (filter #(= 1.0 (:reward %)) xs))
-                        rewards (keep :reward xs)]
+                        verdicts (filter :verdict? xs)
+                        ok (count (filter #(= 1.0 (:reward %)) verdicts))
+                        rewards (keep :reward verdicts)]
                     {:model model :attempts (count xs) :completed ok
+                     :verdicts (count verdicts) :faults (- (count xs) (count verdicts))
                      :mean-reward (when (seq rewards)
                                     (/ (Math/round (* 1000 (/ (reduce + rewards) (count rewards)))) 1000.0))
                      :microdollars md
@@ -1731,16 +1738,19 @@
               [:string {:description "the fork state token the merge was decided on"}]]]
     :impl (fn [daemon {:keys [room expect-state]}]
             (when-let [r (resolve-room daemon room)]
-              (do (when expect-state
+              (do (when (and expect-state (not (forks/merge-recovery? r)))
                     (let [now (forks/state-token r)]
                       (when (not= expect-state now)
                         (throw (ex-info (str "Fork " (id->str (:id r)) " changed since it was reviewed"
                                              " (reviewed " expect-state ", now " now "); review it again")
                                         {:type ::fork-changed :expected expect-state :actual now})))))
-                  (let [{:keys [ok? error] :as res} (forks/reconcile-merge! r :expect-state expect-state)]
+                  (let [{:keys [ok? error settlement] :as res} (forks/reconcile-merge! r :expect-state expect-state)]
                     (when-not ok?
-                      (throw (ex-info (str "Merge of " (id->str (:id r)) " failed: " error)
-                                      {:type ::merge-failed :error error})))
+                      (if (= :merged (:decision settlement))
+                        (op-error! (str "Merge of " (id->str (:id r)) " requires teardown recovery")
+                                   ::merge-recovery-required 409 {:room (id->str (:id r)) :settlement settlement})
+                        (throw (ex-info (str "Merge of " (id->str (:id r)) " failed: " error)
+                                        {:type ::merge-failed :error error}))))
                     (cond-> {:merged (id->str (:id r))}
                       (:parent-slug res) (assoc :into (:parent-slug res))
                       (:reconciled res) (assoc :reconciled (:reconciled res)))))))}
@@ -1823,10 +1833,13 @@
     :schema [:map [:room Fork]]
     :impl (fn [daemon {:keys [room]}]
             (when-let [r (resolve-room daemon room)]
-              (let [{:keys [ok? error]} (forks/discard! r)]
+              (let [{:keys [ok? error settlement]} (forks/discard! r)]
                 (when-not ok?
-                  (op-error! (str "Discard of " (id->str (:id r)) " refused: " error)
-                             ::discard-refused 409 {:error error}))
+                  (if (= :discarded (:decision settlement))
+                    (op-error! (str "Discard of " (id->str (:id r)) " requires teardown recovery")
+                               ::discard-recovery-required 409 {:room (id->str (:id r)) :settlement settlement})
+                    (op-error! (str "Discard of " (id->str (:id r)) " refused: " error)
+                               ::discard-refused 409 {:error error})))
                 {:discarded (id->str (:id r))})))}
 
    :agent/create

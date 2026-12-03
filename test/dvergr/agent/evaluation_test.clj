@@ -1,5 +1,6 @@
 (ns dvergr.agent.evaluation-test
   (:require [clojure.test :refer [deftest is use-fixtures]]
+            [datahike.api :as dh]
             [dvergr.agent.environment :as environment]
             [dvergr.agent.episode :as episode]
             [dvergr.agent.evaluation :as evaluation]
@@ -13,8 +14,11 @@
             [dvergr.room.store.memory :as memory]
             [dvergr.rooms.forks :as forks]
             [dvergr.runtime.ctx :as rctx]
+            [dvergr.substrate.datahike :as sdh]
             [dvergr.substrate.paths :as paths]
             [dvergr.system.db :as sdb]
+            [dvergr.system.forks :as fork-lifecycle]
+            [dvergr.system.rooms :as system-rooms]
             [org.replikativ.spindel.core :as spindel]
             [org.replikativ.spindel.yggdrasil :as ygg]))
 
@@ -362,6 +366,9 @@
                  (spindel/cancel-task! evaluation)
                  (.countDown release)
                  (is (true? (spindel/await-joined evaluation 5000 false)) "the cancelled evaluation joined")
+                 (let [ack (evaluation/await-settlement evaluation 5000 ::timeout)]
+                   (is (= (if failed-discard :recovery-required :discarded) (:status ack)))
+                   (is (= (:run/world before) (:fork/id ack))))
                  ;; its owner discards the uncertified world once it joined
                  (is (wait-until #(let [after (observe room handle)]
                                     (and (= (if failed-discard :deferred :discarded)
@@ -481,6 +488,151 @@
               "cancellation before certification leaves no durable Attempt")))
       (finally
         (d/close-room! room)))))
+
+(deftest cancelled-scoring-keeps-the-forks-store-until-the-scorer-exits
+  (let [room (test-room :evaluation-held-scorer)
+        team (roster/make-agent (roster/make-roster)
+                                {:id :candidate :program {:kind :echo}})
+        setup-ref {:setup/id :test/store :setup/version 1 :setup/basis "test:v1"}
+        env (definition :test/held-scorer
+              {:world {:isolation :ctx :settlement :discard :setup setup-ref}
+               :limits {:timeout-ms 10000}})
+        entered (promise)
+        release (promise)
+        interrupted (promise)
+        abandonment-claimed (promise)
+        abandon! @#'evaluation/abandon!
+        scorer-exited (promise)
+        cleanup-after-exit (promise)
+        system-name (str "room-data-" (random-uuid))
+        scope (str (paths/home) "/" system-name)
+        cfg (#'system-rooms/data-cfg scope)
+        grant {:type :data :name "scratch" :scope scope :room-id (:id room)}
+        setup (evaluation/make-world-setup
+               {:id :test/store :version 1 :basis "test:v1"
+                :prepare (fn [{world-room :room}]
+                           (sdh/provision!
+                            (:ctx world-room)
+                            {:cfg cfg :schema? false :system-name system-name
+                             :policy {:cleanup (fn [payload]
+                                                 (deliver cleanup-after-exit
+                                                          (realized? scorer-exited))
+                                                 (fork-lifecycle/child-only-cleanup payload))}
+                             :meta {:grant grant}})
+                           {:ready true})})
+        evaluator (evaluation/make-evaluator
+                   {:id :test/exact :version 1 :basis "test:v1"
+                    :observe (fn [{:keys [default run-id]}]
+                               (deliver entered run-id)
+                               (try
+                                 ;; A host scorer may catch cancellation and keep using the store.
+                                 (loop []
+                                   (when (try (deref release 30000 ::timeout)
+                                              false
+                                              (catch InterruptedException _
+                                                (deliver interrupted true)
+                                                true))
+                                     (recur)))
+                                 default
+                                 (finally (deliver scorer-exited true))))
+                    :verify (fn [_ _] {:checks {:verified? true} :reward 1.0})})]
+    (try
+      (with-redefs [evaluation/abandon!
+                    (fn [state]
+                      (let [claimed (abandon! state)]
+                        (deliver abandonment-claimed (boolean claimed))
+                        claimed))]
+        (binding [spindel/*world* (:ctx room)]
+          (let [attempt (evaluation/evaluate room team :candidate env evaluator {:world-setup setup})]
+            (try
+              (let [id (deref entered 10000 nil)]
+                (when (is (some? id) "the scorer reached the hold")
+                  (is (dh/database-exists? cfg))
+                  (spindel/cancel-task! attempt)
+                  (is (true? (deref interrupted 5000 false)))
+                  (is (true? (deref abandonment-claimed 5000 false))
+                      "custody claimed abandonment while the scorer was held")
+                  (is (false? (spindel/await-joined attempt 100 false)))
+                  (is (dh/database-exists? cfg) "the held scorer still owns the database")
+                  (is (nil? (store/-load-attempt (:store room) (:id room) id)))
+                  (deliver release true)
+                  (is (true? (spindel/await-joined attempt 10000 false)))
+                  (is (true? (deref cleanup-after-exit 0 ::missing))
+                      "database cleanup began after the scorer exited")
+                  (is (not (dh/database-exists? cfg)))
+                  (is (= :discarded (:run/settlement-status (run/run room id))))
+                  (is (nil? (store/-load-attempt (:store room) (:id room) id)))))
+              (finally
+                (deliver release true)
+                (spindel/cancel-task! attempt)
+                (spindel/await-joined attempt 5000 false))))))
+      (finally
+        (when (and (nil? (d/close-room! room {:deadline-ms 5000}))
+                   (dh/database-exists? cfg))
+          (sdh/delete-database! cfg))))))
+
+(deftest ancestor-discard-waits-for-the-deferred-store-reader
+  (let [room (test-room :evaluation-ancestor-discard)
+        parent (d/fork-room room {:isolation :ctx})
+        team (roster/make-agent (roster/make-roster)
+                                {:id :candidate :program {:kind :echo}})
+        system-name (str "room-data-" (random-uuid))
+        scope (str (paths/home) "/" system-name)
+        cfg (#'system-rooms/data-cfg scope)
+        release (promise)
+        entered (promise)
+        read-available (promise)
+        nested-discard (promise)
+        setup (evaluation/make-world-setup
+               {:id :test/store :version 1 :basis "test:v1"
+                :prepare (fn [{world-room :room}]
+                           (sdh/provision!
+                            (:ctx world-room)
+                            {:cfg cfg :schema? false :system-name system-name
+                             :policy {:cleanup fork-lifecycle/child-only-cleanup}
+                             :meta {:grant {:type :data :name "scratch" :scope scope
+                                            :room-id (:id room)}}})
+                           nil)})
+        env (definition :test/ancestor-discard
+              {:world {:isolation :ctx :settlement :discard
+                       :setup (evaluation/world-setup-ref setup)}
+               :limits {:timeout-ms 10000}})
+        evaluator (evaluation/make-evaluator
+                   {:id :test/exact :version 1 :basis "test:v1"
+                    :observe (fn [{:keys [default result]}]
+                               (deliver nested-discard
+                                        (try (d/discard-outcome parent)
+                                             (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))
+                               (deliver entered (:run/world result))
+                               @release
+                               (deliver read-available (dh/database-exists? cfg))
+                               default)
+                    :verify (fn [_ _] {:checks {:verified? true} :reward 1.0})})]
+    (try
+      (binding [spindel/*world* (:ctx room)]
+        (let [attempt (evaluation/evaluate room team :candidate env evaluator
+                                           {:world-setup setup :world-parent parent})]
+          (try
+            (let [fork (some-> (deref entered 10000 nil) registry/lookup)]
+              (is (= ::d/run-world-self-drain (deref nested-discard 0 nil)))
+              (is (and fork (d/room-closed? fork)) "an ended Run's stores still belong to the scorer")
+              (let [error (with-redefs [d/default-close-deadline-ms 0]
+                            (try (d/discard-outcome parent)
+                                 (catch clojure.lang.ExceptionInfo e e)))]
+                (is (= ::d/scorer-drain-timeout (:type (ex-data error))))
+                (is (= :open (d/fork-status parent)))
+                (is (dh/database-exists? cfg) "the blocked scorer's database still exists")))
+            (finally
+              (deliver release true)
+              (is (spindel/await-joined attempt 5000 false)))))
+        (is (true? (deref read-available 0 false)))
+        (is (= :discarded (:outcome (d/discard-outcome parent))))
+        (is (false? (dh/database-exists? cfg))))
+      (finally
+        (deliver release true)
+        (when (and (nil? (d/close-room! room {:deadline-ms 5000}))
+                   (dh/database-exists? cfg))
+          (sdh/delete-database! cfg))))))
 
 (deftest a-cancel-at-the-end-of-scoring-persists-nothing
   ;; The interleaving forced: the cancel is requested while the scoring is
@@ -967,6 +1119,14 @@
               result @handle
               run-id (program/run-id handle)
               fork (registry/lookup (:run/world result))]
+          (with-redefs [run/update-durable-settlement!
+                        (fn [owner id status reason]
+                          (original-update owner id status reason)
+                          (when (= :recovery-required status)
+                            (throw (ex-info "lost preparation acknowledgment" {}))))]
+            (is (false? (:ok? (forks/discard-deferred! fork :test-discard))))
+            (is (= :open (d/fork-status fork)))
+            (is (= :deferred (:run/settlement-status (run/run room run-id)))))
           (with-redefs [ygg/discard!
                         (fn [& _] (throw (ex-info "substrate failed" {})))]
             (is (false? (:ok? (forks/discard-deferred!
@@ -984,7 +1144,7 @@
                             (original-update parent id status reason)))]
             (is (false? (:ok? (forks/discard-deferred!
                                fork :test-discard))))
-            (is (= :discarded
+            (is (= :recovery-required
                    (:run/settlement-status (run/run room run-id))))
             (is (thrown-with-msg? clojure.lang.ExceptionInfo
                                   #"not awaiting deferred settlement"

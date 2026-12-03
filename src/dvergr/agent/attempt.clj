@@ -129,18 +129,23 @@
   value)
 
 (defn persist!
-  "Persist `value` through the Room's Attempt store.
+  "Persist `value` through the Room's Attempt store, with the `artifacts` its
+   payload names (prepared values, e.g. its effect log): one write, under
+   the certification's commit claim.
 
    Rooms without a store intentionally produce ephemeral attempts. A configured
    store must support durable Attempts; silently returning an unaudited reward
    would violate the trusted evaluation boundary."
-  [room value]
-  (validate-attempt value)
-  (if-let [room-store (:store room)]
-    (if (satisfies? store/PAttemptStore room-store)
-      (or (store/-store-attempt! room-store (store/conversation-id room) value)
-          (invalid! "Attempt certification was not durable"
-                    ::not-durable {:attempt/id (:attempt/id value)}))
-      (invalid! "Configured Room store does not support durable Attempts"
-                ::unsupported-store {:store (class room-store)}))
-    value))
+  ([room value] (persist! room value []))
+  ([room value artifacts]
+   (validate-attempt value)
+   (if-let [room-store (:store room)]
+     (if (satisfies? store/PAttemptStore room-store)
+       (or (if (seq artifacts)
+             (store/-store-attempt! room-store (store/conversation-id room) value artifacts)
+             (store/-store-attempt! room-store (store/conversation-id room) value))
+           (invalid! "Attempt certification was not durable"
+                     ::not-durable {:attempt/id (:attempt/id value)}))
+       (invalid! "Configured Room store does not support durable Attempts"
+                 ::unsupported-store {:store (class room-store)}))
+     value)))

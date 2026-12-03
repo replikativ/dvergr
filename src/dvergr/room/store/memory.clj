@@ -186,6 +186,14 @@
 
   store/PAttemptStore
 
+  (-store-attempt! [this room-id value named]
+    ;; keeps no artifacts: an Attempt that names some is refused
+    (when (seq named)
+      (throw (ex-info "A memory store keeps no Attempt artifacts"
+                      {:type :room-store/attempt-artifacts-unsupported
+                       :attempt/id (:attempt/id value)})))
+    (store/-store-attempt! this room-id value))
+
   (-store-attempt! [_ room-id value]
     (let [value (attempt/validate-attempt value)
           attempt-id (:attempt/id value)]

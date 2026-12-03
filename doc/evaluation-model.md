@@ -67,6 +67,87 @@ experiment) can still leave committed Attempts: experiment runners and RL
 loops reconcile through the store (`attempt_list`, `experiment_report`, a
 resumed run), not through the task's outcome.
 
+The evaluation holds its Run through a custody, a child of its task: when the
+evaluation is cancelled, or its body ends without a certification (an
+admission that lost the deadline race, a scoring failure), the custody cancels
+the Run if the evaluation never received its result, waits for the Run's end
+(the host's witness, `program/await-ended`, which does not depend on the
+hiring world) and discards the Run's world if it is still held uncertified.
+The evaluation task joins after its custody finishes the settlement attempt.
+A host can call `evaluation/await-settlement` to join and read the outcome.
+If discard committed and a cleanup hook failed, the report has
+`:status :recovery-required`. Its `:settlement` identifies the decision and
+the outstanding cleanup. An Attempt persisted before that failure remains
+available. The durable Run records `:discard-recovery-required` until the
+original process successfully retries the teardown. A fresh process can read
+that marker even after the original native callback has gone.
+
+### What is certified
+
+Scoring needs a positive acknowledgement from the Run's finish
+(`program/execution`) and complete evidence. Without them the evaluation fails
+as a host fault: no Attempt, nothing is observed or verified, the uncertified
+world is discarded, and the terminal Run stays in the store for diagnosis.
+
+| The Run | Certified? |
+|---|---|
+| ended before its candidate's program was entered: world setup failed or ran out of time, resource allocation failed, its deadline passed before entry (`:candidate-not-entered`) | no |
+| a registered cleanup failed after the candidate (`:cleanup-error`, `:cleanup-failed`): what was captured may be partial | no |
+| the evaluator's capture failed | no |
+| its effect log could not be written with the Attempt | no |
+| completed or returned a model failure after its deadline (`:overdue-completion` or `:overdue-model-failure`) | no |
+| native LLM reached its deadline before handing a candidate request to its provider (`:provider-not-entered`) | no |
+| stopped at the deadline although its candidate had returned in time: the Run's own output missed it (`:late-publication`) | no |
+| completed by the deadline | yes, a verdict |
+| failed through the candidate itself (`:failure {:kind :model}`: no answer after a corrective retry, a step or budget bound) | yes, a verdict |
+| stopped at the deadline while its candidate ran, with `:on-timeout :verdict` | yes, a verdict (a model failure) |
+| stopped at the deadline while its candidate ran, with `:on-timeout :fault` (the default) | yes, a fault |
+| failed on the path to the model (`:failure {:kind :infrastructure}`), or another program error | yes, a fault |
+| cancelled by someone else while its candidate ran | yes, a fault |
+
+A fault Attempt stays certified: it records what happened for diagnosis and
+for resume (a resumed experiment re-runs its cell). It is not a verdict
+(`experiment/verdict?`), and its reward says nothing about the candidate.
+Scorecards built from complete experiments (`:complete-only?`) and the
+report's paired comparisons count verdicts only. Both `attempt_export` and
+`attempt_list` return fault Attempts too. For training on rewards, filter
+`verdict?` being true. A verdict has `status` `completed`, or `failed`
+or `cancelled` with `failure.kind` `model` in its metrics.
+
+The deadline's boundary is the candidate's return: the moment the Run's task
+has the candidate program's value (or its own failure), on the monotonic
+clock. The Run records that return against its deadline (`:overdue-ms` in its
+acknowledgement), so an overdue completion is told apart from a late timer,
+whichever the engine processed first. The comparison is made when the Run's
+task has the return, so a busy world can only make a return look later, never
+earlier.
+
+For native LLM timeouts, formatting, credential lookup and admission run
+before the provider handoff. Dvergr records entry immediately before invoking
+the HTTP transport or a built-in provider runner. Each retry checks the
+deadline again. A custom DirectChat adapter supplies the same acknowledgement
+with `provider/before-dispatch!`. The witness establishes local dispatch.
+Remote execution would require an acknowledgement from the provider.
+
+An Attempt's retained effect receipts are written with the Attempt, under
+its commit claim, and referenced by its GC-tracked `:attempt/artifact-refs`.
+The log retains the latest 2,000 receipts. New Attempts record totals for
+every receipt, including `count`, `denials` by handler, and `once` for receipts
+with that idempotency class. `retained` records how many receipts fit in the
+window. Workflow verification uses the cumulative denial counts. A capped
+log can accompany a certified verdict when verification has its complete
+evidence independently of the dropped receipts.
+
+A trajectory reports `effects-status` as `complete`, `truncated`, `unknown`
+or `unavailable`. A truncated log includes the retained receipts. An
+unavailable log has `effects: null`. An empty array denotes a known empty
+log. Older Attempts with a log at the 2,000-receipt cap have unknown
+completeness and their reported counts are lower bounds
+(`effects-totals.exact?` is false). Older Attempts without effect metrics
+have unknown completeness and null receipts and totals. Workflow grounds
+and source-overlap comparisons only use complete logs, and each workflow
+row reports its `grounds-status`.
+
 ### Two planes
 
 One separation in the existing code makes the rest compositional.

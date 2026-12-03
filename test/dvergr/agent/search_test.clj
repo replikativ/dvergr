@@ -282,25 +282,28 @@
         (is (thrown-with-msg? clojure.lang.ExceptionInfo #"one set of members"
                               (search/select! room [c d] {:policy :review :search-id id})))))))
 
-(deftest a-failed-settlement-write-after-a-merge-is-projected-again
+(deftest a-failed-final-merge-projection-keeps-the-search-incomplete
   (with-room :search-projection-test
     (fn [room]
       (let [members (held room 2 search/speculative-effects)
             update! run/update-durable-settlement!
-            failures (atom 2)
+            id (random-uuid)
+            select! (fn [] (search/select! room members {:policy :automatic :search-id id}))
+            winner #(some (fn [member] (when (= :merge (:search/decision member)) member))
+                          (:search/members %))
             outcome (with-redefs [run/update-durable-settlement!
                                   (fn [r rid status & more]
-                                    (if (and (= :merged status) (pos? (swap! failures dec)))
+                                    (if (= :review-approved (first more))
                                       (throw (ex-info "settlement write failed" {}))
                                       (apply update! r rid status more)))]
-                      (search/select! room members {:policy :automatic}))
-            winner (some #(when (= :merge (:search/decision %)) %) (:search/members outcome))]
-        (is (= :merged (:search/outcome winner)))
-        (let [again (search/select! room members {:policy :automatic :search-id (:search/id outcome)})
-              winner (some #(when (= :merge (:search/decision %)) %) (:search/members again))]
-          (is (= [:merged :settled] ((juxt :search/outcome :search/status) winner)))
-          (is (= :merged (:run/settlement-status
-                          (store/-load-run (:store room) (store/conversation-id room) (:run/id winner))))))))))
+                      (winner (select!)))]
+        (is (nil? (rreg/lookup (:world outcome))))
+        (is (= [:merged :incomplete :merge-recovery-required]
+               ((juxt :search/outcome :search/status :search/recovery-reason) outcome)))
+        (is (= outcome (winner (select!))))
+        (is (= {} (d/resume-settlement-closes! (:id room) 5000)))
+        (is (= [:merged :settled] ((juxt :search/outcome :search/status) (winner (select!)))))
+        (is (= :review-approved (:run/settlement-reason (run/run room (:run/id outcome)))))))))
 
 (deftest a-member-of-another-search-is-refused-even-when-settled
   (with-room :search-foreign-settled-test
@@ -341,7 +344,11 @@
             update! run/update-durable-settlement!
             outcome-writes-fail? (atom true)
             id (random-uuid)]
-        (with-redefs [run/record-search! (fn [r rid search]
+        ;; The low-level merge completes its hook without updating the Run.
+        (with-redefs [forks/merge! (fn [fork & _]
+                                     (d/merge-room room fork)
+                                     {:ok? true})
+                      run/record-search! (fn [r rid search]
                                            (if (and @outcome-writes-fail? (not= :pending (:search/status search)))
                                              (throw (ex-info "storage down" {}))
                                              (record! r rid search)))
@@ -355,6 +362,88 @@
           (is (some #(= [:merged :settled] ((juxt :search/outcome :search/status) %)) (:search/members again))
               "the merged world is settled from this process's evidence"))))))
 
+(deftest a-discard-decision-keeps-its-pending-teardown-on-search-retry
+  (with-room :search-discard-teardown-test
+    (fn [room]
+      (let [[member] (held room 1 search/speculative-effects)
+            world (:world member)
+            original-settled @#'d/fork-settled!
+            select! #(search/select! room [member] {:policy :automatic :search-id % :weigh (constantly ##-Inf)})
+            id (random-uuid)
+            pending (with-redefs [d/fork-settled!
+                                  (fn [fork event]
+                                    (if (= world (:id fork))
+                                      (throw (ex-info "unregister unavailable" {}))
+                                      (original-settled fork event)))]
+                      (first (:search/members (select! id))))]
+        (is (= [:discarded :incomplete :discard-recovery-required]
+               ((juxt :search/outcome :search/status :search/recovery-reason) pending)))
+        (is (= {:decision :discarded :complete? false :hook :failed}
+               (select-keys (:search/settlement pending) [:decision :complete? :hook])))
+        (let [lookup rreg/lookup
+              detached (with-redefs [rreg/lookup #(when-not (= world %) (lookup %))]
+                         (first (:search/members (select! id))))]
+          (is (= pending detached) "the durable report survives the loss of the live fork"))
+        (is (= {} (d/resume-settlement-closes! (:id room) 5000)))
+        (let [done (first (:search/members (select! id)))]
+          (is (= [:discarded :settled] ((juxt :search/outcome :search/status) done)))
+          (is (nil? (:search/settlement done))))))))
+
+(deftest a-landed-merge-with-an-outstanding-hook-is-incomplete-without-the-fork
+  (with-room :search-merge-teardown-test
+    (fn [room]
+      (let [[member] (held room 1 search/speculative-effects)
+            run-id (get-in member [:attempt :attempt/receipt :attempt/run-id])
+            merge! forks/merge!
+            id (random-uuid)
+            select! (fn [] (search/select! room [member] {:policy :automatic :search-id id}))
+            report {:decision :merged :runtime :closed :cleanup :done :hook :failed :complete? false}
+            pending (with-redefs [forks/merge!
+                                  (fn [fork & opts]
+                                    (is (:ok? (apply merge! fork opts)))
+                                    (run/update-durable-settlement! room run-id :merged :merge-recovery-required)
+                                    {:ok? false :settlement report :error "hook unavailable"})]
+                      (first (:search/members (select!))))]
+        (is (nil? (rreg/lookup (:world member))))
+        (is (= [:merged :incomplete :merge-recovery-required]
+               ((juxt :search/outcome :search/status :search/recovery-reason) pending)))
+        (is (= report (:search/settlement pending)))
+        (is (= pending (first (:search/members (select!)))))
+        ;; The Run's marker can outlive both the fork and the search's
+        ;; attempted write of the teardown report.
+        (run/record-search! room run-id {:search/id id :search/status :pending})
+        (let [retry (first (:search/members (select!)))]
+          (is (= [:merged :incomplete :merge-recovery-required]
+                 ((juxt :search/outcome :search/status :search/recovery-reason) retry)))
+          (is (nil? (:search/settlement retry))))
+        (run/update-durable-settlement! room run-id :merged :review-approved)
+        (let [done (first (:search/members (select!)))]
+          (is (= [:merged :settled] ((juxt :search/outcome :search/status) done)))
+          (is (nil? (:search/settlement done))))))))
+
+(deftest search-fallback-writes-do-not-replace-a-concurrent-recovery-marker
+  (with-room :search-settlement-marker-race
+    (fn [room]
+      (let [[member] (held room 1 search/speculative-effects)
+            fork (rreg/lookup (:world member))
+            run-id (get-in member [:attempt :attempt/receipt :attempt/run-id])
+            update! run/update-durable-settlement!
+            race #(update! room run-id :merged :merge-recovery-required)
+            check #(let [row (run/run room run-id)]
+                     (is (= [:merged :merge-recovery-required]
+                            ((juxt :run/settlement-status :run/settlement-reason) row))))]
+        (with-redefs [run/update-durable-settlement!
+                      (fn [& args]
+                        (race)
+                        (apply update! args))]
+          (is (false? (#'search/project-merged! room member)))
+          (check)
+          (update! room run-id :review :test-reset)
+          (with-redefs [d/fork-status (constantly :incomplete)]
+            (is (= :merge-recovery-required
+                   (:recovery-reason (#'search/recovery-result! room member fork nil)))))
+          (check))))))
+
 (deftest only-a-landed-merge-is-evidence
   ;; a message-only fork's settlement claim (a :ctx fork's is its layer
   ;; record, port step 5c)
@@ -365,7 +454,7 @@
     (is (true? (confirmed? (fork {:op :merged :status :settled}))))
     (is (false? (confirmed? (fork {:op :discarded :status :settled}))))))
 
-(deftest a-merge-whose-reads-and-writes-failed-is-reconciled-from-the-evidence
+(deftest a-merge-whose-reads-and-writes-failed-is-reconciled-after-teardown
   (with-room :search-read-failure-test
     (fn [room]
       (let [members (held room 2 search/speculative-effects)
@@ -381,9 +470,11 @@
                                                             (if @down? (throw (ex-info "storage down" {}))
                                                                 (apply update! r rid status more)))}
           #(is (thrown? Exception (search/select! room members {:policy :automatic :search-id id}))))
+        (let [before (search/select! room members {:policy :automatic :search-id id})]
+          (is (some #(= [:merged :incomplete] ((juxt :search/outcome :search/status) %)) (:search/members before))))
+        (is (= {} (d/resume-settlement-closes! (:id room) 5000)))
         (let [again (search/select! room members {:policy :automatic :search-id id})]
-          (is (some #(= [:merged :settled] ((juxt :search/outcome :search/status) %)) (:search/members again))
-              "the merged world is settled from the evidence kept before the store failed"))))))
+          (is (some #(= [:merged :settled] ((juxt :search/outcome :search/status) %)) (:search/members again))))))))
 
 (deftest a-world-is-checked-against-its-run-before-anything-is-written
   (with-room :search-evidence-mismatch-test

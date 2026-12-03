@@ -420,10 +420,14 @@ physical entry, candidate execution checks again after allocation, and model/too
 cancellation predicates include expiry. Cleanup workers are exempt: their work
 must still finish, with the existing cancellation grace period. Verification and
 certification follow quiescence and are outside the execution timeout.
-If a timeout races with a completed Run, observation timing alone cannot tell
-late execution from a late observer. Certification fails as a host fault and
-discards the uncertified world, even with `:on-timeout :verdict`; it never
-rewrites the durable Run or manufactures a quality verdict from that race.
+The deadline's boundary is the candidate's return: the Run records when its task
+had the candidate program's value or failure, on the monotonic clock, against
+the deadline (`program/execution`, `:overdue-ms`). A Run that completed with an
+overdue return (its timer was processed late) fails certification as a host
+fault and discards the uncertified world, even with `:on-timeout :verdict`; so
+does a Run stopped at its deadline after its candidate had returned in time
+(its own output was late). Neither rewrites the durable Run or manufactures a
+quality verdict ([evaluation-model.md](evaluation-model.md#what-is-certified)).
 
 For diagnostics, enable debug events `:dvergr.agent.program/worker-stage` and
 `:claude-code/lifecycle`. Worker events distinguish entry, publication,

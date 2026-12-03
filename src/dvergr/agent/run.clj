@@ -583,6 +583,7 @@
                      :cancel-hooks (or (:cancel-hooks native-controls) {})
                      :own-child! (:own-child! native-controls)
                      :settlement-observer (:settlement-observer native-controls)
+                     :world-finish (:world-finish native-controls)
                      :store (:store room)
                      :store-room-id (store/conversation-id room)}]
      (call-with-run-lock
@@ -598,6 +599,11 @@
         ;; fence check: teardown can see either no Run or the fully admitted
         ;; Run, never a durable-but-unowned half-admission.
         (admit-durable! entry run resume)
+        ;; Only a durably admitted Run owes its control room a later
+        ;; parent-ended projection. Keep its identity without holding its store.
+        (when-let [world-meta (and (:store room) (:work-room-meta native-controls))]
+          (swap! world-meta assoc :dvergr/recorded-run
+                 {:id (:run/id run) :room-id (:id room) :incarnation (:incarnation room)}))
         (locking lifecycle-lock
           (publish-admitted! room parent run entry))))
      (replay-child-cancellation! room parent (:run/id run))
@@ -851,8 +857,10 @@
 (defn update-durable-settlement!
   "Update the settlement axis of an already-quiesced Run. This is the durable
    half of a later human/agent decision on a retained review world. Execution
-   identity and status are preserved."
-  [room run-id status & [reason]]
+   identity and status are preserved. An optional predicate receives the
+   current Run under the same write lock. When it returns false, the Run
+   is returned without writing."
+  [room run-id status & [reason update?]]
   (when-not (keyword? status)
     (throw (ex-info "Run settlement status must be a keyword"
                     {:type ::invalid-settlement-status :status status})))
@@ -867,15 +875,17 @@
                           {:type ::run-not-found
                            :run/id run-id
                            :run/room (:id room)})))
-        (let [updated (cond-> (assoc existing
-                                     :run/settlement-status status
-                                     :run/updated-at (java.util.Date.))
-                        reason (assoc :run/settlement-reason reason))]
-          (or (store/-store-run! room-store room-id updated)
-              (throw (ex-info "Run settlement update was not durable"
-                              {:type ::settlement-not-durable
-                               :run/id run-id
-                               :run/settlement-status status}))))))))
+        (if (and update? (not (update? existing)))
+          existing
+          (let [updated (cond-> (assoc existing
+                                       :run/settlement-status status
+                                       :run/updated-at (java.util.Date.))
+                          reason (assoc :run/settlement-reason reason))]
+            (or (store/-store-run! room-store room-id updated)
+                (throw (ex-info "Run settlement update was not durable"
+                                {:type ::settlement-not-durable
+                                 :run/id run-id
+                                 :run/settlement-status status})))))))))
 
 (defn acknowledge-job-cleanup!
   "Record one configured native Job cleanup boundary while its original
@@ -1319,6 +1329,17 @@
   becomes `:cancelled` only when the executor acknowledges via `finish!`."
   [run-id]
   (request-cancel! run-id nil))
+
+(defn join-world-finish!
+  "Request cancellation of the Run that owns work world `world-id` and
+   join its physical use of that world. The witness is delivered before
+   settlement, so the Run can settle its own world."
+  [run-id world-id timeout-ms]
+  (let [{:keys [run world-finish]} (get @active run-id)]
+    (if (and (= world-id (:run/world run)) world-finish (not (realized? world-finish)))
+      (do (cancel-run! run-id)
+          (deref world-finish timeout-ms false))
+      true)))
 
 (defn cancel-room-run!
   "Request cancellation only when `run-id` is live in `room-id`. This is the

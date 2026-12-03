@@ -10,6 +10,7 @@
             [dvergr.sandbox :as sandbox]
             [dvergr.tools :as tools]
             [org.replikativ.spindel.core :as spindel]
+            [org.replikativ.spindel.host :as host]
             [sci.core :as sci]))
 
 (def ^:private prelude
@@ -280,6 +281,48 @@
         (is (< ms 3000) "returned at its deadline, not when the loop ended")
         (spindel/cancel-task! (:value (ev i "t")))))))
 
+(deftest a-deadline-during-watcher-registration-retires-the-late-watcher
+  (with-interpreter [w i]
+    (let [busy (promise)
+          unblock (promise)
+          gate (future (spindel/host-call! w #(do (deliver busy true) @unblock)))
+          watching (promise)
+          timer (promise)
+          caller (promise)
+          host-call! spindel/host-call!
+          on-joined spindel/on-joined]
+      (try
+        (is (true? (deref busy 5000 false)))
+        (with-redefs [host/schedule! (fn [_ callback] (deliver timer callback) nil)
+                      spindel/host-call! (fn [world f]
+                                           (deliver caller (Thread/currentThread))
+                                           (host-call! world f))
+                      spindel/on-joined (fn [task callback]
+                                          (deliver watching task)
+                                          (on-joined task callback))]
+          (let [f (future (try (ev i ":unexpected" :timeout-ms 20000)
+                               (catch InterruptedException _ ::interrupted)))
+                thread (deref caller 5000 nil)
+                expire! (deref timer 5000 nil)]
+            (is (some? expire!))
+            (when thread
+              (loop [remaining 500]
+                (when (and (pos? remaining) (not= Thread$State/WAITING (.getState ^Thread thread)))
+                  (Thread/sleep 10)
+                  (recur (dec remaining)))))
+            (is (and thread (= Thread$State/WAITING (.getState ^Thread thread))))
+            (when expire! (expire!))
+            (let [r (deref f 5000 ::stuck)]
+              (is (= :timeout (get-in r [:error :data :cause])) (pr-str r))
+              (is (false? (:partial? r))))
+            (deliver unblock true)
+            (is (true? (deref gate 5000 false)))
+            (let [task (deref watching 5000 nil)]
+              (is (some? task))
+              (when task
+                (is (true? (spindel/await-joined task 5000 false)))))))
+        (finally (deliver unblock true))))))
+
 (deftest a-released-world-stops-the-evaluation
   (let [w (rctx/world)
         i (sandbox/fork-for-session w)
@@ -291,6 +334,22 @@
     (let [r (deref f 10000 ::stuck)]
       (is (= "CancellationException" (get-in r [:error :type])) (pr-str r))
       (is (= :released (get-in r [:error :data :cause]))))))
+
+(deftest a-release-queued-ahead-of-the-watcher-still-stops-the-evaluation
+  ;; the world is busy, so its release is queued; the evaluation's watcher
+  ;; registration comes after it. A refused registration is the release.
+  (let [w (rctx/world)
+        i (sandbox/fork-for-session w)
+        busy (promise)
+        _ (future (spindel/host-call! w #(do (deliver busy true) (Thread/sleep 300))))
+        _ (is (true? (deref busy 5000 false)))
+        _ (spindel/release-world! w)
+        t0 (System/nanoTime)
+        r (ev i "(defn g [] 1) (loop [] (g) (recur))" :timeout-ms 20000)
+        ms (quot (- (System/nanoTime) t0) 1000000)]
+    (is (= "CancellationException" (get-in r [:error :type])) (pr-str r))
+    (is (= :released (get-in r [:error :data :cause])))
+    (is (< ms 10000) "stopped by the release, not by its own deadline")))
 
 ;; ---------------------------------------------------------------------------
 ;; The hard slice budget (spec Z#80): an effect-free SCI task loop no longer

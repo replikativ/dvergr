@@ -2,13 +2,19 @@
   "Process-local, physically joined participant and HOST operation leases.
    These are runtime resources, never copied into a child Room's metadata."
   (:require [dvergr.room.registry :as registry]
-            [org.replikativ.spindel.core :as spindel]))
+            [org.replikativ.spindel.core :as spindel]
+            [org.replikativ.spindel.yggdrasil :as ygg]))
 
 (def leases-key ::leases)
 (def ^:private max-room-preparations 64)
 
 (defn- admitted? [room]
-  (registry/admitted-incarnation? room))
+  (and (registry/admitted-incarnation? room)
+       (not-any? (fn [ancestor]
+                   (when-let [fork (:fork-handle ancestor)]
+                     (let [{:keys [operation status]} (ygg/status fork)]
+                       (and (= :discard operation) (#{:settling :discarded :incomplete} status)))))
+                 (take-while some? (iterate #(some-> % :parent-id registry/lookup) room)))))
 
 (defn- prune! [room]
   (swap! (:meta room) update leases-key
@@ -54,7 +60,7 @@
                       {:type ::stale-host-operation :room-id (:id room)})))
     (f)))
 
-(defn- call-with-host-operation! [room {:keys [exclusive-key] :as options} fork-construction? f]
+(defn- call-with-host-operation! [room {:keys [exclusive-key] :as options} purpose f]
   (when (spindel/in-run?)
     (throw (ex-info "HOST operations require a worker thread"
                     {:type ::blocking-host-operation :room-id (:id room)})))
@@ -74,12 +80,17 @@
                                 (when-not (true? (deref completion timeout-ms nil))
                                   (throw (ex-info "HOST operation has not physically exited"
                                                   {:type ::unconfirmed-drain}))))}
-                fork-construction? (assoc :fork-construction? true)
+                (= :fork-construction purpose) (assoc :fork-construction? true)
+                (= :settlement-record purpose) (assoc :settlement-record (second exclusive-key))
                 (contains? options :exclusive-key) (assoc :exclusive-key exclusive-key))]
     (locking (:meta room)
       (prune! room)
       (when-not (and (identical? room (registry/lookup (:id room)))
-                     (admitted? room)
+                     ;; The constructor checks ancestor discard as soon as
+                     ;; its lease is visible, with its own structured refusal.
+                     (if (= :fork-construction purpose)
+                       (registry/admitted-incarnation? room)
+                       (admitted? room))
                      (nil? (:dvergr/fork-transfer-state @(:meta room))))
         (throw (ex-info "HOST operation admission is closed"
                         {:type ::admission-closed :room-id (:id room)})))
@@ -113,14 +124,21 @@
    Optional :exclusive-key refuses another retained native owner of that key;
    it supplies neither permission nor a reentrant bypass."
   ([room f] (with-host-operation! room {} f))
-  ([room options f] (call-with-host-operation! room options false f)))
+  ([room options f] (call-with-host-operation! room options nil f)))
 
 (defn with-fork-construction!
   "Own construction of an isolated child. Concurrent constructors read the
    parent and allocate in separate children. Its world must remain alive
    through any unpublished child's rollback."
   [room f]
-  (call-with-host-operation! room {} true f))
+  (call-with-host-operation! room {} :fork-construction f))
+
+(defn ^:no-doc with-settlement-record!
+  "Keep the Run record Room alive while settling another world. Reads and
+   writes of the record store can overlap a sibling's fork snapshot."
+  [room fork-incarnation f]
+  (call-with-host-operation! room {:exclusive-key [::settlement-record fork-incarnation]}
+                             :settlement-record f))
 
 (defn admit!
   "Retain a lease BEFORE dispatch. `cancel!` must not block; `join!` must join
@@ -271,7 +289,9 @@
   ([room for-ctx-fork?]
    (locking (:meta room)
      (prune! room)
-     (when (some #(not (and for-ctx-fork? (:fork-construction? %) (= :host-operation (:kind %))))
+     (when (some #(not (and for-ctx-fork?
+                            (= :host-operation (:kind %))
+                            (or (:fork-construction? %) (:settlement-record %))))
                  (vals (get @(:meta room) leases-key)))
        (throw (ex-info "Room has live participant preparation"
                        {:type ::not-quiescent :room-id (:id room)}))))

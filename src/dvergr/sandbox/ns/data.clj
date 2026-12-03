@@ -90,9 +90,9 @@
    slice budget, no interpreter selection or SCI boundary, Z#80), compiled
    in the interpreter instead: a `spindel.work` item (calls the work fn in an
    SCI task), `absolve` and `throttle` (call an agent fn in an SCI spin)."
-  "[(fn [handle? f v]
+  "[(fn [work-task? f v]
       (org.replikativ.spindel.core/task
-        (let [x (f v)] (if (handle? x) (org.replikativ.spindel.core/await x) x))))
+        (let [x (f v)] (if (work-task? x) (org.replikativ.spindel.core/await x) x))))
     (fn [h]
       (org.replikativ.spindel.core/spin ((org.replikativ.spindel.core/await h))))
     (fn [handle? source ms merge-fn]
@@ -130,7 +130,7 @@
                                          (allocation/call-with-scope #(sci/eval-string* sci-ctx sci-helpers)))
          ;; the work fn runs in an SCI task (budget, boundary), not in the
          ;; controller's host item task
-         in-sci (fn [work-fn] (if run-item (fn [v] (run-item spindel/handle? work-fn v)) work-fn))
+         in-sci (fn [work-fn] (if run-item (fn [v] (run-item sandbox-work/work-task? work-fn v)) work-fn))
          create-work (fn [strategy opts work-fn]
                        ;; starts work in the room: a host operation (Q-6c-6)
                        (host/refuse-in-body! (str "spindel.work/" (name strategy)) {})
@@ -224,7 +224,7 @@
                                                   [:function [:=> [:cat ifn?] :any] [:=> [:cat :map ifn?] :any]]]
                                      controller  [([work-fn] [opts work-fn]) "Admission with explicit :strategy (:latest :serial :busy :parallel)."
                                                   [:function [:=> [:cat ifn?] :any] [:=> [:cat :map ifn?] :any]]]
-                                     task        [([& body]) "org.replikativ.spindel.core/task: the work fn returns a task (or computation, or a plain value) per item."]
+                                     task        [([& body]) "The work fn returns a plain value or creates and returns an owned task per item. Keep effectful work in that task and its owned children until the item ends. Returning a borrowed task or a computation fails the item."]
                                      submit!     [([controller value] [controller id value]) "Hand a value to the controller without waiting; its id, or nil when closed or full."
                                                   [:function [:=> [:cat :any :any] [:maybe :uuid]]
                                                    [:=> [:cat :any :any :any] :any]]]
@@ -234,7 +234,7 @@
                                                     [:work/strategy [:enum :latest :serial :busy :parallel]]
                                                     [:work/completed :int] [:work/failed :int] [:work/cancelled :int]
                                                     [:work/dropped :int] [:phase :keyword] [:terminal? :boolean]]]]
-                                     completion  [([controller]) "The controller's task: await it to join its end (passive)."
+                                     completion  [([controller]) "The controller's task. Await after close! or cancel! to drain it. Direct task cancellation or world release can notify awaiters sooner; :terminal? in snapshot indicates physical completion."
                                                   [:=> [:cat :any] :any]]
                                      close!      [([controller]) "Stop admission; accepted values still run, then it ends."
                                                   [:=> [:cat :any] :nil]]
@@ -254,9 +254,14 @@
    the particles, forked from this world, split the grant and pay their
    model spend from their share, and what they leave returns when they are
    discarded. It needs `:world-policy :fork` and a world whose savepoint
-   session carries the ledger authority (a Run's world). An `:authority`
-   never comes from the sandbox."
+   session carries the ledger authority (a Run's world); no world has one
+   yet, so it is refused. An `:authority` never comes from the sandbox, and
+   neither do fork options: `:world-opts` (the systems, rights and snapshots
+   foerster forwards to the particles' forks) is the host's, and is refused."
   [opts]
+  (when (contains? opts :world-opts)
+    (throw (ex-info ":world-opts is not available in the sandbox: the particles' fork options are the host's"
+                    {:type ::world-opts-refused})))
   (let [opts (dissoc opts :authority :grant)
         amount (:grant-microdollars opts)]
     (if (nil? amount)
@@ -398,7 +403,7 @@
         'log-weights :posterior/log-weights
         'ess         :posterior/ess
         'worlds      :posterior/worlds}
-       '{smc-infer [([model particles] [model particles opts]) "Run SMC over `model`, a fn of no arguments returning a task (each particle calls it in its own world), in fresh worlds by default; pass {:world-policy :fork} for a model that needs room state. With :grant-microdollars n (and :world-policy :fork) the particles split n microdollars of this Run's budget and pay their model calls from their share."]
+       '{smc-infer [([model particles] [model particles opts]) "Run SMC over `model`, a fn of no arguments returning a task (each particle calls it in its own world), in fresh worlds by default; pass {:world-policy :fork} for a model that needs room state. :grant-microdollars (funding the particles from this Run's budget) is not available yet and is refused, as is :world-opts (fork options are the host's)."]
          importance-sampling [([model particles] [model particles opts]) "Run importance sampling with canonical particle worlds by default."]
          kernel-infer [([model kernel particles] [model kernel particles opts]) "Run a Spindel inference kernel with canonical particle worlds by default."]
          steer [([{:keys [init step value reward done? max-steps]}]) "A model that steers a process by SMC: `step` (state → next state, a spin or value; its randomness — a model call, a tool — is the proposal), `value` (state → log ψ, the reward to come: a verifier, judge or process reward), `reward` (final state → log potential), `done?`. Targets p(trajectory)·exp(reward); resamples at every step on the twist log ψ_t − log ψ_{t−1}. Run it with smc-infer, e.g. (infer/smc-infer (infer/steer {...}) 8 {:resampling :stratified})."]

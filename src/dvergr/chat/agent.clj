@@ -235,6 +235,7 @@
    - :auto-compact? - Enable automatic compaction (default true)
    - :compaction-model - Model for summarization
    - :turn-number - Current turn number (for message grouping)
+   - :before-dispatch - trusted Run hook at the candidate's transport handoff
    - :model-opts - further options of the model call, as `model.chat/chat`
                    takes them (`:parallel-tool-calls`, `:effort`, ...)
 
@@ -244,7 +245,7 @@
    - :cancelled if the turn was cancelled
    - :error if something failed"
   [chat-ctx {:keys [provider model tools tool-ctx actor on-text auto-compact? compaction-model turn-number cancel?
-                    system-suffix on-reply run-id model-opts]
+                    system-suffix on-reply run-id model-opts before-dispatch]
              :or {auto-compact? true}}]
   (try
     ;; Check for automatic compaction before turn
@@ -291,23 +292,23 @@
           ;; Call LLM using new model abstraction. :cancel? is polled
           ;; per SSE event inside model-chat/chat so Esc closes the
           ;; socket mid-stream and stops billed-token generation.
-          response (try (model-chat/chat
-                         api-messages
-                         (merge
-                          model-opts
-                          {:model model
-                           :provider provider
-                           :tools (if tools
-                                    (tools/tool-definitions tools)
-                                    (tools/tool-definitions))
-                           :on-text (or on-text (fn [_]))
-                           :cancel? cancel?}))
-                        (catch Throwable error
-                          ;; A failed/partial exchange can have generated
-                          ;; tokens without delivering an authoritative report.
-                          (try (chat-ctx/mark-usage-incomplete! chat-ctx nil)
-                               (catch Throwable marking (.addSuppressed error marking)))
-                          (throw error)))
+          response (try
+                     (let [opts (merge model-opts
+                                       {:model model
+                                        :provider provider
+                                        :tools (if tools
+                                                 (tools/tool-definitions tools)
+                                                 (tools/tool-definitions))
+                                        :on-text (or on-text (fn [_]))
+                                        :cancel? cancel?})]
+                       (binding [model-provider/*before-dispatch* before-dispatch]
+                         (model-chat/chat api-messages opts)))
+                     (catch Throwable error
+                       ;; A failed/partial exchange can have generated
+                       ;; tokens without delivering an authoritative report.
+                       (try (chat-ctx/mark-usage-incomplete! chat-ctx nil)
+                            (catch Throwable marking (.addSuppressed error marking)))
+                       (throw error)))
 
           ;; Extract from new response format
           {:keys [content tool-calls usage stop-reason reasoning]} response

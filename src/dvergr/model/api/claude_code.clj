@@ -686,6 +686,7 @@
       (do (.clear (.environment pb)) (.putAll (.environment pb) ^java.util.Map (text-environment)))
       (when-let [env (:env (call-settings))]
         (.putAll (.environment pb) ^java.util.Map env)))
+    (p/before-dispatch!)
     (.start pb)))
 
 (defn- close-quietly! [resource]

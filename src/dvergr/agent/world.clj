@@ -26,7 +26,7 @@
    (default `parent`) is the Room that keeps the Run."
   ([parent run-id policy] (open! parent run-id policy parent))
   ([parent run-id policy record-room] (open! parent run-id policy record-room nil))
-  ([parent run-id policy record-room {:keys [bases retain-construction!]}]
+  ([parent run-id policy record-room {:keys [bases retain-construction! world-finish]}]
    (when-not (contains? settlement-policies policy)
      (throw (ex-info "Unknown Run settlement policy"
                      {:type ::invalid-settlement-policy
@@ -44,6 +44,7 @@
          ;; 6d slice 1, Q-6c-1): the Run gets an interpreter of its own
          work (fork! parent (cond-> {:isolation :ctx :clone-participants? false
                                      :plan :empty :birth {:dvergr/run-id run-id}}
+                              world-finish (assoc :dvergr/run-world-finish world-finish)
                               (seq bases) (assoc :fork-opts {:bases bases})))]
      ;; the world knows its Run: a resource authority spends from its wallet
      (resource/register-ledger-room! record-room)
@@ -65,6 +66,17 @@
             :settlement-policy policy)
      (->RunWorld (:id work) parent work policy))))
 
+(defn- with-report
+  "`result` with the settlement's report (`d/settlement-report`) when its
+   teardown is not finished: its runtime still open, its stores' cleanup
+   pending or failed, its hook failed. The decision stands; the report says
+   what is outstanding, and who resumes it (`d/resume-settlement-closes!`, a
+   later close of the parent, `ygg/recover!`)."
+  [result fork]
+  (let [report (d/settlement-report fork)]
+    (cond-> result
+      (and report (not (:complete? report))) (assoc :report (dissoc report :complete?)))))
+
 (defn settlement-failure
   "Project a failed settlement from its canonical substrate authority, not the
    operation a lifecycle claim attempted. Only an open capability is ordinary
@@ -78,12 +90,15 @@
     (cond->
      (cond
        (= :incomplete status) {:status :recovery-required :reason :settlement-incomplete}
+       (= ::d/merge-recovery-required (:type (ex-data error)))
+       {:status :merged :reason :merge-recovery-required}
        (= :merged completed) {:status :merged :reason :settled-elsewhere}
        (= :discarded completed) {:status :discarded :reason :settled-elsewhere}
        (= :merged status) {:status :merged :reason :settlement-cleanup-failed}
        (= :discarded status) {:status :discarded :reason :settlement-cleanup-failed}
        (and handle (= :open status)) {:status :review :reason reason}
        :else {:status :recovery-required :reason :settlement-authority-unavailable})
+      (#{:merged :discarded} status) (with-report fork)
       error (assoc :error error))))
 
 (defn- discarded
@@ -92,28 +107,42 @@
   [world status]
   (let [{:keys [outcome settlement in-progress?]} (d/discard-outcome (:work world))]
     (cond
-      (= :discarded outcome) status
+      (= :discarded outcome) (with-report status (:work world))
       (= :gone outcome) {:status :recovery-required :reason :discard-unacknowledged}
       (and in-progress?
            (not= :incomplete (d/fork-status (:work world))))
       {:status :review :reason :settlement-in-progress}
       (and (not in-progress?) (#{:merged :discarded} (:op settlement))
            (not= :incomplete (d/fork-status (:work world))))
-      {:status (:op settlement) :reason :settled-elsewhere}
+      (cond-> {:status (:op settlement) :reason :settled-elsewhere}
+        (= (:op settlement) (d/fork-status (:work world))) (with-report (:work world)))
       :else (settlement-failure world :settlement-failed nil))))
 
 (defn- close-unsettled!
   "End the runtime of a Run world that stays unsettled (F11): its world
    completes, its settlement record stays `:open`, reviewable and settled
-   later (merge, discard, the deferred gate, adoption)."
+   later (merge, discard, the deferred gate, adoption). Returns nil when it
+   closed, else what its close left: `{:status :stuck :open …}` (the world
+   stays registered and fenced; a later close, or its parent's, resumes it)
+   or `{:status :failed :error message}`."
   [world]
   (when-let [work (:work world)]
     (when-not (d/room-closed? work)
-      (try (d/close-room! work)
-           (catch Throwable t
-             (tel/log! {:level :warn :id ::run-world-not-closed
-                        :data {:world (:id world) :error (ex-message t)}}
-                       "An unsettled Run world's runtime could not be closed"))))))
+      (let [r (try (d/close-room! work)
+                   (catch Throwable t {:status :failed :error (ex-message t)}))]
+        (when r
+          (tel/log! {:level :warn :id ::run-world-not-closed
+                     :data {:world (:id world) :close r}}
+                    "An unsettled Run world's runtime did not close"))
+        r))))
+
+(defn- unsettled
+  "`result` of a world that stays unsettled, with what its close left open
+   (`:report {:runtime …}`), if anything."
+  [world result]
+  (if-let [r (close-unsettled! world)]
+    (assoc result :report {:decision :open :runtime r})
+    result))
 
 (defn settle!
   "Settle `world` by its policy and the Run's `execution-status`, on the host
@@ -136,7 +165,7 @@
       (do (d/discard-deferred (:work world))
           (if (and (= :discarded (:op (d/settlement (:work world))))
                    (= :discarded (d/fork-status (:work world))))
-            {:status :discarded :reason execution-status}
+            (with-report {:status :discarded :reason execution-status} (:work world))
             {:status :recovery-required :reason :discard-unacknowledged}))
       (discarded world {:status :discarded :reason execution-status}))
 
@@ -144,22 +173,22 @@
     ;; inspectable, but cannot be merged or adopted until its host policy
     ;; explicitly releases it after verification/approval.
     (= :deferred (:policy world))
-    (do (close-unsettled! world) {:status :deferred :reason :policy})
+    (unsettled world {:status :deferred :reason :policy})
 
     (= :waiting execution-status)
-    (do (close-unsettled! world) {:status :review :reason :execution-waiting})
+    (unsettled world {:status :review :reason :execution-waiting})
 
     (= :discard (:policy world))
     (discarded world {:status :discarded :reason :policy})
 
     (= :review (:policy world))
-    (do (close-unsettled! world) {:status :review :reason :policy})
+    (unsettled world {:status :review :reason :policy})
 
     :else
     (try
       (d/merge-room (:parent world) (:work world)
                     (forks/workspace-merge-guard (:parent world) (:work world)))
-      {:status :merged}
+      (with-report {:status :merged} (:work world))
       (catch Throwable t
         (if (and (= :dvergr.discourse/already-settled (:type (ex-data t)))
                  (:in-progress? (ex-data t))
@@ -169,5 +198,4 @@
                                                     ::systems/merge-base-lost
                                                     :automatic-merge-failed)
                                             t)]
-            (when (= :review (:status failure)) (close-unsettled! world))
-            failure))))))
+            (if (= :review (:status failure)) (unsettled world failure) failure)))))))

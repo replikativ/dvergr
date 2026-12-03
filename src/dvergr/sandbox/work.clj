@@ -6,8 +6,8 @@
    spawn-in!`): a fork-local child of the room's runtime owner, so no fork
    inherits it (F9) and closing the room joins it. Values reach it through a
    mailbox; each accepted value becomes an item task, a child of the
-   controller, that calls the work fn and awaits what it returns (a task or
-   computation, or a plain value). Strategies:
+   controller, that calls the work fn. It accepts a plain value or awaits a
+   task created by that invocation as owned work. Strategies:
    - `:serial`   FIFO, one item at a time;
    - `:parallel` FIFO, up to `:concurrency` items at a time;
    - `:busy`     a value arriving while an item runs or waits is dropped;
@@ -85,20 +85,38 @@
   [_ctx room-id]
   room-id)
 
+(defn work-task?
+  "False for plain values, true for tasks owned by the current item body.
+   Other handles fail the item before they are demanded."
+  [x]
+  (when (spindel/handle? x)
+    (when-not (spindel/owned-task? x)
+      (throw (ex-info "Work must return a task owned by the item"
+                      {:type ::unowned-work-task})))
+    true))
+
 (defn- item!
-  "Start one item, a child of the calling run (the controller): `inner`
-   calls the work fn and awaits what it returns; a second task reports
-   `[::done id outcome]` to the controller's `ingress` when `inner` ended
-   (also cancelled). Returns `inner`. (The controller never awaits its
-   children with `await-any`: that cancels the losing ones, T6.)"
+  "Start one item, a child of the calling run (the controller): a task
+   whose child `inner` calls the work fn and awaits what it returns. It
+   reports `[::done id outcome]` to the controller's `ingress` once it has
+   joined (`on-joined`): `inner`, its owned tasks and their offloads
+   have physically ended, also when it was cancelled. A cancellation alone
+   frees no slot: a cancelled item's waiters hear of it at once, while its
+   host work may still run (T14). Returns the item's task. (The controller
+   never awaits its children with `await-any`: that cancels the losing ones,
+   T6.)"
   [ingress work-fn id value]
-  (let [inner (spindel/task (let [x (work-fn value)]
-                              (if (spindel/handle? x) (spindel/await x) x)))]
-    (spindel/task (spindel/post! ingress (try (spindel/await inner)
-                                              [::done id :completed]
-                                              (catch Throwable t
-                                                [::done id (if (spindel/cancelled? t) :cancelled :failed)]))))
-    inner))
+  (let [outcome (atom :cancelled)
+        item (spindel/task
+              (let [inner (spindel/task (let [x (work-fn value)]
+                                          (if (work-task? x) (spindel/await x) x)))]
+                ;; a cancelled item runs no catch: its outcome stays :cancelled
+                (reset! outcome (try (spindel/await inner)
+                                     :completed
+                                     (catch Throwable t
+                                       (if (spindel/cancelled? t) :cancelled :failed))))))]
+    (spindel/on-joined item #(spindel/post! ingress [::done id @outcome]))
+    item))
 
 (defn- start-items
   "Start waiting values while the strategy allows; returns [active waiting]."
@@ -232,7 +250,12 @@
 (defn create!
   "Create and register an opaque, room-owned controller: a task in the
    room's runtime (host only). The room's lifecycle lock is not held while
-   the room's owner starts it; a slot is reserved meanwhile."
+   the room's owner starts it; a slot is reserved meanwhile. The work fn
+   returns a plain value or a fresh child task created during the call.
+   Keep that task and its effectful work owned by the item until it ends.
+   Returning a borrowed or already detached task fails the item. Transferring
+   ownership after acceptance is outside the work function contract.
+   Use task effects such as offload and await-op for native work."
   [room-id incarnation owner-context ceiling strategy opts work-fn]
   (ensure-room! room-id)
   (let [key (lifecycle-key owner-context room-id)
@@ -296,8 +319,13 @@
      :phase (:phase s) :terminal? (= :terminal (:phase s))}))
 
 (defn completion
-  "The controller's task: awaiting it joins the controller's end (passive:
-   it never cancels the controller)."
+  "The controller's task (passive: awaiting it never cancels the
+   controller). A controller counts an item done, and frees its slot, only
+   once the item and its owned work have joined. The `close!` and
+   `cancel!` commands both drain the controller before it returns.
+   Direct task cancellation or world release can notify awaiters earlier.
+   Its physical end is its join (`spindel/on-joined`, `:terminal?` in
+   `snapshot`)."
   [controller]
   (.-task ^Native (native-controller controller)))
 

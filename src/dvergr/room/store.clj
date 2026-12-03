@@ -227,10 +227,14 @@
    open-ended values may live in an immutable artifact store, but certification
    is not durable until this typed index and all artifact references commit."
 
-  (-store-attempt! [this room-id attempt]
+  (-store-attempt! [this room-id attempt] [this room-id attempt artifacts]
     "Persist one immutable certified Attempt. The root Run must be terminal in
      this Room. Repeating identical content is idempotent; reusing the Run
-     identity for different content is an error.")
+     identity for different content is an error. `artifacts` (prepared
+     values, `dvergr.artifact/prepare-value`) are what the Attempt's payload
+     names by content address (its effect log): they are written with it and
+     referenced from it, so they stay as long as the Attempt does; a store
+     that cannot keep them refuses the Attempt.")
 
   (-load-attempt [this room-id attempt-id]
     "Return one exact certified Attempt by UUID in `room-id`, else nil.")

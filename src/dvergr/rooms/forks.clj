@@ -78,37 +78,57 @@
               :settlement-claim :release)
        {:ok? true :status :review :run/id run-id :fork/id (:id fork)}))))
 
+(defn- discard-result [fork]
+  (let [report (d/settlement-report fork)]
+    (cond-> {:ok? (true? (:complete? report))
+             :fork/id (:id fork)
+             :settlement report}
+      (not (:complete? report)) (assoc :error "Fork discard teardown requires recovery"))))
+
 (defn discard-deferred!
   "Durability-first consumption of a deferred Run world's discard capability.
 
    The terminal projection is written by the claim callback while the fork's
    affine settlement lock is held, before substrate destruction. A projection
-   failure therefore leaves the world live. If physical discard fails after
-   preparation, compensate the still-live world back to `:deferred`."
+   failure therefore leaves the world live. The projection retains
+   `:discard-recovery-required` until the settlement hook acknowledges
+   teardown. A refusal before settlement compensates to `:deferred`."
   ([fork reason]
    (discard-deferred! fork reason (constantly true)))
   ([fork reason claim!]
    (let [parent (rreg/lookup (:parent-id fork))
          run-id (some-> fork :meta deref :run-id)
+         record (when (and parent run-id) (run-record-room fork parent))
          prepared? (atom false)
          durable-claim!
          (fn []
            (when (claim!)
-             (when (and parent run-id)
-               (agent-run/update-durable-settlement! (run-record-room fork parent) run-id :discarded
-                                                     reason))
-             (reset! prepared? true)
+             (when record
+               (reset! prepared? true)
+               (agent-run/update-durable-settlement! record run-id :recovery-required :discard-recovery-required))
              true))
          durable-abort!
          (fn []
-           (when (and @prepared? parent run-id)
-             (agent-run/update-durable-settlement!
-              (run-record-room fork parent) run-id :deferred :discard-failed)))]
+           (when (and @prepared? record
+                      (not= :deferred (:run/settlement-status (agent-run/run record run-id))))
+             (agent-run/update-durable-settlement! record run-id :deferred :discard-failed)))
+         durable-complete!
+         (fn []
+           (when record
+             (agent-run/update-durable-settlement! record run-id :discarded reason)))]
      (try
-       (d/discard-deferred fork durable-claim! durable-abort!)
-       {:ok? true}
+       (d/with-settlement-record-use!
+         record fork
+         (fn []
+           (d/discard-deferred fork durable-claim! durable-abort!
+                               (when record
+                                 {:record-room record
+                                  :mark-pending! #(agent-run/update-durable-settlement!
+                                                   record run-id :discarded :discard-recovery-required)
+                                  :after-discard! durable-complete!}))
+           (discard-result fork)))
        (catch Throwable error
-         {:ok? false :error (ex-message error)})))))
+         (assoc (discard-result fork) :ok? false :error (ex-message error)))))))
 
 (defn retry-deferred-discard-abort!
   "Restore a live world fenced by a failed durable discard compensation."
@@ -528,24 +548,51 @@
     (pinned parent fork expect-state)
     (workspace-merge-guard parent fork)))
 
+(defn merge-recovery?
+  "Whether the fork's stores merged and teardown still requires recovery."
+  [fork]
+  (let [report (d/settlement-report fork)]
+    (and (= :merged (:decision report)) (not (:complete? report)))))
+
+(defn- merge-error [t]
+  (let [{:keys [type settlement]} (ex-data t)]
+    (cond-> {:ok? false :error (ex-message t)}
+      (#{::d/run-world-busy ::d/merge-recovery-required} type) (assoc :type type)
+      settlement (assoc :settlement settlement))))
+
+(defn- merge-review! [parent fork opts reconcile!]
+  (let [run-id (:run-id @(:meta fork))
+        record (when run-id (run-record-room fork parent))
+        finish! (fn []
+                  (when reconcile! (reconcile!))
+                  (when record
+                    (agent-run/update-durable-settlement! record run-id :merged :review-approved)))]
+    (if (d/fork-handle fork)
+      (do
+        (d/merge-room parent fork
+                      (cond-> (assoc opts :after-merge! finish!)
+                        record (assoc :record-room record
+                                      :mark-pending! #(agent-run/update-durable-settlement!
+                                                       record run-id :merged :merge-recovery-required))))
+        ;; A low-level merge can have committed without a Run acknowledgement.
+        (when (and record (not= :merged (:run/settlement-status (agent-run/run record run-id))))
+          (finish!)))
+      (do (d/merge-room parent fork opts) (finish!)))))
+
 (defn merge!
-  "Merge a fork into its parent (`discourse/merge-room`). With
-   `:expect-state` (a `state-token`), only if the fork is still in that state:
-   checked before the merge (a stale review never stops the fork) and again
-   on the stopped fork. Returns {:ok? true :parent-slug ...} or {:ok?
-   false :error ...}."
+  "Merge a fork into its parent. With `:expect-state` verify the review state
+   before starting a new merge. A committed merge whose teardown is still open
+   reports its settlement and is retried without reapplying the merge."
   [fork & {:keys [expect-state]}]
   (try
     (require-settleable! fork :merge)
     (if-let [parent (rreg/lookup (:parent-id fork))]
-      (let [run-id (some-> fork :meta deref :run-id)]
-        (when expect-state (assert-state! fork expect-state))
-        (d/merge-room parent fork (merge-opts parent fork expect-state))
-        (when run-id
-          (agent-run/update-durable-settlement! (run-record-room fork parent) run-id :merged :review-approved))
+      (let [retry? (merge-recovery? fork)]
+        (when (and expect-state (not retry?)) (assert-state! fork expect-state))
+        (merge-review! parent fork (when-not retry? (merge-opts parent fork expect-state)) nil)
         {:ok? true :parent-slug (:slug parent) :parent-id (:id parent)})
       {:ok? false :error "fork has no live parent in the registry"})
-    (catch Throwable t {:ok? false :error (.getMessage t)})))
+    (catch Throwable t (merge-error t))))
 
 ;; ---------------------------------------------------------------------------
 ;; Agent conflict reconciler — when two branches changed the SAME field
@@ -585,17 +632,35 @@
               (assoc c :pick pick :resolved (if (= pick "OURS") (:ours c) (:theirs c)))))
           conflicts))))
 
-(defn- apply-resolutions!
-  "Override conflicted fields in the parent (its world's stores) with the
-   agent's chosen values. THEIRS picks already won the force-merge, so only
-   non-THEIRS need a write."
+(defn- resolution-hook
+  "Apply each selected override once. Read back a lost transaction acknowledgment
+   before retrying and refuse to overwrite a later parent edit."
   [parent resolutions]
-  (let [tx datahike-api/transact]
-    (doseq [{:keys [system entity attr resolved theirs]} resolutions
-            :when (not= resolved theirs)]
-      (when-let [conn (:conn (systems/system (:ctx parent) system))]
-        (try (tx conn [[:db/add entity attr resolved]])
-             (catch Throwable _ nil))))))
+  (let [remaining (atom (seq (remove #(= (:resolved %) (:theirs %)) resolutions)))]
+    (fn []
+      (loop []
+        (when-let [{:keys [system entity attr resolved theirs]} (first @remaining)]
+          (let [location {:system system :entity entity :attribute attr}
+                conn (or (:conn (systems/system (:ctx parent) system))
+                         (throw (ex-info "Merge resolution store is unavailable"
+                                         (assoc location :type ::resolution-store-unavailable))))
+                values #(mapv :v (datahike-api/datoms @conn :eavt entity attr))
+                target (if (nil? resolved) [] [resolved])
+                basis (if (nil? theirs) [] [theirs])
+                current (values)]
+            (when-not (= target current)
+              (when-not (= basis current)
+                (throw (ex-info "Parent field changed before its merge resolution"
+                                (assoc location :type ::resolution-conflict))))
+              (datahike-api/transact conn
+                                     [(if (nil? resolved)
+                                        [:db/retract entity attr theirs]
+                                        [:db.fn/cas entity attr theirs resolved])])
+              (when-not (= target (values))
+                (throw (ex-info "Merge resolution was not acknowledged"
+                                (assoc location :type ::resolution-unacknowledged)))))
+            (swap! remaining next)
+            (recur)))))))
 
 (defn reconcile-merge!
   "Merge a fork, reconciling genuine 3-way field conflicts with a one-shot agent.
@@ -605,7 +670,7 @@
    {:ok? true :reconciled N :resolutions [...] :rationale …} or {:ok? false :error}.
    `:expect-state` pins it as in `merge!`."
   [fork & {:keys [expect-state]}]
-  (let [conflicts (vec (fork-conflicts fork))
+  (let [conflicts (if (merge-recovery? fork) [] (vec (fork-conflicts fork)))
         ;; a book settling by replay conflicts on CLAIMS (a bank line, an
         ;; invoice both sides booked): no field to pick a side of, and forcing
         ;; would book it twice. A decision about which intents to drop.
@@ -627,45 +692,66 @@
           (when expect-state (assert-state! fork expect-state))
           (let [call        llm-call/cheap-llm-call
                 resp        (call reconcile-instruction (reconcile-prompt conflicts) {})
-                resolutions (parse-resolutions (:text resp) conflicts)]
-            (d/merge-room parent fork (assoc (merge-opts parent fork expect-state) :force? true))
-            (apply-resolutions! parent resolutions)
-            (try (messages/refresh! parent)
-                 (catch Throwable _ nil))
+                resolutions (parse-resolutions (:text resp) conflicts)
+                resolve! (resolution-hook parent resolutions)]
+            (merge-review! parent fork (assoc (merge-opts parent fork expect-state) :force? true)
+                           (fn []
+                             (resolve!)
+                             (try (messages/refresh! parent)
+                                  (catch Throwable _ nil))))
             {:ok? true :reconciled (count resolutions) :resolutions resolutions
              :parent-slug (:slug parent) :rationale (:text resp)})
-          (catch Throwable t {:ok? false :error (.getMessage t)}))
+          (catch Throwable t (merge-error t)))
         {:ok? false :error "fork has no live parent in the registry"}))))
 
 (defn discard!
-  "Discard a fork (`discourse/discard`) — deletes its branches. Returns
-   {:ok? true} or {:ok? false :error ...}. An explicit reason lets trusted
-   policies distinguish rejection, evaluation policy, and failed certification."
+  "Discard a fork, writing the Run's final reason only after teardown joins.
+   During a `:ctx` discard the Run records `:discard-recovery-required`
+   until the layer acknowledges the settlement hook."
   ([fork]
    (discard! fork :review-rejected))
   ([fork reason]
    (try
      (require-settleable! fork :discard)
      (let [parent (rreg/lookup (:parent-id fork))
-           run-id (some-> fork :meta deref :run-id)]
-       (let [{:keys [outcome settlement in-progress?]} (d/discard-outcome fork)]
-         (cond
-           ;; another settlement holds the fork, or a merge settled it: this
-           ;; discard did nothing, and the Run's status is not a discard.
-           ;; One that lost to a completed discard writes it below: the
-           ;; winner may not have (a plain `d/discard`)
-           (and (= :lost outcome) (or in-progress? (not= :discarded (:op settlement))))
-           {:ok? false
-            :error (str "fork " (:id fork) (if in-progress? " is being " " was ") (name (:op settlement)))}
+           run-id (some-> fork :meta deref :run-id)
+           record (when (and parent run-id) (run-record-room fork parent))
+           complete! (fn []
+                       (when record
+                         (agent-run/update-durable-settlement! record run-id :discarded reason)))
+           opts (when record
+                  {:record-room record
+                   :claim! #(agent-run/update-durable-settlement!
+                             record run-id :recovery-required :discard-recovery-required)
+                   :mark-pending! #(agent-run/update-durable-settlement!
+                                    record run-id :discarded :discard-recovery-required)
+                   :after-discard! complete!})]
+       (d/with-settlement-record-use!
+         record fork
+         (fn []
+           (let [{:keys [outcome settlement in-progress?]} (d/discard-outcome fork opts)]
+             (cond
+               (and (= :lost outcome) (or in-progress? (not= :discarded (:op settlement))))
+               {:ok? false
+                :error (str "fork " (:id fork) (if in-progress? " is being " " was ") (name (:op settlement)))}
 
-           (or (= :discarded outcome)
-               (and (= :lost outcome) (not in-progress?) (= :discarded (:op settlement))))
-           (do (when (and parent run-id)
-                 (agent-run/update-durable-settlement! (run-record-room fork parent) run-id :discarded reason))
-               {:ok? true})
+               (or (= :discarded outcome)
+                   (and (= :lost outcome) (not in-progress?) (= :discarded (:op settlement))))
+               (if (d/settlement-report fork)
+                 (let [result (discard-result fork)]
+                   (if (:ok? result)
+                     (do
+                       ;; A completed low-level discard may have no Run projection.
+                       ;; Preserve the reason a previous workflow already recorded.
+                       (when (and record (not= :discarded (:run/settlement-status (agent-run/run record run-id))))
+                         (complete!))
+                       {:ok? true})
+                     result))
+                 (do (complete!) {:ok? true}))
 
-           :else {:ok? false :error "fork has no completed discard acknowledgement"})))
-     (catch Throwable t {:ok? false :error (.getMessage t)}))))
+               :else {:ok? false :error "fork has no completed discard acknowledgement"})))))
+     (catch Throwable t
+       {:ok? false :error (ex-message t) :settlement (d/settlement-report fork)}))))
 
 ;; ---------------------------------------------------------------------------
 ;; Adoption (D1): a retained fork's settlement authority moves to an external

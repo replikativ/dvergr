@@ -23,7 +23,7 @@
             [org.replikativ.spindel.core :as spindel]
             [taoensso.telemere :as tel]))
 
-(defrecord Control [world peer-bus tree])
+(defrecord Control [world peer-bus tree stats-refreshes])
 
 (defmethod print-method Control [_ ^java.io.Writer w]
   (.write w "#Control{}"))
@@ -44,7 +44,8 @@
   (let [w (rctx/world)
         c (->Control w
                      (bus/create-bus {:ctx w})
-                     (spindel/signal w {:roots [] :agents [] :built-at (java.util.Date.)}))]
+                     (spindel/signal w {:roots [] :agents [] :built-at (java.util.Date.)})
+                     (atom {:stopping? false :tasks #{}}))]
     (when-not (compare-and-set! current* nil c)
       (spindel/release-world! w)
       (throw (ex-info "A daemon control plane is already running in this process"
@@ -54,12 +55,14 @@
 
 (defn stop!
   "Release `control`'s world (the peer bus and the tree go with it) and wait
-   up to `timeout-ms` for it to complete; it stops being `current`. Later
-   relays into it are refused (and logged by the relaying room). Returns
-   true when the world completed in time."
+   up to `timeout-ms` for it to complete. Later relays into it are refused
+   (and logged by the relaying room). Returns true when the world completed
+   in time; only then it stops being `current`, so no second plane starts
+   while work of this one still runs. A later call resumes the wait."
   ([control] (stop! control 5000))
   ([control timeout-ms]
    (when control
-     (compare-and-set! current* control nil)
      (spindel/release-world! (:world control))
-     (true? (spindel/await-complete (:world control) timeout-ms false)))))
+     (let [complete? (true? (spindel/await-complete (:world control) timeout-ms false))]
+       (when complete? (compare-and-set! current* control nil))
+       complete?))))

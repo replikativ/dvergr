@@ -166,3 +166,14 @@
   (if (satisfies? PArtifactPublication store)
     (-publish-value! store value publish)
     (publish (-put-value! store value))))
+
+(defn publish-values!
+  "`publish-value!` of several values: each is written and guarded until
+   `publish`, called with their references in order, returns; it must finish
+   the one transaction that references them all."
+  [store values publish]
+  (letfn [(step [vs refs]
+            (if (empty? vs)
+              (publish refs)
+              (publish-value! store (first vs) #(step (rest vs) (conj refs %)))))]
+    (step (seq values) [])))

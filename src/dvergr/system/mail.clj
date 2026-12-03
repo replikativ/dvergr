@@ -110,15 +110,18 @@
 (defn stop-sync!
   "Stop the background pull: cancel its task and join it (a sync in flight
    finishes first), waiting at most `timeout-ms` (default 30 s; a step of the
-   daemon's stop). Returns true when it joined (or nothing ran)."
+   daemon's stop). Returns true when it joined (or nothing ran). A sync that
+   did not end in time stays owned here, so a later call joins it again
+   before anything releases the stores it uses."
   ([] (stop-sync! stop-join-ms))
   ([timeout-ms]
-   (if-let [h (first (reset-vals! sync-task nil))]
+   (if-let [h @sync-task]
      (do (cancel! h)
-         (or (true? (spindel/await-joined h timeout-ms false))
-             (do (tel/log! {:level :warn :id :mail/sync-not-joined :data {:timeout-ms timeout-ms}}
-                           "The mail sync did not stop in time; the control world's stop joins it")
-                 false)))
+         (if (true? (spindel/await-joined h timeout-ms false))
+           (do (compare-and-set! sync-task h nil) true)
+           (do (tel/log! {:level :warn :id :mail/sync-not-joined :data {:timeout-ms timeout-ms}}
+                         "The mail sync did not stop in time; it stays owned for the next stop")
+               false)))
      true)))
 
 (defn start-integration!

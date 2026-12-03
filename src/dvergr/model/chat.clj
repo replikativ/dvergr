@@ -250,7 +250,7 @@
                    provider)]
     (loop [attempt 0
            last-error nil]
-      (when (and (:cancel? opts) ((:cancel? opts)))
+      (when (or (host-scope/cancelled?) (and (:cancel? opts) ((:cancel? opts))))
         (throw (java.util.concurrent.CancellationException. "Model call cancelled before dispatch")))
       (if (>= attempt (:max-retries retry-config))
         (throw (ex-info "Max retries exceeded"
@@ -261,7 +261,7 @@
         (let [result (try
                        {:success (stream-chat-impl provider model-def messages opts)}
                        (catch Exception e
-                         (if (retryable-error? e)
+                         (if (and (not (host-scope/cancelled?)) (retryable-error? e))
                            {:error e}
                            (throw e))))]
           (if (:success result)
@@ -376,7 +376,11 @@
                 (loop [attempt 0]
                   (let [r (try {:response (consume-stream provider model-def messages opts)}
                                (catch IOException e
-                                 (if (< attempt 2) {:retry e} (throw e))))]
+                                 ;; The cancel hook can break the read before
+                                 ;; its worker receives the interrupt.
+                                 (if (and (< attempt 2) (not (host-scope/cancelled?)))
+                                   {:retry e}
+                                   (throw e))))]
                     (if-let [e (:retry r)]
                       (do (log/log! {:level :warn :id :model/stream-retry
                                      :data {:attempt (inc attempt) :provider provider-key :model model-id

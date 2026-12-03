@@ -2,7 +2,6 @@
   "An Attempt's grounds from its receipts, and the overlap that makes two
    agreeing Attempts one source counted twice."
   (:require [clojure.test :refer [deftest is testing]]
-            [dvergr.agent.evaluation :as evaluation]
             [dvergr.agent.grounds :as grounds]
             [dvergr.artifact :as artifact]
             [malli.core :as m]
@@ -92,7 +91,9 @@
     (is (= [{:attempts [0 1] :overlap 1.0 :shared ["https://p/1" "https://p/2"]}
             {:attempts [0 2] :overlap 0.33 :shared ["https://p/2"]}
             {:attempts [1 2] :overlap 0.33 :shared ["https://p/2"]}]
-           (grounds/shared-sources gs)))))
+           (grounds/shared-sources gs)))
+    (is (= [{:attempts [0 2] :overlap 1.0 :shared ["https://p/1" "https://p/2"]}]
+           (grounds/shared-sources [(gs 0) nil (gs 1)])))))
 
 (defn- sandbox-receipts
   "The receipts of evaluating `code` (http calls) in a sandbox whose requests
@@ -160,15 +161,25 @@
     (is (nil? (:body-digest form-only)) "the transport sends no form body")))
 
 (deftest an-attempts-receipts-are-read-back-from-its-room
-  ;; the path evaluation stores the log on and workflow results read it from
-  (let [room {:store {:artifacts (artifact/memory-store)}}
+  (let [store (artifact/memory-store)
+        room {:store {:artifacts store}}
         receipts [(fetch "https://p/1" "a") (read-file "task.md" "t")]
-        {:keys [log]} (#'evaluation/effect-log room receipts)
-        attempt {:attempt/receipt {:attempt/metrics {:effects {:log log}}}}]
-    (is (some? log))
-    (is (= receipts (grounds/attempt-receipts room attempt)))
-    (is (= {:external 1 :local 1}
-           (grounds/summary (grounds/grounds (grounds/attempt-receipts room attempt)))))))
+        prepared (artifact/prepare-value {:dvergr/effect-log receipts})
+        attempt (fn [n ref] {:attempt/receipt {:attempt/metrics {:effects {:count n :log (str ref)}}}})]
+    (is (= :unavailable (:status (grounds/attempt-effects room (attempt 2 (:ref prepared))))))
+    (let [ref (artifact/put-value! store (:value prepared))
+          logged-attempt (attempt 2 ref)]
+      (is (= :complete (:status (grounds/attempt-effects room logged-attempt))))
+      (is (= receipts (grounds/attempt-receipts room logged-attempt)))
+      (is (= {:external 1 :local 1}
+             (grounds/summary (grounds/grounds (grounds/attempt-receipts room logged-attempt))))))
+    (testing "a historical log at the cap cannot establish completeness"
+      (let [receipts (vec (repeat 2000 (first receipts)))
+            ref (artifact/put-value! store {:dvergr/effect-log receipts})
+            data (grounds/attempt-effects room (attempt 2000 ref))]
+        (is (= :unknown (:status data)))
+        (is (= false (get-in data [:totals :exact?])))
+        (is (= receipts (:receipts data)))))))
 
 (deftest sandbox-requests-receipt-what-they-asked
   (let [sink (effects/make-sink)

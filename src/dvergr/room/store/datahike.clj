@@ -1704,15 +1704,24 @@
   store/PAttemptStore
 
   (-store-attempt! [this room-id value]
+    (store/-store-attempt! this room-id value []))
+
+  (-store-attempt! [this room-id value named]
     (let [value (attempt/validate-attempt value)
           slug (store/room-id->slug room-id)]
       (when-let [ent (room-by-slug conn slug)]
-        ;; Publication holds the Datahike write guard across bytes and commit.
-        ;; A failed publication leaves a collectable orphan, never a live root.
-        (artifact/publish-value!
-         artifacts value
-         (fn [payload-ref]
-           (let [entity (attempt->entity (:chat/id ent) value payload-ref)]
+        ;; Publication holds the Datahike write guard across bytes and commit,
+        ;; for the payload and the artifacts it names alike. A failed
+        ;; publication leaves collectable orphans, never a live root.
+        (artifact/publish-values!
+         artifacts (cons value (map :value named))
+         (fn [[payload-ref & named-refs]]
+           (when-not (= (mapv :ref named) (vec named-refs))
+             (throw (ex-info "An Attempt artifact's content address differs from its prepared one"
+                             {:type :room-store/attempt-artifact-mismatch
+                              :attempt/id (:attempt/id value)})))
+           (let [entity (cond-> (attempt->entity (:chat/id ent) value payload-ref)
+                          (seq named-refs) (assoc :attempt/artifact-refs (vec named-refs)))]
              ;; the identity check is per Attempt: different Attempts commit together
              (locking (run-write-lock (:attempt/id value))
                (if-let [existing (store/-load-attempt this room-id

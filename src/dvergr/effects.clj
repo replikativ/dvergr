@@ -173,25 +173,41 @@
 ;; ---------------------------------------------------------------------------
 
 (def ^:private receipt-cap
-  "Receipts kept in memory per sink; older ones are dropped. Durable receipts
-   come with replay."
+  "Maximum retained receipts per sink. Older receipts are dropped."
   2000)
 
+(def ^:private empty-receipt-totals {:count 0 :denials {} :once 0})
+
 (defn make-sink
-  "A receipt sink: an atom holding the most recent receipts, newest last."
+  "An atom holding the latest receipts, with cumulative totals in metadata."
   []
-  (atom []))
+  (atom (with-meta [] {::totals empty-receipt-totals})))
+
+(defn receipt-totals
+  "Cumulative counts for a snapshot of a receipt sink."
+  [receipts]
+  (::totals (meta receipts) empty-receipt-totals))
 
 (defn- record!
   "Append `receipt` to `sink`, or to each of several sinks (a sandbox's own and
    its world's)."
-  [sink receipt]
+  [sink {:keys [decision by idempotency] :as receipt}]
   (doseq [s (if (sequential? sink) sink [sink]) :when s]
     (swap! s (fn [rs]
-               (let [rs (conj rs receipt)]
-                 (if (> (count rs) receipt-cap)
-                   (subvec rs (- (count rs) receipt-cap))
-                   rs)))))
+               (let [totals (cond-> (update (receipt-totals rs) :count inc)
+                              (and (= :denied decision) by) (update-in [:denials by] (fnil inc 0))
+                              (= :once idempotency) (update :once inc))
+                     appended (conj rs receipt)
+                     retained (if (> (count appended) receipt-cap)
+                                (subvec appended 1)
+                                appended)
+                     ;; A SubVector retains its backing vector. Periodically
+                     ;; copy the live window to bound that storage too.
+                     retained (if (and (> (:count totals) receipt-cap)
+                                       (zero? (mod (:count totals) receipt-cap)))
+                                (into [] retained)
+                                retained)]
+                 (with-meta retained {::totals totals})))))
   receipt)
 
 (defn digest
@@ -625,6 +641,9 @@
    state, so a fork inherits its parent's and may narrow it or add answering
    handlers of its own."
   [:dvergr/effects :handlers])
+
+;; a closed (unsettled) room's handlers are still read (`world-handlers`)
+(systems/retain-path! world-path)
 
 (defn install-world!
   "Compose `specs` onto the handlers of world `w`: every sandbox that runs

@@ -7,6 +7,7 @@
    injects authentication at the last possible moment, and owns the one-shot
    unauthorized recovery path used by rotating credentials."
   (:require [hato.client :as hc]
+            [dvergr.model.provider :as provider]
             [dvergr.resource :as resource]
             [dvergr.resource.dispatch :as dispatch])
   (:import [java.io Closeable]
@@ -99,6 +100,7 @@
              (try (dispatch/dispatch-status! :refused)
                   (catch Throwable cleanup (.addSuppressed e cleanup)))
              (throw e)))
+      (provider/before-dispatch!)
       (dispatch/dispatch-entered!)
       (let [response (*request-fn* request)
             _ (try (dispatch/dispatch-status! (:status response))

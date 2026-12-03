@@ -148,7 +148,7 @@
   [f]
   (reset! cleanup-owner f))
 
-(defonce ^:private room-worlds-closing
+(defonce ^:private room-cleanup-acks
   (java.util.Collections/synchronizedMap (java.util.WeakHashMap.)))
 
 (defonce ^:private room-cleanup (atom nil))
@@ -156,17 +156,33 @@
 (defn set-room-cleanup! [f]
   (reset! room-cleanup f))
 
+(defn ^:no-doc claim-room-cleanup!
+  "Give the Room's close and settlement hooks ownership of the world's native
+   cleanup, including when an ancestor releases the world. Returns their
+   shared cleanup acknowledgement."
+  [w]
+  (locking room-cleanup-acks
+    (or (.get ^java.util.Map room-cleanup-acks w)
+        (let [closed? (atom false)]
+          (.put ^java.util.Map room-cleanup-acks w closed?)
+          closed?))))
+
 (defn release-room-world! [w]
   ;; Claim before release can schedule the standalone world's cleanup.
-  ;; A queued callback may run even after the Room's entire close finished.
-  (.put ^java.util.Map room-worlds-closing w true)
+  (claim-room-cleanup! w)
   (spindel/release-world! w))
 
 (defn finish-room-cleanup! [room]
-  ;; Called after physical join. Keep the heaps if native cleanup fails;
-  ;; the registered Room holds the receipt for the next explicit close.
-  (when-let [f @room-cleanup] (f room))
-  (release-world-entries! (:ctx room)))
+  ;; Close and layer settlement can both observe engine completion. Only one
+  ;; does native cleanup; a failure leaves ownership for the next caller.
+  (let [w (:ctx room)
+        closed? (claim-room-cleanup! w)]
+    (locking closed?
+      (when-not @closed?
+        (when-let [f @room-cleanup] (f room))
+        (release-world-entries! w)
+        (reset! closed? true))))
+  nil)
 
 (defn- watch-world!
   "Subscribe `w`'s completion once: it signals the cleanup owner off-gate.
@@ -183,7 +199,7 @@
                        (spindel/on-complete
                         w (fn []
                             (host-scope/settle!
-                             #(try (when-not (.containsKey ^java.util.Map room-worlds-closing w)
+                             #(try (when-not (.containsKey ^java.util.Map room-cleanup-acks w)
                                      (@cleanup-owner w))
                                    (catch Throwable t
                                      (tel/log! {:level :warn :id ::world-cleanup-failed

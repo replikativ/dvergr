@@ -86,7 +86,7 @@
             (is (= held (:settlement error)))
             (is (identical? (deref child 0 nil) (registry/lookup (:room-id error)))))))
       (when-let [fork (deref child 0 nil)]
-        (is (= {:outcome :discarded} (d/discard-outcome fork))))
+        (is (= :discarded (:outcome (d/discard-outcome fork)))))
       (finally (d/close-room! room)))))
 
 (deftest failed-speculative-cleanup-keeps-its-room-and-retries-only-failed-entries
