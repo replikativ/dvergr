@@ -109,7 +109,8 @@
              true))
          durable-abort!
          (fn []
-           (when (and @prepared? record)
+           (when (and @prepared? record
+                      (not= :deferred (:run/settlement-status (agent-run/run record run-id))))
              (agent-run/update-durable-settlement! record run-id :deferred :discard-failed)))
          durable-complete!
          (fn []
