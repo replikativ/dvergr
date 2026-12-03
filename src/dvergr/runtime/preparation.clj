@@ -60,7 +60,7 @@
                       {:type ::stale-host-operation :room-id (:id room)})))
     (f)))
 
-(defn- call-with-host-operation! [room {:keys [exclusive-key] :as options} fork-construction? f]
+(defn- call-with-host-operation! [room {:keys [exclusive-key] :as options} purpose f]
   (when (spindel/in-run?)
     (throw (ex-info "HOST operations require a worker thread"
                     {:type ::blocking-host-operation :room-id (:id room)})))
@@ -80,7 +80,8 @@
                                 (when-not (true? (deref completion timeout-ms nil))
                                   (throw (ex-info "HOST operation has not physically exited"
                                                   {:type ::unconfirmed-drain}))))}
-                fork-construction? (assoc :fork-construction? true)
+                (= :fork-construction purpose) (assoc :fork-construction? true)
+                (= :settlement-record purpose) (assoc :settlement-record (second exclusive-key))
                 (contains? options :exclusive-key) (assoc :exclusive-key exclusive-key))]
     (locking (:meta room)
       (prune! room)
@@ -123,14 +124,21 @@
    Optional :exclusive-key refuses another retained native owner of that key;
    it supplies neither permission nor a reentrant bypass."
   ([room f] (with-host-operation! room {} f))
-  ([room options f] (call-with-host-operation! room options false f)))
+  ([room options f] (call-with-host-operation! room options nil f)))
 
 (defn with-fork-construction!
   "Own construction of an isolated child. Concurrent constructors read the
    parent and allocate in separate children. Its world must remain alive
    through any unpublished child's rollback."
   [room f]
-  (call-with-host-operation! room {} true f))
+  (call-with-host-operation! room {} :fork-construction f))
+
+(defn ^:no-doc with-settlement-record!
+  "Keep the Run record Room alive while settling another world. Reads and
+   writes of the record store can overlap a sibling's fork snapshot."
+  [room fork-incarnation f]
+  (call-with-host-operation! room {:exclusive-key [::settlement-record fork-incarnation]}
+                             :settlement-record f))
 
 (defn admit!
   "Retain a lease BEFORE dispatch. `cancel!` must not block; `join!` must join
@@ -281,7 +289,9 @@
   ([room for-ctx-fork?]
    (locking (:meta room)
      (prune! room)
-     (when (some #(not (and for-ctx-fork? (:fork-construction? %) (= :host-operation (:kind %))))
+     (when (some #(not (and for-ctx-fork?
+                            (= :host-operation (:kind %))
+                            (or (:fork-construction? %) (:settlement-record %))))
                  (vals (get @(:meta room) leases-key)))
        (throw (ex-info "Room has live participant preparation"
                        {:type ::not-quiescent :room-id (:id room)}))))

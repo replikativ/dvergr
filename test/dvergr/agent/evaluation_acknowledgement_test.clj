@@ -485,6 +485,11 @@
         (try
           (is (true? (deref entered 5000 false)))
           (is (= :settling (d/fork-status fork)))
+          (let [sibling (try (d/fork-room record-room {:isolation :ctx :clone-participants? false})
+                             (catch clojure.lang.ExceptionInfo e e))]
+            (is (= (:id record-room) (:parent-id sibling))
+                "A sibling can fork while the discard writes its Run record")
+            (when (:parent-id sibling) (d/discard sibling)))
           (let [close (d/close-room! record-room {:deadline-ms 300})]
             (is (= :stuck (:status close)))
             (is (= [(:incarnation fork)] (get-in close [:open :settlement-record-users])))

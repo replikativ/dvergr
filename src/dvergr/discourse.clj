@@ -1475,17 +1475,14 @@
    its compensation. A terminal retry stays owned by the pending close."
   [record-room fork f]
   (if (:store record-room)
-    (preparation/with-host-operation!
-      record-room {:exclusive-key [::settlement-record (:incarnation fork)]} (fn [_] (f)))
+    (preparation/with-settlement-record! record-room (:incarnation fork) (fn [_] (f)))
     (f)))
 
 (defn- join-settlement-record-users! [room remaining]
-  (let [users #(filterv (fn [{:keys [exclusive-key]}]
-                          (and (vector? exclusive-key) (= ::settlement-record (first exclusive-key))))
-                        (preparation/open-leases room))]
+  (let [users #(filterv :settlement-record (preparation/open-leases room))]
     (doseq [lease (users)]
       (try ((:join! lease) (remaining)) (catch Throwable _ nil)))
-    (mapv (comp second :exclusive-key) (users))))
+    (mapv :settlement-record (users))))
 
 (defn close-room!
   "Close `room`: everything it ran stops and is joined, then it leaves the

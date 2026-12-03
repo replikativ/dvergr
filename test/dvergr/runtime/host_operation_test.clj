@@ -76,6 +76,8 @@
         (preparation/drain-participant! room {:active (atom nil)})
         (is (= :pending @(:state lease)))
         (is (= ::preparation/not-quiescent (failure-type #(preparation/assert-quiescent! room))))
+        (is (= ::preparation/not-quiescent (failure-type #(preparation/assert-quiescent! room true)))
+            "An ordinary HOST lease still blocks an isolated fork")
         (do
           ;; Independent registration fences have no ordering contract: either
           ;; the active host lease or the existing sandbox incarnation may
