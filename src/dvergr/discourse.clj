@@ -3069,6 +3069,21 @@
   (discard-outcome fork)
   fork)
 
+(defn- discard-outcome* [fork opts]
+  (assert-not-run-world-user! fork)
+  (assert-settlement-released! fork :discard)
+  (cond
+    (fork-handle fork) (discard-ctx! fork opts)
+
+    (rreg/lookup (:id fork)) (discard-none! fork)
+
+    :else
+    (let [done (settlement fork)
+          held (settlement-claim fork)]
+      (cond (= {:op :discarded} done) {:outcome :discarded}
+            (or done held) {:outcome :lost :settlement (or done held) :in-progress? (nil? done)}
+            :else {:outcome :gone}))))
+
 (defn discard-outcome
   "`discard` `fork`, returning what happened, decided when the attempt
    claimed the fork: {:outcome :discarded :settlement report} (this call or
@@ -3080,21 +3095,8 @@
    For a `:ctx` fork `:claim!` runs only when the layer wins the discard
    claim, before any cleanup. `:after-discard!` runs in the settlement
    hook, including any retry."
-  ([fork] (discard-outcome fork nil))
-  ([fork opts]
-   (assert-not-run-world-user! fork)
-   (assert-settlement-released! fork :discard)
-   (cond
-     (fork-handle fork) (discard-ctx! fork opts)
-
-     (rreg/lookup (:id fork)) (discard-none! fork)
-
-     :else
-     (let [done (settlement fork)
-           held (settlement-claim fork)]
-       (cond (= {:op :discarded} done) {:outcome :discarded}
-             (or done held) {:outcome :lost :settlement (or done held) :in-progress? (nil? done)}
-             :else {:outcome :gone})))))
+  ([fork] (discard-outcome* fork nil))
+  ([fork opts] (discard-outcome* fork opts)))
 
 (defn discard-deferred
   "Consume the host-owned discard side of a deferred Run world.
