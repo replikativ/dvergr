@@ -339,12 +339,14 @@
 (defn- cancelled! [run-id]
   (throw (ex-info "Run cancelled" {:type ::cancelled :run/id run-id})))
 
+(defn- candidate-clock [] (System/nanoTime))
+
 (defn- enter-candidate! [{:keys [run-id phase deadline-at] :as rc}]
   (when (cancel-requested? rc)
     (cancelled! run-id))
   (when-not (= :candidate @phase)
     (when-let [deadline @deadline-at]
-      (when (not (pos? (- deadline (System/nanoTime))))
+      (when (not (pos? (- deadline (candidate-clock))))
         (throw (ex-info "Run deadline expired before candidate entry"
                         {:type ::candidate-entry-expired :run/id run-id}))))
     (reset! phase :candidate)))
@@ -1388,12 +1390,12 @@
                                        (cond-> agent
                                          (seq limits) (assoc ::limits limits))
                                        task trigger rc))]
-               (reset! returned (System/nanoTime))
+               (reset! returned (candidate-clock))
                r)
              (catch Throwable t
                (rethrow-cancelled t)
                (when (= :candidate @phase)
-                 (reset! returned (System/nanoTime)))
+                 (reset! returned (candidate-clock)))
                (throw t)))]
        (when (cancel-requested? rc)
          (cancelled! id))

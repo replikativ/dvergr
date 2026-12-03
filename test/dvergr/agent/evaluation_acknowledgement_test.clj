@@ -154,8 +154,8 @@
                              {})
                    :run (fn [_] (swap! entries inc) {:claim 42})})
         env (definition :test/protocol-initialization
-                        {:world {:settlement :discard :protocol (evaluation/protocol-ref protocol)}
-                         :limits {:timeout-ms 800 :on-timeout :verdict}})
+              {:world {:settlement :discard :protocol (evaluation/protocol-ref protocol)}
+               :limits {:timeout-ms 800 :on-timeout :verdict}})
         r (evaluate! room (team {:kind :echo}) env (evaluator observed) {:protocol protocol})]
     (is (realized? initialized))
     (is (some? (:error r)) "the timeout is not a verdict about an unentered candidate")
@@ -166,17 +166,17 @@
 (deftest a-model-failure-after-the-deadline-certifies-nothing
   (let [room (test-room "ack-overdue-model-failure")
         observed (atom 0)
-        env (definition :test/overdue-failure {:limits {:timeout-ms 1100 :on-timeout :verdict}})
+        env (definition :test/overdue-failure {:limits {:timeout-ms 20000 :on-timeout :verdict}})
         team (roster/make-agent
               (roster/make-roster)
               {:id :candidate :tools #{}
                :model-policy {:provider :test :model "codex-subscription-luna-6"}
                :program {:kind :llm :max-model-steps 1 :auto-compact? false}})
-        real @#'program/remaining-ms
-        r (with-redefs [program/remaining-ms (fn [d] (+ 3000 (real d)))
+        clock (atom (System/nanoTime))
+        r (with-redefs [program/candidate-clock #(long @clock)
                         providers/ensure-initialized! (constantly nil)
                         chat-agent/run-agent-turn! (fn [_ _]
-                                                     (Thread/sleep 1350)
+                                                     (swap! clock + 30000000000)
                                                      turn-outcome/repeated-tool-call)]
             (evaluate! room team env (evaluator observed) {}))]
     (is (= :overdue-model-failure (:fault (fault r))))
