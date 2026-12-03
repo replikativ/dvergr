@@ -389,6 +389,8 @@
         system-prompt (agent-system-prompt domain agent)
         budget (double (or budget-dollars 5.0))
         model-steps (ctx-atom room :model-steps)
+        ;; the REPL's `tau2` namespace, installed once, by the first turn
+        installed? (atom false)
         ctx-opts {:system-prompt system-prompt :budget-dollars budget}
         tool-map (case action-space
                    :tools (schema-tool-map episode (:tool-schemas domain) :assistant)
@@ -411,6 +413,14 @@
                       (if (> (swap! model-steps (fnil inc 0)) (or max-model-steps 100))
                         (do (end! episode :max-model-steps) :error)
                         (let [failure (volatile! nil)
+                              ;; The first turn installs the REPL's `tau2` namespace
+                              ;; in the interpreter of the working context it runs
+                              ;; with, before the model can call `clojure_eval`. Not
+                              ;; from the episode's thread: the participant prepares
+                              ;; that context per turn, under a room lease, and the
+                              ;; customer's reply may already be preparing it.
+                              _ (when (and (= :repl action-space) (compare-and-set! installed? false true))
+                                  (install-tau2-namespace! (cc/sci-context chat-ctx) episode))
                               outcome (binding [resource/*model-scope* (:model-scope episode)
                                                 resource/*spend-wallet* (:spend-wallet episode)
                                                 chat-agent/*turn-failure* failure]
@@ -424,13 +434,11 @@
                                              {:failure @failure})))
                           (when (= :continue outcome) (add-steps! episode 2))
                           outcome)))})
-     ;; The working ctx hydrates from the store on first use, so it is
-     ;; resolved after the greeting is durable (both action spaces see it).
-     :after-greeting
-     (fn []
-       (let [chat-ctx (room-context/ensure-ctx! room :agent ctx-opts)]
-         (when (= :repl action-space)
-           (install-tau2-namespace! (cc/sci-context chat-ctx) episode))))
+     ;; Nothing: the working ctx hydrates from the store when the agent's
+     ;; first turn prepares it, which is after the greeting is durable (the
+     ;; customer answers the greeting), and that turn installs the REPL's
+     ;; namespace. Reaching for the ctx here raced that preparation.
+     :after-greeting (fn [])
      :usage (fn []
               (some-> (room-context/ensure-ctx! room :agent ctx-opts) cc/get-budget
                       (select-keys [:used :by-type])))
