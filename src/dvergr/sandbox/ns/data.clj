@@ -90,9 +90,9 @@
    slice budget, no interpreter selection or SCI boundary, Z#80), compiled
    in the interpreter instead: a `spindel.work` item (calls the work fn in an
    SCI task), `absolve` and `throttle` (call an agent fn in an SCI spin)."
-  "[(fn [handle? f v]
+  "[(fn [work-task? f v]
       (org.replikativ.spindel.core/task
-        (let [x (f v)] (if (handle? x) (org.replikativ.spindel.core/await x) x))))
+        (let [x (f v)] (if (work-task? x) (org.replikativ.spindel.core/await x) x))))
     (fn [h]
       (org.replikativ.spindel.core/spin ((org.replikativ.spindel.core/await h))))
     (fn [handle? source ms merge-fn]
@@ -130,7 +130,7 @@
                                          (allocation/call-with-scope #(sci/eval-string* sci-ctx sci-helpers)))
          ;; the work fn runs in an SCI task (budget, boundary), not in the
          ;; controller's host item task
-         in-sci (fn [work-fn] (if run-item (fn [v] (run-item spindel/handle? work-fn v)) work-fn))
+         in-sci (fn [work-fn] (if run-item (fn [v] (run-item sandbox-work/work-task? work-fn v)) work-fn))
          create-work (fn [strategy opts work-fn]
                        ;; starts work in the room: a host operation (Q-6c-6)
                        (host/refuse-in-body! (str "spindel.work/" (name strategy)) {})
@@ -224,7 +224,7 @@
                                                   [:function [:=> [:cat ifn?] :any] [:=> [:cat :map ifn?] :any]]]
                                      controller  [([work-fn] [opts work-fn]) "Admission with explicit :strategy (:latest :serial :busy :parallel)."
                                                   [:function [:=> [:cat ifn?] :any] [:=> [:cat :map ifn?] :any]]]
-                                     task        [([& body]) "org.replikativ.spindel.core/task: the work fn returns a task (or computation, or a plain value) per item."]
+                                     task        [([& body]) "The work fn returns a plain value or creates and returns an owned task per item. Keep effectful work in that task and its owned children until the item ends. Returning a borrowed task or a computation fails the item."]
                                      submit!     [([controller value] [controller id value]) "Hand a value to the controller without waiting; its id, or nil when closed or full."
                                                   [:function [:=> [:cat :any :any] [:maybe :uuid]]
                                                    [:=> [:cat :any :any :any] :any]]]
@@ -234,7 +234,7 @@
                                                     [:work/strategy [:enum :latest :serial :busy :parallel]]
                                                     [:work/completed :int] [:work/failed :int] [:work/cancelled :int]
                                                     [:work/dropped :int] [:phase :keyword] [:terminal? :boolean]]]]
-                                     completion  [([controller]) "The controller's task: await it to join its end (passive)."
+                                     completion  [([controller]) "The controller's task. Await after close! or cancel! to drain it. Direct task cancellation or world release can notify awaiters sooner; :terminal? in snapshot indicates physical completion."
                                                   [:=> [:cat :any] :any]]
                                      close!      [([controller]) "Stop admission; accepted values still run, then it ends."
                                                   [:=> [:cat :any] :nil]]

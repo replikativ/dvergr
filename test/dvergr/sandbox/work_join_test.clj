@@ -8,6 +8,7 @@
             [dvergr.runtime.ctx :as rctx]
             [dvergr.runtime.host :as host]
             [dvergr.sandbox.work :as work]
+            [org.replikativ.spindel.combinators :as comb]
             [org.replikativ.spindel.core :as spindel]))
 
 (deftest a-latest-item-starts-after-the-superseded-one-has-exited
@@ -34,4 +35,39 @@
         (is (= [[:start :a] [:exit :a] [:start :b] [:exit :b]] @log))
         (is (= {:work/completed 1 :work/cancelled 1 :terminal? true}
                (select-keys (work/snapshot c) [:work/completed :work/cancelled :terminal?]))))
+      (finally (d/close-room! room)))))
+
+(deftest a-returned-computation-fails-without-demanding-its-host-work
+  (let [room (d/make-room {:id (keyword (str "work-join-" (random-uuid))) :ctx (rctx/world) :store (memory/make)})
+        called? (atom false)
+        work-fn (fn [value]
+                  (if (= value :computation)
+                    (comb/blocking #(reset! called? true))
+                    value))]
+    (try
+      (let [c (work/create! (:id room) (:incarnation room) (:ctx room) {} :latest {} work-fn)]
+        (binding [spindel/*world* (:ctx room)]
+          (work/submit! c :computation)
+          (work/close! c)
+          (is (true? (spindel/await-joined (work/completion c) 10000 false))))
+        (is (false? @called?))
+        (is (= {:work/completed 0 :work/failed 1 :terminal? true}
+               (select-keys (work/snapshot c) [:work/completed :work/failed :terminal?]))))
+      (finally (d/close-room! room)))))
+
+
+(deftest a-borrowed-task-fails-the-item-without-cancelling-the-task
+  (let [room (d/make-room {:id (keyword (str "work-join-" (random-uuid))) :ctx (rctx/world) :store (memory/make)})]
+    (try
+      (binding [spindel/*world* (:ctx room)]
+        (let [gate (spindel/deferred)
+              borrowed (spindel/task (spindel/await gate))
+              c (work/create! (:id room) (:incarnation room) (:ctx room) {} :serial {} (constantly borrowed))]
+          (work/submit! c :job)
+          (work/close! c)
+          (is (true? (spindel/await-joined (work/completion c) 5000 false)))
+          (is (= {:work/completed 0 :work/failed 1 :terminal? true}
+                 (select-keys (work/snapshot c) [:work/completed :work/failed :terminal?])))
+          (spindel/deliver! gate :borrowed-result)
+          (is (= :borrowed-result (spindel/value borrowed 5000 ::timeout)))))
       (finally (d/close-room! room)))))

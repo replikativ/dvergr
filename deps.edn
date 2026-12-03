@@ -65,10 +65,9 @@
         ;; e98a3a1d: a release winds the world down: it closes every scope
         ;; and cancels every run not in cleanup (#405); DOM addressing of
         ;; unkeyed `for` items and repeated reads (#406).
-        ;; 6d1210d3: a savepoint's controller holds its publication's cell
-        ;; weakly, so a released world keeps no basis alive (#409).
+        ;; ead3734a: validate sandbox item work against its owning task scope.
         org.replikativ/spindel     {:git/url "https://github.com/replikativ/spindel"
-                                    :git/sha "6d1210d32ba84697e675e3364d32bf3356516caf"
+                                    :git/sha "ead3734a192351764f31c19466c06ffa3b3ddb10"
                                     :exclusions [org.replikativ/yggdrasil]}
         ;; probabilistic inference in forkable worlds, split out of spindel:
         ;; the sandbox's infer/ and dist/ namespaces (foerster.core, .dist).
