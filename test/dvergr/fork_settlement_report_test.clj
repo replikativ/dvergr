@@ -13,6 +13,7 @@
             [dvergr.runtime.ctx :as rctx]
             [dvergr.runtime.preparation :as preparation]
             [dvergr.sandbox.interpreters :as interpreters]
+            [dvergr.system.forks :as system-forks]
             [org.replikativ.spindel.core :as spindel]
             [org.replikativ.spindel.yggdrasil :as ygg])
   (:import [java.util.concurrent CountDownLatch]))
@@ -99,4 +100,27 @@
         (is (= {} (d/resume-settlement-closes! (:id parent) 5000)))
         (is (:complete? (d/settlement-report fork)))
         (is (nil? (registry/lookup (:id fork)))))
+      (finally (d/close-room! parent)))))
+
+(deftest a-committed-merge-retries-its-hook-without-repeating-storeless-history
+  (let [parent (d/make-room {:id (keyword (str "settle-merge-" (random-uuid))) :ctx (rctx/world)})
+        fork (d/fork-room parent {:isolation :ctx :clone-participants? false})
+        msg (d/message :source :reader "new on the fork")
+        copies #(count (filter (comp #{(:id msg)} :id) (d/log parent)))]
+    (try
+      (d/post! fork msg)
+      (with-redefs [system-forks/settled! (fn [& _] (throw (ex-info "wallet unavailable" {})))]
+        (let [result (forks/merge! fork)]
+          (is (false? (:ok? result)))
+          (is (= ::d/merge-recovery-required (:type result)))
+          (is (= [:merged :failed false]
+                 ((juxt :decision :hook :complete?) (:settlement result))))
+          (is (identical? fork (registry/lookup (:id fork))))
+          (is (= 1 (copies)))
+          (is (false? (:ok? (forks/merge! fork :expect-state "state already consumed"))))
+          (is (= 1 (copies)))))
+      (is (= {:ok? true :parent-slug (:slug parent) :parent-id (:id parent)}
+             (forks/reconcile-merge! fork :expect-state "state already consumed")))
+      (is (:complete? (d/settlement-report fork)))
+      (is (= 1 (copies)))
       (finally (d/close-room! parent)))))

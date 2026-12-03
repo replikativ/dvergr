@@ -1738,16 +1738,19 @@
               [:string {:description "the fork state token the merge was decided on"}]]]
     :impl (fn [daemon {:keys [room expect-state]}]
             (when-let [r (resolve-room daemon room)]
-              (do (when expect-state
+              (do (when (and expect-state (not (forks/merge-recovery? r)))
                     (let [now (forks/state-token r)]
                       (when (not= expect-state now)
                         (throw (ex-info (str "Fork " (id->str (:id r)) " changed since it was reviewed"
                                              " (reviewed " expect-state ", now " now "); review it again")
                                         {:type ::fork-changed :expected expect-state :actual now})))))
-                  (let [{:keys [ok? error] :as res} (forks/reconcile-merge! r :expect-state expect-state)]
+                  (let [{:keys [ok? error settlement] :as res} (forks/reconcile-merge! r :expect-state expect-state)]
                     (when-not ok?
-                      (throw (ex-info (str "Merge of " (id->str (:id r)) " failed: " error)
-                                      {:type ::merge-failed :error error})))
+                      (if (= :merged (:decision settlement))
+                        (op-error! (str "Merge of " (id->str (:id r)) " requires teardown recovery")
+                                   ::merge-recovery-required 409 {:room (id->str (:id r)) :settlement settlement})
+                        (throw (ex-info (str "Merge of " (id->str (:id r)) " failed: " error)
+                                        {:type ::merge-failed :error error}))))
                     (cond-> {:merged (id->str (:id r))}
                       (:parent-slug res) (assoc :into (:parent-slug res))
                       (:reconciled res) (assoc :reconciled (:reconciled res)))))))}

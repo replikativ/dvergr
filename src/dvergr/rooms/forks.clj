@@ -539,26 +539,51 @@
     (pinned parent fork expect-state)
     (workspace-merge-guard parent fork)))
 
+(defn merge-recovery?
+  "Whether the fork's stores merged and teardown still requires recovery."
+  [fork]
+  (let [report (d/settlement-report fork)]
+    (and (= :merged (:decision report)) (not (:complete? report)))))
+
+(defn- merge-error [t]
+  (let [{:keys [type settlement]} (ex-data t)]
+    (cond-> {:ok? false :error (ex-message t)}
+      (#{::d/run-world-busy ::d/merge-recovery-required} type) (assoc :type type)
+      settlement (assoc :settlement settlement))))
+
+(defn- merge-review! [parent fork opts reconcile!]
+  (let [run-id (:run-id @(:meta fork))
+        record (when run-id (run-record-room fork parent))
+        finish! (fn []
+                  (when reconcile! (reconcile!))
+                  (when record
+                    (agent-run/update-durable-settlement! record run-id :merged :review-approved)))]
+    (if (d/fork-handle fork)
+      (do
+        (d/merge-room parent fork
+                      (cond-> (assoc opts :after-merge! finish!)
+                        record (assoc :record-room record
+                                      :mark-pending! #(agent-run/update-durable-settlement!
+                                                       record run-id :merged :merge-recovery-required))))
+        ;; A low-level merge can have committed without a Run acknowledgement.
+        (when (and record (not= :merged (:run/settlement-status (agent-run/run record run-id))))
+          (finish!)))
+      (do (d/merge-room parent fork opts) (finish!)))))
+
 (defn merge!
-  "Merge a fork into its parent (`discourse/merge-room`). With
-   `:expect-state` (a `state-token`), only if the fork is still in that state:
-   checked before the merge (a stale review never stops the fork) and again
-   on the stopped fork. Returns {:ok? true :parent-slug ...} or {:ok?
-   false :error ...}. A busy Run also returns :type ::d/run-world-busy."
+  "Merge a fork into its parent. With `:expect-state` verify the review state
+   before starting a new merge. A committed merge whose teardown is still open
+   reports its settlement and is retried without reapplying the merge."
   [fork & {:keys [expect-state]}]
   (try
     (require-settleable! fork :merge)
     (if-let [parent (rreg/lookup (:parent-id fork))]
-      (let [run-id (some-> fork :meta deref :run-id)]
-        (when expect-state (assert-state! fork expect-state))
-        (d/merge-room parent fork (merge-opts parent fork expect-state))
-        (when run-id
-          (agent-run/update-durable-settlement! (run-record-room fork parent) run-id :merged :review-approved))
+      (let [retry? (merge-recovery? fork)]
+        (when (and expect-state (not retry?)) (assert-state! fork expect-state))
+        (merge-review! parent fork (when-not retry? (merge-opts parent fork expect-state)) nil)
         {:ok? true :parent-slug (:slug parent) :parent-id (:id parent)})
       {:ok? false :error "fork has no live parent in the registry"})
-    (catch Throwable t
-      (cond-> {:ok? false :error (.getMessage t)}
-        (= ::d/run-world-busy (:type (ex-data t))) (assoc :type ::d/run-world-busy)))))
+    (catch Throwable t (merge-error t))))
 
 ;; ---------------------------------------------------------------------------
 ;; Agent conflict reconciler — when two branches changed the SAME field
@@ -618,7 +643,7 @@
    {:ok? true :reconciled N :resolutions [...] :rationale …} or {:ok? false :error}.
    `:expect-state` pins it as in `merge!`."
   [fork & {:keys [expect-state]}]
-  (let [conflicts (vec (fork-conflicts fork))
+  (let [conflicts (if (merge-recovery? fork) [] (vec (fork-conflicts fork)))
         ;; a book settling by replay conflicts on CLAIMS (a bank line, an
         ;; invoice both sides booked): no field to pick a side of, and forcing
         ;; would book it twice. A decision about which intents to drop.
@@ -641,13 +666,14 @@
           (let [call        llm-call/cheap-llm-call
                 resp        (call reconcile-instruction (reconcile-prompt conflicts) {})
                 resolutions (parse-resolutions (:text resp) conflicts)]
-            (d/merge-room parent fork (assoc (merge-opts parent fork expect-state) :force? true))
-            (apply-resolutions! parent resolutions)
-            (try (messages/refresh! parent)
-                 (catch Throwable _ nil))
+            (merge-review! parent fork (assoc (merge-opts parent fork expect-state) :force? true)
+                           (fn []
+                             (apply-resolutions! parent resolutions)
+                             (try (messages/refresh! parent)
+                                  (catch Throwable _ nil))))
             {:ok? true :reconciled (count resolutions) :resolutions resolutions
              :parent-slug (:slug parent) :rationale (:text resp)})
-          (catch Throwable t {:ok? false :error (.getMessage t)}))
+          (catch Throwable t (merge-error t)))
         {:ok? false :error "fork has no live parent in the registry"}))))
 
 (defn discard!

@@ -1587,7 +1587,7 @@
                        ;; forks settled before whose close left work open:
                        ;; their worlds are released only once it exited, so
                        ;; this room's world is not ended under them
-                         settling (resume-settlement-closes! (:id room) (remaining))
+                         settling (resume-settlement-closes! room (remaining))
                          open (cond (seq live-run-worlds) {:run-worlds live-run-worlds}
                                     (seq held) {:unpublished-fork true}
                                     (seq settling) {:settlement-closes settling}
@@ -2202,9 +2202,12 @@
 ;; daemon's stop.
 (defonce ^:private pending-closes (atom {}))
 
-(defn- track-settlement-close! [fork operation]
-  (swap! pending-closes update (:incarnation fork)
-         #(or % {:fork fork :operation operation :lock (Object.)})))
+(defn- track-settlement-close!
+  ([fork operation] (track-settlement-close! fork operation nil))
+  ([fork operation record-room]
+   (swap! pending-closes update (:incarnation fork)
+          #(cond-> (or % {:fork fork :operation operation :lock (Object.)})
+             record-room (assoc :record-room record-room)))))
 
 (defn- close-fork-world!
   "Close a `:ctx` fork room's runtime as its settlement's close: fence it
@@ -2283,14 +2286,19 @@
 
 (defn resume-settlement-closes!
   "HOST: resume the closes that settlements left open
-   (`close-fork-world!`): of the forks of `parent-id`, or of every fork when
-   nil, each against `deadline-ms`. A close that completes releases the
+   (`close-fork-world!`): of forks owned by the parent or Run record Room.
+   Pass a Room for its exact incarnation, its id, or nil for every fork,
+   each against `deadline-ms`. A close that completes releases the
    fork's world, and the layer then runs the cleanup it deferred. Returns
    `{fork-id open}` of those still open (empty when none)."
-  [parent-id deadline-ms]
+  [owner deadline-ms]
   (into {}
-        (keep (fn [[incarnation {:keys [fork]}]]
-                (when (or (nil? parent-id) (= parent-id (:parent-id fork)))
+        (keep (fn [[incarnation {:keys [fork record-room]}]]
+                (when (cond
+                        (nil? owner) true
+                        (map? owner) (or (identical? owner record-room)
+                                         (identical? (:ctx owner) (systems/parent-world (:ctx fork))))
+                        :else (or (= owner (:parent-id fork)) (= owner (:id record-room))))
                   (when-let [open (resume-settlement-close! incarnation deadline-ms)]
                     [(:id fork) open]))))
         @pending-closes))
@@ -2908,7 +2916,7 @@
   (if-let [[s in-progress?] (held-by fork e)]
     (already-settled-ex fork s in-progress?)
     (case (layer-type e)
-      (::already-settled ::run-world-busy) e
+      (::already-settled ::run-world-busy ::merge-recovery-required) e
       (::ygg/not-owner ::ygg/partitioned)
       (ex-info (str "Fork " (:id fork) " was adopted: its owner settles it")
                {:type ::adopted :fork/id (:id fork) :reason (layer-type e)} e)
@@ -3119,24 +3127,31 @@
       (throw error))))
 
 (defn- fork-merged!
-  "The layer's `:on-merge` of a `:ctx` fork room: a store-less fork's log
-   joins its parent's, the parent's message signal is refreshed, the 5c-2
-   hooks (grants, wallet, durable rows), then it leaves the registry and
-   `:dvergr/fork-merged` is posted."
-  [parent fork payload entries]
-  (assert-settlement-close-joined! fork)
-  (when (and (nil? (:store fork)) (seq entries))
-    (bus/append-log! (:bus parent) (vec entries)))
-  (try ((load/resolve! 'dvergr.rooms.messages/refresh!) parent)
-       (catch Throwable _ nil))
-  (try (settlement-hooks! :merge fork payload)
-       (finally
-         (fork-settled! fork {:type :dvergr/fork-merged
-                              :dvergr/origin (:id fork)
-                              :dvergr/parent (:id parent)}))))
+  "Acknowledge a committed merge, retaining any failed hook for retry."
+  [parent fork payload entries {:keys [record-room mark-pending! after-merge!]}]
+  (try
+    (when record-room (track-settlement-close! fork :merge record-room))
+    (when mark-pending! (mark-pending!))
+    (assert-settlement-close-joined! fork)
+    (when (and (nil? (:store fork)) (seq entries) (not (::merge-log-joined? @(:meta fork))))
+      ;; Preserve a partial append if an attempt threw before finishing.
+      (let [on-log (into #{} (keep :id) (log parent))]
+        (bus/append-log! (:bus parent) (remove #(contains? on-log (:id %)) entries))
+        (swap! (:meta fork) assoc ::merge-log-joined? true)))
+    (try ((load/resolve! 'dvergr.rooms.messages/refresh!) parent)
+         (catch Throwable _ nil))
+    (settlement-hooks! :merge fork payload)
+    (when (or (identical? fork (rreg/lookup (:id fork))) (not (room-closed? fork)))
+      (fork-settled! fork {:type :dvergr/fork-merged
+                           :dvergr/origin (:id fork)
+                           :dvergr/parent (:id parent)}))
+    (when after-merge! (after-merge!))
+    (catch Throwable t
+      (track-settlement-close! fork :merge)
+      (throw t))))
 
 (defn- merge-ctx!
-  [parent fork {:keys [force? precheck guard workspace-lock deadline-ms]}]
+  [parent fork {:keys [force? precheck guard workspace-lock deadline-ms] :as opts}]
   (let [f (fork-handle fork)
         d (or deadline-ms default-close-deadline-ms)
         origin-slug (or (:origin-slug @(:meta fork)) (:slug parent))
@@ -3165,18 +3180,30 @@
                 :close (fn []
                          (vreset! entries (fork-new-entries fork))
                          (close-fork-world! fork :merge d))
-                :on-merge #(fork-merged! parent fork % @entries)}))]
+                :on-merge #(fork-merged! parent fork % @entries opts)}))]
     (try
-      (let [{:keys [status hook-status]} (ygg/status f)]
+      (let [report (settlement-report fork)]
         (cond
-          ;; the stores landed and the fork is closed; what failed after
-          ;; (its hooks) is run again, once
-          (and (= :merged status) (= :failed hook-status)) (ygg/recover! f)
-          (= :merged status) (throw (already-settled-ex fork (settlement fork) false))
+          (and (= :merged (:decision report)) (not (:complete? report)))
+          (do (track-settlement-close! fork :merge)
+              (resume-settlement-close! (:incarnation fork) d))
+
+          (= :merged (:decision report))
+          (throw (already-settled-ex fork (settlement fork) false))
+
           workspace-lock (locking workspace-lock (run))
           :else (run)))
+      (let [report (settlement-report fork)]
+        (when-not (:complete? report)
+          (track-settlement-close! fork :merge)
+          (throw (ex-info "Merge committed; teardown requires recovery"
+                          {:type ::merge-recovery-required :fork/id (:id fork)
+                           :landed? true :settlement report}))))
+      (swap! pending-closes dissoc (:incarnation fork))
       parent
       (catch clojure.lang.ExceptionInfo e
+        (when (= ::ygg/incomplete (layer-type e))
+          (track-settlement-close! fork :merge))
         (let [ex (merge-failure fork e)]
           (when-not (#{::already-settled ::run-world-busy} (:type (ex-data ex)))
             (tel/log! {:level :error :id :dvergr/merge-failed
@@ -3203,7 +3230,9 @@
    then the current grants: F8's recheck at the substrate frontier), and
    the fork's world is closed. A refusal before any store changed restarts
    the fork's runtime (it stays open and live); one after a store landed
-   leaves it `:incomplete` (`::merge-incomplete`). `:force?` merges past
+   leaves it `:incomplete` (`::merge-incomplete`). A committed merge whose
+   teardown still needs work throws `::merge-recovery-required` with a
+   settlement report; retrying it resumes the same teardown. `:force?` merges past
    conflicts (the reconciler). `:workspace-lock` is held through the whole
    settlement (the parent workspace's). A conflict refuses
    (`::merge-refused`, with `:conflicts`).

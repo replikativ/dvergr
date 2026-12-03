@@ -237,7 +237,10 @@
                                              (throw (ex-info "the fork room did not unregister" {}))
                                              (apply settled args)))}
         (fn []
-          (is (= parent (d/merge-room parent fork)) "the merge itself completed")
+          (let [e (try (d/merge-room parent fork)
+                       (catch clojure.lang.ExceptionInfo e e))]
+            (is (= ::d/merge-recovery-required (:type (ex-data e))))
+            (is (= :merged (get-in (ex-data e) [:settlement :decision]))))
           (is (= {:op :merged :parent (:id parent)} (d/settlement fork)))
           (is (= :failed (:hook-status (ygg/status (d/fork-handle fork)))))
           (is (identical? fork (rreg/lookup (:id fork))) "its hook did not unregister it")
