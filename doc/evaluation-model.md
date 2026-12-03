@@ -73,9 +73,14 @@ admission that lost the deadline race, a scoring failure), the custody cancels
 the Run if the evaluation never received its result, waits for the Run's end
 (the host's witness, `program/await-ended`, which does not depend on the
 hiring world) and discards the Run's world if it is still held uncertified.
-The evaluation's join waits for all of it: a caller that waits for the join
-(an experiment, an RL loop) finds no Run and no uncertified world of it left.
-Awaiting the evaluation's value is not its join.
+The evaluation task joins after its custody finishes the settlement attempt.
+A host can call `evaluation/await-settlement` to join and read the outcome.
+If discard committed and a cleanup hook failed, the report has
+`:status :recovery-required`. Its `:settlement` identifies the decision and
+the outstanding cleanup. An Attempt persisted before that failure remains
+available. The durable Run records `:discard-recovery-required` until the
+original process successfully retries the teardown. A fresh process can read
+that marker even after the original native callback has gone.
 
 ### What is certified
 
@@ -90,7 +95,8 @@ world is discarded, and the terminal Run stays in the store for diagnosis.
 | a registered cleanup failed after the candidate (`:cleanup-error`, `:cleanup-failed`): what was captured may be partial | no |
 | the evaluator's capture failed | no |
 | its effect log could not be written with the Attempt | no |
-| completed, but its candidate returned after the deadline (`:overdue-completion`) | no |
+| completed or returned a model failure after its deadline (`:overdue-completion` or `:overdue-model-failure`) | no |
+| native LLM reached its deadline before handing a candidate request to its provider (`:provider-not-entered`) | no |
 | stopped at the deadline although its candidate had returned in time: the Run's own output missed it (`:late-publication`) | no |
 | completed by the deadline | yes, a verdict |
 | failed through the candidate itself (`:failure {:kind :model}`: no answer after a corrective retry, a step or budget bound) | yes, a verdict |
@@ -115,6 +121,13 @@ acknowledgement), so an overdue completion is told apart from a late timer,
 whichever the engine processed first. The comparison is made when the Run's
 task has the return, so a busy world can only make a return look later, never
 earlier.
+
+For native LLM timeouts, formatting, credential lookup and admission run
+before the provider handoff. Dvergr records entry immediately before invoking
+the HTTP transport or a built-in provider runner. Each retry checks the
+deadline again. A custom DirectChat adapter supplies the same acknowledgement
+with `provider/before-dispatch!`. The witness establishes local dispatch.
+Remote execution would require an acknowledgement from the provider.
 
 An Attempt's retained effect receipts are written with the Attempt, under
 its commit claim, and referenced by its GC-tracked `:attempt/artifact-refs`.
