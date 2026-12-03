@@ -66,6 +66,17 @@
             :settlement-policy policy)
      (->RunWorld (:id work) parent work policy))))
 
+(defn- with-report
+  "`result` with the settlement's report (`d/settlement-report`) when its
+   teardown is not finished: its runtime still open, its stores' cleanup
+   pending or failed, its hook failed. The decision stands; the report says
+   what is outstanding, and who resumes it (`d/resume-settlement-closes!`, a
+   later close of the parent, `ygg/recover!`)."
+  [result fork]
+  (let [report (d/settlement-report fork)]
+    (cond-> result
+      (and report (not (:complete? report))) (assoc :report (dissoc report :complete?)))))
+
 (defn settlement-failure
   "Project a failed settlement from its canonical substrate authority, not the
    operation a lifecycle claim attempted. Only an open capability is ordinary
@@ -79,24 +90,16 @@
     (cond->
      (cond
        (= :incomplete status) {:status :recovery-required :reason :settlement-incomplete}
+       (= ::d/merge-recovery-required (:type (ex-data error)))
+       {:status :merged :reason :merge-recovery-required}
        (= :merged completed) {:status :merged :reason :settled-elsewhere}
        (= :discarded completed) {:status :discarded :reason :settled-elsewhere}
        (= :merged status) {:status :merged :reason :settlement-cleanup-failed}
        (= :discarded status) {:status :discarded :reason :settlement-cleanup-failed}
        (and handle (= :open status)) {:status :review :reason reason}
        :else {:status :recovery-required :reason :settlement-authority-unavailable})
+      (#{:merged :discarded} status) (with-report fork)
       error (assoc :error error))))
-
-(defn- with-report
-  "`result` with the settlement's report (`d/settlement-report`) when its
-   teardown is not finished: its runtime still open, its stores' cleanup
-   pending or failed, its hook failed. The decision stands; the report says
-   what is outstanding, and who resumes it (`d/resume-settlement-closes!`, a
-   later close of the parent, `ygg/recover!`)."
-  [result fork]
-  (let [report (d/settlement-report fork)]
-    (cond-> result
-      (and report (not (:complete? report))) (assoc :report (dissoc report :complete?)))))
 
 (defn- discarded
   "Discard the work plane, reporting `status`, or the settlement that holds
@@ -111,7 +114,8 @@
       {:status :review :reason :settlement-in-progress}
       (and (not in-progress?) (#{:merged :discarded} (:op settlement))
            (not= :incomplete (d/fork-status (:work world))))
-      {:status (:op settlement) :reason :settled-elsewhere}
+      (cond-> {:status (:op settlement) :reason :settled-elsewhere}
+        (= (:op settlement) (d/fork-status (:work world))) (with-report (:work world)))
       :else (settlement-failure world :settlement-failed nil))))
 
 (defn- close-unsettled!

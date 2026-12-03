@@ -628,17 +628,35 @@
               (assoc c :pick pick :resolved (if (= pick "OURS") (:ours c) (:theirs c)))))
           conflicts))))
 
-(defn- apply-resolutions!
-  "Override conflicted fields in the parent (its world's stores) with the
-   agent's chosen values. THEIRS picks already won the force-merge, so only
-   non-THEIRS need a write."
+(defn- resolution-hook
+  "Apply each selected override once. Read back a lost transaction acknowledgment
+   before retrying and refuse to overwrite a later parent edit."
   [parent resolutions]
-  (let [tx datahike-api/transact]
-    (doseq [{:keys [system entity attr resolved theirs]} resolutions
-            :when (not= resolved theirs)]
-      (when-let [conn (:conn (systems/system (:ctx parent) system))]
-        (try (tx conn [[:db/add entity attr resolved]])
-             (catch Throwable _ nil))))))
+  (let [remaining (atom (seq (remove #(= (:resolved %) (:theirs %)) resolutions)))]
+    (fn []
+      (loop []
+        (when-let [{:keys [system entity attr resolved theirs]} (first @remaining)]
+          (let [location {:system system :entity entity :attribute attr}
+                conn (or (:conn (systems/system (:ctx parent) system))
+                         (throw (ex-info "Merge resolution store is unavailable"
+                                         (assoc location :type ::resolution-store-unavailable))))
+                values #(mapv :v (datahike-api/datoms @conn :eavt entity attr))
+                target (if (nil? resolved) [] [resolved])
+                basis (if (nil? theirs) [] [theirs])
+                current (values)]
+            (when-not (= target current)
+              (when-not (= basis current)
+                (throw (ex-info "Parent field changed before its merge resolution"
+                                (assoc location :type ::resolution-conflict))))
+              (datahike-api/transact conn
+                                     [(if (nil? resolved)
+                                        [:db/retract entity attr theirs]
+                                        [:db.fn/cas entity attr theirs resolved])])
+              (when-not (= target (values))
+                (throw (ex-info "Merge resolution was not acknowledged"
+                                (assoc location :type ::resolution-unacknowledged)))))
+            (swap! remaining next)
+            (recur)))))))
 
 (defn reconcile-merge!
   "Merge a fork, reconciling genuine 3-way field conflicts with a one-shot agent.
@@ -670,10 +688,11 @@
           (when expect-state (assert-state! fork expect-state))
           (let [call        llm-call/cheap-llm-call
                 resp        (call reconcile-instruction (reconcile-prompt conflicts) {})
-                resolutions (parse-resolutions (:text resp) conflicts)]
+                resolutions (parse-resolutions (:text resp) conflicts)
+                resolve! (resolution-hook parent resolutions)]
             (merge-review! parent fork (assoc (merge-opts parent fork expect-state) :force? true)
                            (fn []
-                             (apply-resolutions! parent resolutions)
+                             (resolve!)
                              (try (messages/refresh! parent)
                                   (catch Throwable _ nil))))
             {:ok? true :reconciled (count resolutions) :resolutions resolutions

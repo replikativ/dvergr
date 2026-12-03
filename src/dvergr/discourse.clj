@@ -2999,7 +2999,7 @@
           (do
             (track-settlement-close! fork :discard (:record-room opts))
             (tel/log! {:level :warn :id ::discard-teardown-incomplete
-                     :data {:fork (:id fork) :report (dissoc report :complete?)}}
+                       :data {:fork (:id fork) :report (dissoc report :complete?)}}
                       "A fork was discarded, but its teardown is not finished")))
         {:outcome :discarded :settlement report})
       (catch clojure.lang.ExceptionInfo e

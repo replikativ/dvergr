@@ -124,3 +124,14 @@
       (is (:complete? (d/settlement-report fork)))
       (is (= 1 (copies)))
       (finally (d/close-room! parent)))))
+
+(deftest an-automatic-run-merge-carries-the-committed-recovery-report
+  (let [parent (d/make-room {:id (keyword (str "settle-auto-merge-" (random-uuid))) :ctx (rctx/world)})
+        rw (world/open! parent (random-uuid) :automatic)]
+    (try
+      (let [result (with-redefs [system-forks/settled! (fn [& _] (throw (ex-info "wallet unavailable" {})))]
+                     (world/settle! rw :completed))]
+        (is (= [:merged :merge-recovery-required] ((juxt :status :reason) result)))
+        (is (= [:merged :failed] ((juxt :decision :hook) (:report result)))))
+      (is (= {} (d/resume-settlement-closes! (:id parent) 5000)))
+      (finally (d/close-room! parent)))))

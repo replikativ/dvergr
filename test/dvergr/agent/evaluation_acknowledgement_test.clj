@@ -36,6 +36,7 @@
             [dvergr.runtime.ctx :as rctx]
             [dvergr.runtime.host :as host]
             [dvergr.substrate.paths :as paths]
+            [dvergr.substrate.systems :as systems]
             [dvergr.system.db :as sdb]
             [jsonista.core :as json]
             [org.replikativ.spindel.core :as spindel]))
@@ -421,6 +422,62 @@
     (is (= {} (d/resume-settlement-closes! (:id parent) 5000)))
     (is (:complete? (d/settlement-report fork)))
     (is (= :parent-discarded (:run/settlement-reason (run/run room run-id))))))
+
+(deftest a-record-rooms-close-waits-for-a-discard-acknowledgment
+  (let [record-room (test-room "ack-discard-record")
+        world-parent (test-room "ack-discard-parent")
+        r (evaluate! record-room (team {:kind :echo})
+                     (definition :test/discard-record-room {:world {:isolation :ctx :settlement :review}})
+                     (evaluator (atom 0)) {:world-parent world-parent})
+        run-id (get-in r [:value :run/id])
+        fork (registry/lookup (get-in r [:value :run/result :run/world]))
+        original run/update-durable-settlement!
+        entered (promise)
+        unblock (promise)]
+    (with-redefs [run/update-durable-settlement!
+                  (fn [owner id status reason]
+                    (when (and (= id run-id) (= :review-rejected reason))
+                      (deliver entered true)
+                      (deref unblock 10000 nil))
+                    (original owner id status reason))]
+      (let [discarding (future (forks/discard! fork))]
+        (try
+          (is (true? (deref entered 5000 false)))
+          (is (nil? (registry/lookup (:id fork))) "the claimed fork already left the registry")
+          (let [close (d/close-room! record-room {:deadline-ms 300})]
+            (is (= :stuck (:status close)))
+            (is (contains? (get-in close [:open :settlement-closes]) (:id fork)))
+            (is (not (spindel/released? (:ctx record-room)))))
+          (finally (deliver unblock true)))
+        (is (:ok? (deref discarding 5000 {})))))))
+
+(deftest a-merge-resolution-reads-back-a-lost-write-and-does-not-replay
+  (let [{:keys [room conn cfg]} (datahike-room "ack-merge-resolution")
+        entity (dh/q '[:find ?e . :in $ ?slug :where [?e :room/slug ?slug]]
+                     @conn (room-store/room-id->slug (:id room)))
+        real-system systems/system
+        real-transact dh/transact
+        title #(-> (dh/datoms @conn :eavt entity :chat/title) first :v)
+        resolve! (#'forks/resolution-hook room [{:system ::title-store :entity entity
+                                                 :attr :chat/title :theirs "theirs" :resolved "ours"}])
+        writes (atom 0)]
+    (try
+      (dh/transact conn [[:db/add entity :chat/title "theirs"]])
+      (with-redefs [systems/system (fn [context sid]
+                                     (if (= sid ::title-store) {:conn conn} (real-system context sid)))
+                    dh/transact (fn [connection tx]
+                                  (let [result (real-transact connection tx)]
+                                    (if (= :db.fn/cas (ffirst tx))
+                                      (do (swap! writes inc) (throw (ex-info "lost write acknowledgment" {})))
+                                      result)))]
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"lost write acknowledgment" (resolve!)))
+        (is (= "ours" (title)))
+        (resolve!)
+        (dh/transact conn [[:db/add entity :chat/title "new parent edit"]])
+        (resolve!)
+        (is (= 1 @writes))
+        (is (= "new parent edit" (title))))
+      (finally (d/close-room! room) (dh/release conn) (dh/delete-database cfg)))))
 
 (defn- evaluate-with-effects! [room perform-effects!]
   (let [original @#'program/execute-program]
