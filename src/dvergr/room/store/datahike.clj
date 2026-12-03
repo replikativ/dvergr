@@ -1063,7 +1063,7 @@
       (-> [(cond-> (assoc (run->entity chat-id run)
                           :run/checkpoint (:run/checkpoint pred)
                           :run/conversation-ref (:run/conversation-ref pred))
-                 ;; the whole text root set moves with the record
+             ;; the whole text root set moves with the record
              (seq texts) (assoc :run/conversation-text-refs (vec texts)))
            [:db/add eid :run/resumed-by run-id]
            [:db/retract eid :run/checkpoint (:run/checkpoint pred)]
