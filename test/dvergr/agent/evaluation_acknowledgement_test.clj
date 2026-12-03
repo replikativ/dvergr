@@ -252,45 +252,49 @@
     (is (= :evaluation-policy (:run/settlement-reason (run/run room run-id))))
     (is (nil? (registry/lookup (:id fork))))))
 
-(defn- slow-start
-  "`run/start!` that signals `entered` and takes 300 ms: an admission in
-   flight. Records the started Run ids in `ids`."
-  [entered ids]
-  (let [real run/start!]
-    (fn [& args]
-      (deliver entered true)
-      (Thread/sleep 300)
-      (let [r (apply real args)] (swap! ids conj (:run/id r)) r))))
-
 (deftest the-join-waits-for-a-late-admissions-run-and-its-discard
-  ;; Cancel the evaluation while its admission is in flight; the admitted
-  ;; Run's cleanup then blocks. The evaluation has not joined before that Run
-  ;; ended and its world was settled.
   (let [room (test-room "ack-late-admission")
+        publish (promise)
+        cleanup-entered (promise)
         release (promise)
+        admitted (promise)
+        hire! program/hire-prepared-in!
         setup (evaluation/make-world-setup
                {:id :test/blocking-cleanup :version 1
                 :prepare (fn [{:keys [register-cleanup!]}]
-                           (register-cleanup! (fn [] (deref release 10000 nil) nil))
+                           (register-cleanup! (fn []
+                                                (deliver cleanup-entered true)
+                                                (deref release 15000 nil)
+                                                nil))
                            {})})
         env (definition :test/late-admission {:world {:isolation :ctx :settlement :discard
-                                                      :setup (evaluation/world-setup-ref setup)}})
-        entered (promise)
-        ids (atom [])]
-    (with-redefs [run/start! (slow-start entered ids)]
+                                                      :setup (evaluation/world-setup-ref setup)}})]
+    (with-redefs [program/hire-prepared-in!
+                  (fn [& args]
+                    (let [handle (apply hire! args)]
+                      (deliver admitted handle)
+                      (deref publish 15000 nil)
+                      handle))]
       (binding [spindel/*world* (:ctx room)]
-        (let [task (evaluation/evaluate room (team {:kind :echo :delay-ms 50}) :candidate env (evaluator (atom 0))
+        (let [task (evaluation/evaluate room (team {:kind :echo}) :candidate env (evaluator (atom 0))
                                         {:world-setup setup})]
-          (is (deref entered 10000 false))
-          (spindel/cancel-task! task)
-          (is (= ::not-joined (spindel/await-joined task 1000 ::not-joined))
-              "the Run's cleanup still blocks: the evaluation has not joined")
-          (deliver release true)
-          (is (true? (spindel/await-joined task 20000 ::not-joined)))
-          (let [id (first @ids)]
-            (is (some? id))
-            (is (not (run/live? id)) "joined after the Run ended")
-            (is (= :discarded (:run/settlement-status (run/run room id))))))))))
+          (try
+            (let [handle (deref admitted 10000 nil)]
+              (is (some? handle))
+              (is (true? (deref cleanup-entered 10000 false)))
+              (spindel/cancel-task! task)
+              (deliver publish true)
+              (is (= ::not-joined (spindel/await-joined task 1000 ::not-joined))
+                  "the Run's cleanup still blocks after its late admission was delivered")
+              (deliver release true)
+              (is (true? (spindel/await-joined task 20000 ::not-joined)))
+              (when handle
+                (let [id (program/run-id handle)]
+                  (is (not (run/live? id)) "joined after the Run ended")
+                  (is (= :discarded (:run/settlement-status (run/run room id)))))))
+            (finally
+              (deliver publish true)
+              (deliver release true))))))))
 
 (deftest an-abandoned-world-is-discarded-after-its-hiring-world-was-released
   ;; The evaluation runs in a body of world `w2`, its hiring world. The Run
