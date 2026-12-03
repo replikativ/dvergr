@@ -30,6 +30,19 @@
     :limits {:timeout-ms 2000 :cancel-timeout-ms 1000}
     :world {:isolation :ctx :settlement :discard}}))
 
+(deftest workflow-model-rewards-exclude-host-faults
+  (let [row (fn [model kind reward]
+              {:attempt {:attempt/receipt {:attempt/model model :attempt/status :failed
+                                           :attempt/reward reward
+                                           :attempt/metrics {:failure {:kind kind}}}}})
+        rows [(row "mixed" :model 0.0) (row "mixed" :infrastructure 1.0)
+              (row "offline" :infrastructure 0.0)]
+        models (with-redefs-fn {#'ops/wallet-data (constantly nil)}
+                 #(:by-model (@#'ops/workflow-result nil {} "fixture" rows)))
+        counts (juxt :attempts :verdicts :faults :completed :mean-reward)]
+    (is (= {"mixed" [2 1 1 0 0.0] "offline" [1 0 1 0 nil]}
+           (into {} (map (juxt :model counts)) models)))))
+
 (deftest model-breakdowns-never-present-folded-partial-usage-as-complete
   (let [leaf {:microdollars 10 :priced? true :tokens {:input 5 :output 1}}
         known (assoc leaf :by-model {"m" leaf})

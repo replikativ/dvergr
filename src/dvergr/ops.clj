@@ -808,9 +808,11 @@
           (mapv (fn [[model xs]]
                   (let [measured (spend/measurements (map :spend xs))
                         md (:microdollars measured)
-                        ok (count (filter #(= 1.0 (:reward %)) xs))
-                        rewards (keep :reward xs)]
+                        verdicts (filter :verdict? xs)
+                        ok (count (filter #(= 1.0 (:reward %)) verdicts))
+                        rewards (keep :reward verdicts)]
                     {:model model :attempts (count xs) :completed ok
+                     :verdicts (count verdicts) :faults (- (count xs) (count verdicts))
                      :mean-reward (when (seq rewards)
                                     (/ (Math/round (* 1000 (/ (reduce + rewards) (count rewards)))) 1000.0))
                      :microdollars md
