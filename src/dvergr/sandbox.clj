@@ -535,14 +535,19 @@
    refused at item time by a release queued ahead of it, leaving an unbound
    handle whose join never comes; here a release that came first refuses the
    item itself (`::released`), which the caller treats as the release."
-  [w on-join]
+  [w on-join own-watcher!]
   (spindel/host-call!
    w
    (fn []
      (let [never (binding [spindel/*world* w] (spindel/deferred))
            t (binding [spindel/*world* w] (spindel/task (spindel/await never)))]
-       (spindel/on-joined t on-join)
-       t))))
+       (try
+         (spindel/on-joined t on-join)
+         (finally (own-watcher! t)))))))
+
+(defn- stop-watching! [watcher]
+  (when watcher
+    (try (spindel/cancel-task! watcher) (catch Throwable _ nil))))
 
 (declare eval-code*)
 
@@ -678,6 +683,14 @@
         state (Object.)
         reason (volatile! nil)          ; :timeout | :cancelled | :interrupted, the first
         running? (volatile! true)
+        watcher (volatile! nil)
+        ;; Interrupting host-call! does not retract its queued item. Hand off
+        ;; the handle to the evaluation, or cancel it here if cleanup won.
+        own-watcher! (fn [task]
+                       (when-not (locking state
+                                   (when @running?
+                                     (vreset! watcher task)))
+                         (stop-watching! task)))
         stop! (fn [kind] (locking state
                            (when @running?
                              (when-not @reason (vreset! reason kind))
@@ -727,28 +740,33 @@
       (let [timer (when deadline
                     (spindel-host/schedule! (max 0 (inc (quot (- deadline (System/nanoTime)) 1000000)))
                                             #(expire! :timeout)))
-            watcher (when world
-                      (try (release-watcher! world (fn [] (expire! :released)))
-                           (catch clojure.lang.ExceptionInfo e
-                             (if (:spindel/released (ex-data e)) (do (expire! :released) nil) (throw e)))))
             prev (.get evaluation-stop)]
-        (.set evaluation-stop stop)
         (try
-          (let [result (captured-output
-                        stdout stderr
-                        (metered (fn []
-                                   (try (binding [spindel/*world* world]
-                                          (eval-value! sci-ctx code (:writer stdout) (:writer stderr)
-                                                       realize? output-limit))
-                                        (catch Throwable error
-                                          (when (interrupted-cause? error) (observe! error))
-                                          (if @reason {:success false} (evaluation-error error)))))))]
+          (.set evaluation-stop stop)
+          (when (and world (not @reason))
+            (try
+              (release-watcher! world (fn [] (expire! :released)) own-watcher!)
+              (catch InterruptedException e (observe! e))
+              (catch clojure.lang.ExceptionInfo e
+                (if (:spindel/released (ex-data e))
+                  (expire! :released)
+                  (throw e)))))
+          (let [entered? (nil? @reason)
+                result (when entered?
+                         (captured-output
+                          stdout stderr
+                          (metered (fn []
+                                     (try (binding [spindel/*world* world]
+                                            (eval-value! sci-ctx code (:writer stdout) (:writer stderr)
+                                                         realize? output-limit))
+                                          (catch Throwable error
+                                            (when (interrupted-cause? error) (observe! error))
+                                            (if @reason {:success false} (evaluation-error error))))))))]
             (case @reason
               nil result
               ;; the caller's task was cancelled: its interruption stays one
-              :interrupted (do (.interrupt thread)
-                               (throw (InterruptedException. "Evaluation interrupted")))
-              (stopped-result true)))
+              :interrupted (throw (InterruptedException. "Evaluation interrupted"))
+              (stopped-result entered?)))
           (finally
             (.set evaluation-stop prev)
             (locking state (vreset! running? false))
@@ -762,7 +780,7 @@
                   k (long @sent)]
               (when timer (spindel-host/unschedule! timer))
               ;; queued (no inline turns): its join finds the evaluation over
-              (when watcher (try (spindel/cancel-task! watcher) (catch Throwable _ nil)))
+              (stop-watching! @watcher)
               (when (or (= :interrupted @reason)
                         (if (pos? k)
                           (or (> n k) (and pending? (>= n k))
