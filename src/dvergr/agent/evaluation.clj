@@ -683,10 +683,10 @@
 
 (defn- abandon!
   "Claim the Run's world for abandonment unless the certification's commit
-   claimed it first (`:certifying`, `:certified`): true when this claim won."
+   claimed it first (`:certifying`, `:certified`). Return the previous owner record on success."
   [state]
   (let [[old _] (swap-vals! state #(if (#{:certifying :certified} (:phase %)) % (assoc % :phase :abandoned)))]
-    (not (#{:certifying :certified} (:phase old)))))
+    (when-not (#{:certifying :certified} (:phase old)) old)))
 
 (defn- settle-abandoned!
   "The custody's cancel hook, on the host, once the evaluation's body ended
@@ -697,9 +697,11 @@
    world), then discard the Run's world if it is still held, uncertified,
    behind the deferred gate. A world the commit claimed is left to it."
   [state handle discard!]
-  (when (and handle (abandon! state))
+  (when-let [held (and handle (abandon! state))]
+    ;; Claim first so a scorer that has not started cannot acquire the fork.
+    (when-let [exited (:scorer-exited held)] @exited)
     (let [id (program/run-id handle)
-          seen (:result @state)]
+          seen (:result held)]
       (when-not seen
         (run/cancel-room-run! (:run/room handle) id))
       (let [result (or seen (program/await-ended handle))]
@@ -737,54 +739,65 @@
                (tel/log! {:level :debug :id ::admission-not-delivered
                           :data {:error (ex-message t)}})))))))
 
-(defn- score!
-  "Host work of the evaluation's task, cancellable: observe and verify a Run
-   that ended and make the Attempt it would certify. Persists nothing.
-   Returns `{:attempt :evidence :receipt}`; on failure (also a cancel that
-   interrupted it) discards the uncertified world and throws."
+(defn- scored-attempt
+  "Observe and verify the ended Run while its deferred stores are held."
   [{:keys [room definition evaluator agent result durable fork run-id handle timeout?
-           setup-evidence captured world-sink started-at started-nanos metrics
-           settlement state cleanup!]}]
-  (try
-    (when-let [fault (execution-fault result durable (program/execution handle))]
-      ;; The Run's finish did not acknowledge a scoreable execution
-      ;; (doc/evaluation-model.md, "What is scored"): no Attempt, the
-      ;; uncertified world is discarded, the terminal Run stays for diagnosis.
-      (throw (ex-info (str "The Run's execution cannot be scored: " (name fault))
-                      {:type (if (= :overdue-completion fault) ::overdue-completion ::unscoreable-execution)
-                       :fault fault :run/id run-id
-                       :run/status (:run/status result) :run/reason (:run/reason durable)
-                       :run/execution (program/execution handle)})))
-    (when (and (:capture evaluator)
-               (not (and (map? @captured) (contains? @captured :ok))))
-      (throw (ex-info "Execution evidence capture failed"
-                      {:type ::capture-failed :run/id run-id}
-                      (:error @captured))))
-    (let [{:keys [evidence receipt artifacts]}
-          (certification-candidate
-           {:room room :definition definition
-            :evaluator evaluator :agent agent :run-id run-id
-            :world-room fork
-            :setup-evidence @setup-evidence
-            :execution-evidence (:ok @captured)
-            :effect-receipts @world-sink
-            :result result :durable durable
-            :started-at started-at :started-nanos started-nanos
-            :timeout? timeout? :extra-metrics metrics})]
-      {:attempt (attempt/make-attempt definition agent receipt evidence settlement)
-       :evidence evidence
-       :receipt receipt
-       :artifacts artifacts})
-    (catch Throwable error
-      (let [cleanup (cleanup! fork (if (#{:cancelled :abandoned} (:phase @state))
-                                     :evaluation-cancelled
-                                     :evaluation-certification-failed))]
-        (throw (ex-info "Evaluation certification failed"
-                        {:type ::certification-failed
-                         :run/id run-id
-                         :run/world (:run/world result)
-                         :cleanup cleanup}
-                        error))))))
+           setup-evidence captured world-sink started-at started-nanos metrics settlement]}]
+  (when-let [fault (execution-fault result durable (program/execution handle))]
+    ;; The Run's finish did not acknowledge a scoreable execution
+    ;; (doc/evaluation-model.md, "What is scored"): no Attempt, the
+    ;; uncertified world is discarded, the terminal Run stays for diagnosis.
+    (throw (ex-info (str "The Run's execution cannot be scored: " (name fault))
+                    {:type (if (= :overdue-completion fault) ::overdue-completion ::unscoreable-execution)
+                     :fault fault :run/id run-id
+                     :run/status (:run/status result) :run/reason (:run/reason durable)
+                     :run/execution (program/execution handle)})))
+  (when (and (:capture evaluator)
+             (not (and (map? @captured) (contains? @captured :ok))))
+    (throw (ex-info "Execution evidence capture failed"
+                    {:type ::capture-failed :run/id run-id}
+                    (:error @captured))))
+  (let [{:keys [evidence receipt artifacts]}
+        (certification-candidate
+         {:room room :definition definition
+          :evaluator evaluator :agent agent :run-id run-id
+          :world-room fork
+          :setup-evidence @setup-evidence
+          :execution-evidence (:ok @captured)
+          :effect-receipts @world-sink
+          :result result :durable durable
+          :started-at started-at :started-nanos started-nanos
+          :timeout? timeout? :extra-metrics metrics})]
+    {:attempt (attempt/make-attempt definition agent receipt evidence settlement)
+     :evidence evidence
+     :receipt receipt
+     :artifacts artifacts}))
+
+(defn- score!
+  "Hold the deferred fork's stores until the synchronous scorer exits.
+   Custody can abandon an evaluation before its scoring worker starts."
+  [{:keys [state fork cleanup! run-id result] :as ctx}]
+  (let [exited (promise)
+        held (swap! state #(if (= :running (:phase %))
+                             (assoc % :phase :scoring :scorer-exited exited)
+                             %))]
+    (when-not (identical? exited (:scorer-exited held))
+      (throw (ex-info "Evaluation abandoned before scoring" {:run/id run-id})))
+    (try
+      (try
+        (host-scope/on-cancel! #(swap! state (fn [s] (cond-> s (= :scoring (:phase s)) (assoc :phase :cancelled)))))
+        (scored-attempt ctx)
+        (finally (deliver exited true)))
+      (catch Throwable error
+        (let [cleanup (cleanup! fork (if (#{:cancelled :abandoned} (:phase @state))
+                                       :evaluation-cancelled
+                                       :evaluation-certification-failed))]
+          (throw (ex-info "Evaluation certification failed"
+                          {:type ::certification-failed
+                           :run/id run-id
+                           :run/world (:run/world result)
+                           :cleanup cleanup}
+                          error)))))))
 
 (defn- commit!
   "Host work of the evaluation's task, uninterrupted, started by the claim
@@ -1081,7 +1094,6 @@
                                    :run/world (:run/world result)
                                    :run/status (:run/status durable)
                                    :run/reason (:run/reason durable)})))
-                      (swap! state assoc :phase :scoring)
                       (let [ctx {:room room :definition definition :evaluator evaluator :agent agent
                                  :result result :durable durable :fork fork :run-id run-id
                                  :handle handle :timeout? timeout?
@@ -1089,11 +1101,7 @@
                                  :started-at started-at :started-nanos started-nanos :metrics metrics
                                  :settlement settlement :hold? hold? :state state
                                  :cleanup! discard!}
-                            scored (host/cancellable
-                                    ;; names the cleanup's reason; the claim below
-                                    ;; is decided by the engine, not by this hook
-                                    (host-scope/on-cancel! #(swap! state (fn [s] (cond-> s (= :scoring (:phase s)) (assoc :phase :cancelled)))))
-                                    (score! ctx))]
+                            scored (host/cancellable (score! ctx))]
                         ;; The claim is the first act of the commit's start:
                         ;; the engine arbitrates that start against the task's
                         ;; cancel (an operation either starts or never does). A
