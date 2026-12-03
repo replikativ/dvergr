@@ -55,7 +55,6 @@
                (select-keys (work/snapshot c) [:work/completed :work/failed :terminal?]))))
       (finally (d/close-room! room)))))
 
-
 (deftest a-borrowed-task-fails-the-item-without-cancelling-the-task
   (let [room (d/make-room {:id (keyword (str "work-join-" (random-uuid))) :ctx (rctx/world) :store (memory/make)})]
     (try

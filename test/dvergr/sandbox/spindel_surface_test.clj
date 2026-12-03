@@ -153,9 +153,6 @@
       (finally
         (d/close-room! room)))))
 
-;; review 6c (probes R-C, R-E): agent fns a combinator calls run in SCI
-;; bodies, under the slice budget (Z#80) and the interpreter resolver
-
 (deftest the-sci-work-wrapper-refuses-computations-before-demand
   (with-room [_ ev]
     (is (= [false 0 1]
@@ -165,6 +162,9 @@
                   (work/close! c)
                   @(work/completion c)
                   [@ran? (:work/completed (work/snapshot c)) (:work/failed (work/snapshot c))])")))))
+
+;; review 6c (probes R-C, R-E): agent fns a combinator calls run in SCI
+;; bodies, under the slice budget (Z#80) and the interpreter resolver
 
 (deftest agent-fns-run-under-the-slice-budget
   (binding [sandbox/*slice-budget-ms* 500]
