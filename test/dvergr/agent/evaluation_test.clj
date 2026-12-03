@@ -366,6 +366,9 @@
                  (spindel/cancel-task! evaluation)
                  (.countDown release)
                  (is (true? (spindel/await-joined evaluation 5000 false)) "the cancelled evaluation joined")
+                 (let [ack (evaluation/await-settlement evaluation 5000 ::timeout)]
+                   (is (= (if failed-discard :recovery-required :discarded) (:status ack)))
+                   (is (= (:run/world before) (:fork/id ack))))
                  ;; its owner discards the uncertified world once it joined
                  (is (wait-until #(let [after (observe room handle)]
                                     (and (= (if failed-discard :deferred :discarded)

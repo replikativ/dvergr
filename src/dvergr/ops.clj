@@ -1828,10 +1828,13 @@
     :schema [:map [:room Fork]]
     :impl (fn [daemon {:keys [room]}]
             (when-let [r (resolve-room daemon room)]
-              (let [{:keys [ok? error]} (forks/discard! r)]
+              (let [{:keys [ok? error settlement]} (forks/discard! r)]
                 (when-not ok?
-                  (op-error! (str "Discard of " (id->str (:id r)) " refused: " error)
-                             ::discard-refused 409 {:error error}))
+                  (if (= :discarded (:decision settlement))
+                    (op-error! (str "Discard of " (id->str (:id r)) " requires teardown recovery")
+                               ::discard-recovery-required 409 {:room (id->str (:id r)) :settlement settlement})
+                    (op-error! (str "Discard of " (id->str (:id r)) " refused: " error)
+                               ::discard-refused 409 {:error error})))
                 {:discarded (id->str (:id r))})))}
 
    :agent/create

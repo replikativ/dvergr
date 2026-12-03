@@ -78,37 +78,48 @@
               :settlement-claim :release)
        {:ok? true :status :review :run/id run-id :fork/id (:id fork)}))))
 
+(defn- discard-result [fork]
+  (let [report (d/settlement-report fork)]
+    (cond-> {:ok? (true? (:complete? report))
+             :fork/id (:id fork)
+             :settlement report}
+      (not (:complete? report)) (assoc :error "Fork discard teardown requires recovery"))))
+
 (defn discard-deferred!
   "Durability-first consumption of a deferred Run world's discard capability.
 
    The terminal projection is written by the claim callback while the fork's
    affine settlement lock is held, before substrate destruction. A projection
-   failure therefore leaves the world live. If physical discard fails after
-   preparation, compensate the still-live world back to `:deferred`."
+   failure therefore leaves the world live. The projection retains
+   `:discard-recovery-required` until the settlement hook acknowledges
+   teardown. A refusal before settlement compensates to `:deferred`."
   ([fork reason]
    (discard-deferred! fork reason (constantly true)))
   ([fork reason claim!]
    (let [parent (rreg/lookup (:parent-id fork))
          run-id (some-> fork :meta deref :run-id)
+         record (when (and parent run-id) (run-record-room fork parent))
          prepared? (atom false)
          durable-claim!
          (fn []
            (when (claim!)
-             (when (and parent run-id)
-               (agent-run/update-durable-settlement! (run-record-room fork parent) run-id :discarded
-                                                     reason))
+             (when record
+               (agent-run/update-durable-settlement! record run-id :discarded :discard-recovery-required))
              (reset! prepared? true)
              true))
          durable-abort!
          (fn []
-           (when (and @prepared? parent run-id)
-             (agent-run/update-durable-settlement!
-              (run-record-room fork parent) run-id :deferred :discard-failed)))]
+           (when (and @prepared? record)
+             (agent-run/update-durable-settlement! record run-id :deferred :discard-failed)))
+         durable-complete!
+         (fn []
+           (when record
+             (agent-run/update-durable-settlement! record run-id :discarded reason)))]
      (try
-       (d/discard-deferred fork durable-claim! durable-abort!)
-       {:ok? true}
+       (d/discard-deferred fork durable-claim! durable-abort! durable-complete!)
+       (discard-result fork)
        (catch Throwable error
-         {:ok? false :error (ex-message error)})))))
+         (assoc (discard-result fork) :ok? false :error (ex-message error)))))))
 
 (defn retry-deferred-discard-abort!
   "Restore a live world fenced by a failed durable discard compensation."
@@ -662,9 +673,15 @@
 
            (or (= :discarded outcome)
                (and (= :lost outcome) (not in-progress?) (= :discarded (:op settlement))))
-           (do (when (and parent run-id)
-                 (agent-run/update-durable-settlement! (run-record-room fork parent) run-id :discarded reason))
-               {:ok? true})
+           (if (d/settlement-report fork)
+             (let [r (discard-result fork)]
+               (when (and parent run-id)
+                 (agent-run/update-durable-settlement! (run-record-room fork parent) run-id :discarded
+                                                       reason))
+               (if (:ok? r) {:ok? true} r))
+             (do (when (and parent run-id)
+                   (agent-run/update-durable-settlement! (run-record-room fork parent) run-id :discarded reason))
+                 {:ok? true}))
 
            :else {:ok? false :error "fork has no completed discard acknowledgement"})))
      (catch Throwable t {:ok? false :error (.getMessage t)}))))

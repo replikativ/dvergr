@@ -8,8 +8,11 @@
   (:require [clojure.test :refer [deftest is testing]]
             [dvergr.agent.world :as world]
             [dvergr.discourse :as d]
+            [dvergr.room.registry :as registry]
+            [dvergr.rooms.forks :as forks]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.runtime.preparation :as preparation]
+            [dvergr.sandbox.interpreters :as interpreters]
             [org.replikativ.spindel.core :as spindel]
             [org.replikativ.spindel.yggdrasil :as ygg])
   (:import [java.util.concurrent CountDownLatch]))
@@ -74,3 +77,26 @@
         (.countDown gate)
         (d/discard (:work rw))
         (d/close-room! parent)))))
+
+(deftest a-native-cleanup-failure-remains-recoverable-after-engine-completion
+  (let [parent (d/make-room {:id (keyword (str "settle-native-" (random-uuid))) :ctx (rctx/world)})
+        fork (d/fork-room parent {:isolation :ctx :clone-participants? false})
+        original interpreters/finish-room-cleanup!]
+    (try
+      (let [result (with-redefs [interpreters/finish-room-cleanup!
+                                 (fn [room]
+                                   (if (identical? fork room)
+                                     (throw (ex-info "native cleanup unavailable" {}))
+                                     (original room)))]
+                     (forks/discard! fork))]
+        (is (false? (:ok? result)))
+        (is (= :discarded (get-in result [:settlement :decision])))
+        (is (= {:interpreter-cleanup "native cleanup unavailable"}
+               (get-in result [:settlement :runtime :open])))
+        (is (spindel/complete? (:ctx fork)))
+        (is (identical? fork (registry/lookup (:id fork))))
+        (is (not (d/room-closed? fork)))
+        (is (= {} (d/resume-settlement-closes! (:id parent) 5000)))
+        (is (:complete? (d/settlement-report fork)))
+        (is (nil? (registry/lookup (:id fork)))))
+      (finally (d/close-room! parent)))))

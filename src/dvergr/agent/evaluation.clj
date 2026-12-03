@@ -504,18 +504,8 @@
     (throw (ex-info "Deferred evaluation world is no longer available"
                     {:type ::missing-evaluation-world})))
   (case requested
-    :review
-    (forks/release-deferred! fork :evaluation-certified claim!)
-
-    :discard
-    (let [settled (forks/discard-deferred! fork :evaluation-policy claim!)]
-      (when-not (:ok? settled)
-        (throw (ex-info "Certified evaluation world could not be discarded"
-                        {:type ::settlement-failed
-                         :settlement requested
-                         :fork/id (:id fork)
-                         :error (:error settled)})))))
-  requested)
+    :review (forks/release-deferred! fork :evaluation-certified claim!)
+    :discard (forks/discard-deferred! fork :evaluation-policy claim!)))
 
 (defn- discard-uncertified! [fork reason]
   (when fork
@@ -668,19 +658,45 @@
       (and (= :failed status) model-failure? overdue-ms) :overdue-model-failure
       (and deadline? candidate-returned?) :late-publication)))
 
+(defonce ^:private settlement-outcomes
+  (java.util.Collections/synchronizedMap (java.util.WeakHashMap.)))
+
+(defn await-settlement
+  "HOST: wait for an evaluation task's join and return its world settlement
+   acknowledgement. A terminal decision can coexist with `:status
+   :recovery-required` and the report of what remains. `:not-needed` means
+   the evaluation left no world to settle. On join timeout returns
+   `timeout-value`."
+  ([task] (await-settlement task nil nil))
+  ([task timeout-ms timeout-value]
+   (let [outcome (.get ^java.util.Map settlement-outcomes task)]
+     (when-not outcome
+       (throw (ex-info "Expected an evaluation task" {:type ::not-evaluation-task})))
+     (if (true? (spindel/await-joined task timeout-ms false))
+       @outcome
+       timeout-value))))
+
+(defn- record-discard! [outcome fork result]
+  (reset! outcome
+          (assoc result :fork/id (:id fork)
+                 :status (if (:ok? result) :discarded :recovery-required)))
+  result)
+
 (defn- discard-once
   "A discard of the uncertified world, run once whatever asks first (the
    scorer's failure, the custody's abandonment): `(f fork reason)`, the
    cleanup's result after."
-  []
+  [outcome]
   (let [cleanup-result (atom ::pending)]
     (fn [fork reason]
-      (locking cleanup-result
-        (if (= ::pending @cleanup-result)
-          (let [cleanup (discard-uncertified! fork reason)]
-            (reset! cleanup-result cleanup)
-            cleanup)
-          @cleanup-result)))))
+      (when fork
+        (locking cleanup-result
+          (if (= ::pending @cleanup-result)
+            (let [cleanup (try (discard-uncertified! fork reason)
+                               (catch Throwable t {:ok? false :error (ex-message t)}))]
+              (reset! cleanup-result cleanup)
+              (record-discard! outcome fork cleanup))
+            @cleanup-result))))))
 
 (defn- abandon!
   "Claim the Run's world for abandonment unless the certification's commit
@@ -697,7 +713,7 @@
    host's witness (`program/await-ended`, whatever became of the hiring
    world), then discard the Run's world if it is still held, uncertified,
    behind the deferred gate. A world the commit claimed is left to it."
-  [state handle discard!]
+  [state handle discard! settlement-outcome]
   (when-let [held (and handle (abandon! state))]
     ;; Claim first so a scorer that has not started cannot acquire the fork.
     (when-let [exited (:scorer-exited held)] @exited)
@@ -706,12 +722,15 @@
       (when-not seen
         (run/cancel-room-run! (:run/room handle) id))
       (let [result (or seen (program/await-ended handle))]
-        (when-let [fork (some-> result (uncertified-world id))]
-          (try (discard! fork :evaluation-cancelled)
-               (catch Throwable t
-                 (tel/log! {:level :warn :id ::uncertified-world-not-discarded
-                            :data {:run/id id :error (ex-message t)}}
-                           "An abandoned evaluation's world could not be discarded"))))))))
+        (if-let [fork (uncertified-world result id)]
+          (discard! fork :evaluation-cancelled)
+          (when (= :not-needed (:status @settlement-outcome))
+            (when-let [status (:run/settlement-status result)]
+              (let [report (:run/settlement-report result)]
+                (reset! settlement-outcome
+                        {:status (if report :recovery-required status)
+                         :fork/id (:run/world result)
+                         :settlement report})))))))))
 
 (defn- custody-op
   "The await-op that holds an evaluation's Run, a child of its task that is
@@ -721,13 +740,16 @@
    happens when the evaluation's body ends however it ends (an unawaited
    child is cancelled at its parent's completion) or is cancelled. Its cancel
    hook, which the op's join and so the evaluation's join wait for, runs
-   `settle-abandoned!`: late-admission cancellation, the Run's end and the
-   uncertified world's discard all happen before the evaluation has joined."
-  [admit! admitted state discard!]
+   `settle-abandoned!`: late-admission cancellation, the Run's end and
+   the discard's acknowledgement precede the join (`await-settlement`)."
+  [admit! admitted state discard! settlement-outcome]
   (fn [resolve _reject]
     (let [admission (promise)]
       (spindel/on-cancel! (fn []
-                            (try (settle-abandoned! state @admission discard!)
+                            (try (settle-abandoned! state @admission discard! settlement-outcome)
+                                 (catch Throwable t
+                                   (reset! settlement-outcome
+                                           {:status :recovery-required :error (ex-message t)}))
                                  (finally (resolve nil)))))
       (let [outcome (try (admit!) (catch Throwable t {::admission-error t}))
             handle (when-not (::admission-error outcome) outcome)]
@@ -744,6 +766,12 @@
   "Observe and verify the ended Run while its deferred stores are held."
   [{:keys [room definition evaluator agent result durable fork run-id handle timeout?
            setup-evidence captured world-sink started-at started-nanos metrics settlement]}]
+  (when-let [report (:run/settlement-report result)]
+    (throw (ex-info "Run world teardown requires recovery"
+                    {:type ::settlement-recovery-required :run/id run-id
+                     :run/world (:run/world result)
+                     :run/settlement-status (:run/settlement-status result)
+                     :run/settlement-report report})))
   (when-let [fault (execution-fault result durable (program/execution handle))]
     ;; The Run's finish did not acknowledge a scoreable execution
     ;; (doc/evaluation-model.md, "What is scored"): no Attempt, the
@@ -812,9 +840,10 @@
    before its trusted certification is durable. A cancel that arrives now
    waits for this to finish: the claim was the certification's commit
    point. Returns the evaluation's value."
-  [{:keys [room definition result fork run-id handle settlement hold? state cleanup!]}
+  [{:keys [room definition result fork run-id handle settlement hold? state cleanup! settlement-outcome]}
    {:keys [attempt evidence receipt artifacts]}]
   (let [persisted (atom nil)
+        settlement-result (volatile! nil)
         ;; the Attempt and the artifacts it names (its effect log) in one
         ;; write: the store references them from the Attempt (GC-tracked)
         persist! (fn [] (when-not @persisted (reset! persisted (attempt/persist! room attempt artifacts))) true)
@@ -826,11 +855,23 @@
               ;; gate until it has decided (dvergr.agent.search); the
               ;; certification is durable either way
               (and deferred? hold?) (do (persist!) :deferred)
-              deferred? (settle-certified! fork settlement persist!)
+              deferred?
+              (let [r (settle-certified! fork settlement persist!)]
+                (vreset! settlement-result r)
+                (case settlement
+                  :review :review
+                  :discard (do
+                             (record-discard! settlement-outcome fork r)
+                             (when-not (:ok? r)
+                               (throw (ex-info "Certified evaluation world discard requires recovery"
+                                               {:type ::settlement-failed :fork/id (:id fork)})))
+                             :discarded)))
               ;; the world was settled when the Run ended
               :else (do (persist!) (:run/settlement-status result)))
-            result (assoc result :run/settlement-status
-                          (case final-settlement :discard :discarded final-settlement))]
+            report (:settlement @settlement-result)
+            result (cond-> (assoc result :run/settlement-status final-settlement)
+                     report (assoc :run/settlement-report report))]
+        (reset! settlement-outcome {:status final-settlement :fork/id (:run/world result) :settlement report})
         (when-not @persisted
           (throw (ex-info "The settlement did not take the certification"
                           {:type ::settlement-failed :run/id run-id :fork/id (:id fork)})))
@@ -844,13 +885,20 @@
          :run/handle handle})
       (catch Throwable error
         (if @persisted
-          (throw (ex-info "Evaluation was certified but world settlement requires recovery"
-                          {:type ::settlement-recovery-required
-                           :run/id run-id
-                           :run/world (:run/world result)
-                           :attempt @persisted
-                           :run/settlement-status (:run/settlement-status result)}
-                          error))
+          (let [report (:settlement @settlement-result)
+                decision (if (= :discarded (:decision report)) :discarded (:run/settlement-status result))]
+            (reset! settlement-outcome {:status :recovery-required
+                                        :fork/id (:run/world result)
+                                        :settlement report
+                                        :error (or (:error @settlement-result) (ex-message error))})
+            (throw (ex-info "Evaluation was certified but world settlement requires recovery"
+                            {:type ::settlement-recovery-required
+                             :run/id run-id
+                             :run/world (:run/world result)
+                             :attempt @persisted
+                             :run/settlement-status decision
+                             :run/settlement-report report}
+                            error)))
           (throw (ex-info "Evaluation certification failed"
                           {:type ::certification-failed
                            :run/id run-id
@@ -969,7 +1017,8 @@
      (let [;; the evaluation's process-local claim record: who holds the Run's
            ;; world (admission, the Run, the scorer, the commit, the custody)
            state (atom {:phase :admitting})
-           discard! (discard-once)
+           settlement-outcome (atom {:status :not-needed})
+           discard! (discard-once settlement-outcome)
            ;; the world-parent's runtime owns it on the host (F9)
            owner-room (or world-parent room)
            task
@@ -1068,7 +1117,7 @@
                                               {:type ::admission-timeout :timeout-ms timeout-ms
                                                :phase :admission})))
                           admitted (spindel/deferred (spindel/current-world))
-                          _custody (spindel/task (spindel/await-op (custody-op admit! admitted state discard!)))
+                          _custody (spindel/task (spindel/await-op (custody-op admit! admitted state discard! settlement-outcome)))
                           handle (spindel/await-any [(spindel/task (spindel/await admitted))
                                                      (spindel/task (spindel/sleep left) ::admission-timeout)])
                           _ (when (= ::admission-timeout handle)
@@ -1105,7 +1154,7 @@
                                  :setup-evidence setup-evidence :captured captured :world-sink world-sink
                                  :started-at started-at :started-nanos started-nanos :metrics metrics
                                  :settlement settlement :hold? hold? :state state
-                                 :cleanup! discard!}
+                                 :cleanup! discard! :settlement-outcome settlement-outcome}
                             scored (host/cancellable (score! ctx))]
                         ;; The claim is the first act of the commit's start:
                         ;; the engine arbitrates that start against the task's
@@ -1122,4 +1171,5 @@
                              (throw (ex-info "Evaluation abandoned before its certification"
                                              {:type ::certification-failed :run/id run-id}))))
                          (commit! ctx scored)))))))]
+       (.put ^java.util.Map settlement-outcomes task settlement-outcome)
        task))))

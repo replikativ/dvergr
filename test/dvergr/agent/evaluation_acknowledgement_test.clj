@@ -192,6 +192,26 @@
     (is (= 1.0 (get-in r [:value :attempt-receipt :attempt/reward])))
     (is (= 1 @observed))))
 
+(deftest certification-reports-discard-recovery-until-its-hook-is-acknowledged
+  (let [room (test-room "ack-certified-discard")
+        r (with-redefs [d/fork-settled! (fn [_ _] (throw (ex-info "unregister unavailable" {})))]
+            (evaluate! room (team {:kind :echo}) (definition :test/discard-recovery {})
+                       (evaluator (atom 0)) {}))
+        error (ex-data (:error r))
+        run-id (:run/id error)
+        fork (registry/lookup (:run/world error))]
+    (is (= ::evaluation/settlement-recovery-required (:type error)))
+    (is (some? (:attempt error)) "the certification itself committed")
+    (is (= :discarded (:run/settlement-status error)))
+    (is (false? (get-in error [:run/settlement-report :complete?])))
+    (is (= :failed (get-in error [:run/settlement-report :hook])))
+    (is (some? fork))
+    (is (= :discard-recovery-required (:run/settlement-reason (run/run room run-id))))
+    (is (= {} (d/resume-settlement-closes! (:id room) 5000)))
+    (is (:complete? (d/settlement-report fork)))
+    (is (= :evaluation-policy (:run/settlement-reason (run/run room run-id))))
+    (is (nil? (registry/lookup (:id fork))))))
+
 (defn- slow-start
   "`run/start!` that signals `entered` and takes 300 ms: an admission in
    flight. Records the started Run ids in `ids`."
