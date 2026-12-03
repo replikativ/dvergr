@@ -533,7 +533,7 @@
    `:expect-state` (a `state-token`), only if the fork is still in that state:
    checked before the merge (a stale review never stops the fork) and again
    on the stopped fork. Returns {:ok? true :parent-slug ...} or {:ok?
-   false :error ...}."
+   false :error ...}. A busy Run also returns :type ::d/run-world-busy."
   [fork & {:keys [expect-state]}]
   (try
     (require-settleable! fork :merge)
@@ -545,7 +545,9 @@
           (agent-run/update-durable-settlement! (run-record-room fork parent) run-id :merged :review-approved))
         {:ok? true :parent-slug (:slug parent) :parent-id (:id parent)})
       {:ok? false :error "fork has no live parent in the registry"})
-    (catch Throwable t {:ok? false :error (.getMessage t)})))
+    (catch Throwable t
+      (cond-> {:ok? false :error (.getMessage t)}
+        (= ::d/run-world-busy (:type (ex-data t))) (assoc :type ::d/run-world-busy)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Agent conflict reconciler — when two branches changed the SAME field

@@ -26,7 +26,7 @@
    (default `parent`) is the Room that keeps the Run."
   ([parent run-id policy] (open! parent run-id policy parent))
   ([parent run-id policy record-room] (open! parent run-id policy record-room nil))
-  ([parent run-id policy record-room {:keys [bases retain-construction!]}]
+  ([parent run-id policy record-room {:keys [bases retain-construction! world-finish]}]
    (when-not (contains? settlement-policies policy)
      (throw (ex-info "Unknown Run settlement policy"
                      {:type ::invalid-settlement-policy
@@ -44,6 +44,7 @@
          ;; 6d slice 1, Q-6c-1): the Run gets an interpreter of its own
          work (fork! parent (cond-> {:isolation :ctx :clone-participants? false
                                      :plan :empty :birth {:dvergr/run-id run-id}}
+                              world-finish (assoc :dvergr/run-world-finish world-finish)
                               (seq bases) (assoc :fork-opts {:bases bases})))]
      ;; the world knows its Run: a resource authority spends from its wallet
      (resource/register-ledger-room! record-room)

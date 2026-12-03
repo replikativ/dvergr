@@ -1631,22 +1631,23 @@
         ;; the world that hired the Run: its handle's result is a source there
         owner-world (spindel/current-world)
         construction-cleanup (atom nil)
+        world-finish (promise)
         run-world (try
                     (world/open! world-parent id settlement control-room
-                                 (not-empty (into {} (remove (comp nil? val))
-                                                  (cond-> {:bases (or (:bases host-options)
-                                                                      (some-> (:checkpoints host-options)
-                                                                              (update-vals #(hash-map :checkpoint %))))}
-                                                    parent-run
-                                                    (assoc :retain-construction!
-                                                           (fn [cleanup!]
-                                                             (reset! construction-cleanup cleanup!)
-                                                             (run/child-preparation-entered!)
-                                                             (run/retain-child-preparation! cleanup!)))))))
+                                 (cond-> {:world-finish world-finish
+                                          :bases (or (:bases host-options)
+                                                     (some-> (:checkpoints host-options)
+                                                             (update-vals #(hash-map :checkpoint %))))}
+                                   parent-run
+                                   (assoc :retain-construction!
+                                          (fn [cleanup!]
+                                            (reset! construction-cleanup cleanup!)
+                                            (run/child-preparation-entered!)
+                                            (run/retain-child-preparation! cleanup!)))))
                     (catch Throwable error
+                      (deliver world-finish true)
                       (throw (failed-world-construction error @construction-cleanup))))
         work-room (:work run-world)
-        world-finish (promise)
         rc (run-context control-room id host-options)
         dispose-world! #((if (= :deferred settlement) d/discard-deferred d/discard) work-room)
         ;; The handle's completion lives in the hiring world and is made
@@ -1655,6 +1656,7 @@
         ;; that no path ends keeps that close waiting for it).
         completion (try (spindel/deferred (or owner-world (:ctx world-parent)))
                         (catch Throwable t
+                          (deliver world-finish true)
                           (when-not parent-run
                             (try (dispose-world!)
                                  (catch Throwable cleanup-error (.addSuppressed t cleanup-error))))

@@ -1,11 +1,12 @@
 (ns dvergr.agent.run-world-discard-test
-  (:require [clojure.test :refer [deftest is]]
+  (:require [clojure.test :refer [deftest is testing]]
             [datahike.api :as db]
             [dvergr.agent.checkpoint-admission-test :as fixture]
             [dvergr.agent.program :as program]
             [dvergr.agent.roster :as roster]
             [dvergr.agent.run :as run]
             [dvergr.discourse :as d]
+            [dvergr.rooms.forks :as forks]
             [dvergr.room.registry :as registry]
             [dvergr.substrate.systems :as systems]
             [geschichte.repo :as repo]
@@ -99,3 +100,45 @@
          (finally
            (run/unwatch-runs! watch-key)
            (d/discard-outcome parent)))))))
+
+(deftest external-merge-refuses-while-the-run-still-uses-its-world
+  (#'fixture/with-room-workspace
+   (fn [room conn]
+     (#'fixture/commit! conn "base")
+     (let [team (roster/make-agent (roster/make-roster) {:id :candidate :program {:kind :echo}})
+           entered (promise)
+           release (promise)
+           finished (promise)
+           contents #(String. ^bytes (repo/read conn "state.md") "UTF-8")
+           handle (program/hire-prepared-in!
+                   room room team :candidate {:task :work :settlement :review}
+                   (fn [{work-room :room register! :register-cleanup!}]
+                     (let [workspace (:conn (systems/system (:ctx work-room) "workspace"))]
+                       (#'fixture/commit! workspace "candidate")
+                       (register! (fn []
+                                    (deliver entered work-room)
+                                    @release
+                                    (#'fixture/commit! workspace "final")
+                                    (deliver finished true))))))
+           fork (deref entered 5000 nil)]
+       (try
+         (when (is (some? fork) "the Run entered its host cleanup")
+           (is (= {:ok? false :type ::d/run-world-busy}
+                  (select-keys (forks/merge! fork) [:ok? :type])))
+           (doseq [force? [false true]]
+             (testing (if force? "forced merge" "ordinary merge")
+               (is (= ::d/run-world-busy
+                      (refusal #(d/merge-room room fork {:force? force? :deadline-ms 150}))))
+               (is (= :open (d/fork-status fork)))
+               (is (= :open (run/admission fork)))
+               (is (false? (spindel/released? (:ctx fork))))
+               (is (= "base" (contents)))
+               (is (false? (realized? finished)))))
+           (deliver release true)
+           (is (true? (deref finished 5000 false)) "the cleanup committed to the live overlay")
+           (is (= :completed (:run/status (deref handle 5000 nil))))
+           (is (= "base" (contents)) "the review policy keeps the overlay isolated")
+           (is (= room (d/merge-room room fork)))
+           (is (= :merged (d/fork-status fork)))
+           (is (= "final" (contents))))
+         (finally (deliver release true)))))))

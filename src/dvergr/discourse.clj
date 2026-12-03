@@ -2426,6 +2426,12 @@
 (defn- journal-room-fork! [descriptor]
   ;; :claimed is after the layer checks authority and before its first
   ;; descendant discard. Throwing here returns the claim for a later retry.
+  (when (and (= :claimed (:event descriptor)) (= :merge (:operation descriptor)))
+    (let [owner (rreg/lookup (get-in descriptor [:meta :room-id]))
+          finish (::run-world-finish owner)]
+      (when (and finish (= (:fork/id descriptor) (:id (fork-handle owner))) (not (realized? finish)))
+        (throw (ex-info "Run still owns the fork workspace; retry after cleanup"
+                        {:type ::run-world-busy :fork/id (:id owner) :landed? false})))))
   (when (and (= :claimed (:event descriptor)) (= :discard (:operation descriptor)))
     (when-let [owner (rreg/lookup (get-in descriptor [:meta :room-id]))]
       (when (= (:fork/id descriptor) (:id (fork-handle owner)))
@@ -2465,7 +2471,7 @@
       SCI ones: step 6);
    8. registered with its topology edge, then `:dvergr/fork-created`.
    A failure before publication discards the fork."
-  [room {:keys [clone-participants? fork-opts plan birth] :or {clone-participants? true}}
+  [room {:keys [clone-participants? fork-opts plan birth dvergr/run-world-finish] :or {clone-participants? true}}
    lease {:keys [token forked child owner published?]}]
   (let [short-uuid (subs (str (random-uuid)) 0 8)
         new-slug (str (:slug room) "/fork-" short-uuid)
@@ -2540,7 +2546,10 @@
                            fork
                            (random-uuid)
                            nil
-                           (atom runtime-owner) (atom nil))]
+                           (atom runtime-owner) (atom nil))
+          ;; Process-local and unique to this child. Publish the handoff with
+          ;; the Room, including the interval before its Run is admitted.
+          new-room (cond-> new-room run-world-finish (assoc ::run-world-finish run-world-finish))]
       (vreset! child new-room)
       ;; B2: a granted fork's wallet is funded before anything runs in it;
       ;; a refused grant discards the fresh fork (below)
@@ -2846,7 +2855,7 @@
   (if-let [[s in-progress?] (held-by fork e)]
     (already-settled-ex fork s in-progress?)
     (case (layer-type e)
-      ::already-settled e
+      (::already-settled ::run-world-busy) e
       (::ygg/not-owner ::ygg/partitioned)
       (ex-info (str "Fork " (:id fork) " was adopted: its owner settles it")
                {:type ::adopted :fork/id (:id fork) :reason (layer-type e)} e)
@@ -3096,7 +3105,7 @@
       parent
       (catch clojure.lang.ExceptionInfo e
         (let [ex (merge-failure fork e)]
-          (when-not (= ::already-settled (:type (ex-data ex)))
+          (when-not (#{::already-settled ::run-world-busy} (:type (ex-data ex)))
             (tel/log! {:level :error :id :dvergr/merge-failed
                        :data {:fork (:id fork) :parent (:id parent) :error (ex-message ex)}}
                       "merge-room: the fork's settlement failed")
@@ -3125,6 +3134,9 @@
    conflicts (the reconciler). `:workspace-lock` is held through the whole
    settlement (the parent workspace's). A conflict refuses
    (`::merge-refused`, with `:conflicts`).
+
+   A Run still using its fork refuses an external merge with `::run-world-busy`
+   before sealing or publishing, including for a forced merge. Retry after cleanup.
 
    Two settlements of one fork: the one that claims it settles it; the other
    is refused (`::already-settled`, `:in-progress?`)."
