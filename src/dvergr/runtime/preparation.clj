@@ -2,13 +2,19 @@
   "Process-local, physically joined participant and HOST operation leases.
    These are runtime resources, never copied into a child Room's metadata."
   (:require [dvergr.room.registry :as registry]
-            [org.replikativ.spindel.core :as spindel]))
+            [org.replikativ.spindel.core :as spindel]
+            [org.replikativ.spindel.yggdrasil :as ygg]))
 
 (def leases-key ::leases)
 (def ^:private max-room-preparations 64)
 
 (defn- admitted? [room]
-  (registry/admitted-incarnation? room))
+  (and (registry/admitted-incarnation? room)
+       (not-any? (fn [ancestor]
+                   (when-let [fork (:fork-handle ancestor)]
+                     (let [{:keys [operation status]} (ygg/status fork)]
+                       (and (= :discard operation) (#{:settling :discarded :incomplete} status)))))
+                 (take-while some? (iterate #(some-> % :parent-id registry/lookup) room)))))
 
 (defn- prune! [room]
   (swap! (:meta room) update leases-key

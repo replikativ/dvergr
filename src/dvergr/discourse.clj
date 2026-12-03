@@ -1323,7 +1323,8 @@
              (rreg/list-rooms))))
 
 (declare ctx-forks-of fork-handle fork-status unsettled-fork? fork-settled! resume-settlement-closes!
-         resume-settlement-close! pending-closes settlement-report track-settlement-close!)
+         resume-settlement-close! pending-closes settlement-report track-settlement-close!
+         close-fork-world!)
 
 (defn- cancel-room!
   "Request cancellation before joining the Room's host and runtime work."
@@ -2074,6 +2075,13 @@
    (try
      (when record-room (track-settlement-close! fork :discard record-room))
      (when mark-pending! (mark-pending!))
+     ;; The layer's internal cascade and already released worlds skip our
+     ;; close callback. The Room still owes its native cleanup.
+     (when (and published?
+                (not (room-closed? fork))
+                (not (::settlement-runtime-closed? @(:meta fork)))
+                (nil? (:open (get @pending-closes (:incarnation fork)))))
+       (close-fork-world! fork :discard default-close-deadline-ms))
      (assert-settlement-close-joined! fork)
      (settlement-hooks! :discard fork payload)
      (when (and published?
@@ -2214,6 +2222,14 @@
           #(cond-> (or % {:fork fork :operation operation :lock (Object.)})
              record-room (assoc :record-room record-room)))))
 
+(defn- pending-descendant-closes [fork]
+  (into #{}
+        (keep (fn [[_ {child :fork}]]
+                (when (and (not (identical? child fork))
+                           (some #(identical? % (:ctx fork)) (rest (fork-world-ancestry child))))
+                  (:id child))))
+        @pending-closes))
+
 (defn- close-fork-world!
   "Close a `:ctx` fork room's runtime as its settlement's close: fence it
    unless a stop already did, cancel what it runs, join its host operations
@@ -2236,7 +2252,9 @@
                   leases (preparation/join-room! fork (remaining))
                   runs-joined? (join-room-runs! fork admitted remaining)
                   owner-joined? (join-run-world-finish! fork remaining)]
-              (or (when (or (seq leases) (not runs-joined?) (not owner-joined?))
+              (or (when-let [children (seq (pending-descendant-closes fork))]
+                    {:descendant-settlements (set children)})
+                  (when (or (seq leases) (not runs-joined?) (not owner-joined?))
                     (cond-> (open-obligations fork admitted false)
                       (not owner-joined?) (assoc :owning-run (:run-id @(:meta fork)))))
                   (join-room! fork admitted deadline)
@@ -2325,6 +2343,10 @@
                     (and close-report (nil? pending) (not (spindel/complete? (:ctx fork))))
                     {:open close-report}
                     (not (spindel/complete? (:ctx fork))) {:open {:world :running}}
+                    (and (#{:merged :discarded} status)
+                         (not (room-closed? fork))
+                         (not (::settlement-runtime-closed? @(:meta fork))))
+                    {:open {:interpreter-cleanup :pending}}
                     :else :closed)]
       {:decision status
        :runtime runtime
@@ -2502,6 +2524,16 @@
           (doseq [room (rreg/list-rooms)
                   :when (some #(identical? % (:ctx owner)) (fork-world-ancestry room))]
             (preparation/drain-fork-constructions! room)
+            ;; The layer's own close cannot join Dvergr HOST leases. During
+            ;; this claim new leases refuse under the same Room monitor that
+            ;; join-room! uses to inspect the admitted ones.
+            (when-not (identical? room owner)
+              (preparation/assert-not-host-owner! room)
+              (when-let [leases (seq (preparation/join-room! room (remaining)))]
+                (throw (ex-info "Discard timed out waiting for descendant HOST access"
+                                {:type ::descendant-host-access
+                                 :room-id (:id room)
+                                 :host-operations (mapv :id leases)}))))
             ;; The layer's default descendant close cannot see Dvergr's
             ;; host finish. Check every owner before any cascading close
             ;; and leave the claim retryable if a Run still needs its stores.
@@ -2629,6 +2661,7 @@
         (clone-participants! room new-room true))
       (preparation/with-host-current!
         lease #(with-room-lock new-room
+                 (interpreters/claim-room-cleanup! child-world)
                  (rreg/register-fork! new-room (:id room) (:id fork))
                  (vreset! published? true)))
       (post-event! new-room
@@ -2984,15 +3017,7 @@
       (binding [*discard-claim* (when claim! {:fork-id (:id f) :claim! claim!})]
         (ygg/discard! f {:close #(close-fork-world! fork :discard default-close-deadline-ms)
                          :deadline-ms default-close-deadline-ms
-                         :on-discard (fn [payload]
-                                     ;; The layer skips its close callback for a released world.
-                                     ;; A former Room close can still owe interpreter cleanup.
-                                       (when (and (spindel/complete? (:ctx fork))
-                                                  (not (room-closed? fork))
-                                                  (not (::settlement-runtime-closed? @(:meta fork)))
-                                                  (nil? (:open (get @pending-closes (:incarnation fork)))))
-                                         (close-fork-world! fork :discard default-close-deadline-ms))
-                                       (fork-discarded! fork true payload opts))}))
+                         :on-discard #(fork-discarded! fork true % opts)}))
       (let [report (settlement-report fork)]
         (if (:complete? report)
           (swap! pending-closes dissoc (:incarnation fork))

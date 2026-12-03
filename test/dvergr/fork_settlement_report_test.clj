@@ -7,11 +7,13 @@
    as a finished settlement."
   (:require [clojure.test :refer [deftest is testing]]
             [dvergr.agent.world :as world]
+            [dvergr.catalog.workspace :as workspace]
             [dvergr.discourse :as d]
             [dvergr.room.registry :as registry]
             [dvergr.rooms.forks :as forks]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.runtime.preparation :as preparation]
+            [dvergr.sandbox :as sandbox]
             [dvergr.sandbox.interpreters :as interpreters]
             [dvergr.system.forks :as system-forks]
             [org.replikativ.spindel.core :as spindel]
@@ -135,3 +137,87 @@
         (is (= [:merged :failed] ((juxt :decision :hook) (:report result)))))
       (is (= {} (d/resume-settlement-closes! (:id parent) 5000)))
       (finally (d/close-room! parent)))))
+
+(deftest cascading-discard-acknowledges-the-childs-native-cleanup
+  (let [parent (d/make-room {:id (keyword (str "settle-cascade-native-" (random-uuid))) :ctx (rctx/world)})
+        outer (d/fork-room parent {:isolation :ctx :clone-participants? false})
+        child (d/fork-room outer {:isolation :ctx :clone-participants? false})
+        child-world (:ctx child)
+        interpreter (interpreters/register! (sandbox/create-interpreter) child-world)
+        entered (promise)
+        release (promise)
+        attempts (atom 0)
+        original interpreters/release-world-entries!]
+    (try
+      (with-redefs [interpreters/release-world-entries!
+                    (fn [w]
+                      (when (and (identical? child-world w) (= 1 (swap! attempts inc)))
+                        (deliver entered true)
+                        (deref release 5000 false)
+                        (throw (ex-info "cascaded native cleanup unavailable" {})))
+                      (original w))]
+        (let [discarded (future (d/discard-outcome outer))]
+          (try
+            (is (true? (deref entered 5000 false)))
+            (is (spindel/complete? child-world) "engine completion alone cannot acknowledge native cleanup")
+            (let [report (d/settlement-report child)]
+              (is (= {:open {:interpreter-cleanup :pending}} (:runtime report)) (pr-str report))
+              (is (false? (:complete? report)) (pr-str report)))
+            (is (identical? child (registry/lookup (:id child))))
+            (is (identical? interpreter (interpreters/own (interpreters/key-of interpreter) child-world)))
+            (finally (deliver release true)))
+          (let [{:keys [outcome settlement]} (deref discarded 5000 ::timeout)]
+            (is (= :discarded outcome))
+            (is (false? (:complete? settlement)))
+            (is (= #{(:id child)} (get-in settlement [:runtime :open :descendant-settlements])))
+            (is (not (spindel/complete? (:ctx outer)))
+                "the outer world's stores stay available for the pending child"))
+          (let [report (d/settlement-report child)]
+            (is (= {:open {:interpreter-cleanup "cascaded native cleanup unavailable"}} (:runtime report))
+                (pr-str report))
+            (is (= :failed (:hook report)))
+            (is (false? (:complete? report))))
+          (is (= {} (d/resume-settlement-closes! (:id outer) 5000)))
+          (is (= 2 @attempts) "the explicit retry owns the second native cleanup")
+          (is (:complete? (d/settlement-report child)))
+          (is (nil? (registry/lookup (:id child))))
+          (is (nil? (interpreters/own (interpreters/key-of interpreter) child-world)))
+          (is (= {} (d/resume-settlement-closes! (:id parent) 5000)))
+          (is (:complete? (d/settlement-report outer)))))
+      (finally
+        (deliver release true)
+        (d/close-room! child)
+        (d/close-room! parent)))))
+
+(deftest outer-discard-keeps-its-workspace-during-descendant-host-access
+  (let [parent (d/make-room {:id (keyword (str "settle-cascade-workspace-" (random-uuid))) :ctx (rctx/world)})
+        _ (workspace/ensure-workspace! parent)
+        outer (d/fork-room parent {:isolation :ctx :clone-participants? false})
+        _ (workspace/seed! outer {"/owned.txt" "outer overlay"})
+        child (d/fork-room outer {:isolation :ctx :clone-participants? false})
+        entered (promise)
+        release (promise)
+        operation (future
+                    (preparation/with-host-operation!
+                      child (fn [_]
+                              (deliver entered true)
+                              (deref release 5000 false)
+                              (workspace/read-tree outer "/"))))]
+    (try
+      (is (true? (deref entered 5000 false)))
+      (let [result (with-redefs [d/default-close-deadline-ms 50]
+                     (try (d/discard-outcome outer)
+                          (catch clojure.lang.ExceptionInfo e (ex-data e))))]
+        (is (= ::d/descendant-host-access (:type result)) (pr-str result))
+        (is (= (:id child) (:room-id result)))
+        (is (= :open (d/fork-status outer)))
+        (is (= :open (d/fork-status child)))
+        (is (not (spindel/complete? (:ctx outer)))))
+      (deliver release true)
+      (is (= {"/owned.txt" "outer overlay"} (deref operation 5000 ::timeout)))
+      (is (true? (get-in (d/discard-outcome outer) [:settlement :complete?])))
+      (is (:complete? (d/settlement-report child)))
+      (finally
+        (deliver release true)
+        (d/discard outer)
+        (d/close-room! parent)))))
