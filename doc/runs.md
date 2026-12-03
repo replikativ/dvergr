@@ -145,8 +145,39 @@ used (port step 7). The earlier savepoint-based design is history
   GC-tracked artifact, `:run/conversation-ref`) and one base per store. Its id is the content
   hash of the record. `:checkpoint/run` names the Run that produced it and never changes.
   Only LLM Runs whose control store is Datahike write one. A gap is skipped while the Run's
-  family holds a child admission, or when a store has no exact base; a failed write is
-  logged and costs resumability, never progress.
+  family holds a child admission, when a store has no exact base, when the conversation is
+  over the capture's bounds (`:too-large`) or when the host byte pool has no room for it
+  (`:memory-budget`); the row then keeps its previous record. A failed write is logged and
+  costs resumability, never progress.
+- **The captured conversation.** An EDN envelope (`dvergr.agent.conversation-capture`,
+  version 2) with the messages, the definitions of the tools they call, and `:texts`. A
+  `:message/content` or `:message/reasoning` string may be replaced by a typed reference
+  `{:text/ref id :text/bytes n}` to its own blob, the string's exact UTF-8 bytes; `:texts`
+  lists exactly the references used, once each, sorted. Every such string of at least
+  4096 UTF-8 bytes is externalized; if what stays inline is still over the envelope's
+  budget (6 bytes per character, 2 MiB), the remaining ones of at least 256 bytes follow,
+  largest first, ties in message order. The choice depends only on the conversation, so an
+  unchanged text keeps its id; a per-Run identity cache (holding only the last gap's texts)
+  saves hashing it again. Tool inputs stay inline, and a conversation over the inline
+  budget is skipped. Bounds, checked before anything is encoded: 64 MiB of unique text
+  bytes and per text, 8192 references, 128 MiB of text once every reference is
+  substituted. A gap reserves its bytes from the host pool (`dvergr.runtime.byte-pool`,
+  256 MiB) first.
+- **Text roots.** The row roots the texts its envelope references under
+  `:run/conversation-text-refs`, beside `:run/conversation-ref`. The checkpoint transaction
+  makes that set exactly the new envelope's texts (adding the new, retracting the gone)
+  under the same compare-and-set on the current record, so a text a later gap pruned is
+  collectable. A text the row already roots is not written again: the transaction refuses
+  unless it is still rooted then, and the write is published again in full. The claim moves
+  the whole set to the successor, a release and the `:completed`/`:waiting` write retract
+  it, and a plain Run write cannot name it. The writes are published under one GC guard
+  that lasts until the transaction commits.
+- **Restoring it.** The loader reads the envelope with its bound, checks the text list
+  against the bounds and the row's roots, reserves 3 bytes per text byte from the host pool
+  (waiting at most 30 s), reads each text at its declared length (verifying its hash,
+  exact length and UTF-8), substitutes them, and checks the messages' shape, fields and
+  tool boundaries. Records written before version 2 (every string inline) are read as they
+  were; every new gap writes version 2.
 - **Bases.** A store the Run world branched: a Datahike store's physical commit, a
   Geschichte workspace's checkpoint origin (worktree and index included, uncommitted files
   too), a Git worktree's head only when clean (porcelain with `--ignore-submodules=none`, no
