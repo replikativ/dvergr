@@ -1198,6 +1198,22 @@
             (do (srooms/release-room-stores!)
                 nil))))))
 
+(defn- release-forks-and-rooms! [opts remaining]
+  ;; F11: fork runtimes close, their wallets return and their settlement
+  ;; records are left to boot cleanup (F6a), before their parents close
+  (let [{:keys [not-abandoned held]} (d/stop-forks! {:deadline-ms (remaining)})]
+    (when (seq not-abandoned)
+      (tel/log! {:level :warn :id :daemon/forks-not-abandoned :data {:forks not-abandoned}}
+                "The layer cannot abandon forks at stop: their parents' end discards them"))
+    (if (seq held)
+      ;; a Run still lives in a fork tree, which was neither abandoned nor
+      ;; closed: closing the rooms now would end its parent and discard
+      ;; forks never abandoned to boot cleanup
+      (do (tel/log! {:level :warn :id :daemon/run-worlds-held :data {:run-worlds held}}
+                    "Runs did not stop in time: their fork trees stay; stop again to resume")
+          {:run-worlds held})
+      (release-rooms-after-forks! opts (remaining)))))
+
 (defn release-rooms!
   "The teardown of a daemon's stop and of the lite client's (spec L7): join
    dashboard stats refreshes, close every registered Room, then drain the
@@ -1214,25 +1230,13 @@
   [opts]
   ;; one deadline through room close; the ledgers' drain has its own
   (let [deadline (+ (System/nanoTime) (* 1000000 (long (:deadline-ms opts d/default-close-deadline-ms))))
-        remaining #(max 0 (quot (- deadline (System/nanoTime)) 1000000))]
-    (if-not (stats/stop-refreshes! (remaining))
+        remaining #(max 0 (quot (- deadline (System/nanoTime)) 1000000))
+        result (stats/with-refreshes-drained! remaining #(release-forks-and-rooms! opts remaining))]
+    (if (= ::stats/running result)
       (do (tel/log! {:level :warn :id :daemon/stats-running}
                     "Stats refreshes did not stop in time; stop again to resume")
           {:stats :running})
-      ;; F11: fork runtimes close, their wallets return and their settlement
-      ;; records are left to boot cleanup (F6a), before their parents close
-      (let [{:keys [not-abandoned held]} (d/stop-forks! {:deadline-ms (remaining)})]
-        (when (seq not-abandoned)
-          (tel/log! {:level :warn :id :daemon/forks-not-abandoned :data {:forks not-abandoned}}
-                    "The layer cannot abandon forks at stop: their parents' end discards them"))
-        (if (seq held)
-          ;; a Run still lives in a fork tree, which was neither abandoned nor
-          ;; closed: closing the rooms now would end its parent and discard
-          ;; forks never abandoned to boot cleanup
-          (do (tel/log! {:level :warn :id :daemon/run-worlds-held :data {:run-worlds held}}
-                        "Runs did not stop in time: their fork trees stay; stop again to resume")
-              {:run-worlds held})
-          (release-rooms-after-forks! opts (remaining)))))))
+      result)))
 
 (defn- stop-ingress!
   [daemon]

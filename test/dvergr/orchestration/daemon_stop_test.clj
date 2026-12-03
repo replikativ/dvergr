@@ -252,3 +252,48 @@
         (when (identical? ctl (control/current)) (control/stop! ctl))
         (d/close-room! room)
         (stats/clear-cache!)))))
+
+(deftest standalone-refresh-keeps-stores-of-a-daemon-started-during-the-refresh
+  (let [entered (promise)
+        start-query (promise)
+        querying (promise)
+        gate (CountDownLatch. 1)
+        finished (promise)
+        releases (atom 0)
+        ctl* (volatile! nil)
+        room* (volatile! nil)]
+    (try
+      (with-redefs-fn
+        {#'actors/online-ids (fn []
+                               (deliver entered true)
+                               @start-query
+                               [:standalone-stats])
+         #'stats/query-cost (fn [_]
+                              (deliver querying (rreg/lookup :started-during-stats))
+                              (await-uninterruptibly! gate (promise))
+                              0.0)
+         #'srooms/release-room-stores! (fn [] (swap! releases inc))
+         #'daemon/release-home! (fn [] nil)}
+        (fn []
+          (is (nil? (control/current)))
+          (future (stats/refresh-all!) (deliver finished true))
+          (is (true? (deref entered 5000 false)))
+          (let [ctl (vreset! ctl* (control/create!))
+                room (vreset! room* (d/room :started-during-stats (rctx/world)))
+                dmn {:status (atom :running) :control ctl}]
+            (deliver start-query true)
+            (is (identical? room (deref querying 5000 nil)))
+            (is (= {:status :stuck :rooms {:stats :running}}
+                   (daemon/stop! dmn {:deadline-ms 200})))
+            (is (zero? @releases))
+            (is (identical? room (rreg/lookup (:id room))))
+            (.countDown gate)
+            (is (true? (deref finished 5000 false)))
+            (is (= :stopped (daemon/stop! dmn {:deadline-ms 5000})))
+            (is (= 1 @releases)))))
+      (finally
+        (deliver start-query true)
+        (.countDown gate)
+        (when (and @ctl* (identical? @ctl* (control/current))) (control/stop! @ctl*))
+        (when @room* (d/close-room! @room*))
+        (stats/clear-cache!)))))

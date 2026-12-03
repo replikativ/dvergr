@@ -26,7 +26,9 @@
             [dvergr.room.registry :as rreg]
             [dvergr.agent.room-context :as room-context]
             [clojure.string :as str]
-            [taoensso.telemere :as tel]))
+            [taoensso.telemere :as tel])
+  (:import [java.util.concurrent TimeUnit]
+           [java.util.concurrent.locks ReentrantReadWriteLock]))
 
 ;; ============================================================================
 ;; State
@@ -39,6 +41,12 @@
 ;; Q12): stats are host reads over the room stores, so nothing of them lives
 ;; in a world's state (O2/H1).
 (defonce ^:private cache (atom {}))
+
+;; A standalone forced refresh can still be reading when a daemon starts.
+;; Keep its read lock through those queries and take the write lock before
+;; releasing stores, regardless of which control plane is current.
+(defonce ^:private ^ReentrantReadWriteLock standalone-refresh-lock
+  (ReentrantReadWriteLock. true))
 
 (defn- cache-get [agent-id]
   (get @cache agent-id))
@@ -178,10 +186,7 @@
         (spindel/on-joined task #(swap! stats-refreshes update :tasks disj task))
         task))))
 
-(defn stop-refreshes!
-  "Fence new refreshes and cancel and join the admitted tasks before room
-   teardown. A refresh still running at the deadline stays tracked for the
-   next stop. Other control-world work can continue during room shutdown."
+(defn- stop-control-refreshes!
   [timeout-ms]
   (if-let [refreshes (:stats-refreshes (control/current))]
     (let [deadline (+ (System/nanoTime) (* 1000000 (long timeout-ms)))
@@ -193,6 +198,19 @@
                   (true? (spindel/await-joined task remaining false))))
               tasks))
     true))
+
+(defn with-refreshes-drained!
+  "Run `f` after joining standalone and control-world stats refreshes.
+   `remaining-ms` supplies the remaining shutdown budget. Returns
+   `::running` when a refresh outlives that budget. The write lock blocks
+   standalone admission until teardown returns, including when no control
+   plane was created."
+  [remaining-ms f]
+  (let [lock (.writeLock standalone-refresh-lock)]
+    (if (and (stop-control-refreshes! (remaining-ms))
+             (.tryLock lock (long (remaining-ms)) TimeUnit/MILLISECONDS))
+      (try (f) (finally (.unlock lock)))
+      ::running)))
 
 (defn- refresh-async!
   "Run `(f)` as host work of a task in the daemon's control world (O1, Q5):
@@ -256,13 +274,20 @@
      (or cached {:cost-dollars nil :last-active nil :last-active-str nil :summary nil}))))
 
 (defn refresh-all!
-  "Force-refresh stats for all registered agents. Blocks for cost queries,
-   fires async for LLM summaries."
+  "Force-refresh stats for all registered agents. Blocks for cost queries
+   and starts LLM summaries in the background. Skips work during teardown."
   []
-  (let [control (control/current)]
-    (doseq [agent-id (actors/online-ids)]
-      (if control
-        (when-let [task (start-refresh! control #(spindel/task (host/uninterrupted (refresh-cost! agent-id))))]
-          (spindel/await-joined task))
-        (refresh-cost! agent-id))
-      (refresh-async! control #(refresh-summary! agent-id)))))
+  (let [lock (.readLock standalone-refresh-lock)]
+    (when (and (not (.isWriteLockedByCurrentThread standalone-refresh-lock))
+               (.tryLock lock 0 TimeUnit/MILLISECONDS))
+      ;; Decide whether this is standalone with admission held. Once a
+      ;; control plane exists, its task admission covers subsequent reads.
+      (when-let [control (try
+                           (or (control/current)
+                               (doseq [agent-id (actors/online-ids)]
+                                 (refresh-cost! agent-id)))
+                           (finally (.unlock lock)))]
+        (doseq [agent-id (actors/online-ids)]
+          (when-let [task (start-refresh! control #(spindel/task (host/uninterrupted (refresh-cost! agent-id))))]
+            (spindel/await-joined task))
+          (refresh-async! control #(refresh-summary! agent-id)))))))
