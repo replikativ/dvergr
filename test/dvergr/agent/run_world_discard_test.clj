@@ -4,7 +4,9 @@
             [dvergr.agent.checkpoint-admission-test :as fixture]
             [dvergr.agent.program :as program]
             [dvergr.agent.roster :as roster]
+            [dvergr.agent.run :as run]
             [dvergr.discourse :as d]
+            [dvergr.room.registry :as registry]
             [dvergr.substrate.systems :as systems]
             [geschichte.repo :as repo]
             [org.replikativ.spindel.core :as spindel]))
@@ -59,3 +61,41 @@
 
 (deftest cascading-discard-retains-the-run-world-through-its-owners-cleanup
   (discard-during-owner-cleanup true))
+
+(defn- refusal [f]
+  (with-redefs [d/default-close-deadline-ms 0]
+    (try (f)
+         (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))))
+
+(deftest run-cleanup-and-start-watcher-cannot-drain-their-own-world
+  (#'fixture/with-room-workspace
+   (fn [room _]
+     (let [parent (d/fork-room room {:isolation :ctx})
+           team (roster/make-agent (roster/make-roster) {:id :candidate :program {:kind :echo}})
+           watcher-refusal (promise)
+           cleanup-refusals (promise)
+           watch-key (Object.)]
+       (try
+         (run/watch-runs!
+          watch-key
+          (fn [{:keys [type run]}]
+            (when (and (= :run/started type) (= (:id room) (:run/room run)))
+              (deliver watcher-refusal (refusal #(d/discard-outcome (registry/lookup (:run/world run))))))))
+         (let [handle (program/hire-prepared-in!
+                       room parent team :candidate {:task :work :settlement :discard}
+                       (fn [{work-room :room register! :register-cleanup!}]
+                         (register!
+                          (fn []
+                            (deliver cleanup-refusals
+                                     [(refusal #(d/close-room! work-room))
+                                      (refusal #(d/close-room! room))
+                                      (refusal #(d/discard-outcome parent))
+                                      (run/admission work-room)])))))]
+           (is (= ::d/run-world-self-drain (deref watcher-refusal 5000 nil)))
+           (is (= [::d/run-world-self-drain ::d/run-world-self-drain ::d/run-world-self-drain :open]
+                  (deref cleanup-refusals 5000 nil)))
+           (is (= :completed (:run/status (deref handle 5000 nil))))
+           (is (= :open (d/fork-status parent))))
+         (finally
+           (run/unwatch-runs! watch-key)
+           (d/discard-outcome parent)))))))

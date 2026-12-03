@@ -1505,17 +1505,20 @@
   (try
     (let [cleanup-error
           (try
-            ;; A Run whose program did not end stops its children before
-            ;; joining them. A completed, waiting or program-failed Run
-            ;; waits for its children as they are.
-            (let [o @outcome]
-              (when (or (nil? o) (::stopped o))
-                (run/cancel-family! control-room id)))
-            (run/await-family! control-room id)
-            (let [cleanup-error (run-cleanups! rc)]
-              (dispatch/reconcile-dispatch-owner! (:dispatch-owner rc) control-room (resource/run-wallet-id id))
-              (close-run-wallet! control-room id allocation-state)
-              cleanup-error)
+            (d/with-run-world-use!
+              control-room (:work run-world)
+              (fn []
+                ;; A Run whose program did not end stops its children before
+                ;; joining them. A completed, waiting or program-failed Run
+                ;; waits for its children as they are.
+                (let [o @outcome]
+                  (when (or (nil? o) (::stopped o))
+                    (run/cancel-family! control-room id)))
+                (run/await-family! control-room id)
+                (let [cleanup-error (run-cleanups! rc)]
+                  (dispatch/reconcile-dispatch-owner! (:dispatch-owner rc) control-room (resource/run-wallet-id id))
+                  (close-run-wallet! control-room id allocation-state)
+                  cleanup-error)))
             ;; Settlement may already hold the fork. Publish the last-use
             ;; acknowledgement before trying to acquire that same claim.
             (finally (deliver world-finish true)))]
@@ -1680,18 +1683,22 @@
     ;; fences us out here or includes this Run in its fixed drain set; it can
     ;; never miss an orphan trigger between posting and admission.
     (try
-      (run/start! control-room actor trigger nil
-                  (cond-> {:id id :kind :agent-task :provenance provenance
-                           :native-controls
-                           {:world-finish world-finish
-                            :settlement-observer
-                            #(dispatch/dispatch-accounting-state (:dispatch-owner rc))}}
-                    parent-run (assoc :parent parent-run)
-                    ;; a resumed Run's successor: admitted by the claim of its
-                    ;; predecessor's checkpoint, which caused it
-                    resume (assoc :caused-by #{(:from resume)}
-                                  :resume (select-keys resume [:from :checkpoint]))))
+      (d/with-run-world-use!
+        control-room work-room
+        (fn []
+          (run/start! control-room actor trigger nil
+                      (cond-> {:id id :kind :agent-task :provenance provenance
+                               :native-controls
+                               {:world-finish world-finish
+                                :settlement-observer
+                                #(dispatch/dispatch-accounting-state (:dispatch-owner rc))}}
+                        parent-run (assoc :parent parent-run)
+                        ;; a resumed Run's successor: admitted by the claim of its
+                        ;; predecessor's checkpoint, which caused it
+                        resume (assoc :caused-by #{(:from resume)}
+                                      :resume (select-keys resume [:from :checkpoint]))))))
       (catch Throwable t
+        (deliver world-finish true)
         ;; Drop the world the Run never owned, by its own policy (a deferred
         ;; world refuses a plain discard), and keep the admission error. For a
         ;; structural child, its retained family recovery obligation disposes

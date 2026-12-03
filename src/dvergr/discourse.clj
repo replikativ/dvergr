@@ -1447,6 +1447,28 @@
              (finally (agent-run/unwatch-runs! key)))
         (live)))))
 
+(declare fork-world-ancestry)
+
+(def ^:dynamic ^:private *run-world-users* [])
+
+(defn ^:no-doc with-run-world-use!
+  "Record the host thread that must return before a Run can hand off its world."
+  [control-room work-room f]
+  (binding [*run-world-users*
+            (conj *run-world-users* [control-room work-room (Thread/currentThread)])]
+    (f)))
+
+(defn- assert-not-run-world-user! [room]
+  (doseq [[control-room work-room thread] *run-world-users*
+          :when (and (identical? thread (Thread/currentThread))
+                     (or (identical? room control-room)
+                         (and (world-owner? room)
+                              (some #(identical? % (:ctx room)) (fork-world-ancestry work-room)))))]
+    (throw (ex-info "A Run cannot drain its own world while using it"
+                    {:type ::run-world-self-drain
+                     :room-id (:id room)
+                     :run-id (:run-id @(:meta work-room))}))))
+
 (defn close-room!
   "Close `room`: everything it ran stops and is joined, then it leaves the
    registry.
@@ -1489,6 +1511,7 @@
   ([room] (close-room! room {}))
   ([room {:keys [deadline-ms] :or {deadline-ms default-close-deadline-ms}}]
    (when (and room (not (room-closed? room)))
+     (assert-not-run-world-user! room)
      (preparation/assert-not-host-owner! room)
      (when (spindel/in-run?)
        (throw (ex-info "close-room! joins: call it from the host"
@@ -2406,6 +2429,7 @@
   (when (and (= :claimed (:event descriptor)) (= :discard (:operation descriptor)))
     (when-let [owner (rreg/lookup (get-in descriptor [:meta :room-id]))]
       (when (= (:fork/id descriptor) (:id (fork-handle owner)))
+        (assert-not-run-world-user! owner)
         (let [deadline (+ (System/nanoTime) (* 1000000 (long default-close-deadline-ms)))
               remaining #(max 0 (quot (- deadline (System/nanoTime)) 1000000))]
           (doseq [room (rreg/list-rooms)
@@ -2917,6 +2941,7 @@
    or settled it; this call did nothing), or {:outcome :gone} (a `:none`
    fork that left the registry without a recorded settlement)."
   [fork]
+  (assert-not-run-world-user! fork)
   (assert-settlement-released! fork :discard)
   (cond
     (fork-handle fork) (discard-ctx! fork)
@@ -2940,6 +2965,7 @@
   ([fork claim!]
    (discard-deferred fork claim! (constantly nil)))
   ([fork claim! abort!]
+   (assert-not-run-world-user! fork)
    (with-room-lock fork
      (let [meta @(:meta fork)
            live (rreg/lookup (:id fork))]
