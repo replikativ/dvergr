@@ -6,6 +6,7 @@
    and the evaluation's join waits for what its custody of the Run still has
    to do (cancel, the Run's end, the uncertified world's discard)."
   (:require [clojure.core.async :as async]
+            [clojure.string :as str]
             [clojure.test :refer [deftest is testing use-fixtures]]
             [datahike.api :as dh]
             [datahike.gc :as gc]
@@ -15,6 +16,7 @@
             [dvergr.agent.program :as program]
             [dvergr.agent.roster :as roster]
             [dvergr.agent.run :as run]
+            [dvergr.agent.trajectory :as trajectory]
             [dvergr.artifact :as artifact]
             [dvergr.chat.schema :as chat-schema]
             [dvergr.discourse :as d]
@@ -29,6 +31,7 @@
             [dvergr.runtime.host :as host]
             [dvergr.substrate.paths :as paths]
             [dvergr.system.db :as sdb]
+            [jsonista.core :as json]
             [org.replikativ.spindel.core :as spindel]))
 
 (use-fixtures :once
@@ -238,7 +241,7 @@
       {:room (d/make-room {:id id :ctx (rctx/world) :store (datahike-store/make conn)})
        :conn conn :cfg cfg})))
 
-(defn- evaluate-with-an-effect! [room]
+(defn- evaluate-with-effects! [room perform-effects!]
   (let [original @#'program/execute-program]
     (with-redefs-fn
       {#'program/execute-program
@@ -248,11 +251,58 @@
            (let [world (:ctx (second args))
                  boundary (effects/boundary-resolver nil nil {:world #(effects/world-handlers world)
                                                               :world-sink #(effects/world-sink world)})]
-             (effects/perform! boundary {:effect :fs/read :resource {:path "a"}} (constantly "content"))))
+             (perform-effects! boundary)))
           (spindel/await (apply original args))))}
       #(evaluate! room (team {:kind :echo})
                   (definition :test/effect-log {:world {:isolation :ctx :settlement :discard :effects {:record true}}})
                   (evaluator (atom 0)) {}))))
+
+(defn- evaluate-with-an-effect! [room]
+  (evaluate-with-effects!
+   room
+   #(effects/perform! % {:effect :fs/read :resource {:path "a"}} (constantly "content"))))
+
+(defn- export-rows [room attempts]
+  (let [file (.toFile (java.nio.file.Files/createTempFile "attempt-evidence-" ".jsonl"
+                                                          (make-array java.nio.file.attribute.FileAttribute 0)))]
+    (try
+      (trajectory/write-jsonl! file (mapv #(trajectory/trajectory room %) attempts))
+      (mapv json/read-value (str/split-lines (slurp file)))
+      (finally (.delete file)))))
+
+(deftest jsonl-distinguishes-verdicts-and-faults-with-the-same-status
+  (let [attempt (fn [kind]
+                  {:attempt/id (random-uuid)
+                   :attempt/receipt {:attempt/status :cancelled
+                                     :attempt/reward 0
+                                     :attempt/metrics {:timed-out? true :failure {:kind kind}}}})
+        [verdict fault] (export-rows {} [(attempt :model) (attempt :infrastructure)])]
+    (is (= ["cancelled" "cancelled"] (mapv #(get % "status") [verdict fault])))
+    (is (= [true false] (mapv #(get % "verdict?") [verdict fault])))))
+
+(deftest capped-effect-log-preserves-totals-and-reports-loss-in-jsonl
+  (let [{:keys [room conn cfg]} (datahike-room "ack-capped-log")]
+    (try
+      (let [outcome (evaluate-with-effects!
+                     room
+                     (fn [boundary]
+                       (try
+                         (effects/perform! boundary {:effect :http/request :resource {:method :post}}
+                                           #(effects/deny! {:effect :http/request} :blocked "fixture denial"))
+                         (catch clojure.lang.ExceptionInfo e
+                           (when-not (= :effect/denied (:type (ex-data e))) (throw e))))
+                       (dotimes [_ 2000]
+                         (effects/perform! boundary {:effect :fs/read :resource {:path "a"}} (constantly nil)))))
+            attempt (get-in outcome [:value :attempt])
+            [row] (export-rows room [attempt])
+            totals (get row "effects-totals")
+            receipts (get row "effects")]
+        (is (= true (get row "verdict?")))
+        (is (= "truncated" (get row "effects-status")))
+        (is (= {"count" 2001 "retained" 2000 "once" 1 "denials" {"blocked" 1} "exact?" true} totals))
+        (is (= 2000 (count receipts)))
+        (is (every? #(= "fs/read" (get % "effect")) receipts)))
+      (finally (d/close-room! room) (dh/release conn) (dh/delete-database cfg)))))
 
 (deftest the-effect-log-is-kept-as-long-as-its-attempt
   (let [{:keys [room conn cfg]} (datahike-room "ack-log")]
@@ -285,5 +335,9 @@
 (deftest an-unreadable-log-is-unavailable-not-empty
   (let [attempt {:attempt/receipt {:attempt/metrics {:effects {:count 2 :log (str (random-uuid))}}}}
         room {:store {:artifacts (artifact/memory-store)}}]
-    (is (= {:unavailable true} (grounds/attempt-effects room attempt)))
-    (is (= {:receipts []} (grounds/attempt-effects room {:attempt/receipt {:attempt/metrics {}}})))))
+    (is (= :unavailable (:status (grounds/attempt-effects room attempt))))
+    (is (nil? (:receipts (grounds/attempt-effects room attempt))))
+    (is (= {:status :unknown :receipts nil :totals nil}
+           (grounds/attempt-effects room {:attempt/receipt {:attempt/metrics {}}})))
+    (is (= [] (:receipts (grounds/attempt-effects room {:attempt/receipt
+                                                        {:attempt/metrics {:effects {:count 0 :retained 0}}}}))))))

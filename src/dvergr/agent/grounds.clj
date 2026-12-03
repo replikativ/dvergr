@@ -33,18 +33,28 @@
   [room attempt]
   (effect-log room (get-in attempt [:attempt/receipt :attempt/metrics :effects :log])))
 
+(def ^:private legacy-receipt-cap
+  "Older Attempts recorded counts only for the retained window."
+  2000)
+
 (defn attempt-effects
-  "The effect receipts of certified `attempt` of `room` as evidence:
-   `{:receipts [...]}`, or `{:unavailable true}` when its world had effects
-   whose receipts cannot be read (its log is gone, or was never stored: an
-   Attempt certified before the log was written with it, or by a store that
-   keeps no artifacts). A consumer must not read that as no effects."
+  "The effect evidence of a certified Attempt. Status is `:complete`,
+   `:truncated`, `:unknown` (legacy completeness), or `:unavailable`.
+   Counts on historical logs at the cap are lower bounds."
   [room attempt]
-  (let [{:keys [log count]} (get-in attempt [:attempt/receipt :attempt/metrics :effects])
-        receipts (effect-log room log)]
-    (if (and (nil? receipts) (pos? (or count 0)))
-      {:unavailable true}
-      {:receipts (vec receipts)})))
+  (let [{:keys [log count retained] :as metrics}
+        (get-in attempt [:attempt/receipt :attempt/metrics :effects])
+        receipts (effect-log room log)
+        exact? (or (some? retained) (and (some? count) (< count legacy-receipt-cap)))
+        status (cond
+                 (and (nil? receipts) (or log (pos? (or count 0)))) :unavailable
+                 (not exact?) :unknown
+                 (< (or retained count) count) :truncated
+                 :else :complete)]
+    {:status status
+     :totals (when metrics (assoc (select-keys metrics [:count :retained :denials :once])
+                                  :exact? exact?))
+     :receipts (when (or receipts (= :complete status)) (vec receipts))}))
 
 (defn- component-bytes
   "The bytes a query component stands for: `%XY` is one byte, `+` a space, any
@@ -153,10 +163,12 @@
 
 (defn shared-sources
   "Pairs of `gs` (grounds by index) whose external grounds overlap, highest
-   overlap first: `[{:attempts [i j] :overlap x :shared [source]}]`."
+   overlap first: `[{:attempts [i j] :overlap x :shared [source]}]`. A nil
+   entry has no complete evidence and is skipped."
   [gs]
   (let [gs (vec gs)]
     (->> (for [i (range (count gs)) j (range (inc i) (count gs))
+               :when (and (gs i) (gs j))
                :let [{:keys [overlap shared]} (independence (gs i) (gs j))]
                :when (and overlap (pos? overlap))]
            {:attempts [i j]

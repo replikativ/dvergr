@@ -422,6 +422,7 @@
                :provider     (id->str (:attempt/provider receipt))
                :model        (:attempt/model receipt)
                :status       (some-> (:attempt/status receipt) name)
+               :verdict?     (boolean (experiment/verdict? a))
                :started-at   (:attempt/started-at receipt)
                :elapsed-ms   (:attempt/elapsed-ms receipt)
                :reward       (:attempt/reward receipt)
@@ -784,13 +785,17 @@
    worlds, reviews and grounds, the pairs that read the same external sources
    (`:shared-sources`, indexing `:attempts`), the per-model table, and the room's wallet after."
   [daemon room task rows]
-  (let [gs (mapv #(grounds/grounds (grounds/attempt-receipts room (:attempt %))) rows)
-        attempts (mapv (fn [{:keys [attempt world review]} g]
+  (let [effect-evidence (mapv #(grounds/attempt-effects room (:attempt %)) rows)
+        gs (mapv (fn [{:keys [status receipts]}]
+                   (when (= :complete status) (grounds/grounds receipts)))
+                 effect-evidence)
+        attempts (mapv (fn [{:keys [attempt world review]} g {:keys [status]}]
                          (assoc (attempt-data attempt)
                                 :world (id->str world)
                                 :review review
-                                :grounds (grounds/summary g)))
-                       rows gs)
+                                :grounds-status (name status)
+                                :grounds (some-> g grounds/summary)))
+                       rows gs effect-evidence)
         shared (grounds/shared-sources gs)]
     {:task task
      :attempts attempts

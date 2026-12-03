@@ -12,6 +12,7 @@
   (:require [clojure.java.io :as io]
             [jsonista.core :as j]
             [dvergr.agent.episode :as episode]
+            [dvergr.agent.experiment :as experiment]
             [dvergr.agent.grounds :as grounds]
             [dvergr.room.run-traces :as run-traces]
             [dvergr.agent.program :as program]
@@ -34,6 +35,7 @@
   (let [receipt* (:attempt/receipt attempt)
         env (:attempt/environment receipt*)
         metrics (:attempt/metrics receipt*)
+        effect-evidence (grounds/attempt-effects room attempt)
         run-id (:attempt/run-id attempt)
         messages (when run-id
                    (chat-context/load-messages (run-traces/connection room) (program/run-chat-id run-id)))]
@@ -44,15 +46,15 @@
      :candidate (some-> (get-in attempt [:attempt/agent :agent/id]) str (subs 1))
      :model (:attempt/model receipt*)
      :status (some-> (:attempt/status receipt*) name)
+     :verdict? (boolean (experiment/verdict? attempt))
      :reward (:attempt/reward receipt*)
      :checks (:attempt/checks receipt*)
      :verifier-trust (some-> (:verifier-trust metrics) name)
      :spend-microdollars (get-in metrics [:spend :microdollars])
      :messages (mapv message messages)
-     ;; null when the world had effects whose receipts cannot be read: not
-     ;; the same as none
-     :effects (let [{:keys [receipts unavailable]} (grounds/attempt-effects room attempt)]
-                (when-not unavailable (mapv receipt receipts)))}))
+     :effects-status (name (:status effect-evidence))
+     :effects-totals (:totals effect-evidence)
+     :effects (some->> (:receipts effect-evidence) (mapv receipt))}))
 
 (defn trajectories
   "The trajectories of `room`'s certified Attempts, newest first; `opts` as

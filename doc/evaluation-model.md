@@ -103,12 +103,10 @@ A fault Attempt stays certified: it records what happened for diagnosis and
 for resume (a resumed experiment re-runs its cell). It is not a verdict
 (`experiment/verdict?`), and its reward says nothing about the candidate.
 Scorecards built from complete experiments (`:complete-only?`) and the
-report's paired comparisons count verdicts only. The trajectory export
-(`attempt_export`) and `attempt_list` return fault Attempts too, so a
-consumer that learns from rewards (an RL loop, preference pairs) must keep
-verdicts only: an Attempt whose `status` is `completed`, or `failed` or
-`cancelled` with `failure.kind` `model`. `timed-out?` true with any other
-`failure.kind` (or none) is a fault.
+report's paired comparisons count verdicts only. Both `attempt_export` and
+`attempt_list` return fault Attempts too. For training on rewards, filter
+`verdict?` being true. A verdict has `status` `completed`, or `failed`
+or `cancelled` with `failure.kind` `model` in its metrics.
 
 The deadline's boundary is the candidate's return: the moment the Run's task
 has the candidate program's value (or its own failure), on the monotonic
@@ -118,12 +116,24 @@ whichever the engine processed first. The comparison is made when the Run's
 task has the return, so a busy world can only make a return look later, never
 earlier.
 
-An Attempt's effect log (the receipts of what its world did) is written in the
-same store write as the Attempt, under the commit claim, and referenced from
-it (`:attempt/artifact-refs`, GC-tracked): it lasts as long as the Attempt. A
-log that cannot be read (an Attempt certified before this, or by a store that
-keeps no artifacts) is reported as unavailable (`grounds/attempt-effects`;
-`effects` is null in a trajectory), never as no effects.
+An Attempt's retained effect receipts are written with the Attempt, under
+its commit claim, and referenced by its GC-tracked `:attempt/artifact-refs`.
+The log retains the latest 2,000 receipts. New Attempts record totals for
+every receipt, including `count`, `denials` by handler, and `once` for receipts
+with that idempotency class. `retained` records how many receipts fit in the
+window. Workflow verification uses the cumulative denial counts. A capped
+log can accompany a certified verdict when verification has its complete
+evidence independently of the dropped receipts.
+
+A trajectory reports `effects-status` as `complete`, `truncated`, `unknown`
+or `unavailable`. A truncated log includes the retained receipts. An
+unavailable log has `effects: null`. An empty array denotes a known empty
+log. Older Attempts with a log at the 2,000-receipt cap have unknown
+completeness and their reported counts are lower bounds
+(`effects-totals.exact?` is false). Older Attempts without effect metrics
+have unknown completeness and null receipts and totals. Workflow grounds
+and source-overlap comparisons only use complete logs, and each workflow
+row reports its `grounds-status`.
 
 ### Two planes
 

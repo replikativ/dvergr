@@ -352,7 +352,10 @@
                                                        :world-sink #(effects/world-sink (:ctx room))})]
       (try (effects/perform! boundary {:effect :http/request :resource {:method :get :url "https://simm.is/blog"}}
                              (constantly nil))
-           (catch Exception _)))
+           (catch Exception _))
+      (dotimes [_ 2000]
+        (effects/perform! boundary {:effect :fs/stat} (constantly nil))))
+    (is (empty? (effects/denials @sink)) "the denied request fell out of the window")
     (let [ev (room-wf/evaluator b {})
           captured ((:capture ev) {:world/room room})
           evidence ((:observe ev) {:default {} :result {:run/status :completed} :execution/evidence captured})]

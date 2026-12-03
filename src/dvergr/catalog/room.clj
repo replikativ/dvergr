@@ -436,7 +436,7 @@
       :capture (fn [{world :world/room}]
                  (cond-> {:files (into {} (map #(ws/read-tree world %)) dirs)
                           ;; what the world refused the attempt, by who refused it
-                          :denials (effects/denials (some-> (effects/world-sink (:ctx world)) deref))}
+                          :denials (:denials (effects/receipt-totals (some-> (effects/world-sink (:ctx world)) deref)))}
                    (:fetched definition)
                    (assoc :fetched (bounded-pages (effects/fetched-pages (effects/world-recording (:ctx world)))))))
       :observe (fn [{:keys [default result environment timed-out?] captured :execution/evidence}]

@@ -545,13 +545,12 @@
    Attempt's persistence writes and references under the commit claim
    (`attempt/persist!`), returned as `:artifact`."
   [room receipts]
-  (let [receipts (vec receipts)
-        store? (some? (or (some-> room :store :artifacts)
-                          (some-> room :store :conn)))
-        prepared (when store? (artifact/prepare-value {:dvergr/effect-log receipts}))]
-    {:metrics (cond-> {:count (count receipts)
-                       :denials (effects/denials receipts)
-                       :once (count (filter #(= :once (:idempotency %)) receipts))}
+  (let [totals (effects/receipt-totals receipts)
+        retained (count receipts)
+        store? (and (pos? retained)
+                    (or (some-> room :store :artifacts) (some-> room :store :conn)))
+        prepared (when store? (artifact/prepare-value {:dvergr/effect-log (vec receipts)}))]
+    {:metrics (cond-> (assoc totals :retained retained)
                 prepared (assoc :log (str (:ref prepared))))
      :artifact prepared}))
 
@@ -605,7 +604,7 @@
         ;; what judging the Attempt cost (the observation's model calls), kept
         ;; apart: it is the experiment's cost, not the candidate's
         judge-spend (some-> (seq @(:calls judging)) spend/of-calls)
-        log (when (seq effect-receipts) (effect-log room effect-receipts))
+        log (effect-log room effect-receipts)
         elapsed-ms (long (/ (- (System/nanoTime) started-nanos) 1000000))
         receipt
         (environment/make-attempt-receipt
@@ -621,12 +620,12 @@
                   :metrics (cond-> (assoc (merge extra-metrics metrics)
                                           :timed-out? timeout?
                                           :verifier-trust (:tier evaluator)
-                                          :spend attempt-spend)
+                                          :spend attempt-spend
+                                          :effects (:metrics log))
                              judge-spend (assoc :judge-spend judge-spend)
                              ;; what the verifier measured beside its checks
                              ;; (which cells mismatched, how many compared)
                              (seq verification) (assoc :verification verification)
-                             log (assoc :effects (:metrics log))
                              ;; An environment may count a timeout against the
                              ;; candidate (a verdict: it did not finish in time)
                              ;; rather than as a fault to re-run.
