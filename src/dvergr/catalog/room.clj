@@ -365,7 +365,7 @@
    own, committed) and, for a frozen web, its pages as the world's web: every
    HTTP request in the world is answered from them. Its evidence is their
    digest. The environment's fake script, when the bundle ships one, is
-   installed in the world for `fake/replay` (`dvergr.model.fake`); the
+   installed in the Attempt's room for `fake/replay` (`dvergr.model.fake`); the
    bundle's content id, in the basis, covers it."
   [{:keys [fixtures id web] :as b}]
   (let [digest (str (hasch/uuid [fixtures (update-vals (:cases b) :fixtures)]))
@@ -378,7 +378,7 @@
                  (ws/ensure-workspace! world)
                  (ws/seed! world (merge fixtures (:fixtures (case-of b environment))))
                  (when-let [script (fake-script-of b environment)]
-                   (fake/install-script! (:ctx world) script))
+                   (fake/install-script! world script))
                  (when web
                    (sandbox-io/install-http-fixture!
                     (:ctx world)

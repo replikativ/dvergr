@@ -79,8 +79,8 @@ any other model:
 
 - **`fake/replay`**, a candidate (`--models fake/replay`, `models: ["fake/replay"]`), plays a
   script. The world setup installs the case's `cases/<id>/fake.edn`, else the bundle's
-  `fake.edn`, in each Attempt's world (`dvergr.model.fake/install-script!`), and the fake plays
-  the script of the world it works in.
+  `fake.edn`, in the room each Attempt's Run works in (`dvergr.model.fake/install-script!`),
+  and the fake plays the script of the room it works in.
 - **`fake/judge`**, a bundle's judge (`:judge {:model "fake/judge"}` in `workflow.edn`),
   answers each of the checker's `judge-requests` by its `:id` from the case's
   `cases/<id>/judgements.edn`, else from `calibration.edn`'s `:judgements`
@@ -105,7 +105,7 @@ so the checker scores the files they wrote. Tool call ids are `fake-<turn>-<call
 usage is synthetic and deterministic: a quarter of the characters of the conversation (input)
 and of the turn (output), or the turn's `:usage`. A conversation the script does not fit
 (asked for a turn past the last one, other tool results than the turn expects, a tool not
-offered, no script in the world) fails the model step as `{:kind :fake-script :cause …}`: on
+offered, no script in the room) fails the model step as `{:kind :fake-script :cause …}`: on
 the Attempt's `:failure`, a fault, not a verdict, and never a hang.
 
 `judgements.edn` maps criterion ids to answers, `{"addresses-I1" "Yes." …}`; both files are

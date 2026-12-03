@@ -3,7 +3,7 @@
    and the same way every time (CI, harness tests). Two registry models of the
    provider `:fake`, both priced 0 and marked `:fake? true`:
 
-   - `fake/replay`, a candidate: plays the script installed in the world it
+   - `fake/replay`, a candidate: plays the script installed in the room it
      works in (`install-script!`; a room workflow installs its case's
      `cases/<id>/fake.edn`, else the bundle's `fake.edn`). A script is a
      vector of assistant turns, each text and tool calls with exact inputs;
@@ -18,7 +18,10 @@
    process config (`dvergr.substrate.config`), or in the home
    (`dvergr.system.home/enable-fake-models!`). Admission (`admit!`) refuses
    them otherwise. The model id is part of an experiment's identity, so a
-   fake score never mixes with a real one, and reports say when fakes ran."
+   fake score never mixes with a real one, and reports say when fakes ran.
+
+   A model client: it loads neither the engine nor a database
+   (`dvergr.model.startup-test`); a script lives with the host Room record."
   (:require [clojure.string :as str]
             [dvergr.model.provider :as p]
             [dvergr.model.registry :as registry]
@@ -26,8 +29,7 @@
             [dvergr.substrate.config :as cfg]
             [dvergr.system.home :as home]
             [malli.core :as m]
-            [malli.error :as me]
-            [org.replikativ.spindel.core :as spindel]))
+            [malli.error :as me]))
 
 (def replay-model "The scripted candidate." "fake/replay")
 (def judge-model "The judge answering from recorded judgements." "fake/judge")
@@ -92,12 +94,13 @@
     [(str file ": " (pr-str (me/humanize (m/explain schema value))))]))
 
 (defn install-script!
-  "Install `script` in the world `w` (a room's `:ctx`): `fake/replay`
-   working in that world plays it. Forks inherit it."
-  [w script]
+  "Install `script` in `room` (a host Room record, kept in its `:meta`):
+   `fake/replay` working in that room plays it. An Attempt's world setup
+   installs it in the room the Run works in."
+  [room script]
   (when-let [ps (seq (problems "fake script" Script script))]
     (throw (ex-info (first ps) {:type ::invalid-script})))
-  (spindel/swap-world! w assoc ::script script))
+  (swap! (:meta room) assoc ::script script))
 
 (defn judgement
   "The recorded answer of criterion `id` in `judgements`, or throws."
@@ -126,13 +129,13 @@
            (assoc data :type ::script-mismatch
                   :dvergr.chat.agent/failure {:kind :fake-script :cause message})))
 
-(defn- world-script [room-id]
+(defn- room-script [room-id]
   (let [room (when room-id (or (rreg/lookup (keyword room-id)) (rreg/lookup (str room-id))))]
     (when-not room
       (throw (script-failure (str "no work room to read the script from (room " (pr-str room-id) ")")
                              {:room room-id})))
-    (or (spindel/get-in-world (:ctx room) [::script])
-        (throw (script-failure (str "no script is installed in the world of room " room-id
+    (or (get @(:meta room) ::script)
+        (throw (script-failure (str "no script is installed in room " room-id
                                     " (a bundle ships it as cases/<id>/fake.edn or fake.edn)")
                                {:room room-id})))))
 
@@ -201,7 +204,7 @@
     (if (fake-model? (:model opts))
       (if (= judge-model (:model opts))
         (throw (script-failure "fake/judge answers a bundle's judge requests, not chat" {}))
-        (replay (world-script (:room-id opts)) messages (:tools opts)))
+        (replay (room-script (:room-id opts)) messages (:tools opts)))
       (throw (ex-info "Not a fake model" {:type ::not-fake :model (:model opts)})))))
 
 (def provider "The `:fake` provider instance." (->FakeProvider))
