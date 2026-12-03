@@ -1323,7 +1323,7 @@
              (rreg/list-rooms))))
 
 (declare ctx-forks-of fork-handle fork-status unsettled-fork? fork-settled! resume-settlement-closes!
-         resume-settlement-close! pending-closes settlement-report)
+         resume-settlement-close! pending-closes settlement-report track-settlement-close!)
 
 (defn- cancel-room!
   "Request cancellation before joining the Room's host and runtime work."
@@ -1510,16 +1510,16 @@
    the close. No-op on a closed room."
   ([room] (close-room! room {}))
   ([room {:keys [deadline-ms] :or {deadline-ms default-close-deadline-ms}}]
-   (when (and room (not (room-closed? room)))
+   (when (and room (or (contains? @pending-closes (:incarnation room)) (not (room-closed? room))))
      (assert-not-run-world-user! room)
      (preparation/assert-not-host-owner! room)
      (when (spindel/in-run?)
        (throw (ex-info "close-room! joins: call it from the host"
                        {:type ::close-in-body :room-id (:id room)})))
-     (if (identical? room (:fork (get @pending-closes (:id room))))
+     (if (identical? room (:fork (get @pending-closes (:incarnation room))))
        ;; settled, its settlement's close left work open: closing it is
        ;; resuming that close
-       (when-let [open (resume-settlement-close! (:id room) deadline-ms)]
+       (when-let [open (resume-settlement-close! (:incarnation room) deadline-ms)]
          {:status :stuck :room-id (:id room) :open open})
        (let [removed? (true? (get-in @(:meta room) [fork-transfer-state-key :registry-removed?]))]
          (rreg/with-close-reservation!
@@ -2038,7 +2038,7 @@
   (post-event! fork event))
 
 (defn- assert-settlement-close-joined! [fork]
-  (when-let [open (:open (get @pending-closes (:id fork)))]
+  (when-let [open (:open (get @pending-closes (:incarnation fork)))]
     (throw (ex-info "Fork settlement close requires recovery"
                     {:type ::settlement-close-pending :fork/id (:id fork) :open open}))))
 
@@ -2059,25 +2059,28 @@
   (when (and (= :discard operation) (#{:parent-ended :parent-discarded} (:reason payload)))
     (when-let [run-id (:run-id @(:meta fork))]
       (when-let [record (rreg/lookup (or (:record-room-id @(:meta fork)) (:parent-id fork)))]
-        (try (agent-run/update-durable-settlement! record run-id :discarded (:reason payload))
-             (catch Throwable t
-               (tel/log! {:level :warn :id ::run-settlement-not-recorded
-                          :data {:fork (:id fork) :run run-id :error (ex-message t)}})))))))
+        ;; Failed construction can leave a fork without an admitted Run.
+        (when (agent-run/run record run-id)
+          (agent-run/update-durable-settlement! record run-id :discarded (:reason payload)))))))
 
 (defn- fork-discarded!
   "The layer's `:on-discard` of a `:ctx` fork room."
   ([fork published? payload]
    (fork-discarded! fork published? payload nil))
   ([fork published? payload after-discard]
-   (assert-settlement-close-joined! fork)
-   (settlement-hooks! :discard fork payload)
-   (when (and published?
-              (or (identical? fork (rreg/lookup (:id fork)))
-                  (not (room-closed? fork))))
-     (fork-settled! fork {:type :dvergr/fork-discarded
-                          :dvergr/origin (:id fork)
-                          :reason (:reason payload)}))
-   (when after-discard (after-discard))))
+   (try
+     (assert-settlement-close-joined! fork)
+     (settlement-hooks! :discard fork payload)
+     (when (and published?
+                (or (identical? fork (rreg/lookup (:id fork)))
+                    (not (room-closed? fork))))
+       (fork-settled! fork {:type :dvergr/fork-discarded
+                            :dvergr/origin (:id fork)
+                            :reason (:reason payload)}))
+     (when after-discard (after-discard))
+     (catch Throwable t
+       (when published? (track-settlement-close! fork :discard))
+       (throw t)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Runtime of a `:ctx` fork room: stop (F5) and restart
@@ -2200,7 +2203,7 @@
 (defonce ^:private pending-closes (atom {}))
 
 (defn- track-settlement-close! [fork operation]
-  (swap! pending-closes update (:id fork)
+  (swap! pending-closes update (:incarnation fork)
          #(or % {:fork fork :operation operation :lock (Object.)})))
 
 (defn- close-fork-world!
@@ -2238,10 +2241,10 @@
             (catch Throwable t
               {:close-error (ex-message t)}))]
       (if open
-        (swap! pending-closes update (:id fork)
+        (swap! pending-closes update (:incarnation fork)
                #(assoc (or % {:fork fork :operation operation :lock (Object.)}) :open open))
         (swap! pending-closes
-               #(if (contains? % (:id fork)) (assoc-in % [(:id fork) :open] nil) %)))
+               #(if (contains? % (:incarnation fork)) (assoc-in % [(:incarnation fork) :open] nil) %)))
       open)))
 
 (defn- await-settlement-cleanup
@@ -2257,11 +2260,11 @@
         status))))
 
 (defn- resume-settlement-close!
-  "Retry the outstanding runtime close and layer cleanup of fork `id`."
-  [id deadline-ms]
-  (when-let [{:keys [fork operation lock]} (get @pending-closes id)]
+  "Retry the outstanding runtime close and layer cleanup of a fork incarnation."
+  [incarnation deadline-ms]
+  (when-let [{:keys [fork operation lock]} (get @pending-closes incarnation)]
     (locking lock
-      (when-let [{:keys [open]} (get @pending-closes id)]
+      (when-let [{:keys [open]} (get @pending-closes incarnation)]
         (let [f (fork-handle fork)
               deadline (+ (System/nanoTime) (* 1000000 (long deadline-ms)))]
           (if (= :settling (:status (ygg/status f)))
@@ -2275,7 +2278,7 @@
                                    (catch Throwable t (ex-message t))))
                       report (settlement-report fork)]
                   (if (:complete? report)
-                    (do (swap! pending-closes dissoc id) nil)
+                    (do (swap! pending-closes dissoc incarnation) nil)
                     {:settlement report :error error})))))))))
 
 (defn resume-settlement-closes!
@@ -2286,10 +2289,10 @@
    `{fork-id open}` of those still open (empty when none)."
   [parent-id deadline-ms]
   (into {}
-        (keep (fn [[id {:keys [fork]}]]
+        (keep (fn [[incarnation {:keys [fork]}]]
                 (when (or (nil? parent-id) (= parent-id (:parent-id fork)))
-                  (when-let [open (resume-settlement-close! id deadline-ms)]
-                    [id open]))))
+                  (when-let [open (resume-settlement-close! incarnation deadline-ms)]
+                    [(:id fork) open]))))
         @pending-closes))
 
 (defn settlement-report
@@ -2303,7 +2306,7 @@
   [fork]
   (when-let [f (fork-handle fork)]
     (let [{:keys [status cleanup hook-status close-report]} (ygg/status f)
-          pending (get @pending-closes (:id fork))
+          pending (get @pending-closes (:incarnation fork))
           runtime (cond
                     (:open pending) {:open (:open pending)}
                     (and close-report (nil? pending) (not (spindel/complete? (:ctx fork))))
@@ -2466,6 +2469,8 @@
           (swap! deferred-store-users
                  #(if (identical? exited (get % incarnation)) (dissoc % incarnation) %)))))))
 
+(def ^:dynamic ^:private *discard-claim* nil)
+
 (defn- journal-room-fork! [descriptor]
   ;; :claimed is after the layer checks authority and before its first
   ;; descendant discard. Throwing here returns the claim for a later retry.
@@ -2496,7 +2501,12 @@
               (when-not (deref exited (remaining) false)
                 (throw (ex-info "Discard timed out waiting for a scorer to exit"
                                 {:type ::scorer-drain-timeout :room-id (:id room)})))))))))
-  (forks/journal! descriptor))
+  (forks/journal! descriptor)
+  (when (and *discard-claim*
+             (= :claimed (:event descriptor))
+             (= :discard (:operation descriptor))
+             (= (:fork/id descriptor) (:fork-id *discard-claim*)))
+    ((:claim! *discard-claim*))))
 
 (defn- construct-ctx-fork!
   "A `:ctx` fork of `room` (spec F1, note §3.1):
@@ -2951,27 +2961,25 @@
         (end-none! fork false)
         (throw error)))))
 
-(def ^:dynamic ^:private *after-deferred-discard* nil)
-
 (defn- discard-ctx!
   "Discard a `:ctx` fork through the layer: its forks first, then the close
    of its runtime (unless closed), the cleanup of its branches, and its
    `:on-discard` (it leaves the registry)."
-  [fork]
-  (let [f (fork-handle fork)
-        after-discard *after-deferred-discard*]
+  [fork {:keys [claim! after-discard!]}]
+  (let [f (fork-handle fork)]
     (try
-      (ygg/discard! f {:close #(close-fork-world! fork :discard default-close-deadline-ms)
-                       :deadline-ms default-close-deadline-ms
-                       :on-discard (fn [payload]
+      (binding [*discard-claim* (when claim! {:fork-id (:id f) :claim! claim!})]
+        (ygg/discard! f {:close #(close-fork-world! fork :discard default-close-deadline-ms)
+                         :deadline-ms default-close-deadline-ms
+                         :on-discard (fn [payload]
                                      ;; The layer skips its close callback for a released world.
                                      ;; A former Room close can still owe interpreter cleanup.
-                                     (when (and (spindel/complete? (:ctx fork))
-                                                (not (room-closed? fork))
-                                                (not (::settlement-runtime-closed? @(:meta fork)))
-                                                (nil? (:open (get @pending-closes (:id fork)))))
-                                       (close-fork-world! fork :discard default-close-deadline-ms))
-                                     (fork-discarded! fork true payload after-discard))})
+                                       (when (and (spindel/complete? (:ctx fork))
+                                                  (not (room-closed? fork))
+                                                  (not (::settlement-runtime-closed? @(:meta fork)))
+                                                  (nil? (:open (get @pending-closes (:incarnation fork)))))
+                                         (close-fork-world! fork :discard default-close-deadline-ms))
+                                       (fork-discarded! fork true payload after-discard!))}))
       (let [report (settlement-report fork)]
         (when-not (:complete? report)
           (track-settlement-close! fork :discard)
@@ -3005,21 +3013,25 @@
    `settlement-report`: whether its runtime closed, its stores were cleaned
    and its hook ran, `:complete?` when all did), {:outcome :lost :settlement s :in-progress? b} (a merge holds
    or settled it; this call did nothing), or {:outcome :gone} (a `:none`
-   fork that left the registry without a recorded settlement)."
-  [fork]
-  (assert-not-run-world-user! fork)
-  (assert-settlement-released! fork :discard)
-  (cond
-    (fork-handle fork) (discard-ctx! fork)
+   fork that left the registry without a recorded settlement).
+   For a `:ctx` fork `:claim!` runs only when the layer wins the discard
+   claim, before any cleanup. `:after-discard!` runs in the settlement
+   hook, including any retry."
+  ([fork] (discard-outcome fork nil))
+  ([fork opts]
+   (assert-not-run-world-user! fork)
+   (assert-settlement-released! fork :discard)
+   (cond
+     (fork-handle fork) (discard-ctx! fork opts)
 
-    (rreg/lookup (:id fork)) (discard-none! fork)
+     (rreg/lookup (:id fork)) (discard-none! fork)
 
-    :else
-    (let [done (settlement fork)
-          held (settlement-claim fork)]
-      (cond (= {:op :discarded} done) {:outcome :discarded}
-            (or done held) {:outcome :lost :settlement (or done held) :in-progress? (nil? done)}
-            :else {:outcome :gone}))))
+     :else
+     (let [done (settlement fork)
+           held (settlement-claim fork)]
+       (cond (= {:op :discarded} done) {:outcome :discarded}
+             (or done held) {:outcome :lost :settlement (or done held) :in-progress? (nil? done)}
+             :else {:outcome :gone})))))
 
 (defn discard-deferred
   "Consume the host-owned discard side of a deferred Run world.
@@ -3051,9 +3063,8 @@
                           :fork/id (:id fork)})))
        (swap! (:meta fork) assoc :settlement-claim :discard)))
    (try
-     (binding [*deferred-settlement-authority* (:id fork)
-               *after-deferred-discard* after-discard!]
-       (discard fork))
+     (binding [*deferred-settlement-authority* (:id fork)]
+       (discard-outcome fork {:after-discard! after-discard!}))
      (catch Throwable error
        (if (#{:incomplete :discarded} (fork-status fork))
          (throw error)

@@ -9,6 +9,7 @@
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing use-fixtures]]
             [datahike.api :as dh]
+            [datahike.connections :as dh-connections]
             [datahike.gc :as gc]
             [dvergr.agent.environment :as environment]
             [dvergr.agent.evaluation :as evaluation]
@@ -345,6 +346,70 @@
       (resource/install-connection! conn id chat-id)
       {:room (d/make-room {:id id :ctx (rctx/world) :store (datahike-store/make conn)})
        :conn conn :cfg cfg})))
+
+(deftest a-review-discard-keeps-its-recovery-marker-and-intended-reason
+  (let [{:keys [room conn cfg]} (datahike-room "ack-review-discard")
+        original run/update-durable-settlement!]
+    (try
+      (let [r (evaluate! room (team {:kind :echo})
+                         (definition :test/review-discard {:world {:isolation :ctx :settlement :review}})
+                         (evaluator (atom 0)) {})
+            run-id (get-in r [:value :run/id])
+            fork (registry/lookup (get-in r [:value :run/result :run/world]))
+            failed (fn [f]
+                     (with-redefs [run/update-durable-settlement!
+                                   (fn [owner id status reason]
+                                     (if (and (= id run-id) (= :first-reason reason))
+                                       (throw (ex-info "settlement write unavailable" {}))
+                                       (original owner id status reason)))]
+                       (f)))]
+        (is (some? fork) (pr-str (:error r)))
+        (failed
+         (fn []
+           (is (false? (:ok? (forks/discard! fork :first-reason))))
+           (is (d/room-closed? fork) "runtime and registration were closed before the durable write")
+           (is (= :stuck (:status (d/close-room! fork {:deadline-ms 5000}))))
+           (is (false? (:ok? (forks/discard! fork :second-reason))))
+           (is (contains? (d/resume-settlement-closes! (:id room) 5000) (:id fork)))
+           (binding [dh-connections/*connections* (atom {})]
+             (let [reader (dh/connect (assoc-in cfg [:writer :writer-ownership] :shared))]
+               (try
+                 (is (not (identical? conn reader)))
+                 (let [reopened (assoc room :store (datahike-store/make reader))]
+                   (is (= :discard-recovery-required (:run/settlement-reason (run/run reopened run-id)))))
+                 (finally (dh/release reader)))))))
+        (let [replacement (d/make-room {:id (:id fork) :ctx (rctx/world)})]
+          (try
+            (is (= {} (d/resume-settlement-closes! (:id room) 5000)))
+            (is (identical? replacement (registry/lookup (:id fork))))
+            (finally (d/close-room! replacement))))
+        (is (= :first-reason (:run/settlement-reason (run/run room run-id))))
+        (is (:ok? (forks/discard! fork :third-reason)))
+        (is (= :first-reason (:run/settlement-reason (run/run room run-id)))))
+      (finally (d/close-room! room) (dh/release conn) (dh/delete-database cfg)))))
+
+(deftest a-cascading-discard-retains-a-failed-run-projection
+  (let [room (test-room "ack-cascade-discard")
+        parent (d/fork-room room {:isolation :ctx :clone-participants? false})
+        r (evaluate! room (team {:kind :echo})
+                     (definition :test/cascade-discard {:world {:isolation :ctx :settlement :review}})
+                     (evaluator (atom 0)) {:world-parent parent})
+        run-id (get-in r [:value :run/id])
+        fork (registry/lookup (get-in r [:value :run/result :run/world]))
+        original run/update-durable-settlement!]
+    (is (some? fork) (pr-str (:error r)))
+    (with-redefs [run/update-durable-settlement!
+                  (fn [owner id status reason]
+                    (if (and (= id run-id) (= :parent-discarded reason))
+                      (throw (ex-info "cascade write unavailable" {}))
+                      (original owner id status reason)))]
+      (d/discard parent)
+      (is (= :failed (:hook (d/settlement-report fork))))
+      (is (false? (:complete? (d/settlement-report fork))))
+      (is (contains? (d/resume-settlement-closes! (:id parent) 5000) (:id fork))))
+    (is (= {} (d/resume-settlement-closes! (:id parent) 5000)))
+    (is (:complete? (d/settlement-report fork)))
+    (is (= :parent-discarded (:run/settlement-reason (run/run room run-id))))))
 
 (defn- evaluate-with-effects! [room perform-effects!]
   (let [original @#'program/execute-program]

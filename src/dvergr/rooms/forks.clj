@@ -651,40 +651,48 @@
         {:ok? false :error "fork has no live parent in the registry"}))))
 
 (defn discard!
-  "Discard a fork (`discourse/discard`) — deletes its branches. Returns
-   {:ok? true} or {:ok? false :error ...}. An explicit reason lets trusted
-   policies distinguish rejection, evaluation policy, and failed certification."
+  "Discard a fork, writing the Run's final reason only after teardown joins.
+   During a `:ctx` discard the Run records `:discard-recovery-required`
+   until the layer acknowledges the settlement hook."
   ([fork]
    (discard! fork :review-rejected))
   ([fork reason]
    (try
      (require-settleable! fork :discard)
      (let [parent (rreg/lookup (:parent-id fork))
-           run-id (some-> fork :meta deref :run-id)]
-       (let [{:keys [outcome settlement in-progress?]} (d/discard-outcome fork)]
-         (cond
-           ;; another settlement holds the fork, or a merge settled it: this
-           ;; discard did nothing, and the Run's status is not a discard.
-           ;; One that lost to a completed discard writes it below: the
-           ;; winner may not have (a plain `d/discard`)
-           (and (= :lost outcome) (or in-progress? (not= :discarded (:op settlement))))
-           {:ok? false
-            :error (str "fork " (:id fork) (if in-progress? " is being " " was ") (name (:op settlement)))}
+           run-id (some-> fork :meta deref :run-id)
+           record (when (and parent run-id) (run-record-room fork parent))
+           complete! (fn []
+                       (when record
+                         (agent-run/update-durable-settlement! record run-id :discarded reason)))
+           {:keys [outcome settlement in-progress?]}
+           (d/discard-outcome fork
+                              (when record
+                                {:claim! #(agent-run/update-durable-settlement!
+                                           record run-id :discarded :discard-recovery-required)
+                                 :after-discard! complete!}))]
+       (cond
+         (and (= :lost outcome) (or in-progress? (not= :discarded (:op settlement))))
+         {:ok? false
+          :error (str "fork " (:id fork) (if in-progress? " is being " " was ") (name (:op settlement)))}
 
-           (or (= :discarded outcome)
-               (and (= :lost outcome) (not in-progress?) (= :discarded (:op settlement))))
-           (if (d/settlement-report fork)
-             (let [r (discard-result fork)]
-               (when (and parent run-id)
-                 (agent-run/update-durable-settlement! (run-record-room fork parent) run-id :discarded
-                                                       reason))
-               (if (:ok? r) {:ok? true} r))
-             (do (when (and parent run-id)
-                   (agent-run/update-durable-settlement! (run-record-room fork parent) run-id :discarded reason))
-                 {:ok? true}))
+         (or (= :discarded outcome)
+             (and (= :lost outcome) (not in-progress?) (= :discarded (:op settlement))))
+         (if (d/settlement-report fork)
+           (let [result (discard-result fork)]
+             (if (:ok? result)
+               (do
+                 ;; A completed low-level discard may have no Run projection.
+                 ;; Preserve the reason a previous workflow already recorded.
+                 (when (and record (not= :discarded (:run/settlement-status (agent-run/run record run-id))))
+                   (complete!))
+                 {:ok? true})
+               result))
+           (do (complete!) {:ok? true}))
 
-           :else {:ok? false :error "fork has no completed discard acknowledgement"})))
-     (catch Throwable t {:ok? false :error (.getMessage t)}))))
+         :else {:ok? false :error "fork has no completed discard acknowledgement"}))
+     (catch Throwable t
+       {:ok? false :error (ex-message t) :settlement (d/settlement-report fork)}))))
 
 ;; ---------------------------------------------------------------------------
 ;; Adoption (D1): a retained fork's settlement authority moves to an external
