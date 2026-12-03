@@ -115,48 +115,115 @@
           (#{\) \] \}} c) (recur (inc i) (dec depth) false false)
           :else (recur (inc i) depth false false))))))
 
+(def codecs
+  "The codecs a prepared byte entry may name; the codec travels with the ref."
+  #{:edn-v1 :utf8-v1 :json-v1})
+
+(defn prepare-bytes
+  "A prepared entry of raw `bytes` under `codec`: `{:ref :bytes :size :codec}`,
+   its ref the content id of exactly these bytes. Prepared bytes are host-only."
+  [codec bytes]
+  (when-not (and (contains? codecs codec) (bytes? bytes))
+    (throw (ex-info "Invalid prepared bytes" {:type ::invalid-request :codec codec})))
+  {:ref (blob/blob-id bytes) :bytes bytes :size (long (alength ^bytes bytes)) :codec codec})
+
+(defn publish-prepared!
+  "Publish prepared entries (`prepare-bytes`, `prepare-value`) under ONE
+   unreferenced-write guard, then call `(publish refs)` (the entries' refs, in
+   order) inside it. `publish` must finish the referencing transaction before
+   it returns. Every entry's ref is checked against its bytes before anything
+   is written; each distinct ref is written once. An entry `{:ref r :skip?
+   true}` is not written: `publish` must itself refuse unless `r` is rooted
+   at its transaction (a pre-transaction lookup is not enough)."
+  [store entries publish]
+  (when-not (instance? DatahikeArtifactStore store)
+    (throw (ex-info "Store has no guarded prepared publication" {:type ::unsupported-store})))
+  (doseq [{:keys [ref bytes skip?]} entries]
+    (when-not (uuid? ref)
+      (throw (ex-info "Invalid prepared entry" {:type ::invalid-request})))
+    (when-not (or skip? (and (bytes? bytes) (= ref (blob/blob-id bytes))))
+      (throw (ex-info "Prepared bytes do not match their identity" {:type ::identity-mismatch :ref ref}))))
+  (let [db @(:conn store)
+        backend (:store db)]
+    (guard/with-unreferenced-writes (ds/canonical-store-id backend (get-in db [:config :store]))
+      ;; Written under the guard even when the object exists: the write
+      ;; refreshes its timestamp, so an older unreferenced copy cannot race a
+      ;; concurrent sweep.
+      (reduce (fn [written {:keys [ref bytes skip?]}]
+                (if (or skip? (contains? written ref))
+                  written
+                  (do (k/bassoc backend ref bytes {:sync? true})
+                      (conj written ref))))
+              #{} entries)
+      (publish (mapv :ref entries)))))
+
+(defn get-bounded-bytes
+  "Read one managed UUID artifact's bytes, reading at most `max-bytes` + 1.
+   Returns `{:ref :bytes :size}`, or nil when absent. Verifies the content id
+   and, with `size`, the exact length. No legacy/unbounded fallback."
+  ([store ref max-bytes] (get-bounded-bytes store ref max-bytes nil))
+  ([store ref max-bytes size]
+   (when-not (and (uuid? ref) (integer? max-bytes) (pos? max-bytes)
+                  (< max-bytes Integer/MAX_VALUE)
+                  (or (nil? size) (and (integer? size) (<= 0 size max-bytes))))
+     (throw (ex-info "Invalid bounded artifact request" {:type ::invalid-request})))
+   (when-not (instance? DatahikeArtifactStore store)
+     (throw (ex-info "Store has no bounded managed artifact reader" {:type ::unsupported-store})))
+   (k/bget (:store @(:conn store)) ref
+           (fn [{:keys [input-stream blob]}]
+             (when (or input-stream blob)
+               (let [bytes (cond
+                             (instance? InputStream input-stream)
+                             (.readNBytes ^InputStream input-stream (int (inc max-bytes)))
+                             ;; Konserve's memory backend lends already-stored
+                             ;; bytes under :blob; it does not materialize IO.
+                             (and (bytes? blob)
+                                  (or (nil? input-stream) (identical? blob input-stream)))
+                             (do (when (> (alength ^bytes blob) max-bytes)
+                                   (throw (ex-info "Artifact exceeds read limit" {:type ::too-large})))
+                                 blob)
+                             :else (throw (ex-info "Artifact backend has no bounded streaming view"
+                                                   {:type ::unsupported-stream})))
+                     n (long (alength ^bytes bytes))]
+                 (when (> n max-bytes)
+                   (throw (ex-info "Artifact exceeds read limit" {:type ::too-large})))
+                 (when (and size (not= size n))
+                   (throw (ex-info "Artifact length does not match its declaration"
+                                   {:type ::size-mismatch :expected size :actual n})))
+                 (when-not (= ref (blob/blob-id bytes))
+                   (throw (ex-info "Artifact identity mismatch" {:type ::identity-mismatch})))
+                 {:ref ref :bytes bytes :size n})))
+           {:sync? true :streaming? true})))
+
+(defn- decode-utf8 ^String [^bytes bytes]
+  (let [decoder (doto (.newDecoder StandardCharsets/UTF_8)
+                  (.onMalformedInput CodingErrorAction/REPORT)
+                  (.onUnmappableCharacter CodingErrorAction/REPORT))]
+    (try (str (.decode decoder (java.nio.ByteBuffer/wrap bytes)))
+         (catch java.nio.charset.CharacterCodingException e
+           (throw (ex-info "Artifact is not valid UTF-8" {:type ::invalid-utf8} e))))))
+
+(defn get-bounded-text
+  "`get-bounded-bytes` plus a strict UTF-8 decode: `{:ref :size :text}`, or
+   nil when absent."
+  ([store ref max-bytes] (get-bounded-text store ref max-bytes nil))
+  ([store ref max-bytes size]
+   (when-let [{:keys [bytes] :as loaded} (get-bounded-bytes store ref max-bytes size)]
+     (-> loaded (dissoc :bytes) (assoc :text (decode-utf8 bytes))))))
+
 (defn get-bounded-value
   "Read one managed UUID artifact with an ACTUAL byte and parser-depth bound.
    No legacy/unbounded fallback. Returns nil when absent; verifies content ID."
   [store ref max-bytes]
-  (when-not (and (uuid? ref) (integer? max-bytes) (pos? max-bytes)
-                 (< max-bytes Integer/MAX_VALUE))
-    (throw (ex-info "Invalid bounded artifact request" {:type ::invalid-request})))
-  (when-not (instance? DatahikeArtifactStore store)
-    (throw (ex-info "Store has no bounded managed artifact reader" {:type ::unsupported-store})))
-  (k/bget (:store @(:conn store)) ref
-          (fn [{:keys [input-stream blob]}]
-            (when (or input-stream blob)
-              (let [bytes (cond
-                            (instance? InputStream input-stream)
-                            (.readNBytes ^InputStream input-stream (int (inc max-bytes)))
-                            ;; Konserve's memory backend lends already-stored
-                            ;; bytes under :blob; it does not materialize IO.
-                            (and (bytes? blob)
-                                 (or (nil? input-stream) (identical? blob input-stream)))
-                            (do (when (> (alength ^bytes blob) max-bytes)
-                                  (throw (ex-info "Artifact exceeds read limit" {:type ::too-large})))
-                                blob)
-                            :else (throw (ex-info "Artifact backend has no bounded streaming view"
-                                                  {:type ::unsupported-stream})))]
-                (when (> (alength ^bytes bytes) max-bytes)
-                  (throw (ex-info "Artifact exceeds read limit" {:type ::too-large})))
-                (when-not (= ref (blob/blob-id bytes))
-                  (throw (ex-info "Artifact identity mismatch" {:type ::identity-mismatch})))
-                (let [decoder (doto (.newDecoder StandardCharsets/UTF_8)
-                                (.onMalformedInput CodingErrorAction/REPORT)
-                                (.onUnmappableCharacter CodingErrorAction/REPORT))
-                      text (str (.decode decoder (java.nio.ByteBuffer/wrap bytes)))]
-                  (check-edn-depth! text)
-                  (with-open [reader (PushbackReader. (StringReader. text))]
-                    (let [eof (Object.)
-                          value (edn/read {:eof eof} reader)]
-                      (when (or (identical? eof value)
-                                (not (identical? eof (edn/read {:eof eof} reader))))
-                        (throw (ex-info "Artifact must contain one EDN value" {:type ::invalid-value})))
-                      {:value value :ref ref :size (long (alength ^bytes bytes))
-                       :codec :edn-v1}))))))
-          {:sync? true :streaming? true}))
+  (when-let [{:keys [text size]} (get-bounded-text store ref max-bytes)]
+    (check-edn-depth! text)
+    (with-open [reader (PushbackReader. (StringReader. text))]
+      (let [eof (Object.)
+            value (edn/read {:eof eof} reader)]
+        (when (or (identical? eof value)
+                  (not (identical? eof (edn/read {:eof eof} reader))))
+          (throw (ex-info "Artifact must contain one EDN value" {:type ::invalid-value})))
+        {:value value :ref ref :size size :codec :edn-v1}))))
 
 (defn publish-value!
   "Publish a payload reference, guarding managed bytes until publish returns.
