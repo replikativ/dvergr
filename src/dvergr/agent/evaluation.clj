@@ -776,7 +776,7 @@
 (defn- score!
   "Hold the deferred fork's stores until the synchronous scorer exits.
    Custody can abandon an evaluation before its scoring worker starts."
-  [{:keys [state fork cleanup! run-id result] :as ctx}]
+  [{:keys [state room fork cleanup! run-id result] :as ctx}]
   (let [exited (promise)
         held (swap! state #(if (= :running (:phase %))
                              (assoc % :phase :scoring :scorer-exited exited)
@@ -788,7 +788,10 @@
         fork exited
         (fn []
           (host-scope/on-cancel! #(swap! state (fn [s] (cond-> s (= :scoring (:phase s)) (assoc :phase :cancelled)))))
-          (scored-attempt ctx)))
+          (when (and (= :deferred (:run/settlement-status result)) (nil? fork))
+            (throw (ex-info "Deferred evaluation world is no longer available"
+                            {:type ::missing-evaluation-world :run/id run-id})))
+          (d/with-run-world-use! room (or fork room) #(scored-attempt ctx))))
       (catch Throwable error
         (let [cleanup (cleanup! fork (if (#{:cancelled :abandoned} (:phase @state))
                                        :evaluation-cancelled

@@ -579,6 +579,7 @@
         release (promise)
         entered (promise)
         read-available (promise)
+        nested-discard (promise)
         setup (evaluation/make-world-setup
                {:id :test/store :version 1 :basis "test:v1"
                 :prepare (fn [{world-room :room}]
@@ -596,6 +597,9 @@
         evaluator (evaluation/make-evaluator
                    {:id :test/exact :version 1 :basis "test:v1"
                     :observe (fn [{:keys [default result]}]
+                               (deliver nested-discard
+                                        (try (d/discard-outcome parent)
+                                             (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))
                                (deliver entered (:run/world result))
                                @release
                                (deliver read-available (dh/database-exists? cfg))
@@ -607,6 +611,7 @@
                                            {:world-setup setup :world-parent parent})]
           (try
             (let [fork (some-> (deref entered 10000 nil) registry/lookup)]
+              (is (= ::d/run-world-self-drain (deref nested-discard 0 nil)))
               (is (and fork (d/room-closed? fork)) "an ended Run's stores still belong to the scorer")
               (let [error (with-redefs [d/default-close-deadline-ms 0]
                             (try (d/discard-outcome parent)
