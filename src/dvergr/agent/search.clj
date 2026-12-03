@@ -202,10 +202,13 @@
       (and (= :merged (:run/settlement-status row))
            (not (teardown-recovery-reason row))))))
 
-(defn- recovery-result! [room member error]
+(defn- recovery-result! [room member fork error]
   (let [row (run/update-durable-settlement! room (run-id-of member)
                                             :recovery-required :settlement-incomplete
-                                            #(and (not (contains? #{:merged :discarded} (:run/settlement-status %)))
+                                            ;; An exact live substrate still reporting partial mutation
+                                            ;; overrides an older mistaken terminal projection.
+                                            #(and (identical? fork (rreg/lookup (:world member)))
+                                                  (incomplete? fork)
                                                   (not (teardown-recovery-reason %))))
         recovery (teardown-recovery-reason row)]
     (cond-> {:outcome :recovery-required :status :incomplete}
@@ -269,7 +272,7 @@
                      pending
                      (assoc pending :error (:error merged))
                      (incomplete? fork)
-                     (assoc (recovery-result! room member (:error merged)) :settlement report)
+                     (assoc (recovery-result! room member fork (:error merged)) :settlement report)
                      (and joined? (:ok? merged) (= :merged (:run/settlement-status run))
                           (nil? (rreg/lookup (:world member))))
                      {:outcome :merged :status :settled}
@@ -306,7 +309,7 @@
         pending (pending-teardown run report prior)]
     (cond
       pending (assoc pending :error (:search/error prior))
-      (incomplete? fork) (assoc (recovery-result! room member nil) :settlement report)
+      (incomplete? fork) (assoc (recovery-result! room member fork nil) :settlement report)
       (and (= :merged status) (nil? fork)) :merged
       ;; its substrate merged (recorded, or seen by this process), and its
       ;; settlement and cleanup have finished since

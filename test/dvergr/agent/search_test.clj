@@ -425,6 +425,7 @@
   (with-room :search-settlement-marker-race
     (fn [room]
       (let [[member] (held room 1 search/speculative-effects)
+            fork (rreg/lookup (:world member))
             run-id (get-in member [:attempt :attempt/receipt :attempt/run-id])
             update! run/update-durable-settlement!
             race #(update! room run-id :merged :merge-recovery-required)
@@ -438,8 +439,9 @@
           (is (false? (#'search/project-merged! room member)))
           (check)
           (update! room run-id :review :test-reset)
-          (is (= :merge-recovery-required
-                 (:recovery-reason (#'search/recovery-result! room member nil))))
+          (with-redefs [d/fork-status (constantly :incomplete)]
+            (is (= :merge-recovery-required
+                   (:recovery-reason (#'search/recovery-result! room member fork nil)))))
           (check))))))
 
 (deftest only-a-landed-merge-is-evidence
