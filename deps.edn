@@ -68,7 +68,7 @@
         ;; ead3734a: validate sandbox item work against its owning task scope.
         ;; #418: join managed fork cleanup before a room releases its stores.
         org.replikativ/spindel     {:git/url "https://github.com/replikativ/spindel"
-                                    :git/sha "a47a59cb71d8c51b99df48beefefd588efa5d579"
+                                    :git/sha "10eab1ff93512c5018594d76ad5005f43b9ca623"
                                     :exclusions [org.replikativ/yggdrasil]}
         ;; probabilistic inference in forkable worlds, split out of spindel:
         ;; the sandbox's infer/ and dist/ namespaces (foerster.core, .dist).
