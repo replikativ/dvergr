@@ -659,12 +659,14 @@
   [result durable execution]
   (let [{:keys [phase cleanup candidate-returned? overdue-ms]} execution
         status (:run/status result)
+        model-failure? (= :model (get-in result [:run/metrics :failure :kind]))
         deadline? (= :deadline (:run/reason durable))]
     (cond
       (not= :candidate phase) :candidate-not-entered
       (not= :ok cleanup) :cleanup-failed
       (and (= :completed status) overdue-ms) :overdue-completion
-      (and deadline? candidate-returned? (not overdue-ms)) :late-publication)))
+      (and (= :failed status) model-failure? overdue-ms) :overdue-model-failure
+      (and deadline? candidate-returned?) :late-publication)))
 
 (defn- discard-once
   "A discard of the uncertified world, run once whatever asks first (the

@@ -339,13 +339,24 @@
 (defn- cancelled! [run-id]
   (throw (ex-info "Run cancelled" {:type ::cancelled :run/id run-id})))
 
+(defn- enter-candidate! [{:keys [run-id phase deadline-at] :as rc}]
+  (when (cancel-requested? rc)
+    (cancelled! run-id))
+  (when-not (= :candidate @phase)
+    (when-let [deadline @deadline-at]
+      (when (not (pos? (- deadline (System/nanoTime))))
+        (throw (ex-info "Run deadline expired before candidate entry"
+                        {:type ::candidate-entry-expired :run/id run-id}))))
+    (reset! phase :candidate)))
+
 (defn- execute-deterministic-program
   "Interpret the deterministic program vocabulary. Returns a task of a
    ProgramResult (a child of the caller's run): a delay is a sleep of the
    Run's task, so cancelling the Run stops it."
-  [agent task]
+  [agent task rc]
   (let [{:keys [kind delay-ms reply result] :as program} (:agent/program agent)]
     (spindel/task
+     (enter-candidate! rc)
      (when (pos? (long (or delay-ms 0)))
        (spindel/sleep (long delay-ms)))
      (case kind
@@ -788,6 +799,7 @@
                                     (assoc :cancel? #(cancel-requested? rc)
                                            :dispatch-owner (:dispatch-owner rc)))]
                     (let [outcome (with-model-entry-checked rc run-id model-inputs [model-spec compaction]
+                                    (enter-candidate! rc)
                                     (chat-agent/run-agent-turn!
                                      chat-ctx
                                      {:provider (:provider model-spec)
@@ -983,6 +995,7 @@
                           chat-agent/*turn-failure* failure]
                   (with-model-entry-checked rc run-id [(:model inputs)]
                     [(:agent/model-policy pinned)]
+                    (enter-candidate! rc)
                     ((:run protocol)
                      {:control-room control-room
                       :room work-room
@@ -1040,11 +1053,12 @@
                     ;; the program's code acts in the Run's world: a `(task …)`
                     ;; it starts runs there
                     result (binding [spindel/*world* (:ctx work-room)]
-                             (sci-program/execute!
-                              (chat-context/sci-context-in chat-ctx (:ctx work-room))
-                              program task
-                              #(when (or @stopped? (.isInterrupted (Thread/currentThread)))
-                                 (interrupt/interrupt! "SCI program interrupted"))))]
+                             (let [sci-ctx (chat-context/sci-context-in chat-ctx (:ctx work-room))]
+                               (enter-candidate! rc)
+                               (sci-program/execute!
+                                sci-ctx program task
+                                #(when (or @stopped? (.isInterrupted (Thread/currentThread)))
+                                   (interrupt/interrupt! "SCI program interrupted")))))]
                 (select-keys result [:value]))))]
        (program-result :completed (:value outcome))))))
 
@@ -1054,7 +1068,7 @@
     :llm (execute-llm-program control-room work-room run-id chat-id agent task
                               trigger rc (::limits agent))
     :sci (execute-sci-program control-room work-room run-id chat-id agent task rc)
-    (execute-deterministic-program agent task)))
+    (execute-deterministic-program agent task rc)))
 
 (defn- execute-program
   "The Run's program, as a task (a child of the Run's task) of a ProgramResult."
@@ -1364,7 +1378,6 @@
              (throw (ex-info "Run resource allocation failed"
                              {:type ::resource-allocation-failed :run/id id}
                              t))))))
-     (reset! phase :candidate)
      (let [{status ::status value ::value reason ::reason diagnostic ::diagnostic}
            ;; the candidate's return (its value or its own failure) is the
            ;; deadline's boundary: when this task has it, on the monotonic
@@ -1379,7 +1392,8 @@
                r)
              (catch Throwable t
                (rethrow-cancelled t)
-               (reset! returned (System/nanoTime))
+               (when (= :candidate @phase)
+                 (reset! returned (System/nanoTime)))
                (throw t)))]
        (when (cancel-requested? rc)
          (cancelled! id))
@@ -1751,6 +1765,7 @@
           (throw t))))
     (let [outcome (atom nil)
           phase (atom :admitted)
+          deadline-at (atom nil)
           ended (promise)
           execution (atom nil)
           ctx {:control-room control-room :work-room work-room :run-world run-world
@@ -1758,12 +1773,13 @@
                         protocol (assoc ::protocol protocol)
                         resume (assoc ::resume (select-keys resume [:from :step :messages])))
                :task task :trigger trigger :id id :chat-id chat-id
-               :parent-run parent-run :resources resources :rc rc
+               :parent-run parent-run :resources resources
+               :rc (assoc rc :phase phase :deadline-at deadline-at)
                :allocation-state allocation-state :limits limits
                :prepare-world! prepare-world! :completion completion
                :outcome outcome :phase phase :ended ended :execution execution
                :world-finish world-finish
-               :returned (atom nil) :deadline-at (atom nil)}
+               :returned (atom nil) :deadline-at deadline-at}
           started (try
                     ;; the fork room's runtime owns the Run's work (O1, F9)
                     (d/spawn-run-in! work-room #(run-task-body ctx))

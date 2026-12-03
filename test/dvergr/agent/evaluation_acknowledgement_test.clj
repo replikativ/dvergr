@@ -18,9 +18,12 @@
             [dvergr.agent.run :as run]
             [dvergr.agent.trajectory :as trajectory]
             [dvergr.artifact :as artifact]
+            [dvergr.chat.agent :as chat-agent]
             [dvergr.chat.schema :as chat-schema]
+            [dvergr.chat.outcome :as turn-outcome]
             [dvergr.discourse :as d]
             [dvergr.effects :as effects]
+            [dvergr.model.providers :as providers]
             [dvergr.resource :as resource]
             [dvergr.room.registry :as registry]
             [dvergr.room.store :as room-store]
@@ -137,6 +140,50 @@
     (is (pos? (get-in (fault r) [:run/execution :overdue-ms])))
     (is (zero? @observed) "no quality verdict outside the budget")
     (is (= :completed (:run/status (only-run room))) "the durable Run is not rewritten")))
+
+(deftest a-deadline-during-protocol-initialization-is-a-host-fault
+  (let [room (test-room "ack-protocol-initialization")
+        observed (atom 0)
+        entries (atom 0)
+        initialized (promise)
+        protocol (evaluation/make-protocol
+                  {:id :test/slow-inputs
+                   :inputs (fn [_]
+                             (deliver initialized true)
+                             (Thread/sleep 1500)
+                             {})
+                   :run (fn [_] (swap! entries inc) {:claim 42})})
+        env (definition :test/protocol-initialization
+                        {:world {:settlement :discard :protocol (evaluation/protocol-ref protocol)}
+                         :limits {:timeout-ms 800 :on-timeout :verdict}})
+        r (evaluate! room (team {:kind :echo}) env (evaluator observed) {:protocol protocol})]
+    (is (realized? initialized))
+    (is (some? (:error r)) "the timeout is not a verdict about an unentered candidate")
+    (is (zero? @entries))
+    (is (zero? @observed))
+    (is (empty? (room-store/-list-attempts (:store room) (room-store/conversation-id room) {})))))
+
+(deftest a-model-failure-after-the-deadline-certifies-nothing
+  (let [room (test-room "ack-overdue-model-failure")
+        observed (atom 0)
+        env (definition :test/overdue-failure {:limits {:timeout-ms 1100 :on-timeout :verdict}})
+        team (roster/make-agent
+              (roster/make-roster)
+              {:id :candidate :tools #{}
+               :model-policy {:provider :test :model "codex-subscription-luna-6"}
+               :program {:kind :llm :max-model-steps 1 :auto-compact? false}})
+        real @#'program/remaining-ms
+        r (with-redefs [program/remaining-ms (fn [d] (+ 3000 (real d)))
+                        providers/ensure-initialized! (constantly nil)
+                        chat-agent/run-agent-turn! (fn [_ _]
+                                                     (Thread/sleep 1350)
+                                                     turn-outcome/repeated-tool-call)]
+            (evaluate! room team env (evaluator observed) {}))]
+    (is (= :overdue-model-failure (:fault (fault r))))
+    (is (pos? (get-in (fault r) [:run/execution :overdue-ms])))
+    (is (zero? @observed))
+    (is (= [:failed :repeated-tool-call] ((juxt :run/status :run/reason) (only-run room))))
+    (is (empty? (room-store/-list-attempts (:store room) (room-store/conversation-id room) {})))))
 
 (deftest a-completion-by-the-deadline-is-scored
   (let [room (test-room "ack-in-time")
