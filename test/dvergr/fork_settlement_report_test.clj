@@ -6,6 +6,7 @@
    (`d/resume-settlement-closes!`, the parent's close) and is never reported
    as a finished settlement."
   (:require [clojure.test :refer [deftest is testing]]
+            [datahike.api :as dh]
             [dvergr.agent.world :as world]
             [dvergr.catalog.workspace :as workspace]
             [dvergr.discourse :as d]
@@ -169,13 +170,13 @@
           (let [{:keys [outcome settlement]} (deref discarded 5000 ::timeout)]
             (is (= :discarded outcome))
             (is (false? (:complete? settlement)))
-            (is (= #{(:id child)} (get-in settlement [:runtime :open :descendant-settlements])))
-            (is (not (spindel/complete? (:ctx outer)))
-                "the outer world's stores stay available for the pending child"))
+            (is (= :pending (:cleanup settlement))
+                "the outer stores wait for the child's acknowledgement"))
           (let [report (d/settlement-report child)]
             (is (= {:open {:interpreter-cleanup "cascaded native cleanup unavailable"}} (:runtime report))
                 (pr-str report))
-            (is (= :failed (:hook report)))
+            (is (= :failed (:cleanup report)))
+            (is (= :pending (:hook report)))
             (is (false? (:complete? report))))
           (is (= {} (d/resume-settlement-closes! (:id outer) 5000)))
           (is (= 2 @attempts) "the explicit retry owns the second native cleanup")
@@ -221,3 +222,36 @@
         (deliver release true)
         (d/discard outer)
         (d/close-room! parent)))))
+
+(deftest a-grandchild-retry-retains-its-parents-workspace
+  (let [room (d/make-room {:id (keyword (str "nested-settlement-" (random-uuid))) :ctx (rctx/world)})
+        fork #(d/fork-room % {:isolation :ctx :clone-participants? false})
+        outer (fork room)
+        middle (fork outer)
+        db (:config @(workspace/open-memory-workspace! middle))
+        tree {"/witness.txt" "needed by inner cleanup"}
+        _ (workspace/seed! middle tree)
+        inner (fork middle)
+        _ (interpreters/register! (sandbox/create-interpreter) (:ctx inner))
+        fail? (atom true)
+        read-on-retry (atom nil)
+        release! interpreters/release-world-entries!]
+    (try
+      (with-redefs [interpreters/release-world-entries!
+                    (fn [world]
+                      (when (identical? world (:ctx inner))
+                        (when @fail? (throw (ex-info "inner cleanup unavailable" {})))
+                        (reset! read-on-retry (workspace/read-tree middle "/")))
+                      (release! world))]
+        (is (false? (get-in (d/discard-outcome outer) [:settlement :complete?])))
+        (is (false? (:complete? (d/settlement-report inner))))
+        (is (= :pending (:cleanup (d/settlement-report middle))))
+        (is (dh/database-exists? db))
+        (reset! fail? false)
+        (is (= {} (d/resume-settlement-closes! room 5000)))
+        (is (= tree @read-on-retry))
+        (is (every? (comp :complete? d/settlement-report) [inner middle outer]))
+        (is (not (dh/database-exists? db))))
+      (finally
+        (reset! fail? false)
+        (d/close-room! room)))))

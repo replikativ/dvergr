@@ -349,11 +349,6 @@
       (write-kb! nested "nested work")
       (d/close-room! closed)
       (is (nil? (d/close-room! room)))
-      (let [deadline (+ (System/currentTimeMillis) 10000)]
-        ;; the record turns terminal before its hooks run: wait for those too
-        (while (and (some #(or (not= :discarded (d/fork-status %)) (registry/lookup (:id %))) forks)
-                    (< (System/currentTimeMillis) deadline))
-          (Thread/sleep 20)))
       (is (= #{:discarded} (into #{} (map d/fork-status) forks)))
       (is (empty? (keep #(registry/lookup (:id %)) forks)))
       (is (= #{:discarded} (into #{} (map (comp :status row)) forks)) "every fork row is terminal")

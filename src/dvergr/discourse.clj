@@ -1620,7 +1620,18 @@
                                                                         (throw e))))]
                                                          (when (= :stuck (:status r)) [(:id fork) (:open r)]))))
                                           (remove #(contains? held (:id %)) stuck-forks))
-                         open (cond-> open (seq open-forks) (assoc :forks open-forks))]
+                         ;; Engine completion starts the adapter's parent-ended cascade.
+                         ;; Its hooks may still need this root's stores and registry entry.
+                         children (when (and (world-owner? room) (nil? (fork-handle room))
+                                             (spindel/complete? (:ctx room)))
+                                    (ygg/await-child-settlements! (:ctx room) (remaining)))
+                         open (cond-> open
+                                (seq open-forks) (assoc :forks open-forks)
+                                (seq children)
+                                (update :settlement-closes merge
+                                        (into {} (map (fn [[id status]]
+                                                        [(get-in status [:meta :room-id] id) status]))
+                                              children)))]
                      (cond
                        open
                        (do (swap! (:meta room) update fork-transfer-state-key assoc
@@ -2091,13 +2102,6 @@
    (try
      (when record-room (track-settlement-close! fork :discard record-room))
      (when mark-pending! (mark-pending!))
-     ;; The layer's internal cascade and already released worlds skip our
-     ;; close callback. The Room still owes its native cleanup.
-     (when (and published?
-                (not (room-closed? fork))
-                (not (::settlement-runtime-closed? @(:meta fork)))
-                (nil? (:open (get @pending-closes (:incarnation fork)))))
-       (close-fork-world! fork :discard default-close-deadline-ms))
      (assert-settlement-close-joined! fork)
      (settlement-hooks! :discard fork payload)
      (when (and published?
@@ -2107,6 +2111,7 @@
                             :dvergr/origin (:id fork)
                             :reason (:reason payload)}))
      (when after-discard! (after-discard!))
+     (swap! pending-closes dissoc (:incarnation fork))
      (catch Throwable t
        (when published? (track-settlement-close! fork :discard))
        (throw t)))))
@@ -2238,14 +2243,6 @@
           #(cond-> (or % {:fork fork :operation operation :lock (Object.)})
              record-room (assoc :record-room record-room)))))
 
-(defn- pending-descendant-closes [fork]
-  (into #{}
-        (keep (fn [[_ {child :fork}]]
-                (when (and (not (identical? child fork))
-                           (some #(identical? % (:ctx fork)) (rest (fork-world-ancestry child))))
-                  (:id child))))
-        @pending-closes))
-
 (defn- close-fork-world!
   "Close a `:ctx` fork room's runtime as its settlement's close: fence it
    unless a stop already did, cancel what it runs, join its host operations
@@ -2268,18 +2265,10 @@
                   leases (preparation/join-room! fork (remaining))
                   runs-joined? (join-room-runs! fork admitted remaining)
                   owner-joined? (join-run-world-finish! fork remaining)]
-              (or (when-let [children (seq (pending-descendant-closes fork))]
-                    {:descendant-settlements (set children)})
-                  (when (or (seq leases) (not runs-joined?) (not owner-joined?))
+              (or (when (or (seq leases) (not runs-joined?) (not owner-joined?))
                     (cond-> (open-obligations fork admitted false)
                       (not owner-joined?) (assoc :owning-run (:run-id @(:meta fork)))))
-                  (join-room! fork admitted deadline)
-                  (when-not (or (room-closed? fork) (::settlement-runtime-closed? @(:meta fork)))
-                    (try
-                      (interpreters/finish-room-cleanup! fork)
-                      (swap! (:meta fork) assoc ::settlement-runtime-closed? true)
-                      nil
-                      (catch Throwable t {:interpreter-cleanup (ex-message t)})))))
+                  (join-room! fork admitted deadline)))
             (catch Throwable t
               {:close-error (ex-message t)}))]
       (if open
@@ -2289,17 +2278,20 @@
                #(if (contains? % (:incarnation fork)) (assoc-in % [(:incarnation fork) :open] nil) %)))
       open)))
 
-(defn- await-settlement-cleanup
-  "World completion schedules the layer's store cleanup off-gate. Sample its
-   acknowledgement within the original close deadline."
-  [f deadline]
-  (loop []
-    (let [status (ygg/status f)
-          remaining (- deadline (System/nanoTime))]
-      (if (and (= :pending (:cleanup status)) (pos? remaining))
-        (do (.sleep java.util.concurrent.TimeUnit/NANOSECONDS (min 1000000 remaining))
-            (recur))
-        status))))
+(defn- before-fork-store-cleanup! [fork operation]
+  ;; The adapter invokes this for explicit and parent-ended settlements,
+  ;; including one whose world completed before settlement started.
+  (when-not (or (room-closed? fork) (::settlement-runtime-closed? @(:meta fork)))
+    (when-let [open (close-fork-world! fork operation default-close-deadline-ms)]
+      (throw (ex-info "Fork runtime is still closing" {:open open})))
+    (try
+      (interpreters/finish-room-cleanup! fork)
+      (swap! (:meta fork) assoc ::settlement-runtime-closed? true)
+      (catch Throwable t
+        (track-settlement-close! fork operation)
+        (throw (ex-info "Fork interpreter cleanup is incomplete"
+                        {::runtime-open {:interpreter-cleanup (ex-message t)}} t)))))
+  nil)
 
 (defn- resume-settlement-close!
   "Retry the outstanding runtime close and layer cleanup of a fork incarnation."
@@ -2312,12 +2304,9 @@
           (if (= :settling (:status (ygg/status f)))
             {:settling true}
             (or (when open (close-fork-world! fork operation deadline-ms))
-                (let [{:keys [status cleanup hook-status]} (await-settlement-cleanup f deadline)
-                      error (when (or (= :incomplete status)
-                                      (and (not= :pending cleanup)
-                                           (or (= :failed cleanup) (= :failed hook-status))))
-                              (try (ygg/recover! f) nil
-                                   (catch Throwable t (ex-message t))))
+                (let [remaining (max 0 (quot (- deadline (System/nanoTime)) 1000000))
+                      error (try (ygg/await-settlement! f remaining) nil
+                                 (catch Exception e (ex-message e)))
                       report (settlement-report fork)]
                   (if (:complete? report)
                     (do (swap! pending-closes dissoc incarnation) nil)
@@ -2349,29 +2338,31 @@
    close left open: `{:open ...}`), `:cleanup` of its stores (`:done`,
    `:pending` until its world completes, `:failed`) and `:hook` (the
    settlement hook: `:completed`, `:failed`, `:pending`). `:complete?` when
-   all of it finished. Nil for a fork without a layer record."
+   the layer acknowledged settlement and runtime close finished. Outstanding
+   direct child obligations appear under `:pending-children`. Nil for a fork
+   without a layer record."
   [fork]
   (when-let [f (fork-handle fork)]
-    (let [{:keys [status cleanup hook-status close-report]} (ygg/status f)
+    (let [{:keys [status cleanup hook-status close-report last-error pending-children acknowledged?]} (ygg/status f)
           pending (get @pending-closes (:incarnation fork))
           runtime (cond
                     (:open pending) {:open (:open pending)}
+                    (and (= :failed cleanup) (::runtime-open (ex-data last-error)))
+                    {:open (::runtime-open (ex-data last-error))}
                     (and close-report (nil? pending) (not (spindel/complete? (:ctx fork))))
                     {:open close-report}
                     (not (spindel/complete? (:ctx fork))) {:open {:world :running}}
-                    (and (#{:merged :discarded} status)
+                    (and (#{:settling :merged :discarded} status)
                          (not (room-closed? fork))
                          (not (::settlement-runtime-closed? @(:meta fork))))
                     {:open {:interpreter-cleanup :pending}}
                     :else :closed)]
-      {:decision status
-       :runtime runtime
-       :cleanup cleanup
-       :hook hook-status
-       :complete? (and (#{:merged :discarded} status)
-                       (= :closed runtime)
-                       (contains? #{nil :done} cleanup)
-                       (contains? #{nil :completed} hook-status))})))
+      (cond-> {:decision status
+               :runtime runtime
+               :cleanup cleanup
+               :hook hook-status
+               :complete? (and (true? acknowledged?) (= :closed runtime))}
+        (seq pending-children) (assoc :pending-children pending-children)))))
 
 (defn- fork-new-entries
   "What a fork's bus logged after the fork point (host data, read before
@@ -2618,6 +2609,9 @@
                                     (cond-> {:meta {:room-id new-id :parent-id (:id room)
                                                     :origin-slug (or (:origin-slug @(:meta room)) (:slug room))}
                                              :journal journal-room-fork!
+                                             :before-cleanup (fn [{:keys [operation]}]
+                                                               (when @published?
+                                                                 (before-fork-store-cleanup! @child operation)))
                                              :on-discard (fn [payload]
                                                            (when-let [r @child] (fork-discarded! r @published? payload)))
                                              :init-state (rctx/birth-init token birth)}

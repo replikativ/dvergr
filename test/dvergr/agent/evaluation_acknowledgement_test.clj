@@ -427,6 +427,39 @@
     (is (:complete? (d/settlement-report fork)))
     (is (= :parent-discarded (:run/settlement-reason (run/run room run-id))))))
 
+(deftest a-root-close-retries-its-parent-ended-run-projection
+  (let [record-room (test-room "ack-close-record")
+        parent (test-room "ack-close-parent")
+        r (evaluate! record-room (team {:kind :echo})
+                     (definition :test/parent-ended {:world {:isolation :ctx :settlement :review}})
+                     (evaluator (atom 0)) {:world-parent parent})
+        run-id (get-in r [:value :run/id])
+        fork (registry/lookup (get-in r [:value :run/result :run/world]))
+        original run/update-durable-settlement!
+        entered (promise)
+        unblock (promise)]
+    (is (some? fork) (pr-str (:error r)))
+    (with-redefs [run/update-durable-settlement!
+                  (fn [record id status reason]
+                    (when (and (= id run-id) (= :parent-ended reason))
+                      (when (deliver entered true) (deref unblock 10000 nil))
+                      (throw (ex-info "parent-ended Run write unavailable" {})))
+                    (original record id status reason))]
+      (let [closing (future (d/close-room! parent {:deadline-ms 5000}))]
+        (try
+          (is (true? (deref entered 5000 false)))
+          (is (false? (realized? closing)) "the journal writer still holds the root open")
+          (is (identical? fork (registry/lookup (:id fork))))
+          (finally (deliver unblock true)))
+        (let [result (deref closing 10000 ::timeout)]
+          (is (= :stuck (:status result)) (pr-str result))
+          (is (contains? (get-in result [:open :settlement-closes]) (:id fork)))
+          (is (identical? parent (registry/lookup (:id parent)))))))
+    (is (nil? (d/close-room! parent {:deadline-ms 5000})))
+    (is (nil? (registry/lookup (:id fork))))
+    (is (= [:discarded :parent-ended]
+           ((juxt :run/settlement-status :run/settlement-reason) (run/run record-room run-id))))))
+
 (deftest a-record-rooms-close-waits-for-a-discard-acknowledgment
   (let [record-room (test-room "ack-discard-record")
         world-parent (test-room "ack-discard-parent")
