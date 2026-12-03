@@ -191,8 +191,8 @@
 
 (deftest outer-discard-keeps-its-workspace-during-descendant-host-access
   (let [parent (d/make-room {:id (keyword (str "settle-cascade-workspace-" (random-uuid))) :ctx (rctx/world)})
-        _ (workspace/ensure-workspace! parent)
         outer (d/fork-room parent {:isolation :ctx :clone-participants? false})
+        _ (workspace/ensure-workspace! outer)
         _ (workspace/seed! outer {"/owned.txt" "outer overlay"})
         child (d/fork-room outer {:isolation :ctx :clone-participants? false})
         entered (promise)

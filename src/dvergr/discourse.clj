@@ -2686,7 +2686,11 @@
                          :token token :forked (volatile! nil)}
             rollback! (fn [a]
                         (rollback-fork-construction! a)
-                        (when-let [fork @(:forked a)] (discard-unpublished-fork! fork))
+                        (when-let [fork @(:forked a)]
+                          (discard-unpublished-fork! fork)
+                          ;; Publication may have claimed the completion
+                          ;; watcher before registration was refused.
+                          (interpreters/release-world-entries! (:world fork)))
                         (interpreters/drop-batch! token))]
         (try (construct-ctx-fork! room opts lease acquisition)
              (catch Throwable error
