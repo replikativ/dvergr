@@ -1,5 +1,0 @@
-{:paths ["."]
- :deps {org.clojure/clojure {:mvn/version "1.12.5"}
-        org.replikativ/datahike {:mvn/version "0.8.1910"}
-        org.replikativ/konserve {:mvn/version "0.9.394"}
-        org.replikativ/hasch {:mvn/version "0.4.104"}}}
