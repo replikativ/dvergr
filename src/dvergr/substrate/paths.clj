@@ -18,6 +18,11 @@
 
 (def ^:private home-atom (atom nil))
 
+(defn home-override
+  "The explicitly configured home, or nil when home resolution uses its defaults."
+  []
+  @home-atom)
+
 (defn set-home!
   "Override the state root from Clojure. Pass a path (String/File) or nil to
    fall back to the `DVERGR_HOME` env var / `./.dvergr` default."

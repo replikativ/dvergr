@@ -136,6 +136,17 @@ data. Each is its own operation.
 Rooms that end `:stuck` are reported; the control world stays alive while any room is registered,
 and a later `stop!` resumes [Q4].
 
+**L7 proof agenda.** For one exact native Room store acquisition, prove that release starts
+only after fresh admission is sealed and every reserved use has physically exited or been
+prevented from entering. A transfer to a child or cleanup must preserve the outstanding
+obligation until that successor exits. A stuck stop keeps the acquisition available to a retry.
+Reuse Spindel's `CloseLedger` and `published-close-sound` for acknowledgement accounting and
+Dvergr's `dvergr.agent.run.family/quiescent?` for sealed Run families. A runtime refinement
+must establish that the leases cover every store user and that acknowledgements follow the last
+possible store access, including transferred cleanup and native callbacks. Embedders must supply
+those guarantees for their own host operations. The stuck-stop trace exercises one leased host
+operation through timeout, exit, and release of the same connection on retry.
+
 **L8 Nothing outlives a closed room.** After a successful close no task, computation, offload,
 timer or subscription the room owned is live, and its world is complete. (Census-tested, §11.)
 

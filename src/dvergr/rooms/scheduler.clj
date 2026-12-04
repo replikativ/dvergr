@@ -159,6 +159,11 @@
 
 (defonce ^:private suspended (atom false))
 
+(defn suspended?
+  "Whether new rooms skip schedule registration."
+  []
+  @suspended)
+
 (defn suspend!
   "With `true`, rooms registered from now on get no scheduler: nothing of
    theirs fires (an experiment's home, `runner/open-home!`, whose daemon

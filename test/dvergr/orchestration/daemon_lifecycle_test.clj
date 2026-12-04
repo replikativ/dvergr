@@ -1,6 +1,7 @@
 (ns dvergr.orchestration.daemon-lifecycle-test
   "Standalone daemon lifecycle contracts. Never nested inside a live daemon fixture."
   (:require [clojure.test :refer [deftest is testing use-fixtures]]
+            [datahike.api :as dh]
             [dvergr.agent.run :as agent-run]
             [dvergr.clients.client :as client]
             [dvergr.discourse :as d]
@@ -9,6 +10,7 @@
             [dvergr.resource.lifecycle :as lifecycle]
             [dvergr.resource.recovery :as recovery]
             [dvergr.runtime.control :as control]
+            [dvergr.runtime.preparation :as preparation]
             [dvergr.room.store :as rstore]
             [dvergr.rooms :as droom]
             [dvergr.substrate.home-lock :as home-lock]
@@ -18,7 +20,8 @@
             [dvergr.substrate.paths :as paths]
             [dvergr.substrate.config :as config]
             [dvergr.security.allowlist :as allowlist]
-            [dvergr.test-registries :as test-registries]))
+            [dvergr.test-registries :as test-registries])
+  (:import [java.util.concurrent Semaphore]))
 
 (defn- tmp-db-path []
   (str (System/getProperty "java.io.tmpdir") "/dvergr-daemon-lifecycle-db-" (random-uuid)))
@@ -219,6 +222,61 @@
       (lifecycle/close-wallet! room run-id)
       (agent-run/finish! run-id :completed)
       {:room room :wallet run-id :holder holder :ledger (lifecycle/ledger-of room)})))
+
+(deftest room-store-release-follows-the-exact-host-users-exit
+  (let [daemon (daemon/start! {:db-path (tmp-db-path)})
+        slug "held-host-store"
+        _ (droom/create-room! {:slug slug :parent-id false})
+        room (registry/lookup (rstore/slug->room-id slug))
+        conn (:conn (:store room))
+        release dh/release
+        gate (Semaphore. 0)
+        entered (promise)
+        events (atom [])
+        record! (fn [event connection] (swap! events conj [event connection]))]
+    (is (some? conn))
+    (with-redefs [dh/release (fn [connection & args]
+                               (when (identical? conn connection)
+                                 (record! :native-release-invoked connection))
+                               (apply release connection args))]
+      (let [worker (future
+                     (let [count (preparation/with-host-operation!
+                                   room (fn [lease]
+                                          (record! :use-admitted conn)
+                                          (deliver entered lease)
+                                          (.acquireUninterruptibly gate)
+                                          (Thread/interrupted)
+                                          (dh/q '[:find (count ?e) . :where [?e :db/ident]]
+                                                (dh/db conn))))]
+                       (record! :use-exited conn)
+                       count))]
+        (try
+          (let [lease (deref entered 5000 nil)]
+            (is (some? lease))
+            (when lease
+              (is (identical? room (:room lease)))
+              (is (identical? lease (get-in @(:meta room) [preparation/leases-key (:id lease)])))
+              (let [result (daemon/stop! daemon {:deadline-ms 300})]
+                (is (= :stuck (:status result)))
+                (is (contains? (:rooms result) (:id room)))
+                (record! :stop-timed-out conn))
+              (is (identical? room (registry/lookup (:id room))))
+              (is (identical? lease (get-in @(:meta room) [preparation/leases-key (:id lease)])))
+              (is (false? ((:finished? lease))))
+              (is (= [:use-admitted :stop-timed-out] (mapv first @events)))
+              (.release gate)
+              (is (pos-int? (deref worker 5000 nil)) "the held use can still read its store after timeout")
+              (is (true? ((:finished? lease))))
+              (record! :retry-started conn)
+              (is (= :stopped (daemon/stop! daemon {:deadline-ms 5000})))
+              (record! :retry-returned conn)
+              (is (= [:use-admitted :stop-timed-out :use-exited :retry-started
+                      :native-release-invoked :retry-returned]
+                     (mapv first @events)))
+              (is (every? #(identical? conn (second %)) @events))))
+          (finally
+            (.release gate)
+            (deref worker 5000 nil)))))))
 
 (deftest a-stop-with-a-live-ledger-writer-keeps-its-stores-until-a-later-stop
   ;; the drain's ledgers are those of the stores the stop releases, so a

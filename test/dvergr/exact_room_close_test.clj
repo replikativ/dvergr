@@ -682,3 +682,27 @@
          (is (empty? @finals) "no runtime finalizer ran in either fork")
          (is (nil? (discourse/close-room! room)))
          (is (= [(:ctx room)] @finals) "it runs once, in the room's world, at its close"))))))
+
+(deftest shutdown-reports-a-room-already-closing
+  (fixture
+   (fn [make!]
+     (let [room (make! (keyword (str "shutdown-" (random-uuid))))
+           started (promise) interrupted (promise)
+           gate (CountDownLatch. 1)]
+       (discourse/on-each-message room (fn [_]
+                                         (deliver started true)
+                                         (await-uninterruptibly! gate interrupted)))
+       (discourse/post! room (discourse/message :human nil "hold" nil))
+       (try
+         (is (true? (deref started 5000 false)))
+         (let [closing (future (discourse/close-room! room {:deadline-ms 10000}))]
+           (try
+             (is (true? (deref interrupted 5000 false)))
+             (with-redefs [registry/list-rooms (constantly [room])]
+               (is (= {:closed [] :stuck {(:id room) {:settling true}}}
+                      (discourse/close-registered-rooms! {:deadline-ms 0}))))
+             (is (identical? room (registry/lookup (:id room))))
+             (finally (.countDown gate)))
+           (is (nil? (deref closing 5000 ::timeout)))
+           (is (nil? (registry/lookup (:id room)))))
+         (finally (.countDown gate)))))))
