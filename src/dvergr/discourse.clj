@@ -1495,6 +1495,16 @@
                     (or hook-error last-error) (assoc :error (ex-message (or hook-error last-error))))]))
           (ygg/await-child-settlements! (:ctx room) (remaining)))))
 
+(declare close-room!)
+
+(defn- close-for-shutdown! [room deadline-ms]
+  (try
+    (close-room! room {:deadline-ms deadline-ms})
+    (catch clojure.lang.ExceptionInfo error
+      (if (#{::room-lifecycle-in-progress ::rreg/lifecycle-in-progress} (:type (ex-data error)))
+        {:status :stuck :room-id (:id room) :open {:settling true}}
+        (throw error)))))
+
 (defn close-room!
   "Close `room`: everything it ran stops and is joined, then it leaves the
    registry.
@@ -1576,11 +1586,7 @@
                        ;; parent-ended rule)
                        ;; one settling right now is reported like a stuck one
                          stuck-forks (into stuck-forks
-                                           (filter #(= :stuck (:status (try (close-room! % {:deadline-ms (remaining)})
-                                                                            (catch clojure.lang.ExceptionInfo e
-                                                                              (if (= ::room-lifecycle-in-progress (:type (ex-data e)))
-                                                                                {:status :stuck}
-                                                                                (throw e)))))))
+                                           (filter #(= :stuck (:status (close-for-shutdown! % (remaining)))))
                                          ;; a Run world is its Run's to end (below)
                                            (remove run-world? (ctx-forks-of room)))
                        ;; Ending an ancestor world would cascade through the
@@ -1602,11 +1608,7 @@
                        ;; a Run world its ended Run left open (a refused
                        ;; merge reopens it for review) closes like any fork
                          stuck-forks (into stuck-forks
-                                           (filter #(= :stuck (:status (try (close-room! % {:deadline-ms (remaining)})
-                                                                            (catch clojure.lang.ExceptionInfo e
-                                                                              (if (= ::room-lifecycle-in-progress (:type (ex-data e)))
-                                                                                {:status :stuck}
-                                                                                (throw e)))))))
+                                           (filter #(= :stuck (:status (close-for-shutdown! % (remaining)))))
                                            (remove #(contains? live-run-worlds (:id %))
                                                    (filterv run-world? (ctx-forks-of room))))
                          held (into held (map (fn [[fork-id run-id]] [fork-id {:run run-id}])) live-run-worlds)
@@ -1624,11 +1626,7 @@
                                     :else (join-room! room admitted-run-ids deadline))
                        ;; still stuck: reported, and they stay registered
                          open-forks (into held (keep (fn [fork]
-                                                       (let [r (try (close-room! fork {:deadline-ms (remaining)})
-                                                                    (catch clojure.lang.ExceptionInfo e
-                                                                      (if (= ::room-lifecycle-in-progress (:type (ex-data e)))
-                                                                        {:status :stuck :open {:settling true}}
-                                                                        (throw e))))]
+                                                       (let [r (close-for-shutdown! fork (remaining))]
                                                          (when (= :stuck (:status r)) [(:id fork) (:open r)]))))
                                           (remove #(contains? held (:id %)) stuck-forks))
                          children (open-child-settlements room remaining)
@@ -1685,7 +1683,7 @@
      (doseq [room rooms
              :when (not (run-world? room))]
        (when-not (room-closed? room)
-         (close-room! room {:deadline-ms 0})))
+         (close-for-shutdown! room 0)))
      (let [result
            (reduce (fn [acc room]
                      (let [live-run (when (and (run-world? room) (not (room-closed? room)))
@@ -1695,7 +1693,7 @@
                                     ;; its Run outlived its parent's close: not closed under it
                                     live-run {:status :stuck :open {:run live-run}}
                                     (room-closed? room) nil
-                                    :else (close-room! room {:deadline-ms (max 0 (quot (- deadline (System/nanoTime)) 1000000))}))]
+                                    :else (close-for-shutdown! room (max 0 (quot (- deadline (System/nanoTime)) 1000000))))]
                        (if (= :stuck (:status result))
                          (assoc-in acc [:stuck (:id room)] (:open result))
                          (update acc :closed conj (:id room)))))
@@ -2019,11 +2017,7 @@
                          forks)]
      (reduce
       (fn [acc fork]
-        (let [r (try (close-room! fork {:deadline-ms (max 0 (quot (- deadline (System/nanoTime)) 1000000))})
-                     (catch clojure.lang.ExceptionInfo e
-                       (if (= ::room-lifecycle-in-progress (:type (ex-data e)))
-                         {:status :stuck :open {:settling true}}
-                         (throw e))))
+        (let [r (close-for-shutdown! fork (max 0 (quot (- deadline (System/nanoTime)) 1000000)))
               acc (if (get abandoned (:id (root-of fork)))
                     (update acc :abandoned conj (:id fork))
                     (update acc :not-abandoned conj (:id fork)))]
