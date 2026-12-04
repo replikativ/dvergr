@@ -68,7 +68,7 @@
         ;; ead3734a: validate sandbox item work against its owning task scope.
         ;; #418: join managed fork cleanup before a room releases its stores.
         org.replikativ/spindel     {:git/url "https://github.com/replikativ/spindel"
-                                    :git/sha "2339ef307eb0a7ebd833fa52870c9cd105369644"
+                                    :git/sha "4707272059dada7d773bca389954a098c8b83d83"
                                     :exclusions [org.replikativ/yggdrasil]}
         ;; probabilistic inference in forkable worlds, split out of spindel:
         ;; the sandbox's infer/ and dist/ namespaces (foerster.core, .dist).
@@ -83,7 +83,7 @@
         ;; 5e8b04bb (#120): cancellation at a chain's start.
         ;; d3bd13cc (#121): on Spindel 6d1210d3; a parked inference's cancel.
         org.replikativ/foerster    {:git/url "https://github.com/replikativ/foerster"
-                                    :git/sha "ff6089a566261a30225ac6c27d5616194f6b0652"
+                                    :git/sha "7b18c2fb38bd9a32e0b013dcb80aec83f52d76c7"
                                     :exclusions [org.replikativ/spindel]}
 
         ;; muschel — bash → AST → safely runnable shell.
