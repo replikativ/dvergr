@@ -85,8 +85,13 @@ is three steps:
 - `(dvergr.agent.experiment.runner/run-in room opts)` runs the experiment in a room of that
   home, as a Spin.
 - `(dvergr.agent.experiment.runner/close-home! handle)` stops the daemon (and an MCP server a
-  candidate started) and gives the process back its previous home and Claude Code settings,
-  whatever happened.
+  candidate started). After shutdown is acknowledged it restores the previous home, scheduler
+  state and Claude Code settings.
+
+If shutdown times out with work still active, the process keeps the experiment home. The
+exception's data includes `:home`, the handle to pass back to `close-home!` when the outstanding
+work has exited. This also gives a caller of `with-home` a way to finish teardown. A retry with a
+handle whose close has already finished leaves the current home alone.
 
 `(dvergr.agent.experiment.runner/with-home dir f)` calls `(f daemon)` between the two. In a
 process that already runs a daemon, pass `run!` `:daemon` (and an `:experiment-id`) instead
