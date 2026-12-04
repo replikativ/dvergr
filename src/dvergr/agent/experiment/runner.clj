@@ -347,7 +347,72 @@
 
 (defn- current-daemon [] @@(load/resolve! 'dvergr.orchestration.daemon/current-daemon))
 
+(defn- current-control [] ((load/resolve! 'dvergr.runtime.control/current)))
+
 (defn- mcp-running? [] (:running ((load/resolve! 'dvergr.mcp.server/status))))
+
+(defonce ^:private active-home (atom nil))
+
+(defn- lifecycle-lock []
+  @(load/resolve! 'dvergr.orchestration.daemon/lifecycle-lock))
+
+(defn- finish-home!
+  [{:keys [daemon mcp-before? prev-home cc-before suspended-before?]} phase opts]
+  (let [[stop ack] (case phase
+                     :daemon ['dvergr.orchestration.daemon/stop! :stopped]
+                     :abort ['dvergr.orchestration.daemon/abort-start! :aborted]
+                     :restore [nil nil])
+        args (cond-> [] daemon (conj daemon) opts (conj opts))
+        result (when stop (apply (load/resolve! stop) args))]
+    (if (= result ack)
+      (do
+        ;; Keep the acknowledgement even if process-global restoration throws.
+        (swap! active-home assoc :phase :restore)
+        (when (and (not mcp-before?) (mcp-running?))
+          ((load/resolve! 'dvergr.mcp.server/stop!)))
+        (sdb/reset-conn!)
+        (cc/restore-settings! cc-before)
+        (paths/set-home! prev-home)
+        (room-scheduler/suspend! suspended-before?)
+        (reset! active-home nil)
+        nil)
+      {:result result})))
+
+(defn close-home!
+  "Close this runner home and restore process globals after the daemon
+   acknowledges shutdown. If cleanup is unfinished or throws, ex-data
+   contains :home, the exact handle to pass back here to retry. If shutdown
+   returned a nonterminal result, ex-data also contains :result. Accepts
+   daemon shutdown options, such as :deadline-ms, on retry. A previously
+   closed handle is safe to pass again."
+  ([home] (close-home! home nil))
+  ([home opts]
+   (locking (lifecycle-lock)
+     (when-let [{:keys [handle phase owned-control]} @active-home]
+       (when (identical? home handle)
+         (swap! active-home assoc :closing? true)
+         (let [data {:type ::home-close-incomplete :home home}
+               unfinished (try
+                            (let [running (current-daemon)
+                                  control (when-not (= phase :daemon) (current-control))]
+                              (when (or (and running (not (identical? running (:daemon home))))
+                                        (and control (or (= phase :restore)
+                                                         (not (identical? control owned-control)))))
+                                (throw (ex-info "A different runtime now owns the process" {}))))
+                            (finish-home! home phase opts)
+                            (catch Throwable t
+                              (throw (ex-info "Could not close the experiment home" data t))))]
+           (when unfinished
+             (throw (ex-info "Experiment home shutdown needs a retry" (merge data unfinished))))))))))
+
+(defn- close-home-after-error!
+  [home failure]
+  (try
+    (close-home! home)
+    (catch Throwable cleanup
+      (.addSuppressed cleanup failure)
+      (throw cleanup)))
+  (throw failure))
 
 (defn open-home!
   "Make `dir` the process's dvergr home and start a headless daemon on it:
@@ -357,7 +422,8 @@
    registered there; a moved home is adopted, a copied one refused
    (`dvergr.system.home/claim!`). Refuses a directory of the old experiment
    layout, and a process that already runs a daemon (run in its home with
-   `run!`'s `:daemon`, or `run-in`). Returns the handle `close-home!` takes."
+   `run!`'s `:daemon`, or `run-in`). Returns the handle `close-home!` takes.
+   On failed startup, incomplete cleanup throws with a :home retry handle."
   [dir]
   (when-not dir
     (throw (ex-info "An experiment needs a home directory (:dir)" {:type ::no-home})))
@@ -366,57 +432,48 @@
                          "home/), which this version neither reads nor resumes. Start a new home "
                          "elsewhere; the old directory stays as it is.")
                     {:type ::old-layout :dir (str dir)})))
-  (when (current-daemon)
-    (throw (ex-info (str "This process runs a daemon: an experiment runs in its home (run! with "
-                         ":daemon, or run-in), not in a home of its own")
-                    {:type ::daemon-running :dir (str dir)})))
-  (let [prev @@#'paths/home-atom
-        mcp-before? (mcp-running?)
-        ;; the home's daemon configures Claude Code process-wide
-        cc-before (cc/settings-snapshot)
-        suspend! room-scheduler/suspend!
-        back! (fn []
-                (suspend! false)
-                (sdb/reset-conn!)
-                (paths/set-home! prev)
-                (cc/restore-settings! cc-before))]
-    (paths/set-home! (.getCanonicalPath (io/file dir)))
-    (sdb/reset-conn!)
-    ;; the home's rooms run no schedules: a benchmark (or reading a report)
-    ;; must not fire what was deployed there
-    (suspend! true)
-    (try
-      {:dir (str dir) :prev-home prev :mcp-before? mcp-before? :cc-before cc-before
-       :daemon ((load/resolve! 'dvergr.orchestration.daemon/start!) {:agents {} :headless? true :gc false})}
-      (catch Throwable t
-        ;; a start that failed halfway returned no daemon to stop: undo what
-        ;; it began (the GC loop, the room contexts and their stores)
-        (try ((load/resolve! 'dvergr.orchestration.daemon/abort-start!)) (catch Throwable _ nil))
-        (back!)
-        (throw t)))))
-
-(defn close-home!
-  "Stop the daemon `open-home!` started (and the MCP server a candidate
-   started) and give the process back the home and Claude Code settings it
-   had."
-  [{:keys [daemon prev-home mcp-before? cc-before]}]
-  (try
-    (when daemon ((load/resolve! 'dvergr.orchestration.daemon/stop!) daemon))
-    (finally
-      (try (when (and (not mcp-before?) (mcp-running?))
-             ((load/resolve! 'dvergr.mcp.server/stop!)))
-           (catch Throwable _ nil))
-      (room-scheduler/suspend! false)
-      (sdb/reset-conn!)
-      (paths/set-home! prev-home)
-      (when cc-before (cc/restore-settings! cc-before)))))
+  (locking (lifecycle-lock)
+    (when-let [{:keys [handle closing?]} @active-home]
+      (when closing?
+        (throw (ex-info "An experiment home's cleanup is still pending"
+                        {:type ::home-close-incomplete :home handle}))))
+    (when (or @active-home (current-daemon) (current-control))
+      (throw (ex-info (str "This process runs a daemon: an experiment runs in its home (run! with "
+                           ":daemon, or run-in), not in a home of its own")
+                      {:type ::daemon-running :dir (str dir)})))
+    (let [path (.getCanonicalPath (io/file dir))
+          start! (load/resolve! 'dvergr.orchestration.daemon/start!)
+          home {:dir (str dir)
+                :prev-home (paths/home-override)
+                :mcp-before? (mcp-running?)
+                :cc-before (cc/settings-snapshot)
+                :suspended-before? (room-scheduler/suspended?)}]
+      (reset! active-home {:handle home :phase :restore})
+      (try
+        (paths/set-home! path)
+        (sdb/reset-conn!)
+        ;; Opening an experiment or reading a report never runs its schedules.
+        (room-scheduler/suspend! true)
+        (reset! active-home {:handle home :phase :abort})
+        (let [daemon (start! {:agents {} :headless? true :gc false})
+              started (assoc home :daemon daemon)]
+          (reset! active-home {:handle started :phase :daemon})
+          started)
+        (catch Throwable t
+          (when (= :abort (:phase @active-home))
+            (swap! active-home assoc :owned-control (current-control)))
+          (close-home-after-error! home t))))))
 
 (defn with-home
-  "`(f daemon)` with `dir` as the home (`open-home!`), closed whatever happens."
+  "Run `(f daemon)` with `dir` as the home and close it on exit. If cleanup
+   needs a retry, pass `:home` from the exception's ex-data to `close-home!`."
   [dir f]
-  (let [h (open-home! dir)]
-    (try (f (:daemon h))
-         (finally (close-home! h)))))
+  (let [home (open-home! dir)
+        result (try
+                 (f (:daemon home))
+                 (catch Throwable t (close-home-after-error! home t)))]
+    (close-home! home)
+    result))
 
 (defn- op
   "Op `k` on this home's daemon, as the local principal: the runner is the process."
@@ -506,7 +563,7 @@
      (try
        (let [r (only-room (:daemon h) room)]
          {:home h :room r :store (:store r) :room-id (store/conversation-id r)})
-       (catch Throwable t (close-home! h) (throw t))))))
+       (catch Throwable t (close-home-after-error! h t))))))
 
 (defn close-experiment [{:keys [home]}] (close-home! home))
 

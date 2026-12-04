@@ -164,3 +164,127 @@
         (is (= before (cc/settings-snapshot)))
         (is (thrown? Exception (runner/with-home (tmp) (fn [_] (throw (ex-info "x" {}))))))
         (is (= before (cc/settings-snapshot)))))))
+
+(defn- failure-from [f]
+  (try (f) nil (catch clojure.lang.ExceptionInfo e e)))
+
+(deftest unfinished-close-keeps-the-home-until-the-same-stop-is-acknowledged
+  (let [before (paths/home-override)
+        cc-before (cc/settings-snapshot)
+        dir (tmp)
+        status (atom {:status :stuck :control :running})
+        published (atom nil)
+        stopped (atom [])
+        mcp-running (atom false)
+        connection-resets (atom 0)
+        body-error (ex-info "experiment failed" {})]
+    (with-redefs [daemon/start! (fn [_]
+                                  (cc/configure! {:system-note "experiment"})
+                                  (Object.))
+                  daemon/stop! (fn [d & _] (swap! stopped conj d) @status)
+                  mcp/status (fn [] {:running @mcp-running})
+                  mcp/stop! (fn [] (reset! mcp-running false))
+                  dvergr.system.db/reset-conn! (fn [] (swap! connection-resets inc))]
+      (let [e (failure-from #(runner/with-home dir (fn [_]
+                                                     (reset! mcp-running true)
+                                                     (throw body-error))))
+            h (:home (ex-data e))]
+        (try
+          (is (= @status (:result (ex-data e))))
+          (is (= [body-error] (vec (.getSuppressed e))))
+          (is (= [(:daemon h)] @stopped))
+          (is (= (.getCanonicalPath (io/file dir)) (paths/home-override)))
+          (is (= "experiment" (:system-note (cc/settings-snapshot))))
+          (is (dvergr.rooms.scheduler/suspended?))
+          (is @mcp-running)
+          (is (= 1 @connection-resets))
+          (is (identical? h (:home (ex-data (failure-from #(runner/open-home! (tmp)))))))
+          (reset! status :stopped)
+          (runner/close-home! h {:deadline-ms 5000})
+          (is (= before (paths/home-override)))
+          (is (= cc-before (cc/settings-snapshot)))
+          (is (false? @mcp-running))
+          (is (= [(:daemon h) (:daemon h)] @stopped))
+          (let [other (runner/open-home! (tmp))]
+            (try
+              (let [other-dir (paths/home-override)
+                    resets @connection-resets]
+                (runner/close-home! h)
+                (is (= other-dir (paths/home-override)))
+                (is (= resets @connection-resets))
+                (is (= [(:daemon h) (:daemon h)] @stopped)))
+              (finally (runner/close-home! other))))
+          (finally
+            (reset! status :stopped)
+            (runner/close-home! h)))))))
+
+(deftest failed-start-retains-the-exact-abort-retry
+  (let [before (paths/home-override)
+        cc-before (cc/settings-snapshot)
+        dir (tmp)
+        attempt (atom 0)
+        startup-error (ex-info "startup failed" {})
+        abort-error (ex-info "abort failed" {})]
+    (with-redefs [daemon/start! (fn [_]
+                                  (cc/configure! {:system-note "failed start"})
+                                  (throw startup-error))
+                  daemon/abort-start! (fn [& _]
+                                        (case (swap! attempt inc)
+                                          1 (throw abort-error)
+                                          2 {:status :stuck :rooms [:room]}
+                                          :aborted))
+                  dvergr.system.db/reset-conn! (constantly nil)]
+      (let [e (failure-from #(runner/open-home! dir))
+            h (:home (ex-data e))]
+        (try
+          (is (identical? abort-error (ex-cause e)))
+          (is (= [startup-error] (vec (.getSuppressed e))))
+          (is (= (.getCanonicalPath (io/file dir)) (paths/home-override)))
+          (is (= "failed start" (:system-note (cc/settings-snapshot))))
+          (is (dvergr.rooms.scheduler/suspended?))
+          (is (identical? h (:home (ex-data (failure-from #(runner/open-home! (tmp)))))))
+          (let [e (failure-from #(runner/close-home! h))]
+            (is (= {:status :stuck :rooms [:room]} (:result (ex-data e))))
+            (is (identical? h (:home (ex-data e)))))
+          (is (= (.getCanonicalPath (io/file dir)) (paths/home-override)))
+          (runner/close-home! h)
+          (is (= 3 @attempt))
+          (is (= before (paths/home-override)))
+          (is (= cc-before (cc/settings-snapshot)))
+          (finally (runner/close-home! h)))))))
+
+(deftest failure-after-stop-retries-restoration-without-stopping-again
+  (let [before (paths/home-override)
+        stops (atom 0)
+        restore! cc/restore-settings!
+        fail-restore? (atom true)
+        failure (ex-info "restoring settings failed" {})]
+    (with-redefs [daemon/start! (constantly (Object.))
+                  daemon/stop! (fn [_] (swap! stops inc) :stopped)
+                  dvergr.system.db/reset-conn! (constantly nil)
+                  cc/restore-settings! (fn [settings]
+                                         (when (compare-and-set! fail-restore? true false)
+                                           (throw failure))
+                                         (restore! settings))]
+      (let [h (runner/open-home! (tmp))]
+        (try
+          (let [e (failure-from #(runner/close-home! h))]
+            (is (identical? h (:home (ex-data e))))
+            (is (identical? failure (ex-cause e))))
+          (is (= 1 @stops))
+          (runner/close-home! h)
+          (is (= 1 @stops))
+          (is (= before (paths/home-override)))
+          (finally (runner/close-home! h)))))))
+
+(deftest a-control-plane-without-a-daemon-prevents-opening-an-experiment-home
+  (let [calls (atom [])
+        before (paths/home-override)]
+    (with-redefs [dvergr.runtime.control/current (constantly (Object.))
+                  daemon/start! (fn [_] (swap! calls conj :start))
+                  daemon/abort-start! (fn [] (swap! calls conj :abort))
+                  dvergr.system.db/reset-conn! (fn [] (swap! calls conj :reset))]
+      (is (= :dvergr.agent.experiment.runner/daemon-running
+             (:type (ex-data (failure-from #(runner/open-home! (tmp)))))))
+      (is (empty? @calls))
+      (is (= before (paths/home-override))))))
