@@ -1973,8 +1973,6 @@
   [room]
   (filterv #(and (= (:id room) (:parent-id %)) (unsettled-fork? %)) (rreg/list-rooms)))
 
-(declare close-room!)
-
 (defn stop-forks!
   "Daemon stop (F11): every registered `:ctx` fork that is not settled has
    its settlement record abandoned to boot cleanup
