@@ -39,6 +39,28 @@
             [yggdrasil.gc :as yg]
             [yggdrasil.protocols :as yp]))
 
+(deftest orphan-sweep-counts-successful-removals-and-retries-the-rest
+  (let [pin :ws/dvergr-checkpoint.pinned
+        branches (atom #{pin :ws/orphan-a :ws/orphan-b})
+        fail? (atom true)]
+    (with-redefs [sdb/all-rooms (constantly [{:room/id :room}])
+                  rooms/room-ctx-for (constantly :world)
+                  rooms/room-repos (constantly [{:path "repo"}])
+                  systems/system (constantly :repo)
+                  gs/gy-connection (constantly :conn)
+                  gworkspace/list (fn [_] @branches)
+                  gworkspace/remove! (fn [_ branch]
+                                       (when (and (= :ws/orphan-a branch) @fail?)
+                                         (throw (ex-info "workspace busy" {})))
+                                       (swap! branches disj branch)
+                                       branch)]
+      (is (= 1 (rooms/gc-orphan-fork-branches!)))
+      (is (= #{pin :ws/orphan-a} @branches))
+      (reset! fail? false)
+      (is (= 1 (rooms/gc-orphan-fork-branches!)))
+      (is (= #{pin} @branches))
+      (is (zero? (rooms/gc-orphan-fork-branches!))))))
+
 (defn- git! [dir & args]
   (let [r (apply shell/sh "git" "-C" dir "-c" "user.email=t@t" "-c" "user.name=checkpoint-test" args)]
     (when-not (zero? (:exit r)) (throw (ex-info (str "git " (str/join " " args) ": " (:err r)) r)))

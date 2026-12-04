@@ -211,11 +211,12 @@
   #{:kb :msgs :data :book :mail})
 
 (defn- delete-branch! [sys branch]
-  (when (and (satisfies? yp/Branchable sys)
-             (not= branch (yp/current-branch sys))
-             (contains? (set (yp/branches sys)) branch))
-    (yp/delete-branch! sys branch)
-    true))
+  (when-not (satisfies? yp/Branchable sys)
+    (throw (ex-info "Cannot inspect the journaled Datahike branch" {:branch branch})))
+  (when (contains? (set (yp/branches sys)) branch)
+    (when (= branch (yp/current-branch sys))
+      (throw (ex-info "Cannot clean a journaled fork branch while it is current" {:branch branch})))
+    (yp/delete-branch! sys branch)))
 
 (defn room-system
   "`[handle meta]` of system `sid` in the world of the durable room `slug`,
@@ -239,7 +240,8 @@
    listed child-only stores deleted; the row becomes `:cleaned`. Its wallet
    is the ledger's: its cold-start recovery sealed it before the Room was
    admitted (`dvergr.resource.recovery/ensure-ledger-recovered!`). A row whose cleanup
-   fails stays for the next boot. Returns the cleaned fork ids."
+   fails stays for the next boot. An unresolved branch owner is retried; a
+   branch already absent from its resolved store is clean. Returns the cleaned fork ids."
   [{:keys [report! resolve-system] :or {resolve-system room-system}}]
   (reduce
    (fn [cleaned {:keys [status operation done locators parent-room origin-slug] :as row}]
@@ -252,7 +254,10 @@
            (cond
              child-only (child-only-cleanup {:sid sid :meta meta})
              branch
-             (when-let [[sys meta] (resolve-system origin-slug sid)]
+             (let [[sys meta] (resolve-system origin-slug sid)]
+               (when-not (and sys (:type meta))
+                 (throw (ex-info "Cannot resolve the owner of a journaled fork branch"
+                                 {:room origin-slug :system sid :branch branch})))
                (when (contains? datahike-types (:type meta))
                  (delete-branch! sys branch)))))
          (sdb/write-fork-row! fork-id {:status :cleaned})
