@@ -1152,7 +1152,9 @@
   workspace branch of a repository database is orphaned after hydration, except
   a Run checkpoint's pin (`dvergr.agent.checkpoint/pin-branch?`), which keeps a
   checkpoint's workspace for its resume. Each room's repositories are resolved
-  in the room's own world; a room without one (not hydrated) is skipped."
+  in the room's own world; a room without one (not hydrated) is skipped.
+  Returns the number of successful removals; a failed branch is listed again
+  on a later sweep if it remains."
   []
   (reduce
    (fn [n {:room/keys [id]}]
@@ -1161,12 +1163,17 @@
           (reduce
            (fn [m {:keys [path]}]
              (if-let [system (systems/system w (repo-system-name path))]
-               (let [conn (geschichte/gy-connection system)
-                     branches (remove checkpoint/pin-branch? (gworkspace/list conn))]
-                 (doseq [branch branches]
-                   (try (gworkspace/remove! conn branch)
-                        (catch Throwable _ nil)))
-                 (+ m (count branches)))
+               (let [conn (geschichte/gy-connection system)]
+                 (reduce (fn [removed branch]
+                           (try
+                             (gworkspace/remove! conn branch)
+                             (inc removed)
+                             (catch Throwable t
+                               (tel/log! {:level :warn :id :rooms/orphan-fork-removal-failed
+                                          :data {:room id :repo path :branch branch :error (ex-message t)}}
+                                         "Could not remove an orphan fork workspace")
+                               removed)))
+                         m (remove checkpoint/pin-branch? (gworkspace/list conn))))
                m))
            0 (room-repos id)))
        n))

@@ -253,6 +253,37 @@
           "each attempt reports the landed stores")
       (finally (close-ledger! ledger)))))
 
+(deftest boot-cleanup-retries-an-unresolved-branch
+  (let [{:keys [room] :as ledger} (ledger-room 1)
+        sid "room-kb-ledger"
+        kb (systems/system (:ctx room) sid)
+        fork-id (random-uuid)
+        row {:room :crashed-fork :parent-room (:id room) :origin-slug (:slug room)
+             :status :abandoned :locators {sid {:branch :orphan}}}]
+    (try
+      (yp/branch! kb :orphan)
+      (sdb/write-fork-row! fork-id row)
+      (is (not-any? #{fork-id} (forks/cleanup-fork-rows! {:resolve-system (constantly nil)})))
+      (is (= :abandoned (:status (sdb/fork-row fork-id))))
+      (is (contains? (set (yp/branches kb)) :orphan))
+      (is (not-any? #{fork-id} (forks/cleanup-fork-rows! {:resolve-system (constantly [:uninspectable {:type :kb}])})))
+      (is (= :abandoned (:status (sdb/fork-row fork-id))))
+      (let [on-orphan (yp/checkout kb :orphan)]
+        (try
+          (is (not-any? #{fork-id} (forks/cleanup-fork-rows! {:resolve-system (constantly [on-orphan {:type :kb}])})))
+          (is (= :abandoned (:status (sdb/fork-row fork-id))))
+          (is (contains? (set (yp/branches kb)) :orphan))
+          (finally (dh/release (:conn on-orphan)))))
+      ;; A prior attempt may already have removed the branch and lost the
+      ;; acknowledgement. Its resolved store can confirm absence on retry.
+      (yp/delete-branch! kb :orphan)
+      (let [resolver (fn [slug system-id]
+                       (when (= [(:slug room) sid] [slug system-id])
+                         [kb (get (systems/metas (:ctx room)) sid)]))]
+        (is (some #{fork-id} (forks/cleanup-fork-rows! {:resolve-system resolver})))
+        (is (= :cleaned (:status (sdb/fork-row fork-id)))))
+      (finally (close-ledger! ledger)))))
+
 (deftest boot-cleanup-keeps-a-store-whose-grant-the-merge-committed
   ;; a crash after the merge's settlement hook committed the grant of an
   ;; adopted child-only store, before the row ended: the store is the
