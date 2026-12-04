@@ -2,7 +2,7 @@
   "Daemon stop with a stuck room (spec L7, Q4): the stuck room stays
    registered and reachable with the control world and the root discourse
    room; a later stop resumes its join."
-  (:require [clojure.test :refer [deftest is testing]]
+  (:require [clojure.test :refer [deftest is testing use-fixtures]]
             [dvergr.actors :as actors]
             [dvergr.discourse :as d]
             [dvergr.orchestration.daemon :as daemon]
@@ -14,6 +14,12 @@
             [dvergr.system.rooms :as srooms]
             [org.replikativ.spindel.core :as spindel])
   (:import [java.util.concurrent CountDownLatch]))
+
+(use-fixtures :each
+  (fn [f] (with-redefs [daemon/current-daemon (atom nil)] (f))))
+
+(defn- publish-daemon! [control status]
+  (reset! daemon/current-daemon {:control control :status status}))
 
 (defn- await-uninterruptibly! [^CountDownLatch gate interrupted]
   (loop []
@@ -37,7 +43,7 @@
         ctl (control/create!)
         status (atom :running)
         root (d/make-room {:id (keyword (str "root-" (random-uuid))) :ctx (rctx/world)})
-        dmn {:status status :control ctl :discourse-room root}]
+        dmn (publish-daemon! ctl status)]
     (try
       (rreg/set-discourse-root! root)
       (let [room (stuck-room! gate interrupted)
@@ -118,7 +124,7 @@
   ;; released under it, and the stop is resumable
   (let [ctl (control/create!)
         status (atom :running)
-        dmn {:status status :control ctl}
+        dmn (publish-daemon! ctl status)
         entered (promise) release (promise)
         releases (atom 0)]
     (try
@@ -146,7 +152,7 @@
 (deftest stop-is-stuck-until-the-control-world-completes
   (let [ctl (control/create!)
         status (atom :running)
-        dmn {:status status :control ctl}
+        dmn (publish-daemon! ctl status)
         entered (promise) release (promise)
         home-released (atom 0)
         real-stop control/stop!]
@@ -173,7 +179,7 @@
 (deftest stop-keeps-the-stores-while-dashboard-stats-refresh-and-a-later-stop-resumes
   (let [ctl (control/create!)
         status (atom :running)
-        dmn {:status status :control ctl}
+        dmn (publish-daemon! ctl status)
         room (d/room :held-stats-at-stop (rctx/world))
         gate (CountDownLatch. 1)
         entered (promise)
@@ -280,7 +286,7 @@
           (is (true? (deref entered 5000 false)))
           (let [ctl (vreset! ctl* (control/create!))
                 room (vreset! room* (d/room :started-during-stats (rctx/world)))
-                dmn {:status (atom :running) :control ctl}]
+                dmn (publish-daemon! ctl (atom :running))]
             (deliver start-query true)
             (is (identical? room (deref querying 5000 nil)))
             (is (= {:status :stuck :rooms {:stats :running}}

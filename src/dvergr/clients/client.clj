@@ -44,7 +44,6 @@
             [dvergr.orchestration.tasks :as tasks]
             [dvergr.system.db :as sdb]
             [dvergr.audio.stt :as stt]
-            [dvergr.rooms.messages :as messages]
             [dvergr.substrate.geschichte :as geschichte]))
 
 ;; ============================================================================
@@ -66,9 +65,6 @@
 ;; Lifecycle — boot-lite-or-attach
 ;; ============================================================================
 
-;; the control plane of a lite daemon `start!` booted (nil when attached)
-(defonce ^:private !lite (atom nil))
-
 (defn start!
   "Ensure a daemon is attached. If one is running (`clj -M:cli` sets
    current-daemon), no-op (attach). Otherwise boot a lightweight daemon — its
@@ -79,34 +75,23 @@
   (locking daemon/lifecycle-lock
     (if @daemon/current-daemon
       :attached
-      (let [control (control/create!)]
-        (reset! !lite control)
-        (reset! daemon/current-daemon {:control control :status (atom :running) :config {}})
+      (do
+        (reset! daemon/current-daemon {::daemon/lite? true
+                                       :control (control/create!)
+                                       :status (atom :running)
+                                       :config {}})
         :booted-lite))))
 
 (defn stop!
-  "Tear down a lite daemon booted by `start!` (no-op when attached to a real
-   one): the daemon's teardown (`daemon/release-rooms!`: every registered
-   room closed, the ledgers of its stores drained, the stores released),
-   then the control plane. Returns :stopped, or {:status :stuck :rooms …}
-   when rooms or ledgers did not stop in time: everything stays, and a
-   later stop resumes."
+  "Stop the current daemon when it was booted by this client. Returns
+   :stopped, :attached-noop, or the daemon's stuck report. Later calls retry
+   a stuck stop."
   []
   (locking daemon/lifecycle-lock
-    (if-let [control @!lite]
-      ;; the daemon's teardown: a stuck one keeps everything a later stop
-      ;; resumes (the rooms, the stores, the control plane, this client)
-      (if-let [stuck (daemon/release-rooms! {})]
-        {:status :stuck :rooms stuck}
-        (do (try (messages/clear-all!) (catch Throwable _))
-            (if-not (control/stop! control)
-              ;; the control world still runs: the home stays claimed
-              {:status :stuck :control :running}
-              (do (reset! !lite nil)
-                  (daemon/release-home!)
-                  (reset! daemon/current-daemon nil)
-                  :stopped))))
-      :attached-noop)))
+    (let [instance @daemon/current-daemon]
+      (if (::daemon/lite? instance)
+        (daemon/stop! instance)
+        :attached-noop))))
 
 ;; ============================================================================
 ;; Rooms — the handle

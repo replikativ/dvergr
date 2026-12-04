@@ -55,6 +55,7 @@
             [dvergr.drive.blobs :as blobs]
             [dvergr.drive.integration :as drive-integration]
             [dvergr.rooms.subsystems :as subsystems]
+            [dvergr.rooms.messages :as messages]
             [dvergr.substrate.geschichte :as geschichte]
             ;; dvergr.web.server lives in src-clients/ and is loaded
             ;; opt-in via the :cli/:tui aliases. Use `web-server-fn`
@@ -795,7 +796,11 @@
    every start and stop of this process (`lifecycle-lock`). Returns the
    Daemon record."
   [config]
-  (locking lifecycle-lock (boot! config)))
+  (locking lifecycle-lock
+    (when (or @current-daemon (control/current))
+      (throw (ex-info "A daemon control plane is already running in this process"
+                      {:type ::control/already-running})))
+    (boot! config)))
 
 (defn- boot!
   "Start the daemon with the given configuration.
@@ -1157,10 +1162,9 @@
 
         (let [daemon-final (start-mcp! daemon-with-http (:mcp config))]
           (reset! status-a :running)
-          (reset! current-daemon daemon-final)
           (reset! starting-room nil)
           (tel/log! {:id :daemon/started :data {:agent-count (count (:agents config))}} "Daemon started")
-          daemon-final)))))
+          (reset! current-daemon daemon-final))))))
 
 (defn- release-rooms-after-forks!
   "`release-rooms!` once the forks stopped: the rooms (with what is left of
@@ -1280,7 +1284,9 @@
    2. Join stats refreshes, then close and join every Room with the time left
    3. Clear the host slots (root discourse room) and stop the control plane
 
-   Returns `:stopped`. Otherwise it returns `{:status :stuck …}` and a later
+   Returns `:stopped`, including on a retry after the same daemon stopped.
+   Only the current daemon can tear down process-wide resources. If work
+   outlives a stop, it returns `{:status :stuck …}` and a later
    `stop!` resumes (ingress is already stopped): `:ingress` when a GC sweep
    or a mail sync still runs (nothing is released under it); `:rooms` when
    a stats refresh or room teardown misses the deadline (open Rooms stay
@@ -1292,26 +1298,38 @@
   ([daemon] (stop! daemon {}))
   ([daemon opts]
    (locking lifecycle-lock
-     (tel/log! {:id :daemon/stopping} "Stopping daemon")
-     (when-not (= :stuck @(:status daemon))
-       (stop-ingress! daemon))
-     (let [stuck! (fn [what] (reset! (:status daemon) :stuck) (assoc what :status :stuck))]
-       (if-let [ingress (join-ingress!)]
-         (stuck! {:ingress ingress})
-         (if-let [stuck (release-rooms! opts)]
-           (stuck! {:rooms stuck})
-           (do (rreg/set-discourse-root! nil)
-               (if-not (control-stopped? (:control daemon))
-                 (do (tel/log! {:level :warn :id :daemon/control-not-complete}
-                               "The control world did not complete: the home stays; stop again to resume")
-                     (stuck! {:control :running}))
-                 (do (reset! (:status daemon) :stopped)
-                     ;; the home is free for a later start (also in this
-                     ;; process) before this daemon stops being the current one
+     (cond
+       (and daemon (identical? daemon @current-daemon))
+       (do
+         (tel/log! {:id :daemon/stopping} "Stopping daemon")
+         (when-not (= :stuck @(:status daemon))
+           (stop-ingress! daemon))
+         (let [stuck! (fn [what] (reset! (:status daemon) :stuck) (assoc what :status :stuck))]
+           (if-let [ingress (join-ingress!)]
+             (stuck! {:ingress ingress})
+             (if-let [stuck (release-rooms! opts)]
+               (stuck! {:rooms stuck})
+               (do
+                 (when (::lite? daemon)
+                   (try (messages/clear-all!) (catch Throwable _)))
+                 (rreg/set-discourse-root! nil)
+                 (if-not (control-stopped? (:control daemon))
+                   (do (tel/log! {:level :warn :id :daemon/control-not-complete}
+                                 "The control world did not complete: the home stays; stop again to resume")
+                       (stuck! {:control :running}))
+                   (do
                      (release-home!)
+                     (reset! (:status daemon) :stopped)
                      (reset! current-daemon nil)
                      (tel/log! {:id :daemon/stopped} "Daemon stopped")
-                     :stopped)))))))))
+                     :stopped)))))))
+
+       (= :stopped (some-> daemon :status deref))
+       :stopped
+
+       :else
+       (throw (ex-info "Daemon shutdown requires the current daemon"
+                       {:type ::stale-daemon}))))))
 
 (defn abort-start!
   "Undo what a `start!` that threw had begun, with no daemon to `stop!`: the
@@ -1319,11 +1337,14 @@
    discourse room slot and the control plane. For a host that retries in the
    same process (`runner/open-home!`). Returns `:aborted`, or `{:status
    :stuck …}` as `stop!` does (`:ingress`, `:rooms`, `:control`): nothing is
-   released under live work, and a later `abort-start!` resumes. Opts:
-   `:deadline-ms` as for `stop!`."
+   released under live work, and a later `abort-start!` resumes. A published
+   daemon must be stopped with its handle. Opts: `:deadline-ms` as for `stop!`."
   ([] (abort-start! {}))
   ([opts]
    (locking lifecycle-lock
+     (when @current-daemon
+       (throw (ex-info "A published daemon must be stopped with stop!"
+                       {:type ::control/already-running})))
      (srooms/enable-storage-gc! false)
      (if-let [ingress (join-ingress!)]
        {:status :stuck :ingress ingress}
