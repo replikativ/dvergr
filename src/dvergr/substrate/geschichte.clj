@@ -10,7 +10,6 @@
             [dvergr.substrate.datahike :as sdh]
             [clojure.string :as str]
             [datahike.api :as d]
-            [dvergr.substrate.paths :as paths]
             [dvergr.substrate.repository-profile :as profile]
             [dvergr.substrate.store-ids :as store-ids]
             [geschichte.git.command :as command]
@@ -249,10 +248,12 @@
 
 (defn create-system
   "Open a persistent repository as a Geschichte Yggdrasil system. A trusted
-   profile's prepare-open! must succeed before the adapter can be published."
+   profile's prepare-open! must succeed before the adapter can be published.
+   The host supplies the repository scope."
   [& {:keys [scope system-name source repository-profile repository-profiles]}]
-  (let [scope (or scope (paths/workspace-store))
-        cfg (ensure-repository! scope (cond-> {:repository-profile repository-profile
+  (when-not scope
+    (throw (ex-info "A persistent Geschichte workspace requires :scope" {:type ::missing-scope})))
+  (let [cfg (ensure-repository! scope (cond-> {:repository-profile repository-profile
                                                :repository-profiles repository-profiles}
                                         source (assoc :source source)))
         conn (sdh/connect cfg)]

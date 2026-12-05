@@ -56,7 +56,6 @@
             [dvergr.drive.integration :as drive-integration]
             [dvergr.rooms.subsystems :as subsystems]
             [dvergr.rooms.messages :as messages]
-            [dvergr.substrate.geschichte :as geschichte]
             ;; dvergr.web.server lives in src-clients/ and is loaded
             ;; opt-in via the :cli/:tui aliases. Use `web-server-fn`
             ;; below to resolve it lazily so the core daemon can boot
@@ -840,13 +839,6 @@
   (sdb/rehome-scopes!)
 
   ;; Create the execution context and the daemon-wide discourse room.
-  ;; RF5 (Option B): the daemon root does NOT register the legacy `.dvergr/workspace`
-  ;; git system. Its agents run in ROOMS, each of which carries its OWN per-room repo
-  ;; (RF5 S2); a root workspace-git was a pre-RF5 vestige that bled into every room
-  ;; composite (forked + collided on the shared worktrees-dir). Room-less sandboxes
-  ;; (sidecar/REPL) fall back to the `.dvergr/workspace` directory directly
-  ;; (workspace-root), so we just keep that dir present.
-  (geschichte/ensure-repository! (paths/workspace-store))
   (let [;; the daemon's control plane: its own world with the peer bus and
         ;; the rooms tree (no root execution context: rooms are worlds of
         ;; their own)

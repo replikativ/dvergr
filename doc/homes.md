@@ -31,8 +31,6 @@ interactive daemon does. The Claude Code setup token is per user too
   systems/                    every room's stores, one directory per store:
     <uuid>/   <uuid>.id         a room's messages store, its KB, its Geschichte repo, agent :data stores
     <uuid>-ft/                  the fulltext index of a messages store (dvergr.search.secondary)
-  geschichte-workspace/       the fallback Geschichte workspace store (room-less sandboxes)
-  workspace/                  the sandbox load root for room-less sandboxes (a clone of the sandbox stdlib)
   blobs/                      /drive blobs, unless :blob-store names another backend
   local-token                 the owner's credential (mode 0600): MCP over TCP and HTTP, the web
   mcp.sock                    the MCP server's Unix domain socket (bin/dvergr-mcp connects here)
@@ -45,6 +43,13 @@ interactive daemon does. The Claude Code setup token is per user too
   dvergr.log                  the log, when the process logs to a file (the CLI, room-run)
   workflow-runs/<bundle>/     room-run's default homes, when DVERGR_HOME is set (homes of their own)
 ```
+
+Older homes may contain `workspace/` (a native checkout) and
+`geschichte-workspace/` (a Geschichte store). Startup leaves these directories
+in place. To work with an existing native checkout, pass its path explicitly
+to a host tool. Rooms that edit projects use their own registered workspace.
+A headless experiment can provision a disposable managed workspace with
+`dvergr.catalog.workspace/ensure-workspace!` before forking.
 
 Other files appear on use: `transcripts/`, `mail/<account>/`, `exports/` (`attempt_export`),
 `workflow-promotions.edn`, `jail/`. Every Datahike store has its id in a file beside it,
