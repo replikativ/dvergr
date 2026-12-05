@@ -316,6 +316,12 @@
 
         ;; Get provider
         provider-key (or (:provider opts) (:provider model-def))
+        ;; a fake model runs only on the built-in fake provider, and only
+        ;; that pair is exempt from dispatch governance (below)
+        fake? (:fake? model-def)
+        _ (when (and fake? (not= :fake provider-key))
+            (throw (ex-info (str "Model " model-id " is a fake model; it runs only on the :fake provider")
+                            {:type ::fake-model-provider :model model-id :provider provider-key})))
         provider (providers/get-provider! provider-key)
 
         ;; Validate capabilities
@@ -352,9 +358,11 @@
                (:effort model-def) (assoc :effort (:effort model-def)))]
     ;; Response identity is the execution id used for pricing and attribution.
 
-    ;; DirectChat providers bypass the HTTP+SSE path entirely
+    ;; DirectChat providers bypass the HTTP+SSE path entirely. A fake model
+    ;; (`dvergr.model.fake`) dispatches nothing and is free, so a governed
+    ;; Run may call it.
     (if (p/implements-direct-chat? provider)
-      (if resource/*model-scope*
+      (if (and resource/*model-scope* (not fake?))
         (throw (ex-info "Dispatch-governed Runs require a native HTTP provider"
                         {:type ::unsupported-dispatch-accounting
                          :provider provider-key}))

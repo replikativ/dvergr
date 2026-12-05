@@ -1,0 +1,9 @@
+{:turns [{:text "I read the matter first."
+          :tool-calls [{:name "read_file" :input {:path "/docs/matter.md"}}]}
+         {:text "Writing the memo and the tracker."
+          :tool-calls [{:name "write_file"
+                        :input {:path "/out/memo.md"
+                                :content "# Memo: Acme v. Widget Co\n\n## I1\n\nThe March batch arrived six weeks late; the claim is open.\n\n## I2\n\nInvoice 2026-114 was paid on 3 May; closed.\n"}}
+                       {:name "write_file"
+                        :input {:path "/out/tracker.edn" :content "{\"I1\" :open \"I2\" :closed}"}}]}
+         {:text "Wrote /out/memo.md and /out/tracker.edn."}]}

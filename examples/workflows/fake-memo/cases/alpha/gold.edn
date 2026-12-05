@@ -1,0 +1,2 @@
+{:issues [{:id "I1" :status :open :question "address the late delivery (I1)"}
+          {:id "I2" :status :closed :question "address the unpaid invoice (I2)"}]}

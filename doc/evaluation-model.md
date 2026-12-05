@@ -253,6 +253,11 @@ like every other definition), interpreted in the child world's sandbox. It
 needs no model call, which makes a test the cheapest attempt and lets an
 agent iterate on its own code before it spends tokens.
 
+An LLM candidate can be a fake too: `fake/replay` plays a script the bundle ships, and
+`fake/judge` answers a bundle's judge requests from recorded judgements. Both are free,
+deterministic and refused unless the config or the home enables them; reports label them.
+[room-workflows.md](room-workflows.md#fake-models) says how a bundle ships them.
+
 ### Verifiers and trust
 
 As built, the trust tier is a field of the `Evaluator` record

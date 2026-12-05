@@ -59,3 +59,23 @@
       (do (tel/log! {:level :info :id :home/moved :data {:from path :to here}} "Home was moved; adopting it")
           (write-home! here (assoc m :home/path here))
           :moved))))
+
+(defn settings
+  "The settings `home.edn` of the home `dir` (default the current home)
+   holds beside its id and path, e.g. `:home/fake-models?`; `{}` when none."
+  ([] (settings (paths/home)))
+  ([dir] (or (read-home (.getCanonicalPath (io/file dir))) {})))
+
+(defn enable-fake-models!
+  "Let the current home run the deterministic fake models
+   (`dvergr.model.fake`): `:home/fake-models? true` in its `home.edn`, which
+   `claim!` keeps. Only while this process holds the home (`claim!`, e.g. in
+   `dvergr.agent.experiment.runner/with-home`): the one writer of its
+   `home.edn`."
+  []
+  (let [here (.getCanonicalPath (io/file (paths/home)))
+        m (read-home here)]
+    (when-not (and (home-lock/held?) (= here (:home/path m)))
+      (throw (ex-info (str "Enable fake models on a home this process holds (claimed): " here)
+                      {:type ::home-not-held :home here})))
+    (write-home! here (assoc m :home/fake-models? true))))

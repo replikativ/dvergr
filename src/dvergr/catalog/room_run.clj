@@ -21,7 +21,12 @@
    report (`experiment_report`) printed to stdout, or written to `--report
    FILE`; the exit code is 1 when cells did not finish. stdout has progress
    lines and the report; the log goes to <home>/dvergr.log. Nothing is
-   written outside the home."
+   written outside the home.
+
+   `--fake-models` enables the deterministic fake models on the home
+   (`dvergr.model.fake`): `--models fake/replay` plays the bundle's
+   scripts, a `:judge {:model \"fake/judge\"}` answers from its recorded
+   judgements; free, for CI."
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure.tools.cli :as cli]
@@ -32,7 +37,8 @@
             [dvergr.catalog.room :as room-wf]
             [dvergr.ops :as ops]
             [dvergr.rooms.files :as room-files]
-            [dvergr.substrate.log :as log]))
+            [dvergr.substrate.log :as log]
+            [dvergr.system.home :as home]))
 
 (def ^:private options
   [[nil "--models MODELS" "Comma-separated model ids or aliases" :parse-fn #(str/split % #",")]
@@ -44,6 +50,7 @@
                           "or workflow-runs/<bundle name> without DVERGR_HOME)")]
    [nil "--report FILE" "Write the report to FILE instead of printing it"]
    [nil "--check" "Only check and calibrate the bundle (in its room)"]
+   [nil "--fake-models" "Enable the fake models (fake/replay, fake/judge) on the home"]
    ["-h" "--help"]])
 
 ;; ---------------------------------------------------------------------------
@@ -140,12 +147,14 @@
    from `experiment_report`. `:parallelism`, `:params` and `:prompt` go to
    `catalog_benchmark`; `:judge-fn` and `:tier` cannot cross an op and are
    refused. With `:check?`, only `catalog_calibrate`. `:on-progress`, a fn,
-   gets the job's progress whenever it changes.
+   gets the job's progress whenever it changes. `:fake-models? true` enables
+   the fake models on the home once it holds it
+   (`dvergr.system.home/enable-fake-models!`).
    Returns `{:home :room :job :experiment :scorecard (the Scorecard) :failed-cells
    :report (Markdown)}`. The failed-cell count is nil if the job ended without
    a cell result or its in-process summary expired. With `:check?`, returns `{:home :room :calibration}`."
   [{:keys [name files] :as b} {:keys [home models repetitions budget-dollars timeout-ms cases check? fault-retries
-                                      parallelism params prompt on-progress]
+                                      parallelism params prompt on-progress fake-models?]
                                :or {fault-retries 1} :as opts}]
   (when-not (re-matches #"[a-z0-9][a-z0-9-]*" (str name))
     (throw (ex-info (str "A bundle's name (its directory's) is lowercase letters, digits and dashes: " name)
@@ -160,6 +169,8 @@
                     {:type ::unsupported-options :options (vec unsupported)})))
   (runner/with-home home
     (fn [daemon]
+      ;; the process holds the home now: the one writer of its home.edn
+      (when fake-models? (home/enable-fake-models!))
       (when-not (ops/resolve-room daemon name)
         (ops/invoke daemon principal/local-principal :room/create {:title (str "Workflow " (get-in b [:definition :title] name)) :slug name}))
       (sync-bundle! daemon name name files)
@@ -245,6 +256,7 @@
             {:keys [calibration scorecard failed-cells report job]}
             (benchmark! b (cond-> {:home home :models (:models options) :repetitions (:repetitions options)
                                    :check? (:check options)
+                                   :fake-models? (:fake-models options)
                                    :on-progress (fn [{:keys [cells-done cells-total faults phase]}]
                                                   (println (str "Progress: " cells-done
                                                                 (when cells-total (str "/" cells-total))
