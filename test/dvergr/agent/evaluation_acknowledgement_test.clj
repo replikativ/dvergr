@@ -704,12 +704,12 @@
 
 (deftest a-log-that-cannot-be-written-certifies-nothing
   (let [{:keys [room conn cfg]} (datahike-room "ack-log-failure")
-        real artifact/publish-value!]
+        real artifact/publish-values!]
     (try
-      (with-redefs [artifact/publish-value! (fn [store value publish]
-                                              (if (contains? value :dvergr/effect-log)
-                                                (throw (ex-info "store unavailable" {}))
-                                                (real store value publish)))]
+      (with-redefs [artifact/publish-values! (fn [store values publish]
+                                               (if (some #(contains? % :dvergr/effect-log) values)
+                                                 (throw (ex-info "store unavailable" {}))
+                                                 (real store values publish)))]
         (let [r (evaluate-with-an-effect! room)]
           (is (= ::evaluation/certification-failed (:type (ex-data (:error r)))))
           (is (empty? (room-store/-list-attempts (:store room) (room-store/conversation-id room) {})))))

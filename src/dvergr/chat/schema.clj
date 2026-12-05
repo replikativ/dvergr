@@ -735,6 +735,11 @@
     :db/cardinality :db.cardinality/one
     :db/doc "GC-tracked exact working conversation of :run/checkpoint; moves with it"}
 
+   {:db/ident :run/conversation-text-refs
+    :db/valueType :db.type/store-ref
+    :db/cardinality :db.cardinality/many
+    :db/doc "GC-tracked exact UTF-8 texts the :run/conversation-ref envelope (v2) references: exactly its :texts. Replaced by each checkpoint write, moved by a resume's claim, retracted on release; never written by a plain Run write"}
+
    {:db/ident :run/resumed-by
     :db/valueType :db.type/uuid
     :db/cardinality :db.cardinality/one
