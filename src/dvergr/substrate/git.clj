@@ -44,8 +44,8 @@
         ;; Resolve to absolute path
         abs-repo-path (.getCanonicalPath repo-file)
         ;; PER-REPO worktrees dir. A composite can hold MORE than one git system
-        ;; (e.g. the default `.dvergr/workspace` repo + a room's own per-room
-        ;; repo). On a fork, every system branches to the SAME name
+        ;; (for example two projects attached by the host). On a fork,
+        ;; every system branches to the SAME name
         ;; (`main-fork-<id>`), so a SHARED worktrees-dir makes them collide on
         ;; `<worktrees-dir>/<branch>` — the 2nd `git worktree add` fails
         ;; "already exists". Keying the dir by system-name / repo basename gives
@@ -126,9 +126,7 @@
   root)
 
 (defn ensure-workspace-repo!
-  "Ensure the default agent code workspace (`.dvergr/workspace`) is initialised.
-   Distinct from any user project the agent might edit; keeping it under
-   `.dvergr/` means the sandbox never forks dvergr's own source tree."
+  "Initialize the legacy per-home checkout on an explicit host request."
   []
   (ensure-repo! (paths/workspace-dir)))
 
@@ -136,9 +134,7 @@
   "Explicitly open or initialize the legacy per-home stdlib checkout for a host
    that wants it. Agent-facing workspace resolution must never call this."
   []
-  (let [w (paths/workspace-dir)]
-    (ensure-repo! w)
-    (str w)))
+  (str (ensure-workspace-repo!)))
 
 ;; ---------------------------------------------------------------------------
 ;; Session Worktree Management

@@ -2,8 +2,7 @@
   "Single project-local root for dvergr's on-disk state: `.dvergr/`.
 
    Everything dvergr writes at runtime — the system-db, the per-room stores
-   under `systems/`, the fallback Geschichte workspace store, the sandbox
-   workspace clone, blobs, mail, the MCP token, the log file — lives under one
+   under `systems/`, blobs, mail, the MCP token and the log file — lives under one
    directory so it's obvious, easy to .gitignore, and trivial to reset
    (`rm -rf .dvergr`).
 
