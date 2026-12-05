@@ -286,7 +286,7 @@
     ;; budget is reconstructed from that ledger on restore.
     (when-let [conn (:db-conn chat-ctx)]
       (when-not (false? (:durable? chat-ctx))
-        (persist/persist-tx! conn [msg-entity]
+        (persist/persist-tx! conn (schema/with-message-seq msg-entity)
                              {:op :add-message :msg-id (:message/id msg-entity)})))
 
     msg-entity))
@@ -565,11 +565,21 @@
 
   :closed)
 
+(defn- message-order
+  "Where pulled message `m` (entity `eid`, created `ts`) goes in its chat's
+   total order: messages without a `:message/seq` (written before it) first,
+   by creation time and then entity id, then the others by `:message/seq`."
+  [eid ts m]
+  (if-let [s (:message/seq m)]
+    [1 s 0 0]
+    [0 0 (inst-ms ts) eid]))
+
 (defn load-messages
-  "Load persisted messages for `chat-id` from datahike, ordered by
-   :message/created-at. Returns a vector of entity maps in the same
-   shape `add-message!` writes — empty vector if the chat row is
-   absent or the connection is nil.
+  "Load persisted messages for `chat-id` from datahike, in their durable
+   order (`message-order`: `:message/seq`, and creation time with an entity
+   id tie-break for messages written before it). Returns a vector of entity
+   maps in the same shape `add-message!` writes — empty vector if the chat
+   row is absent or the connection is nil.
 
    Used to re-hydrate a freshly-created ChatContext from durable state
    after a daemon restart."
@@ -585,10 +595,10 @@
                             [?m :message/chat ?c]
                             [?m :message/created-at ?ts]]
                           db chat-id)
-            ordered (sort-by second results)]
-        (mapv (fn [[eid _]]
-                (dh/pull db '[*] eid))
-              ordered))
+            pulled (map (fn [[eid ts]] [eid ts (dh/pull db '[*] eid)]) results)]
+        (->> pulled
+             (sort-by (fn [[eid ts m]] (message-order eid ts m)))
+             (mapv #(nth % 2))))
       (catch Exception e
         (tel/log! {:level :warn :id :chat-ctx/load-messages-error
                    :data {:chat-id chat-id :error (.getMessage e)}}

@@ -334,7 +334,13 @@
    {:db/ident :message/edited-at
     :db/valueType :db.type/instant
     :db/cardinality :db.cardinality/one
-    :db/doc "When the message was last edited (nil if never)"}])
+    :db/doc "When the message was last edited (nil if never)"}
+
+   ;; Durable order
+   {:db/ident :message/seq
+    :db/valueType :db.type/long
+    :db/cardinality :db.cardinality/one
+    :db/doc "The message's place in its chat: 1 + the chat's greatest, assigned inside the transaction that adds it (`with-message-seq`), so a chat's messages have a total order that no clock tie or restart breaks. Messages written before it have none (`dvergr.chat.context/load-messages` orders them first, by creation time, then entity id)."}])
 
 ;; ============================================================================
 ;; Tool Call Schema
@@ -1905,6 +1911,27 @@
                            (mapv (partial serialize-tool-use registry) tool-uses))
     tool-use-id (assoc :message/tool-use-id tool-use-id)
     turn-number (assoc :message/turn-number (long turn-number))))
+
+(defn- assign-message-seq
+  "Transaction function: `msg` with `:message/seq` one past the greatest of
+   its chat's messages in `db` (the writer's basis, so concurrent adds never
+   share one). A database without the attribute gets `msg` as it is."
+  [db msg]
+  (if-not (contains? (d/schema db) :message/seq)
+    [msg]
+    (let [chat (some->> (:message/chat msg) (d/entity db) :db/id)
+          top (when chat
+                (d/q '[:find (max ?s) .
+                       :in $ ?c
+                       :where [?m :message/chat ?c] [?m :message/seq ?s]]
+                     db chat))]
+      [(assoc msg :message/seq (inc (long (or top 0))))])))
+
+(defn with-message-seq
+  "The transaction data that adds message entity `msg` with its durable
+   place in its chat (`:message/seq`, assigned by the writer)."
+  [msg]
+  [[:db.fn/call assign-message-seq msg]])
 
 (defn create-message-entity
   "Create a message entity using one coherent snapshot of the tool registry."
