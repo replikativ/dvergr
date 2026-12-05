@@ -401,6 +401,38 @@
      {}
      entity)))
 
+(defn- schema-args
+  [entity tool-name path schema]
+  (reduce-kv
+   (fn [m param-name param-schema]
+     (let [param (name param-name)
+           ident (make-attr-ident tool-name path param)]
+       (if-not (contains? entity ident)
+         m
+         (let [v (get entity ident)
+               nested (conj (vec path) param)]
+           (assoc m (keyword param)
+                  (case (get param-schema :type "string")
+                    "object" (if (map? v) (schema-args v tool-name nested param-schema) v)
+                    "array" (if (= "object" (get-in param-schema [:items :type]))
+                              (mapv #(if (map? %) (schema-args % tool-name nested (:items param-schema)) %) v)
+                              (vec v))
+                    v))))))
+   {}
+   (get schema :properties {})))
+
+(defn stored-args
+  "The arguments a structured `:tool-use/input` entity stores, under the
+   parameter names of the tool's JSON Schema `parameters` as written there
+   (`file_path`, not the attribute's `file-path`), nested objects and arrays
+   of objects included: the inverse of `tool-input->entity` up to what
+   storing changed (values coerced to their declared types, undeclared
+   parameters dropped, an array of scalars kept as a set). Nil when
+   `parameters` is not an object schema."
+  [entity tool-name parameters]
+  (when (and (map? entity) (= "object" (:type parameters)))
+    (schema-args entity tool-name [] parameters)))
+
 ;; ============================================================================
 ;; Raw Input Fallback (for unknown tools)
 ;; ============================================================================

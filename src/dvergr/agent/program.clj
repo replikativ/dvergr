@@ -36,6 +36,7 @@
             [dvergr.chat.context :as chat-context]
             [dvergr.chat.outcome :as turn-outcome]
             [dvergr.discourse :as d]
+            [dvergr.model.provider-errors :as provider-errors]
             [dvergr.model.providers :as providers]
             [dvergr.model.registry :as registry]
             [dvergr.model.api.claude-code :as claude-code]
@@ -432,12 +433,16 @@
   (hasch/uuid [:dvergr/llm-system-prompt instructions]))
 
 (defn context-id
-  "The content id of what a Run's model started with, its `:context-id`:
-   for an LLM Run `{:system-prompt :tools :task}` (the system prompt as
-   sent, the tools offered as `run-inputs` lists them, the task as the
-   first user message), for a protocol Run `{:protocol :protocol-inputs?
-   :task}`. A Run keeps this id, never the values (beyond its own chat,
-   which is evidence): a trajectory names it (`dvergr.agent.trajectory`)."
+  "The content id of what a Run's model started with, its `:context-id`: a
+   grouping key over normalized startup data, not a fingerprint of the
+   request bytes. For an LLM Run `{:system-prompt :tools :task}`: the system
+   prompt as sent, the tools offered as `run-inputs` lists them (sorted by
+   name; the request offers them in the tool map's order) and the task as
+   the first user message (its text). For a protocol Run `{:protocol
+   :protocol-inputs? :task}`, the task as the protocol receives it, typed
+   (`:case` and `\":case\"` differ). A Run's metrics keep this id, not the
+   values; the operational state a Run keeps to resume (its chat, its
+   checkpoint) is listed in doc/evaluation-model.md, \"Trajectory export\"."
   [context]
   (hasch/uuid [:dvergr/run-context context]))
 
@@ -893,9 +898,8 @@
            (cond
              (and (map? outcome) (contains? outcome ::step-error))
              (let [e (::step-error outcome)
-                   f {:kind :infrastructure
-                      :cause (str (ex-message e))
-                      :model-step model-step}]
+                   ;; typed: a provider's message is never retained
+                   f (assoc (provider-errors/exception-failure e) :model-step model-step)]
                (update-llm-metrics! rc assoc :failure f)
                (throw (ex-info (str "LLM model step failed: " (:cause f))
                                {:type ::llm-model-step-failed
@@ -1028,7 +1032,8 @@
                                         ;; content id only
                                         :context-id (context-id
                                                      (cond-> {:protocol (:protocol inputs)
-                                                              :task (result-content task)}
+                                                              ;; typed, as the protocol gets it
+                                                              :task task}
                                                        (contains? inputs :protocol-inputs)
                                                        (assoc :protocol-inputs (:protocol-inputs inputs))))}))
               (let [scope (some-> (resource/model-scope control-room run-id)

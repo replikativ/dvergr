@@ -327,6 +327,7 @@
      :evaluator
      (evaluation/make-evaluator
       {:id :spreadsheetbench/answer-range :version version :basis basis :tier :trusted
+       :public-checks #{:submitted :correct}
        :observe (fn [{:keys [result durable agent]}]
                   (let [outcome (:run/value result)]
                     {:result {:termination (or (:termination outcome) :infrastructure-error)}

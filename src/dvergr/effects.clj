@@ -234,6 +234,14 @@
   (some-> *answered-by* (vreset! by))
   value)
 
+(def public-handler-ids
+  "The handler ids dvergr's own handlers deny under (`deny!`): the labels a
+   trajectory's narrow view names in its denial counts. A denial by any other
+   id (a host's own handler, which may name it after what it saw) is counted
+   there as `other` (`dvergr.agent.trajectory`)."
+  #{:admission :authority :blocked :not-allowed :quota :read-only :speculative
+    :trunk-write-policy})
+
 (defn deny!
   "For a handler that refuses: throw the denial `perform!` receipts."
   [effect by reason]

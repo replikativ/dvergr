@@ -318,7 +318,10 @@
                          :attempt/elapsed-ms elapsed-ms
                          :attempt/metrics metrics
                          :attempt/checks checks
-                         :attempt/reward reward}
+                         ;; a JSON number: certified as a double (a ratio,
+                         ;; BigDecimal or BigInt reward is coerced; a
+                         ;; non-finite one is refused above)
+                         :attempt/reward (double reward)}
                   (contains? opts :result) (assoc :attempt/result result)
                   (contains? opts :trace) (assoc :attempt/trace trace)
                   (contains? opts :resources) (assoc :attempt/resources resources))]

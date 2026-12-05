@@ -117,6 +117,8 @@
   [{:keys [source target gold]}]
   (evaluation/make-evaluator
    {:id :catalog/wiki :version 1
+    ;; the per-fact checks name gold facts
+    :public-checks #{:completed?}
     ;; Runs on the host against the attempt's world, after its Run: portable
     ;; text only, bounded, so the evidence can be kept with the Attempt.
     :capture (fn [{world :world/room}]

@@ -498,6 +498,8 @@
                 :else (let [ask (model-judge judge-model)] (fn [_ {:keys [prompt]}] (ask prompt))))]
     (evaluation/make-evaluator
      {:id (verifier-id b) :version 1 :tier (or tier (dvergr.catalog.room/tier b))
+      ;; the harness's check; the bundle checker's are its author's labels
+      :public-checks #{:completed?}
       :basis (cond-> {:bundle (str id) :checker-policy checker/policy-id} judge-model (assoc :judge judge-model))
       :capture (fn [{world :world/room}]
                  (cond-> {:files (into {} (map #(ws/read-tree world %)) dirs)

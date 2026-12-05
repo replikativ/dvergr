@@ -6,6 +6,7 @@
             [dvergr.principal :as principal]
             [dvergr.runtime.ctx :as runtime]
             [dvergr.substrate.git :as git]
+            [dvergr.substrate.load]
             [dvergr.substrate.systems :as systems]
             [dvergr.tools :as tools]
             [org.replikativ.spindel.core :as spindel]))
@@ -60,8 +61,9 @@
       (is (= "(ns demo)\n(defn answer [] 43)" (str/trim (slurp (str host "/src/demo.clj")))))
       (doseq [r results]
         (is (not (str/includes? (pr-str (:metadata r)) host)) (pr-str r)))
-      (doseq [i [0 1 3 4]]
+      (doseq [i [0 1 2 3 4]]
         (is (not (str/includes? (str (:content (results i))) host)) (pr-str (results i))))
+      (is (= "Replaced 1 occurrence in src/demo.clj" (:content (results 2))))
       (is (= "src/demo.clj" (get-in results [0 :metadata :path])))
       (is (= (str "Wrote " (count source) " bytes to src/demo.clj") (:content (results 0))))
       (is (= "src/demo.clj" (get-in results [1 :metadata :path])))
@@ -70,6 +72,54 @@
       (is (str/ends-with? (:content (results 3)) " in src/demo.clj"))
       (is (= "src/demo.clj" (:content (results 4))))
       (finally (fs/delete-tree root)))))
+
+(deftest failures-and-links-name-no-host-path-either
+  (let [root (fs/create-temp-dir {:prefix "dvergr-host-paths-"})
+        outside (fs/create-temp-dir {:prefix "dvergr-outside-"})
+        host (str (fs/canonicalize root))
+        context (tools/make-context {:cwd (str root) :principal principal/local-principal})]
+    (try
+      (spit (str (fs/path outside "secret-target.clj")) "(ns secret)")
+      (fs/create-dirs (fs/path root "src"))
+      (spit (str (fs/path root "src" "kept.clj")) "(ns kept)")
+      ;; links out of the workspace: a file and a directory
+      (fs/create-sym-link (fs/path root "src" "link.clj") (fs/path outside "secret-target.clj"))
+      (fs/create-sym-link (fs/path root "linked-dir") outside)
+      (testing "failures name the path workspace-relative"
+        (doseq [[tool input] [["read_file" {:path (str host "/src/missing.clj")}]
+                              ["read_file" {:path "src"}]
+                              ["edit_file" {:path (str host "/src/missing.clj") :old_string "a" :new_string "b"}]
+                              ["clojure_edit" {:file_path (str host "/src/missing.clj") :form_type "defn"
+                                               :form_name "x" :operation "replace" :new_source "(defn x [])"}]]]
+          (let [r (tools/execute tool input context)]
+            (is (= :error (:type r)) tool)
+            (is (not (str/includes? (pr-str r) host)) (pr-str r))
+            (is (re-find #"src(/missing\.clj)?" (str (:error r))) (pr-str r)))))
+      (testing "glob names entries as matched, never through a link's target, and none outside"
+        (let [r (tools/execute "glob" {:pattern "**/*.clj"} context)
+              shown (pr-str r)]
+          (is (= :success (:type r)))
+          (is (str/includes? shown "src/kept.clj"))
+          (is (not (str/includes? shown "secret-target")) shown)
+          (is (not (str/includes? shown (str (fs/canonicalize outside)))) shown)
+          (is (not (str/includes? shown "..")) shown)))
+      (testing "clj-kondo's file names and messages are workspace-relative"
+        (with-redefs [dvergr.substrate.load/resolve!
+                      (fn [_] (fn [{:keys [lint]}]
+                                {:findings [{:type :syntax :level :error :row 1 :col 1
+                                             :filename (first lint)
+                                             :message (str "Can't parse " (first lint) " under " host)}]
+                                 :summary {:error 1 :warning 0 :info 0 :duration 1}}))]
+          (let [r (tools/execute "clj_kondo" {:lint ["src/kept.clj"]} context)]
+            (is (not (str/includes? (pr-str r) host)) (pr-str r))
+            (is (str/includes? (:content r) "error: src/kept.clj:1:1 - Can't parse src/kept.clj under ."))))
+        (with-redefs [dvergr.substrate.load/resolve!
+                      (fn [_] (fn [_] (throw (Exception. (str "cannot open " host "/src/kept.clj")))))]
+          (let [r (tools/execute "clj_kondo" {:lint ["src/kept.clj"]} context)]
+            (is (= "clj-kondo failed: cannot open src/kept.clj" (:error r))))))
+      (finally
+        (fs/delete-tree root)
+        (fs/delete-tree outside)))))
 
 (deftest registered-native-tool-workspace
   (let [root (fs/create-temp-dir {:prefix "dvergr-native-tools-"})

@@ -12,6 +12,9 @@
             [dvergr.runtime.host-scope :as host-scope]
             [clojure.string :as str]
             [dvergr.agent.environment :as environment]
+            [dvergr.agent.trajectory.json :as trajectory-json]
+            [dvergr.chat.outcome :as turn-outcome]
+            [dvergr.model.provider-errors :as provider-errors]
             [dvergr.effects :as effects]
             [dvergr.sandbox.extensions :as extensions]
             [dvergr.artifact :as artifact]
@@ -30,7 +33,7 @@
             [org.replikativ.spindel.yggdrasil :as ygg]
             [taoensso.telemere :as tel]))
 
-(defrecord Evaluator [ref observe verify capture tier])
+(defrecord Evaluator [ref observe verify capture tier public-checks])
 
 (def trust-tiers
   "Who vouches for a verifier, weakest last. `:trusted` verifiers ship with
@@ -164,6 +167,15 @@
   [room world-parent checkpoints f]
   (with-owned-checkpoint-world! :fixture-construction room world-parent checkpoints f))
 
+(defn public-check-id?
+  "Whether `k` can be a public check id (`make-evaluator`'s
+   `:public-checks`): a keyword of at most 64 letters, digits, `-`, `_`,
+   `.`, an optional namespace of the same, and an optional trailing `?`."
+  [k]
+  (and (keyword? k)
+       (boolean (re-matches #"(?:[A-Za-z0-9][A-Za-z0-9_.-]{0,63}/)?[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\??"
+                            (subs (str k) 1)))))
+
 (defn make-evaluator
   "Create a process-local trusted evaluator capability.
 
@@ -191,12 +203,17 @@
    certification, not the candidate Run. Capture is supervised cleanup and
    must terminate promptly. Capture time counts toward the Run deadline, but
    cancellation does not interrupt cleanup.
+   `public-checks` (default none) declares the check ids a room reader may
+   see by name (`public-check-id?`): the stable ids the verifier writes, not
+   labels it derives from evidence. The receipt lists those of its checks
+   (`:public-checks` in its metrics); a trajectory's narrow view names only
+   them (`dvergr.agent.trajectory`).
    `tier` is one of `trust-tiers` (default `:trusted`: only host code can
    construct an Evaluator; hosts building one from agent-authored source pass
    the weaker tier). Evaluators are deliberately not portable and are never
    exposed to SCI."
-  [{:keys [id version basis observe verify capture tier]
-    :or {version 1 tier :trusted}}]
+  [{:keys [id version basis observe verify capture tier public-checks]
+    :or {version 1 tier :trusted public-checks #{}}}]
   (when-not (some #{tier} trust-tiers)
     (throw (ex-info "Evaluator :tier must be a trust tier"
                     {:type ::invalid-evaluator-tier :tier tier
@@ -219,9 +236,12 @@
   (when-not (roster/data-value? basis)
     (throw (ex-info "Evaluator :basis must contain only portable data"
                     {:type ::invalid-evaluator-basis :basis basis})))
+  (when-not (and (coll? public-checks) (every? public-check-id? public-checks))
+    (throw (ex-info "Evaluator :public-checks must be check ids (keywords of letters, digits, - _ . and an optional trailing ?)"
+                    {:type ::invalid-public-checks :public-checks public-checks})))
   (->Evaluator (cond-> {:verifier/id id :verifier/version version}
                  (some? basis) (assoc :verifier/basis basis))
-               observe verify capture tier))
+               observe verify capture tier (set public-checks)))
 
 (defn make-world-setup
   "Create a process-local trusted preparer for one exact world setup.
@@ -476,6 +496,10 @@
                     (when-let [q (:quota-bytes fx)] (when-not (pos-int? q) [:quota-bytes]))
                     (when-let [hs (:deny-hosts fx)] (when-not (and (coll? hs) (every? string? hs)) [:deny-hosts]))
                     (seq (remove #{:seed :rate :only :kinds} (keys (:faults fx))))
+                    ;; the seed is public (a trajectory's narrow view): an
+                    ;; integer a JSON reader reads exactly, nothing else
+                    (when-let [seed (get-in fx [:faults :seed])]
+                      (when-not (trajectory-json/safe-integer? seed) [:seed]))
                     (when-let [r (get-in fx [:faults :rate])]
                       (when-not (and (number? r) (<= 0 r 1)) [:rate]))
                     (seq (remove #{:error :timeout :rate-limit :server-error}
@@ -608,12 +632,21 @@
                   :elapsed-ms elapsed-ms
                   ;; Host-supplied metrics (e.g. an experiment's cell
                   ;; identity) never override what the evaluation measured.
-                  :metrics (cond-> (assoc (merge (dissoc extra-metrics :failure) metrics)
+                  :metrics (cond-> (assoc (merge (dissoc extra-metrics :failure)
+                                                 (cond-> metrics
+                                                   ;; typed: never a provider's or
+                                                   ;; an exception's text
+                                                   (:failure metrics)
+                                                   (update :failure provider-errors/retained-failure
+                                                           turn-outcome/harness-causes)))
                                           :timed-out? timeout?
                                           :verifier-trust (:tier evaluator)
                                           :spend attempt-spend
                                           :effects (:metrics log))
                              judge-spend (assoc :judge-spend judge-spend)
+                             ;; the checks the verifier declares public
+                             (some (:public-checks evaluator) (keys checks))
+                             (assoc :public-checks (vec (sort (filter (:public-checks evaluator) (keys checks)))))
                              ;; what the verifier measured beside its checks
                              ;; (which cells mismatched, how many compared)
                              (seq verification) (assoc :verification verification)

@@ -5,23 +5,32 @@
    One trajectory per Attempt, schema `schema`, in one of two views:
 
    - `:narrow`, the default and what a room reader gets: who ran what (the
-     candidate, its model, the environment's id, the experiment cell), the
-     startup ids (content ids of what the model started with, never the
-     values), the verdict (status, reward, per-check pass, verifier trust,
-     the failure's type), timing, spend, settlement, effect counts and one
-     skeleton per message: its role, size and the names of the tools it
-     called. No task, message text, reasoning, tool input or result,
-     verifier measurement, failure text or effect receipt.
+     candidate, its model, the environment's id, the experiment's opaque id
+     and cell), the startup ids (content ids of what the model started with,
+     never the values), the verdict (status, reward, the pass of each check
+     its verifier declares public, verifier trust, the failure's type),
+     timing, spend, settlement, effect counts and one skeleton per message:
+     its role, size and the names of the tools it called, each one only when
+     it was offered to the Run. Every label in it is one the harness or an
+     author declared, never text a model, a verifier or a handler produced.
+     No task, message text, reasoning, tool input or result, verifier
+     measurement, failure text, effect receipt, or digest but the two
+     startup ids.
    - `:full`, which needs room `:admin` (`dvergr.ops`): the narrow keys and
-     the rest: the task, each message's content, reasoning and tool calls as
-     the model made them, the verifier's measurements, the failure's cause,
-     the effect receipts.
+     the rest: the task, the experiment's and the workflow bundle's content
+     ids, every check, each message's content, reasoning and tool calls
+     (their inputs as the tools got them, and how that is known:
+     `input-basis`), the verifier's measurements, the failure's cause, the
+     effect receipts.
 
    Values the schema does not fix go through the value domain of
    `dvergr.agent.trajectory.json`. Nothing is inferred: every field is read
    from the Attempt, its Run, its Run's persisted chat and its effect log."
-  (:require [clojure.java.io :as io]
+  (:require [clojure.edn :as edn]
+            [clojure.java.io :as io]
             [clojure.string :as str]
+            [clojure.walk :as walk]
+            [datahike.api :as dh]
             [dvergr.agent.episode :as episode]
             [dvergr.agent.experiment :as experiment]
             [dvergr.agent.grounds :as grounds]
@@ -31,8 +40,12 @@
             [dvergr.agent.trajectory.json :as json]
             [dvergr.chat.context :as chat-context]
             [dvergr.chat.tool-schema :as tool-schema]
+            [dvergr.effects :as effects]
             [dvergr.room.run-traces :as run-traces]
-            [jsonista.core :as j]))
+            [dvergr.tools :as tools])
+  (:import (java.nio.charset CharacterCodingException)
+           (java.nio.file CopyOption Files StandardCopyOption)
+           (java.nio.file.attribute FileAttribute)))
 
 (def schema
   "The version of a trajectory's shape. A trajectory names it (`schema`); a
@@ -75,22 +88,78 @@
 ;; ---------------------------------------------------------------------------
 ;; Messages
 
+(defn- call-records
+  "The inputs the Run `run-id`'s tool calls were executed with, as its call
+   records keep them (`:tool-call/input`, one record per executed call):
+   `{[tool-use-id tool-name] [input-edn …]}`, each in the order the calls
+   started."
+  [conn run-id]
+  (if-not (and conn run-id)
+    {}
+    (->> (dh/q '[:find ?c ?tuid ?name ?input ?at
+                 :in $ ?rid
+                 :where [?c :tool-call/run-id ?rid] [?c :tool-call/tool-use-id ?tuid]
+                 [?c :tool-call/name ?name] [?c :tool-call/input ?input] [?c :tool-call/started-at ?at]]
+               @conn run-id)
+         (sort-by (fn [[c _ _ _ at]] [(inst-ms at) c]))
+         (reduce (fn [m [_ tuid tname input]] (update m [tuid tname] (fnil conj []) input)) {}))))
+
+(defn- next-record!
+  "The next unread call record of tool use `tu` (by id and name, in call
+   order) from `records` (a volatile of `call-records`), or nil."
+  [records tu]
+  (let [k [(:tool-use/id tu) (:tool-use/name tu)]
+        [r & more] (get @records k)]
+    (when r
+      (vswap! records assoc k more)
+      r)))
+
+(defn- tool-input
+  "The input of tool use `tu` and how it is known (`input-basis`):
+   - `call`: as the tool was called with it, read from the Run's call
+     record (`recorded`, its EDN);
+   - `stored`: as stored, exactly (a tool not registered when it was stored
+     keeps its input as EDN; a call without input has `{}`);
+   - `schema`: rebuilt from its typed entity with the tool's registered
+     schema (`tool-schema/stored-args`): parameter names as declared, nested
+     objects included; values as coerced to their declared types, an array
+     of scalars as a set, undeclared parameters dropped;
+   - `guessed`: the tool is not registered now: names read from the stored
+     attributes (`-` read as `_`)."
+  [tu recorded]
+  (let [entity (:tool-use/input tu)
+        tool-name (:tool-use/name tu)
+        call (when recorded
+               (try (let [v (edn/read-string recorded)] (when (map? v) v))
+                    (catch Exception _ nil)))]
+    (cond
+      call [(walk/keywordize-keys call) "call"]
+      (nil? entity) [{} "stored"]
+      (contains? entity :tool-input.raw/content) [(tool-schema/input-entity->args entity) "stored"]
+      :else (if-let [params (:parameters (get @tools/registry tool-name))]
+              [(tool-schema/stored-args entity tool-name params) "schema"]
+              [(walk/keywordize-keys (tool-schema/entity->input entity tool-name [])) "guessed"]))))
+
 (defn- message
-  "Message `m` of the Run's persisted chat, the `i`th. Narrow: its skeleton.
-   Full: also its content, reasoning, turn, the tool calls as the model made
-   them (`{id, name, input}`), the call a tool result answers, its output
-   tokens and when it was written.
+  "Message `m` of the Run's persisted chat, the `i`th in its durable order
+   (`chat-context/load-messages`). Narrow: its skeleton, naming each tool it
+   called only when that tool was `offered` to the Run (a name the model
+   made up, or mangled, is null: it may be any text). Full: also its
+   content, reasoning, turn, the tool calls (`{id, name, input,
+   input-basis}`, `tool-input`; `records` the Run's call records), the call
+   a tool result answers, its output tokens and when it was written.
 
    A compaction marks the messages it covered `compacted?` and adds a
    `system` summary, also `compacted?`, that lists them
    (`compacted-message-ids`): from then on the model saw the summary in
    their place."
-  [full? i m]
+  [full? offered records i m]
   (cond-> {:id (some-> (:message/id m) str)
            :seq i
            :role (text (:message/role m))
            :chars (chars-of (:message/content m))
-           :tool-calls (mapv #(text (:tool-use/name %)) (:message/tool-uses m))
+           :tool-calls (mapv #(let [n (text (:tool-use/name %))] (when (contains? offered n) n))
+                             (:message/tool-uses m))
            :compacted? (boolean (:message/compacted? m))
            :compacted-message-ids (when-let [ids (seq (:message/compacted-message-ids m))]
                                     (mapv str ids))}
@@ -98,9 +167,11 @@
                  :reasoning (json/encode (:message/reasoning m))
                  :turn (:message/turn-number m)
                  :tool-uses (mapv (fn [tu]
-                                    {:id (text (:tool-use/id tu))
-                                     :name (text (:tool-use/name tu))
-                                     :input (json/encode (tool-schema/input-entity->args (:tool-use/input tu)))})
+                                    (let [[input basis] (tool-input tu (next-record! records tu))]
+                                      {:id (text (:tool-use/id tu))
+                                       :name (text (:tool-use/name tu))
+                                       :input (json/encode input)
+                                       :input-basis basis}))
                                   (:message/tool-uses m))
                  :tool-use-id (text (:message/tool-use-id m))
                  :output-tokens (:message/tokens m)
@@ -146,12 +217,25 @@
 ;; Verdict and effects
 
 (defn- checks
-  "The verifier's per-criterion checks as name and pass, by name."
-  [cs]
+  "The verifier's per-criterion checks as name and pass, by name: those in
+   `public` (the ids its verifier declares public), or all for nil."
+  [cs public]
   (->> cs
-       (map (fn [[k v]] {:name (text k) :pass (true? v)}))
+       (keep (fn [[k v]] (when (or (nil? public) (contains? public k))
+                           {:name (text k) :pass (true? v)})))
        (sort-by :name)
        vec))
+
+(defn- public-denials
+  "Denial counts by handler, as the narrow view names them: an id of
+   `effects/public-handler-ids` by its name, any other id (which its handler
+   chose, and may derive from what it saw) counted as `other`."
+  [denials]
+  (when (map? denials)
+    (reduce-kv (fn [m by n]
+                 (update m (if (contains? effects/public-handler-ids by) (name by) "other")
+                         (fnil + 0) n))
+               (sorted-map) denials)))
 
 (def ^:private max-verification-chars
   "The most of a verifier's measurements a full trajectory carries, as EDN."
@@ -175,7 +259,9 @@
    bodies."
   [room attempt full?]
   (let [totals (get-in attempt [:attempt/receipt :attempt/metrics :effects])
-        counts {:count (:count totals) :denials (json/encode (:denials totals)) :once (:once totals)}]
+        counts {:count (:count totals)
+                :denials (if full? (json/encode (:denials totals)) (public-denials (:denials totals)))
+                :once (:once totals)}]
     (if-not full?
       (when totals counts)
       (let [{:keys [status receipts] :as evidence} (grounds/attempt-effects room attempt)]
@@ -212,8 +298,13 @@
          metrics (:attempt/metrics receipt*)
          run-id (:attempt/run-id attempt)
          durable (when run-id (run/run room run-id))
+         conn (when run-id (run-traces/connection room))
          messages (when run-id
-                    (chat-context/load-messages (run-traces/connection room) (program/run-chat-id run-id)))
+                    (chat-context/load-messages conn (program/run-chat-id run-id)))
+         ;; the tools the Run was offered: the AgentDef's, by name
+         offered (tools/tool-names (get-in attempt [:attempt/agent :agent/tools]))
+         records (volatile! (if (and full? (seq messages)) (call-records conn run-id) {}))
+         seed (get-in definition [:environment/world :effects :faults :seed])
          failure (:failure metrics)]
      (cond->
       {:type "trajectory"
@@ -231,13 +322,14 @@
                                                            (:environment/content-id definition))
                                                        str)
                                    :task (json/encode (:environment/task definition))))
-       ;; its cell in an experiment, what a resume keys on
-       :experiment (some-> (:experiment-content-id metrics) str)
+       ;; its experiment, by its opaque id in the room
+       ;; (`experiment/experiment-key`), and its cell
+       :experiment (some-> (:experiment-key metrics) str)
        :repetition (:experiment-repetition metrics)
-       ;; the seed of the environment's injected faults, when it injects any
-       :seed (json/encode (get-in definition [:environment/world :effects :faults :seed]))
-       ;; the workflow bundle the environment was made from
-       :bundle (some-> (get-in definition [:environment/metadata :bundle]) str)
+       ;; the seed of the environment's injected faults, when it injects
+       ;; any: an integer a JSON reader reads exactly (the evaluation
+       ;; refuses another), else null
+       :seed (when (json/safe-integer? seed) (long seed))
        ;; what the model started with, by content id only: `context-id` names
        ;; the system prompt as sent, the tools offered and the task,
        ;; `inputs-id` what the Run resolved at its start
@@ -248,8 +340,10 @@
                  :drift (boolean (:inputs-drifted? metrics))}
        :status (text (:attempt/status receipt*))
        :verdict? (boolean (experiment/verdict? attempt))
-       :reward (json/encode (:attempt/reward receipt*))
-       :checks (checks (:attempt/checks receipt*))
+       ;; a JSON number: certified as a double (`environment/make-attempt-receipt`)
+       :reward (some-> (:attempt/reward receipt*) double)
+       :checks (checks (:attempt/checks receipt*)
+                       (when-not full? (set (:public-checks metrics))))
        :verifier-trust (text (:verifier-trust metrics))
        :timed-out? (boolean (:timed-out? metrics))
        ;; why it did not complete: `model` (the candidate's own failure, a
@@ -266,10 +360,14 @@
        :settlement {:status (text (:run/settlement-status durable))
                     :observed-at (or observed-at (System/currentTimeMillis))}
        :effects (effects room attempt full?)
-       :messages (into [] (map-indexed (partial message full?)) messages)
+       :messages (into [] (map-indexed (partial message full? offered records)) messages)
        ;; request capture is a later, opt-in step: no Run records one yet
        :capture {:status "disabled"}}
-       full? (assoc :verification (verification (:verification metrics)))))))
+       full? (assoc :verification (verification (:verification metrics))
+                    ;; content ids: digests that confirm a guessed experiment
+                    ;; definition (its dataset included) or workflow bundle
+                    :experiment-content-id (some-> (:experiment-content-id metrics) str)
+                    :bundle (some-> (get-in definition [:environment/metadata :bundle]) str))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Export
@@ -300,19 +398,46 @@
    :basis {:observed-at observed-at}
    :attempts (mapv #(str (:attempt/id %)) attempts)})
 
+(defn- failure-reason
+  "Why an export failed, as a word that names neither a path nor data."
+  [^Throwable t]
+  (cond (instance? CharacterCodingException t) "malformed-text"
+        (instance? java.io.IOException t) "io"
+        :else "error"))
+
 (defn write-jsonl!
   "Write `header` and then `trajectories` (a seq, realized one at a time) to
    `path`, one JSON object per line in UTF-8. Returns how many trajectories
-   it wrote."
+   it wrote. The file is published whole or not at all: the lines go to a
+   temporary file beside `path` that replaces it only once complete, so a
+   failure leaves an earlier export at `path` as it was. A failure throws
+   `::export-failed`, whose message names neither the path nor the data
+   (`:reason`: `malformed-text`, a string that is not well-formed UTF-16;
+   `io`; `error`)."
   [path header trajectories]
-  (with-open [w (json/writer path)]
-    (json/write-line! w header)
-    (reduce (fn [n t] (json/write-line! w t) (inc n)) 0 trajectories)))
+  (let [target (.toAbsolutePath (.toPath (io/file path)))
+        dir (.getParent target)
+        _ (Files/createDirectories dir (make-array FileAttribute 0))
+        tmp (Files/createTempFile dir ".export-" ".jsonl.tmp" (make-array FileAttribute 0))]
+    (try
+      (let [n (with-open [w (json/writer (.toFile tmp))]
+                (json/write-line! w header)
+                (reduce (fn [n t] (json/write-line! w t) (inc n)) 0 trajectories))]
+        (Files/move tmp target (into-array CopyOption [StandardCopyOption/ATOMIC_MOVE
+                                                       StandardCopyOption/REPLACE_EXISTING]))
+        n)
+      (catch Throwable t
+        (Files/deleteIfExists tmp)
+        (when (instance? InterruptedException t) (throw t))
+        (throw (ex-info "Trajectory export failed; no file was written"
+                        {:type ::export-failed :reason (failure-reason t)}
+                        t))))))
 
 (defn export!
   "Export `room`'s certified Attempts selected by `opts` (as `attempts`) to
-   `path`: a header line, then one trajectory per Attempt, streamed. `opts`
-   also takes `:view`. Returns how many trajectories it wrote."
+   `path`: a header line, then one trajectory per Attempt, streamed and
+   published whole (`write-jsonl!`). `opts` also takes `:view`. Returns how
+   many trajectories it wrote."
   [room path opts]
   (let [opts (assoc opts :observed-at (or (:observed-at opts) (System/currentTimeMillis)))
         selected (attempts room (dissoc opts :view :observed-at))]
@@ -320,9 +445,10 @@
                   (trajectories room selected (select-keys opts [:view :observed-at])))))
 
 (defn read-lines
-  "The lines of an export file at `path`, read back as JSON has them: maps
-   with string keys (decode a value-domain field with
-   `dvergr.agent.trajectory.json/decode`)."
+  "The lines of an export file at `path`, read back as the reference reader
+   reads them (`dvergr.agent.trajectory.json/read-line`: string keys, a
+   duplicate member or too deep a nesting refused); decode a value-domain
+   field with `dvergr.agent.trajectory.json/decode`."
   [path]
   (with-open [r (io/reader path :encoding "UTF-8")]
-    (into [] (comp (remove str/blank?) (map j/read-value)) (line-seq r))))
+    (into [] (comp (remove str/blank?) (map json/read-line)) (line-seq r))))

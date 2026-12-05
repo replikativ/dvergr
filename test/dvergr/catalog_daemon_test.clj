@@ -450,7 +450,8 @@
                 (is (= [] (trajectory-test/schema-1-problems (json/read-value (json/write-value-as-string f)))))
                 (is (str/includes? (get-in f [:environment :task]) "Simmis") "the task, the EnvironmentDef's")
                 (is (some #(string? (:content %)) (:messages f)))
-                (is (some #(= "fs/write" (:effect %)) (get-in f [:effects :receipts])) (pr-str (:effects f))))
+                (is (some #(= "fs/write" (:effect %)) (get-in f [:effects :receipts])) (pr-str (:effects f)))
+                (is (some? (:bundle f)) "the full view names the bundle"))
               (let [{:keys [file count]} (ops/invoke *daemon* dvergr.principal/local-principal :attempt/export {:room (:room started) :file "competitors.jsonl"})
                     [header & lines] (trajectory/read-lines file)]
                 (is (pos? count))
@@ -462,8 +463,11 @@
                     (is (= [] (trajectory-test/schema-1-problems line)) (pr-str line))
                     (is (= "narrow" (get line "view"))))
                   (let [line (first lines)]
-                    (is (every? some? (map #(get line %) ["bundle" "experiment" "repetition" "parent-run"]))
+                    (is (every? some? (map #(get line %) ["experiment" "repetition" "parent-run"]))
                         (pr-str line))
+                    (is (not (contains? line "bundle")) "the bundle's content id is the full view's")
+                    (is (= ["completed?"] (mapv #(get % "name") (get line "checks")))
+                        "the harness's check by name; the bundle checker's are its author's labels")
                     (is (some? (get-in line ["startup" "context-id"])) (pr-str (get line "startup")))
                     (is (some? (get-in line ["startup" "inputs-id"])) (pr-str (get line "startup")))
                     (is (not (str/includes? (json/write-value-as-string line) "Simmis")) "no task text")))))

@@ -47,6 +47,7 @@
    task brings no verifier: the choice between attempts is the reviewer's."
   (evaluation/make-evaluator
    {:id :workflow/completion :version 1
+    :public-checks #{:completed?}
     :observe (fn [{:keys [default]}] default)
     :verify (fn [_ evidence]
               (let [status (get-in evidence [:trace :runs 0 :run/status])

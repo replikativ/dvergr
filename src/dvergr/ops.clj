@@ -9,7 +9,9 @@
    (`dvergr.channels.telegram-commands`) and the MCP REPL's `dvergr.ops`
    namespace (`dvergr.mcp.repl`); the TUI calls ops too.
 
-   Each entry is `{:doc :kind :schema :impl}`:
+   Each entry is `{:doc :kind :schema :impl}`, and optionally `:args`, a
+   `(fn [args] -> args)` that `invoke` applies before authorization: the
+   op's argument check for every binding alike (an op error on bad input):
      :kind   — :read (a resource — what a UI renders) or :write (a mutation/tool)
      :schema — MALLI schema for the args (a `[:map …]`). The single source: MCP
                projects it to a JSON-Schema inputSchema via `malli.json-schema`
@@ -866,7 +868,39 @@
    transcript, tool inputs and results: the room's `:admin`. The narrow one
    is a read. Anything but an absent view or `narrow` asks for `:admin`."
   [{:keys [view]}]
-  (if (or (nil? view) (= "narrow" (name view))) :read :admin))
+  (if (or (nil? view) (and (or (string? view) (keyword? view)) (= "narrow" (name view)))) :read :admin))
+
+(defn- trajectory-args
+  "The arguments of `attempt_export` and `attempt_detail`, checked once for
+   every binding (`invoke`, before authorization): `view` `narrow` or
+   `full`, a string or a keyword, becomes the string; `limit` an integer in
+   [1, 1000]. Anything else is a 400."
+  [{:keys [view limit] :as args}]
+  (when-not (or (nil? view)
+                (and (or (string? view) (keyword? view)) (contains? #{"narrow" "full"} (name view))))
+    (op-error! "view must be narrow or full" ::invalid-args 400 {:arg :view}))
+  (when-not (or (nil? limit) (and (int? limit) (<= 1 limit 1000)))
+    (op-error! "limit must be an integer from 1 to 1000" ::invalid-args 400 {:arg :limit}))
+  (cond-> args (some? view) (assoc :view (name view))))
+
+(defn- trajectory-read
+  "`(f)`, a trajectory op's work. An op error and a failed export
+   (`trajectory/export-failed`, its message already names no path or data)
+   pass as they are; any other failure becomes a 500 whose message names
+   only its class: an exception's own message (a store's, say) may name a
+   host path or quote data the caller may not read."
+  [f]
+  (try (f)
+       (catch clojure.lang.ExceptionInfo e
+         (let [{:keys [type] :as data} (ex-data e)]
+           (cond (::status data) (throw e)
+                 (= ::trajectory/export-failed type)
+                 (op-error! (ex-message e) ::trajectory/export-failed 500 {:reason (:reason data)})
+                 :else (op-error! "Trajectory read failed" ::trajectory-failed 500
+                                  {:error (.getName (class e))}))))
+       (catch InterruptedException e (throw e))
+       (catch Exception e
+         (op-error! "Trajectory read failed" ::trajectory-failed 500 {:error (.getName (class e))}))))
 
 (defn- using-agent
   "An `:also`: the agent `k` names is put to work (its budget, its tools)."
@@ -1277,13 +1311,14 @@
               "admin) adds those: the task, every message with its tool calls and results, the "
               "verifier's measurements, the failure's cause, the effect receipts. Inline (at most "
               "`limit`, default 20), or with `file` written as JSON lines (a header, then one "
-              "trajectory per line) under the state root's exports/ directory. `min-reward` keeps "
-              "only Attempts scoring at least that.")
+              "trajectory per line) under the state root's exports/ directory, replacing a file of "
+              "that name only once complete. `min-reward` keeps only Attempts scoring at least that.")
     ;; A write: with `file` it creates or overwrites a file, so it must not be a
     ;; GET (the HTTP API routes reads as GETs, which a cross-site page can issue).
     :authz {:action by-view
             ;; `file` writes under the host's state root
             :also (fn [_ args] (when (:file args) [[:admin [:global]]]))}
+    :args trajectory-args
     :kind :write
     :schema [:map [:room Room]
              [:view {:optional true} TrajectoryView]
@@ -1294,15 +1329,16 @@
                                       #"^[A-Za-z0-9][A-Za-z0-9._-]*\.jsonl$"]]]
     :impl (fn [daemon {:keys [room view limit environment min-reward file]}]
             (when-let [r (resolve-room daemon room)]
-              (let [view (trajectory/view view)
-                    opts (cond-> {:limit (or limit (if file 1000 20)) :view view}
-                           environment (assoc :environment-id (keyword environment))
-                           min-reward (assoc :min-reward min-reward))]
-                (if file
-                  (let [path (paths/path (str "exports/" file))]
-                    {:file path :count (trajectory/export! r path opts)})
-                  (vec (trajectory/trajectories r (trajectory/attempts r (dissoc opts :view))
-                                                {:view view :observed-at (System/currentTimeMillis)}))))))}
+              (trajectory-read
+               #(let [view (trajectory/view view)
+                      opts (cond-> {:limit (or limit (if file 1000 20)) :view view}
+                             environment (assoc :environment-id (keyword environment))
+                             min-reward (assoc :min-reward min-reward))]
+                  (if file
+                    (let [path (paths/path (str "exports/" file))]
+                      {:file path :count (trajectory/export! r path opts)})
+                    (vec (trajectory/trajectories r (trajectory/attempts r (dissoc opts :view))
+                                                  {:view view :observed-at (System/currentTimeMillis)})))))))}
 
    :attempt/detail
    {:doc (str "One certified Attempt. `view` narrow (the default, room read): its trajectory as "
@@ -1310,16 +1346,19 @@
               "(room admin): the Attempt with its evidence (transcript, calls, traces, captured "
               "files, result), task and metrics.")
     :authz {:action by-view} ; `id` is looked up in `room` only
+    :args trajectory-args
     :kind :read
     :schema [:map [:room Room] [:id [:string {:description "attempt id"}]]
              [:view {:optional true} TrajectoryView]]
     :impl (fn [daemon {:keys [room id view]}]
             (when-let [r (resolve-room daemon room)]
-              (when-let [a (some-> (:store r)
-                                   (rstore/-load-attempt (rstore/conversation-id r) (uuid-arg id)))]
-                (if (= :full (trajectory/view view))
-                  (assoc (attempt-data a {:full? true}) :view "full")
-                  (trajectory/trajectory r a {:view :narrow})))))}
+              (let [id (uuid-arg id)]
+                (trajectory-read
+                 #(when-let [a (some-> (:store r)
+                                       (rstore/-load-attempt (rstore/conversation-id r) id))]
+                    (if (= :full (trajectory/view view))
+                      (assoc (attempt-data a {:full? true}) :view "full")
+                      (trajectory/trajectory r a {:view :narrow})))))))}
 
    :scorecard/list
    {:doc "Completed Scorecards of a room, newest first, each with its leaderboard (candidates ranked by reward, then cost per pass)."
@@ -2159,8 +2198,10 @@
                         (when (principal/forged-local? principal)
                           (op-error! "A principal of kind :local that is not the process's is refused"
                                      ::principal/denied 403 {:op op}))
-                        (if-let [{:keys [impl]} (get (operations) op)]
-                          (let [args (or args {})]
+                        (if-let [{:keys [impl] check-args :args} (get (operations) op)]
+                          ;; an op's own argument check (`:args`), the same
+                          ;; for every binding, before authorization
+                          (let [args (cond-> (or args {}) check-args check-args)]
                             (authorize! daemon principal op args)
                             (let [result (binding [*principal* principal] (impl daemon args))
                                   filt (:filter (authz-decl op))]

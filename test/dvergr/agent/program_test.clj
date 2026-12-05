@@ -1,5 +1,6 @@
 (ns dvergr.agent.program-test
-  (:require [clojure.test :refer [deftest is testing]]
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]
             [datahike.api :as dh]
             [dvergr.agent.budget :as budget]
             [dvergr.agent.program :as program]
@@ -1654,6 +1655,59 @@
                  (try (program/resume! room room (program/run-id handle)) nil
                       (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))
               "a single-use Run is not resumed")))
+      (finally (close-resource-test-room! room conn)))))
+
+(deftest a-provider-failure-is-retained-typed-never-as-its-text
+  ;; a provider that echoes a URL with its key and a host path in its
+  ;; rejection: the Run's failure (what its Attempt's receipt retains) and
+  ;; its error name the fault's class and status, never that text
+  (let [[room conn] (resource-test-room (keyword (str "provider-fault-" (random-uuid))))
+        leak "https://api.test/v1/chat?key=SECRET-KEY near /home/someone/prompt.txt"
+        team (roster/make-agent
+              (roster/make-roster)
+              {:id :worker :tools #{} :model-policy {:provider :claude-code :model "claude-code-haiku"}
+               :program {:kind :llm :execution-mode :text :max-model-steps 2 :auto-compact? false}})]
+    (try
+      (with-redefs [providers/ensure-initialized! (constantly nil)
+                    providers/get-provider! (constantly (claude-code/create {}))
+                    claude-code/execution-policy (constantly {:version 1 :mode :text :cli-version "test"})
+                    model-chat/chat (fn [_ _]
+                                      (throw (ex-info (str "API error 400: " leak)
+                                                      {:status 400 :message leak})))]
+        (let [handle (binding [spindel/*world* (:ctx room)]
+                       (program/hire! room team :worker {:task "fault" :settlement :discard}))
+              result (binding [spindel/*world* (:ctx room)] (try @handle (catch Throwable t t)))
+              durable (run/run room (program/run-id handle))
+              failure (get-in result [:run/metrics :failure])]
+          (is (= :failed (:run/status result)) (pr-str result))
+          (is (= {:kind :infrastructure :cause "provider-rejected" :status 400 :harness? false}
+                 (select-keys failure [:kind :cause :status :harness?])))
+          (doseq [x ["SECRET-KEY" "/home/someone" "api.test"]]
+            (is (not (str/includes? (pr-str failure) x)) x)
+            (is (not (str/includes? (str (:run/error durable)) x)) x))))
+      (finally (close-resource-test-room! room conn)))))
+
+(deftest a-protocol-run-names-its-typed-task-in-its-context-id
+  ;; `:case` and `":case"` are different tasks to a protocol
+  (let [[room conn] (resource-test-room (keyword (str "context-protocol-" (random-uuid))))
+        team (roster/make-agent (roster/make-roster)
+                                {:id :candidate :model-policy {:provider :test :model "stub"}
+                                 :program {:kind :llm :max-model-steps 1}})
+        protocol {:run (fn [_] {:done true})}
+        context-id (fn [task]
+                     (let [handle (binding [spindel/*world* (:ctx room)]
+                                    (program/hire-prepared-in! room room team :candidate
+                                                               {:task task :settlement :discard}
+                                                               nil protocol))
+                           owned (binding [spindel/*world* (:ctx room)] (program/owned-result handle))
+                           result (spindel/value owned 30000 ::timeout)]
+                       (is (= :completed (:run/status result)) (pr-str result))
+                       (get-in result [:run/metrics :context-id])))]
+    (try
+      (let [kw (context-id :case)]
+        (is (uuid? kw))
+        (is (not= kw (context-id ":case")))
+        (is (= kw (context-id :case)) "the same typed task, the same id"))
       (finally (close-resource-test-room! room conn)))))
 
 (deftest controlled-stop-persists-failure-and-accounted-usage-without-output-nudging

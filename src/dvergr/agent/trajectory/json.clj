@@ -2,7 +2,7 @@
   "The value domain of an exported trajectory (doc/evaluation-model.md,
    \"Trajectory export\"): how a Clojure value that the schema does not fix
    (a task, a tool input, a verifier's measurements, an effect's resource)
-   becomes strict JSON, reversibly.
+   becomes strict JSON, reversibly, and the reference reader of the lines.
 
    - **Strict** values are written as JSON: nil, booleans, well-formed
      strings, integers within ±(2^53−1), finite doubles, vectors, and maps
@@ -11,30 +11,52 @@
    - **Other** values become `{\"$edn\": \"…\"}`: their EDN, when every part
      is nil, a boolean, a string, an integer, a BigInt, a finite double, a
      BigDecimal, a keyword, a symbol, a collection, a `#uuid` or an `#inst`,
-     the nesting is at most 64 deep, the EDN at most 64 KiB of UTF-8, and it
-     reads back `=`. Otherwise `{\"$omitted\": \"unrepresentable\", \"type\":
-     …}`.
+     the EDN is at most 64 KiB of UTF-8, and it reads back `=`.
+   - A value nested more than `max-depth` collections deep, strict or EDN,
+     and anything else becomes `{\"$omitted\": reason, \"type\": …}`.
 
    An object whose key starts with one `$` is therefore always one of these
    markers, never data, and no object has two equal keys. Integer and
-   floating-point lexemes stay distinct (`1` is a Long, `1.0` a Double).
-   `decode` is the inverse of `encode` on everything but `$omitted`.
+   floating-point lexemes stay distinct (`1` reads back as a Long, `1.0` as a
+   Double). `decode` is the inverse of `encode` on everything but
+   `$omitted`, and refuses what `encode` never writes.
 
    `writer` and `write-line!` produce the file: UTF-8, one JSON object per
    line, refusing any string that is not well-formed UTF-16 instead of
-   replacing it."
+   replacing it. `read-line` parses one line, refusing duplicate members and
+   nesting deeper than `max-line-depth`."
+  (:refer-clojure :exclude [read-line])
   (:require [clojure.edn :as edn]
             [clojure.java.io :as io]
             [jsonista.core :as j])
-  (:import (java.nio.charset CodingErrorAction StandardCharsets)
-           (java.io BufferedWriter OutputStreamWriter Writer)))
+  (:import (com.fasterxml.jackson.core JsonParser$Feature StreamReadConstraints)
+           (com.fasterxml.jackson.databind ObjectMapper)
+           (java.io BufferedWriter OutputStreamWriter PushbackReader StringReader Writer)
+           (java.nio.charset CodingErrorAction StandardCharsets)))
 
 (def max-safe-integer
   "The largest integer a JSON reader holding numbers as doubles reads exactly."
   9007199254740991)
 
-(def ^:private max-edn-depth 64)
-(def ^:private max-edn-bytes 65536)
+(def max-depth
+  "How many collections deep a value of the domain nests at most, strict or
+   EDN: the writer omits a deeper one, the reader refuses it."
+  64)
+
+(def max-edn-bytes
+  "The most UTF-8 bytes of one `$edn` text."
+  65536)
+
+(def max-line-depth
+  "How deep one exported line nests at most: a value of the domain
+   (`max-depth`) inside the schema's own objects and arrays."
+  96)
+
+(def omission-reasons
+  "Why a value was omitted (`{\"$omitted\": reason}`): outside the EDN subset
+   or not reading back `=` (`unrepresentable`), nested deeper than
+   `max-depth` (`too-deep`), or larger than its bound (`too-large`)."
+  #{"unrepresentable" "too-deep" "too-large"})
 
 (defn well-formed?
   "Whether `s` is well-formed UTF-16: no lone surrogate, so it has a UTF-8
@@ -53,7 +75,10 @@
             (Character/isLowSurrogate c) false
             :else (recur (inc i))))))))
 
-(defn- strict-integer? [x]
+(defn safe-integer?
+  "Whether `x` is a fixed-width integer a JSON reader reads exactly
+   (±`max-safe-integer`)."
+  [x]
   (and (or (instance? Long x) (instance? Integer x) (instance? Short x) (instance? Byte x))
        (<= (- max-safe-integer) (long x) max-safe-integer)))
 
@@ -75,22 +100,31 @@
 (defn- unescape-key [^String s]
   (if (.startsWith s "$$") (subs s 1) s))
 
+(defn- coll-value? [x]
+  (or (map? x) (vector? x) (set? x) (seq? x)))
+
+(defn- within-depth?
+  "Whether `x` nests at most `n` collections deep."
+  [x n]
+  (cond
+    (map? x) (and (pos? n) (every? (fn [[k v]] (and (within-depth? k (dec n)) (within-depth? v (dec n)))) x))
+    (coll-value? x) (and (pos? n) (every? #(within-depth? % (dec n)) x))
+    :else true))
+
 (defn- edn-part?
-  "Whether `x` and everything in it is of the EDN subset, at most `depth`
-   deep."
-  [x depth]
-  (and (<= depth max-edn-depth)
-       (cond
-         (or (nil? x) (boolean? x)) true
-         (string? x) (well-formed? x)
-         (or (keyword? x) (symbol? x)) (well-formed? (str x))
-         (or (strict-integer? x) (instance? Long x) (instance? clojure.lang.BigInt x)
-             (finite-double? x) (instance? BigDecimal x)
-             (uuid? x) (instance? java.util.Date x)) true
-         (record? x) false
-         (map? x) (every? (fn [[k v]] (and (edn-part? k (inc depth)) (edn-part? v (inc depth)))) x)
-         (or (vector? x) (set? x) (seq? x) (list? x)) (every? #(edn-part? % (inc depth)) x)
-         :else false)))
+  "Whether `x` and everything in it is of the EDN subset."
+  [x]
+  (cond
+    (or (nil? x) (boolean? x)) true
+    (string? x) (well-formed? x)
+    (or (keyword? x) (symbol? x)) (well-formed? (str x))
+    (or (instance? Long x) (instance? Integer x) (instance? Short x) (instance? Byte x)
+        (instance? clojure.lang.BigInt x) (finite-double? x) (instance? BigDecimal x)
+        (uuid? x) (instance? java.util.Date x)) true
+    (record? x) false
+    (map? x) (every? (fn [[k v]] (and (edn-part? k) (edn-part? v))) x)
+    (coll-value? x) (every? edn-part? x)
+    :else false))
 
 (defn- type-name [x]
   (if (nil? x) "nil" (.getName (class x))))
@@ -98,67 +132,181 @@
 (defn- omitted [reason x]
   {"$omitted" reason "type" (type-name x)})
 
-(defn- read-edn [s]
-  (edn/read-string {:readers {} :default (fn [tag _] (throw (ex-info "Unknown tag" {:tag tag})))} s))
+(defn- utf8-bytes
+  "How many UTF-8 bytes char `c` takes (a surrogate half: 2, so a pair
+   takes 4)."
+  ^long [c]
+  (let [c (int c)]
+    (cond (< c 0x80) 1 (< c 0x800) 2 (Character/isSurrogate (char c)) 2 :else 3)))
+
+(defn- bounded-edn
+  "The EDN of `x`, or nil when it is more than `max-edn-bytes` of UTF-8:
+   printed into a writer that stops at the bound, so a large value is never
+   printed whole."
+  [x]
+  (let [sb (StringBuilder.)
+        n (long-array 1)
+        add! (fn [^CharSequence s ^long off ^long len]
+               (dotimes [i len]
+                 (let [c (.charAt s (+ off i))]
+                   (aset n 0 (+ (aget n 0) (utf8-bytes c)))
+                   (when (> (aget n 0) max-edn-bytes) (throw (ex-info "too large" {::too-large true})))
+                   (.append sb c))))
+        w (proxy [Writer] []
+            (write
+              ([x] (cond (string? x) (add! x 0 (count x))
+                         (integer? x) (add! (str (char x)) 0 1)
+                         :else (let [^chars cs x] (add! (String. cs) 0 (alength cs)))))
+              ([x off len] (if (string? x)
+                             (add! x off len)
+                             (add! (String. ^chars x) off len))))
+            (flush [])
+            (close []))]
+    (try
+      (binding [*print-length* nil *print-level* nil *print-meta* false
+                *print-dup* false *print-namespace-maps* false *print-readably* true]
+        (binding [*out* w] (pr x)))
+      (str sb)
+      (catch clojure.lang.ExceptionInfo e
+        (if (::too-large (ex-data e)) nil (throw e))))))
+
+(defn- read-edn
+  "The one value of EDN text `s`: `#uuid` and `#inst` its only tags, nothing
+   after it."
+  [^String s]
+  (let [eof (Object.)
+        r (PushbackReader. (StringReader. s))
+        opts {:eof eof :readers {}
+              :default (fn [tag _] (throw (ex-info "Unknown tag" {:type ::malformed :tag tag})))}
+        v (edn/read opts r)]
+    (when (identical? eof v)
+      (throw (ex-info "Empty $edn" {:type ::malformed})))
+    (when-not (identical? eof (edn/read opts r))
+      (throw (ex-info "$edn holds more than one form" {:type ::malformed})))
+    v))
 
 (defn- as-edn
-  "`{\"$edn\" s}` for `x`, when it is of the EDN subset and its EDN reads
-   back `=`; else the `$omitted` marker."
+  "`{\"$edn\" s}` for `x`, when it is of the EDN subset, at most
+   `max-edn-bytes` and its EDN reads back `=`; else an `$omitted` marker."
   [x]
-  (if-not (edn-part? x 1)
+  (if-not (edn-part? x)
     (omitted "unrepresentable" x)
-    (let [s (binding [*print-length* nil *print-level* nil *print-meta* false
-                      *print-dup* false *print-namespace-maps* false *print-readably* true]
-              (pr-str x))]
-      (if (and (<= (alength (.getBytes ^String s StandardCharsets/UTF_8)) max-edn-bytes)
-               (= x (try (read-edn s) (catch Exception _ ::unreadable))))
+    (if-let [s (bounded-edn x)]
+      (if (= x (try (read-edn s) (catch Exception _ ::unreadable)))
         {"$edn" s}
-        (omitted "unrepresentable" x)))))
+        (omitted "unrepresentable" x))
+      (omitted "too-large" x))))
+
+(defn- encode* [x]
+  (cond
+    (or (nil? x) (boolean? x)) x
+    (string? x) (if (well-formed? x) x (omitted "unrepresentable" x))
+    (safe-integer? x) (long x)
+    (finite-double? x) x
+    (vector? x) (mapv encode* x)
+    (and (map? x) (not (record? x)) (every? strict-key? (keys x)))
+    (persistent! (reduce-kv (fn [m k v] (assoc! m (escape-key (name k)) (encode* v))) (transient {}) x))
+    :else (as-edn x)))
 
 (defn encode
   "`x` in the value domain: JSON-ready data (string-keyed maps, vectors,
    strings, numbers, booleans, nil) that `decode` turns back into `x`."
   [x]
-  (cond
-    (or (nil? x) (boolean? x)) x
-    (string? x) (if (well-formed? x) x (omitted "unrepresentable" x))
-    (strict-integer? x) (long x)
-    (finite-double? x) x
-    (vector? x) (mapv encode x)
-    (and (map? x) (not (record? x)) (every? strict-key? (keys x)))
-    (persistent! (reduce-kv (fn [m k v] (assoc! m (escape-key (name k)) (encode v))) (transient {}) x))
-    :else (as-edn x)))
+  (if (within-depth? x max-depth)
+    (encode* x)
+    (omitted "too-deep" x)))
 
 (defn omitted?
   "Whether decoded `x` stands for a value the producer could not write."
   [x]
   (and (tagged-literal? x) (= 'dvergr/omitted (:tag x))))
 
-(defn decode
-  "The value `x` (as read from JSON, string keys) stands for: the inverse of
-   `encode`. A `$omitted` marker decodes to a `dvergr/omitted` tagged
-   literal (`omitted?`)."
-  [x]
+(defn- malformed! [msg data]
+  (throw (ex-info msg (assoc data :type ::malformed))))
+
+(defn- decode-edn [x]
+  (let [s (get x "$edn")]
+    (when-not (and (= 1 (count x)) (string? s))
+      (malformed! "Malformed $edn marker" {:keys (vec (keys x))}))
+    ;; the bound before anything is read: a char is at least one byte
+    (when (or (> (.length ^String s) max-edn-bytes)
+              (> (reduce + 0 (map utf8-bytes s)) max-edn-bytes))
+      (malformed! "$edn text exceeds its bound" {:max-bytes max-edn-bytes}))
+    (let [v (try (read-edn s)
+                 (catch clojure.lang.ExceptionInfo e (throw e))
+                 (catch Exception e (malformed! "Unreadable $edn" {:error (.getName (class e))})))]
+      (when-not (and (edn-part? v) (within-depth? v max-depth))
+        (malformed! "$edn holds a value outside the domain" {:type-name (type-name v)}))
+      v)))
+
+(defn- decode-omitted [x]
+  (let [extra (remove #{"$omitted" "type" "chars"} (keys x))]
+    (when-not (and (empty? extra)
+                   (omission-reasons (get x "$omitted"))
+                   (string? (get x "type"))
+                   (or (not (contains? x "chars")) (safe-integer? (get x "chars"))))
+      (malformed! "Malformed $omitted marker" {:keys (vec (keys x))}))
+    (tagged-literal 'dvergr/omitted (into {} (map (fn [[k v]] [(keyword k) (if (integer? v) (long v) v)])) x))))
+
+(defn- decode* [x depth]
   (cond
-    (map? x)
-    (cond
-      (contains? x "$edn")
-      (if (and (= 1 (count x)) (string? (get x "$edn")))
-        (read-edn (get x "$edn"))
-        (throw (ex-info "Malformed $edn marker" {:value x})))
+    (or (map? x) (sequential? x))
+    (do
+      (when (> depth max-depth)
+        (malformed! "Value nests deeper than the domain allows" {:max-depth max-depth}))
+      (if (map? x)
+        (cond
+          (contains? x "$edn") (decode-edn x)
+          (contains? x "$omitted") (decode-omitted x)
+          :else
+          (persistent!
+           (reduce-kv (fn [m k v]
+                        (when-not (string? k)
+                          (malformed! "Object member name is not a string" {}))
+                        (when (and (.startsWith ^String k "$") (not (.startsWith ^String k "$$")))
+                          (malformed! "Unknown $ marker" {:key k}))
+                        (assoc! m (keyword (unescape-key k)) (decode* v (inc depth))))
+                      (transient {}) x)))
+        (mapv #(decode* % (inc depth)) x)))
 
-      (contains? x "$omitted")
-      (tagged-literal 'dvergr/omitted (into {} (map (fn [[k v]] [(keyword k) v])) x))
+    (or (nil? x) (boolean? x) (string? x)) x
+    ;; a JSON integer is a Long, within the safe range
+    (integer? x) (if (safe-integer? x)
+                   (long x)
+                   (malformed! "Integer outside the safe range" {}))
+    (finite-double? x) x
+    :else (malformed! "Not a JSON value of the domain" {:type-name (type-name x)})))
 
-      :else
-      (persistent!
-       (reduce-kv (fn [m ^String k v]
-                    (when (and (.startsWith k "$") (not (.startsWith k "$$")))
-                      (throw (ex-info "Unknown $ marker" {:key k})))
-                    (assoc! m (keyword (unescape-key k)) (decode v)))
-                  (transient {}) x)))
-    (sequential? x) (mapv decode x)
-    :else x))
+(defn decode
+  "The value `x` (as `read-line` reads it: string keys) stands for: the
+   inverse of `encode`. A `$omitted` marker decodes to a `dvergr/omitted`
+   tagged literal (`omitted?`). Throws (`::malformed`) on what `encode` never
+   writes: an unknown `$` key, a marker with other keys, `$edn` text over
+   `max-edn-bytes`, holding more than one form or a value outside the EDN
+   subset (a ratio, say), an integer outside the safe range, or nesting
+   deeper than `max-depth`."
+  [x]
+  (decode* x 1))
+
+(def ^:private ^ObjectMapper line-mapper
+  ;; string keys; a duplicate member refused while parsing; nesting bounded
+  (let [^ObjectMapper m (j/object-mapper {})]
+    (.configure m JsonParser$Feature/STRICT_DUPLICATE_DETECTION true)
+    (.setStreamReadConstraints (.getFactory m)
+                               (-> (StreamReadConstraints/builder)
+                                   (.maxNestingDepth max-line-depth)
+                                   (.build)))
+    m))
+
+(defn read-line
+  "One exported line (a JSON object) as data with string keys: refuses a
+   duplicate member and nesting deeper than `max-line-depth`. Decode a
+   value-domain field with `decode`."
+  [^String s]
+  (let [v (j/read-value s line-mapper)]
+    (when-not (map? v)
+      (malformed! "A line is one JSON object" {}))
+    v))
 
 (defn writer
   "A writer of `path` that encodes UTF-8 and refuses a malformed string

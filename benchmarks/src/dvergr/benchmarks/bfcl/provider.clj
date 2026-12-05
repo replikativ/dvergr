@@ -129,6 +129,8 @@
    :evaluator
    (evaluation/make-evaluator
     {:id :bfcl/ast-checker :version version :basis (basis) :tier :trusted
+     ;; the per-error-type checks name what the grader saw
+     :public-checks #{:responded :valid}
      :observe (fn [{:keys [result durable agent]}]
                 (let [outcome (:run/value result)
                       model (get-in agent [:agent/model-policy :model])

@@ -104,6 +104,7 @@
      :evaluator
      (evaluation/make-evaluator
       {:id :automationbench/rubric :version version :basis (basis revision) :tier :trusted
+       :public-checks #{:completed :stopped-by-itself :world-replays :passed}
        :observe (fn [{:keys [result durable agent]}]
                   (let [outcome (:run/value result)]
                     {:result {:termination (or (:termination outcome) :infrastructure-error)}

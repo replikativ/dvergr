@@ -101,6 +101,7 @@
      :evaluator
      (evaluation/make-evaluator
       {:id :tau2/grader :version version :basis (basis domain judge) :tier :trusted
+       :public-checks #{:terminated-normally}
        ;; Settlement may release the world before the observer runs.
        :capture (fn [{:keys [environment] room :world/room}]
                   (let [{:keys [log world]} (episode/episode-snapshot room)]

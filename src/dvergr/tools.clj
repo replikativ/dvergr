@@ -160,6 +160,22 @@
       (select-keys @registry name-strs))
     :else tools))
 
+(defn tool-names
+  "The names of the tools a tools spec (as `normalize-tools` takes it)
+   offers, as strings, read from the spec alone: a profile's names, a map's
+   keys, a set's names munged as `normalize-tools` munges them. A name that
+   is not registered is in it too (`normalize-tools` drops it, so it is
+   never offered); every name in it is one the spec's author wrote, never
+   one a model produced."
+  [tools]
+  (cond
+    (and (keyword? tools) (contains? tool-profiles tools))
+    (recur (get tool-profiles tools))
+    (map? tools) (into #{} (map #(if (keyword? %) (name %) (str %))) (keys tools))
+    (or (set? tools) (sequential? tools))
+    (into #{} (map #(if (keyword? %) (str/replace (name %) "-" "_") (str %))) tools)
+    :else #{}))
+
 (defn tool-definitions
   "Return tool definitions in the format expected by LLM APIs.
    Returns both :input_schema (Anthropic) and :parameters (OpenAI).
@@ -280,6 +296,33 @@
           file (.toPath (.getCanonicalFile (java.io.File. (str resolved))))
           rel (str (.relativize base file))]
       (if (str/blank? rel) "." rel))))
+
+(defn- host-roots
+  "The host directory a workspace `cwd` names, as given and canonical, with
+   a trailing separator: what `scrub-host` takes out of a message."
+  [cwd]
+  (let [given (str (.getAbsolutePath (java.io.File. (str cwd))))
+        canonical (str (.getCanonicalFile (java.io.File. (str cwd))))]
+    (->> [canonical given]
+         distinct
+         (map #(str (str/replace % #"/+$" "") "/"))
+         ;; the file system's root is no workspace to take out
+         (remove #{"/"})
+         (sort-by count >)
+         vec)))
+
+(defn- scrub-host
+  "Message `s` of a file tool on a host workspace (`cwd`; nil on a virtual
+   one) with the workspace's host directory taken out: a path under it
+   reads workspace-relative, the directory itself as `.`."
+  [cwd s]
+  (if (or (nil? cwd) (not (string? s)))
+    s
+    (reduce (fn [s root]
+              (-> s
+                  (str/replace root "")
+                  (str/replace (subs root 0 (dec (count root))) ".")))
+            s (host-roots cwd))))
 
 (defn- workspace-read [ctx path]
   (let [path (tool-path ctx path)]
@@ -593,8 +636,18 @@
            (map #(if (str/starts-with? % prefix) (subs % (count prefix)) %))
            (filter #(.matches matcher (java.nio.file.Paths/get % (make-array String 0))))
            vec))
-    (let [ctx {:cwd cwd}]
-      (mapv #(shown-path ctx %) (fs/glob (require-host-cwd cwd) pattern)))))
+    ;; named as matched under the workspace, never through a symlink's
+    ;; target; an entry that resolves outside the workspace is left out
+    (let [root (.normalize (.toAbsolutePath (.toPath (java.io.File. (str (require-host-cwd cwd))))))
+          base (.toPath (.getCanonicalFile (.toFile root)))]
+      (into []
+            (keep (fn [p]
+                    (let [p (.normalize (.toAbsolutePath (fs/path p)))]
+                      (when (and (.startsWith p root)
+                                 (.startsWith (.toPath (.getCanonicalFile (.toFile p))) base))
+                        (let [rel (str (.relativize root p))]
+                          (if (str/blank? rel) "." rel))))))
+            (fs/glob root pattern)))))
 
 (def ^:private tool-effects
   "How each registry tool passes the effect boundary (`dvergr.effects`), so a
@@ -906,14 +959,14 @@
                (if stat
                  (if (= :dir (:type stat))
                    {:type :error
-                    :error (str "Path is a directory, not a file: " path)
+                    :error (str "Path is a directory, not a file: " (shown-path ctx file))
                     :suggestion "Use glob to list directory contents"}
                    {:type :success
                     :content (workspace-read ctx path)
                     :metadata {:path (shown-path ctx file)
                                :size (:size stat)}})
                  {:type :error
-                  :error (str "File not found: " path)
+                  :error (str "File not found: " (shown-path ctx file))
                   :suggestion "Check if the path is correct. Use glob to find files."})))})
 
 (register!
@@ -987,13 +1040,13 @@
                        {:type :success
                         :content (str "Replaced " (if replace_all occurrences 1)
                                       " occurrence" (when (and replace_all (> occurrences 1)) "s")
-                                      " in " path)
+                                      " in " (shown-path ctx file))
                         :metadata {:path (shown-path ctx file)
                                    :replacements (if replace_all occurrences 1)
                                    :old-length (count old_string)
                                    :new-length (count new_string)}})))
                  {:type :error
-                  :error (str "File not found: " path)})))})
+                  :error (str "File not found: " (shown-path ctx file))})))})
 
 (register!
  {:name "glob"
@@ -1395,7 +1448,10 @@
                                :form-type form_type
                                :form-name form_name}})
                  {:type :error
-                  :error (:error result)})))})
+                  ;; a host edit names the file it read, canonical
+                  :error (if (:filesystem ctx)
+                           (:error result)
+                           (scrub-host (:cwd ctx) (:error result)))})))})
 
 (register!
  {:name "code_query"
@@ -1983,8 +2039,12 @@ Note: changes take effect on the next agent restart or reload."
                      opts (cond-> {:lint paths :cache false}
                             config (assoc :config config))
                      result (run! opts)
-                     ;; workspace-relative, never the host's paths
-                     findings (mapv #(update % :filename shown) (:findings result))
+                     ;; workspace-relative, never the host's paths: in a
+                     ;; finding's file name and in its message
+                     findings (mapv #(-> %
+                                         (update :filename shown)
+                                         (update :message (partial scrub-host cwd)))
+                                    (:findings result))
                      summary (:summary result)]
                  {:type (if (zero? (or (:error summary) 0)) :success :error)
                   :content (str "clj-kondo analysis:\n"
@@ -2003,7 +2063,7 @@ Note: changes take effect on the next agent restart or reload."
                              :paths (mapv shown paths)}})
                (catch Exception e
                  {:type :error
-                  :error (str "clj-kondo failed: " (.getMessage e))})))})
+                  :error (str "clj-kondo failed: " (scrub-host (when-not filesystem cwd) (.getMessage e)))})))})
 
 ;; ---------------------------------------------------------------------------
 ;; Test Execution Tool

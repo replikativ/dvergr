@@ -17,14 +17,20 @@
             [dvergr.agent.run :as run]
             [dvergr.agent.trajectory :as trajectory]
             [dvergr.agent.trajectory.json :as tj]
+            [datahike.api :as dh]
             [dvergr.chat.compaction :as compaction]
             [dvergr.chat.context :as chat-context]
             [dvergr.discourse :as d]
+            [dvergr.mcp.server :as mcp-server]
+            [dvergr.effects :as effects]
             [dvergr.ops :as ops]
             [dvergr.room.registry :as rreg]
             [dvergr.room.run-traces :as run-traces]
             [dvergr.room.store.memory :as memory]
             [dvergr.runtime.ctx :as rctx]
+            [dvergr.substrate.paths]
+            [dvergr.tools :as tools]
+            [dvergr.web.api :as web-api]
             [jsonista.core :as j]
             [org.replikativ.spindel.core :as spindel]))
 
@@ -62,6 +68,8 @@
   (into narrow-message-keys
         #{"content" "reasoning" "turn" "tool-uses" "tool-use-id" "output-tokens" "created-at"}))
 
+(def input-bases #{"call" "stored" "schema" "guessed"})
+
 (defn- message? [full?]
   (fn [m]
     (and (= (if full? full-message-keys narrow-message-keys) (set (keys m)))
@@ -69,7 +77,8 @@
          (integer? (get m "seq"))
          (string? (get m "role"))
          (integer? (get m "chars"))
-         (and (vector? (get m "tool-calls")) (every? string? (get m "tool-calls")))
+         ;; a tool's name, or null for one not offered to the Run
+         (and (vector? (get m "tool-calls")) (every? (nil-or string?) (get m "tool-calls")))
          (boolean? (get m "compacted?"))
          ((nil-or #(and (vector? %) (every? uuid-string? %))) (get m "compacted-message-ids"))
          (or (not full?)
@@ -77,8 +86,9 @@
                   (value? (get m "reasoning"))
                   ((nil-or integer?) (get m "turn"))
                   (vector? (get m "tool-uses"))
-                  (every? #(and (= #{"id" "name" "input"} (set (keys %)))
-                                (string? (get % "id")) (string? (get % "name")) (map? (get % "input")))
+                  (every? #(and (= #{"id" "name" "input" "input-basis"} (set (keys %)))
+                                (string? (get % "id")) (string? (get % "name")) (map? (get % "input"))
+                                (input-bases (get % "input-basis")))
                           (get m "tool-uses"))
                   ((nil-or string?) (get m "tool-use-id"))
                   ((nil-or integer?) (get m "output-tokens"))
@@ -92,7 +102,13 @@
             (set (keys e)))
          ((nil-or integer?) (get e "count"))
          ((nil-or integer?) (get e "once"))
-         (value? (get e "denials"))
+         (if full?
+           (value? (get e "denials"))
+           ;; dvergr's own handler ids, every other one counted as other
+           ((nil-or #(and (map? %)
+                          (every? (conj (into #{} (map name) effects/public-handler-ids) "other") (keys %))
+                          (every? integer? (vals %))))
+            (get e "denials")))
          (or (not full?)
              (and (#{"complete" "truncated" "unknown" "unavailable"} (get e "status"))
                   ((nil-or #(and (vector? %)
@@ -103,11 +119,11 @@
 
 (def narrow-keys
   #{"type" "schema" "view" "attempt" "run" "parent-run" "candidate" "model" "environment"
-    "experiment" "repetition" "seed" "bundle" "startup"
+    "experiment" "repetition" "seed" "startup"
     "status" "verdict?" "reward" "checks" "verifier-trust" "timed-out?" "failure"
     "started-at" "elapsed-ms" "spend" "judge-spend" "settlement" "effects" "messages" "capture"})
 
-(def full-keys (conj narrow-keys "verification"))
+(def full-keys (conj narrow-keys "verification" "experiment-content-id" "bundle"))
 
 (defn schema-1-problems
   "What in one exported trajectory line `t` (string keys) is not schema 1 in
@@ -127,17 +143,17 @@
          "environment" #(and (= (if full? #{"id" "content-id" "task"} #{"id"}) (set (keys %)))
                              (string? (get % "id"))
                              (or (not full?) (uuid-string? (get % "content-id"))))
+         ;; the experiment's opaque id, never its content id
          "experiment" (nil-or uuid-string?)
          "repetition" (nil-or integer?)
-         "seed" value?
-         "bundle" (nil-or uuid-string?)
+         "seed" (nil-or integer?)
          "startup" #(and (= #{"context-id" "inputs-id" "drift"} (set (keys %)))
                          ((nil-or uuid-string?) (get % "context-id"))
                          ((nil-or uuid-string?) (get % "inputs-id"))
                          (boolean? (get % "drift")))
          "status" #{"completed" "failed" "cancelled"}
          "verdict?" boolean?
-         "reward" number?
+         "reward" #(instance? Double %)
          "checks" #(and (vector? %)
                         (every? (fn [c] (and (= #{"name" "pass"} (set (keys c)))
                                              (string? (get c "name")) (boolean? (get c "pass"))))
@@ -156,7 +172,10 @@
          "effects" (nil-or (effects? full?))
          "messages" #(and (vector? %) (every? (message? full?) %))
          "capture" #(= {"status" "disabled"} %)}]
-    (cond-> (vec (for [[k ok?] (cond-> checks full? (assoc "verification" value?))
+    (cond-> (vec (for [[k ok?] (cond-> checks
+                                 full? (assoc "verification" value?
+                                              "experiment-content-id" (nil-or uuid-string?)
+                                              "bundle" (nil-or uuid-string?)))
                        :when (not (ok? (get t k)))]
                    k))
       (not= (if full? full-keys narrow-keys) (set (keys t))) (conj [:keys (set (keys t))]))))
@@ -212,9 +231,42 @@
         (walk/postwalk #(do (when (and (map? %) (contains? % "$omitted")) (reset! found %)) %) e)
         (is (some? @found) (pr-str (type x)))
         (is (tj/omitted? (tj/decode @found)))))
-    (testing "nested too deep"
-      (let [deep (reduce (fn [acc _] (list acc)) 1 (range 80))]
-        (is (= "unrepresentable" (get (tj/encode deep) "$omitted")))))))
+    (testing "nested too deep, EDN or strict JSON alike"
+      (doseq [deep [(reduce (fn [acc _] (list acc)) 1 (range 80))
+                    (reduce (fn [acc _] [acc]) 1 (range 80))
+                    (reduce (fn [acc _] {:a acc}) 1 (range 80))]]
+        (is (= "too-deep" (get (tj/encode deep) "$omitted")))))
+    (testing "an EDN text over its bound is omitted as too large, never printed whole"
+      (is (= "too-large" (get (tj/encode (apply list (repeat 70000 "a"))) "$omitted"))))))
+
+(deftest the-reference-reader-enforces-the-wire-grammar
+  (testing "a duplicate member is refused while parsing"
+    (is (thrown? Exception (tj/read-line "{\"a\":1,\"a\":2}")))
+    (is (thrown? Exception (tj/read-line "{\"v\":{\"$edn\":\":a\",\"$edn\":\":b\"}}")))
+    (is (= {"a" 1} (tj/read-line "{\"a\":1}"))))
+  (testing "a line nests at most max-line-depth deep"
+    (let [deep #(str (apply str (repeat % "[")) (apply str (repeat % "]")))]
+      (is (map? (tj/read-line (str "{\"v\":" (deep 60) "}"))))
+      (is (thrown? Exception (tj/read-line (str "{\"v\":" (deep 200) "}"))))))
+  (testing "a value nests at most max-depth deep, strict JSON too"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"deeper"
+                          (tj/decode (reduce (fn [acc _] [acc]) 1 (range 70)))))
+    (is (some? (tj/decode (reduce (fn [acc _] [acc]) 1 (range 60))))))
+  (testing "$edn holds exactly one value of the EDN subset"
+    (doseq [bad [{"$edn" "1/2"} {"$edn" "1 2"} {"$edn" ""} {"$edn" "#foo 1"} {"$edn" ":a" "x" 1}
+                 {"$edn" 1} {"$edn" (str "\"" (apply str (repeat 70000 "a")) "\"")}]]
+      (is (thrown? clojure.lang.ExceptionInfo (tj/decode bad)) (pr-str (update-vals bad #(if (string? %) (subs % 0 (min 20 (count %))) %))))))
+  (testing "$omitted has its reason, type and optional size, nothing else"
+    (is (tj/omitted? (tj/decode {"$omitted" "too-large" "type" "verification" "chars" 20000})))
+    (doseq [bad [{"$omitted" "unrepresentable" "type" "x" "$edn" "1"}
+                 {"$omitted" "unrepresentable" "type" "x" "extra" 1}
+                 {"$omitted" "made-up" "type" "x"}
+                 {"$omitted" "unrepresentable"}]]
+      (is (thrown? clojure.lang.ExceptionInfo (tj/decode bad)) (pr-str bad))))
+  (testing "an integer outside the safe range is refused, a JSON integer reads as a Long"
+    (is (thrown? clojure.lang.ExceptionInfo (tj/decode (bigint (inc tj/max-safe-integer)))))
+    (is (instance? Long (tj/decode (int 1))))
+    (is (instance? Long (get (tj/decode (tj/read-line "{\"a\":1}")) :a)))))
 
 (deftest the-file-writer-refuses-malformed-text
   (let [f (java.io.File/createTempFile "trajectory" ".jsonl")]
@@ -245,7 +297,7 @@
   ;; receipt that names it by reference (`environment/environment-ref`)
   {:attempt/id run-id
    :attempt/run-id run-id
-   :attempt/agent {:agent/id :workflow/claude-haiku-4-5-0}
+   :attempt/agent {:agent/id :workflow/claude-haiku-4-5-0 :agent/tools #{:write-file}}
    :attempt/environment {:environment/id :room-workflow/competitors
                          :environment/version 1
                          :environment/task "Write the competitors to /out/list.md."
@@ -261,7 +313,7 @@
     :attempt/model "claude-haiku-4-5"
     :attempt/status :failed
     :attempt/reward 0.0
-    :attempt/checks {:all? false :completed? false}
+    :attempt/checks {:all? false :completed? false :saw-secret-txt? true}
     :attempt/started-at 1796213027672
     :attempt/elapsed-ms 39
     :attempt/metrics
@@ -269,6 +321,8 @@
      :inputs-id #uuid "7e0c2a9b-3f4d-4e5a-b6c7-d8e9f0a1b2c3"
      :context-id #uuid "3c4d5e6f-7a8b-4c9d-8e0f-1a2b3c4d5e6f"
      :experiment-content-id #uuid "11111111-2222-4333-8444-555555555555"
+     :experiment-key #uuid "44444444-3333-4222-8111-000000000000"
+     :public-checks [:all? :completed?]
      :experiment-candidate :workflow/claude-haiku-4-5-0
      :experiment-repetition 2
      :failure {:kind :model :cause "timed out after 60000 ms reading /home/someone/secret"}
@@ -276,7 +330,7 @@
      :verification {:cells 12 :mismatched [[:a 1] [:b 2]]}
      :spend (assoc haiku :by-model {"claude-haiku-4-5" haiku})
      :judge-spend (assoc subscription :by-model {:claude-code-haiku subscription})
-     :effects {:log "a1b2" :count 1 :retained 1 :denials {} :once 0}}}})
+     :effects {:log "a1b2" :count 3 :retained 1 :denials {:read-only 1 :handler-from-path 1} :once 0}}}})
 
 (def ^:private messages
   ;; the Run's chat as `chat-context/load-messages` pulls it
@@ -286,7 +340,10 @@
     :message/tokens 55 :message/created-at (java.util.Date. 1796213027700) :message/compacted? false
     :message/tool-uses [{:db/id 12 :tool-use/id "w1" :tool-use/name "write_file"
                          :tool-use/input {:db/id 13 :tool-input.raw/tool-name "write_file"
-                                          :tool-input.raw/content "{:path \"/out/list.md\" :content \"Wato\"}"}}]}
+                                          :tool-input.raw/content "{:path \"/out/list.md\" :content \"Wato\"}"}}
+                        ;; a provider returned a pathname in the name slot:
+                        ;; persisted as it came, never offered to the Run
+                        {:db/id 15 :tool-use/id "w2" :tool-use/name "/home/someone/secret.txt"}]}
    {:db/id 14 :message/id #uuid "6a6a6a6a-0000-4000-8000-000000000002"
     :message/role :tool-result :message/content "Wrote 4 bytes to out/list.md" :message/tool-use-id "w1"
     :message/turn-number 1 :message/created-at (java.util.Date. 1796213027705) :message/compacted? false}])
@@ -314,7 +371,11 @@
 (def ^:private sensitive
   "What only the full view may carry, from the fixture."
   ["Write the competitors" "/out/list.md" "Wato" "I should write" "Wrote 4 bytes" "/home/someone"
-   "mismatched" "sha-digest-1" "2d2a0cc2-c10c-55fa-9ec6-51632e72be2b"])
+   "mismatched" "sha-digest-1" "2d2a0cc2-c10c-55fa-9ec6-51632e72be2b"
+   ;; content ids that confirm a guess: the experiment's, the bundle's
+   "11111111-2222-4333-8444-555555555555" "0f6b7c3a-1d2e-4f5a-8b9c-0d1e2f3a4b5c"
+   ;; labels a verifier or handler derived from what it saw
+   "saw-secret-txt" "handler-from-path"])
 
 (deftest the-narrow-view-is-schema-1-and-carries-nothing-sensitive
   (let [[header t] (export-lines attempt messages nil)
@@ -334,14 +395,16 @@
              (get t "startup")))
       (is (= 2 (get t "repetition")))
       (is (= 7 (get t "seed")))
-      (is (= "0f6b7c3a-1d2e-4f5a-8b9c-0d1e2f3a4b5c" (get t "bundle")))
+      (is (= "44444444-3333-4222-8111-000000000000" (get t "experiment")) "the opaque id")
       (is (= "99999999-8888-4777-8666-555555555555" (get t "parent-run")))
       (is (= {"type" "model"} (get t "failure")) "the failure's type, never its text")
       (is (true? (get t "timed-out?")))
       (is (= {"status" "discarded" "observed-at" 1796213030000} (get t "settlement")))
       (is (= 0.0 (get t "reward")))
-      (is (= [{"name" "all?" "pass" false} {"name" "completed?" "pass" false}] (get t "checks")))
-      (is (= {"count" 1 "denials" {} "once" 0} (get t "effects"))))
+      (is (= [{"name" "all?" "pass" false} {"name" "completed?" "pass" false}] (get t "checks"))
+          "the checks the verifier declares public, no other")
+      (is (= {"count" 3 "denials" {"read-only" 1 "other" 1} "once" 0} (get t "effects"))
+          "dvergr's handler ids by name, any other one as other"))
     (testing "spends: fixed keys, a closed token set, per-model parts, notional always, a basis"
       (is (= 1200 (get-in t ["spend" "notional-microdollars"])) "no list price: the cost")
       (is (nil? (get-in t ["spend" "tokens" "reasoning"])) "not reported is null, not 0")
@@ -349,7 +412,7 @@
       (is (= 300 (get-in t ["judge-spend" "by-model" "claude-code-haiku" "notional-microdollars"]))))
     (testing "messages: skeletons"
       (is (= [{"id" "6a6a6a6a-0000-4000-8000-000000000001" "seq" 0 "role" "assistant" "chars" 0
-               "tool-calls" ["write_file"] "compacted?" false "compacted-message-ids" nil}
+               "tool-calls" ["write_file" nil] "compacted?" false "compacted-message-ids" nil}
               {"id" "6a6a6a6a-0000-4000-8000-000000000002" "seq" 1 "role" "tool-result" "chars" 28
                "tool-calls" [] "compacted?" false "compacted-message-ids" nil}]
              (get t "messages"))))))
@@ -368,9 +431,16 @@
     (is (= {"type" "model" "cause" "timed out after 60000 ms reading /home/someone/secret"} (get t "failure")))
     (is (= {"cells" 12 "mismatched" [[{"$edn" ":a"} 1] [{"$edn" ":b"} 2]]} (get t "verification")))
     (is (= {:cells 12 :mismatched [[:a 1] [:b 2]]} (tj/decode (get t "verification"))))
+    (is (= "11111111-2222-4333-8444-555555555555" (get t "experiment-content-id")))
+    (is (= "0f6b7c3a-1d2e-4f5a-8b9c-0d1e2f3a4b5c" (get t "bundle")))
+    (is (= ["all?" "completed?" "saw-secret-txt?"] (mapv #(get % "name") (get t "checks"))) "every check")
+    (is (= {"read-only" 1 "handler-from-path" 1} (get-in t ["effects" "denials"])))
     (let [[call result] (get t "messages")]
-      (is (= [{"id" "w1" "name" "write_file" "input" {"path" "/out/list.md" "content" "Wato"}}]
-             (get call "tool-uses")))
+      (is (= [{"id" "w1" "name" "write_file" "input" {"path" "/out/list.md" "content" "Wato"}
+               "input-basis" "stored"}
+              {"id" "w2" "name" "/home/someone/secret.txt" "input" {} "input-basis" "stored"}]
+             (get call "tool-uses"))
+          "the names as the model made them")
       (is (= "I should write the list." (get call "reasoning")))
       (is (= 55 (get call "output-tokens")))
       (is (= "w1" (get result "tool-use-id"))))
@@ -379,7 +449,7 @@
                  ["effect" "decision" "by" "idempotency" "resource"])))
     (testing "the narrow keys, each with the narrow value where the narrow view has one"
       (let [narrow (second (export-lines attempt messages nil))]
-        (doseq [k (disj narrow-keys "view" "environment" "failure" "effects" "messages")]
+        (doseq [k (disj narrow-keys "view" "environment" "failure" "effects" "messages" "checks")]
           (is (= (get narrow k) (get t k)) k))))))
 
 (deftest a-verification-too-large-is-omitted-with-its-size
@@ -395,20 +465,51 @@
                  (update :attempt/environment dissoc :environment/metadata :environment/world)
                  (update-in [:attempt/receipt :attempt/metrics] dissoc
                             :inputs-id :context-id :judge-spend :failure :spend :effects
-                            :timed-out? :verification :experiment-content-id :experiment-repetition))]
+                            :timed-out? :verification :experiment-content-id :experiment-key
+                            :experiment-repetition :public-checks))]
     (doseq [v [nil :full]]
       (let [t (with-redefs [chat-context/load-messages (fn [_ _] [])
                             grounds/effect-log (fn [_ _] nil)
                             run/run (fn [_ _] nil)]
                 (j/read-value (j/write-value-as-string (trajectory/trajectory {} bare {:view v}))))]
         (is (= [] (schema-1-problems t)) (str v))
-        (doseq [k ["bundle" "experiment" "repetition" "parent-run" "seed" "failure" "judge-spend" "spend"]]
+        (doseq [k (cond-> ["experiment" "repetition" "parent-run" "seed" "failure" "judge-spend" "spend"]
+                    v (conj "bundle" "experiment-content-id"))]
           (is (contains? t k) k)
           (is (nil? (get t k)) k))
         (is (= {"context-id" nil "inputs-id" nil "drift" false} (get t "startup")))
         (is (nil? (get-in t ["settlement" "status"])))
         (is (false? (get t "timed-out?")))
         (is (= [] (get t "messages")))))))
+
+(deftest the-narrow-seed-is-a-safe-integer-or-null
+  (doseq [[seed narrow] [[7 7] [-3 -3] [{:path "/home/someone/faults.edn"} nil] ["/home/someone" nil]
+                         [(inc tj/max-safe-integer) nil] [1.5 nil]]]
+    (let [a (assoc-in attempt [:attempt/environment :environment/world :effects :faults :seed] seed)
+          [_ narrow-line] (export-lines a [] nil)
+          [_ full-line] (export-lines a [] :full)]
+      (is (= narrow (get narrow-line "seed")) (pr-str seed))
+      (is (not (str/includes? (j/write-value-as-string narrow-line) "/home/someone")))
+      (is (= [] (schema-1-problems full-line)) (pr-str seed)))))
+
+(deftest the-reward-is-certified-as-a-json-number
+  (let [definition (environment-def/make-environment
+                    {:id :trajectory-test/reward :task "t"
+                     :verifier {:id :trajectory-test/exact :version 1 :basis "trajectory-test:v1"}})
+        receipt #(environment-def/make-attempt-receipt
+                  definition
+                  {:run-id run-id :provider :echo :model "echo" :status :completed
+                   :started-at 0 :elapsed-ms 0 :metrics {} :checks {} :reward %})]
+    (doseq [[r expected] [[1/2 0.5] [0.5M 0.5] [1N 1.0] [1 1.0] [0.25 0.25]]]
+      (let [got (:attempt/reward (receipt r))]
+        (is (instance? Double got) (pr-str r))
+        (is (= expected got) (pr-str r))))
+    (doseq [r [##Inf ##NaN (bigint (apply str "1" (repeat 400 "0"))) "1" nil]]
+      (is (thrown? clojure.lang.ExceptionInfo (receipt r)) (pr-str (type r))))
+    (testing "a legacy receipt's reward is a double in a trajectory too"
+      (let [[_ t] (export-lines (assoc-in attempt [:attempt/receipt :attempt/reward] 1) [] nil)]
+        (is (= 1.0 (get t "reward")))
+        (is (= [] (schema-1-problems t)))))))
 
 (deftest an-unknown-view-is-refused
   (is (= :narrow (trajectory/view nil)))
@@ -468,11 +569,31 @@
 (def ^:private exact-evaluator
   (evaluation/make-evaluator
    {:id :trajectory-test/exact :version 1 :basis "trajectory-test:v1"
+    ;; the stable check id a room reader may see
+    :public-checks #{:exact?}
     :observe (fn [{:keys [default]}] default)
     :verify (fn [definition evidence]
               (let [ok? (= (:environment/task definition) (:result evidence))]
-                {:checks {:exact? ok?} :reward (if ok? 1.0 0.0)
+                {:checks {:exact? ok?
+                          ;; a label the verifier derived from what it saw
+                          (keyword (str "saw-" (:environment/task definition))) true}
+                 ;; an integer: certified as a double
+                 :reward (if ok? 1 0)
                  :metrics {:measured "VERIFIER-SECRET"}}))}))
+
+(def ^:private nested-tool
+  ;; a tool whose input nests typed objects, stored as entities
+  {:name "trajectory_nested_probe"
+   :description "A test tool with nested object parameters."
+   :parameters {:type "object"
+                :properties {:file_path {:type "string"}
+                             :outer_opts {:type "object"
+                                          :properties {:inner_name {:type "string"}
+                                                       :rows {:type "array"
+                                                              :items {:type "object"
+                                                                      :properties {:row_id {:type "integer"}}}}}}}}
+   :effect :reads
+   :execute (fn [_ _] {:type :success :content "ok"})})
 
 (def ^:private reader {:principal/id "party/reader" :principal/kind :human})
 
@@ -481,9 +602,21 @@
   [_ request]
   (= :read (:action request)))
 
+(defn- room-admin
+  "An authorizer that lets anyone do anything in a room, nothing global."
+  [_ request]
+  (not= [:global] (:resource request)))
+
+(defn- op-status
+  "The HTTP status of op `op`'s failure for `args`, or :ok."
+  [dmn op args]
+  (try (ops/invoke dmn reader op args) :ok
+       (catch clojure.lang.ExceptionInfo e (ops/error-status e))))
+
 (deftest a-room-reader-gets-the-narrow-view-an-admin-the-full-one
   (let [team (-> (roster/make-roster {:id :trajectory-test/team})
-                 (roster/make-agent {:id :alpha :program {:kind :echo}}))
+                 (roster/make-agent {:id :alpha :program {:kind :echo}
+                                     :tools #{:clojure-edit :trajectory-nested-probe}}))
         definition (experiment/make-experiment
                     {:id :trajectory-test/exp
                      :dataset (experiment/make-dataset
@@ -498,27 +631,42 @@
         room (d/make-room {:id :trajectory-access :ctx (rctx/world) :store (memory/make)})
         daemon (fn [authorize] {:execution-ctx (:ctx room) :config {:auth {:authorize authorize}}})
         host-path "/home/someone/workspace/src/core.clj"]
+    (tools/register! nested-tool)
     (try
       (binding [spindel/*world* (:ctx room)]
         (rreg/register! room)
         (spindel/value (experiment/run room team definition {(:ref exact-evaluator) exact-evaluator}))
         (let [[a] (episode/attempts room {:limit 1})
+              run-id (:attempt/run-id a)
+              conn (run-traces/ensure-connection! room)
               chat (chat-context/create-chat-context
-                    {:chat-id (program/run-chat-id (:attempt/run-id a))
-                     :db-conn (run-traces/ensure-connection! room)
+                    {:chat-id (program/run-chat-id run-id) :db-conn conn
                      :execution-context (:ctx room) :with-sci? false})
               args {:room "trajectory-access" :id (str (:attempt/id a))}
               secrets ["TASK-SECRET" "SYSTEM-SECRET" "REASONING-SECRET" "INPUT-SECRET" "RESULT-SECRET"
-                       "VERIFIER-SECRET" host-path]]
+                       "VERIFIER-SECRET" "/home/someone" (str (:experiment/content-id definition))]]
           ;; the Run's chat, as an LLM candidate leaves it
           (doseq [m [{:role :system :content "SYSTEM-SECRET"}
                      {:role :user :content "TASK-SECRET" :turn-number 1}
                      {:role :assistant :content "" :reasoning "REASONING-SECRET" :turn-number 1
                       :tool-uses [{:tool-use/id "e1" :tool-use/name "clojure_edit"
-                                   :tool-use/input {:file_path host-path :new_source "INPUT-SECRET"}}]}
+                                   :tool-use/input {:file_path host-path :new_source "INPUT-SECRET"}}
+                                  {:tool-use/id "e2" :tool-use/name "trajectory_nested_probe"
+                                   :tool-use/input {:file_path "INPUT-SECRET-2"
+                                                    :outer_opts {:inner_name "n"
+                                                                 :rows [{:row_id 1} {:row_id 2}]}}}
+                                  ;; a pathname a provider returned in the name slot
+                                  {:tool-use/id "e3" :tool-use/name "/home/someone/workspace/leak"}]}
                      {:role :tool-result :content (str "RESULT-SECRET in " host-path) :tool-use-id "e1"
                       :turn-number 1}]]
             (chat-context/add-message! chat m))
+          ;; the call record of e1, as the agent's tool loop writes it: the
+          ;; input the tool got, which the typed store narrowed
+          (dh/transact conn [{:tool-call/id (random-uuid) :tool-call/name "clojure_edit"
+                              :tool-call/input (pr-str {:file_path host-path :new_source "INPUT-SECRET"
+                                                        :dry_run true})
+                              :tool-call/tool-use-id "e1" :tool-call/run-id run-id
+                              :tool-call/status :completed :tool-call/started-at (java.util.Date.)}])
           (testing "a reader at :read gets the narrow view of both ops"
             (let [dmn (daemon reader-only)
                   [t] (ops/invoke dmn reader :attempt/export {:room "trajectory-access"})
@@ -529,36 +677,190 @@
                 (is (= "narrow" (get line "view")))
                 (is (= [] (schema-1-problems line)))
                 (is (= ["system" "user" "assistant" "tool-result"] (mapv #(get % "role") (get line "messages"))))
-                (is (= ["clojure_edit"] (get-in line ["messages" 2 "tool-calls"])))
+                (is (= ["clojure_edit" "trajectory_nested_probe" nil] (get-in line ["messages" 2 "tool-calls"]))
+                    "offered tools by name; a name the model made up is null")
+                (is (= [{"name" "exact?" "pass" true}] (get line "checks"))
+                    "the check the verifier declares public, not the one it derived")
+                (is (= 1.0 (get line "reward")))
+                (is (uuid-string? (get line "experiment")) "an opaque id, not the content id")
                 (doseq [x secrets]
                   (is (not (str/includes? s x)) x)))
               (is (= (mapv #(update % :settlement dissoc :observed-at)
                            (ops/invoke dmn reader :attempt/export {:room "trajectory-access" :view "narrow"}))
                      (mapv #(update % :settlement dissoc :observed-at)
+                           (ops/invoke dmn reader :attempt/export {:room "trajectory-access" :view :narrow}))
+                     (mapv #(update % :settlement dissoc :observed-at)
                            (ops/invoke dmn reader :attempt/export {:room "trajectory-access"})))
-                  "narrow is the default")
+                  "narrow is the default, as a string or a keyword")
               (doseq [[op extra] [[:attempt/export {:room "trajectory-access" :view "full"}]
-                                  [:attempt/detail (assoc args :view "full")]
-                                  [:attempt/detail (assoc args :view "anything-else")]]]
-                (let [e (try (ops/invoke dmn reader op extra) nil
-                             (catch clojure.lang.ExceptionInfo e e))]
-                  (is (= 403 (some-> e ops/error-status)) (str op " " extra))))))
+                                  [:attempt/export {:room "trajectory-access" :view :full}]
+                                  [:attempt/detail (assoc args :view "full")]]]
+                (is (= 403 (op-status dmn op extra)) (str op " " extra)))))
           (testing "room :admin gets the full view"
             (let [dmn (daemon (constantly true))
                   [t] (ops/invoke dmn reader :attempt/export {:room "trajectory-access" :view "full"})
-                  detail (ops/invoke dmn reader :attempt/detail (assoc args :view "full"))
-                  line (j/read-value (j/write-value-as-string t))]
+                  detail (ops/invoke dmn reader :attempt/detail (assoc args :view :full))
+                  line (j/read-value (j/write-value-as-string t))
+                  [e1 e2 e3] (get-in line ["messages" 2 "tool-uses"])]
               (is (= [] (schema-1-problems line)))
               (doseq [x secrets]
                 (is (str/includes? (pr-str t) x) x))
-              (is (= {:file_path host-path :new_source "INPUT-SECRET"}
-                     (tj/decode (get-in line ["messages" 2 "tool-uses" 0 "input"]))))
+              (testing "tool inputs as the tools got them"
+                (is (= "call" (get e1 "input-basis")))
+                (is (= {:file_path host-path :new_source "INPUT-SECRET" :dry_run true}
+                       (tj/decode (get e1 "input")))
+                    "the call record keeps what the typed store dropped")
+                (is (= "schema" (get e2 "input-basis")))
+                (let [in (tj/decode (get e2 "input"))]
+                  (is (= {:file_path "INPUT-SECRET-2" :inner_name "n"}
+                         (assoc (dissoc in :outer_opts) :inner_name (get-in in [:outer_opts :inner_name]))))
+                  (is (= #{{:row_id 1} {:row_id 2}} (set (get-in in [:outer_opts :rows])))
+                      "nested typed objects under their declared names"))
+                (is (= {"id" "e3" "name" "/home/someone/workspace/leak" "input" {} "input-basis" "stored"} e3)))
+              (is (= (str (:experiment/content-id definition)) (get line "experiment-content-id")))
+              (is (= ["exact?" "saw-TASK-SECRET"] (mapv #(get % "name") (get line "checks"))))
               (is (= "full" (:view detail)))
               (is (= "TASK-SECRET" (get-in detail [:environment :task])))
               (is (contains? detail :evidence) "the Attempt's evidence")))
+          (testing "arguments are checked once, before authorization, for every binding"
+            (doseq [authorize [reader-only (constantly true)]
+                    :let [dmn (daemon authorize)]]
+              (doseq [[op extra] [[:attempt/detail (assoc args :view "anything-else")]
+                                  [:attempt/export {:room "trajectory-access" :view "review"}]
+                                  [:attempt/export {:room "trajectory-access" :view 5}]
+                                  [:attempt/export {:room "trajectory-access" :limit 0}]
+                                  [:attempt/export {:room "trajectory-access" :limit 1001}]
+                                  [:attempt/export {:room "trajectory-access" :limit "5"}]]]
+                (is (= 400 (op-status dmn op extra)) (str op " " extra))))
+            (is (= :ok (op-status (daemon reader-only) :attempt/export {:room "trajectory-access" :limit 1000}))))
+          (testing "a file export needs global :admin too, in either view"
+            (let [dir (java.io.File/createTempFile "trajectory-exports" "")]
+              (.delete dir)
+              (try
+                (with-redefs [dvergr.substrate.paths/path (fn [& segs] (str (apply clojure.java.io/file dir segs)))]
+                  (doseq [[authorize view expected] [[reader-only nil 403] [reader-only "full" 403]
+                                                     [room-admin nil 403] [room-admin "full" 403]
+                                                     [(constantly true) nil :ok] [(constantly true) "full" :ok]]]
+                    (is (= expected (op-status (daemon authorize) :attempt/export
+                                               (cond-> {:room "trajectory-access" :file "t.jsonl"} view (assoc :view view))))
+                        (str view))))
+                (is (= ["t.jsonl"] (vec (.list (clojure.java.io/file dir "exports")))) "no temporary file left")
+                (finally (doseq [f (reverse (file-seq dir))] (.delete ^java.io.File f))))))
           (testing "the action the authorizer sees is the existing vocabulary"
             (is (= :read (:action (ops/authz-request (daemon nil) :attempt/detail args))))
             (is (= :admin (:action (ops/authz-request (daemon nil) :attempt/detail (assoc args :view "full")))))
             (is (= :admin (:action (ops/authz-request (daemon nil) :attempt/export
-                                                      {:room "trajectory-access" :view "full"})))))))
+                                                      {:room "trajectory-access" :view "full"})))))
+          (testing "another run of the experiment in the room keeps its opaque id"
+            (spindel/value (experiment/run room team definition {(:ref exact-evaluator) exact-evaluator}))
+            (let [keys (map #(get-in % [:attempt/receipt :attempt/metrics :experiment-key])
+                            (episode/attempts room {}))]
+              (is (= 2 (count keys)))
+              (is (uuid? (first keys)))
+              (is (apply = keys))))))
+      (finally
+        (swap! tools/registry dissoc (:name nested-tool))
+        (d/close-room! room)))))
+
+(deftest public-labels-have-a-declared-domain
+  (testing "a public check id is a stable id the evaluator declares"
+    (doseq [bad [#{"exact?"} #{(keyword "saw /home/someone/x")} #{(keyword (apply str (repeat 70 "a")))} :exact?]]
+      (is (thrown? clojure.lang.ExceptionInfo
+                   (evaluation/make-evaluator {:id :trajectory-test/bad :public-checks bad
+                                               :observe identity :verify (fn [_ _] nil)}))
+          (pr-str bad)))
+    (is (some? (evaluation/make-evaluator {:id :trajectory-test/ok :public-checks #{:exact? :io/read-ok}
+                                           :observe identity :verify (fn [_ _] nil)}))))
+  (testing "a fault seed is an integer a JSON reader reads exactly"
+    (let [team (-> (roster/make-roster {:id :trajectory-test/seed-team})
+                   (roster/make-agent {:id :alpha :program {:kind :echo}}))
+          room (d/make-room {:id :trajectory-seed :ctx (rctx/world) :store (memory/make)})
+          env #(environment-def/make-environment
+                {:id :trajectory-test/seeded :task "t"
+                 :verifier {:id :trajectory-test/exact :version 1 :basis "trajectory-test:v1"}
+                 :world {:isolation :ctx :settlement :discard :effects {:faults {:seed % :rate 0.1}}}})]
+      (try
+        (binding [spindel/*world* (:ctx room)]
+          (is (nil? (evaluation/validate-evaluation room team :alpha (env 7) exact-evaluator)))
+          (doseq [bad ["/home/someone/faults" {:path "x"} 1.5 (inc tj/max-safe-integer)]]
+            (is (= ::evaluation/unsupported-world-effects
+                   (try (evaluation/validate-evaluation room team :alpha (env bad) exact-evaluator) nil
+                        (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))
+                (pr-str bad))))
+        (finally (d/close-room! room))))))
+
+(deftest a-failed-read-names-no-host-path-on-any-binding
+  ;; a store whose read fails with a message naming a host path: the op's
+  ;; error names its class only, over ops/invoke, HTTP and MCP alike
+  (let [room (d/make-room {:id :trajectory-fault :ctx (rctx/world) :store (memory/make)})
+        dmn {:execution-ctx (:ctx room) :config {:auth {:authorize (constantly true)}}}
+        args {:room "trajectory-fault"}
+        leak "/home/someone/store/attempts.db"]
+    (try
+      (binding [spindel/*world* (:ctx room)]
+        (rreg/register! room)
+        (with-redefs [episode/attempts (fn [& _] (throw (ex-info (str "cannot read " leak) {:path leak})))]
+          (let [e (try (ops/invoke dmn reader :attempt/export args) nil
+                       (catch clojure.lang.ExceptionInfo e e))]
+            (is (= 500 (ops/error-status e)))
+            (is (= "Trajectory read failed" (ex-message e)))
+            (is (not (str/includes? (pr-str (ex-data e)) leak))))
+          (let [http ((#'web-api/op-handler :attempt/export)
+                      {:dvergr/daemon dmn :dvergr/principal reader :parameters {:body args}})]
+            (is (= 500 (:status http)))
+            (is (not (str/includes? (pr-str http) leak))))
+          (with-redefs [mcp-server/current-daemon (constantly dmn)]
+            (let [tool (#'mcp-server/op->tool :attempt/export (ops/specification :attempt/export))
+                  result ((:handler tool) {:principal reader} (update-keys args name))]
+              (is (:isError result))
+              (is (not (str/includes? (pr-str result) leak)))))))
+      (finally (d/close-room! room)))))
+
+(deftest a-failed-export-leaves-the-complete-one-in-place
+  (let [dir (java.io.File/createTempFile "trajectory-publish" "")
+        _ (.delete dir)
+        f (clojure.java.io/file dir "t.jsonl")
+        export! (fn [a]
+                  (with-redefs [chat-context/load-messages (fn [_ _] messages)
+                                grounds/effect-log (fn [_ _] receipts)
+                                run/run (fn [_ _] nil)]
+                    (trajectory/write-jsonl! f (trajectory/header [a] {:view :full :observed-at 1})
+                                             (trajectory/trajectories {} [a] {:view :full :observed-at 1}))))]
+    (try
+      (is (= 1 (export! attempt)))
+      (let [complete (slurp f)
+            ;; an admitted check name that is not well-formed UTF-16
+            bad (assoc-in attempt [:attempt/receipt :attempt/checks (keyword (str "x" (char 0xD800)))] true)
+            e (try (export! bad) nil (catch clojure.lang.ExceptionInfo e e))]
+        (is (= ::trajectory/export-failed (:type (ex-data e))))
+        (is (= "malformed-text" (:reason (ex-data e))))
+        (is (not (str/includes? (ex-message e) (str dir))) "names no path")
+        (is (= complete (slurp f)) "the earlier export is as it was")
+        (is (= ["t.jsonl"] (vec (.list dir))) "no temporary file left"))
+      (finally (doseq [x (reverse (file-seq dir))] (.delete ^java.io.File x))))))
+
+(deftest messages-keep-their-durable-order
+  ;; sixteen messages in one millisecond, after four written before
+  ;; `:message/seq` (legacy rows, ordered by time then entity id)
+  (let [room (d/make-room {:id :trajectory-order :ctx (rctx/world) :store (memory/make)})
+        conn (run-traces/ensure-connection! room)
+        chat-id (random-uuid)
+        chat (chat-context/create-chat-context {:chat-id chat-id :db-conn conn
+                                                :execution-context (:ctx room) :with-sci? false})
+        same-ms (java.util.Date. 1796213027700)]
+    (try
+      (doseq [[content ms] [["legacy-b" 5] ["legacy-a" 1] ["legacy-c" 7] ["legacy-d" 7]]]
+        (dh/transact conn [{:message/id (random-uuid) :message/chat [:chat/id chat-id] :message/role :user
+                            :message/content content :message/created-at (java.util.Date. (long ms))
+                            :message/compacted? false}]))
+      (let [create @#'dvergr.chat.schema/create-message-entity*]
+        (with-redefs [dvergr.chat.schema/create-message-entity*
+                      (fn [registry opts] (assoc (create registry opts) :message/created-at same-ms))]
+          (doseq [i (range 16)]
+            (chat-context/add-message! chat {:role :user :content (str "m" i)}))))
+      (let [ms (chat-context/load-messages conn chat-id)]
+        (is (= (into ["legacy-a" "legacy-b" "legacy-c" "legacy-d"] (map #(str "m" %)) (range 16))
+               (mapv :message/content ms))
+            "legacy rows first, by time then entity id; then by seq")
+        (is (= (range 1 17) (keep :message/seq ms))))
       (finally (d/close-room! room)))))
