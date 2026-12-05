@@ -402,3 +402,19 @@ The theorems make no claims about provider behavior or inference correctness.
 
 Run `clojure -M:test -n dvergr.formal.agent.trajectory-test` from `formal/`
 to check these proofs independently of the ledger fixtures.
+
+To compare a coding benchmark enumeration with the executable model,
+generate the report from the dvergr root and validate it from `formal/`.
+
+```bash
+clojure -M:repair-bench -e "(require '[dvergr.benchmarks.coding-foerster :as coding]) (spit \"/tmp/coding-enumeration.edn\" (pr-str (coding/run!))) (shutdown-agents)"
+cd formal
+clojure -M -m dvergr.formal.agent.trajectory-report /tmp/coding-enumeration.edn
+```
+
+The validator checks the two reported causal links against the durable Run
+links and matches each branch's recorded input against the parent's capture
+using the compiled read. It maps the three certified Attempt receipt IDs to
+trace-local natural numbers and uses the compiled accounting function to
+require one occurrence of each. This check uses the evidence in the report
+and covers certified Attempt receipts.
