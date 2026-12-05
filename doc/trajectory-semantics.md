@@ -156,6 +156,28 @@ configuration, seeds where available, and the reference to its result. Charge
 the inner work once to the outer execution. See [Dvergr's evaluation contract](evaluation-model.md)
 and [Rainforth on nested probabilistic programs](https://proceedings.mlr.press/r16/rainforth18a.html).
 
+### Trying edits inside another agent's experiment
+
+A nested search has two lifetimes. Foerster owns the inference that produces
+candidate values. Dvergr owns each Run that tries an edit. For example, a
+driver starts an experiment and waits for its scorecard. A cell in that
+experiment writes `undecided` to its managed workspace and enumerates two
+choices, `:rate` and `:zero`. After inference returns, the cell hires one
+SCI worker per choice with discard settlement. Each worker reads
+`undecided`, applies its edit and returns what it read back. The cell can
+compare those results while its own file still contains `undecided`. The
+outer driver resumes after the experiment. Its completion status tells us
+the experiment finished; the cell's verdict tells us how the edits scored.
+
+Use a managed workspace for this pattern. In the pinned runtime, a Foerster
+savepoint captures computation and world state. To edit a Geschichte file
+independently a branch also needs an owned fork of the external store,
+rooted at the exact workspace basis. The coding benchmark supplies that
+ownership through Dvergr Runs. Calling `spit` directly in an enumerated
+particle does not acquire that store fork. Crossing this boundary during
+replay would additionally require retaining the basis until every
+continuation that can resume from it has finished.
+
 ## Run the coding trajectory
 
 The fixture repairs a small Clojure expression for an order total. A Dvergr

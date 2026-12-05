@@ -311,23 +311,37 @@
         (deliver release true)
         (#'fixtures/close-resource-test-room! room conn)))))
 
-(deftest nested-experiment-cell-enumerates-repairs-and-returns-to-its-driver
-  (let [room (discourse/make-room {:id :nested-repairs :ctx (rctx/world) :store (memory/make)})
-        observed (atom [])
-        scorer (evaluation/make-evaluator
+(defn- start-nested-repairs! [room observed]
+  (let [scorer (evaluation/make-evaluator
                 {:id :repair/alternatives :version 1
                  :observe (fn [{:keys [default]}] default)
                  :verify (fn [_ {:keys [result]}]
                            (swap! observed conj result)
-                           (let [ok (= #{[:repair :rate] [:repair :zero]} (set result))]
+                           (let [ok (and (= #{[:repair "undecided" :rate] [:repair "undecided" :zero]} (set (:alternatives result)))
+                                         (= "undecided" (:after result)))]
                              {:checks {:both-alternatives? ok} :reward (if ok 1.0 0.0)}))})
+        writer (definition
+                "(defn main [[request edit]]
+                   (let [before (slurp \"/decision\")]
+                     (spit \"/decision\" (name edit))
+                     [request before (keyword (slurp \"/decision\"))]))")
         cell (definition
-              "(require '[org.replikativ.spindel.core :refer [task await]]
-                        '[org.replikativ.foerster.effects :refer [sample]] '[dist] '[infer])
-               (defn main [request]
-                 (let [model (fn [] (task [request (sample (dist/categorical [[:rate 1.0] [:zero 1.0]]) :id :edit)]))
-                       post @(task (await (infer/run model {:method :enumerate :max-branches 2 :world-policy :fork :seed 7})))]
-                   (:posterior/values post)))")
+              (str "(require '[dvergr.agent :as agent]
+                             '[org.replikativ.spindel.core :refer [task await]]
+                             '[org.replikativ.foerster.effects :refer [sample]] '[dist] '[infer])
+                    (defn main [request]
+                      (spit \"/decision\" \"undecided\")
+                      (let [model (fn [] (task (sample (dist/categorical [[:rate 1.0] [:zero 1.0]]) :id :edit)))
+                            post @(task (await (infer/run model {:method :enumerate :max-branches 2 :seed 7})))
+                            team (agent/make-agent (agent/roster) '"
+                   (pr-str {:id :writer :tools #{} :sandbox #{} :program writer})
+                   ")
+                            execute (fn [edit]
+                                      (let [h (agent/hire! team :writer {:task [request edit] :settlement :discard})
+                                            result @(agent/result-spin h)]
+                                        (:run/value result)))]
+                        {:alternatives (mapv execute (:posterior/values post))
+                         :after (slurp \"/decision\")}))"))
         candidate {:id :worker :tools #{} :sandbox #{:foerster/inference} :program cell}
         driver (definition
                 (str "(require '[dvergr.agent :as agent])
@@ -341,21 +355,67 @@
                                                      :candidates [(agent/lookup team :worker)] :repetitions 1})
                               report @(agent/run-experiment! team exp)]
                           [:resumed (:status report) (:job report)]))"))]
+    (registry/register! room)
+    (workspace/ensure-workspace! room)
+    (program/hire-in! room room (team driver) :coordinator
+                      {:task :repair :settlement :discard}
+                      {:delegation-policy (update policy :sandboxes conj #{:foerster/inference})
+                       :experiment-capabilities {:evaluators {(evaluation/evaluator-ref scorer) scorer}
+                                                 :world-setups {}}})))
+
+(deftest nested-experiment-cell-enumerates-repairs-and-returns-to-its-driver
+  (let [room (discourse/make-room {:id :nested-repairs :ctx (rctx/world) :store (memory/make)})
+        observed (atom [])]
     (try
       (binding [spindel/*world* (:ctx room)]
-        (registry/register! room)
-        (workspace/ensure-workspace! room)
-        (let [handle (program/hire-in! room room (team driver) :coordinator
-                                       {:task :repair :settlement :discard}
-                                       {:delegation-policy (update policy :sandboxes conj #{:foerster/inference})
-                                        :experiment-capabilities {:evaluators {(evaluation/evaluator-ref scorer) scorer}
-                                                                  :world-setups {}}})
+        (let [handle (start-nested-repairs! room observed)
               result @handle
               [marker status job-id] (:run/value result)
-              runs (run/runs room)]
+              runs (run/runs room)
+              cells (filter #(= job-id (:run/parent %)) runs)
+              writers (filter #(= (:run/id (first cells)) (:run/parent %)) runs)]
           (is (= :completed (:run/status result)) (pr-str (:run/error result)))
           (is (= [:resumed :completed] [marker status]))
-          (is (= [#{[:repair :rate] [:repair :zero]}] (mapv set @observed)))
+          (is (= [#{[:repair "undecided" :rate] [:repair "undecided" :zero]}] (mapv (comp set :alternatives) @observed)))
+          (is (= ["undecided"] (mapv :after @observed)))
           (is (= (program/run-id handle) (:run/parent (run/run room job-id))))
-          (is (= 1 (count (filter #(= job-id (:run/parent %)) runs))))))
+          (is (= 1 (count cells)))
+          (is (= 2 (count writers)))
+          (is (every? #(= :completed (:run/status %)) runs))
+          (is (every? #(= :discarded (:run/settlement-status %)) writers))))
       (finally (discourse/close-room! room)))))
+
+(deftest cancelling-the-driver-joins-an-edit-inside-its-child-experiment
+  (let [room (discourse/make-room {:id :nested-cancel :ctx (rctx/world) :store (memory/make)})
+        entered (promise)
+        interrupted (promise)
+        release (promise)
+        execute! source/execute!]
+    (try
+      (binding [spindel/*world* (:ctx room)]
+        (with-redefs [source/execute!
+                      (fn [sci-ctx program task check!]
+                        (let [result (execute! sci-ctx program task check!)]
+                          (when (and (vector? task) (= :repair (first task)))
+                            (deliver entered true)
+                            (loop []
+                              (when-not (try @release (catch InterruptedException _ (deliver interrupted true) false))
+                                (recur)))
+                            (check!))
+                          result))]
+          (let [handle (start-nested-repairs! room (atom []))
+                ended (future @handle)]
+            (is (= true (deref entered 30000 :missing-writer)))
+            (let [stop (future (program/cancel! room handle))]
+              (try
+                (is (= true (deref interrupted 10000 :missing-interrupt)))
+                (is (not (realized? ended)))
+                (finally (deliver release true)))
+              (is (= :cancelled (:run/status (deref ended 30000 {}))))
+              (is (not= ::timeout (deref stop 10000 ::timeout)))
+              (let [runs (run/runs room)]
+                (is (= 4 (count runs)) "driver, experiment, cell and one writer")
+                (is (empty? (run/active-runs (:id room))))
+                (is (every? #(= :discarded (:run/settlement-status %))
+                            (remove #(= :experiment (:run/kind %)) runs))))))))
+      (finally (deliver release true) (discourse/close-room! room)))))
