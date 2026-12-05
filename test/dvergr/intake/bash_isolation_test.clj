@@ -51,7 +51,11 @@
     (is (some? workspace))
     (is (= "main" (:stdout (bash chat "git branch --show-current"))))
     (is (nil? (mfs/physical-path (g/filesystem workspace) "/")))
-    (is (re-find #"AGENTS.md|README" (:stdout (bash chat "ls"))))))
+    (is (re-find #"AGENTS.md|README" (:stdout (bash chat "ls"))))
+    (testing "an explicit host for this workspace uses its existing session"
+      (let [host (b/make-host {:workspace workspace})]
+        (is (= 0 (:exit (b/run chat "mkdir scoped && cd scoped" :host host))))
+        (is (= "/scoped" (:stdout (bash chat "pwd"))))))))
 
 (deftest fork-has-an-independent-virtual-workspace-on-the-same-logical-branch
   (let [parent (chat-on (:ctx *room*))
