@@ -10,9 +10,12 @@
             [dvergr.agent.experiment.runner :as runner]
             [dvergr.catalog.room :as room-wf]
             [dvergr.catalog.room-run :as room-run]
+            [dvergr.model.chat :as model-chat]
             [dvergr.model.fake :as fake]
+            [dvergr.model.provider :as model-provider]
             [dvergr.ops :as ops]
             [dvergr.principal :as principal]
+            [dvergr.substrate.home-lock :as home-lock]
             [dvergr.substrate.paths :as paths]
             [dvergr.system.home :as home]))
 
@@ -21,6 +24,19 @@
 (defn- tmp [prefix] (str (System/getProperty "java.io.tmpdir") "/" prefix (random-uuid)))
 
 (defn- op [daemon k args] (ops/invoke daemon principal/local-principal k args))
+
+(defn- in-claimed-home
+  "`(f)` with a new home `h` as the process's current home, claimed (as a
+   daemon holds it), and `enable?` enabling the fake models on it."
+  [h enable? f]
+  (let [prev (paths/home)]
+    (.mkdirs (io/file h))
+    (paths/set-home! h)
+    (try (home/claim!)
+         (when enable? (home/enable-fake-models!))
+         (f)
+         (finally (home-lock/release!)
+                  (paths/set-home! prev)))))
 
 (defn- bench! [b home & {:as opts}]
   (room-run/benchmark! b (merge {:home home :models ["fake/replay"] :fake-models? true
@@ -111,14 +127,19 @@
       (let [lines (export-lines b home)
             line (get lines "alpha")]
         (is (= #{"alpha" "beta"} (set (keys lines))))
-        (is (= #{:attempt :environment :candidate :model :status :reward :checks :verifier-trust
-                 :spend-microdollars :messages :effects}
+        (is (= #{:attempt :environment :candidate :model :status :verdict? :reward :checks :verifier-trust
+                 :spend-microdollars :messages :effects-status :effects-totals :effects}
                (set (keys line))))
+        (is (true? (:verdict? line)))
+        (is (= "complete" (:effects-status line)) "the effect log is complete")
         (is (= "fake/replay" (:model line)))
         (is (zero? (:spend-microdollars line)))
         (is (= [["fake-0-0" "read_file"] ["fake-1-0" "write_file"] ["fake-1-1" "write_file"]]
                (vec (for [m (:messages line) u (:tool-uses m)]
                       [(:tool-use/id u) (:tool-use/name u)]))))
+        (is (= {:tool-use/id "fake-0-0" :tool-use/name "read_file" :tool-use/input {"path" "/docs/matter.md"}}
+               (first (mapcat :tool-uses (:messages line))))
+            "a tool call as data: its input as the tool took it, no store entity ids")
         (is (some #(= "/out/memo.md" (get-in % [:resource :path])) (:effects line)))))
     (testing "the same bundle, cases and scripts give the same Attempts and export lines"
       (let [home2 (tmp "dvergr-fake-home-")
@@ -141,20 +162,24 @@
             (pr-str e))
         (is (= prev (paths/home)) "the process gets its home back")))
     (testing "a judge"
+      (in-claimed-home (tmp "dvergr-fake-home-") false
+                       (fn []
+                         (is (thrown-with-msg? clojure.lang.ExceptionInfo #"fake models are not enabled"
+                                               (room-wf/evaluator b {})))
+                         (home/enable-fake-models!)
+                         (is (fake/enabled?))
+                         (is (some? (room-wf/evaluator b {})) "enabled on the home, the judge is admitted"))))
+    (testing "a home is enabled only while this process holds it"
       (let [h (tmp "dvergr-fake-home-")]
         (.mkdirs (io/file h))
         (paths/set-home! h)
-        (try
-          (is (thrown-with-msg? clojure.lang.ExceptionInfo #"fake models are not enabled"
-                                (room-wf/evaluator b {})))
-          (home/enable-fake-models! h)
-          (is (fake/enabled?))
-          (is (some? (room-wf/evaluator b {})) "enabled on the home, the judge is admitted")
-          (finally (paths/set-home! prev)))))
+        (try (is (thrown? clojure.lang.ExceptionInfo (home/enable-fake-models!)))
+             (is (not (.exists (io/file h "home.edn"))) "nothing written")
+             (finally (paths/set-home! prev)))))
     (testing "the provider itself refuses"
       (when-not (fake/enabled?)
         (is (thrown-with-msg? clojure.lang.ExceptionInfo #"not enabled"
-                              (dvergr.model.provider/direct-chat fake/provider [] {:model "fake/replay"})))))))
+                              (model-provider/direct-chat fake/provider [] {:model "fake/replay"})))))))
 
 (deftest a-script-that-does-not-fit-fails-as-fake-script
   (let [script {:turns [{:text "one" :tool-calls [{:name "read_file" :input {:path "/a"}}]}
@@ -167,10 +192,16 @@
               :stop-reason :tool-use}
              (select-keys (fake/replay script [{:role :system} {:role :user}] tools)
                           [:content :tool-calls :stop-reason])))
-      (is (= "done" (:content (fake/replay script [{:role :user} {:role :assistant} {:role :tool-result}] tools)))))
+      (is (= "done" (:content (fake/replay script [{:role :user} {:role :assistant}
+                                                   {:role :tool-result :tool-use-id "fake-0-0"}] tools)))))
     (testing "a mismatch is a :fake-script failure"
       (is (= :fake-script (:kind (failure script [{:role :user} {:role :assistant}] tools))))
-      (is (str/includes? (:cause (failure script [{:role :user} {:role :assistant} {:role :tool-result}
+      (is (str/includes? (:cause (failure script [{:role :user} {:role :assistant}
+                                                  {:role :tool-result :tool-use-id "other-call"}] tools))
+                         "expects the results of the calls [\"fake-0-0\"]")
+          "the result of another call than the script's")
+      (is (str/includes? (:cause (failure script [{:role :user} {:role :assistant}
+                                                  {:role :tool-result :tool-use-id "fake-0-0"}
                                                   {:role :assistant}] tools))
                          "the script has 2 turns"))
       (is (str/includes? (:cause (failure script [{:role :user}] [{:name "write_file"}])) "not offered"))))
@@ -197,26 +228,61 @@
       (is (= {"the script has 1 turns; the model was asked for turn 2 (1 tool results seen)" 1}
              (get-in run [:job :result :incomplete :experiments 0 :candidates 0 :failures]))))))
 
+(deftest fake-models-keep-to-their-roles-and-to-fakes
+  (in-claimed-home
+   (tmp "dvergr-fake-home-") true
+   (fn []
+     (let [b (room-wf/read-dir bundle-dir)
+           refused (fn [f] (try (f) nil (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))]
+       (testing "fake and real candidates never share a run, and fake/judge judges only fakes"
+         (is (= ::room-wf/mixed-fake-models
+                (refused #(room-wf/experiment-plan b {:models ["fake/replay" "claude-haiku-4-5"]}))))
+         (is (= ::room-wf/fake-judge-real-candidates
+                (refused #(room-wf/experiment-plan b {:models ["claude-haiku-4-5"]}))))
+         (is (= ::room-wf/fake-judge-real-candidates (refused #(room-wf/plan b {})))
+             "no models: the default model, a real one"))
+       (testing "each fake only in its role"
+         (is (= ::fake/wrong-role (refused #(room-wf/experiment-plan b {:models ["fake/judge"]}))))
+         (is (= ::fake/wrong-role
+                (refused #(room-wf/evaluator (room-wf/bundle "fake-memo"
+                                                             (assoc (:files b) "workflow.edn"
+                                                                    (pr-str (assoc-in (:definition b) [:judge :model] "fake/replay"))))
+                                             {})))))
+       (testing "a fake model runs only on the fake provider"
+         (is (= ::model-chat/fake-model-provider
+                (refused #(model-chat/chat [{:role :user :content "hi"}]
+                                           {:model "fake/replay" :provider :claude-code})))))))))
+
+(deftest a-script-is-its-room-s-own
+  (let [room {:id :fake-room :meta (atom {})}
+        script {:turns [{:text "done"}]}]
+    (fake/install-script! room script)
+    (is (= {:room :fake-room :script script} (::fake/script @(:meta room))))
+    (testing "a fork copies the room's :meta, but not the script: another id"
+      (let [fork {:id :fake-fork :meta (atom @(:meta room))}]
+        (is (= script (#'fake/room-script* room)))
+        (is (= :fake-script (:kind (:dvergr.chat.agent/failure
+                                    (try (#'fake/room-script* fork) nil
+                                         (catch clojure.lang.ExceptionInfo e (ex-data e)))))))))))
+
 (deftest a-missing-judgement-is-an-error
-  (let [prev (paths/home)
-        h (tmp "dvergr-fake-home-")
+  (let [h (tmp "dvergr-fake-home-")
         b (room-wf/read-dir bundle-dir)
         environment {:environment/metadata {:case "beta"}}
         observe (fn [b] ((:observe (room-wf/evaluator b {}))
                          {:default {} :result {:run/status :completed} :environment environment
                           :execution/evidence {:files {"/out/memo.md" "# Memo"}}}))]
-    (home/enable-fake-models! h)
-    (paths/set-home! h)
-    (try
-      (testing "every criterion recorded: the judge answers each by its id"
-        (is (= ["addresses-L1" "addresses-L2" "addresses-L3"] (sort (keys (:judgements (observe b)))))))
-      (testing "a criterion without a judgement throws, naming it"
-        (let [b (room-wf/bundle "fake-memo" (assoc (:files b) "cases/beta/judgements.edn"
-                                                   (pr-str {"addresses-L1" "Yes." "addresses-L2" "Yes."})))
-              e (try (observe b) nil (catch clojure.lang.ExceptionInfo e e))]
-          (is (= {:type ::fake/missing-judgement :criterion "addresses-L3"} (ex-data e)))
-          (is (str/includes? (ex-message e) "\"addresses-L3\""))))
-      (finally (paths/set-home! prev)))))
+    (in-claimed-home
+     h true
+     (fn []
+       (testing "every criterion recorded: the judge answers each by its id"
+         (is (= ["addresses-L1" "addresses-L2" "addresses-L3"] (sort (keys (:judgements (observe b)))))))
+       (testing "a criterion without a judgement throws, naming it"
+         (let [b (room-wf/bundle "fake-memo" (assoc (:files b) "cases/beta/judgements.edn"
+                                                    (pr-str {"addresses-L1" "Yes." "addresses-L2" "Yes."})))
+               e (try (observe b) nil (catch clojure.lang.ExceptionInfo e e))]
+           (is (= {:type ::fake/missing-judgement :criterion "addresses-L3"} (ex-data e)))
+           (is (str/includes? (ex-message e) "\"addresses-L3\""))))))))
 
 (deftest a-bundle-s-fake-files-are-checked
   (let [files (:files (room-wf/read-dir bundle-dir))]
@@ -225,5 +291,9 @@
               (room-wf/check-files (assoc files "cases/alpha/fake.edn" (pr-str {:turns [{}]})))))
     (is (some #(str/includes? % "cases/beta/judgements.edn")
               (room-wf/check-files (assoc files "cases/beta/judgements.edn" (pr-str {:a 1})))))
+    (is (some #(str/includes? % "calibration.edn :judgements")
+              (room-wf/check-files (assoc files "calibration.edn"
+                                          (pr-str (assoc (read-string (get files "calibration.edn"))
+                                                         :judgements {"addresses-L1" 1}))))))
     (testing "the fixture bundle calibrates with its recorded judgements"
       (is (:ok? (room-wf/calibrate (room-wf/bundle "fake-memo" files)))))))

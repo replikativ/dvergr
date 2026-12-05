@@ -148,7 +148,8 @@
    `catalog_benchmark`; `:judge-fn` and `:tier` cannot cross an op and are
    refused. With `:check?`, only `catalog_calibrate`. `:on-progress`, a fn,
    gets the job's progress whenever it changes. `:fake-models? true` enables
-   the fake models on the home first (`dvergr.system.home/enable-fake-models!`).
+   the fake models on the home once it holds it
+   (`dvergr.system.home/enable-fake-models!`).
    Returns `{:home :room :job :experiment :scorecard (the Scorecard) :failed-cells
    :report (Markdown)}`. The failed-cell count is nil if the job ended without
    a cell result or its in-process summary expired. With `:check?`, returns `{:home :room :calibration}`."
@@ -166,9 +167,10 @@
     (throw (ex-info (str "Not through catalog_benchmark: " (vec unsupported)
                          " (promote the bundle for its tier; a judge is the bundle's :judge model)")
                     {:type ::unsupported-options :options (vec unsupported)})))
-  (when fake-models? (home/enable-fake-models! home))
   (runner/with-home home
     (fn [daemon]
+      ;; the process holds the home now: the one writer of its home.edn
+      (when fake-models? (home/enable-fake-models!))
       (when-not (ops/resolve-room daemon name)
         (ops/invoke daemon principal/local-principal :room/create {:title (str "Workflow " (get-in b [:definition :title] name)) :slug name}))
       (sync-bundle! daemon name name files)

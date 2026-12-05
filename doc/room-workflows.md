@@ -80,7 +80,9 @@ any other model:
 - **`fake/replay`**, a candidate (`--models fake/replay`, `models: ["fake/replay"]`), plays a
   script. The world setup installs the case's `cases/<id>/fake.edn`, else the bundle's
   `fake.edn`, in the room each Attempt's Run works in (`dvergr.model.fake/install-script!`),
-  and the fake plays the script of the room it works in.
+  and the fake plays the script of the room it works in. The script is that room's own: a
+  fork of the room has none. Benchmarks install scripts (`catalog_benchmark`, `room-run`);
+  `catalog_start` on a user's room does not, so `fake/replay` fails there as below.
 - **`fake/judge`**, a bundle's judge (`:judge {:model "fake/judge"}` in `workflow.edn`),
   answers each of the checker's `judge-requests` by its `:id` from the case's
   `cases/<id>/judgements.edn`, else from `calibration.edn`'s `:judgements`
@@ -98,36 +100,48 @@ A script is a vector of assistant turns, each with text, tool calls with exact i
          {:text "Wrote /out/memo.md and /out/tracker.edn."}]}
 ```
 
-Turn *i* is played when the conversation holds *i* assistant turns and the tool results of
-the tool calls of turns 0 to *i*−1. The tool calls run through the candidate's real tools (a
+Turn *i* is played when the conversation holds *i* assistant turns and the results of
+exactly the tool calls of turns 0 to *i*−1, by call id. The tool calls run through the candidate's real tools (a
 name must be one the Run offers: `read_file`, `write_file`, … for the `developer` profile),
 so the checker scores the files they wrote. Tool call ids are `fake-<turn>-<call>`. Token
 usage is synthetic and deterministic: a quarter of the characters of the conversation (input)
 and of the turn (output), or the turn's `:usage`. A conversation the script does not fit
-(asked for a turn past the last one, other tool results than the turn expects, a tool not
+(asked for a turn past the last one, results of other calls than the turn expects, a tool not
 offered, no script in the room) fails the model step as `{:kind :fake-script :cause …}`: on
-the Attempt's `:failure`, a fault, not a verdict, and never a hang.
+the Attempt's `:failure`, a fault, not a verdict, and never a hang. A tool result's content is
+not checked: a script that relies on a call succeeding states it in the fixtures. A turn
+without tool calls ends the Run's turn loop as a real model's does; later turns are played
+only when the Run asks again (an outputs nudge), so put the closing text last.
 
-`judgements.edn` maps criterion ids to answers, `{"addresses-I1" "Yes." …}`; both files are
-checked with the bundle (`catalog_check`): `dvergr.model.fake/Script` and
-`dvergr.model.fake/Judgements`. `examples/workflows/fake-memo/` is a bundle that ships both.
+`judgements.edn` maps criterion ids to answers, `{"addresses-I1" "Yes." …}`; both files and
+`calibration.edn`'s `:judgements` are checked with the bundle (`catalog_check`):
+`dvergr.model.fake/Script` and `dvergr.model.fake/Judgements`. The judge answers at most the
+judge's `:max-requests` requests, as a real judge does. `examples/workflows/fake-memo/` is a bundle that ships both.
 
 **Enabling.** Admission refuses the fake models (as candidates and as a judge, and the
-provider refuses a call) unless the process config sets `:fake-models? true`
+provider and the judge refuse each call) unless the process config sets `:fake-models? true`
 (`config.local.edn` or `$DVERGR_CONFIG`) or the home enables them: `:home/fake-models? true`
-in its `home.edn` (`dvergr.system.home/enable-fake-models!`, `room-run --fake-models`, or
-`dvergr.catalog.room-run/benchmark!`'s `:fake-models? true`):
+in its `home.edn`. A process enables it on a home it holds
+(`dvergr.system.home/enable-fake-models!`; `room-run --fake-models` and
+`dvergr.catalog.room-run/benchmark!`'s `:fake-models? true` do so once they hold the home):
 
 ```bash
 clojure -M -m dvergr.catalog.room-run examples/workflows/fake-memo \
   --models fake/replay --fake-models --home target/fake-memo
 ```
 
+**Roles and separation.** `fake/replay` is only a candidate (or reviewer) and `fake/judge` only
+a judge. A bundle runs fakes only with fakes: its candidates are all fake or all real, and
+`fake/judge`, whose recorded answers say nothing of a real model's work, judges only fake
+candidates (`catalog_benchmark` and `catalog_start` refuse otherwise). A fake model runs only
+on the `:fake` provider, which registration cannot replace; only that pair is exempt from the
+dispatch governance of a governed Run, since it sends nothing.
+
 **Labelling.** The model id is part of the ExperimentDef and the judge model part of the
 verifier's basis, so a fake score never shares a Scorecard with a real one. The report says
-when fake models ran (`**Fake models:** fake/judge, fake/replay ran here …`,
-`dvergr.catalog.report/fake-note`), and every Attempt and export line names `fake/replay`
-as its model.
+when fake models ran on the Attempts it shows (`**Fake models:** fake/judge, fake/replay ran
+here …`, `dvergr.catalog.report/fake-note`), and every Attempt and export line names
+`fake/replay` as its model.
 
 **Determinism.** The same bundle, cases and scripts give the same Attempts and
 `attempt_export` lines, except for these volatile fields: an Attempt's `:id`, `:run-id`,

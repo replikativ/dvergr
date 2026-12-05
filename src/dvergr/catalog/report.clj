@@ -395,21 +395,22 @@
          "judgements, free and deterministic. These results test the harness and the bundle, "
          "not a model.\n\n")))
 
-(defn- experiment-models
-  "The models ExperimentDef `exp` (when given) names, its candidates' and its
-   verifiers' judges, and those the Attempts of `exp-id` in `room` ran and
-   were judged by."
-  [room exp exp-id]
+(defn- receipt-models
+  "The model an Attempt's `receipt` ran and those that judged it."
+  [receipt]
+  (cons (:attempt/model receipt) (keys (get-in receipt [:attempt/metrics :judge-spend :by-model]))))
+
+(defn- attempt-models
+  "The models the Attempts of ExperimentDef `exp-id` in `room` ran and were
+   judged by (no Scorecard yet: the report shows what was certified so far)."
+  [room exp-id]
   (let [st (:store room)]
-    (concat (keep #(get-in % [:agent/model-policy :model]) (:experiment/candidates exp))
-            (keep #(get-in % [:environment/verifier :verifier/basis :judge])
-                  (get-in exp [:experiment/dataset :dataset/environments]))
-            (when (and exp-id (satisfies? store/PAttemptStore st))
-              (mapcat (fn [a]
-                        (let [r (:attempt/receipt a)]
-                          (when (= (str exp-id) (str (get-in r [:attempt/metrics :experiment-content-id])))
-                            (cons (:attempt/model r) (keys (get-in r [:attempt/metrics :judge-spend :by-model]))))))
-                      (store/-list-attempts st (store/conversation-id room) {:limit 1000000}))))))
+    (when (and exp-id (satisfies? store/PAttemptStore st))
+      (mapcat (fn [a]
+                (let [r (:attempt/receipt a)]
+                  (when (= (str exp-id) (str (get-in r [:attempt/metrics :experiment-content-id])))
+                    (receipt-models r))))
+              (store/-list-attempts st (store/conversation-id room) {:limit 1000000})))))
 
 (defn room-report
   "The report of an experiment kept in `room`, from its store: the Scorecard
@@ -448,12 +449,13 @@
                      (when (= 1 (count ids)) (first ids))))
         inputs (when exp-id (inputs-of exp-id))
         inputs-text (when inputs (inputs-note inputs (boolean (and sc (not (current? sc))))))
-        fake-text (fake-note (experiment-models room exp exp-id))
         st (:store room)
         cid (store/conversation-id room)
         receipts (vec (keep (fn [{:attempt/keys [id]}]
                               (some-> (store/-load-attempt st cid id) :attempt/receipt (assoc :attempt/id id)))
                             (:scorecard/entries sc)))
+        ;; the Scorecard's Attempts, else those certified so far
+        fake-text (fake-note (if sc (mapcat receipt-models receipts) (attempt-models room exp-id)))
         title (or title
                   (some-> (:experiment/id exp) (#(str (namespace %) " — " (name %))))
                   (:title room))

@@ -102,15 +102,20 @@
    (`dvergr.model.fake`): fake.edn, cases/<id>/fake.edn, cases/<id>/judgements.edn,
    calibration.edn's :judgements."
   [files]
-  (vec (for [[path schema] (concat (for [path (keys files)
-                                         :when (or (= path "fake.edn") (re-matches #"cases/[^/]+/fake\.edn" path))]
-                                     [path fake/Script])
-                                   (for [path (keys files)
-                                         :when (re-matches #"cases/[^/]+/judgements\.edn" path)]
-                                     [path fake/Judgements]))
-             problem (try (fake/problems path schema (read-edn files path))
-                          (catch Exception e [(ex-message e)]))]
-         problem)))
+  (vec (concat
+        (for [[path schema] (concat (for [path (keys files)
+                                          :when (or (= path "fake.edn") (re-matches #"cases/[^/]+/fake\.edn" path))]
+                                      [path fake/Script])
+                                    (for [path (keys files)
+                                          :when (re-matches #"cases/[^/]+/judgements\.edn" path)]
+                                      [path fake/Judgements]))
+              problem (try (fake/problems path schema (read-edn files path))
+                           (catch Exception e [(ex-message e)]))]
+          problem)
+        (when-let [judgements (try (some-> (read-edn files "calibration.edn") :judgements)
+                                   ;; an unreadable calibration.edn is reported by `calibrate`
+                                   (catch Exception _ nil))]
+          (fake/problems "calibration.edn :judgements" fake/Judgements judgements)))))
 
 (defn check-files
   "Problems with a bundle's files (`{relative-path text}`), as strings; empty
@@ -464,9 +469,11 @@
 (defn- fake-judge
   "`fake/judge`: each request's recorded judgement (`judgements-of`), by its
    criterion id; a criterion without one throws. Each answer is recorded as a
-   free call of `fake/judge` with synthetic usage."
-  [b]
+   free call of `fake/judge` with synthetic usage. Admitted again at each
+   request: the home that answers must enable fake models too."
+  [b judge-model]
   (fn [environment {:keys [id prompt]}]
+    (fake/admit! judge-model :judge)
     (let [answer (fake/judgement (judgements-of b environment) id)]
       (resource/charge-usage! fake/judge-model (fake/usage prompt answer))
       (let [t (str/trim answer)] (subs t 0 (min (count t) 500))))))
@@ -487,7 +494,7 @@
         judge (cond
                 judge-fn (fn [_ {:keys [prompt]}] (judge-fn prompt))
                 (nil? judge-model) nil
-                (fake/fake-model? (fake/admit! judge-model)) (fake-judge b)
+                (fake/fake-model? judge-model) (fake-judge b (fake/admit! judge-model :judge))
                 :else (let [ask (model-judge judge-model)] (fn [_ {:keys [prompt]}] (ask prompt))))]
     (evaluation/make-evaluator
      {:id (verifier-id b) :version 1 :tier (or tier (dvergr.catalog.room/tier b))
@@ -522,9 +529,30 @@
                              reward
                              0.0)}))})))
 
+(defn- check-fake-models!
+  "Throw unless `models` (the candidates; none is the default provider's
+   model, a real one) and the bundle's judge keep fake models with fake ones
+   (`dvergr.model.fake`): the candidates are all fake or all real, and
+   `fake/judge`, whose recorded judgements say nothing of a real model's
+   work, judges only fake candidates. So a fake score never shares a
+   Scorecard, or a judge, with a real one."
+  [b models]
+  (let [fakes (set (map fake/fake-model? (or (seq models) [nil])))]
+    (when (< 1 (count fakes))
+      (throw (ex-info (str "Fake and real models in one run (" (str/join ", " models) "): a fake score "
+                           "must not share a Scorecard with a real one; run them separately")
+                      {:type ::mixed-fake-models :models (vec models)})))
+    (when (and (fake/fake-model? (get-in b [:definition :judge :model])) (contains? fakes false))
+      (throw (ex-info (str "The judge " (get-in b [:definition :judge :model]) " answers from recorded "
+                           "judgements and judges only fake candidates; give the bundle a real judge "
+                           "for " (if (seq models) (str/join ", " models) "the default model"))
+                      {:type ::fake-judge-real-candidates :models (vec models)})))))
+
 (defn plan
-  "Options for workflow/start on a user's room, including the bundle's review spec."
+  "Options for workflow/start on a user's room, including the bundle's review
+   spec. `:models` are the candidates' (`check-fake-models!`)."
   [b opts]
+  (check-fake-models! b (:models opts))
   {:task (task b (:params opts))
    :profile (get-in b [:definition :profile] "developer")
    :review (get-in b [:definition :review])
@@ -569,6 +597,7 @@
                                        (java.util.Collections/shuffle l (java.util.Random. 20261001))
                                        (vec (sort (take cases l))))
                      :else (vec (filter (set cases) all))))
+        _ (check-fake-models! b models)
         ev (evaluator b {:params params :tier tier :judge-fn judge-fn})
         {:keys [team ids]} (workflow/candidates {:models models
                                                  :profile (or (get-in b [:definition :profile]) "developer")

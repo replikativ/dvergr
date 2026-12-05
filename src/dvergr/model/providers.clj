@@ -34,14 +34,15 @@
 
 (def ^:private built-in
   "Providers that need no credentials, so they are there whatever was
-   registered: the deterministic fakes (`dvergr.model.fake`), which refuse to
-   run unless enabled. Not candidates for `default-spec`."
+   registered, and that registration cannot replace: the deterministic fakes
+   (`dvergr.model.fake`), which refuse to run unless enabled. Not candidates
+   for `default-spec`."
   {:fake fake/provider})
 
 (defn get-provider
   "Get a provider instance by key. Returns nil if not found."
   [provider-key]
-  (or (get @providers provider-key) (get built-in provider-key)))
+  (or (get built-in provider-key) (get @providers provider-key)))
 
 (defn get-provider!
   "Get a provider instance by key. Throws if not found."

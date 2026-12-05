@@ -72,7 +72,7 @@
   [opts model]
   (let [policy (model-policy model)
         caller (:principal opts)]
-    (fake/admit! (:model policy))
+    (fake/admit! (:model policy) :candidate)
     (when caller
       (when-let [allowed (:principal/models caller)]
         (when-not (contains? (set (map registry/resolve-alias allowed)) (:model policy))

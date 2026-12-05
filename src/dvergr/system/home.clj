@@ -44,10 +44,8 @@
   (let [here (.getCanonicalPath (io/file (paths/home)))
         {:home/keys [id path] :as m} (read-home here)]
     (cond
-      ;; a home.edn without an id (only settings, `enable-fake-models!`) is
-      ;; a new home too: it keeps its settings
-      (nil? id)
-      (do (write-home! here (assoc m :home/id (random-uuid) :home/path here)) :created)
+      (nil? m)
+      (do (write-home! here {:home/id (random-uuid) :home/path here}) :created)
 
       (= path here) :same
 
@@ -69,10 +67,15 @@
   ([dir] (or (read-home (.getCanonicalPath (io/file dir))) {})))
 
 (defn enable-fake-models!
-  "Let the home `dir` run the deterministic fake models (`dvergr.model.fake`):
-   `:home/fake-models? true` in its `home.edn`, which `claim!` keeps. Call
-   before the home is opened, or while this process holds it."
-  [dir]
-  (let [here (io/file dir)]
-    (.mkdirs here)
-    (write-home! (.getCanonicalPath here) (assoc (settings here) :home/fake-models? true))))
+  "Let the current home run the deterministic fake models
+   (`dvergr.model.fake`): `:home/fake-models? true` in its `home.edn`, which
+   `claim!` keeps. Only while this process holds the home (`claim!`, e.g. in
+   `dvergr.agent.experiment.runner/with-home`): the one writer of its
+   `home.edn`."
+  []
+  (let [here (.getCanonicalPath (io/file (paths/home)))
+        m (read-home here)]
+    (when-not (and (home-lock/held?) (= here (:home/path m)))
+      (throw (ex-info (str "Enable fake models on a home this process holds (claimed): " here)
+                      {:type ::home-not-held :home here})))
+    (write-home! here (assoc m :home/fake-models? true))))

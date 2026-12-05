@@ -1584,7 +1584,7 @@
                               (created! daemon [:room (id->str (:id r))])
                               (catalog/seed! r ((get-in wf [:benchmark :fixtures])))
                               r))))
-                  plan (if bundle (room-wf/plan bundle {}) (catalog/plan wf {:benchmark? benchmark?}))]
+                  plan (if bundle (room-wf/plan bundle (select-keys args [:models])) (catalog/plan wf {:benchmark? benchmark?}))]
               (when r
                 (-> (start-workflow-job daemon r "catalog/start"
                                         (merge plan
