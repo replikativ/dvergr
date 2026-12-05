@@ -170,6 +170,9 @@
     (repo/write! conn "committed.txt" (bytes/utf8 "committed\n"))
     (repo/stage-all! conn)
     (repo/commit! conn {:message "step 0" :author "resume-test"})
+    (repo/write! conn "committed.txt" (bytes/utf8 "staged edit"))
+    (repo/stage-all! conn)
+    (repo/write! conn "committed.txt" (bytes/utf8 "unstaged edit"))
     (repo/write! conn "uncommitted.txt" (bytes/utf8 "uncommitted\n"))))
 
 (defn- observed
@@ -177,6 +180,9 @@
   [r w]
   (let [conn (workspace r w)]
     {:kb (kb-value r w "k")
+     :file-versions (mapv #(bytes/decode-utf8 (repo/read-entry conn (get (repo/tree conn %) "committed.txt")))
+                          [:head :index :worktree])
+     :untracked-bytes (some-> (repo/read conn "uncommitted.txt") bytes/decode-utf8)
      :files (set (keys (gquery/worktree @conn)))
      :uncommitted (set (map :path (repo/status-entries conn)))}))
 
@@ -187,6 +193,8 @@
         [s result] (resume! r t (fn [_ _ c opts] (reset! seen (observed r (work-world opts))) (say c "done") :complete))]
     (is (= :completed (:run/status result)) (pr-str (select-keys result [:run/status :run/error])))
     (is (= t (:run/resumes (run/run (:room r) s))))
+    (is (= ["committed\n" "staged edit" "unstaged edit"] (:file-versions @seen)))
+    (is (= "uncommitted\n" (:untracked-bytes @seen)))
     (is (= 0 (:kb @seen)) "the KB as the step-0 gap left it, not the interrupted step's write")
     (is (every? (:files @seen) ["committed.txt" "uncommitted.txt"]) (pr-str @seen))
     (is (contains? (:uncommitted @seen) "uncommitted.txt") "the uncommitted file is still uncommitted")

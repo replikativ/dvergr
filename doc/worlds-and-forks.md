@@ -348,10 +348,23 @@ a unit:
   branch's typed reference makes one part of that world. Older string
   references are read from the legacy global blob CAS.
 - **the KB** → branched.
-- **the Geschichte workspace** → a branch of the room's repository; the
-  agent's file edits are isolated.
-- **muschel shell session** → its env-atom is CoW-forked alongside, so a
-  worker's `cd` / shell state can't leak to the parent.
+- **The Geschichte workspace.** When the parent has opened the workspace, an
+  ordinary room fork starts its worktree and index from the selected repository
+  commit. For example, if the parent
+  created a new file and ran `git add`, the file first appears in ordinary
+  forks after the parent commits it. To sample several repairs from a partially
+  edited workspace, give the evaluation's world setup the same Geschichte
+  checkpoint origin for each candidate. It captures HEAD, the index and the
+  worktree, including untracked files. Supply that origin explicitly at each
+  branch point that needs it. An implicit nested fork inherits an unopened
+  parent's recorded base, but after the parent opens the workspace the default
+  base is its logical repository commit. Even a read can therefore change
+  what an implicit child sees. A resumed Run uses its captured store bases.
+  See [Run checkpoints](runs.md).
+- **The Muschel shell session.** Dvergr stores session state per workspace.
+  A new workspace branch starts a fresh shell session, so a repair that
+  depends on a particular working directory or exported variable should
+  establish it in the child.
 - **per-agent SCI sandbox** → the SCI interpreter is a Spindel world
   component. Forking the execution context forks its heap (vars, atoms,
   bindings, and continuations) from the effective parent state. The child
