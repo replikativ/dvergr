@@ -310,3 +310,52 @@
       (finally
         (deliver release true)
         (#'fixtures/close-resource-test-room! room conn)))))
+
+(deftest nested-experiment-cell-enumerates-repairs-and-returns-to-its-driver
+  (let [room (discourse/make-room {:id :nested-repairs :ctx (rctx/world) :store (memory/make)})
+        observed (atom [])
+        scorer (evaluation/make-evaluator
+                {:id :repair/alternatives :version 1
+                 :observe (fn [{:keys [default]}] default)
+                 :verify (fn [_ {:keys [result]}]
+                           (swap! observed conj result)
+                           (let [ok (= #{[:repair :rate] [:repair :zero]} (set result))]
+                             {:checks {:both-alternatives? ok} :reward (if ok 1.0 0.0)}))})
+        cell (definition
+              "(require '[org.replikativ.spindel.core :refer [task await]]
+                        '[org.replikativ.foerster.effects :refer [sample]] '[dist] '[infer])
+               (defn main [request]
+                 (let [model (fn [] (task [request (sample (dist/categorical [[:rate 1.0] [:zero 1.0]]) :id :edit)]))
+                       post @(task (await (infer/run model {:method :enumerate :max-branches 2 :world-policy :fork :seed 7})))]
+                   (:posterior/values post)))")
+        candidate {:id :worker :tools #{} :sandbox #{:foerster/inference} :program cell}
+        driver (definition
+                (str "(require '[dvergr.agent :as agent])
+                      (defn main [request]
+                        (let [team (agent/make-agent (agent/roster) '" (pr-str candidate) ")
+                              env (agent/environment {:id :repair/task :task request
+                                                      :verifier {:id :repair/alternatives :version 1}
+                                                      :world {:isolation :ctx :settlement :discard}})
+                              exp (agent/experiment {:id :repair/search
+                                                     :dataset (agent/dataset {:id :repair/set :environments [env]})
+                                                     :candidates [(agent/lookup team :worker)] :repetitions 1})
+                              report @(agent/run-experiment! team exp)]
+                          [:resumed (:status report) (:job report)]))"))]
+    (try
+      (binding [spindel/*world* (:ctx room)]
+        (registry/register! room)
+        (workspace/ensure-workspace! room)
+        (let [handle (program/hire-in! room room (team driver) :coordinator
+                                       {:task :repair :settlement :discard}
+                                       {:delegation-policy (update policy :sandboxes conj #{:foerster/inference})
+                                        :experiment-capabilities {:evaluators {(evaluation/evaluator-ref scorer) scorer}
+                                                                  :world-setups {}}})
+              result @handle
+              [marker status job-id] (:run/value result)
+              runs (run/runs room)]
+          (is (= :completed (:run/status result)) (pr-str (:run/error result)))
+          (is (= [:resumed :completed] [marker status]))
+          (is (= [#{[:repair :rate] [:repair :zero]}] (mapv set @observed)))
+          (is (= (program/run-id handle) (:run/parent (run/run room job-id))))
+          (is (= 1 (count (filter #(= job-id (:run/parent %)) runs))))))
+      (finally (discourse/close-room! room)))))
