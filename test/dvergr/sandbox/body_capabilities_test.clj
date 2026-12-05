@@ -11,6 +11,7 @@
 
 (deftest blocking-capabilities-refuse-inside-a-body
   (let [w (rctx/world)
+        _ (ts/register-repository! w "repo")
         i (sandbox/fork-for-session w)]
     (try
       (sandbox/setup-agent-namespaces! i w)

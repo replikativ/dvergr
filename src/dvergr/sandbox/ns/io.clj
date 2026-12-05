@@ -19,7 +19,6 @@
             [dvergr.media.doc :as media-doc]
             [dvergr.media.vision :as vision]
             [dvergr.substrate.geschichte :as geschichte]
-            [dvergr.substrate.git :as git]
             [dvergr.system.rooms :as sys-rooms]
             [geschichte.ignore :as ignore]
             [geschichte.repo :as repo]
@@ -343,7 +342,7 @@
    symlinks.  Any path that resolves outside base-path throws immediately.
    Sensitive OS path patterns (/etc/passwd, .ssh/, .env, etc.) are also blocked.
 
-   :base-path  - absolute root for all relative path resolution (default: user.dir)
+   :base-path  - explicit absolute root for all relative path resolution
    :effects    - boundary fn (`dvergr.effects/boundary-resolver`); every op is an effect
    :check-physical-access! - optional guard called before resolving a host path
 
@@ -360,14 +359,17 @@
      (fs/copy \"src.clj\" \"dst.clj\")
      (fs/read \"src/core.clj\")
      (fs/write \"src/out.clj\" content)"
-  [sci-ctx & {:keys [base-path effects check-physical-access!]
-              :or   {base-path (git/safe-workspace-root)}}]
-  (let [base-canonical (-> (java.io.File. (str base-path)) .getCanonicalFile)
+  [sci-ctx & {:keys [base-path effects check-physical-access!]}]
+  (let [base-canonical (some-> base-path str java.io.File. .getCanonicalFile)
         ;; Path-clamp every user path: canonical check + sensitive-path guard.
         ;; The policy is checked on the path as written AND on where it
         ;; resolves: a symlink `alias -> .git` must not make `alias/config`
         ;; writable.
         sr             (fn [p]
+                         (when-not base-canonical
+                           (throw (ex-info "Filesystem operations need a room workspace or a host-provided directory"
+                                           {:type ::no-room-workspace
+                                            :muschel/denied true})))
                          (when check-physical-access! (check-physical-access!))
                          (let [ps (str p)]
                            (sensitive-path-policy ps)
@@ -377,7 +379,7 @@
         ;; string, so agents never see the real `.dvergr/systems/<uuid>/…`
         ;; location — and get paths they can pass straight back to fs/slurp
         ;; (which re-resolve via sr). The workspace root itself → ".".
-        base-str       (.getCanonicalPath base-canonical)
+        base-str       (some-> base-canonical .getCanonicalPath)
         ;; Anything resolving OUTSIDE the workspace (fs/parent of the root,
         ;; a symlink whose target escapes base) → nil, NEVER the raw host
         ;; path — leaking `.dvergr/systems/<uuid>/…` is the bug this guards,
@@ -726,7 +728,7 @@
 
 (defn add-fs-ns!
   "Expose a filesystem namespace backed by Muschel when `:filesystem` is
-  supplied; otherwise retain the transitional physical adapter."
+  supplied. Physical paths require an explicit host-provided `:base-path`."
   [sci-ctx & {:keys [filesystem filesystem-resolver workspace-resolver] :as options}]
   (if (or filesystem filesystem-resolver)
     (add-virtual-fs-ns! sci-ctx

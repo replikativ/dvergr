@@ -95,7 +95,7 @@
       (finally
         (spindel/release-world! root)))))
 
-(deftest physical-filesystem-fallback-stays-in-the-owning-world
+(deftest explicit-physical-filesystem-stays-in-the-mounting-world
   (let [dir (fs/create-temp-dir {:prefix "bare-room-files-"})
         file (fs/path dir "state.txt")
         root (rctx/world)]
@@ -124,19 +124,9 @@
                         "                               model 2 {:world-policy :fork})))] "
                         "  (infer/values posterior))")
                    :timeout-ms 30000)]
-              (is (= (repeat 2 :dvergr.sandbox/physical-fallback-refused)
+              (is (= (repeat 2 :dvergr.sandbox/physical-workspace-refused)
                      (:value result))
                   (pr-str result)))))
-        (testing "a Run's own interpreter also refuses the common fallback"
-          (let [run (spindel/fork! root {:init-state
-                                         (rctx/birth-init (random-uuid) {:dvergr/run-id (random-uuid)})})]
-            (try
-              (let [i (sandbox/fork-for-session run)]
-                (sandbox/setup-agent-namespaces! i run :base-path (str dir))
-                (is (re-find #"Physical filesystem fallback is unavailable"
-                             (get-in (sandbox/eval-code i "(spit \"state.txt\" \"run\")")
-                                     [:error :message] ""))))
-              (finally (spindel/release-world! run)))))
         (is (= "owner" (slurp (str file))))
         (is (re-find #"git needs a room workspace"
                      (get-in (sandbox/eval-code sci-ctx "(git/status)") [:error :message] ""))))
@@ -144,32 +134,33 @@
         (spindel/release-world! root)
         (fs/delete-tree dir)))))
 
-(deftest physical-shell-fallback-stays-in-the-owning-world
+(deftest bare-worlds-require-an-explicit-workspace-for-files-and-shell
   (let [dir (fs/create-temp-dir {:prefix "bare-room-shell-"})
-        root (rctx/world)
-        child (spindel/fork! root)
-        run (spindel/fork! root {:init-state
-                                 (rctx/birth-init (random-uuid) {:dvergr/run-id (random-uuid)})})]
+        root (rctx/world)]
     (try
-      (with-redefs [git/safe-workspace-root (constantly (str dir))]
+      (with-redefs [git/safe-workspace-root
+                    (fn [] (throw (AssertionError. "Unexpected legacy workspace initialization")))]
         (let [owner {:spindel-ctx root}
-              worker {:spindel-ctx run}
-              file (fs/path dir "state.txt")]
-          (is (= 0 (:exit (bash/run owner "echo owner > state.txt"))))
-          (let [result (bash/run worker "echo run > state.txt")]
-            (is (re-find #"Physical shell workspace fallback is unavailable" (:error result ""))))
-          (binding [spindel/*world* child]
-            (let [result (bash/run owner "echo child > state.txt")]
-              (is (re-find #"Physical shell workspace fallback is unavailable" (:error result "")))))
-          (is (= "owner\n" (slurp (str file))))
+              i (sandbox/fork-for-session root)]
+          (sandbox/setup-agent-namespaces! i root)
+          (doseq [code ["(spit \"state.txt\" \"owner\")"
+                        "(slurp \"state.txt\")"
+                        "(babashka.fs/list-dir \".\")"
+                        "(babashka.fs/canonicalize \"state.txt\")"]]
+            (is (re-find #"Filesystem operations need a room workspace"
+                         (get-in (sandbox/eval-code i code) [:error :message] ""))
+                code))
+          (is (re-find #"Shell operations need a room workspace"
+                       (:error (bash/run owner "echo owner > state.txt") "")))
+          (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Shell operations need a room workspace"
+                                (bash/get-or-create-session! owner)))
+          (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Shell operations need a room workspace"
+                                (bash/make-host {})))
           (testing "an explicitly supplied host can still use its own workspace"
-            (let [explicit-dir (fs/create-dirs (fs/path dir "explicit"))
-                  host (bash/make-host {:workspace (str explicit-dir)})]
-              (is (= 0 (:exit (bash/run worker "echo explicit > state.txt" :host host))))
-              (is (= "explicit\n" (slurp (str (fs/path explicit-dir "state.txt")))))))))
+            (let [host (bash/make-host {:workspace (str dir)})]
+              (is (= 0 (:exit (bash/run owner "echo explicit > state.txt" :host host))))
+              (is (= "explicit\n" (slurp (str (fs/path dir "state.txt")))))))))
       (finally
-        (spindel/release-world! run)
-        (spindel/release-world! child)
         (spindel/release-world! root)
         (fs/delete-tree dir)))))
 

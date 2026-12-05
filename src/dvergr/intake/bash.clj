@@ -41,7 +41,6 @@
    effects land in the room's Geschichte workspace, a virtual
    filesystem the fork branches with the rest of the room."
   (:require [clojure.string :as str]
-            [dvergr.substrate.git :as dgit]
             [dvergr.substrate.geschichte :as geschichte]
             [dvergr.agent.process :as dproc]
             [muschel.budget :as mbudget]
@@ -232,20 +231,14 @@
    "GIT_TERMINAL_PROMPT" "0"})
 
 (defn default-workspace
-  "Resolve the agent's workspace.
-
-   Priority:
-   1. The bound Geschichte workspace descriptor. A fork resolves to its own
-      Datahike branch while retaining the same logical Git branch name.
-   2. The isolated legacy workspace path for room-less tests/REPL use.
-
-   Callers can still pass `:workspace` explicitly to `make-host` to
-   override this."
+  "The managed workspace of the current world, if one is selected."
   []
-  ;; step 6 names the session's world explicitly; the current one until then
-  (or (geschichte/optional-workspace (spindel/current-world))
-      ;; Never use the daemon source checkout as a fallback.
-      (dgit/safe-workspace-root)))
+  (geschichte/optional-workspace (spindel/current-world)))
+
+(defn- require-workspace [workspace]
+  (or workspace
+      (throw (ex-info "Shell operations need a room workspace or an explicit host"
+                      {:type ::no-room-workspace}))))
 
 ;; ---------------------------------------------------------------------------
 ;; Sanitised environment for the agent's shell
@@ -390,10 +383,10 @@
                          at /drive so agents reach it with plain
                          ls/cat/redirects."
   [{:keys [workspace fallback-allowlist builtins mounts jail]
-    :or {workspace          (default-workspace)
-         fallback-allowlist default-fallback-allowlist
+    :or {fallback-allowlist default-fallback-allowlist
          builtins           (apply dissoc posix/standard network-builtins)}}]
-  (let [filesystem (if (map? workspace)
+  (let [workspace (require-workspace (or workspace (default-workspace)))
+        filesystem (if (map? workspace)
                      (geschichte/filesystem workspace)
                      (fs.disk/make workspace {:mount-at "/"}))
         filesystem (if (seq mounts)
@@ -481,19 +474,19 @@
    within a single workspace; a fork gets a fresh session for its branch.
 
    Stored under `[:dvergr/bash-session WORKSPACE-ID]`."
-  [chat-ctx]
-  (let [world-of #(chat-ctx/selected-execution-context chat-ctx)
-        world (world-of)]
-    (binding [spindel/*world* world]
-      (let [ws (default-workspace)
-            key (if (map? ws) (:id ws) ws)
-            path (session-path key)]
-        (or (spindel/get-in-world world (conj path :session))
-            ;; cwd is the SANDBOX root "/" (= the worktree via make-host's
-            ;; :mount-at "/"); `ws` (the real path) stays only as the cache key.
-            (let [s (world-session world-of (conj path :state) (make-sandboxed-env {:cwd "/"}))]
-              (get-in (spindel/update-in-world! world (conj path :session) #(or % s))
-                      (conj path :session))))))))
+  ([chat-ctx] (get-or-create-session! chat-ctx nil))
+  ([chat-ctx explicit-host?]
+   (let [world-of #(chat-ctx/selected-execution-context chat-ctx)
+         world (world-of)
+         key (if explicit-host?
+               ::explicit-host
+               (:id (require-workspace (geschichte/optional-workspace world))))
+         path (session-path key)]
+     (binding [spindel/*world* world]
+       (or (spindel/get-in-world world (conj path :session))
+           (let [s (world-session world-of (conj path :state) (make-sandboxed-env {:cwd "/"}))]
+             (get-in (spindel/update-in-world! world (conj path :session) #(or % s))
+                     (conj path :session))))))))
 
 (defn- jail-config
   "The daemon's `:shell {:jail {...}}`, when set and bubblewrap is present,
@@ -513,14 +506,8 @@
   [chat-ctx]
   (let [world (chat-ctx/selected-execution-context chat-ctx)]
     (binding [spindel/*world* world]
-      (let [ws (or (geschichte/optional-workspace world)
-                   (do
-                     (when (or (not (identical? world (:spindel-ctx chat-ctx)))
-                               (spindel/get-in-world world [:dvergr/run-id]))
-                       (throw (ex-info "Physical shell workspace fallback is unavailable in a forked execution world"
-                                       {:type ::physical-fallback-refused})))
-                     (dgit/safe-workspace-root)))
-            key (if (map? ws) (:id ws) ws)
+      (let [ws (require-workspace (default-workspace))
+            key (:id ws)
             path (host-path key)]
         (or (spindel/get-in-world world path)
             (let [jail (jail-config key)
@@ -675,8 +662,8 @@
                         timeout-ms   default-timeout-ms
                         process      dproc/*current-process*}}]
   (try
-    (let [host (or host (get-or-create-host! chat-ctx))
-          sess (get-or-create-session! chat-ctx)
+    (let [shell-host (or host (get-or-create-host! chat-ctx))
+          sess (get-or-create-session! chat-ctx (some? host))
           ;; The session was seeded with a sanitised env at creation
           ;; time (make-sandboxed-env), so the snapshot is already
           ;; secret-free. Pass it as the explicit starting env so
@@ -689,7 +676,7 @@
           (m/run
            env0 cmd
            (cond-> {:session     sess
-                    :host        host
+                    :host        shell-host
                     :out         out-sink
                     :err         err-sink
                     ;; Agents don't write stdin; never inherit System/in

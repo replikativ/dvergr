@@ -326,7 +326,7 @@
                                       :coordinator {:task :repair :settlement :discard})
                 result @handle]
             (is (= :failed (:run/status result)))
-            (is (str/includes? (str (:run/error result)) "Physical filesystem fallback"))
+            (is (str/includes? (str (:run/error result)) "Filesystem operations need a room workspace"))
             (is (= "undecided" (slurp file))))))
       (finally
         (discourse/close-room! room)
