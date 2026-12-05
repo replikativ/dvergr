@@ -12,7 +12,9 @@
    (the producer contract the store's loader checks).
 
    The record is plain EDN on the row (`:run/checkpoint`); its conversation
-   bytes are the GC-tracked artifact under `:run/conversation-ref`.
+   bytes are the GC-tracked artifact under `:run/conversation-ref`, and the
+   large texts that envelope references (v2) are rooted by the same row under
+   `:run/conversation-text-refs`.
 
    `write!` is the turn gap's host work: pins first (a durable branch at each
    writable base's commit, `pin!`), then the guarded record transaction, then
@@ -25,7 +27,9 @@
             [datahike.api :as dh]
             [datahike.versioning :as dv]
             [dvergr.agent.conversation-capture :as capture]
+            [dvergr.artifact :as artifact]
             [dvergr.room.store :as store]
+            [dvergr.runtime.byte-pool :as byte-pool]
             [dvergr.runtime.host :as host]
             [dvergr.substrate.geschichte :as gs]
             [dvergr.substrate.systems :as systems]
@@ -117,14 +121,15 @@
                 :checkpoint/bases bases}
         record (assoc record :checkpoint/id (record-id record))]
     (validate! record)
-    (when-not (= record (edn/read-string (pr-str record)))
+    (when-not (= record (edn/read-string (artifact/canonical-edn record)))
       (invalid! "Checkpoint record does not round-trip through EDN" {}))
     record))
 
 (defn encode
-  "The durable form of `record` (`:run/checkpoint`): EDN."
+  "The durable form of `record` (`:run/checkpoint`): canonical EDN, the same
+   whatever printer vars the calling thread binds."
   [record]
-  (pr-str record))
+  (artifact/canonical-edn record))
 
 (defn decode
   "The record of durable `:run/checkpoint` string `s`, or nil."
@@ -587,15 +592,19 @@
 (defn write!
   "Checkpoint the gap after model step `step` of running LLM Run `run-id`, as
    host work of its task (§2.5): unless its family holds a child
-   (`family-quiescent?`, a thunk), capture the conversation (`messages`,
-   `tools`), read the exact bases of its work world `work-world` (an inexact
-   system skips the gap), build the record, read the row's current one, pin
-   every writable base, write the record over the current one (the store's
-   guarded transaction), and after its committed acknowledgement delete the
-   superseded record's pins. Returns `{:status :written :record r}` or
-   `{:status :skipped :reason k}`; throws when a pin or the write fails (the
-   caller logs it: the Run goes on)."
-  [{:keys [control-room work-world run-id step agent task limits messages tools family-quiescent?]}]
+   (`family-quiescent?`, a thunk), reserve the capture's bytes from the host
+   pool (`dvergr.runtime.byte-pool`; none left skips the gap), capture the
+   conversation (`messages`, `tools`; `text-cache` is the Run's
+   `capture/text-cache`), read the exact bases of its work world `work-world`
+   (an inexact system skips the gap), build the record, read the row's
+   current one, pin every writable base, write the record over the current
+   one (the store's guarded transaction), and after its committed
+   acknowledgement delete the superseded record's pins. A conversation over
+   the capture's bounds skips the gap and the row keeps its previous record.
+   Returns `{:status :written :record r}` or `{:status :skipped :reason k}`;
+   throws when a pin or the write fails (the caller logs it: the Run goes on)."
+  [{:keys [control-room work-world run-id step agent task limits messages tools family-quiescent?
+           text-cache]}]
   (host/refuse-in-body! "checkpoint/write!" {})
   (let [room-store (:store control-room)]
     (cond
@@ -606,21 +615,28 @@
       {:status :skipped :reason :family-holds-a-child}
 
       :else
-      (let [prepared (capture/prepare messages tools)
-            durable (delay (durable-room control-room))
-            durable-handle (fn [sid] (first (forks/room-system (:slug @durable) sid)))
-            {:keys [bases inexact]} (exact-bases work-world durable-handle)]
-        (if (seq inexact)
-          {:status :skipped :reason :inexact :systems inexact}
-          (let [record (make-record {:run run-id :control-room (:id control-room) :step step
-                                     :agent agent :task task :limits limits
-                                     :conversation (capture/manifest prepared) :bases bases})
-                room-id (store/conversation-id control-room)
-                current (run-record (store/-load-run room-store room-id run-id))]
-            (when (seq bases) (pin-bases! @durable record))
-            (store/-record-run-checkpoint! room-store room-id run-id (:checkpoint/id current)
-                                           record prepared)
-            ;; committed: the superseded record was on this row only
-            (when (and current (seq (:checkpoint/bases current)))
-              (unpin-bases! @durable current))
-            {:status :written :record record}))))))
+      (if-let [reservation (byte-pool/try-reserve! (capture/encode-budget messages))]
+        (try
+          (if-let [prepared (try (capture/prepare messages tools {:cache text-cache})
+                                 (catch clojure.lang.ExceptionInfo e
+                                   (when-not (capture/too-large? e) (throw e))))]
+            (let [durable (delay (durable-room control-room))
+                  durable-handle (fn [sid] (first (forks/room-system (:slug @durable) sid)))
+                  {:keys [bases inexact]} (exact-bases work-world durable-handle)]
+              (if (seq inexact)
+                {:status :skipped :reason :inexact :systems inexact}
+                (let [record (make-record {:run run-id :control-room (:id control-room) :step step
+                                           :agent agent :task task :limits limits
+                                           :conversation (capture/manifest prepared) :bases bases})
+                      room-id (store/conversation-id control-room)
+                      current (run-record (store/-load-run room-store room-id run-id))]
+                  (when (seq bases) (pin-bases! @durable record))
+                  (store/-record-run-checkpoint! room-store room-id run-id (:checkpoint/id current)
+                                                 record prepared)
+                  ;; committed: the superseded record was on this row only
+                  (when (and current (seq (:checkpoint/bases current)))
+                    (unpin-bases! @durable current))
+                  {:status :written :record record})))
+            {:status :skipped :reason :too-large})
+          (finally (byte-pool/release! reservation)))
+        {:status :skipped :reason :memory-budget}))))

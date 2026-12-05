@@ -934,6 +934,14 @@
              (:db/id (:run/chat (dh/entity db [:run/id run-id]))))
       entity)))
 
+(defn- text-refs-of
+  "The text refs (`:run/conversation-text-refs`) the row `eid` roots in `db`,
+   a set (empty for none or no row)."
+  [db eid]
+  (if (dh/entity db eid)
+    (into #{} (map :v) (dh/datoms db :eavt eid :run/conversation-text-refs))
+    #{}))
+
 (defn- store-run-tx
   "Validate lifecycle updates against the serialized writer snapshot. In
    particular, a delayed admission must never reopen an acknowledged terminal
@@ -950,8 +958,8 @@
         ;; a plain write never writes the checkpoint attributes: it keeps them
         ;; from this db value (`:run/resumed-by` is the claim's: a change of
         ;; it is refused by `validate-run-update!`)
-        held [:run/checkpoint :run/conversation-ref :run/resumed-by]
-        run (merge (dissoc run :run/checkpoint :run/conversation-ref)
+        held [:run/checkpoint :run/conversation-ref :run/conversation-text-refs :run/resumed-by]
+        run (merge (dissoc run :run/checkpoint :run/conversation-ref :run/conversation-text-refs)
                    (select-keys existing [:run/checkpoint :run/conversation-ref]))
         run (->> (store/validate-run! run)
                  (store/validate-run-update! existing)
@@ -964,7 +972,10 @@
       (and release? (:run/checkpoint existing))
       (conj [:db/retract [:run/id (:run/id run)] :run/checkpoint (:run/checkpoint existing)])
       (and release? (:run/conversation-ref existing))
-      (conj [:db/retract [:run/id (:run/id run)] :run/conversation-ref (:run/conversation-ref existing)]))))
+      (conj [:db/retract [:run/id (:run/id run)] :run/conversation-ref (:run/conversation-ref existing)])
+      release?
+      (into (map (fn [r] [:db/retract [:run/id (:run/id run)] :run/conversation-text-refs r]))
+            (text-refs-of db [:run/id (:run/id run)])))))
 
 (defn- refuse-checkpoint! [message run-id & [data]]
   (throw (ex-info message (merge {:type ::checkpoint-refused :run/id run-id} data))))
@@ -978,8 +989,11 @@
   "The writer's decision on a checkpoint record (§2.4): the row is this Room's
    and `:running`; its current id is `expected-id`; the record is the row's
    own (the producer records) for its Room; its step is above the current
-   one's; its id hashes; its conversation is `ref`."
-  [db chat-id store-room-id run-id expected-id encoded ref]
+   one's; its id hashes; its conversation is `ref`. The row's text roots
+   become exactly `text-refs` (assert the new, retract the gone), and every
+   ref in `skipped` (published without a rewrite) must be one of the row's
+   roots at this transaction, else the write is refused (`:skip-not-held`)."
+  [db chat-id store-room-id run-id expected-id encoded ref text-refs skipped]
   (let [current (checkpoint-entity db chat-id run-id)
         record (try (checkpoint/validate! (checkpoint/decode encoded))
                     (catch Throwable t
@@ -995,8 +1009,21 @@
                    (= ref (get-in record [:checkpoint/conversation :ref])))
       (refuse-checkpoint! "Run checkpoint ownership or latest revision changed" run-id
                           {:expected expected-id :current (:checkpoint/id prior)}))
-    [{:db/id (:db/id current) :run/checkpoint encoded
-      :run/conversation-ref ref :run/updated-at (java.util.Date.)}]))
+    (when-not (and (set? text-refs) (every? uuid? text-refs)
+                   (<= (count text-refs) conversation/max-text-refs)
+                   (set? skipped) (every? text-refs skipped))
+      (refuse-checkpoint! "Invalid checkpoint text roots" run-id))
+    (let [eid (:db/id current)
+          held (text-refs-of db eid)]
+      (when-not (every? held skipped)
+        (refuse-checkpoint! "A text published without a rewrite is not rooted by the row" run-id
+                            {:reason :skip-not-held}))
+      (-> [{:db/id eid :run/checkpoint encoded
+            :run/conversation-ref ref :run/updated-at (java.util.Date.)}]
+          (into (comp (remove held) (map (fn [r] [:db/add eid :run/conversation-text-refs r])))
+                (sort-by str text-refs))
+          (into (comp (remove text-refs) (map (fn [r] [:db/retract eid :run/conversation-text-refs r])))
+                (sort-by str held))))))
 
 (defn admit-resumed-run-tx
   "The writer's decision on a resume's claim (§3.3): predecessor `pred-id` is
@@ -1031,15 +1058,19 @@
                         (store/validate-run-causes! nil load-run))
                    (catch clojure.lang.ExceptionInfo e
                      (refuse-checkpoint! (ex-message e) run-id {:error (ex-data e)})))
-          eid [:run/id pred-id]]
-      [(assoc (run->entity chat-id run)
-              :run/checkpoint (:run/checkpoint pred)
-              :run/conversation-ref (:run/conversation-ref pred))
-       [:db/add eid :run/resumed-by run-id]
-       [:db/retract eid :run/checkpoint (:run/checkpoint pred)]
-       [:db/retract eid :run/conversation-ref (:run/conversation-ref pred)]
-       [:db/add eid :run/updated-at touched-at]
-       {:db/id [:chat/id chat-id] :chat/updated-at touched-at}])))
+          eid [:run/id pred-id]
+          texts (sort-by str (text-refs-of db eid))]
+      (-> [(cond-> (assoc (run->entity chat-id run)
+                          :run/checkpoint (:run/checkpoint pred)
+                          :run/conversation-ref (:run/conversation-ref pred))
+             ;; the whole text root set moves with the record
+             (seq texts) (assoc :run/conversation-text-refs (vec texts)))
+           [:db/add eid :run/resumed-by run-id]
+           [:db/retract eid :run/checkpoint (:run/checkpoint pred)]
+           [:db/retract eid :run/conversation-ref (:run/conversation-ref pred)]
+           [:db/add eid :run/updated-at touched-at]
+           {:db/id [:chat/id chat-id] :chat/updated-at touched-at}]
+          (into (map (fn [r] [:db/retract eid :run/conversation-text-refs r])) texts)))))
 
 (defn release-run-checkpoint-tx
   "The writer's decision on a release (§2.4): the row is this Room's,
@@ -1050,9 +1081,11 @@
                    (= checkpoint-id (:checkpoint/id (held-record current))))
       (refuse-checkpoint! "Only a stopped Run's held checkpoint is released" run-id
                           {:checkpoint/id checkpoint-id}))
-    [[:db/retract (:db/id current) :run/checkpoint (:run/checkpoint current)]
-     [:db/retract (:db/id current) :run/conversation-ref (:run/conversation-ref current)]
-     {:db/id (:db/id current) :run/updated-at touched-at}]))
+    (into [[:db/retract (:db/id current) :run/checkpoint (:run/checkpoint current)]
+           [:db/retract (:db/id current) :run/conversation-ref (:run/conversation-ref current)]
+           {:db/id (:db/id current) :run/updated-at touched-at}]
+          (map (fn [r] [:db/retract (:db/id current) :run/conversation-text-refs r]))
+          (sort-by str (text-refs-of db (:db/id current))))))
 
 (defn- refusal-of
   "The writer's refusal `error` (a failed transaction) carries, or nil."
@@ -1065,23 +1098,35 @@
         cause
         (recur (ex-cause cause) (conj seen cause))))))
 
+(defn- interrupted-cause?
+  "Whether `error` or a cause of it is an `InterruptedException`."
+  [error]
+  (loop [cause error seen #{}]
+    (and cause (not (contains? seen cause))
+         (or (instance? InterruptedException cause)
+             (recur (ex-cause cause) (conj seen cause))))))
+
 (defn- transact-checkpoint!
   "Submit `tx` and return its report; a refusal by the writer rethrows that
    refusal, any other failure is an unknown outcome (`unknown-type`). The
-   interrupt of an interrupted caller is kept."
-  [conn tx run-id unknown-type]
-  (try
-    (dh/transact conn tx)
-    (catch Throwable error
-      (loop [cause error seen #{}]
-        (when (and cause (not (contains? seen cause)))
-          (when (instance? InterruptedException cause)
-            (.interrupt (Thread/currentThread)))
-          (recur (ex-cause cause) (conj seen cause))))
-      (if-let [refusal (refusal-of error)]
-        (throw refusal)
-        (throw (ex-info "A Run checkpoint write was not acknowledged"
-                        {:type unknown-type :run/id run-id} error))))))
+   interrupt of an interrupted caller is kept. With `close!`, the transaction
+   is submitted off the caller's thread and `close!` runs once the writer has
+   decided, even when the caller stopped waiting (it was interrupted): a
+   publication guard closed by it outlives its caller."
+  ([conn tx run-id unknown-type] (transact-checkpoint! conn tx run-id unknown-type nil))
+  ([conn tx run-id unknown-type close!]
+   (try
+     (if close!
+       (deref (try (future (try (dh/transact conn tx) (finally (close!))))
+                   (catch Throwable t (close!) (throw t))))
+       (dh/transact conn tx))
+     (catch Throwable error
+       (when (interrupted-cause? error)
+         (.interrupt (Thread/currentThread)))
+       (if-let [refusal (refusal-of error)]
+         (throw refusal)
+         (throw (ex-info "A Run checkpoint write was not acknowledged"
+                         {:type unknown-type :run/id run-id} error)))))))
 
 (defn- run-chain-reaches?
   "Whether the walk over `:run/resumes` from `holder` (an entity of `db`)
@@ -1543,39 +1588,68 @@
 
   store/PRunCheckpointStore
   (-record-run-checkpoint! [_ room-id run-id expected-id record prepared]
-    (let [validated (conversation/prepare (get-in prepared [:value :messages])
-                                          (get-in prepared [:value :tool-schemas]))
+    (let [validated (conversation/prepare (:messages prepared) (:tool-schemas prepared)
+                                          {:cache (:cache prepared)})
           manifest (conversation/manifest validated)
+          text-refs (conversation/text-refs validated)
           ent (room-by-slug conn (store/room-id->slug room-id))
           record (try (checkpoint/validate! record)
                       (catch Throwable t (refuse-checkpoint! (ex-message t) run-id)))
           encoded (checkpoint/encode record)]
-      (when-not (and ent (= manifest (:checkpoint/conversation record)))
+      (when-not (and ent (= manifest (:checkpoint/conversation record))
+                     (= text-refs (conversation/text-refs prepared)))
         (refuse-checkpoint! "The checkpoint's conversation is not the one captured" run-id))
       (locking (run-write-lock run-id)
-        (artifact/publish-value!
-         artifacts (:value validated)
-         (fn [ref]
-           (when-not (= (:ref manifest) ref)
-             (refuse-checkpoint! "Published conversation identity disagrees" run-id))
-           (let [report (transact-checkpoint!
-                         conn [[:db.fn/call record-run-checkpoint-tx
-                                (:chat/id ent) room-id run-id expected-id encoded ref]]
-                         run-id ::checkpoint-unacknowledged)
-                 before (:db-before report)
-                 after (:db-after report)
-                 prior (when before (checkpoint-entity before (:chat/id ent) run-id))
-                 stored (when after (checkpoint-entity after (:chat/id ent) run-id))]
-             ;; Only ORIGINAL immutable report facts acknowledge publication.
-             ;; Missing/lost reports never use @conn to fabricate this ACK.
-             (when-not (and before after prior stored
-                            (= expected-id (:checkpoint/id (held-record prior)))
-                            (= :running (:run/status prior))
-                            (= encoded (:run/checkpoint stored))
-                            (= ref (:run/conversation-ref stored)))
-               (throw (ex-info "Run checkpoint publication was not acknowledged"
-                               {:type ::checkpoint-unacknowledged :run/id run-id})))
-             (select-keys stored [:run/checkpoint :run/conversation-ref])))))))
+        (let [publish!
+              (fn [skipped]
+                ;; The publication's guard is closed by its transaction, not by
+                ;; this caller: an interrupted (cancelled) caller stops waiting,
+                ;; and the writes stay guarded until the writer has decided.
+                (let [close! (artifact/open-guard! artifacts)
+                      submitted? (volatile! false)]
+                  (try
+                    (artifact/publish-prepared!
+                     artifacts
+                     (into [(select-keys validated [:ref :bytes :size :codec])]
+                           (map (fn [{:keys [ref text]}]
+                                  (if (contains? skipped ref)
+                                    {:ref ref :skip? true}
+                                    ;; publish-prepared! verifies the ref against these bytes
+                                    {:ref ref :codec :utf8-v1
+                                     :bytes (.getBytes ^String text java.nio.charset.StandardCharsets/UTF_8)})))
+                           (:texts validated))
+                     (fn [_]
+                       (let [report (transact-checkpoint!
+                                     conn [[:db.fn/call record-run-checkpoint-tx
+                                            (:chat/id ent) room-id run-id expected-id encoded (:ref manifest)
+                                            text-refs skipped]]
+                                     run-id ::checkpoint-unacknowledged
+                                     (do (vreset! submitted? true) close!))
+                             before (:db-before report)
+                             after (:db-after report)
+                             prior (when before (checkpoint-entity before (:chat/id ent) run-id))
+                             stored (when after (checkpoint-entity after (:chat/id ent) run-id))]
+                         ;; Only ORIGINAL immutable report facts acknowledge publication.
+                         ;; Missing/lost reports never use @conn to fabricate this ACK.
+                         (when-not (and before after prior stored
+                                        (= expected-id (:checkpoint/id (held-record prior)))
+                                        (= :running (:run/status prior))
+                                        (= encoded (:run/checkpoint stored))
+                                        (= (:ref manifest) (:run/conversation-ref stored))
+                                        (= text-refs (text-refs-of after (:db/id stored))))
+                           (throw (ex-info "Run checkpoint publication was not acknowledged"
+                                           {:type ::checkpoint-unacknowledged :run/id run-id})))
+                         (select-keys stored [:run/checkpoint :run/conversation-ref]))))
+                    (finally (when-not @submitted? (close!))))))
+              ;; Texts the row roots now need no rewrite, but this lookup is
+              ;; only a guess: the transaction refuses a skip of a text the row
+              ;; does not root then, and the write is published again in full.
+              skipped (into #{} (filter text-refs) (text-refs-of @conn [:run/id run-id]))]
+          (try (publish! skipped)
+               (catch clojure.lang.ExceptionInfo e
+                 (if (and (seq skipped) (= :skip-not-held (:reason (ex-data e))))
+                   (publish! #{})
+                   (throw e))))))))
 
   (-load-run-checkpoint [_ room-id run-id]
     (let [db @conn
@@ -1596,7 +1670,9 @@
           ;; moved it here along :run/resumes, in this one db value
           (when-not (or (= run-id producer) (run-chain-reaches? db chat-id stored producer))
             (invalid! "The held checkpoint's producer is not the holder or its resume ancestor"))
-          {:record record :messages (conversation/restore artifacts manifest)}))))
+          {:record record
+           :messages (conversation/restore artifacts manifest
+                                           {:text-refs (text-refs-of db (:db/id stored))})}))))
 
   (-admit-resumed-run! [_ room-id run predecessor-id checkpoint-id]
     (let [ent (room-by-slug conn (store/room-id->slug room-id))
@@ -1608,13 +1684,16 @@
                     conn [[:db.fn/call admit-resumed-run-tx (:chat/id ent) run predecessor-id checkpoint-id
                            (java.util.Date.)]]
                     run-id ::claim-unacknowledged)
+            before (:db-before report)
             after (:db-after report)
             stored (when after (checkpoint-entity after (:chat/id ent) run-id))
             pred (when after (checkpoint-entity after (:chat/id ent) predecessor-id))]
-        (when-not (and stored pred
+        (when-not (and before stored pred
                        (= checkpoint-id (:checkpoint/id (held-record stored)))
                        (= run-id (:run/resumed-by pred))
-                       (nil? (:run/checkpoint pred)))
+                       (nil? (:run/checkpoint pred))
+                       (= (text-refs-of before (:db/id pred)) (text-refs-of after (:db/id stored)))
+                       (empty? (text-refs-of after (:db/id pred))))
           (throw (ex-info "A resume claim was not acknowledged"
                           {:type ::claim-unacknowledged :run/id run-id})))
         (-> stored (dissoc :db/id) entity->run))))
@@ -1652,7 +1731,8 @@
             stored (when after (checkpoint-entity after (:chat/id ent) run-id))]
         (when-not (and prior stored
                        (= checkpoint-id (:checkpoint/id (held-record prior)))
-                       (nil? (:run/checkpoint stored)))
+                       (nil? (:run/checkpoint stored))
+                       (empty? (text-refs-of after (:db/id stored))))
           (throw (ex-info "A checkpoint release was not acknowledged"
                           {:type ::release-unacknowledged :run/id run-id})))
         true)))

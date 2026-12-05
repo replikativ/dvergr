@@ -23,6 +23,7 @@
             [dvergr.agent.sci-program :as sci-program]
             [dvergr.agent.authority :as delegation]
             [dvergr.agent.checkpoint :as checkpoint]
+            [dvergr.agent.conversation-capture :as capture]
             [dvergr.agent.invocations :as invocations]
             [dvergr.sandbox.extensions :as extensions]
             [dvergr.agent.prompt :as prompt]
@@ -778,7 +779,9 @@
            posted (atom 0)
            ;; whether this Run's model called tools, and whether it then ended
            ;; silently (`chat-agent/*run-activity*`)
-           activity (volatile! {})]
+           activity (volatile! {})
+           ;; the gaps' captures hash an unchanged large text once per Run
+           text-cache (capture/text-cache)]
        ;; a resumed Run counts on from its checkpoint's step
        (loop [model-step (if-let [{:keys [step]} (::resume agent)] (inc step) 0)]
          (let [failure (volatile! nil)
@@ -944,7 +947,8 @@
                     ;; the hire's limits bound this loop, and so its successors'
                     :limits (::limits agent)
                     :messages (chat-context/get-messages chat-ctx) :tools tool-map
-                    :family-quiescent? #(run/family-quiescent? run-id)}))
+                    :family-quiescent? #(run/family-quiescent? run-id)
+                    :text-cache text-cache}))
                  (catch Throwable t
                    (rethrow-cancelled t)
                    (tel/log! {:level :warn :id ::checkpoint/checkpoint-not-written
