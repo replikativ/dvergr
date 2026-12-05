@@ -32,6 +32,7 @@
             [geschichte.repo :as repo]
             [geschichte.workspace :as gworkspace]
             [org.replikativ.spindel.core :as spindel]
+            [org.replikativ.spindel.yggdrasil :as ygg]
             [yggdrasil.adapters.datahike :as dh-adapter]
             [yggdrasil.adapters.git :as git-adapter]
             [yggdrasil.protocols :as yp]
@@ -200,20 +201,45 @@
         (is (every? false? (vals superseded)) (pr-str superseded))))
     (is (nil? (held r id)) "a completed Run holds no checkpoint")))
 
+(deftest a-native-git-repository-keeps-its-own-nested-fork-basis
+  (let [r (room! "ckpt-nested-git")
+        dir (seed-repo! (str *base* "/nested-git-system"))
+        sid "ckpt-nested-git-system"
+        sys (sgit/create-git-system :repo-path dir :worktrees-dir (str *base* "/nested-git-worktrees")
+                                    :system-name sid)
+        rw (:ctx (:room r))]
+    (systems/register! rw sys :repo {:id sid})
+    (try
+      (let [parent (systems/fork! rw {})]
+        (try
+          (let [pw (:world parent)
+                ph (systems/system pw sid)
+                worktree (#'git-adapter/current-wt (:repo-path ph) (:worktrees-dir ph) (:current-branch ph))]
+            (spit (io/file worktree "parent.txt") "parent changes")
+            (git! worktree "add" ".")
+            (git! worktree "commit" "-qm" "parent edit")
+            (let [child (systems/fork! pw {})]
+              (try
+                (is (= (git! worktree "rev-parse" "HEAD")
+                       (yp/snapshot-id (systems/system (:world child) sid))))
+                (finally (ygg/discard! child {})))))
+          (finally (ygg/discard! parent {}))))
+      (finally (systems/unregister! rw sid)))))
+
 (deftest a-dirty-git-worktree-is-not-checkpointed
   (let [r (room! "ckpt-git")
         dir (seed-repo! (str *base* "/git-system"))
         sid "ckpt-git-system"
         sys (sgit/create-git-system :repo-path dir :worktrees-dir (str *base* "/git-worktrees") :system-name sid)
         rw (:ctx (:room r))
-        _ (systems/register! rw sys :git {:id sid})
+        _ (systems/register! rw sys :repo {:id sid})
         at-2 (atom nil)]
     (try
       (let [[_ result]
             (run-steps!
              r [(fn [c _] (say c "step 0") :continue)
                 (fn [c opts]
-                  ;; branch the Git system in the Run world and leave an untracked file
+                  ;; A native Git store registered as :repo still uses its own adapter.
                   (let [h (systems/system (work-world opts) sid)
                         wt (#'git-adapter/current-wt (:repo-path h) (:worktrees-dir h) (:current-branch h))]
                     (spit (io/file wt "dirty.txt") "dirty\n"))

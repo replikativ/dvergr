@@ -88,6 +88,32 @@
     (d/merge-room *room* fork)
     (is (= "merged" (:stdout (bash parent "cat merged.txt"))))))
 
+(deftest merge-accepts-a-parent-that-committed-the-inherited-edit
+  (let [parent (chat-on (:ctx *room*))]
+    (is (= 0 (:exit (bash parent "echo inherited > shared.txt"))))
+    (let [fork (d/fork-room *room* {:isolation :ctx :clone-participants? false})
+          child (chat-on (:ctx fork))]
+      (is (= "inherited" (:stdout (bash child "cat shared.txt"))))
+      (is (= 0 (:exit (bash parent "git add . && git commit -m inherited"))))
+      (is (= 0 (:exit (bash child "echo child > new.txt && git add . && git commit -m child"))))
+      (d/merge-room *room* fork)
+      (is (= "child" (:stdout (bash parent "cat new.txt"))))
+      (is (= "inherited" (:stdout (bash parent "cat shared.txt")))))))
+
+(deftest force-merge-cannot-publish-inherited-edits-that-the-parent-replaced
+  (let [parent (chat-on (:ctx *room*))]
+    (is (= 0 (:exit (bash parent "echo inherited > shared.txt"))))
+    (let [fork (d/fork-room *room* {:isolation :ctx :clone-participants? false})
+          child (chat-on (:ctx fork))]
+      (is (= 0 (:exit (bash parent "echo replacement > shared.txt && git add . && git commit -m replacement"))))
+      (is (= 0 (:exit (bash child "echo child > new.txt && git add . && git commit -m child"))))
+      (let [error (try (d/merge-room *room* fork {:force? true}) nil
+                       (catch clojure.lang.ExceptionInfo error error))]
+        (is (= ::g/inherited-edits-diverged (:type (ex-data error))))
+        (is (= ["shared.txt"] (:paths (ex-data error)))))
+      (is (= "replacement" (:stdout (bash parent "cat shared.txt"))))
+      (is (not= 0 (:exit (bash parent "cat new.txt")))))))
+
 (deftest discard-removes-the-datahike-workspace
   (let [fork (d/fork-room *room* {:isolation :ctx :clone-participants? false})
         child (chat-on (:ctx fork))

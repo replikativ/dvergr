@@ -1,6 +1,8 @@
 (ns dvergr.substrate.workspace-selection-test
-  (:require [clojure.test :refer [deftest is]]
+  (:require [clojure.core.async :as async]
+            [clojure.test :refer [deftest is]]
             [datahike.api :as d]
+            [datahike.gc :as gc]
             [dvergr.agent.environment :as environment]
             [dvergr.agent.episode :as episode]
             [dvergr.agent.evaluation :as evaluation]
@@ -16,6 +18,7 @@
             [dvergr.tools :as tools]
             [geschichte.query :as query]
             [geschichte.repo :as repo]
+            [geschichte.workspace :as gworkspace]
             [muschel.fs :as fs]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.substrate.systems :as systems]
@@ -236,25 +239,97 @@
           (is (= "room-repo-attached" (current-id w)))
           (finally (ygg/discard! child {})))))))
 
+(deftest implicit-descendants-inherit-the-same-workspace-before-and-after-a-parent-read
+  (with-workspaces ["room-repo-owned"]
+    (fn [w conns]
+      (let [sid "room-repo-owned"
+            conn (get conns sid)
+            head (:geschichte.commit/id (repo/head-commit conn))
+            text #(.getBytes ^String % "UTF-8")]
+        (repo/write! conn "identity.txt" (text "staged"))
+        (repo/stage-all! conn)
+        (repo/write! conn "identity.txt" (text "working"))
+        (repo/write! conn "untracked.txt" (text "draft"))
+        (let [expected (mapv #(repo/tree conn %) [:head :index :worktree])
+              parent (systems/fork! w {})
+              pw (:world parent)]
+          (try
+            (repo/write! conn "untracked.txt" (text "later root edit"))
+            (is (= (peek expected) (systems/view pw sid)))
+            (is (not (contains? (get (ygg/locators parent) sid) :workspace-id)))
+            (let [unopened (systems/fork! pw {})
+                  pc (gy/connection (systems/system pw sid))
+                  opened (systems/fork! pw {})
+                  logical (systems/fork! pw {:bases {sid {:snapshot head}}})]
+              (try
+                (repo/write! pc "untracked.txt" (text "later parent edit"))
+                (doseq [child [unopened opened]]
+                  (let [cc (gy/connection (systems/system (:world child) sid))]
+                    (is (= expected (mapv #(repo/tree cc %) [:head :index :worktree])))
+                    (repo/write! cc "child-only.txt" (text "child"))
+                    (is (nil? (repo/read pc "child-only.txt")))))
+                (let [cc (gy/connection (systems/system (:world logical) sid))]
+                  (is (= (repeat 3 (first expected))
+                         (mapv #(repo/tree cc %) [:head :index :worktree]))))
+                (finally
+                  (doseq [child [logical opened unopened]]
+                    (ygg/discard! child {})))))
+            (finally (ygg/discard! parent {}))))))))
+
+(deftest storage-gc-keeps-the-exact-base-of-an-unopened-workspace
+  (with-workspaces ["room-repo-owned"]
+    (fn [w conns]
+      (let [sid "room-repo-owned"
+            conn (get conns sid)]
+        (repo/write! conn "pending.txt" (.getBytes "original unpublished data" "UTF-8"))
+        (let [fork (systems/fork! w {})
+              before (repo/worktree conn)]
+          (try
+            (repo/remove! conn "pending.txt")
+            (is (not (contains? (get (ygg/locators fork) sid) :workspace-id)))
+            ;; Geschichte's storage GC keeps the complete commit history.
+            ;; Set the native collector's sweep grace to zero.
+            (let [result (async/<!! (gc/gc-storage! @conn (java.util.Date. 0) {:min-age-ms 0}))]
+              (is (and (some? result) (not (instance? Throwable result)))))
+            (is (= before (systems/view (:world fork) sid)))
+            (let [child (g/current-workspace (:world fork))]
+              (is (= "original unpublished data" (fs/read-file (g/filesystem child) "/pending.txt"))))
+            (finally (ygg/discard! fork {}))))))))
+
+(deftest an-unavailable-explicit-checkpoint-cannot-fall-back-to-a-live-workspace
+  (with-workspaces ["room-repo-owned"]
+    (fn [w _]
+      (let [sid "room-repo-owned"
+            unavailable (assoc (systems/geschichte-origin (systems/system w sid)) :commit (random-uuid))
+            parent (systems/fork! w {:bases {sid {:checkpoint unavailable}}})
+            child (systems/fork! (:world parent) {})]
+        (try
+          (is (= {:checkpoint unavailable} (get-in (ygg/locators child) [sid :base])))
+          (let [error (try (systems/view (:world child) sid) nil
+                           (catch clojure.lang.ExceptionInfo error error))]
+            (is (= ::gworkspace/checkpoint-unavailable (:type (ex-data error)))))
+          (is (not (contains? (get (ygg/locators parent) sid) :workspace-id)))
+          (finally
+            (ygg/discard! child {})
+            (ygg/discard! parent {})))))))
+
 (deftest review-diff-compares-the-same-logical-system-despite-a-different-parent-choice
   (with-workspaces ["room-repo-attached" "room-repo-owned"]
     (fn [w conns]
-      (let [expected-base (:geschichte.commit/id (repo/head-commit (get conns "room-repo-owned")))
-            child (systems/fork! w {})
-            cw (:world child)]
-        (try
-          (g/select-workspace! cw "room-repo-owned")
-          (fs/write-string! (g/filesystem (g/current-workspace cw)) "/out/selected.txt"
-                            "only selected child changed" false)
-          (is (= "room-repo-attached" (current-id w)))
-          (let [changes repo/changes seen (atom nil)
-                diff (with-redefs [repo/changes (fn [conn base tip]
-                                                  (reset! seen base)
-                                                  (changes conn base tip))]
-                       (g/diff-since-fork cw))]
-            (is (= expected-base @seen) "the base the layer recorded for that system at the fork")
-            (is (= ["out/selected.txt"] (:files diff))))
-          (finally (ygg/discard! child {})))))))
+      (let [id "room-repo-owned"
+            conn (get conns id)]
+        (repo/write! conn "inherited.txt" (.getBytes "inherited dirty file" "UTF-8"))
+        (let [child (systems/fork! w {})
+              cw (:world child)]
+          (try
+            (g/select-workspace! cw id)
+            (repo/write! conn "inherited.txt" (.getBytes "parent moved on" "UTF-8"))
+            (is (= [] (:files (g/diff-since-fork cw))))
+            (fs/write-string! (g/filesystem (g/current-workspace cw)) "/out/selected.txt"
+                              "only selected child changed" false)
+            (is (= "room-repo-attached" (current-id w)))
+            (is (= ["out/selected.txt"] (:files (g/diff-since-fork cw))))
+            (finally (ygg/discard! child {}))))))))
 
 (deftest explicit-selected-diff-refuses-a-missing-parent-counterpart
   (with-workspaces ["room-repo-attached" "room-repo-owned"]

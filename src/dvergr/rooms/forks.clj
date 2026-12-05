@@ -26,7 +26,8 @@
             [org.replikativ.spindel.yggdrasil :as ygg]
             [datahike.api :as datahike-api]
             [dvergr.rooms.messages :as messages]
-            [dvergr.tools.llm-call :as llm-call]))
+            [dvergr.tools.llm-call :as llm-call]
+            [yggdrasil.protocols :as yp]))
 
 (declare fork-diff)
 
@@ -454,6 +455,8 @@
    fork's work (a merge adopts commits only)."
   [parent fork]
   (refuse-dirty-parent! parent)
+  (when-let [system (git/current-system (:ctx fork))]
+    (git/assert-publication-basis! (d/fork-handle fork) (yp/system-id system) :worktree))
   (commit-workspace! fork (str "Work of fork " (name (:id fork)))))
 
 (defn- parent-workspace-lock [parent]
@@ -963,11 +966,14 @@
                      (case operation
                        :merge
                        (ygg/merge! h {:owner owner
-                                      :precheck (fn [_] (when prepare! (prepare! descriptor)))
+                                      :precheck (fn [_]
+                                                  (when prepare! (prepare! descriptor))
+                                                  (git/assert-publication-basis! h :head))
                                       :guard (fn [sid _]
-                                               (if origin-slug
-                                                 (srooms/assert-system-merge-permitted! origin-slug h sid)
-                                                 true))
+                                               (when origin-slug
+                                                 (srooms/assert-system-merge-permitted! origin-slug h sid))
+                                               (git/assert-publication-basis! h sid :head)
+                                               true)
                                       :on-merge (fn [p] (hook :merge p))})
                        :discard
                        (do (when prepare! (prepare! descriptor))

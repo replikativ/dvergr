@@ -348,19 +348,16 @@ a unit:
   branch's typed reference makes one part of that world. Older string
   references are read from the legacy global blob CAS.
 - **the KB** → branched.
-- **The Geschichte workspace.** When the parent has opened the workspace, an
-  ordinary room fork starts its worktree and index from the selected repository
-  commit. For example, if the parent
-  created a new file and ran `git add`, the file first appears in ordinary
-  forks after the parent commits it. To sample several repairs from a partially
-  edited workspace, give the evaluation's world setup the same Geschichte
-  checkpoint origin for each candidate. It captures HEAD, the index and the
-  worktree, including untracked files. Supply that origin explicitly at each
-  branch point that needs it. An implicit nested fork inherits an unopened
-  parent's recorded base, but after the parent opens the workspace the default
-  base is its logical repository commit. Even a read can therefore change
-  what an implicit child sees. A resumed Run uses its captured store bases.
-  See [Run checkpoints](runs.md).
+- **The Geschichte workspace.** An ordinary room fork starts with the parent's
+  HEAD, index and worktree, including untracked files. It captures the current
+  state of an open workspace or reuses the unopened parent's recorded base.
+  An explicit logical commit in `:fork-opts {:bases …}` gives the child a clean
+  index and worktree at that commit. To sample several repairs from the same
+  partially edited state, give each evaluation's world setup the same explicit
+  Geschichte checkpoint origin. A resumed Run uses its captured store bases.
+  See [Run checkpoints](runs.md). Workspace settlement requires a clean
+  parent. If publication would bring back an inherited uncommitted edit
+  that the parent discarded or replaced, settlement refuses that path.
 - **The Muschel shell session.** Dvergr stores session state per workspace.
   A new workspace branch starts a fresh shell session, so a repair that
   depends on a particular working directory or exported variable should

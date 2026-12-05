@@ -3237,12 +3237,15 @@
                             ;; still has its merge base (D-7m M1)
                             (systems/assert-merge-bases! (:ctx parent) (:ctx fork))
                             (when precheck (precheck))
+                            (geschichte/assert-publication-basis! f :head)
                             (srooms/assert-merge-permitted! origin-slug f))
                 ;; F8: rechecked at the substrate frontier, before each
                 ;; store's durable merge
                 :guard (fn [sid meta]
                          (when guard (guard sid meta))
-                         (srooms/assert-system-merge-permitted! origin-slug f sid))
+                         (srooms/assert-system-merge-permitted! origin-slug f sid)
+                         (geschichte/assert-publication-basis! f sid :head)
+                         true)
                 :force? (boolean force?)
                 :deadline-ms d
                 :close (fn []

@@ -6,6 +6,7 @@
   trusted bootstrap import from `../dvergr-sandbox`; production bootstrap uses
   Geschichte smart HTTP directly."
   (:require [clojure.java.io :as io]
+            [clojure.set :as set]
             [dvergr.substrate.datahike :as sdh]
             [clojure.string :as str]
             [datahike.api :as d]
@@ -17,6 +18,7 @@
             [geschichte.git.local :as git-local]
             [geschichte.repo :as repo]
             [geschichte.query :as query]
+            [geschichte.workspace :as workspace]
             [muschel.fs.geschichte :as mgeschichte]
             [dvergr.substrate.systems :as systems]
             [org.replikativ.spindel.core :as spindel]
@@ -512,15 +514,62 @@
   (let [p (str/replace (str path) #"^/+" "")]
     (not-any? #(str/starts-with? p %) review-excluded-prefixes)))
 
+(defn- changed-paths [before after]
+  (into [] (filter #(not= (get before %) (get after %)))
+        (sort (set/union (set (keys before)) (set (keys after))))))
+
+(defn- checkpoint-head [db]
+  (get (query/refs db) (query/current-ref db)))
+
+(defn- assert-workspace-publication-basis!
+  [w sid {:keys [base workspace-id]} tip]
+  (when-let [origin (when workspace-id (:checkpoint base))]
+    (let [child (gy/connection (systems/view w sid))
+          basis (workspace/resolve-checkpoint child origin)
+          base-tree (repo/tree child (or (checkpoint-head basis) :empty))
+          base-index (repo/index-tree (delay basis))
+          base-worktree (query/worktree basis)
+          inherited (into (set (changed-paths base-tree base-index))
+                          (changed-paths base-tree base-worktree))]
+      (when (seq inherited)
+        (let [parent (gy/connection (systems/view (systems/parent-world w) sid))
+              parent-ref (get (repo/refs parent) (repo/current-ref child))
+              parent-tree (repo/tree parent (or parent-ref :empty))
+              child-tree (repo/tree child tip)
+              conflicts (filterv
+                         (fn [path]
+                           (let [ours (get parent-tree path)
+                                 theirs (get child-tree path)
+                                 original (get base-tree path)
+                                 inherited-work (get base-worktree path)]
+                             (and (not= ours theirs)
+                                  (not= original theirs)
+                                  (not (and (not= original inherited-work)
+                                            (= ours inherited-work))))))
+                         (sort inherited))]
+          (when (seq conflicts)
+            (throw (ex-info "Parent has diverged from the inherited workspace edits"
+                            {:type ::inherited-edits-diverged
+                             :system/id sid :paths conflicts}))))))))
+
+(defn assert-publication-basis!
+  "Refuse publication of inherited uncommitted edits that the parent has
+   discarded or replaced. Check all scoped workspaces or only `sid`.
+   `tip` is `:head` for publication or `:worktree` before staging."
+  ([fork tip]
+   (doseq [[sid locator] (ygg/locators fork)]
+     (assert-workspace-publication-basis! (:world fork) sid locator tip)))
+  ([fork sid tip]
+   (assert-workspace-publication-basis! (:world fork) sid (get (ygg/locators fork) sid) tip)))
+
 (defn diff-since-fork
   "Review payload for a forked virtual workspace. Includes committed and dirty
   paths; unlike the old implementation it has no host worktree path.
 
   `fork-ctx` is a fork's world: a `:ctx` fork room's, or any layer fork
   dvergr made (`dvergr.substrate.systems/fork!`). The baseline is the base
-  the layer recorded for the workspace's system at the fork (the parent's
-  head then), so the diff is the fork's own work even after the parent
-  moved; the parent is the world the fork was made of. An explicitly
+  the layer recorded for the workspace's system at the fork, so inherited
+  workspace edits stay out of the diff even after the parent moves. An explicitly
   selected workspace must have its exact parent counterpart (its logical
   id registered in the parent), never the parent's differently selected
   repo; a legacy child-only workspace has an empty baseline.
@@ -545,15 +594,18 @@
                               {:type ::selected-workspace-unavailable})))))]
     (when fork-system
       (let [conn (gy/connection fork-system)
-            recorded (some-> (ygg/fork-of fork-ctx) ygg/locators (get id) :base :snapshot)
-            base (or (some-> recorded str parse-uuid)
+            recorded (some-> (ygg/fork-of fork-ctx) ygg/locators (get id) :base)
+            checkpoint (some->> (:checkpoint recorded) (workspace/resolve-checkpoint conn))
+            base (or (some-> (:snapshot recorded) str parse-uuid)
+                     (some-> checkpoint checkpoint-head)
                      (some-> parent-system gy/connection repo/head-commit :geschichte.commit/id))
             head (some-> conn repo/head-commit :geschichte.commit/id)
-            changes (filterv reviewable?
-                             (if base
-                               (repo/changes conn base :worktree)
-                               (repo/changes conn :empty :worktree)))
-            files (mapv :path changes)
+            paths (if checkpoint
+                    (into (sorted-set)
+                          (concat (changed-paths (query/worktree checkpoint) (repo/worktree conn))
+                                  (changed-paths (repo/index-tree (delay checkpoint)) (repo/index-tree conn))))
+                    (map :path (repo/changes conn (or base :empty) :worktree)))
+            files (filterv #(reviewable? {:path %}) paths)
             commits (when (and base head (not= base head))
                       (->> (repo/log conn {:limit 100})
                            (take-while #(not= base (:geschichte.commit/id %)))
@@ -563,12 +615,13 @@
             ;; Review must include dirty worktree paths as well as commits. A
             ;; CLI `diff --stat` against HEAD drops that distinction after a
             ;; commit, so summarize the already-computed base→worktree changes.
-            stat (when (seq changes)
-                   (str (str/join "\n" (map #(str " " (:path %) " | changed") changes))
-                        "\n " (count changes) " file"
-                        (when (not= 1 (count changes)) "s") " changed\n"))]
+            stat (when (seq files)
+                   (str (str/join "\n" (map #(str " " % " | changed") files))
+                        "\n " (count files) " file"
+                        (when (not= 1 (count files)) "s") " changed\n"))]
         {:branch (name (p/current-branch fork-system))
-         :parent-branch (some-> parent-system p/current-branch name)
+         :parent-branch (when (satisfies? p/SystemIdentity parent-system)
+                          (some-> parent-system p/current-branch name))
          :workspace-id (gy/workspace-id fork-system)
          :worktree-path nil
          :commits (or commits [])

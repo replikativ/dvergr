@@ -27,7 +27,10 @@
 
    Forks dvergr makes (`fork!`, a `:ctx` fork room) are layer forks; dvergr
    remembers each one's parent world (`parent-world`)."
-  (:require [org.replikativ.spindel.core :as spindel]
+  (:require [datahike.api :as dh]
+            [geschichte.query :as gquery]
+            [geschichte.workspace :as gworkspace]
+            [org.replikativ.spindel.core :as spindel]
             [org.replikativ.spindel.yggdrasil :as ygg]
             [yggdrasil.adapters.geschichte :as gy]
             [yggdrasil.protocols :as yp])
@@ -206,13 +209,48 @@
              (some-> (.get retained-states w) (retained-at path))
              (throw e))))))
 
+(defn geschichte-origin
+  "Capture a Geschichte workspace's exact physical basis, including the
+   index and worktree. All fields come from the same immutable database."
+  [handle]
+  (let [db @(gy/connection handle)]
+    (when (false? (get-in db [:config :commit-graph?]))
+      (throw (ex-info "An exact Geschichte fork requires the repository commit graph"
+                      {:type ::workspace-commit-graph-disabled
+                       :system/id (yp/system-id handle)})))
+    {:version 1 :kind :datahike :commit (dh/commit-id db)
+     :source {:store (get-in db [:config :store :id])
+              :repository (:geschichte.repo/id (gquery/repository db))}}))
+
+(defn- layer-view [w sid]
+  (try
+    (ygg/view w sid)
+    (catch clojure.lang.ExceptionInfo error
+      (when-not (= ::ygg/no-view (:type (ex-data error)))
+        (throw error)))))
+
+(defn- workspace-bases [parent explicit]
+  (let [inherited (some-> (ygg/fork-of parent) ygg/locators)]
+    (reduce-kv
+     (fn [bases sid {:keys [type]}]
+       (if (or (not= :repo type) (contains? bases sid))
+         bases
+         (let [handle (layer-view parent sid)
+               base (cond
+                      (gy/connection handle) {:checkpoint (geschichte-origin handle)}
+                      (not (satisfies? yp/SystemIdentity handle)) (get-in inherited [sid :base]))]
+           (cond-> bases base (assoc sid base)))))
+     (or explicit {})
+     (ygg/systems parent))))
+
 (defn fork!
-  "A layer fork of `parent` (`org.replikativ.spindel.yggdrasil/fork!`,
-   same `opts`) whose parent dvergr remembers (`parent-world`). Returns the
-   layer's `Fork`."
+  "A layer fork of `parent` (`org.replikativ.spindel.yggdrasil/fork!`)
+   whose parent dvergr remembers (`parent-world`). Implicit Geschichte
+   bases capture the current workspace or reuse the unopened parent's base.
+   An explicit base always takes precedence. Returns the layer's `Fork`."
   [parent opts]
   (require-world! parent "fork!")
-  (let [fork (ygg/fork! parent opts)]
+  (let [fork (ygg/fork! parent (update opts :bases #(workspace-bases parent %)))]
     (.put fork-parents (:world fork) (java.lang.ref.WeakReference. parent))
     fork))
 
@@ -248,12 +286,23 @@
 
 (defn view
   "A read-only view of system `sid` in `w` that never branches, or nil when
-   `w` holds no such system (the layer's `view`; of a complete world, the
-   handle dvergr registered)."
+   `w` holds no such system. An unopened Geschichte checkpoint gives its
+   frozen worktree, in the same shape as a logical commit's tree."
   [w sid]
   (when (has? w sid)
     (or (when (complete? w) (get-in @(record-of w) [sid :handle]))
-        (ygg/view w sid))))
+        (try
+          (ygg/view w sid)
+          (catch clojure.lang.ExceptionInfo error
+            (if-let [origin (when (= ::ygg/no-view (:type (ex-data error)))
+                              (some-> (ygg/fork-of w) ygg/locators (get sid) :base :checkpoint))]
+              (let [conn (some (fn [ancestor] (gy/connection (layer-view ancestor sid)))
+                               (take-while some? (iterate parent-world (parent-world w))))]
+                (when-not conn
+                  (throw (ex-info "Checkpoint view requires its source workspace"
+                                  {:type ::no-workspace-source :system/id sid})))
+                (gquery/worktree (gworkspace/resolve-checkpoint conn origin)))
+              (throw error)))))))
 
 (defn held
   "{sid handle} of the systems `w` holds a handle of, without branching
@@ -264,7 +313,9 @@
   [w]
   (into {}
         (keep (fn [[sid _]]
-                (let [v (try (view w sid) (catch Throwable _ nil))]
+                (let [v (try (or (when (complete? w) (get-in @(record-of w) [sid :handle]))
+                                 (layer-view w sid))
+                             (catch Throwable _ nil))]
                   (when (satisfies? yp/SystemIdentity v) [sid v]))))
         (metas w)))
 

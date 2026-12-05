@@ -96,6 +96,22 @@
   (repo/stage-all! conn)
   (repo/commit! conn {:message text :author "checkpoint-test"}))
 
+(deftest room-fork-captures-the-current-workspace
+  (with-room-workspace
+    (fn [room conn]
+      (commit! conn "base")
+      (repo/write! conn "state.md" (bytes/utf8 "staged"))
+      (repo/stage-all! conn)
+      (repo/write! conn "state.md" (bytes/utf8 "working"))
+      (repo/write! conn "untracked" (bytes/utf8 "draft"))
+      (let [expected (mapv #(repo/tree conn %) [:head :index :worktree])
+            child (d/fork-room room {:isolation :ctx :clone-participants? false})]
+        (try
+          (commit! conn "later parent edit")
+          (let [fork-conn (gs/gy-connection (gs/current-system (:ctx child)))]
+            (is (= expected (mapv #(repo/tree fork-conn %) [:head :index :worktree]))))
+          (finally (d/discard child)))))))
+
 (deftest evaluation-selects-checkpoint-before-setup
   ;; The Run world's stores start at the selected checkpoint (layer :bases):
   ;; its setup reads the captured index and worktree after the room advances, and nothing it
