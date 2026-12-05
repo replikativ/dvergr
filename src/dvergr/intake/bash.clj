@@ -513,7 +513,13 @@
   [chat-ctx]
   (let [world (chat-ctx/selected-execution-context chat-ctx)]
     (binding [spindel/*world* world]
-      (let [ws (default-workspace)
+      (let [ws (or (geschichte/optional-workspace world)
+                   (do
+                     (when (or (not (identical? world (:spindel-ctx chat-ctx)))
+                               (spindel/get-in-world world [:dvergr/run-id]))
+                       (throw (ex-info "Physical shell workspace fallback is unavailable in a forked execution world"
+                                       {:type ::physical-fallback-refused})))
+                     (dgit/safe-workspace-root)))
             key (if (map? ws) (:id ws) ws)
             path (host-path key)]
         (or (spindel/get-in-world world path)
@@ -669,8 +675,8 @@
                         timeout-ms   default-timeout-ms
                         process      dproc/*current-process*}}]
   (try
-    (let [sess (get-or-create-session! chat-ctx)
-          host (or host (get-or-create-host! chat-ctx))
+    (let [host (or host (get-or-create-host! chat-ctx))
+          sess (get-or-create-session! chat-ctx)
           ;; The session was seeded with a sanitised env at creation
           ;; time (make-sandboxed-env), so the snapshot is already
           ;; secret-free. Pass it as the explicit starting env so

@@ -1286,6 +1286,8 @@
           (geschichte/optional-workspace
            (runtime-ctx/selected-world spindel-ctx)))
         workspace  (geschichte/optional-workspace spindel-ctx)
+        run-without-workspace? (and (nil? workspace)
+                                    (some? (spindel/get-in-world spindel-ctx [:dvergr/run-id])))
         filesystem (when workspace
                      (geschichte/filesystem
                       workspace))
@@ -1351,6 +1353,15 @@
                           #(when-let [workspace (workspace-resolver)]
                              (geschichte/filesystem
                               workspace)))
+                        ;; A bare room has a shared physical fallback. Its files
+                        ;; do not fork with the world.
+                        :check-physical-access!
+                        #(let [active (spindel/current-world)]
+                           (when (or run-without-workspace?
+                                     (and active (not (identical? active spindel-ctx))))
+                             (throw (ex-info "Physical filesystem fallback is unavailable in a forked execution world"
+                                             {:type ::physical-fallback-refused
+                                              :muschel/denied true}))))
                         :effects boundary)
     ;; (proc folded into the muschel-backed babashka.process — add-bash-ns! in turn.clj)
     (ns-io/add-git-ns!  sci-ctx :base-path cwd :workspace workspace

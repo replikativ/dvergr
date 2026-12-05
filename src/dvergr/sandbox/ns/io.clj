@@ -345,6 +345,7 @@
 
    :base-path  - absolute root for all relative path resolution (default: user.dir)
    :effects    - boundary fn (`dvergr.effects/boundary-resolver`); every op is an effect
+   :check-physical-access! - optional guard called before resolving a host path
 
    Usage in SCI:
      (require '[fs])
@@ -359,17 +360,19 @@
      (fs/copy \"src.clj\" \"dst.clj\")
      (fs/read \"src/core.clj\")
      (fs/write \"src/out.clj\" content)"
-  [sci-ctx & {:keys [base-path effects]
+  [sci-ctx & {:keys [base-path effects check-physical-access!]
               :or   {base-path (git/safe-workspace-root)}}]
   (let [base-canonical (-> (java.io.File. (str base-path)) .getCanonicalFile)
         ;; Path-clamp every user path: canonical check + sensitive-path guard.
         ;; The policy is checked on the path as written AND on where it
         ;; resolves: a symlink `alias -> .git` must not make `alias/config`
         ;; writable.
-        sr             (fn [p] (let [ps (str p)]
-                                 (sensitive-path-policy ps)
-                                 (doto (fs-safe-resolve base-canonical ps)
-                                   (-> str sensitive-path-policy))))
+        sr             (fn [p]
+                         (when check-physical-access! (check-physical-access!))
+                         (let [ps (str p)]
+                           (sensitive-path-policy ps)
+                           (doto (fs-safe-resolve base-canonical ps)
+                             (-> str sensitive-path-policy))))
         ;; Relativize a resolved (absolute) path back to a workspace-relative
         ;; string, so agents never see the real `.dvergr/systems/<uuid>/…`
         ;; location — and get paths they can pass straight back to fs/slurp

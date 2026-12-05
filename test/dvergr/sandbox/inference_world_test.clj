@@ -2,10 +2,13 @@
   "Dvergr's SCI inference surface on Spindel (port step 6c): foerster's
    registered effects exposed to agent models (`spindel.sci/expose-effect!`),
    effectful particles in canonical forks of the room world on request."
-  (:require [clojure.test :refer [deftest is testing]]
+  (:require [babashka.fs :as fs]
+            [clojure.test :refer [deftest is testing]]
+            [dvergr.intake.bash :as bash]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.sandbox :as sandbox]
             [dvergr.sandbox.ns.data :as data-ns]
+            [dvergr.substrate.git :as git]
             [org.replikativ.foerster.sandbox]
             [org.replikativ.spindel.core :as spindel]
             [sci.core :as sci]))
@@ -91,6 +94,84 @@
                    (:value pure))))))
       (finally
         (spindel/release-world! root)))))
+
+(deftest physical-filesystem-fallback-stays-in-the-owning-world
+  (let [dir (fs/create-temp-dir {:prefix "bare-room-files-"})
+        file (fs/path dir "state.txt")
+        root (rctx/world)]
+    (try
+      (let [sci-ctx (sandbox/fork-for-session root)
+            imports "(require '[org.replikativ.spindel.core :refer [task await]] '[infer]) "]
+        (sandbox/setup-agent-namespaces! sci-ctx root :base-path (str dir))
+        (data-ns/add-inference-ns! sci-ctx)
+        (let [owner (sandbox/eval-code
+                     sci-ctx
+                     (str imports
+                          "@(task (spit \"state.txt\" \"owner\") (slurp \"state.txt\"))"))]
+          (is (= "owner" (:value owner)) (pr-str owner)))
+        (doseq [op ["(spit \"state.txt\" \"particle\")"
+                    "(slurp \"state.txt\")"
+                    "(babashka.fs/exists? \"state.txt\")"
+                    "(babashka.fs/canonicalize \"state.txt\")"]]
+          (testing op
+            (let [result
+                  (sandbox/eval-code
+                   sci-ctx
+                   (str imports
+                        "(let [model (fn [] (task (try " op " :allowed "
+                        "                             (catch Exception e (:type (ex-data e)))))) "
+                        "      posterior @(task (await (infer/smc-infer "
+                        "                               model 2 {:world-policy :fork})))] "
+                        "  (infer/values posterior))")
+                   :timeout-ms 30000)]
+              (is (= (repeat 2 :dvergr.sandbox/physical-fallback-refused)
+                     (:value result))
+                  (pr-str result)))))
+        (testing "a Run's own interpreter also refuses the common fallback"
+          (let [run (spindel/fork! root {:init-state
+                                         (rctx/birth-init (random-uuid) {:dvergr/run-id (random-uuid)})})]
+            (try
+              (let [i (sandbox/fork-for-session run)]
+                (sandbox/setup-agent-namespaces! i run :base-path (str dir))
+                (is (re-find #"Physical filesystem fallback is unavailable"
+                             (get-in (sandbox/eval-code i "(spit \"state.txt\" \"run\")")
+                                     [:error :message] ""))))
+              (finally (spindel/release-world! run)))))
+        (is (= "owner" (slurp (str file))))
+        (is (re-find #"git needs a room workspace"
+                     (get-in (sandbox/eval-code sci-ctx "(git/status)") [:error :message] ""))))
+      (finally
+        (spindel/release-world! root)
+        (fs/delete-tree dir)))))
+
+(deftest physical-shell-fallback-stays-in-the-owning-world
+  (let [dir (fs/create-temp-dir {:prefix "bare-room-shell-"})
+        root (rctx/world)
+        child (spindel/fork! root)
+        run (spindel/fork! root {:init-state
+                                 (rctx/birth-init (random-uuid) {:dvergr/run-id (random-uuid)})})]
+    (try
+      (with-redefs [git/safe-workspace-root (constantly (str dir))]
+        (let [owner {:spindel-ctx root}
+              worker {:spindel-ctx run}
+              file (fs/path dir "state.txt")]
+          (is (= 0 (:exit (bash/run owner "echo owner > state.txt"))))
+          (let [result (bash/run worker "echo run > state.txt")]
+            (is (re-find #"Physical shell workspace fallback is unavailable" (:error result ""))))
+          (binding [spindel/*world* child]
+            (let [result (bash/run owner "echo child > state.txt")]
+              (is (re-find #"Physical shell workspace fallback is unavailable" (:error result "")))))
+          (is (= "owner\n" (slurp (str file))))
+          (testing "an explicitly supplied host can still use its own workspace"
+            (let [explicit-dir (fs/create-dirs (fs/path dir "explicit"))
+                  host (bash/make-host {:workspace (str explicit-dir)})]
+              (is (= 0 (:exit (bash/run worker "echo explicit > state.txt" :host host))))
+              (is (= "explicit\n" (slurp (str (fs/path explicit-dir "state.txt")))))))))
+      (finally
+        (spindel/release-world! run)
+        (spindel/release-world! child)
+        (spindel/release-world! root)
+        (fs/delete-tree dir)))))
 
 (deftest a-grant-funds-forked-particles-from-the-calling-world
   ;; doc/design/speculation.md: :grant-microdollars becomes the ledger
