@@ -198,6 +198,8 @@ default (reading that room). `:also` adds checks beyond the op's own resource:
 `catalog_benchmark` writes `[:global]` (it creates a fixture room) and reads the room of a
 room workflow (`<room>/<name>`); `room_invite` and `catalog_deploy` write the agent they put
 to work; `attempt_export` with `file` is `:admin` on `[:global]` (the host's state root).
+`attempt_export` and `attempt_detail` with `view: full` (an Attempt's task, transcript, tool
+inputs and results) are `:admin` on the room; their default, `view: narrow`, is a read.
 Archiving (`room_delete`), discarding a fork, purging, agent administration, imports from a
 host path, promoting a verifier (`[:global]`) and the admin toolset are `:admin`; so is a
 developer-profile Run (`workflow_start`/`workflow_attempt` with `profile: developer`,

@@ -431,18 +431,41 @@
   [instructions]
   (hasch/uuid [:dvergr/llm-system-prompt instructions]))
 
+(defn context-id
+  "The content id of what a Run's model started with, its `:context-id`:
+   for an LLM Run `{:system-prompt :tools :task}` (the system prompt as
+   sent, the tools offered as `run-inputs` lists them, the task as the
+   first user message), for a protocol Run `{:protocol :protocol-inputs?
+   :task}`. A Run keeps this id, never the values (beyond its own chat,
+   which is evidence): a trajectory names it (`dvergr.agent.trajectory`)."
+  [context]
+  (hasch/uuid [:dvergr/run-context context]))
+
+(def ^:private request-shaping-keys
+  "The registry fields of a model that shape its requests, the only ones
+   `model-inputs` takes (an allowlist: a field a host adds to an entry, a
+   credential say, never reaches a Run's inputs or their id): the provider
+   and API type, capabilities, context size and output limit, the quirks
+   (sampling defaults, tool-call formats), the reasoning efforts it accepts
+   and its default one, the instruction role, and for a `model@effort`
+   candidate its base model and effort. `:long-context` (the threshold of a
+   long-prompt price band) shapes no request; it is kept because the inputs
+   ids of the built-in models that have one were computed with it."
+  [:provider :api-type :capabilities :context :max-output :quirks
+   :reasoning-efforts :default-reasoning-effort :instruction-role
+   :base-model :effort :long-context])
+
 (defn- model-inputs
   "What the Run's model is, resolved now: the alias resolved to its registry
-   id, the provider, and the registry entry that shapes every request (API
-   type, quirks such as sampling defaults, output limit, context size,
-   capabilities, instruction role, reasoning efforts). Its prices and display
-   names are not in it: they change what a call costs or is called, not what
-   the model is asked. A models.dev refresh that changes a limit changes it."
+   id, the provider, and the fields of its registry entry that shape every
+   request (`request-shaping-keys`). Its prices and display names are not in
+   it: they change what a call costs or is called, not what the model is
+   asked. A models.dev refresh that changes a limit changes it."
   [{:keys [provider model]}]
   (registry/ensure-models-loaded!)
   (let [id (when model (registry/resolve-alias model))
         definition (when id (registry/get-model id))]
-    (merge (dissoc definition :id :name :pricing :list-price-of)
+    (merge (select-keys definition request-shaping-keys)
            {:provider (or provider (:provider definition))
             :model id})))
 
@@ -716,6 +739,10 @@
         ;; what this Run presented to its model, as `run-inputs` predicts
         ;; it: what a resume compares
         :inputs-id (inputs-id inputs)
+        ;; what the model starts with, by content id only
+        :context-id (context-id {:system-prompt sent
+                                 :tools (:tools inputs)
+                                 :task (result-content task)})
         :provider (:provider model-spec)
         :model (:model model-spec)
         :model-steps 0
@@ -995,7 +1022,15 @@
                   pinned (pin-model (dissoc agent ::limits ::protocol))
                   inputs (run-inputs pinned protocol rc)]
               ;; what the protocol presents, as `run-inputs` predicts it
-              (update-llm-metrics! rc (constantly {:inputs-id (inputs-id inputs)}))
+              (update-llm-metrics! rc (constantly
+                                       {:inputs-id (inputs-id inputs)
+                                        ;; what the protocol starts with, by
+                                        ;; content id only
+                                        :context-id (context-id
+                                                     (cond-> {:protocol (:protocol inputs)
+                                                              :task (result-content task)}
+                                                       (contains? inputs :protocol-inputs)
+                                                       (assoc :protocol-inputs (:protocol-inputs inputs))))}))
               (let [scope (some-> (resource/model-scope control-room run-id)
                                   (assoc :cancel? #(cancel-requested? rc)
                                          :dispatch-owner (:dispatch-owner rc)))]

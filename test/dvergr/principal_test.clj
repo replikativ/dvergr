@@ -390,6 +390,22 @@
     (let [[seen authz] (recorder (constantly true))]
       (ops/authorize! (daemon authz) alice :attempt/export {:room "authz-open" :file "x.jsonl"})
       (is (some #{[:admin [:global] nil]} @seen))))
+  (testing "the full view of an Attempt (transcript, tool inputs and results) is the room's :admin"
+    (doseq [op [:attempt/export :attempt/detail]]
+      (let [[seen authz] (recorder (constantly true))]
+        (ops/authorize! (daemon authz) alice op {:room "authz-open" :id "x"})
+        (ops/authorize! (daemon authz) alice op {:room "authz-open" :id "x" :view "narrow"})
+        (ops/authorize! (daemon authz) alice op {:room "authz-open" :id "x" :view "full"})
+        (is (= [[:read [:room "authz-open"] {:room "authz-open"}]
+                [:read [:room "authz-open"] {:room "authz-open"}]
+                [:admin [:room "authz-open"] {:room "authz-open"}]]
+               @seen)
+            (str op)))
+      (let [[_ reads-only] (recorder #(= :read (:action %)))]
+        (is (nil? (ops/authorize! (daemon reads-only) alice op {:room "authz-open" :id "x"})))
+        (is (thrown? clojure.lang.ExceptionInfo
+                     (ops/authorize! (daemon reads-only) alice op {:room "authz-open" :id "x" :view "full"}))
+            (str op)))))
   (is (= [:global] ((:resource (ops/authz-decl :catalog/promote)) {:room "r"}))
       "promoting a verifier is trusted host-wide"))
 

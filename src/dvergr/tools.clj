@@ -269,6 +269,18 @@
       resolved)
     (physical-path cwd path)))
 
+(defn- shown-path
+  "How a file tool names a `resolved` path (`tool-path`) to the model and in
+   its results: a path of the virtual workspace as it is, a path on disk
+   relative to the workspace (`cwd`), never the host's path."
+  [{:keys [filesystem cwd]} resolved]
+  (if filesystem
+    (str resolved)
+    (let [base (.toPath (.getCanonicalFile (java.io.File. (str (require-host-cwd cwd)))))
+          file (.toPath (.getCanonicalFile (java.io.File. (str resolved))))
+          rel (str (.relativize base file))]
+      (if (str/blank? rel) "." rel))))
+
 (defn- workspace-read [ctx path]
   (let [path (tool-path ctx path)]
     (if-let [filesystem (:filesystem ctx)]
@@ -581,7 +593,8 @@
            (map #(if (str/starts-with? % prefix) (subs % (count prefix)) %))
            (filter #(.matches matcher (java.nio.file.Paths/get % (make-array String 0))))
            vec))
-    (fs/glob (require-host-cwd cwd) pattern)))
+    (let [ctx {:cwd cwd}]
+      (mapv #(shown-path ctx %) (fs/glob (require-host-cwd cwd) pattern)))))
 
 (def ^:private tool-effects
   "How each registry tool passes the effect boundary (`dvergr.effects`), so a
@@ -897,7 +910,7 @@
                     :suggestion "Use glob to list directory contents"}
                    {:type :success
                     :content (workspace-read ctx path)
-                    :metadata {:path (str file)
+                    :metadata {:path (shown-path ctx file)
                                :size (:size stat)}})
                  {:type :error
                   :error (str "File not found: " path)
@@ -917,8 +930,8 @@
                 ;; Auto-index if Clojure file
                (index-file-if-clojure! file content session-id)
                {:type :success
-                :content (str "Wrote " (count content) " bytes to " (str file))
-                :metadata {:path (str file)
+                :content (str "Wrote " (count content) " bytes to " (shown-path ctx file))
+                :metadata {:path (shown-path ctx file)
                            :bytes (count content)}}))})
 
 (register!
@@ -975,7 +988,7 @@
                         :content (str "Replaced " (if replace_all occurrences 1)
                                       " occurrence" (when (and replace_all (> occurrences 1)) "s")
                                       " in " path)
-                        :metadata {:path (str file)
+                        :metadata {:path (shown-path ctx file)
                                    :replacements (if replace_all occurrences 1)
                                    :old-length (count old_string)
                                    :new-length (count new_string)}})))
@@ -1377,8 +1390,8 @@
                    (index-file-if-clojure! full-path (:content result) session-id)
                    {:type :success
                     :content (str "Successfully edited " form_type " " form_name
-                                  " in " full-path)
-                    :metadata {:file full-path
+                                  " in " (shown-path ctx full-path))
+                    :metadata {:file (shown-path ctx full-path)
                                :form-type form_type
                                :form-name form_name}})
                  {:type :error
@@ -1963,13 +1976,15 @@ Note: changes take effect on the next agent restart or reload."
                                  {:type ::host-workspace-required})))
                (let [cwd (require-host-cwd cwd)
                      paths (mapv #(physical-path cwd %) lint)
+                     shown #(if (string? %) (shown-path {:cwd cwd} %) %)
                      run! (load/resolve! 'clj-kondo.core/run!)
                      ;; no cache: linting reads, and the cache would write
                      ;; `.clj-kondo/.cache` past the boundary
                      opts (cond-> {:lint paths :cache false}
                             config (assoc :config config))
                      result (run! opts)
-                     findings (:findings result)
+                     ;; workspace-relative, never the host's paths
+                     findings (mapv #(update % :filename shown) (:findings result))
                      summary (:summary result)]
                  {:type (if (zero? (or (:error summary) 0)) :success :error)
                   :content (str "clj-kondo analysis:\n"
@@ -1985,7 +2000,7 @@ Note: changes take effect on the next agent restart or reload."
                                                       findings)))))
                   :metadata {:summary summary
                              :findings findings
-                             :paths paths}})
+                             :paths (mapv shown paths)}})
                (catch Exception e
                  {:type :error
                   :error (str "clj-kondo failed: " (.getMessage e))})))})

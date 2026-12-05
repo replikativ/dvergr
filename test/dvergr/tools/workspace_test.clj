@@ -41,6 +41,36 @@
       (is (= :success (:type (tools/execute "grep" {:pattern "workspace"} context))))
       (finally (fs/delete-tree root)))))
 
+(deftest file-tools-name-workspace-paths-never-host-paths
+  ;; what a tool returns is the model's observation and the Run's transcript:
+  ;; on a host workspace, paths relative to it, not where it lives on the host
+  (let [root (fs/create-temp-dir {:prefix "dvergr-host-paths-"})
+        host (str (fs/canonicalize root))
+        context (tools/make-context {:cwd (str root) :principal principal/local-principal})
+        source "(ns demo)\n(defn answer [] 41)\n"
+        results [(tools/execute "write_file" {:path "src/demo.clj" :content source} context)
+                 (tools/execute "read_file" {:path "src/demo.clj"} context)
+                 (tools/execute "edit_file" {:path (str host "/src/demo.clj") :old_string "41" :new_string "42"} context)
+                 (tools/execute "clojure_edit" {:file_path (str host "/src/demo.clj") :form_type "defn"
+                                                :form_name "answer" :operation "replace"
+                                                :new_source "(defn answer [] 43)"} context)
+                 (tools/execute "glob" {:pattern "**/*.clj"} context)]]
+    (try
+      (is (= [:success :success :success :success :success] (mapv :type results)) (pr-str results))
+      (is (= "(ns demo)\n(defn answer [] 43)" (str/trim (slurp (str host "/src/demo.clj")))))
+      (doseq [r results]
+        (is (not (str/includes? (pr-str (:metadata r)) host)) (pr-str r)))
+      (doseq [i [0 1 3 4]]
+        (is (not (str/includes? (str (:content (results i))) host)) (pr-str (results i))))
+      (is (= "src/demo.clj" (get-in results [0 :metadata :path])))
+      (is (= (str "Wrote " (count source) " bytes to src/demo.clj") (:content (results 0))))
+      (is (= "src/demo.clj" (get-in results [1 :metadata :path])))
+      (is (= "src/demo.clj" (get-in results [2 :metadata :path])))
+      (is (= "src/demo.clj" (get-in results [3 :metadata :file])))
+      (is (str/ends-with? (:content (results 3)) " in src/demo.clj"))
+      (is (= "src/demo.clj" (:content (results 4))))
+      (finally (fs/delete-tree root)))))
+
 (deftest registered-native-tool-workspace
   (let [root (fs/create-temp-dir {:prefix "dvergr-native-tools-"})
         world (runtime/world)]
