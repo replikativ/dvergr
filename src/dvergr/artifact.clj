@@ -240,6 +240,10 @@
    `publish`, called with their references in order, returns; it must finish
    the one transaction that references them all."
   [store values publish]
-  (if (instance? DatahikeArtifactStore store)
+  (cond
+    (instance? DatahikeArtifactStore store)
     (publish-prepared! store (mapv prepare-value values) publish)
-    (publish (mapv #(-put-value! store %) values))))
+    ;; a guarded store must keep every write guarded until publish returns
+    (satisfies? PArtifactPublication store)
+    (throw (ex-info "Store has no guarded publication of several values" {:type ::unsupported-store}))
+    :else (publish (mapv #(-put-value! store %) values))))

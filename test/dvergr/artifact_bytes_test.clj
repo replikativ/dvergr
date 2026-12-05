@@ -125,3 +125,27 @@
           (let [value (artifact/prepare-value {:answer [1 2 3]})]
             (artifact/publish-prepared! st [value] identity)
             (is (= {:answer [1 2 3]} (:value (artifact/get-bounded-value st (:ref value) 1024))))))))))
+
+(deftest several-values-publish-under-one-guard-or-are-refused
+  (with-store
+    (fn [_conn st]
+      (testing "a managed store: one guard, refs in order"
+        (let [values [{:a 1} {:b 2} {:a 1}]
+              refs (artifact/publish-values! st values identity)]
+          (is (= (mapv (comp :ref artifact/prepare-value) values) refs))
+          (is (= {:b 2} (:value (artifact/get-bounded-value st (second refs) 64))))))))
+  (testing "an unmanaged store writes each value"
+    (let [st (artifact/memory-store)
+          refs (artifact/publish-values! st [{:a 1}] identity)]
+      (is (= {:a 1} (artifact/get-value st (first refs))))))
+  (testing "another guarded store is refused before anything is written"
+    (let [writes (atom 0)
+          st (reify
+               artifact/PArtifactStore
+               (-put-value! [_ _] (swap! writes inc))
+               (-get-value [_ _] nil)
+               artifact/PArtifactPublication
+               (-publish-value! [_ _ publish] (swap! writes inc) (publish (random-uuid))))]
+      (is (= ::artifact/unsupported-store
+             (error-type #(artifact/publish-values! st [{:a 1}] identity))))
+      (is (zero? @writes)))))
