@@ -13,6 +13,7 @@
             [dvergr.agent.roster :as roster]
             [dvergr.agent.run :as run]
             [dvergr.catalog.report :as report]
+            [dvergr.catalog.workspace :as catalog-workspace]
             [dvergr.chat.agent :as chat-agent]
             [dvergr.discourse :as d]
             [dvergr.model.chat :as model-chat]
@@ -108,6 +109,26 @@
   (into #{} (comp (filter #(= candidate (get-in % [:attempt/receipt :attempt/metrics :experiment-candidate])))
                   (map experiment/inputs-id))
         attempts))
+
+(deftest a-run-with-a-workspace-guide-matches-its-predicted-inputs
+  (with-room :workspace-guide-inputs
+    (fn [room]
+      (catalog-workspace/ensure-workspace! room)
+      (catalog-workspace/seed! room {"/AGENTS.md" "Use the experiment's own workspace guide."})
+      (let [{:keys [team]} (fixture)
+            definition (experiment/make-experiment
+                        {:id :inputs-test/workspace-guide
+                         :dataset (experiment/make-dataset
+                                   {:id :inputs-test/workspace-guide
+                                    :environments [(environment 0)]})
+                         :candidates [(roster/agent team :sandboxed)]})
+            calls (atom 0)]
+        (with-model calls
+          (let [first-run (run! room team definition)
+                resumed (run! room team definition)]
+            (is (some? (get-in first-run [:scorecard :scorecard/content-id])))
+            (is (true? (get-in resumed [:results 0 :resumed?])))
+            (is (= 1 @calls))))))))
 
 (deftest a-protocol-s-inputs-enter-the-inputs-id
   (let [agent (-> (roster/make-roster {:id :inputs-test/protocol})
