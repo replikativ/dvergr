@@ -125,9 +125,9 @@
                    setup (assoc :setup (evaluation/world-setup-ref setup)))})]
     (binding [spindel/*world* (:ctx room)]
       (let [evaluation (evaluation/evaluate room team label definition evaluator
-                                             (cond-> {:from :foerster
-                                                      :hold? hold? :metrics metadata}
-                                               setup (assoc :world-setup setup)))]
+                                            (cond-> {:from :foerster
+                                                     :hold? hold? :metrics metadata}
+                                              setup (assoc :world-setup setup)))]
         (try
           (spindel/value evaluation)
           (catch InterruptedException e
@@ -170,12 +170,12 @@
     (swap! worlds conj fork)
     {:summary summary :fork fork
      :checkpoint {"workspace" (checkpoint/geschichte-origin
-                                (workspace/current-system (:ctx fork)))}}))
+                               (workspace/current-system (:ctx fork)))}}))
 
 (defn- prefix! [room {:keys [worlds captures]}]
   (let [summary (attempt-summary
                  (evaluate! room captures {:label :prefix :program prefix-source
-                                       :args [source-path dirty] :hold? true}))
+                                           :args [source-path dirty] :hold? true}))
         prefix (retain! worlds summary)]
     (when-not (= 1.0 (:reward summary))
       (throw (ex-info "The sandbox prefix did not produce its observation" summary)))
@@ -212,9 +212,9 @@
                            (run/record-cause! run-id (:run-id summary))
                            nil)})
         result (evaluate! room captures {:label strategy :mode mode :program repair-source
-                                     :args [source-path source] :setup setup
-                                     :hold? (= mode :visible)
-                                     :metadata (assoc provenance :proposal-usage usage)})
+                                         :args [source-path source] :setup setup
+                                         :hold? (= mode :visible)
+                                         :metadata (assoc provenance :proposal-usage usage)})
         action (assoc (attempt-summary result) :action (assoc provenance :source source :usage usage)
                       :elapsed-with-proposal-ms (elapsed-ms start))]
     (if (= mode :visible)
@@ -253,7 +253,7 @@
 (defn- retained-report [attempt]
   (let [receipt (:attempt/receipt attempt)]
     (assoc (select-keys receipt [:attempt/content-id :attempt/status :attempt/checks
-                                :attempt/reward :attempt/elapsed-ms])
+                                 :attempt/reward :attempt/elapsed-ms])
            :effects (get-in receipt [:attempt/metrics :effects]))))
 
 (defn- experiment! [room conn proposer method]
@@ -300,14 +300,14 @@
                  :no-active-runs? (empty? (run/active-runs (:id room)))}]
     {:method method
      :shared-checkpoint (get-in (first (filter #(#{:visible :exact} (:stage %))
-                                              (map #(get-in % [:attempt/evidence :provenance]) candidate-attempts)))
+                                               (map #(get-in % [:attempt/evidence :provenance]) candidate-attempts)))
                                 [:checkpoint])
      :prefix prefix-summary :branches branches :attempt-ids (set (map :attempt/id attempts))
      :candidate-attempts (mapv #(assoc (retained-report %) :run-id (:attempt/id %)
-                                      :evidence (get-in % [:attempt/evidence :result])
-                                      :visible-example (get-in % [:attempt/evidence :visible-example])
-                                      :caused-by (:run/caused-by (run/run room (:attempt/id %)))
-                                      :action (get-in % [:attempt/evidence :provenance]))
+                                       :evidence (get-in % [:attempt/evidence :result])
+                                       :visible-example (get-in % [:attempt/evidence :visible-example])
+                                       :caused-by (:run/caused-by (run/run room (:attempt/id %)))
+                                       :action (get-in % [:attempt/evidence :provenance]))
                                candidate-attempts)
      :foerster-branches (or (get-in posterior [:enumeration :branches]) (count particles))
      :resampling (:history posterior)
