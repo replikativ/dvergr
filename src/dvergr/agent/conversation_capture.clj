@@ -14,8 +14,8 @@
             [dvergr.chat.tool-schema :as tool-schema]
             [dvergr.artifact :as artifact]
             [dvergr.runtime.byte-pool :as pool])
-  (:import [java.nio.charset StandardCharsets]
-           [java.util IdentityHashMap]))
+  (:import [java.lang.ref WeakReference]
+           [java.nio.charset StandardCharsets]))
 
 (def max-bytes
   "The envelope's encoded bound, and the budget of the 6x pre-encoding charge
@@ -232,9 +232,24 @@
   "A per-Run identity cache for `prepare`'s `:cache`: the content id of each
    string the last capture externalized, by object identity, so an unchanged
    string is not hashed again at the next gap. Bounded: each capture replaces
-   it with exactly the strings it externalized (at most `max-text-refs`)."
+   it with exactly the strings it externalized (at most `max-text-refs`). It
+   holds them weakly, so a string the conversation dropped (compaction) is
+   not kept alive by the cache."
   []
-  (atom (IdentityHashMap.)))
+  (atom {}))
+
+(defn- cached-id
+  "The id `cache` (a `text-cache` value) holds for string object `s`, or nil."
+  [cache s]
+  (some (fn [[^WeakReference r id]] (when (identical? s (.get r)) id))
+        (get cache (System/identityHashCode s))))
+
+(defn- cache-id
+  "`cache` with the id of string object `s`."
+  [cache s id]
+  (cond-> cache
+    (not (cached-id cache s))
+    (update (System/identityHashCode s) (fnil conj []) [(WeakReference. s) id])))
 
 (defn- envelope [messages schemas texts]
   {:version version :messages messages :tool-schemas schemas :texts texts})
@@ -314,8 +329,8 @@
 (defn- text-id
   "`{:ref :size}` of string `s` of `n` UTF-8 bytes: cached by identity, or
    encoded and hashed now."
-  [^IdentityHashMap previous ^String s n]
-  (or (when previous (.get previous s))
+  [previous ^String s n]
+  (or (when previous (cached-id previous s))
       (let [{:keys [ref size]} (artifact/prepare-bytes :utf8-v1 (.getBytes s StandardCharsets/UTF_8))]
         (when-not (= n size) (invalid! "Conversation text has no exact UTF-8 encoding"))
         {:ref ref :size size})))
@@ -358,7 +373,10 @@
   ([messages tools {:keys [cache]}]
    (let [messages (vec (take (inc max-messages) messages))
          _ (when (> (count messages) max-messages) (too-large! "Too many conversation messages"))
-         names (set (map :tool-use/name (mapcat :message/tool-uses messages)))
+         ;; the structural cap bounds the tool uses before anything is built from them
+         uses (into [] (comp (filter map?) (mapcat :message/tool-uses) (take (inc max-nodes))) messages)
+         _ (when (> (count uses) max-nodes) (too-large! "Conversation exceeds structural limit"))
+         names (into #{} (map #(when (map? %) (:tool-use/name %))) uses)
          schemas (into {} (keep (fn [name]
                                   (when-let [definition (get tools name)]
                                     [name (select-keys definition [:name :parameters])]))) names)
@@ -372,9 +390,8 @@
          _ (portable! placeholder-envelope)
          _ (check-messages! (:messages placeholder-envelope) schemas true)
          previous (some-> cache deref)
-         next-cache (IdentityHashMap.)
          ids (into {} (map (fn [[s n]] [s (text-id previous s n)])) unique)
-         _ (doseq [{:keys [text]} (vals chosen)] (.put next-cache text (ids text)))
+         next-cache (reduce (fn [c {:keys [text]}] (cache-id c text (ids text))) {} (vals chosen))
          texts (vec (sort-by (comp str :text/ref)
                              (map (fn [{:keys [ref size]}] {:text/ref ref :text/bytes size}) (vals ids))))
          value (envelope (with-refs messages chosen (fn [{:keys [text]}]
