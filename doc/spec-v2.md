@@ -299,7 +299,11 @@ started explicitly in it.
 **F10 Forks dvergr does not make.** foerster's `:world-policy :fork` source for room state is a layer
 fork dvergr makes and passes as foerster's frozen source. A fork the layer did not make reads the
 stores of its nearest managed ancestor through `view` (read-only, frozen bases) and cannot resolve
-`system` (writes). A fork with no managed ancestor resolves no store.
+`system` (writes). A fork with no managed ancestor resolves no store. A missing project workspace grants no project-file access. Hosted
+file tools, SCI and the shell require a workspace for project operations. A host may explicitly
+supply a native project directory for an execution it owns. A bare room may still compute,
+and its prompt and SCI loader may use configured defaults and authorized libraries. Neither
+reads project instructions or source from another room's directory by default.
 
 Implementation status for F10: the pinned Foerster builds its frozen source with a raw Spindel
 fork. The managed-source handoff is outstanding. SCI agents trying alternative file edits
