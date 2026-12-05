@@ -230,7 +230,7 @@ Wire contracts: [OpenAI reasoning](https://developers.openai.com/api/docs/guides
 
 ## Warm SCI repair attempts
 
-From the repository root, run `clojure -M:dev -m dvergr.agent.repair-bench 3`.
+From the repository root, run `clojure -M:repair-bench -m dvergr.benchmarks.repair 3`.
 The runner prints one EDN record per cohort. It loads a small inventory pricing
 project in Dvergr's SCI interpreter and applies the same ordered patches to
 cohorts of 1, 2, 4 and 8 candidates. Visible clojure.test examples admit a
@@ -251,3 +251,7 @@ the first correct repair. `:through-cleanup-ms` covers the whole cohort through
 retirement. `:heap-used-after-bytes` is whole-JVM used heap sampled after
 retirement and includes garbage awaiting collection. For comparisons, repeat
 in fresh JVMs and record the SCI version, hardware, and JVM options.
+
+CircleCI schedules five repetitions on `engine-v2` each Monday at 06:17 UTC
+and stores the raw EDN results as an artifact. Ordinary PR tests check isolation,
+verdicts and retirement without a wall-clock performance threshold.

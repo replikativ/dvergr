@@ -1,5 +1,5 @@
-(ns dvergr.agent.repair-bench
-  "Scripted repair in Dvergr's SCI interpreter. Run with -M:dev -m dvergr.agent.repair-bench."
+(ns dvergr.benchmarks.repair
+  "Scripted repair in Dvergr's SCI interpreter. Run with -M:repair-bench -m dvergr.benchmarks.repair."
   (:require [dvergr.sandbox :as sandbox]
             [sci.core :as sci]))
 
@@ -43,7 +43,9 @@
 
 (defn- elapsed-ms [start] (/ (- (System/nanoTime) start) 1e6))
 
-(defn- cohort! [mode n]
+(defn cohort!
+  "Run the first n scripted patches and return their verdicts in order."
+  [mode n]
   (let [start (System/nanoTime)
         parent (when-not (= mode :fresh) (sandbox/create-interpreter))
         first-pass (volatile! nil)]

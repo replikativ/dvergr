@@ -234,6 +234,8 @@
 
   :memory-soak {:extra-paths ["dev" "test"]}
 
+  :repair-bench {:extra-paths ["benchmarks/src"] :jvm-opts ["-Xmx1g"]}
+
   ;; The benchmarks (`dvergr.benchmarks.*`: tau2, BFCL, the coding, discovery
   ;; and market-evidence fixtures). Not on the
   ;; default path and not in the dvergr jar: they ship as

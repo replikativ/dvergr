@@ -32,6 +32,24 @@ executors:
       JVM_OPTS: "-Xmx3200m"
 
 jobs:
+  repair-benchmark:
+    executor: clojure-java22
+    steps:
+      - checkout
+      - install-clojure
+      - restore_cache:
+          keys:
+            - v1-deps-{{ checksum "deps.edn" }}
+            - v1-deps-
+      - run:
+          name: Measure scripted repairs through SCI retirement
+          command: |
+            clojure -X:deps prep
+            mkdir -p target/repair-bench
+            clojure -M:repair-bench -m dvergr.benchmarks.repair 5 > target/repair-bench/results.edn
+      - store_artifacts:
+          path: target/repair-bench
+
   setup:
     executor: clojure-java22
     steps:
@@ -229,3 +247,13 @@ workflows:
             - test
             - format
             - build-harness
+
+  weekly-repair-benchmark:
+    triggers:
+      - schedule:
+          cron: "17 6 * * 1"
+          filters:
+            branches:
+              only: engine-v2
+    jobs:
+      - repair-benchmark

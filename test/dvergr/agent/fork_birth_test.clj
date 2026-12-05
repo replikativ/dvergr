@@ -11,6 +11,7 @@
             [dvergr.discourse.llm :as llm]
             [dvergr.room.store.memory :as memory]
             [dvergr.runtime.ctx :as rctx]
+            [dvergr.runtime.preparation :as prep]
             [dvergr.sandbox :as sandbox]
             [dvergr.sandbox.interpreters :as interpreters]
             [org.replikativ.spindel.core :as spindel]
@@ -261,3 +262,72 @@
               (is (nil? (interpreters/resolve (interpreters/key-of parent-i) iw parent-i)) "and the room's")
               (finally (settle! inner :failed))))
           (finally (settle! outer :failed)))))))
+
+(deftest overlapping-repair-candidates-retire-after-evaluation-exits
+  (with-agent :repair-cohort
+    (fn [room parent]
+      (let [basis "(do (require '[clojure.test :as t])
+                       (def price 2)
+                       (t/deftest baseline (t/is (= 2 price))))"
+            suite "(binding [t/*test-out* *out*] (t/run-tests 'user))"
+            children (atom [])
+            heaps (atom [])
+            fork! (fn []
+                    (let [child (d/fork-room room {:isolation :ctx})]
+                      (swap! children conj child)
+                      (swap! heaps conj (child-interp child))
+                      child))
+            entered (promise)
+            interrupted (promise)
+            gate (java.util.concurrent.CountDownLatch. 1)]
+        (sci/eval-string* parent basis)
+        (try
+          (let [blocked (fork!)
+                heap (child-interp blocked)
+                ;; Model native code which sees interruption but must finish
+                ;; accessing the child's data before it can return.
+                hold (fn []
+                       (deliver entered true)
+                       (loop []
+                         (when-not (try (.await gate) true
+                                        (catch InterruptedException _
+                                          (deliver interrupted true)
+                                          false))
+                           (recur))))
+                _ (sci/intern heap (sci/create-ns 'user nil) 'hold hold)
+                worker (future
+                         (prep/with-host-operation!
+                           blocked (fn [_] (sci/eval-string* heap "(def price 99) (hold) price"))))]
+            (is (true? (deref entered 10000 false)))
+            (doseq [[patch expected] [["(def price 3) price" 3]
+                                      ["(def price 4) (throw (ex-info \"bad patch\" {}))" :failed]]]
+              (let [child (fork!)
+                    i (child-interp child)]
+                (is (= 2 (sci/eval-string* i "price")))
+                (is (= expected (try (prep/with-host-operation! child (fn [_] (sci/eval-string* i patch)))
+                                     (catch Exception e
+                                       (if (= "bad patch" (ex-message e)) :failed (throw e))))))
+                (is (true? (get-in (d/discard-outcome child) [:settlement :complete?])))))
+            (let [discarding (future (d/discard-outcome blocked))]
+              (is (true? (deref interrupted 10000 false)))
+              (is (false? (realized? discarding)))
+              (is (identical? heap (child-interp blocked)))
+              (is (= 99 (sci/eval-string* heap "price")) "new entries still see a live heap")
+              (.countDown gate)
+              (is (= 99 (deref worker 10000 ::timeout)))
+              (is (true? (get-in (deref discarding 10000 {}) [:settlement :complete?]))))
+            (let [next-child (fork!)]
+              (doseq [i [parent (child-interp next-child)]]
+                (is (= [1 1 0 0]
+                       (mapv (sci/binding [sci/out (java.io.StringWriter.)]
+                               (sci/eval-string* i suite))
+                             [:test :pass :fail :error]))))
+              (is (true? (get-in (d/discard-outcome next-child) [:settlement :complete?]))))
+            (doseq [child @children]
+              (is (empty? (interpreters/in-world (:ctx child)))))
+            (doseq [i @heaps]
+              (is (thrown-with-msg? clojure.lang.ExceptionInfo #"SCI world has been retired"
+                                    (sci/eval-string* i "1")))))
+          (finally
+            (.countDown gate)
+            (doseq [child @children] (d/discard child))))))))
