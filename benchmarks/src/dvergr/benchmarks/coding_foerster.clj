@@ -2,7 +2,8 @@
   "Enumerate two repair proposals at a dirty Dvergr workspace checkpoint.
    Run with -M:repair-bench -m dvergr.benchmarks.coding-foerster."
   (:refer-clojure :exclude [run!])
-  (:require [clojure.edn :as edn]
+  (:require [clojure.string :as str]
+            [clojure.edn :as edn]
             [datahike.api :as db]
             [dvergr.agent.checkpoint :as checkpoint]
             [dvergr.agent.environment :as environment]
@@ -39,11 +40,18 @@
 
 (defn scripted-proposer
   "Deterministic proposals with zero provider spend."
-  [{:keys [strategy]}]
+  [{:keys [strategy observation]}]
   {:source (case strategy
              :fix-rate "(+ fee (* 2 n))"
              :fix-zero "(if (zero? n) 0 (+ fee n))"
-             (:fix-rate-and-zero :finish) "(if (zero? n) 0 (+ fee (* 2 n)))")
+             :fix-rate-and-zero "(if (zero? n) 0 (+ fee (* 2 n)))"
+             :finish
+             (let [{:keys [after visible-example]} observation]
+               (case [after (:actual visible-example)]
+                 ["(+ fee (* 2 n))" 4] (str "(if (zero? n) 0 " after ")")
+                 ["(if (zero? n) 0 (+ fee n))" 3] (str/replace after "(+ fee n)" "(+ (* n 2) fee)")
+                 ;; Inconsistent feedback leaves the observed partial repair in place.
+                 after)))
    :usage {:model-calls 0 :input-tokens 0 :output-tokens 0 :cost-microusd 0}})
 
 (defn- elapsed-ms [start]

@@ -52,6 +52,20 @@
         (is (= 1.0 reward))))
     (is (every? true? (vals (:cleanup report))))))
 
+(deftest crossed-feedback-leaves-each-partial-repair-in-place
+  (let [report (benchmark/run!
+                (fn [request]
+                  (benchmark/scripted-proposer
+                   (if (= :final (:stage request))
+                     (update-in request [:observation :visible-example :actual] {3 4, 4 3})
+                     request)))
+                :smc)]
+    (is (= 4 (count (:branches report))))
+    (doseq [{:keys [reward evidence]} (:branches report)]
+      (is (= (:before evidence) (:after evidence)))
+      (is (= 0.0 reward)))
+    (is (every? true? (vals (:cleanup report))))))
+
 (deftest independent-baseline-keeps-all-four-lineages
   (let [report (benchmark/run! benchmark/scripted-proposer :independent)]
     (is (= 1 (:prefix-evaluations report)))
