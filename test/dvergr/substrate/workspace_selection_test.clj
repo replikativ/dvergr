@@ -1,5 +1,6 @@
 (ns dvergr.substrate.workspace-selection-test
-  (:require [clojure.core.async :as async]
+  (:require [babashka.fs :as file]
+            [clojure.core.async :as async]
             [clojure.test :refer [deftest is]]
             [datahike.api :as d]
             [datahike.gc :as gc]
@@ -277,24 +278,38 @@
             (finally (ygg/discard! parent {}))))))))
 
 (deftest storage-gc-keeps-the-exact-base-of-an-unopened-workspace
-  (with-workspaces ["room-repo-owned"]
-    (fn [w conns]
-      (let [sid "room-repo-owned"
-            conn (get conns sid)]
-        (repo/write! conn "pending.txt" (.getBytes "original unpublished data" "UTF-8"))
-        (let [fork (systems/fork! w {})
-              before (repo/worktree conn)]
+  ;; The file backend persists index roots, unlike the memory fixture.
+  (test-support/with-room-world [w]
+    (let [sid "room-repo-owned"
+          dir (file/create-temp-dir {:prefix "dvergr-workspace-gc"})
+          config (g/repository-config (str dir))]
+      (try
+        (d/create-database config)
+        (let [conn (d/connect config)]
           (try
-            (repo/remove! conn "pending.txt")
-            (is (not (contains? (get (ygg/locators fork) sid) :workspace-id)))
-            ;; Geschichte's storage GC keeps the complete commit history.
-            ;; Set the native collector's sweep grace to zero.
-            (let [result (async/<!! (gc/gc-storage! @conn (java.util.Date. 0) {:min-age-ms 0}))]
-              (is (and (some? result) (not (instance? Throwable result)))))
-            (is (= before (systems/view (:world fork) sid)))
-            (let [child (g/current-workspace (:world fork))]
-              (is (= "original unpublished data" (fs/read-file (g/filesystem child) "/pending.txt"))))
-            (finally (ygg/discard! fork {}))))))))
+            (repo/init! conn {:name sid})
+            (repo/write! conn "seed.txt" (.getBytes "committed" "UTF-8"))
+            (repo/stage-all! conn)
+            (repo/commit! conn {:message "seed"})
+            (systems/register! w (gy/create conn {:system-name sid}) :repo)
+            (repo/write! conn "pending.txt" (.getBytes "original unpublished data" "UTF-8"))
+            (let [fork (systems/fork! w {})
+                  before (repo/worktree conn)]
+              (try
+                (repo/remove! conn "pending.txt")
+                (is (not (contains? (get (ygg/locators fork) sid) :workspace-id)))
+                ;; Use the adapter's all-history mark and zero native sweep grace.
+                (let [result (async/<!! (gc/gc-storage! @conn (java.util.Date. 0) {:min-age-ms 0}))]
+                  (is (and (some? result) (not (instance? Throwable result))) (pr-str result)))
+                (is (= before (systems/view (:world fork) sid)))
+                (let [child (g/current-workspace (:world fork))]
+                  (is (= "original unpublished data" (fs/read-file (g/filesystem child) "/pending.txt"))))
+                (finally (ygg/discard! fork {}))))
+            (finally
+              (systems/unregister! w sid)
+              (d/release conn)
+              (d/delete-database config))))
+        (finally (file/delete-tree dir))))))
 
 (deftest an-unavailable-explicit-checkpoint-cannot-fall-back-to-a-live-workspace
   (with-workspaces ["room-repo-owned"]

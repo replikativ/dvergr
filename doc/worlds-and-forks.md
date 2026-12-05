@@ -356,8 +356,11 @@ a unit:
   partially edited state, give each evaluation's world setup the same explicit
   Geschichte checkpoint origin. A resumed Run uses its captured store bases.
   See [Run checkpoints](runs.md). Workspace settlement requires a clean
-  parent. If publication would bring back an inherited uncommitted edit
-  that the parent discarded or replaced, settlement refuses that path.
+  parent. To publish a path inherited with uncommitted edits, commit the
+  inherited work in the parent and use workspace settlement, which holds
+  the parent workspace lock. A merge without that lock can publish disjoint
+  changes. Settlement refuses paths whose inherited edits the parent discarded
+  or replaced.
 - **The Muschel shell session.** Dvergr stores session state per workspace.
   A new workspace branch starts a fresh shell session, so a repair that
   depends on a particular working directory or exported variable should

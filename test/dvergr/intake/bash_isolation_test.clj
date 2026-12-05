@@ -9,6 +9,7 @@
             [dvergr.catalog.workspace :as workspace]
             [dvergr.discourse :as d]
             [dvergr.room.registry :as rreg]
+            [dvergr.rooms.forks :as forks]
             [dvergr.runtime.ctx :as ctx]
             [dvergr.substrate.geschichte :as g]
             [muschel.fs :as mfs]))
@@ -96,9 +97,23 @@
       (is (= "inherited" (:stdout (bash child "cat shared.txt"))))
       (is (= 0 (:exit (bash parent "git add . && git commit -m inherited"))))
       (is (= 0 (:exit (bash child "echo child > new.txt && git add . && git commit -m child"))))
-      (d/merge-room *room* fork)
+      (let [error (try (d/merge-room *room* fork) nil
+                       (catch clojure.lang.ExceptionInfo error error))]
+        (is (= ::g/inherited-edits-need-lock (:type (ex-data error)))))
+      (d/merge-room *room* fork (forks/workspace-merge-guard *room* fork))
       (is (= "child" (:stdout (bash parent "cat new.txt"))))
       (is (= "inherited" (:stdout (bash parent "cat shared.txt")))))))
+
+(deftest merge-without-a-workspace-lock-can-publish-an-unrelated-commit
+  (let [parent (chat-on (:ctx *room*))]
+    (is (= 0 (:exit (bash parent "echo inherited > shared.txt"))))
+    (let [fork (d/fork-room *room* {:isolation :ctx :clone-participants? false})
+          child (chat-on (:ctx fork))]
+      (is (= 0 (:exit (bash parent "echo replacement > shared.txt && git add . && git commit -m replacement"))))
+      (is (= 0 (:exit (bash child "echo child > new.txt && git add new.txt && git commit -m child"))))
+      (d/merge-room *room* fork)
+      (is (= "replacement" (:stdout (bash parent "cat shared.txt"))))
+      (is (= "child" (:stdout (bash parent "cat new.txt")))))))
 
 (deftest force-merge-cannot-publish-inherited-edits-that-the-parent-replaced
   (let [parent (chat-on (:ctx *room*))]
@@ -107,7 +122,7 @@
           child (chat-on (:ctx fork))]
       (is (= 0 (:exit (bash parent "echo replacement > shared.txt && git add . && git commit -m replacement"))))
       (is (= 0 (:exit (bash child "echo child > new.txt && git add . && git commit -m child"))))
-      (let [error (try (d/merge-room *room* fork {:force? true}) nil
+      (let [error (try (d/merge-room *room* fork (assoc (forks/workspace-merge-guard *room* fork) :force? true)) nil
                        (catch clojure.lang.ExceptionInfo error error))]
         (is (= ::g/inherited-edits-diverged (:type (ex-data error))))
         (is (= ["shared.txt"] (:paths (ex-data error)))))

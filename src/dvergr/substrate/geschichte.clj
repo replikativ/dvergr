@@ -533,8 +533,8 @@
                           (changed-paths base-tree base-worktree))]
       (when (seq inherited)
         (let [parent (gy/connection (systems/view (systems/parent-world w) sid))
-              parent-ref (get (repo/refs parent) (repo/current-ref child))
-              parent-tree (repo/tree parent (or parent-ref :empty))
+              parent-tree (when (Thread/holdsLock (workspace-lock parent))
+                            (repo/tree parent (or (get (repo/refs parent) (repo/current-ref child)) :empty)))
               child-tree (repo/tree child tip)
               conflicts (filterv
                          (fn [path]
@@ -542,20 +542,24 @@
                                  theirs (get child-tree path)
                                  original (get base-tree path)
                                  inherited-work (get base-worktree path)]
-                             (and (not= ours theirs)
-                                  (not= original theirs)
-                                  (not (and (not= original inherited-work)
-                                            (= ours inherited-work))))))
+                             (and (not= original theirs)
+                                  (or (nil? parent-tree)
+                                      (and (not= ours theirs)
+                                           (not (and (not= original inherited-work)
+                                                     (= ours inherited-work))))))))
                          (sort inherited))]
           (when (seq conflicts)
-            (throw (ex-info "Parent has diverged from the inherited workspace edits"
-                            {:type ::inherited-edits-diverged
+            (throw (ex-info (if parent-tree
+                              "Parent has diverged from the inherited workspace edits"
+                              "Publishing paths with inherited edits requires the parent workspace lock")
+                            {:type (if parent-tree ::inherited-edits-diverged ::inherited-edits-need-lock)
                              :system/id sid :paths conflicts}))))))))
 
 (defn assert-publication-basis!
-  "Refuse publication of inherited uncommitted edits that the parent has
-   discarded or replaced. Check all scoped workspaces or only `sid`.
-   `tip` is `:head` for publication or `:worktree` before staging."
+  "Allow publishing paths with inherited uncommitted edits only under the
+   matching parent workspace lock, when its committed values are compatible.
+   Check all scoped workspaces or only `sid`. `tip` is `:head` for publication
+   or `:worktree` before staging."
   ([fork tip]
    (doseq [[sid locator] (ygg/locators fork)]
      (assert-workspace-publication-basis! (:world fork) sid locator tip)))
