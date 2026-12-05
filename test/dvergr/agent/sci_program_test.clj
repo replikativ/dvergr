@@ -1,5 +1,6 @@
 (ns dvergr.agent.sci-program-test
-  (:require [clojure.string :as str]
+  (:require [babashka.fs :as fs]
+            [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [dvergr.agent.authority :as authority]
             [dvergr.agent.evaluation :as evaluation]
@@ -15,6 +16,7 @@
             [dvergr.room.registry :as registry]
             [dvergr.room.store.memory :as memory]
             [dvergr.sandbox :as sandbox]
+            [dvergr.substrate.git :as git]
             [dvergr.runtime.ctx :as rctx]
             [org.replikativ.spindel.core :as spindel]
             [sci.core :as sci]))
@@ -311,6 +313,25 @@
         (deliver release true)
         (#'fixtures/close-resource-test-room! room conn)))))
 
+(deftest a-hired-run-cannot-overwrite-the-bare-rooms-physical-files
+  (let [room (discourse/make-room {:id :bare-hire :ctx (rctx/world) :store (memory/make)})
+        dir (fs/create-temp-dir)
+        file (fs/file dir "decision")]
+    (try
+      (spit file "undecided")
+      (with-redefs [git/safe-workspace-root (constantly (str dir))]
+        (binding [spindel/*world* (:ctx room)]
+          (registry/register! room)
+          (let [handle (program/hire! room (team (definition "(defn main [_] (spit \"decision\" \"edited\"))"))
+                                      :coordinator {:task :repair :settlement :discard})
+                result @handle]
+            (is (= :failed (:run/status result)))
+            (is (str/includes? (str (:run/error result)) "Physical filesystem fallback"))
+            (is (= "undecided" (slurp file))))))
+      (finally
+        (discourse/close-room! room)
+        (fs/delete-tree dir)))))
+
 (defn- start-nested-repairs! [room observed]
   (let [scorer (evaluation/make-evaluator
                 {:id :repair/alternatives :version 1
@@ -321,12 +342,12 @@
                                          (= "undecided" (:after result)))]
                              {:checks {:both-alternatives? ok} :reward (if ok 1.0 0.0)}))})
         writer (definition
-                "(defn main [[request edit]]
+                 "(defn main [[request edit]]
                    (let [before (slurp \"/decision\")]
                      (spit \"/decision\" (name edit))
                      [request before (keyword (slurp \"/decision\"))]))")
         cell (definition
-              (str "(require '[dvergr.agent :as agent]
+               (str "(require '[dvergr.agent :as agent]
                              '[org.replikativ.spindel.core :refer [task await]]
                              '[org.replikativ.foerster.effects :refer [sample]] '[dist] '[infer])
                     (defn main [request]
@@ -334,8 +355,8 @@
                       (let [model (fn [] (task (sample (dist/categorical [[:rate 1.0] [:zero 1.0]]) :id :edit)))
                             post @(task (await (infer/run model {:method :enumerate :max-branches 2 :seed 7})))
                             team (agent/make-agent (agent/roster) '"
-                   (pr-str {:id :writer :tools #{} :sandbox #{} :program writer})
-                   ")
+                    (pr-str {:id :writer :tools #{} :sandbox #{} :program writer})
+                    ")
                             execute (fn [edit]
                                       (let [h (agent/hire! team :writer {:task [request edit] :settlement :discard})
                                             result @(agent/result-spin h)]
@@ -344,7 +365,7 @@
                          :after (slurp \"/decision\")}))"))
         candidate {:id :worker :tools #{} :sandbox #{:foerster/inference} :program cell}
         driver (definition
-                (str "(require '[dvergr.agent :as agent])
+                 (str "(require '[dvergr.agent :as agent])
                       (defn main [request]
                         (let [team (agent/make-agent (agent/roster) '" (pr-str candidate) ")
                               env (agent/environment {:id :repair/task :task request
