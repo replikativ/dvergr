@@ -289,10 +289,10 @@
 
 (defn workspace-changes
   "Uncommitted paths in `room`'s workspace (git porcelain status lines), or
-   nil when it has none or no workspace."
+   nil when it has none or no open workspace."
   [room]
   (try
-    (some-> (git/current-workspace (:ctx room)) changed-paths)
+    (some-> (git/held-workspace (:ctx room)) changed-paths)
     (catch Throwable _ nil)))
 
 (defn- stage-and-commit! [room workspace message]
@@ -447,7 +447,7 @@
      (commit-paths-in-workspace! room workspace expected message opts))))
 
 (defn- refuse-dirty-parent! [parent]
-  (when-let [dirty (workspace-changes parent)]
+  (when-let [dirty (some-> (git/held-workspace (:ctx parent)) changed-paths)]
     (throw (ex-info (str "The parent " (name (:id parent)) " has uncommitted changes ("
                          (str/join ", " (take 5 dirty)) (when (< 5 (count dirty)) ", …")
                          "); commit or discard them before merging a fork into it")
@@ -461,7 +461,7 @@
    too). Sorted by path; nil when clean or without a workspace."
   [room]
   (do
-    (when-let [{:keys [conn]} (git/current-workspace (:ctx room))]
+    (when-let [{:keys [conn]} (git/held-workspace (:ctx room))]
       (let [entries (repo/status-entries conn)]
         (when (seq entries)
           (let [work (repo/worktree conn)
@@ -510,10 +510,10 @@
                       {:type ::fork-changed :expected expect-state :actual now})))))
 
 (defn- merge-opts [parent fork expect-state]
-  {:workspace-lock (some-> (git/current-workspace (:ctx parent)) :conn git/workspace-lock)
+  {:workspace-lock (some-> (git/held-workspace (:ctx parent)) :conn git/workspace-lock)
    :precheck (fn []
                (refuse-dirty-parent! parent)
-               (if-let [{:keys [conn system] :as workspace} (git/current-workspace (:ctx fork))]
+               (if-let [{:keys [conn system] :as workspace} (git/held-workspace (:ctx fork))]
                  (locking (git/workspace-lock conn)
                    (when expect-state (assert-state! fork expect-state))
                    (git/assert-publication-basis! (d/fork-handle fork) (yp/system-id system) :worktree)

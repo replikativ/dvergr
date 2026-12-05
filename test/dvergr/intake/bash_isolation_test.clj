@@ -93,6 +93,18 @@
     (d/merge-room *room* fork)
     (is (= "merged" (:stdout (bash parent "cat merged.txt"))))))
 
+(deftest merging-an-unused-workspace-does-not-open-it
+  (let [parent (:ctx *room*)
+        conn (:conn (g/current-workspace parent))
+        branches (dh/branches conn)]
+    (doseq [pinned? [false true]]
+      (let [fork (d/fork-room *room* {:isolation :ctx :clone-participants? false})
+            state (when pinned? (:state (forks/review fork)))]
+        (is (nil? (g/held-workspace (:ctx fork))))
+        (is (= branches (dh/branches conn)))
+        (is (:ok? (forks/merge! fork :expect-state state)))
+        (is (= branches (dh/branches conn)))))))
+
 (deftest merge-accepts-a-parent-that-committed-the-inherited-edit
   (let [parent (chat-on (:ctx *room*))]
     (is (= 0 (:exit (bash parent "echo inherited > shared.txt"))))

@@ -308,16 +308,18 @@
   [w]
   (get (selection-state w) (peek selection-path)))
 
-(defn- selected-system! [w id]
+(defn- assert-selection-id! [id]
   (when-not (and (string? id) (<= 1 (count id) 4096) (not (str/blank? id)))
     (throw (ex-info "Workspace selection requires an exact logical system id"
-                    {:type ::invalid-workspace-selection})))
-  (let [system (systems/system w id)]
-    (when-not (and system (= id (str (p/system-id system)))
-                   (= :geschichte (p/system-type system)))
-      (throw (ex-info "Selected Geschichte workspace is missing or ambiguous"
-                      {:type ::selected-workspace-unavailable :system/id id})))
-    system))
+                    {:type ::invalid-workspace-selection}))))
+
+(defn- selected-system! [id system]
+  (when-not (and (satisfies? p/SystemIdentity system)
+                 (= id (str (p/system-id system)))
+                 (= :geschichte (p/system-type system)))
+    (throw (ex-info "Selected Geschichte workspace is missing or ambiguous"
+                    {:type ::selected-workspace-unavailable :system/id id})))
+  system)
 
 (defn select-workspace!
   "HOST API: select one registered Geschichte system of world `w` by its
@@ -327,8 +329,15 @@
    never fall back to another repo. Validation is a snapshot, not a lease
    against concurrent unregistration."
   [w id]
-  (selected-system! w id)
+  (assert-selection-id! id)
+  (selected-system! id (systems/system w id))
   (spindel/assoc-in-world! w selection-path id))
+
+(defn- legacy-workspace-id [w]
+  (let [repos (sort (keep (fn [[sid meta]] (when (= :repo (:type meta)) sid))
+                          (systems/metas w)))]
+    (or (first (filter #(str/starts-with? (str %) "room-repo-") repos))
+        (first repos))))
 
 (defn current-system
   "The selected Geschichte system of world `w`. An explicit host selection
@@ -339,12 +348,10 @@
   [w]
   (let [selection (selection-state w)]
     (if (contains? selection (peek selection-path))
-      (selected-system! w (get selection (peek selection-path)))
-      (let [repos (sort (keep (fn [[sid meta]] (when (= :repo (:type meta)) sid))
-                              (systems/metas w)))
-            sid (or (first (filter #(str/starts-with? (str %) "room-repo-") repos))
-                    (first repos))
-            system (when sid (systems/system w sid))]
+      (let [id (get selection (peek selection-path))]
+        (assert-selection-id! id)
+        (selected-system! id (systems/system w id)))
+      (let [system (some->> (legacy-workspace-id w) (systems/system w))]
         (when (and system (= :geschichte (p/system-type system)))
           system)))))
 
@@ -442,6 +449,21 @@
   "Virtual workspace descriptor of world `w`, or nil."
   [w]
   (some->> (current-system w) (workspace-descriptor w)))
+
+(defn held-workspace
+  "The current workspace if it already has a handle in this world.
+   An unopened workspace has no local edits to settle."
+  [w]
+  (let [selection (selection-state w)
+        selected? (contains? selection (peek selection-path))
+        sid (if selected? (get selection (peek selection-path)) (legacy-workspace-id w))]
+    (when selected?
+      (assert-selection-id! sid)
+      (when-not (systems/has? w sid) (selected-system! sid nil)))
+    (when-let [system (when sid (get (systems/held w) sid))]
+      (when selected? (selected-system! sid system))
+      (when (= :geschichte (p/system-type system))
+        (workspace-descriptor w system)))))
 
 (defn optional-workspace
   "Compatibility boundary for legacy callers that have no workspace. Resolve
