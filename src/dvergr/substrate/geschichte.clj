@@ -534,8 +534,16 @@
                           (changed-paths base-tree base-worktree))]
       (when (seq inherited)
         (let [parent (gy/connection (systems/view (systems/parent-world w) sid))
-              parent-tree (when (Thread/holdsLock (workspace-lock parent))
-                            (repo/tree parent (or (get (repo/refs parent) (repo/current-ref child)) :empty)))
+              locked? (Thread/holdsLock (workspace-lock parent))
+              ;; Merge-down publishes the child's ref and can also move the
+              ;; parent's checked-out ref when it resets or merges.
+              parent-trees (if locked?
+                             (let [db @parent
+                                   refs (query/refs db)]
+                               (mapv #(repo/tree parent %)
+                                     (distinct [(or (get refs (repo/current-ref child)) :empty)
+                                                (or (get refs (query/current-ref db)) :empty)])))
+                             [nil])
               sources (if (= :head tip)
                         (repo/log child {:limit Long/MAX_VALUE
                                          :exclude (into #{} (map :geschichte.commit/id) (query/commits basis))})
@@ -543,24 +551,26 @@
               trees (map #(repo/tree child %) sources)
               conflicts (filterv
                          (fn [path]
-                           (let [ours (get parent-tree path)
-                                 original (get base-tree path)
+                           (let [original (get base-tree path)
                                  inherited-work (get base-worktree path)]
-                             (and (not (and parent-tree
-                                            (not= original inherited-work)
-                                            (= ours inherited-work)))
-                                  (some (fn [tree]
-                                          (let [theirs (get tree path)]
-                                            (and (not= original theirs)
-                                                 (or (nil? parent-tree)
-                                                     (not= ours theirs)))))
-                                        trees))))
+                             (some (fn [parent-tree]
+                                     (let [ours (get parent-tree path)]
+                                       (and (not (and parent-tree
+                                                      (not= original inherited-work)
+                                                      (= ours inherited-work)))
+                                            (some (fn [tree]
+                                                    (let [theirs (get tree path)]
+                                                      (and (not= original theirs)
+                                                           (or (nil? parent-tree)
+                                                               (not= ours theirs)))))
+                                                  trees))))
+                                   parent-trees)))
                          (sort inherited))]
           (when (seq conflicts)
-            (throw (ex-info (if parent-tree
+            (throw (ex-info (if locked?
                               "Parent has diverged from the inherited workspace edits"
                               "Publishing paths with inherited edits requires the parent workspace lock")
-                            {:type (if parent-tree ::inherited-edits-diverged ::inherited-edits-need-lock)
+                            {:type (if locked? ::inherited-edits-diverged ::inherited-edits-need-lock)
                              :system/id sid :paths conflicts}))))))))
 
 (defn assert-publication-basis!

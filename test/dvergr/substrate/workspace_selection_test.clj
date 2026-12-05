@@ -385,6 +385,42 @@
             (ygg/discard! child {})
             (ygg/discard! parent {})))))))
 
+(deftest publication-also-checks-the-parents-checked-out-ref
+  (with-workspaces ["room-repo-owned"]
+    (fn [w conns]
+      (let [sid "room-repo-owned"
+            parent (get conns sid)
+            main (repo/current-ref parent)
+            topic "refs/heads/topic"
+            path "identity.txt"
+            inherited (.getBytes "inherited dirty file" "UTF-8")]
+        (repo/create-ref! parent topic (repo/head-commit parent))
+        (repo/write! parent path inherited)
+        (let [fork (systems/fork! w {})
+              child (gy/connection (systems/system (:world fork) sid))]
+          (try
+            (doseq [conn [parent child]]
+              (repo/checkout! conn topic {:force? true})
+              (repo/write! conn path inherited)
+              (repo/stage-all! conn)
+              (repo/commit! conn {:message "Commit inherited edit"}))
+            (repo/checkout! parent main)
+            (let [before (repo/refs parent)
+                  error (try
+                          (locking (g/workspace-lock parent)
+                            (ygg/merge! fork {:force? true
+                                              :precheck (fn [_] (g/assert-publication-basis! fork :head))}))
+                          nil
+                          (catch clojure.lang.ExceptionInfo error error))
+                  basis-error (some-> error ex-cause ex-data)]
+              (is (= ::ygg/refused (:type (ex-data error))))
+              (is (= ::g/inherited-edits-diverged (:type basis-error)))
+              (is (= [path] (:paths basis-error)))
+              (is (= before (repo/refs parent))))
+            (finally
+              (when (= :open (:status (ygg/describe fork)))
+                (ygg/discard! fork {})))))))))
+
 (deftest review-diff-compares-the-same-logical-system-despite-a-different-parent-choice
   (with-workspaces ["room-repo-attached" "room-repo-owned"]
     (fn [w conns]
