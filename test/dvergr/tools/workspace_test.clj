@@ -50,7 +50,7 @@
                                           :system-name "native-tool-workspace")]
         (systems/register! world system :git)
         (let [context (tools/make-context {:execution-ctx world :principal principal/local-principal})]
-          (is (= (str root) (str (:cwd context))))
+          (is (= (str (fs/canonicalize root)) (str (:cwd context))))
           (is (= :success (:type (tools/execute "write_file" {:path "sample.txt" :content "native"} context))))
           (is (= "native" (slurp (fs/file root "sample.txt"))))))
       (finally
