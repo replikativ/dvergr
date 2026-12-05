@@ -730,11 +730,16 @@
                         (remove #(attempts/attempt room-value (:run/id %)))
                         (mapv (fn [r] (cond-> {:run (id->str (:run/id r)) :error (:run/error r)}
                                         (:run/reason r) (assoc :reason (name (:run/reason r)))))))
-            sc (some #(first (experiment/scorecards room-value {:experiment-content-id % :limit 1}))
-                     exps)]
+            outcome (some-> (job-plan id) :outcome deref)
+            sc (if outcome
+                 (when-let [sc-id (:scorecard outcome)]
+                   (experiment/scorecard room-value sc-id))
+                 (some #(first (experiment/scorecards room-value {:experiment-content-id % :limit 1}))
+                       exps))]
         (cond-> {:room (id->str (:id room-value))}
                     ;; its ExperimentDef (one per job) and Scorecard: what
                     ;; experiment_report and scorecard_detail take
+          outcome (assoc :failed-cells (:failed-cells outcome))
           (= 1 (count exps)) (assoc :experiment (str (first exps)))
           sc (assoc :summary (:scorecard/summary sc)
                     :scorecard (str (:scorecard/content-id sc)))
@@ -1659,6 +1664,12 @@
                                                     :repetitions (or repetitions 1)
                                                     ;; the host's versions: a resume never mixes two
                                                     :metadata (merge (:metadata plan) (runner/runtime-identity models))))
+                  ;; Retries can leave several receipts for one cell. Keep this
+                  ;; invocation's count alongside its bounded job plan.
+                  outcome (volatile! nil)
+                  record-outcome! (fn [{:keys [scorecard]}]
+                                    (vreset! outcome {:scorecard (:scorecard/content-id scorecard)
+                                                      :failed-cells (get-in scorecard [:incomplete :cells] 0)}))
                   ;; no new cell once the run has taken its share of a
                   ;; subscription window (the user's own quota)
                   plan (cond-> (assoc plan :admit (runner/admit-for models))
@@ -1669,6 +1680,7 @@
                      (jobs/start! control (job-opts {:kind :experiment :ctx (:ctx r)})
                                   #(runner/run-in control (assoc plan :experiment exp :parent-run %
                                                                  :world-parent r))
+                                  :finish record-outcome!
                                          ;; an allowance stopped it: running again resumes
                                   :reason-of refused-reason
                                          ;; The fixture room's work is done once the job is
@@ -1685,9 +1697,11 @@
                                                                   :room (:id r) :error error}))))))
                      (jobs/start! r (job-opts {:kind :experiment})
                                   #(runner/run-in r (assoc plan :experiment exp :parent-run %))
+                                  :finish record-outcome!
                                   :reason-of refused-reason))
                     (#(remember-job-plan! (:id %)
                                           {:experiment (:experiment/content-id exp)
+                                           :outcome outcome
                                            :cells (* (count (:experiment/candidates exp))
                                                      (count (get-in exp [:experiment/dataset :dataset/environments]))
                                                      (:experiment/repetitions exp))})))

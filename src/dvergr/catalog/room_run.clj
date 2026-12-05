@@ -123,22 +123,6 @@
       (when (and on-progress p (not= p seen)) (on-progress p))
       (if (or (= "running" (:status st)) (false? (:settled st))) (recur (or p seen)) st))))
 
-(defn- cell-count
-  "How many cells the experiment of `b` on `models` has."
-  [b {:keys [models repetitions cases]}]
-  (* (count models) (or repetitions 1)
-     (let [n (count (:cases b))]
-       (cond (zero? n) 1
-             (number? cases) (min n cases)
-             ;; case ids, as `room-wf/experiment-plan` selects them
-             (seq cases) (count (filter (set cases) (keys (:cases b))))
-             :else n))))
-
-(defn- verdicts [daemon room experiment-id]
-  (->> (:experiments (ops/invoke daemon principal/local-principal :experiment/progress {:room room}))
-       (filter #(= experiment-id (str (:experiment/content-id %))))
-       (mapcat :candidates) (map :verdicts) (reduce + 0)))
-
 (defn- verify!
   "Throw unless `found` (the content id of the bundle an op read from the
    room) is `b`'s."
@@ -158,7 +142,8 @@
    refused. With `:check?`, only `catalog_calibrate`. `:on-progress`, a fn,
    gets the job's progress whenever it changes.
    Returns `{:home :room :job :experiment :scorecard (the Scorecard) :failed-cells
-   :report (Markdown)}`, or `{:home :room :calibration}`."
+   :report (Markdown)}`. The failed-cell count is nil if the job ended without
+   a cell result or its in-process summary expired. With `:check?`, returns `{:home :room :calibration}`."
   [{:keys [name files] :as b} {:keys [home models repetitions budget-dollars timeout-ms cases check? fault-retries
                                       parallelism params prompt on-progress]
                                :or {fault-retries 1} :as opts}]
@@ -193,8 +178,11 @@
                      parallelism (assoc :parallelism parallelism)
                      params (assoc :params params)
                      prompt (assoc :prompt prompt))
-              report-of #(ops/invoke daemon principal/local-principal :experiment/report
-                                     {:room name :title (get-in b [:definition :title]) :experiment %})
+              report-of (fn [exp-id job]
+                          (ops/invoke daemon principal/local-principal :experiment/report
+                                      (cond-> {:room name :title (get-in b [:definition :title]) :experiment exp-id}
+                                        (get-in job [:result :scorecard])
+                                        (assoc :scorecard (get-in job [:result :scorecard])))))
               [done exp-id report]
               (loop [n 0]
                 (let [{exp-id :experiment :as job} (ops/invoke daemon principal/local-principal :catalog/benchmark args)
@@ -203,23 +191,29 @@
                                (ops/invoke daemon principal/local-principal :job/cancel {:job (:id job)})
                                (throw t)))
                       st (wait-for daemon job on-progress)
-                      report (report-of exp-id)]
+                      report (report-of exp-id st)]
                   ;; cells that faulted (a lost connection, a provider
                   ;; failure) run once more: the resume keeps the rest
                   ;; not when admission refused cells (an allowance): each
                   ;; call would grant a fresh share
                   (if (and (= "completed" (:status st)) (not= "refused" (:reason st))
-                           (not (:complete report)) (< n fault-retries))
+                           (or (pos? (or (get-in st [:result :failed-cells]) 0))
+                               (not (:complete report))) (< n fault-retries))
                     (recur (inc n))
                     [st exp-id report])))
               ;; the job joined: its evaluations and their Runs have ended
               r (ops/resolve-room daemon name)
-              scorecard (when-let [id (:scorecard report)]
+              failed-cells (get-in done [:result :failed-cells])
+              scorecard (when-let [id (when (zero? (or failed-cells -1))
+                                        (get-in done [:result :scorecard]))]
                           (experiment/scorecard r (parse-uuid id)))]
           {:home (str home) :room name :job done :experiment exp-id
            :scorecard scorecard
-           :failed-cells (if scorecard 0 (- (cell-count b opts) (verdicts daemon name exp-id)))
-           :report (:markdown report)})))))
+           :failed-cells (if scorecard 0 failed-cells)
+           :report (if (and (nil? scorecard) (:complete report))
+                     (str "No Scorecard was confirmed for this job. The stored experiment report follows.\n\n"
+                          (:markdown report))
+                     (:markdown report))})))))
 
 (defn default-home
   "Where `room-run` keeps the bundle `name`'s experiment without `--home`:
@@ -282,4 +276,4 @@
               (println (str "\n" report)))
             (shutdown-agents)
             ;; unfinished cells are a failed run: run again to resume them
-            (System/exit (if (or (pos? (or failed-cells 0)) (not= "completed" (:status job))) 1 0))))))))
+            (System/exit (if scorecard 0 1))))))))
