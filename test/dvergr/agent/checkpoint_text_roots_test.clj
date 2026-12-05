@@ -6,6 +6,8 @@
    move. Storage-boundary fixtures only: no Run executes."
   (:require [clojure.test :refer [deftest is testing]]
             [datahike.api :as d]
+            [datahike.gc-guard :as gc-guard]
+            [datahike.store :as ds]
             [dvergr.agent.checkpoint :as checkpoint]
             [dvergr.agent.conversation-capture :as capture]
             [dvergr.artifact :as artifact]
@@ -277,3 +279,57 @@
             (is (= (capture/text-refs v2) (roots fixture sid)))
             (is (= next-messages (:messages (loaded fixture sid))))
             (is (contains? (sweep! fixture) (:ref v1)) "the superseded v1 envelope is collected")))))))
+
+(defn- until [pred]
+  (loop [n 0]
+    (cond (pred) true
+          (< n 1000) (do (Thread/sleep 10) (recur (inc n)))
+          :else false)))
+
+(deftest an-interrupted-publication-stays-guarded-until-the-writer-decides
+  (with-store
+    (fn [{:keys [conn room store] :as fixture}]
+      (let [run (running! fixture)
+            id (:run/id run)
+            t1 (text "held" 6000)
+            store-id (ds/canonical-store-id (:store @conn) (get-in @conn [:config :store]))
+            transact d/transact
+            gate (promise)
+            held (promise)
+            captured (promise)
+            outcome (promise)
+            ;; The caller captures on its own thread, as a gap's host work
+            ;; does: the envelope's identity is its `pr-str` bytes, which
+            ;; depend on that thread's printer bindings, and the store
+            ;; prepares it again on the same thread.
+            caller (Thread. #(deliver outcome
+                                      (try (let [prepared (capture/prepare [(message t1)])
+                                                 record (checkpoint/make-record
+                                                         {:run id :control-room (:run/room run) :step 0
+                                                          :agent {:agent/id :worker} :task "fixture"
+                                                          :conversation (capture/manifest prepared) :bases {}})]
+                                             (deliver captured prepared)
+                                             (store/-record-run-checkpoint! store (:id room) id nil record prepared))
+                                           (catch Throwable t t))))]
+        (try
+          (with-redefs [d/transact (fn [c tx]
+                                     (when (identical? native-store/record-run-checkpoint-tx
+                                                       (second (first tx)))
+                                       (deliver held true)
+                                       (deref gate 60000 nil))
+                                     (transact c tx))]
+            (.start caller)
+            (is (true? (deref held 30000 false)) "the record transaction is held at the writer")
+            (.interrupt caller)
+            (let [error (deref outcome 30000 nil)]
+              (is (= ::native-store/checkpoint-unacknowledged (:type (ex-data error)))
+                  (str "the interrupted caller stops waiting: " (ex-message error))))
+            (is (gc-guard/in-flight? store-id) "the publication is still guarded")
+            (let [a1 (by-text (deref captured 0 nil) t1)]
+              (is (not (contains? (sweep! fixture) (:ref a1))) "a sweep meanwhile spares its writes")
+              (is (present? fixture a1))
+              (deliver gate true)
+              (is (until #(= #{(:ref a1)} (roots fixture id))) "the writer committed"))
+            (is (until #(not (gc-guard/in-flight? store-id))) "and the guard closed after")
+            (is (= [t1] (mapv :message/content (:messages (loaded fixture id))))))
+          (finally (deliver gate true)))))))

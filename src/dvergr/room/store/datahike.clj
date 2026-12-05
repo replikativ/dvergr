@@ -1098,23 +1098,35 @@
         cause
         (recur (ex-cause cause) (conj seen cause))))))
 
+(defn- interrupted-cause?
+  "Whether `error` or a cause of it is an `InterruptedException`."
+  [error]
+  (loop [cause error seen #{}]
+    (and cause (not (contains? seen cause))
+         (or (instance? InterruptedException cause)
+             (recur (ex-cause cause) (conj seen cause))))))
+
 (defn- transact-checkpoint!
   "Submit `tx` and return its report; a refusal by the writer rethrows that
    refusal, any other failure is an unknown outcome (`unknown-type`). The
-   interrupt of an interrupted caller is kept."
-  [conn tx run-id unknown-type]
-  (try
-    (dh/transact conn tx)
-    (catch Throwable error
-      (loop [cause error seen #{}]
-        (when (and cause (not (contains? seen cause)))
-          (when (instance? InterruptedException cause)
-            (.interrupt (Thread/currentThread)))
-          (recur (ex-cause cause) (conj seen cause))))
-      (if-let [refusal (refusal-of error)]
-        (throw refusal)
-        (throw (ex-info "A Run checkpoint write was not acknowledged"
-                        {:type unknown-type :run/id run-id} error))))))
+   interrupt of an interrupted caller is kept. With `close!`, the transaction
+   is submitted off the caller's thread and `close!` runs once the writer has
+   decided, even when the caller stopped waiting (it was interrupted): a
+   publication guard closed by it outlives its caller."
+  ([conn tx run-id unknown-type] (transact-checkpoint! conn tx run-id unknown-type nil))
+  ([conn tx run-id unknown-type close!]
+   (try
+     (if close!
+       (deref (try (future (try (dh/transact conn tx) (finally (close!))))
+                   (catch Throwable t (close!) (throw t))))
+       (dh/transact conn tx))
+     (catch Throwable error
+       (when (interrupted-cause? error)
+         (.interrupt (Thread/currentThread)))
+       (if-let [refusal (refusal-of error)]
+         (throw refusal)
+         (throw (ex-info "A Run checkpoint write was not acknowledged"
+                         {:type unknown-type :run/id run-id} error)))))))
 
 (defn- run-chain-reaches?
   "Whether the walk over `:run/resumes` from `holder` (an entity of `db`)
@@ -1590,37 +1602,45 @@
       (locking (run-write-lock run-id)
         (let [publish!
               (fn [skipped]
-                (artifact/publish-prepared!
-                 artifacts
-                 (into [(select-keys validated [:ref :bytes :size :codec])]
-                       (map (fn [{:keys [ref text]}]
-                              (if (contains? skipped ref)
-                                {:ref ref :skip? true}
-                                ;; publish-prepared! verifies the ref against these bytes
-                                {:ref ref :codec :utf8-v1
-                                 :bytes (.getBytes ^String text java.nio.charset.StandardCharsets/UTF_8)})))
-                       (:texts validated))
-                 (fn [_]
-                   (let [report (transact-checkpoint!
-                                 conn [[:db.fn/call record-run-checkpoint-tx
-                                        (:chat/id ent) room-id run-id expected-id encoded (:ref manifest)
-                                        text-refs skipped]]
-                                 run-id ::checkpoint-unacknowledged)
-                         before (:db-before report)
-                         after (:db-after report)
-                         prior (when before (checkpoint-entity before (:chat/id ent) run-id))
-                         stored (when after (checkpoint-entity after (:chat/id ent) run-id))]
-                     ;; Only ORIGINAL immutable report facts acknowledge publication.
-                     ;; Missing/lost reports never use @conn to fabricate this ACK.
-                     (when-not (and before after prior stored
-                                    (= expected-id (:checkpoint/id (held-record prior)))
-                                    (= :running (:run/status prior))
-                                    (= encoded (:run/checkpoint stored))
-                                    (= (:ref manifest) (:run/conversation-ref stored))
-                                    (= text-refs (text-refs-of after (:db/id stored))))
-                       (throw (ex-info "Run checkpoint publication was not acknowledged"
-                                       {:type ::checkpoint-unacknowledged :run/id run-id})))
-                     (select-keys stored [:run/checkpoint :run/conversation-ref])))))
+                ;; The publication's guard is closed by its transaction, not by
+                ;; this caller: an interrupted (cancelled) caller stops waiting,
+                ;; and the writes stay guarded until the writer has decided.
+                (let [close! (artifact/open-guard! artifacts)
+                      submitted? (volatile! false)]
+                  (try
+                    (artifact/publish-prepared!
+                     artifacts
+                     (into [(select-keys validated [:ref :bytes :size :codec])]
+                           (map (fn [{:keys [ref text]}]
+                                  (if (contains? skipped ref)
+                                    {:ref ref :skip? true}
+                                    ;; publish-prepared! verifies the ref against these bytes
+                                    {:ref ref :codec :utf8-v1
+                                     :bytes (.getBytes ^String text java.nio.charset.StandardCharsets/UTF_8)})))
+                           (:texts validated))
+                     (fn [_]
+                       (let [report (transact-checkpoint!
+                                     conn [[:db.fn/call record-run-checkpoint-tx
+                                            (:chat/id ent) room-id run-id expected-id encoded (:ref manifest)
+                                            text-refs skipped]]
+                                     run-id ::checkpoint-unacknowledged
+                                     (do (vreset! submitted? true) close!))
+                             before (:db-before report)
+                             after (:db-after report)
+                             prior (when before (checkpoint-entity before (:chat/id ent) run-id))
+                             stored (when after (checkpoint-entity after (:chat/id ent) run-id))]
+                         ;; Only ORIGINAL immutable report facts acknowledge publication.
+                         ;; Missing/lost reports never use @conn to fabricate this ACK.
+                         (when-not (and before after prior stored
+                                        (= expected-id (:checkpoint/id (held-record prior)))
+                                        (= :running (:run/status prior))
+                                        (= encoded (:run/checkpoint stored))
+                                        (= (:ref manifest) (:run/conversation-ref stored))
+                                        (= text-refs (text-refs-of after (:db/id stored))))
+                           (throw (ex-info "Run checkpoint publication was not acknowledged"
+                                           {:type ::checkpoint-unacknowledged :run/id run-id})))
+                         (select-keys stored [:run/checkpoint :run/conversation-ref]))))
+                    (finally (when-not @submitted? (close!))))))
               ;; Texts the row roots now need no rewrite, but this lookup is
               ;; only a guess: the transaction refuses a skip of a text the row
               ;; does not root then, and the write is published again in full.

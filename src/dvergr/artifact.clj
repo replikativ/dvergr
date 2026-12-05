@@ -157,6 +157,19 @@
               #{} entries)
       (publish (mapv :ref entries)))))
 
+(defn open-guard!
+  "Open an unreferenced-write sequence on managed `store` for a publication
+   whose referencing transaction may outlive its caller; returns its close
+   fn (idempotent). Open it before the first write it protects."
+  [store]
+  (when-not (instance? DatahikeArtifactStore store)
+    (throw (ex-info "Store has no guarded prepared publication" {:type ::unsupported-store})))
+  (let [db @(:conn store)
+        id (ds/canonical-store-id (:store db) (get-in db [:config :store]))
+        token (guard/writing! id)
+        closed (atom false)]
+    (fn [] (when (compare-and-set! closed false true) (guard/done! id token)))))
+
 (defn get-bounded-bytes
   "Read one managed UUID artifact's bytes, reading at most `max-bytes` + 1.
    Returns `{:ref :bytes :size}`, or nil when absent. Verifies the content id
