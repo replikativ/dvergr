@@ -518,6 +518,9 @@
                    (when expect-state (assert-state! fork expect-state))
                    (git/assert-publication-basis! (d/fork-handle fork) (yp/system-id system) :worktree)
                    (when (seq (changed-paths workspace))
+                     ;; Existing fork commits may publish inherited edits even when
+                     ;; the tip worktree has restored them.
+                     (git/assert-publication-basis! (d/fork-handle fork) :head)
                      (stage-and-commit! fork workspace (str "Work of fork " (name (:id fork))))))
                  (when expect-state (assert-state! fork expect-state))))})
 

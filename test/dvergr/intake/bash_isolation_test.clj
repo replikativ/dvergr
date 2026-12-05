@@ -158,6 +158,25 @@
         (is (= ::g/inherited-edits-need-lock (:type (ex-data error))))
         (is (= ["shared.txt"] (:paths (ex-data error))))))))
 
+(deftest refused-history-merge-leaves-unrelated-child-work-uncommitted
+  (let [parent (chat-on (:ctx *room*))]
+    (is (= 0 (:exit (bash parent "echo inherited > shared.txt"))))
+    (let [fork (d/fork-room *room* {:isolation :ctx :clone-participants? false})
+          child (chat-on (:ctx fork))]
+      (is (= 0 (:exit (bash parent "rm shared.txt"))))
+      (is (= 0 (:exit (bash child "git add shared.txt && git commit -m intermediate"))))
+      (is (= 0 (:exit (bash child "git rm shared.txt && git commit -m revert"))))
+      (is (= 0 (:exit (bash child "echo pending > new.txt"))))
+      (let [state (forks/state-token fork)
+            dirty (forks/uncommitted fork)]
+        (is (= ["new.txt"] (mapv :path dirty)))
+        (doseq [expected [state nil]]
+          (let [result (forks/merge! fork :expect-state expected)]
+            (is (false? (:ok? result)))
+            (is (re-find #"diverged from the inherited workspace edits" (str (:error result)))))
+          (is (= dirty (forks/uncommitted fork)))
+          (is (= state (forks/state-token fork))))))))
+
 (deftest force-merge-cannot-publish-inherited-edits-that-the-parent-replaced
   (let [parent (chat-on (:ctx *room*))]
     (is (= 0 (:exit (bash parent "echo inherited > shared.txt"))))
