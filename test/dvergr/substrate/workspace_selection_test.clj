@@ -7,15 +7,17 @@
             [dvergr.agent.environment :as environment]
             [dvergr.agent.episode :as episode]
             [dvergr.agent.evaluation :as evaluation]
+            [dvergr.agent.prompt :as prompt]
             [dvergr.agent.roster :as roster]
             [dvergr.discourse :as discourse]
             [dvergr.intake.bash :as bash]
+            [dvergr.principal :as principal]
             [dvergr.room.registry :as registry]
             [dvergr.room.store.memory :as memory]
             [dvergr.sandbox :as sandbox]
+            [dvergr.sandbox.deps :as deps]
             [dvergr.sandbox.workspace :as sandbox-workspace]
             [dvergr.substrate.geschichte :as g]
-            [dvergr.substrate.git :as git]
             [dvergr.tools :as tools]
             [geschichte.query :as query]
             [geschichte.repo :as repo]
@@ -23,6 +25,7 @@
             [muschel.fs :as fs]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.substrate.systems :as systems]
+            [dvergr.system.rooms :as system-rooms]
             [dvergr.test-support :as test-support]
             [org.replikativ.spindel.core :as spindel]
             [org.replikativ.spindel.yggdrasil :as ygg]
@@ -134,27 +137,63 @@
                                      #(sandbox/setup-agent-namespaces! sci w)]]
             (is (thrown? clojure.lang.ExceptionInfo (resolve-workspace)))))))))
 
-(deftest optional-resolution-preserves-only-the-unselected-legacy-fallback
+(deftest optional-resolution-tolerates-unselected-lookup-failure
   (with-workspaces ["room-repo-owned"]
     (fn [w _]
       (let [failure (ex-info "lookup failed" {})]
-        (with-redefs [g/current-workspace (fn [_] (throw failure))
-                      git/safe-workspace-root (constantly "/isolated-legacy-test")]
+        (with-redefs [g/current-workspace (fn [_] (throw failure))]
           (is (nil? (g/optional-workspace w)))
           (binding [spindel/*world* w]
-            (is (= "/isolated-legacy-test" (bash/default-workspace)))
-            (is (= "/isolated-legacy-test" (str (sandbox-workspace/workspace-root)))))
+            (is (nil? (bash/default-workspace)))
+            (is (nil? (sandbox-workspace/workspace-root))))
           (is (nil? (#'tools/resolve-default-workspace w))))
         (with-redefs [g/current-workspace (fn [w] (g/select-workspace! w "room-repo-owned") (throw failure))]
           (is (identical? failure (try (g/optional-workspace w) nil (catch Throwable e e)))))))))
 
-(deftest worldless-legacy-consumers-retain-their-existing-native-fallback
+(deftest worldless-consumers-have-no-implicit-workspace
   (binding [spindel/*world* nil]
-    (with-redefs [git/safe-workspace-root (constantly "/isolated-unbound-test")]
-      (is (nil? (g/optional-workspace nil)))
-      (is (= "/isolated-unbound-test" (bash/default-workspace)))
-      (is (= "/isolated-unbound-test" (str (sandbox-workspace/workspace-root))))
-      (is (nil? (#'tools/resolve-default-workspace nil))))))
+    (is (nil? (g/optional-workspace nil)))
+    (is (nil? (bash/default-workspace)))
+    (is (nil? (sandbox-workspace/workspace-root)))
+    (is (nil? (sandbox-workspace/load-fn {:namespace 'workspace-only})))
+    (is (= :no-changes (:status (deps/sync-deps! nil))))
+    (is (not (.contains (prompt/assemble-system-prompt "Work." {:tools #{:clojure_eval}})
+                        "## Your workspace guide (AGENTS.md)")))
+    (is (nil? (#'tools/resolve-default-workspace nil)))))
+
+(deftest selected-workspace-precedes-attachments-and-must-remain-available
+  (with-workspaces ["room-repo-attached" "room-repo-owned"]
+    (fn [w conns]
+      (doseq [[id conn] conns]
+        (repo/write! conn "workspace_only.clj" (.getBytes id "UTF-8")))
+      (repo/write! (get conns "room-repo-owned") "AGENTS.md" (.getBytes "selected room guide" "UTF-8"))
+      (repo/write! (get conns "room-repo-attached") "attached_only.clj"
+                   (.getBytes "(ns attached-only) (def value :attached)" "UTF-8"))
+      (g/select-workspace! w "room-repo-owned")
+      (binding [spindel/*world* w]
+        (let [mounts (with-redefs [system-rooms/room-repos (constantly [{:path "attached"}])]
+                       (system-rooms/room-load-roots w :room))]
+          (binding [sandbox-workspace/*workspace-roots* mounts]
+            (is (= "room-repo-owned"
+                   (:source (sandbox-workspace/load-fn {:namespace 'workspace-only}))))
+            (let [ctx (tools/make-context {:sci-ctx (sandbox/create-base-ctx)
+                                           :principal principal/local-principal
+                                           :execution-ctx w})
+                  result (tools/execute "clojure_eval"
+                                        {:code "(require 'attached-only) attached-only/value"}
+                                        ctx)]
+              (is (= :success (:type result)) (pr-str result))
+              (is (= :attached (get-in result [:metadata :value]))))
+            (test-support/with-room-world [_]
+              (is (nil? (sandbox-workspace/load-fn {:namespace 'attached-only}))))
+            (is (.contains (prompt/assemble-system-prompt "Work." {:tools #{:clojure_eval}})
+                           "selected room guide"))
+            (systems/unregister! w "room-repo-owned")
+            (is (thrown? clojure.lang.ExceptionInfo (deps/sync-deps! nil)))
+            (is (thrown? clojure.lang.ExceptionInfo
+                         (prompt/assemble-system-prompt "Work." {:tools #{:clojure_eval}})))
+            (is (thrown? clojure.lang.ExceptionInfo
+                         (sandbox-workspace/load-fn {:namespace 'attached-only})))))))))
 
 (deftest selection-inherits-through-nested-forks-without-entangling-parents
   ;; layer forks (Spindel yggdrasil): the selection is world state and forks by
