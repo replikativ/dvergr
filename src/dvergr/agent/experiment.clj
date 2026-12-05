@@ -390,10 +390,11 @@
 (defn- current-inputs-ids
   "Inputs for each candidate/environment before dispatch. Checkpointed setups
    read the selected repository in a temporary owned native world; no preparer,
-   Run, wallet or inference dispatch executes. Other cells keep the original
-   current-context path. Cache per candidate, protocol and checkpoint policy."
+   Run, wallet or inference dispatch executes. Other cells read the Room that
+   supplies their execution world. Cache per candidate, protocol and checkpoint policy."
   [room team experiment protocols world-setups host-options]
-  (let [by (memoize
+  (let [world-parent (or (:world-parent host-options) room)
+        by (memoize
             (fn [candidate protocol checkpoints]
               (let [read-inputs #(program/inputs-id
                                   (program/run-inputs (exact-agent! team candidate) protocol host-options))]
@@ -402,10 +403,9 @@
                     (when (some? workspace/*workspace-dir*)
                       (invalid! "Checkpoint prediction cannot use a host workspace override"
                                 ::checkpoint-workspace-override {}))
-                    (evaluation/with-checkpoint-world!
-                      room (or (:world-parent host-options) room)
-                      checkpoints read-inputs))
-                  (read-inputs)))))]
+                    (evaluation/with-checkpoint-world! room world-parent checkpoints read-inputs))
+                  (binding [spindel/*world* (:ctx world-parent)]
+                    (read-inputs))))))]
     (into {}
           (for [candidate (:experiment/candidates experiment)
                 definition (get-in experiment [:experiment/dataset :dataset/environments])
