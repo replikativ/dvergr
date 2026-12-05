@@ -236,6 +236,14 @@ owned by the parent's root scope, plus a fork of the yggdrasil-on-v2 layer
 branches the first time the fork resolves it (`system`); `view` reads without branching. Side effects
 are isolated until settlement.
 
+For a Dvergr-managed Geschichte workspace, the ordinary fork captures HEAD,
+the index and the worktree, including untracked files. Opening the workspace
+for inspection before the fork preserves the bytes a child will observe.
+An explicit repository commit selects the committed tree. A checkpoint origin
+selects the recorded physical workspace. This guarantee is per store. Shell
+session state, process-local owners and wallet authority follow their own
+contracts. See [trajectory semantics](trajectory-semantics.md).
+
 **F2 `:none` forks run no Runs or tools** [Q7]: they share the parent's world state and
 cannot narrow effects; anything with side effects needs a `:ctx` fork.
 

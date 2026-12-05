@@ -6,6 +6,8 @@ model spend is debited from Run wallets and a sandbox can run an experiment
 against the verifiers its host offers; the rest of steps 2-4 is not built.
 Every claim about existing code names its namespace.
 
+For an agent stepping through a coding task, [sampling a trajectory](trajectory-semantics.md) relates a Run, a search population, a verifier, and a benchmark.
+
 ## Why
 
 Dvergr is a recursively self-programmable harness: an agent can hire agents
