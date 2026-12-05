@@ -26,7 +26,8 @@
             [org.replikativ.spindel.yggdrasil :as ygg]
             [datahike.api :as datahike-api]
             [dvergr.rooms.messages :as messages]
-            [dvergr.tools.llm-call :as llm-call]))
+            [dvergr.tools.llm-call :as llm-call]
+            [yggdrasil.protocols :as yp]))
 
 (declare fork-diff)
 
@@ -281,16 +282,25 @@
     (every? delta-trivial? (vals diff-map))  :trivial
     :else                                    :reviewable))
 
+(defn- changed-paths [workspace]
+  (let [{:keys [stdout exit]} (git/execute-git workspace ["status" "--porcelain"])]
+    (when (zero? exit)
+      (not-empty (vec (remove str/blank? (str/split-lines (str stdout))))))))
+
 (defn workspace-changes
   "Uncommitted paths in `room`'s workspace (git porcelain status lines), or
-   nil when it has none or no workspace."
+   nil when it has none or no open workspace."
   [room]
   (try
-    (when-let [workspace (git/current-workspace (:ctx room))]
-      (let [{:keys [stdout exit]} (git/execute-git workspace ["status" "--porcelain"])]
-        (when (zero? exit)
-          (not-empty (vec (remove str/blank? (str/split-lines (str stdout))))))))
+    (some-> (git/held-workspace (:ctx room)) changed-paths)
     (catch Throwable _ nil)))
+
+(defn- stage-and-commit! [room workspace message]
+  (doseq [argv [["add" "."] ["commit" "-m" message]]]
+    (let [{:keys [exit stderr]} (git/execute-git workspace argv)]
+      (when-not (zero? exit)
+        (throw (ex-info (str "git " (first argv) " failed in " (:id room) ": " stderr)
+                        {:type ::workspace-commit-failed :room (:id room) :argv argv}))))))
 
 (defn commit-workspace!
   "Commit every change in `room`'s workspace with `message`. A merge adopts
@@ -299,13 +309,8 @@
   [room message]
   (when-let [changes (workspace-changes room)]
     (let [workspace (git/current-workspace (:ctx room))]
-      ;; add and commit as one step: no other git operation stages between
       (locking (git/workspace-lock (:conn workspace))
-        (doseq [argv [["add" "."] ["commit" "-m" message]]]
-          (let [{:keys [exit stderr]} (git/execute-git workspace argv)]
-            (when-not (zero? exit)
-              (throw (ex-info (str "git " (first argv) " failed in " (:id room) ": " stderr)
-                              {:type ::workspace-commit-failed :room (:id room) :argv argv})))))))
+        (stage-and-commit! room workspace message)))
     changes))
 
 (defn- configured-author
@@ -442,32 +447,11 @@
      (commit-paths-in-workspace! room workspace expected message opts))))
 
 (defn- refuse-dirty-parent! [parent]
-  (when-let [dirty (workspace-changes parent)]
+  (when-let [dirty (some-> (git/held-workspace (:ctx parent)) changed-paths)]
     (throw (ex-info (str "The parent " (name (:id parent)) " has uncommitted changes ("
                          (str/join ", " (take 5 dirty)) (when (< 5 (count dirty)) ", …")
                          "); commit or discard them before merging a fork into it")
                     {:type ::parent-dirty :parent (:id parent) :uncommitted dirty}))))
-
-(defn- prepare-workspaces!
-  "Make `fork` mergeable into `parent`: refuse a parent with uncommitted
-   changes (geschichte refuses a merge into a dirty workspace) and commit the
-   fork's work (a merge adopts commits only)."
-  [parent fork]
-  (refuse-dirty-parent! parent)
-  (commit-workspace! fork (str "Work of fork " (name (:id fork)))))
-
-(defn- parent-workspace-lock [parent]
-  (some-> (git/current-workspace (:ctx parent)) :conn git/workspace-lock))
-
-(defn workspace-merge-guard
-  "`discourse/merge-room` options for an unpinned workspace settlement: the
-   parent's workspace lock is held through the whole settlement, and the
-   precheck, on the stopped fork, refuses a dirty parent and commits the
-   fork's work, before the merge permissions are checked against those
-   commits."
-  [parent fork]
-  {:workspace-lock (parent-workspace-lock parent)
-   :precheck #(prepare-workspaces! parent fork)})
 
 (defn uncommitted
   "What `room`'s workspace holds that is not committed, exactly: one entry per
@@ -477,7 +461,7 @@
    too). Sorted by path; nil when clean or without a workspace."
   [room]
   (do
-    (when-let [{:keys [conn]} (git/current-workspace (:ctx room))]
+    (when-let [{:keys [conn]} (git/held-workspace (:ctx room))]
       (let [entries (repo/status-entries conn)]
         (when (seq entries)
           (let [work (repo/worktree conn)
@@ -525,28 +509,27 @@
                            " (reviewed " expect-state ", now " now "); review it again")
                       {:type ::fork-changed :expected expect-state :actual now})))))
 
-(defn- pinned
-  "`discourse/merge-room` options for a merge pinned to `expect-state`: the
-   parent's workspace lock is held through the settlement, and the
-   precheck, on the stopped fork and under the fork's workspace lock (no
-   write between the check and the commit), refuses a dirty parent, checks
-   the fork is still in `expect-state`, then commits its uncommitted files."
-  [parent fork expect-state]
-  {:workspace-lock (parent-workspace-lock parent)
+(defn- merge-opts [parent fork expect-state]
+  {:workspace-lock (some-> (git/held-workspace (:ctx parent)) :conn git/workspace-lock)
    :precheck (fn []
                (refuse-dirty-parent! parent)
-               (let [check-and-commit
-                     (fn []
-                       (assert-state! fork expect-state)
-                       (commit-workspace! fork (str "Work of fork " (name (:id fork)))))]
-                 (if-let [ws (git/current-workspace (:ctx fork))]
-                   (locking (git/workspace-lock (:conn ws)) (check-and-commit))
-                   (check-and-commit))))})
+               (if-let [{:keys [conn system] :as workspace} (git/held-workspace (:ctx fork))]
+                 (locking (git/workspace-lock conn)
+                   (when expect-state (assert-state! fork expect-state))
+                   (git/assert-publication-basis! (d/fork-handle fork) (yp/system-id system) :worktree)
+                   (when (seq (changed-paths workspace))
+                     ;; Existing fork commits may publish inherited edits even when
+                     ;; the tip worktree has restored them.
+                     (git/assert-publication-basis! (d/fork-handle fork) :head)
+                     (stage-and-commit! fork workspace (str "Work of fork " (name (:id fork))))))
+                 (when expect-state (assert-state! fork expect-state))))})
 
-(defn- merge-opts [parent fork expect-state]
-  (if expect-state
-    (pinned parent fork expect-state)
-    (workspace-merge-guard parent fork)))
+(defn workspace-merge-guard
+  "`discourse/merge-room` options for unpinned workspace settlement. Under the
+   parent lock, refuse a dirty parent. Under the stopped fork's workspace lock,
+   check inherited edits before committing its work for merge permission checks."
+  [parent fork]
+  (merge-opts parent fork nil))
 
 (defn merge-recovery?
   "Whether the fork's stores merged and teardown still requires recovery."
@@ -963,11 +946,14 @@
                      (case operation
                        :merge
                        (ygg/merge! h {:owner owner
-                                      :precheck (fn [_] (when prepare! (prepare! descriptor)))
+                                      :precheck (fn [_]
+                                                  (when prepare! (prepare! descriptor))
+                                                  (git/assert-publication-basis! h :head))
                                       :guard (fn [sid _]
-                                               (if origin-slug
-                                                 (srooms/assert-system-merge-permitted! origin-slug h sid)
-                                                 true))
+                                               (when origin-slug
+                                                 (srooms/assert-system-merge-permitted! origin-slug h sid))
+                                               (git/assert-publication-basis! h sid :head)
+                                               true)
                                       :on-merge (fn [p] (hook :merge p))})
                        :discard
                        (do (when prepare! (prepare! descriptor))

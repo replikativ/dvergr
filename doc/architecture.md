@@ -223,7 +223,7 @@ graph TD
 
 | family | layer | role |
 |--------|-------|------|
-| `substrate/{config,geschichte,git,log,paths,load}` | L0 | EDN config load/cache; Geschichte room workspaces (a Datahike branch + a muschel filesystem); native git helpers (the sandbox stdlib clone, the safe fallback workspace); structured logging; `.dvergr/` state-root resolution; thread-safe runtime `require` |
+| `substrate/{config,geschichte,git,log,paths,load}` | L0 | EDN config load/cache; Geschichte room workspaces (a Datahike branch + a muschel filesystem); native git helpers for explicitly supplied repositories; structured logging; `.dvergr/` state-root resolution; thread-safe runtime `require` |
 | `substrate/{datahike,store_ids,kontor_book}` | L0/L2 | the one helper that provisions a dvergr Datahike store and registers it as a forkable system; each file store's logical id kept beside it (`<store>.id`, so a moved home opens its stores); a room's Kontor business book, settled by replay |
 | `code` + `code/index` | L0/L2 | Clojure source parse/diff + in-memory katzen ACSet code index |
 | `kb/schema` | L0 | Knowledge-base schema (katzen canonical → Datahike idents) |

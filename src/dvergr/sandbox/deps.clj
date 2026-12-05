@@ -847,7 +847,7 @@
                                   "/deps.edn"))
               edn/read-string)
       (let [f (io/file worktree "deps.edn")]
-        (when (and (.exists f) (.canRead f))
+        (when (and (.isFile f) (workspace/under-root? (io/file worktree) f))
           (edn/read-string (slurp f)))))
     (catch Throwable t
       (tel/log! {:level :warn :id :sandbox.deps/deps-edn-read-failed
@@ -865,15 +865,7 @@
            (contains? coord-spec :git/url))))
 
 (defn sync-deps!
-  "Read the fork's deps.edn and call add-libs! for any maven/git
-   coords that aren't yet loaded into the running JVM.
-
-   Differs from stdlib clojure.repl.deps/sync-deps: we read THIS
-   fork's deps.edn (via dvergr.substrate.git/current-worktree-path), not the
-   JVM's launch basis. So when the agent edits deps.edn in their
-   worktree, calling sync-deps! brings those new deps into the
-   running runtime — even though the JVM was started by the daemon
-   from a different deps.edn.
+  "Read deps.edn from the current workspace and load its Maven and Git deps.
 
    Every coord still flows through the policy gate; off-list coords
    require manager approval. Returns the same shape as add-libs!
@@ -881,7 +873,7 @@
    {:status :no-changes :reason ...} when there's nothing to do."
   [sci-ctx]
   (let [worktree (workspace/workspace-root)
-        deps-map (read-deps-edn worktree)]
+        deps-map (some-> worktree read-deps-edn)]
     (cond
       (nil? deps-map)
       {:status :no-changes :reason "no readable deps.edn in worktree"}

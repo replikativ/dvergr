@@ -1810,8 +1810,8 @@
 
 (defn room-load-roots
   "Ordered virtual Geschichte roots for the SCI load-fn — own first, attached
-  after — resolved in world `w`. Each descriptor is fork-aware and contains a
-  Muschel FS, not a host filesystem path."
+  after — resolved in world `w`. The descriptors each hold a Muschel FS
+  and may only be used by that world."
   [w room-id]
   (systems/require-world! w "room-load-roots")
   (->> (room-repos room-id)
@@ -1819,6 +1819,7 @@
                (when-let [system (systems/system w (repo-system-name path))]
                  (let [conn (geschichte/gy-connection system)]
                    {:id (geschichte/gy-workspace-id system)
+                    :world w
                     :root "/"
                     :fs (geschichte/filesystem
                          {:system system :conn conn

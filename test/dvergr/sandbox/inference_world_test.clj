@@ -2,10 +2,13 @@
   "Dvergr's SCI inference surface on Spindel (port step 6c): foerster's
    registered effects exposed to agent models (`spindel.sci/expose-effect!`),
    effectful particles in canonical forks of the room world on request."
-  (:require [clojure.test :refer [deftest is testing]]
+  (:require [babashka.fs :as fs]
+            [clojure.test :refer [deftest is testing]]
+            [dvergr.intake.bash :as bash]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.sandbox :as sandbox]
             [dvergr.sandbox.ns.data :as data-ns]
+            [dvergr.substrate.git :as git]
             [org.replikativ.foerster.sandbox]
             [org.replikativ.spindel.core :as spindel]
             [sci.core :as sci]))
@@ -91,6 +94,82 @@
                    (:value pure))))))
       (finally
         (spindel/release-world! root)))))
+
+(deftest explicit-physical-filesystem-stays-in-the-mounting-world
+  (let [dir (fs/create-temp-dir {:prefix "bare-room-files-"})
+        file (fs/path dir "state.txt")
+        root (rctx/world)]
+    (try
+      (let [sci-ctx (sandbox/fork-for-session root)
+            imports "(require '[org.replikativ.spindel.core :refer [task await]] '[infer]) "]
+        (sandbox/setup-agent-namespaces! sci-ctx root :base-path (str dir))
+        (data-ns/add-inference-ns! sci-ctx)
+        (let [owner (sandbox/eval-code
+                     sci-ctx
+                     (str imports
+                          "@(task (spit \"state.txt\" \"owner\") (slurp \"state.txt\"))"))]
+          (is (= "owner" (:value owner)) (pr-str owner)))
+        (doseq [op ["(spit \"state.txt\" \"particle\")"
+                    "(slurp \"state.txt\")"
+                    "(babashka.fs/exists? \"state.txt\")"
+                    "(babashka.fs/canonicalize \"state.txt\")"]]
+          (testing op
+            (let [result
+                  (sandbox/eval-code
+                   sci-ctx
+                   (str imports
+                        "(let [model (fn [] (task (try " op " :allowed "
+                        "                             (catch Exception e (:type (ex-data e)))))) "
+                        "      posterior @(task (await (infer/smc-infer "
+                        "                               model 2 {:world-policy :fork})))] "
+                        "  (infer/values posterior))")
+                   :timeout-ms 30000)]
+              (is (= (repeat 2 :dvergr.sandbox/physical-workspace-refused)
+                     (:value result))
+                  (pr-str result)))))
+        (is (= "owner" (slurp (str file))))
+        (is (re-find #"git needs a room workspace"
+                     (get-in (sandbox/eval-code sci-ctx "(git/status)") [:error :message] ""))))
+      (finally
+        (spindel/release-world! root)
+        (fs/delete-tree dir)))))
+
+(deftest bare-worlds-require-an-explicit-workspace-for-files-and-shell
+  (let [dir (fs/create-temp-dir {:prefix "bare-room-shell-"})
+        root (rctx/world)]
+    (try
+      (with-redefs [git/safe-workspace-root
+                    (fn [] (throw (AssertionError. "Unexpected legacy workspace initialization")))]
+        (let [owner {:spindel-ctx root}
+              i (sandbox/fork-for-session root)]
+          (sandbox/setup-agent-namespaces! i root)
+          (doseq [code ["(spit \"state.txt\" \"owner\")"
+                        "(slurp \"state.txt\")"
+                        "(babashka.fs/list-dir \".\")"
+                        "(babashka.fs/canonicalize \"state.txt\")"]]
+            (is (re-find #"Filesystem operations need a room workspace"
+                         (get-in (sandbox/eval-code i code) [:error :message] ""))
+                code))
+          (is (re-find #"Shell operations need a room workspace"
+                       (:error (bash/run owner "echo owner > state.txt") "")))
+          (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Shell operations need a room workspace"
+                                (bash/get-or-create-session! owner)))
+          (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Shell operations need a room workspace"
+                                (bash/make-host {})))
+          (testing "an explicitly supplied host can still use its own workspace"
+            (let [host (bash/make-host {:workspace (str dir)})
+                  other-host (bash/make-host {:workspace (str (fs/create-dirs (fs/path dir "other")))})]
+              (is (= 0 (:exit (bash/run owner "echo explicit > state.txt" :host host))))
+              (is (= "explicit\n" (slurp (str (fs/path dir "state.txt")))))
+              (is (= 0 (:exit (bash/run owner "export DVERGR_SESSION_PROBE=physical" :host host))))
+              (is (= "physical\n" (:stdout (bash/run owner "echo $DVERGR_SESSION_PROBE" :host host))))
+              (is (= "\n" (:stdout (bash/run owner "echo $DVERGR_SESSION_PROBE" :host other-host))))
+              (let [sessions (vals (spindel/get-in-world root [:dvergr/bash-session]))]
+                (is (= 2 (count sessions)))
+                (is (every? #(not (contains? (get-in % [:state :env]) :fs)) sessions)))))))
+      (finally
+        (spindel/release-world! root)
+        (fs/delete-tree dir)))))
 
 (deftest a-grant-funds-forked-particles-from-the-calling-world
   ;; doc/design/speculation.md: :grant-microdollars becomes the ledger

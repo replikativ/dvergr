@@ -39,7 +39,7 @@
   (evaluation/make-evaluator
    {:id :checkpoint/check :observe (fn [{:keys [default]}] default)
     :verify (fn [_ evidence]
-              (let [ok? (= {:state "C1" :prepared "Ready at C1"} (:result evidence))]
+              (let [ok? (= {:state "worktree" :prepared "Ready at C1"} (:result evidence))]
                 {:checks {:exact? ok?} :reward (if ok? 1.0 0.0)}))}))
 
 (deftest checkpoint-definition-shape-is-portable-without-assuming-a-storage-backend
@@ -96,22 +96,48 @@
   (repo/stage-all! conn)
   (repo/commit! conn {:message text :author "checkpoint-test"}))
 
+(deftest room-fork-captures-the-current-workspace
+  (with-room-workspace
+    (fn [room conn]
+      (commit! conn "base")
+      (repo/write! conn "state.md" (bytes/utf8 "staged"))
+      (repo/stage-all! conn)
+      (repo/write! conn "state.md" (bytes/utf8 "working"))
+      (repo/write! conn "untracked" (bytes/utf8 "draft"))
+      (let [expected (mapv #(repo/tree conn %) [:head :index :worktree])
+            child (d/fork-room room {:isolation :ctx :clone-participants? false})]
+        (try
+          (commit! conn "later parent edit")
+          (let [fork-conn (gs/gy-connection (gs/current-system (:ctx child)))]
+            (is (= expected (mapv #(repo/tree fork-conn %) [:head :index :worktree]))))
+          (finally (d/discard child)))))))
+
 (deftest evaluation-selects-checkpoint-before-setup
   ;; The Run world's stores start at the selected checkpoint (layer :bases):
-  ;; its setup reads C1 although the room has moved on to C2, and nothing it
+  ;; its setup reads the captured index and worktree after the room advances, and nothing it
   ;; writes reaches the room. (The SCI candidate reading the same files is
   ;; port step 6.)
   (with-room-workspace
     (fn [room conn]
       (commit! conn "C1")
-      (let [selected {"workspace" {:version 1 :kind :datahike :commit (db/commit-id @conn)
+      (repo/write! conn "state.md" (bytes/utf8 "staged"))
+      (repo/stage-all! conn)
+      (repo/write! conn "state.md" (bytes/utf8 "worktree"))
+      (repo/write! conn "untracked" (bytes/utf8 "pending"))
+      (let [observations (atom [])
+            selected {"workspace" {:version 1 :kind :datahike :commit (db/commit-id @conn)
                                    :source {:store (get-in @conn [:config :store :id])
                                             :repository (:geschichte.repo/id (query/repository @conn))}}}
             capability
             (evaluation/make-world-setup
              {:id :checkpoint/fixture :basis "v1" :checkpoints selected
               :prepare (fn [{work-room :room}]
-                         (let [filesystem (gs/filesystem (gs/current-workspace (:ctx work-room)))]
+                         (let [filesystem (gs/filesystem (gs/current-workspace (:ctx work-room)))
+                               branch (gs/gy-connection (gs/current-system (:ctx work-room)))]
+                           (swap! observations conj
+                                  [(mapv #(bytes/decode-utf8 (repo/read-entry branch (get (repo/tree branch %) "state.md")))
+                                         [:head :index :worktree])
+                                   (fs/read-file filesystem "/untracked")])
                            (fs/write-string! filesystem "/prepared.md" "Ready at C1" false)
                            {:state (fs/read-file filesystem "/state.md")
                             :prepared (fs/read-file filesystem "/prepared.md")}))})
@@ -125,11 +151,13 @@
                                      :program {:kind :scripted :result :done}})]
         (commit! conn "C2")
         (let [branches (db/branches conn)
-              result (binding [spindel/*world* (:ctx room)]
-                       (spindel/value (evaluation/evaluate room team :candidate env setup-evaluator
-                                                           {:world-setup capability})))]
-          (is (= {:exact? true} (get-in result [:attempt-receipt :attempt/checks])))
-          (is (= :discarded (get-in result [:run/result :run/settlement-status])))
+              evaluate! #(spindel/value (evaluation/evaluate room team :candidate env setup-evaluator
+                                                             {:world-setup capability}))
+              results [(evaluate!) (evaluate!)]]
+          (doseq [result results]
+            (is (= {:exact? true} (get-in result [:attempt-receipt :attempt/checks])))
+            (is (= :discarded (get-in result [:run/result :run/settlement-status]))))
+          (is (= (repeat 2 [["C1" "staged" "worktree"] "pending"]) @observations))
           (is (= "C2" (bytes/decode-utf8 (repo/read conn "state.md"))))
           (is (nil? (repo/read conn "prepared.md")))
           (is (= branches (db/branches conn)))

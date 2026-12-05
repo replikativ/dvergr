@@ -11,6 +11,7 @@
 
 (deftest blocking-capabilities-refuse-inside-a-body
   (let [w (rctx/world)
+        _ (ts/register-repository! w "repo")
         i (sandbox/fork-for-session w)]
     (try
       (sandbox/setup-agent-namespaces! i w)
@@ -24,9 +25,9 @@
           (testing code
             (is (re-find #"host operation" (str (get-in (in-body code) [:error :message]))))))
         (testing "world-local reads still work in a body"
-          (is (:success (in-body "(count (babashka.fs/list-dir \".\"))")))
           (is (:success (in-body "(env/keys)"))))
-        (testing "at the top level the shell runs"
+        (testing "the managed filesystem and shell work at the top level"
+          (is (= ["identity.txt"] (:value (sandbox/eval-code i "(babashka.fs/list-dir \".\")"))))
           (is (= "hi\n" (:value (sandbox/eval-code i "(:out (babashka.process/shell \"echo hi\"))"))))))
       (finally (spindel/release-world! w)))))
 

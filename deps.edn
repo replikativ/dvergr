@@ -39,7 +39,8 @@
         ;; in its CHANGELOG).
         ;; 0.15.60-replikativ.2: copy-time fork policy only from `:fork-fns`
         ;; (never Var metadata); dvergr's clojure.test adapter migrated.
-        org.replikativ/sci         {:mvn/version "0.15.60-replikativ.2"}
+        ;; 0.15.60-replikativ.3 indexes lazy realizations by owning world for retirement.
+        org.replikativ/sci         {:mvn/version "0.15.60-replikativ.3"}
 
         ;; Dvergr uses the async sequence/CPS namespaces directly; keep this a
         ;; direct dependency instead of relying on Spindel's implementation deps.
@@ -232,6 +233,8 @@
          :main-opts   ["-m" "kaocha.runner"]}
 
   :memory-soak {:extra-paths ["dev" "test"]}
+
+  :repair-bench {:extra-paths ["benchmarks/src"] :jvm-opts ["-Xmx1g"]}
 
   ;; The benchmarks (`dvergr.benchmarks.*`: tau2, BFCL, the coding, discovery
   ;; and market-evidence fixtures). Not on the

@@ -911,17 +911,7 @@
         dispatch!*  skills/dispatch!
         author*     definitions/author!
         promote*    definitions/promote!
-        ;; Resolved lazily at call time: an agent runs in its ROOM's execution
-        ;; context, so this returns the room's sandbox-repo path — letting
-        ;; `all`/`read`/`find` see skills the room itself defines (highest
-        ;; precedence). Reads fall back to the shared workspace.
-        room-dir    (fn [] (try (workspace/workspace-root)
-                                (catch Throwable _ nil)))
-        ;; WRITES (author!/lift!/promote!) need the ROOM's own versioned repo —
-        ;; never the shared fallback workspace, which `workspace-root` returns
-        ;; when no room is bound. nil here means there is no room repo.
-        room-repo   (fn [] (try (workspace/room-workspace-root)
-                                (catch Throwable _ nil)))
+        room-repo   workspace/workspace-root
         room-repo!  (fn [op]
                       (or (room-repo)
                           (throw (ex-info (str "skills/" op " needs a room sandbox repo (no room workspace bound)")
@@ -952,14 +942,14 @@
                                                (utf8 (str "vetted_by: " by "\nvetted_at: " date "\n")))))))]
     (sci/add-namespace! sci-ctx 'dvergr.skills
                         (doc/with-docs
-                          {'all       (fn [] (update-vals (load-all* (room-dir)) public-definition))
+                          {'all       (fn [] (update-vals (load-all* (room-repo)) public-definition))
                          ;; Progressive disclosure: the system prompt shows a
                          ;; brief index; pull a skill's FULL instructions here.
-                           'read      (fn [skill-name] (read-skill* skill-name (room-dir)))
+                           'read      (fn [skill-name] (read-skill* skill-name (room-repo)))
                            'find      (fn [provides-tag]
                                         (into [] (comp (filter #(provides? provides-tag %))
                                                        (map public-definition))
-                                              (vals (load-all* (room-dir)))))
+                                              (vals (load-all* (room-repo)))))
                            'providers (fn [skill] (find-prov conn skill))
                            'rank      (fn [skill] (rank-prov conn skill))
                            'dispatch  (fn [skill] (dispatch conn skill))

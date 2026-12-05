@@ -13,6 +13,7 @@
             [dvergr.agent.roster :as roster]
             [dvergr.agent.run :as run]
             [dvergr.catalog.report :as report]
+            [dvergr.catalog.workspace :as catalog-workspace]
             [dvergr.chat.agent :as chat-agent]
             [dvergr.discourse :as d]
             [dvergr.model.chat :as model-chat]
@@ -75,12 +76,16 @@
 
 (defmacro ^:private with-model
   "Run `body` with a model that answers every task exactly, counting its
-   calls in `calls`."
-  [calls & body]
+   calls in `prompts` by recording the system prompt of each call."
+  [prompts & body]
   `(with-redefs [providers/ensure-initialized! (constantly nil)
                  chat-agent/messages->api-format (fn [messages# _# _#] messages#)
                  model-chat/chat (fn [messages# _#]
-                                   (swap! ~calls inc)
+                                   (swap! ~prompts conj
+                                          (some (fn [message#]
+                                                  (when (= :system (or (:message/role message#) (:role message#)))
+                                                    (or (:message/content message#) (:content message#))))
+                                                messages#))
                                    {:content (or (task-of messages#) "no task")
                                     :tool-calls nil
                                     :usage {:input-tokens 10 :output-tokens 5}
@@ -108,6 +113,34 @@
   (into #{} (comp (filter #(= candidate (get-in % [:attempt/receipt :attempt/metrics :experiment-candidate])))
                   (map experiment/inputs-id))
         attempts))
+
+(deftest a-run-with-a-workspace-guide-matches-its-predicted-inputs
+  (with-room :workspace-guide-inputs
+    (fn [world-parent]
+      (catalog-workspace/ensure-workspace! world-parent)
+      (catalog-workspace/seed! world-parent {"/AGENTS.md" "Use the experiment's own workspace guide."})
+      (with-room :workspace-guide-results
+        (fn [results-room]
+          (catalog-workspace/ensure-workspace! results-room)
+          (catalog-workspace/seed! results-room {"/AGENTS.md" "This workspace stores the results."})
+          (let [{:keys [team]} (fixture)
+                definition (experiment/make-experiment
+                            {:id :inputs-test/workspace-guide
+                             :dataset (experiment/make-dataset
+                                       {:id :inputs-test/workspace-guide
+                                        :environments [(environment 0)]})
+                             :candidates [(roster/agent team :sandboxed)]})]
+            (doseq [[room opts] [[world-parent {}] [results-room {:world-parent world-parent}]]]
+              (let [prompts (atom [])]
+                (with-model prompts
+                  (let [first-run (run! room team definition opts)
+                        resumed (run! room team definition opts)]
+                    (is (some? (get-in first-run [:scorecard :scorecard/content-id]))
+                        (pr-str (:scorecard first-run)))
+                    (is (true? (get-in resumed [:results 0 :resumed?])))
+                    (is (= 1 (count @prompts)))
+                    (is (str/includes? (str (first @prompts)) "Use the experiment's own workspace guide."))
+                    (is (not (str/includes? (str (first @prompts)) "This workspace stores the results.")))))))))))))
 
 (deftest a-protocol-s-inputs-enter-the-inputs-id
   (let [agent (-> (roster/make-roster {:id :inputs-test/protocol})

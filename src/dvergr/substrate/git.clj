@@ -1,13 +1,8 @@
 (ns dvergr.substrate.git
   "Native git worktree integration (yggdrasil's git adapter).
 
-   Room workspaces are Geschichte (`dvergr.substrate.geschichte`), not native
-   worktrees, and no production path registers a git system here; what dvergr
-   still uses is `safe-workspace-root` (the isolated `.dvergr/workspace`
-   clone, the fallback when no room workspace is in scope) and
-   `current-worktree-path` (nil without a registered git system). The session
-   worktree fns (one worktree per session, nested branch-from-branch) remain
-   for a host that registers one."
+   A host may register a native worktree at an explicit repository path.
+   Standard room workspaces use Geschichte."
   (:require [yggdrasil.adapters.git :as git-adapter]
             [yggdrasil.protocols :as p]
             [dvergr.substrate.systems :as systems]
@@ -24,22 +19,17 @@
 ;; Git System Management
 ;; ---------------------------------------------------------------------------
 
-(declare ensure-workspace-repo!)
-
 (defn create-git-system
   "Create a GitSystem for a repository.
 
    Options:
-   - :repo-path - Path to git repository (default: the `.dvergr/workspace` agent
-                  code repo, auto-initialised — NOT dvergr's own source tree).
-                  Pass a user project path to point a room at that instead.
+   - :repo-path - Path to an existing git repository, supplied by the host.
    - :worktrees-dir - Where to create worktrees (default: .dvergr/worktrees)
    - :system-name - Yggdrasil system id (default: derived from repo-path). Pass a
                     unique name so multiple per-room repos coexist in one composite."
-  [& {:keys [repo-path worktrees-dir system-name]
-      :or {repo-path (paths/workspace-dir)}}]
-  ;; The default workspace repo is auto-initialised; explicit project paths used as-is.
-  (when (= repo-path (paths/workspace-dir)) (ensure-workspace-repo!))
+  [& {:keys [repo-path worktrees-dir system-name]}]
+  (when-not repo-path
+    (throw (ex-info "A native git workspace requires :repo-path" {:type ::missing-repo-path})))
   (let [repo-file (io/file repo-path)
         _ (when-not (.exists repo-file)
             (throw (ex-info "Repository path does not exist"
@@ -54,8 +44,8 @@
         ;; Resolve to absolute path
         abs-repo-path (.getCanonicalPath repo-file)
         ;; PER-REPO worktrees dir. A composite can hold MORE than one git system
-        ;; (e.g. the default `.dvergr/workspace` repo + a room's own per-room
-        ;; repo). On a fork, every system branches to the SAME name
+        ;; (for example two projects attached by the host). On a fork,
+        ;; every system branches to the SAME name
         ;; (`main-fork-<id>`), so a SHARED worktrees-dir makes them collide on
         ;; `<worktrees-dir>/<branch>` — the 2nd `git worktree add` fails
         ;; "already exists". Keying the dir by system-name / repo basename gives
@@ -136,22 +126,15 @@
   root)
 
 (defn ensure-workspace-repo!
-  "Ensure the default agent code workspace (`.dvergr/workspace`) is initialised.
-   Distinct from any user project the agent might edit; keeping it under
-   `.dvergr/` means the sandbox never forks dvergr's own source tree."
+  "Initialize the legacy per-home checkout on an explicit host request."
   []
   (ensure-repo! (paths/workspace-dir)))
 
 (defn safe-workspace-root
-  "A sandbox-SAFE workspace path — the ensured `.dvergr/workspace` (a clone of the
-   sandbox stdlib, isolated under `.dvergr/`). This is the ONLY permitted fallback
-   when no room/worktree git system is in scope. It must NEVER be the host JVM cwd
-   (the dvergr source tree): an agent's shell/fs/git/require must not be able to
-   read or mutate dvergr's own checkout. Idempotent (clone is a no-op once present)."
+  "Explicitly open or initialize the legacy per-home stdlib checkout for a host
+   that wants it. Agent-facing workspace resolution must never call this."
   []
-  (let [w (paths/workspace-dir)]
-    (ensure-repo! w)
-    (str w)))
+  (str (ensure-workspace-repo!)))
 
 ;; ---------------------------------------------------------------------------
 ;; Session Worktree Management

@@ -690,7 +690,9 @@
                      (registry/ensure-models-loaded!)
                      (cond-> spec
                        (:model spec) (update :model registry/resolve-alias)))
-        instructions (llm-instructions agent tool-map)
+        ;; Host initialization runs outside the engine's world processing.
+        instructions (binding [spindel/*world* (:ctx work-room)]
+                       (llm-instructions agent tool-map))
         ;; resuming from a checkpoint: the conversation so far is the stopped
         ;; Run's, up to its checkpoint, system prompt included; the inputs id
         ;; names the system prompt it continues with

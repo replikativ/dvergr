@@ -236,6 +236,14 @@ owned by the parent's root scope, plus a fork of the yggdrasil-on-v2 layer
 branches the first time the fork resolves it (`system`); `view` reads without branching. Side effects
 are isolated until settlement.
 
+For a Dvergr-managed Geschichte workspace, the ordinary fork captures HEAD,
+the index and the worktree, including untracked files. Opening the workspace
+for inspection before the fork preserves the bytes a child will observe.
+An explicit repository commit selects the committed tree. A checkpoint origin
+selects the recorded physical workspace. This guarantee is per store. Shell
+session state, process-local owners and wallet authority follow their own
+contracts. See [trajectory semantics](trajectory-semantics.md).
+
 **F2 `:none` forks run no Runs or tools** [Q7]: they share the parent's world state and
 cannot narrow effects; anything with side effects needs a `:ctx` fork.
 
@@ -291,7 +299,15 @@ started explicitly in it.
 **F10 Forks dvergr does not make.** foerster's `:world-policy :fork` source for room state is a layer
 fork dvergr makes and passes as foerster's frozen source. A fork the layer did not make reads the
 stores of its nearest managed ancestor through `view` (read-only, frozen bases) and cannot resolve
-`system` (writes). A fork with no managed ancestor resolves no store.
+`system` (writes). A fork with no managed ancestor resolves no store. A missing project workspace grants no project-file access. Hosted
+file tools, SCI and the shell require a workspace for project operations. A host may explicitly
+supply a native project directory for an execution it owns. A bare room may still compute,
+and its prompt and SCI loader may use configured defaults and authorized libraries. Neither
+reads project instructions or source from another room's directory by default.
+
+Implementation status for F10: the pinned Foerster builds its frozen source with a raw Spindel
+fork. The managed-source handoff is outstanding. SCI agents trying alternative file edits
+can run each one in a managed Dvergr Run. See [nested repair experiments](trajectory-semantics.md#trying-edits-inside-another-agents-experiment).
 
 **F11 Closing an unsettled fork.** Closing a `:ctx` fork ends its runtime only; it stays unsettled
 and reviewable (the state of a `:review` Run world after its join). Deleting or archiving its parent

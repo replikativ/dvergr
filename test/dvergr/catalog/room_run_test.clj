@@ -178,6 +178,18 @@
     (is (= 1 (:failed-cells failed)) "one selected case, one cell")
     (is (str/includes? (:report failed) "**Incomplete:**"))))
 
+(deftest retry-receipts-cannot-hide-a-cell-with-unpredicted-inputs
+  (let [home (tmp "dvergr-room-run-home-")
+        b (room-wf/bundle "competitors" room-test/files)
+        calls (atom 0)]
+    ;; Each attempt earns a verdict for inputs other than those admitted.
+    ;; Two attempts across a retry still leave exactly one unfinished cell.
+    (with-redefs [dvergr.agent.experiment/inputs-id (constantly (random-uuid))]
+      (let [r (bench! (writer calls "Wato") b home :repetitions 1)]
+        (is (= 4 @calls))
+        (is (nil? (:scorecard r)))
+        (is (= 1 (:failed-cells r) (get-in r [:job :result :failed-cells])))))))
+
 (deftest refused-cells-are-not-retried-with-a-fresh-allowance
   (let [home (tmp "dvergr-room-run-home-")
         b (room-wf/bundle "competitors" room-test/files)

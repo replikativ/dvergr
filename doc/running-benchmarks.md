@@ -227,3 +227,34 @@ New deployments can declare supported levels in models.edn.
 Wire contracts: [OpenAI reasoning](https://developers.openai.com/api/docs/guides/reasoning),
 [Anthropic effort](https://platform.claude.com/docs/en/build-with-claude/effort), and
 [Fireworks reasoning effort](https://docs.fireworks.ai/api-reference/post-chatcompletions).
+
+## Warm SCI repair attempts
+
+From the repository root, run `clojure -M:repair-bench -m dvergr.benchmarks.repair 3`.
+The runner prints one EDN record per cohort. It loads a small inventory pricing
+project in Dvergr's SCI interpreter and applies the same ordered patches to
+cohorts of 1, 2, 4 and 8 candidates. Visible clojure.test examples admit a
+plausible but incorrect patch. The host checks additional inputs and the
+expected public test counts before crediting a repair.
+
+The fresh arm creates and loads an interpreter per candidate. The reset arm
+explicitly restores the known function, fee Var and fixture atom before each
+attempt. The fork arm loads the project once and retires a private SCI child
+for every attempt. A separate fixture-only control deliberately leaves the
+fee Var modified and checks that the following otherwise-correct patch fails.
+All three comparable arms must produce identical verdicts and starting state.
+The script covers deterministic patches, independent of a model or a live
+Dvergr Run. The host verifier assumes the scripts are trusted.
+
+`:first-pass-ms` includes initial project load and runs through verification of
+the first correct repair. `:through-cleanup-ms` covers the whole cohort through
+retirement. `:heap-used-after-bytes` is whole-JVM used heap sampled after
+retirement and includes garbage awaiting collection. For comparisons, repeat
+in fresh JVMs and record the SCI version, hardware, and JVM options.
+
+CircleCI schedules five repetitions on `engine-v2` each Monday at 06:17 UTC
+and stores the raw EDN results as an artifact. Ordinary PR tests check isolation,
+verdicts and retirement without a wall-clock performance threshold.
+
+For the coding repair experiment, including scripted runs, local-model
+proposals and shared-prefix accounting, see [Run the coding trajectory](trajectory-semantics.md#run-the-coding-trajectory).

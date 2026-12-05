@@ -47,7 +47,8 @@
   [f]
   (let [ec (rctx/world)]
     (try
-      (let [sci-ctx (sandbox/fork-for-session ec)]
+      (let [_ (ts/register-repository! ec "repo")
+            sci-ctx (sandbox/fork-for-session ec)]
         (sandbox/setup-agent-namespaces! sci-ctx ec)
         (f sci-ctx ec))
       (finally
@@ -284,6 +285,7 @@
   (let [ec      (rctx/world)
         sci-ctx (sandbox/fork-for-session ec)]
     (try
+      (ts/register-repository! ec "repo")
       (sandbox/setup-agent-namespaces! sci-ctx ec)
       (io/add-bash-ns! sci-ctx {:spindel-ctx ec})
       (f sci-ctx ec)

@@ -31,7 +31,6 @@
             [dvergr.substrate.systems :as systems]
             [dvergr.system.db :as sdb]
             [dvergr.system.forks :as forks]
-            [geschichte.query :as gquery]
             [geschichte.workspace :as gworkspace]
             [hasch.core :as hasch]
             [org.replikativ.spindel.yggdrasil :as ygg]
@@ -179,14 +178,9 @@
   (not (false? (get-in @(:conn h) [:config :commit-graph?]))))
 
 (defn geschichte-origin
-  "The checkpoint origin of Geschichte handle `h`: the physical Datahike
-   commit of its repository database, which holds the worktree and the index
-   (uncommitted files included), and the repository's identity."
+  "The exact repository database origin of Geschichte handle `h`."
   [h]
-  (let [conn (gs/gy-connection h)]
-    {:version 1 :kind :datahike :commit (dh/commit-id @conn)
-     :source {:store (get-in @conn [:config :store :id])
-              :repository (:geschichte.repo/id (gquery/repository @conn))}}))
+  (systems/geschichte-origin h))
 
 (defn- branched-base
   "`{:base b}` of system handle `h`, which the Run world branched, or

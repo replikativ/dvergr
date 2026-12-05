@@ -9,6 +9,7 @@
             [dvergr.catalog.workspace :as workspace]
             [dvergr.discourse :as d]
             [dvergr.room.registry :as rreg]
+            [dvergr.rooms.forks :as forks]
             [dvergr.runtime.ctx :as ctx]
             [dvergr.substrate.geschichte :as g]
             [muschel.fs :as mfs]))
@@ -50,7 +51,11 @@
     (is (some? workspace))
     (is (= "main" (:stdout (bash chat "git branch --show-current"))))
     (is (nil? (mfs/physical-path (g/filesystem workspace) "/")))
-    (is (re-find #"AGENTS.md|README" (:stdout (bash chat "ls"))))))
+    (is (re-find #"AGENTS.md|README" (:stdout (bash chat "ls"))))
+    (testing "an explicit host for this workspace uses its existing session"
+      (let [host (b/make-host {:workspace workspace})]
+        (is (= 0 (:exit (b/run chat "export DVERGR_SESSION_PROBE=managed" :host host))))
+        (is (= "managed" (:stdout (bash chat "echo $DVERGR_SESSION_PROBE"))))))))
 
 (deftest fork-has-an-independent-virtual-workspace-on-the-same-logical-branch
   (let [parent (chat-on (:ctx *room*))
@@ -87,6 +92,116 @@
     (is (not= 0 (:exit (bash parent "cat merged.txt"))))
     (d/merge-room *room* fork)
     (is (= "merged" (:stdout (bash parent "cat merged.txt"))))))
+
+(deftest merging-an-unused-workspace-does-not-open-it
+  (let [parent (:ctx *room*)
+        conn (:conn (g/current-workspace parent))
+        branches (dh/branches conn)]
+    (doseq [pinned? [false true]]
+      (let [fork (d/fork-room *room* {:isolation :ctx :clone-participants? false})
+            state (when pinned? (:state (forks/review fork)))]
+        (is (nil? (g/held-workspace (:ctx fork))))
+        (is (= branches (dh/branches conn)))
+        (is (:ok? (forks/merge! fork :expect-state state)))
+        (is (= branches (dh/branches conn)))))))
+
+(deftest merge-accepts-a-parent-that-committed-the-inherited-edit
+  (let [parent (chat-on (:ctx *room*))]
+    (is (= 0 (:exit (bash parent "echo inherited > shared.txt"))))
+    (let [fork (d/fork-room *room* {:isolation :ctx :clone-participants? false})
+          child (chat-on (:ctx fork))]
+      (is (= "inherited" (:stdout (bash child "cat shared.txt"))))
+      (is (= 0 (:exit (bash parent "git add . && git commit -m inherited"))))
+      (is (= 0 (:exit (bash child "echo child > new.txt && git add . && git commit -m child"))))
+      (let [error (try (d/merge-room *room* fork) nil
+                       (catch clojure.lang.ExceptionInfo error error))]
+        (is (= ::g/inherited-edits-need-lock (:type (ex-data error)))))
+      (d/merge-room *room* fork (forks/workspace-merge-guard *room* fork))
+      (is (= "child" (:stdout (bash parent "cat new.txt"))))
+      (is (= "inherited" (:stdout (bash parent "cat shared.txt")))))))
+
+(deftest refused-worktree-merge-preserves-the-reviewed-child
+  (let [parent (chat-on (:ctx *room*))]
+    (is (= 0 (:exit (bash parent "echo inherited > shared.txt"))))
+    (let [fork (d/fork-room *room* {:isolation :ctx :clone-participants? false})
+          child (chat-on (:ctx fork))]
+      (is (= 0 (:exit (bash child "echo child > new.txt"))))
+      (is (= 0 (:exit (bash parent "echo replacement > shared.txt && git add . && git commit -m replacement"))))
+      (let [state (forks/state-token fork)
+            head (:stdout (bash child "git rev-parse HEAD"))
+            dirty (forks/uncommitted fork)
+            lock (g/workspace-lock (:conn (g/current-workspace (:ctx fork))))
+            check-basis! g/assert-publication-basis!]
+        (is (seq dirty))
+        (doseq [expected [state nil]]
+          (let [result (with-redefs [g/assert-publication-basis!
+                                     (fn [& args]
+                                       (when (= :worktree (last args))
+                                         (is (Thread/holdsLock lock)))
+                                       (apply check-basis! args))]
+                         (forks/merge! fork :expect-state expected))]
+            (is (false? (:ok? result)))
+            (is (re-find #"diverged from the inherited workspace edits" (str (:error result)))))
+          (is (= head (:stdout (bash child "git rev-parse HEAD"))))
+          (is (= dirty (forks/uncommitted fork)))
+          (is (= state (forks/state-token fork))))))))
+
+(deftest merge-without-a-workspace-lock-can-publish-an-unrelated-commit
+  (let [parent (chat-on (:ctx *room*))]
+    (is (= 0 (:exit (bash parent "echo inherited > shared.txt"))))
+    (let [fork (d/fork-room *room* {:isolation :ctx :clone-participants? false})
+          child (chat-on (:ctx fork))]
+      (is (= 0 (:exit (bash parent "echo replacement > shared.txt && git add . && git commit -m replacement"))))
+      (is (= 0 (:exit (bash child "echo child > new.txt && git add new.txt && git commit -m child"))))
+      (d/merge-room *room* fork)
+      (is (= "replacement" (:stdout (bash parent "cat shared.txt"))))
+      (is (= "child" (:stdout (bash parent "cat new.txt")))))))
+
+(deftest merge-refuses-inherited-edits-in-a-reverted-intermediate-commit
+  (let [parent (chat-on (:ctx *room*))]
+    (is (= 0 (:exit (bash parent "echo inherited > shared.txt"))))
+    (let [fork (d/fork-room *room* {:isolation :ctx :clone-participants? false})
+          child (chat-on (:ctx fork))]
+      (is (= 0 (:exit (bash parent "rm shared.txt"))))
+      (is (= 0 (:exit (bash child "git add shared.txt && git commit -m intermediate"))))
+      (is (= 0 (:exit (bash child "git rm shared.txt && git commit -m revert"))))
+      (let [error (try (d/merge-room *room* fork) nil
+                       (catch clojure.lang.ExceptionInfo error error))]
+        (is (= ::g/inherited-edits-need-lock (:type (ex-data error))))
+        (is (= ["shared.txt"] (:paths (ex-data error))))))))
+
+(deftest refused-history-merge-leaves-unrelated-child-work-uncommitted
+  (let [parent (chat-on (:ctx *room*))]
+    (is (= 0 (:exit (bash parent "echo inherited > shared.txt"))))
+    (let [fork (d/fork-room *room* {:isolation :ctx :clone-participants? false})
+          child (chat-on (:ctx fork))]
+      (is (= 0 (:exit (bash parent "rm shared.txt"))))
+      (is (= 0 (:exit (bash child "git add shared.txt && git commit -m intermediate"))))
+      (is (= 0 (:exit (bash child "git rm shared.txt && git commit -m revert"))))
+      (is (= 0 (:exit (bash child "echo pending > new.txt"))))
+      (let [state (forks/state-token fork)
+            dirty (forks/uncommitted fork)]
+        (is (= ["new.txt"] (mapv :path dirty)))
+        (doseq [expected [state nil]]
+          (let [result (forks/merge! fork :expect-state expected)]
+            (is (false? (:ok? result)))
+            (is (re-find #"diverged from the inherited workspace edits" (str (:error result)))))
+          (is (= dirty (forks/uncommitted fork)))
+          (is (= state (forks/state-token fork))))))))
+
+(deftest force-merge-cannot-publish-inherited-edits-that-the-parent-replaced
+  (let [parent (chat-on (:ctx *room*))]
+    (is (= 0 (:exit (bash parent "echo inherited > shared.txt"))))
+    (let [fork (d/fork-room *room* {:isolation :ctx :clone-participants? false})
+          child (chat-on (:ctx fork))]
+      (is (= 0 (:exit (bash parent "echo replacement > shared.txt && git add . && git commit -m replacement"))))
+      (is (= 0 (:exit (bash child "echo child > new.txt && git add . && git commit -m child"))))
+      (let [error (try (d/merge-room *room* fork (assoc (forks/workspace-merge-guard *room* fork) :force? true)) nil
+                       (catch clojure.lang.ExceptionInfo error error))]
+        (is (= ::g/inherited-edits-diverged (:type (ex-data error))))
+        (is (= ["shared.txt"] (:paths (ex-data error)))))
+      (is (= "replacement" (:stdout (bash parent "cat shared.txt"))))
+      (is (not= 0 (:exit (bash parent "cat new.txt")))))))
 
 (deftest discard-removes-the-datahike-workspace
   (let [fork (d/fork-room *room* {:isolation :ctx :clone-participants? false})

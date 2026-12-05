@@ -158,12 +158,7 @@
         nameset (set names)
         eval?   (contains? nameset "clojure_eval")
         workflow? (= :workflow profile)
-        ;; When not pinned, resolve the current room's sandbox-repo best-effort
-        ;; (nil at the daemon root / no room ctx → global skills only), so an
-        ;; agent assembled within a room sees that room's own skills.
-        room-dir (or room-dir
-                     (try (workspace/workspace-root)
-                          (catch Throwable _ nil)))]
+        room-dir (or room-dir (workspace/workspace-root))]
     (cond-> (skills/inject-skills
              (if workflow?
                (str base-prompt "\n\n"

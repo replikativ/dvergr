@@ -41,7 +41,6 @@
             [dvergr.room.registry :as rreg]
             [dvergr.substrate.config :as cfg]
             [dvergr.substrate.geschichte :as geschichte]
-            [dvergr.substrate.git :as git]
             [dvergr.system.rooms :as sys-rooms])
   (:import [java.lang.management ManagementFactory]))
 
@@ -1259,11 +1258,9 @@
    agent context writes to the isolated fork — nothing lands in the parent
    until merge! is called.
 
-   base-path controls where babashka.fs and git/* resolve relative paths.
-   Pass the worktree directory for task contexts.
-
-   Commands run through the jailed shell. git/* is always available and
-   uses git directly (already scoped to worktree).
+   Filesystem operations use the room's managed workspace or an explicit
+   host-provided base-path. The shell and structured Git use the managed
+   workspace.
 
    allowed-http-domains is a set of URL prefixes; non-empty restricts outbound HTTP.
 
@@ -1286,20 +1283,7 @@
           (geschichte/optional-workspace
            (runtime-ctx/selected-world spindel-ctx)))
         workspace  (geschichte/optional-workspace spindel-ctx)
-        filesystem (when workspace
-                     (geschichte/filesystem
-                      workspace))
-        ;; The agent's PROJECT is its room's OWN git repo (a per-room yggdrasil git
-        ;; system), not the daemon's cwd. Default `fs`/`git`/`proc` (and so the
-        ;; `require` workspace) to that worktree — resolved fork-aware under the
-        ;; room ctx — so write/update/require/commit happen in the room's repo,
-        ;; isolated from the dvergr source tree. A fork's ctx yields the fork's
-        ;; branched worktree automatically. When there's NO repo system (room-less
-        ;; ctxs: sidecar/tests, or the bare root room) we fall back to the isolated
-        ;; `.dvergr/workspace` clone — NEVER the host cwd / dvergr source tree.
-        cwd        (or base-path
-                       (when workspace "/")
-                       (git/safe-workspace-root))]
+        filesystem (when workspace (geschichte/filesystem workspace))]
     (binding [spindel/*world* spindel-ctx]
       ;; The agent's DATA lives in ITS room (fork-aware) — `*room*` = the room's own
       ;; datahike (messages store), `*kb*` = its knowledge base — never system-db.
@@ -1344,16 +1328,24 @@
       :world-binding binding-resolver})
     (ns-codec/add-codec-namespaces! sci-ctx)   ; cheshire.core / clojure.data.xml / dvergr.codec
     (ns-intake/add-intake-namespaces! sci-ctx boundary)
-    (ns-io/add-fs-ns!   sci-ctx :base-path cwd :filesystem filesystem
+    (ns-io/add-fs-ns!   sci-ctx :base-path base-path :filesystem filesystem
                         :workspace-resolver (when workspace workspace-resolver)
                         :filesystem-resolver
                         (when workspace
                           #(when-let [workspace (workspace-resolver)]
                              (geschichte/filesystem
                               workspace)))
+                        ;; An explicit physical directory belongs to the world
+                        ;; where the host installed it.
+                        :check-physical-access!
+                        #(when-let [active (spindel/current-world)]
+                           (when-not (identical? active spindel-ctx)
+                             (throw (ex-info "The host-provided filesystem is unavailable in a forked execution world"
+                                             {:type ::physical-workspace-refused
+                                              :muschel/denied true}))))
                         :effects boundary)
     ;; (proc folded into the muschel-backed babashka.process — add-bash-ns! in turn.clj)
-    (ns-io/add-git-ns!  sci-ctx :base-path cwd :workspace workspace
+    (ns-io/add-git-ns!  sci-ctx :workspace workspace
                         :workspace-resolver (when workspace workspace-resolver)
                         :effects boundary)
     (ns-kb/add-llm-ns!  sci-ctx agent-program-ceiling nil boundary)
