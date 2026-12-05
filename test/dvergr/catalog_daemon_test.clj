@@ -9,6 +9,9 @@
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing use-fixtures]]
             [dvergr.agent.experiment.runner :as runner]
+            [dvergr.agent.trajectory :as trajectory]
+            [dvergr.agent.trajectory-test :as trajectory-test]
+            [jsonista.core :as json]
             [dvergr.agent.review :as review]
             [dvergr.agent.run :as run]
             [dvergr.catalog.room :as room-wf]
@@ -433,15 +436,37 @@
                   (is (:schedule d))
                   (is (some #(clojure.string/includes? (str (:task %) (:schedule/task %)) "Simmis") rows)
                       (pr-str rows)))))
-            (testing "its Attempts export as trajectories: turns, tool calls, effects, verdict"
-              (let [[t] (ops/invoke *daemon* dvergr.principal/local-principal :attempt/export {:room (:room started) :limit 1})]
+            (testing "its Attempts export as trajectories: narrow by default, full for an admin"
+              (let [[t] (ops/invoke *daemon* dvergr.principal/local-principal :attempt/export {:room (:room started) :limit 1})
+                    [f] (ops/invoke *daemon* dvergr.principal/local-principal :attempt/export
+                                    {:room (:room started) :limit 1 :view "full"})]
                 (is (= 1.0 (:reward t)))
                 (is (= "room" (:verifier-trust t)))
+                (is (= [] (trajectory-test/schema-1-problems (json/read-value (json/write-value-as-string t)))))
                 (is (some #(= "tool-result" (:role %)) (:messages t)) (pr-str (:messages t)))
-                (is (some #(= "fs/write" (:effect %)) (:effects t)) (pr-str (:effects t))))
-              (let [{:keys [file count]} (ops/invoke *daemon* dvergr.principal/local-principal :attempt/export {:room (:room started) :file "competitors.jsonl"})]
+                (is (some #(= ["write_file"] (:tool-calls %)) (:messages t)) (pr-str (:messages t)))
+                (is (not-any? #(contains? % :content) (:messages t)) "narrow: no message text")
+                (is (pos? (get-in t [:effects :count])))
+                (is (= [] (trajectory-test/schema-1-problems (json/read-value (json/write-value-as-string f)))))
+                (is (str/includes? (get-in f [:environment :task]) "Simmis") "the task, the EnvironmentDef's")
+                (is (some #(string? (:content %)) (:messages f)))
+                (is (some #(= "fs/write" (:effect %)) (get-in f [:effects :receipts])) (pr-str (:effects f))))
+              (let [{:keys [file count]} (ops/invoke *daemon* dvergr.principal/local-principal :attempt/export {:room (:room started) :file "competitors.jsonl"})
+                    [header & lines] (trajectory/read-lines file)]
                 (is (pos? count))
-                (is (= count (clojure.core/count (clojure.string/split-lines (slurp file)))))))
+                (is (= count (clojure.core/count lines)))
+                (is (= "header" (get header "type")))
+                (is (= (mapv #(get % "attempt") lines) (get header "attempts")))
+                (testing "a real export is schema 1, narrow, its cell and startup ids present"
+                  (doseq [line lines]
+                    (is (= [] (trajectory-test/schema-1-problems line)) (pr-str line))
+                    (is (= "narrow" (get line "view"))))
+                  (let [line (first lines)]
+                    (is (every? some? (map #(get line %) ["bundle" "experiment" "repetition" "parent-run"]))
+                        (pr-str line))
+                    (is (some? (get-in line ["startup" "context-id"])) (pr-str (get line "startup")))
+                    (is (some? (get-in line ["startup" "inputs-id"])) (pr-str (get line "startup")))
+                    (is (not (str/includes? (json/write-value-as-string line) "Simmis")) "no task text")))))
             (testing "and its Scorecard says who vouches for the rewards"
               (let [[sc] (ops/invoke *daemon* dvergr.principal/local-principal :scorecard/list {:room (:room started)})]
                 (is (= ["room"] (:verifier-trust (ops/invoke *daemon* dvergr.principal/local-principal :scorecard/detail
@@ -723,6 +748,7 @@
     (testing "told after a silent finish, it answers: the Run's result is its reply, not the silence"
       (let [{:keys [done room]} (run "rivals-silent" (assoc base :outputs ["/out/list.md"]) silent-finisher)
             [a] (ops/invoke *daemon* dvergr.principal/local-principal :attempt/list {:room room :limit 1})
-            detail (ops/invoke *daemon* dvergr.principal/local-principal :attempt/detail {:room room :id (str (:id a))})]
+            detail (ops/invoke *daemon* dvergr.principal/local-principal :attempt/detail
+                               {:room room :id (str (:id a)) :view "full"})]
         (is (= 1.0 (get-in done [:result :summary 0 :reward-mean])) (pr-str (dissoc done :result)))
         (is (= "Done." (get-in detail [:evidence :result])) (pr-str (keys detail)))))))

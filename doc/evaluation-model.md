@@ -140,13 +140,15 @@ window. Workflow verification uses the cumulative denial counts. A capped
 log can accompany a certified verdict when verification has its complete
 evidence independently of the dropped receipts.
 
-A trajectory reports `effects-status` as `complete`, `truncated`, `unknown`
-or `unavailable`. A truncated log includes the retained receipts. An
-unavailable log has `effects: null`. An empty array denotes a known empty
-log. Older Attempts with a log at the 2,000-receipt cap have unknown
-completeness and their reported counts are lower bounds
-(`effects-totals.exact?` is false). Older Attempts without effect metrics
-have unknown completeness and null receipts and totals. Workflow grounds
+A trajectory's `effects` carries the totals (`count`, `denials`, `once`).
+Its full view (see Trajectory export below) adds `status`: `complete`,
+`truncated`, `unknown` or `unavailable`. A truncated log includes the
+retained receipts. An unavailable log has `receipts: null`. An empty array
+denotes a known empty log. Older Attempts with a log at the 2,000-receipt
+cap have unknown completeness and their reported counts are lower bounds
+(`effects.exact?` is false). Older Attempts without effect metrics have
+`effects: null` in the narrow view and unknown completeness, null counts and
+null receipts in the full one. Workflow grounds
 and source-overlap comparisons only use complete logs, and each workflow
 row reports its `grounds-status`.
 
@@ -483,6 +485,123 @@ one prefix and different rewards are a preference pair. A prefix, its action
 and its reward are a policy-gradient sample. tau2's trajectory log already
 has most of the first half.
 
+### Trajectory export
+
+`attempt_export {room view? environment? min-reward? limit? file?}`
+(`dvergr.agent.trajectory`) gives one JSON object per certified Attempt,
+newest first; with `file`, a JSON-lines file under the state root's
+`exports/`: a `header` line, then one `trajectory` line per Attempt, written
+one at a time. `attempt_detail {room id view?}` gives one Attempt in the same
+view. Each trajectory names its `schema`; this is schema 1. Every key of its
+view is always present, `null` when the Attempt has no value for it. A change
+to the keys or their types is a new schema (`dvergr.agent.trajectory/schema`,
+pinned by `dvergr.agent.trajectory-test`).
+
+**Views and access.** There are two views, and the view is the access check:
+
+- `narrow`, the default, needs room `:read`. It says who ran what and how it
+  went, and omits everything an Attempt read or wrote: the task, message
+  text, reasoning, tool inputs and results, the verifier's measurements, the
+  failure's text, the effect receipts, the case's content id.
+- `full` needs room `:admin` (`dvergr.ops/specification`: the action of both
+  ops is `:admin` for any view other than `narrow`). It is the narrow view
+  plus all of that. `attempt_detail`'s full view is the Attempt itself, with
+  its evidence (transcript, calls, traces, captured files, result), task and
+  metrics.
+
+A file is also `:admin` on `[:global]` (the host's state root). The two
+startup ids hash whole values, so they confirm an exact guess of the system
+prompt, tools and task; this is accepted, since they group a cell.
+
+A **header** line is `type` (`header`), `schema`, `view`, `basis` (`{observed-at}`:
+when the live fields were read, ms since the epoch) and `attempts` (the ids of
+the trajectories that follow, in order).
+
+A **trajectory**, in both views:
+
+| Key | Type | What |
+|---|---|---|
+| `type` | string | `trajectory` |
+| `schema` | integer | `1` |
+| `view` | string | `narrow` or `full` |
+| `attempt` | uuid string | the Attempt |
+| `run` | uuid string or null | its Run |
+| `parent-run` | uuid string or null | the Run its Run ran under (a benchmark job's, a hiring Run's) |
+| `candidate` | string | the AgentDef id |
+| `model` | string or null | the model the candidate ran |
+| `environment` | object | `id` (string); full adds `content-id` (uuid string: the case) and `task` (the EnvironmentDef's task, a value) |
+| `experiment` | uuid string or null | the ExperimentDef's content id, for an experiment's cell |
+| `repetition` | integer or null | the cell's repetition. `experiment`, `candidate`, the case and `repetition` are the cell a resume keys on; one cell may have several Attempts (a stale cell re-runs), the newest is the cell's |
+| `seed` | value or null | the seed of the faults the environment injects (`:world :effects :faults`) |
+| `bundle` | uuid string or null | the workflow bundle's content id, for a catalog room workflow |
+| `startup` | object | `context-id` (uuid string or null: the content id of what the model started with: the system prompt as sent, the tools offered, the task), `inputs-id` (uuid string or null: what the Run resolved at its start, `program/run-inputs`; what a resume compares), `drift` (boolean: a model's registry entry changed during the Run, so no single inputs id holds) |
+| `status` | string | `completed`, `failed` or `cancelled` |
+| `verdict?` | boolean | whether it says something about the candidate (`experiment/verdict?`); train on rewards only where true |
+| `reward` | number | the verifier's scalar reward, whole |
+| `checks` | array | each check as `{name, pass}` (pass: the check was `true`), by name |
+| `verifier-trust` | string or null | `trusted`, `room` or `ad-hoc` |
+| `timed-out?` | boolean | its Run was stopped at the environment's deadline |
+| `failure` | object or null | `type`: why it did not complete (`model`: the candidate's own failure, a verdict; any other type a fault of the path to the model); full adds `cause` (a value) |
+| `started-at`, `elapsed-ms` | integer or null | when the evaluation started (ms since the epoch), how long it took |
+| `spend` | spend or null | what the candidate cost (below) |
+| `judge-spend` | spend or null | what judging it cost: the experiment's cost, not the candidate's |
+| `settlement` | object | `status` (string or null: what became of its world, `discarded`, `review`, `merged`, …) and `observed-at` (when that was read): live, so a later read can differ; there is no `final?` |
+| `effects` | object or null | `count`, `denials` (by handler), `once`; full adds `status`, `retained`, `exact?` and `receipts` (above) |
+| `messages` | array | the Run's chat, every message in order (below) |
+| `capture` | object | `{status: "disabled"}`: no Run captures its model requests yet |
+
+The full view adds `verification` (a value or null): what the verifier
+measured beside its checks, or a `$omitted` marker with its size (`chars`)
+when it is longer than 16384 characters as EDN.
+
+A **spend** is `microdollars` (integer, what was paid), `tokens` (`input`
+including cached input, `output`, `cache-read`, `cache-write`, `reasoning`:
+each an integer, or null when the provider did not report it), `priced?`
+(boolean: false when a model had no price), `notional-microdollars` (integer:
+the same tokens at list price for a subscription model, else the cost),
+`by-model` (model id → the same four keys) and `basis` (`receipt`: what the
+Attempt's receipt recorded, priced with the registry at the time of the
+Attempt).
+
+A **message** is `id` (uuid string), `seq` (its index), `role` (string),
+`chars` (the content's size in Unicode code points), `tool-calls` (the names
+of the tools it called), `compacted?` (boolean) and `compacted-message-ids`
+(array of message ids, or null). The full view adds `content` and
+`reasoning` (values), `turn` (integer or null), `tool-uses` (`{id, name,
+input}`, the calls as the model made them), `tool-use-id` (the call a tool
+result answers), `output-tokens` and `created-at` (ms since the epoch). The
+chat keeps no per-turn cost, latency or input tokens: `spend` covers the
+whole Run. A compaction marks the messages it covered `compacted?` and adds a
+`system` summary, `compacted?` too, whose `compacted-message-ids` lists them:
+from the summary on, the model saw the summary in their place. A protocol
+Run (tau2, BIRD, SpreadsheetBench, AutomationBench, BFCL) keeps its
+conversation in the Attempt's evidence instead, and its `messages` is empty;
+`attempt_detail`'s full view shows it under `evidence`.
+
+**Values.** A value the schema does not fix (a task, a tool input, a
+verifier's measurements, a failure's cause, an effect's resource, the
+`denials`) is written in one domain (`dvergr.agent.trajectory.json`): strict
+JSON for nil, booleans, strings, integers within ±(2^53−1), finite doubles,
+vectors and maps whose keys are all simple keywords (a key that starts with
+`$` gets one more `$`); anything else as `{"$edn": "…"}`, its EDN, when it is
+of the EDN subset (nil, booleans, strings, integers, BigInts, finite doubles,
+BigDecimals, keywords, symbols, collections, `#uuid`, `#inst`), at most 64
+deep and 64 KiB, and reads back equal; otherwise `{"$omitted":
+"unrepresentable", "type": …}`. So a map with both `:a` and `"a"` is EDN,
+never an object with two equal keys, and `1` and `1.0` stay an integer and a
+double. `dvergr.agent.trajectory.json/decode` reverses it. A file is UTF-8,
+and a string that has no UTF-8 encoding (a lone surrogate) is `$omitted`,
+never replaced.
+
+**What a Run keeps of its start.** A Run records the content ids of what its
+model started with (`:context-id`, `program/context-id`; `:inputs-id`), never
+the values: no system prompt, tool list or task is stored beside the Run's
+own chat, which is evidence and read only in the full view. The model's part
+of the inputs is an allowlist of the registry fields that shape its requests
+(`program/run-inputs`); a field a host adds to an entry never reaches it. The
+file tools name workspace-relative paths, never the host's, so a transcript
+does not carry where a workspace lives.
+
 ## Caveats, stated plainly
 
 - **Terminal-only rewards make SMC equal to best-of-N.** tau2 and the
@@ -502,12 +621,11 @@ has most of the first half.
   real but cannot be requested by a client. `claude -p` gives no logprobs,
   token ids or seeds, ever. So now: export successful trajectories and
   same-prefix preference pairs as data. RL needs a policy we serve.
-  Trajectory export exists: `attempt_export {room min-reward? file?}`
-  (`dvergr.agent.trajectory`) gives one JSON object per certified Attempt with
-  the task, the candidate and model, every model turn with its tool calls and
-  results, the effects on its world (receipts with idempotency and result
-  digests, from the Attempt's effect log) and the verdict (reward, checks,
-  verifier trust, spend). Preference pairs are not built yet.
+  Trajectory export exists (Trajectory export above, schema 1): one JSON
+  object per certified Attempt, narrow for a room reader, and for a room
+  administrator the full view with the task, every model turn with its tool
+  calls and results and the effect receipts. Preference pairs are not built
+  yet.
 - **Providers are nondeterministic.** Branches are samples, not replays.
 
 ## Order of work

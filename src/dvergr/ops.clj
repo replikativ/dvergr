@@ -830,6 +830,9 @@
      :adopt (str "room_merge {room: <world>, expect-state: <review.state>} adopts one attempt; "
                  "room_discard {room: <world>} drops one")}))
 (def ^:private AgentId [:string {:description "agent id"}])
+(def ^:private TrajectoryView
+  [:enum {:description "narrow (default; room read) or full (room admin: transcript, tool inputs and results)"}
+   "narrow" "full"])
 
 ;; ============================================================================
 ;; Authorization: what each op acts on
@@ -857,6 +860,13 @@
    whole capability, so `:admin`; a worker's is a `:write`."
   [{:keys [profile]}]
   (if (= "developer" profile) :admin :write))
+
+(defn- by-view
+  "The full view of an Attempt (`attempt_export`, `attempt_detail`) shows its
+   transcript, tool inputs and results: the room's `:admin`. The narrow one
+   is a read. Anything but an absent view or `narrow` asks for `:admin`."
+  [{:keys [view]}]
+  (if (or (nil? view) (= "narrow" (name view))) :read :admin))
 
 (defn- using-agent
   "An `:also`: the agent `k` names is put to work (its budget, its tools)."
@@ -1258,45 +1268,58 @@
                                         run (assoc :run-id (or (parse-uuid run) (throw (ex-info (str "Not a Run id: " run) {:run run})))))))))}
 
    :attempt/export
-   {:doc (str "A room's certified Attempts as trajectories, training and analysis data: the task, "
-              "the candidate and model, every model turn with its tool calls and results, the "
-              "effects on the Attempt's world (receipts: kind, resource, decision, idempotency, "
-              "digest) and the verdict (reward, checks, verifier trust, spend). Inline (at most "
-              "`limit`, default 20), or with `file` written as JSON lines under the state root's "
-              "exports/ directory. `min-reward` keeps only Attempts scoring at least that.")
+   {:doc (str "A room's certified Attempts as trajectories (schema 1, doc/evaluation-model.md), "
+              "newest first. `view` narrow (the default, room read): the candidate, model, "
+              "environment id and experiment cell, the content ids of what the model started with, "
+              "the verdict (status, reward, each check's pass, verifier trust, the failure's type), "
+              "timing, spend, settlement, effect counts, and per message its role, size and the "
+              "tools it called; no task, message text, tool input or result. `view` full (room "
+              "admin) adds those: the task, every message with its tool calls and results, the "
+              "verifier's measurements, the failure's cause, the effect receipts. Inline (at most "
+              "`limit`, default 20), or with `file` written as JSON lines (a header, then one "
+              "trajectory per line) under the state root's exports/ directory. `min-reward` keeps "
+              "only Attempts scoring at least that.")
     ;; A write: with `file` it creates or overwrites a file, so it must not be a
     ;; GET (the HTTP API routes reads as GETs, which a cross-site page can issue).
-    :authz {:action :read
+    :authz {:action by-view
             ;; `file` writes under the host's state root
             :also (fn [_ args] (when (:file args) [[:admin [:global]]]))}
     :kind :write
     :schema [:map [:room Room]
+             [:view {:optional true} TrajectoryView]
              [:limit {:optional true} [:int {:min 1 :max 1000 :description "max attempts (default 20)"}]]
              [:environment {:optional true} [:string {:description "environment id"}]]
              [:min-reward {:optional true} [:double {:description "keep Attempts scoring at least this"}]]
              [:file {:optional true} [:re {:description "a file name under exports/, e.g. competitors.jsonl"}
                                       #"^[A-Za-z0-9][A-Za-z0-9._-]*\.jsonl$"]]]
-    :impl (fn [daemon {:keys [room limit environment min-reward file]}]
+    :impl (fn [daemon {:keys [room view limit environment min-reward file]}]
             (when-let [r (resolve-room daemon room)]
-              (let [ts (trajectory/trajectories
-                        r (cond-> {:limit (or limit (if file 1000 20))}
-                            environment (assoc :environment-id (keyword environment))
-                            min-reward (assoc :min-reward min-reward)))]
+              (let [view (trajectory/view view)
+                    opts (cond-> {:limit (or limit (if file 1000 20)) :view view}
+                           environment (assoc :environment-id (keyword environment))
+                           min-reward (assoc :min-reward min-reward))]
                 (if file
                   (let [path (paths/path (str "exports/" file))]
-                    {:file path :count (trajectory/write-jsonl! path ts)})
-                  ts))))}
+                    {:file path :count (trajectory/export! r path opts)})
+                  (vec (trajectory/trajectories r (trajectory/attempts r (dissoc opts :view))
+                                                {:view view :observed-at (System/currentTimeMillis)}))))))}
 
    :attempt/detail
-   {:doc "One certified Attempt with its evidence: transcript, calls, traces, result."
-    :authz {:action :read} ; `id` is looked up in `room` only
+   {:doc (str "One certified Attempt. `view` narrow (the default, room read): its trajectory as "
+              "attempt_export gives it, no task, message text, tool input or result. `view` full "
+              "(room admin): the Attempt with its evidence (transcript, calls, traces, captured "
+              "files, result), task and metrics.")
+    :authz {:action by-view} ; `id` is looked up in `room` only
     :kind :read
-    :schema [:map [:room Room] [:id [:string {:description "attempt id"}]]]
-    :impl (fn [daemon {:keys [room id]}]
+    :schema [:map [:room Room] [:id [:string {:description "attempt id"}]]
+             [:view {:optional true} TrajectoryView]]
+    :impl (fn [daemon {:keys [room id view]}]
             (when-let [r (resolve-room daemon room)]
-              (attempt-data (some-> (:store r)
-                                    (rstore/-load-attempt (rstore/conversation-id r) (uuid-arg id)))
-                            {:full? true})))}
+              (when-let [a (some-> (:store r)
+                                   (rstore/-load-attempt (rstore/conversation-id r) (uuid-arg id)))]
+                (if (= :full (trajectory/view view))
+                  (assoc (attempt-data a {:full? true}) :view "full")
+                  (trajectory/trajectory r a {:view :narrow})))))}
 
    :scorecard/list
    {:doc "Completed Scorecards of a room, newest first, each with its leaderboard (candidates ranked by reward, then cost per pass)."

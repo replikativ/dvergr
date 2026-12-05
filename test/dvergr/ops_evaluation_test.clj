@@ -146,9 +146,14 @@
                 (is (map? (:spend row)))
                 (is (number? (:dollars (:spend row))))
                 (is (not (contains? row :evidence)) "list rows carry no evidence"))
-              (let [one (ops/invoke daemon dvergr.principal/local-principal :attempt/detail {:room "ops-evaluation-test" :id (:id (first rows))})]
-                (is (= (:id (first rows)) (:id one)))
-                (is (contains? one :evidence) "detail carries the evidence"))
+              (let [one (ops/invoke daemon dvergr.principal/local-principal :attempt/detail
+                                    {:room "ops-evaluation-test" :id (:id (first rows)) :view "full"})
+                    narrow (ops/invoke daemon dvergr.principal/local-principal :attempt/detail
+                                       {:room "ops-evaluation-test" :id (:id (first rows))})]
+                (is (= (:id (first rows)) (:id one) (:attempt narrow)))
+                (is (contains? one :evidence) "the full detail carries the evidence")
+                (is (= "narrow" (:view narrow)) "a detail is narrow unless asked for full")
+                (is (not (contains? narrow :evidence))))
               (is (= 1 (count (ops/invoke daemon dvergr.principal/local-principal :attempt/list
                                           {:room "ops-evaluation-test" :environment "ops-test/t1"}))))))
           (testing "runs are listed and readable one by one"

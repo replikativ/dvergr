@@ -143,8 +143,16 @@ traces calls for another evaluation on disjoint tasks.
 
 A REPL, an MCP caller and a program running inside SCI can all be clients of
 the same host. Their capabilities and outputs differ. `attempt_export` reads
-persisted Attempt data; training on rewards should select `verdict?` and
-check `effects-status` before using a trace for effect comparisons. The SCI
+persisted Attempt data in one of two views. The default, `narrow`, is what a
+room reader gets: the candidate and model, the cell, the content ids of what
+the model started with, the verdict, spend, settlement, effect counts and a
+skeleton per message (role, size, the tools it called), with no task, message
+text, tool input or result. `full` needs the room's `:admin` and adds those,
+which is what training on the trace itself needs. `attempt_detail` takes the
+same `view`; its full view is the Attempt with its evidence. Training on
+rewards should select `verdict?` and, in the full view, check
+`effects.status` before using a trace for effect comparisons (see
+[the export schema](evaluation-model.md#trajectory-export)). The SCI
 `dvergr.agent/run-experiment!` runs a child experiment with host-offered setups
 and verifiers and an owned budget. A nested call in a Room is ordinary
 composition when the outer program consumes its returned report. As a

@@ -645,13 +645,20 @@
    room
    #(effects/perform! % {:effect :fs/read :resource {:path "a"}} (constantly "content"))))
 
-(defn- export-rows [room attempts]
-  (let [file (.toFile (java.nio.file.Files/createTempFile "attempt-evidence-" ".jsonl"
-                                                          (make-array java.nio.file.attribute.FileAttribute 0)))]
-    (try
-      (trajectory/write-jsonl! file (mapv #(trajectory/trajectory room %) attempts))
-      (mapv json/read-value (str/split-lines (slurp file)))
-      (finally (.delete file)))))
+(defn- export-rows
+  "`attempts` of `room` exported to a file in `view`, read back: the
+   trajectory lines after the header."
+  ([room attempts] (export-rows room attempts :narrow))
+  ([room attempts view]
+   (let [file (.toFile (java.nio.file.Files/createTempFile "attempt-evidence-" ".jsonl"
+                                                           (make-array java.nio.file.attribute.FileAttribute 0)))
+         opts {:view view :observed-at (System/currentTimeMillis)}]
+     (try
+       (trajectory/write-jsonl! file (trajectory/header attempts opts) (trajectory/trajectories room attempts opts))
+       (let [[header & rows] (mapv json/read-value (str/split-lines (slurp file)))]
+         (is (= "header" (get header "type")))
+         (vec rows))
+       (finally (.delete file))))))
 
 (deftest jsonl-distinguishes-verdicts-and-faults-with-the-same-status
   (let [attempt (fn [kind]
@@ -677,12 +684,14 @@
                        (dotimes [_ 2000]
                          (effects/perform! boundary {:effect :fs/read :resource {:path "a"}} (constantly nil)))))
             attempt (get-in outcome [:value :attempt])
-            [row] (export-rows room [attempt])
-            totals (get row "effects-totals")
-            receipts (get row "effects")]
+            [row] (export-rows room [attempt] :full)
+            [narrow] (export-rows room [attempt])
+            receipts (get-in row ["effects" "receipts"])]
         (is (= true (get row "verdict?")))
-        (is (= "truncated" (get row "effects-status")))
-        (is (= {"count" 2001 "retained" 2000 "once" 1 "denials" {"blocked" 1} "exact?" true} totals))
+        (is (= {"count" 2001 "once" 1 "denials" {"blocked" 1}} (get narrow "effects"))
+            "a reader sees the totals, no receipts")
+        (is (= {"status" "truncated" "count" 2001 "retained" 2000 "once" 1 "denials" {"blocked" 1} "exact?" true}
+               (dissoc (get row "effects") "receipts")))
         (is (= 2000 (count receipts)))
         (is (every? #(= "fs/read" (get % "effect")) receipts)))
       (finally (d/close-room! room) (dh/release conn) (dh/delete-database cfg)))))
