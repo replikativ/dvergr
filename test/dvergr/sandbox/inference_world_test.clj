@@ -157,9 +157,13 @@
           (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Shell operations need a room workspace"
                                 (bash/make-host {})))
           (testing "an explicitly supplied host can still use its own workspace"
-            (let [host (bash/make-host {:workspace (str dir)})]
+            (let [host (bash/make-host {:workspace (str dir)})
+                  other-host (bash/make-host {:workspace (str (fs/create-dirs (fs/path dir "other")))})]
               (is (= 0 (:exit (bash/run owner "echo explicit > state.txt" :host host))))
-              (is (= "explicit\n" (slurp (str (fs/path dir "state.txt")))))))))
+              (is (= "explicit\n" (slurp (str (fs/path dir "state.txt")))))
+              (is (= 0 (:exit (bash/run owner "mkdir nested && cd nested" :host host))))
+              (is (= "/nested\n" (:stdout (bash/run owner "pwd" :host host))))
+              (is (= "/\n" (:stdout (bash/run owner "pwd" :host other-host))))))))
       (finally
         (spindel/release-world! root)
         (fs/delete-tree dir)))))

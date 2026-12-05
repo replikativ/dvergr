@@ -397,17 +397,19 @@
                            filesystem)
                        (fs.mount/make filesystem mounts))
                      filesystem)]
-    (hb/make {:fs filesystem
-              ;; `:jail {:mirror dir :commands [...] …}`: real programs, under
-              ;; bubblewrap over a mirror of the worktree (dvergr.intake.jail)
-              :fallback-host (if jail
-                               (jail/host
-                                (host.jvm/make) filesystem (:mirror jail) jail)
-                               (host.jvm/make))
-              ;; Git over the workspace's repository: muschel's builtin, locked
-              :builtins (cond-> builtins
-                          (map? workspace) (assoc "git" (locked-git (:conn workspace))))
-              :fallback-allowlist (into (set fallback-allowlist) (:commands jail))})))
+    (with-meta
+      (hb/make {:fs filesystem
+                ;; `:jail {:mirror dir :commands [...] …}`: real programs, under
+                ;; bubblewrap over a mirror of the worktree (dvergr.intake.jail)
+                :fallback-host (if jail
+                                 (jail/host
+                                  (host.jvm/make) filesystem (:mirror jail) jail)
+                                 (host.jvm/make))
+                ;; Git over the workspace's repository: muschel's builtin, locked
+                :builtins (cond-> builtins
+                            (map? workspace) (assoc "git" (locked-git (:conn workspace))))
+                :fallback-allowlist (into (set fallback-allowlist) (:commands jail))})
+      {::session-key (if (map? workspace) (:id workspace) (random-uuid))})))
 
 (defonce ^{:doc "Embedder hook: (fn [chat-ctx] {\"/drive\" <muschel FS>, …})
   or nil. Consulted once per host build (per workspace); errors are
@@ -475,12 +477,11 @@
 
    Stored under `[:dvergr/bash-session WORKSPACE-ID]`."
   ([chat-ctx] (get-or-create-session! chat-ctx nil))
-  ([chat-ctx explicit-host?]
+  ([chat-ctx session-key]
    (let [world-of #(chat-ctx/selected-execution-context chat-ctx)
          world (world-of)
-         key (if explicit-host?
-               ::explicit-host
-               (:id (require-workspace (geschichte/optional-workspace world))))
+         key (or session-key
+                 (:id (require-workspace (geschichte/optional-workspace world))))
          path (session-path key)]
      (binding [spindel/*world* world]
        (or (spindel/get-in-world world (conj path :session))
@@ -663,7 +664,9 @@
                         process      dproc/*current-process*}}]
   (try
     (let [shell-host (or host (get-or-create-host! chat-ctx))
-          sess (get-or-create-session! chat-ctx (some? host))
+          sess (if-let [session-key (::session-key (meta shell-host))]
+                 (get-or-create-session! chat-ctx session-key)
+                 (msession/atom-session (make-sandboxed-env {:cwd "/"})))
           ;; The session was seeded with a sanitised env at creation
           ;; time (make-sandboxed-env), so the snapshot is already
           ;; secret-free. Pass it as the explicit starting env so
