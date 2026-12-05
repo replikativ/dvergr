@@ -404,7 +404,7 @@
                       (invalid! "Checkpoint prediction cannot use a host workspace override"
                                 ::checkpoint-workspace-override {}))
                     (evaluation/with-checkpoint-world! room world-parent checkpoints read-inputs))
-                  (binding [spindel/*world* (:ctx world-parent)]
+                  (spindel/with-world (:ctx world-parent)
                     (read-inputs))))))]
     (into {}
           (for [candidate (:experiment/candidates experiment)

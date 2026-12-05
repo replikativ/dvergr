@@ -124,7 +124,7 @@
                        (swap! room-sandboxes assoc rid c)
                        c))]
     (retired/check! code)
-    (binding [spindel/*world* world]
+    (spindel/with-world world
       (allocation/call-with-scope (fn [] (sci/eval-string* sci-ctx code))))))
 
 (defn- room-post!
@@ -982,7 +982,7 @@
 (defn- run-fork-action!
   "Execute a confirmed fork action and show the result in the tree footer."
   [signals action room]
-  (let [res (binding [spindel/*world* (:ctx room)]
+  (let [res (spindel/with-world (:ctx room)
               (case action
                 :merge   (forks/merge! room)
                 :discard (forks/discard! room)))
@@ -1114,7 +1114,7 @@
         ;; so it can be merged or discarded later.
         (= key "f")
         (when-let [room (selected-room (tree-c/selected-node @(:tree signals)))]
-          (binding [spindel/*world* (:ctx room)]
+          (spindel/with-world (:ctx room)
             (forks/fork! room)))
 
         ;; `m` — merge the selected FORK back into its parent. Pressing `m` IS the
@@ -1134,7 +1134,7 @@
                   (submit!
                    (fn []
                      (let [res (try
-                                 (binding [spindel/*world* (:ctx room)] (forks/reconcile-merge! room))
+                                 (spindel/with-world (:ctx room) (forks/reconcile-merge! room))
                                  (catch Exception t {:ok? false :error (.getMessage t)}))
                            msg (cond
                                  (and (:ok? res) (:reconciled res))
@@ -1432,7 +1432,7 @@
 
 (defn- start-spinner-driver! [{:keys [world signals]} own!]
   (let [{:keys [status spinner]} signals]
-    (binding [spindel/*world* world]
+    (spindel/with-world world
       (own-task! own!
                  (spindel/task-with {:fork-local true}
                                     (loop []
@@ -1490,7 +1490,7 @@
            (publish! #(when (and (identical? token @selected) (= rid @current-id))
                         (reset! status :idle)))))))
     (own! #(turn/unwatch-room-turns! watch-key))
-    (binding [spindel/*world* world]
+    (spindel/with-world world
       (own-task! own!
                  (spindel/task-with {:fork-local true}
                                     (loop []
@@ -1508,7 +1508,7 @@
 
 (defn- room-view-data [rid expanded?]
   (when-let [room (rreg/lookup rid)]
-    (binding [spindel/*world* (:ctx room)]
+    (spindel/with-world (:ctx room)
       {:room-id rid
        :title (:title room)
        :participants (vec (keys @(:participants room)))
@@ -1517,12 +1517,12 @@
        :fork-detail (forks/detail room)})))
 
 (defn- tree-view-data [daemon-world tree]
-  (binding [spindel/*world* daemon-world]
+  (spindel/with-world daemon-world
     (let [room-stats (into {}
                            (keep (fn [node]
                                    (when-let [room (rreg/lookup (:id node))]
                                      [(:id node)
-                                      (binding [spindel/*world* (:ctx room)]
+                                      (spindel/with-world (:ctx room)
                                         (rstats/room-stats room))])))
                            (mapcat #(tree-seq (comp seq :children) :children %) (:roots tree)))
           agent-stats (into {} (map (fn [{:keys [id]}] [id (stats/get-stats id {:summary? false})])) (:agents tree))]
@@ -1574,7 +1574,7 @@
                                 (when-not error?
                                   (reset! source value)
                                   (wake!))))))
-    (binding [spindel/*world* world]
+    (spindel/with-world world
       (let [selection (spindel/spin
                        [(iv/get-new (spindel/track view-mode))
                         (iv/get-new (spindel/track current-room))
@@ -1600,7 +1600,7 @@
 (defn- start-background-work! [world publish! own!]
   (let [jobs (spindel/mailbox world)]
     (own! #(spindel/release! jobs))
-    (binding [spindel/*world* world]
+    (spindel/with-world world
       (own-task! own!
                  (spindel/task-with {:fork-local true}
                                     (loop []

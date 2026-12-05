@@ -695,7 +695,7 @@
         candidate (case (get-in agent [:agent/metadata :conversation/harness] :dvergr)
                     :dvergr (dvergr-candidate episode agent)
                     :reference (reference-candidate episode agent agent-generate))]
-    (binding [spindel/*world* (:ctx room)]
+    (spindel/with-world (:ctx room)
       ;; Branches attach fresh handlers bound to their own episode.
       (d/join room (assoc (:participant candidate) :factory nil))
       (d/join room (customer episode user)))
@@ -804,7 +804,7 @@
       (try
         (let [candidate (attach! episode agent agent-generate user)]
           (vreset! candidate* candidate)
-          (binding [spindel/*world* (:ctx room)]
+          (spindel/with-world (:ctx room)
             ;; The customer logs the greeting on arrival like every candidate
             ;; message, which counts a step; the greeting is not a tau2 step.
             (swap! (:state episode) update :steps dec)
@@ -879,7 +879,7 @@
             candidate (attach! episode agent agent-generate user)]
         (try
           (set-world! room ((:initial-world domain) task))
-          (binding [spindel/*world* (:ctx room)]
+          (spindel/with-world (:ctx room)
             ;; The customer logs the greeting on arrival like every candidate
             ;; message, which counts a step; the greeting is not a tau2 step.
             (swap! (:state episode) update :steps dec)
@@ -951,7 +951,7 @@
                  candidate (attach! episode agent agent-generate user)]
              (try
                ((:after-greeting candidate))
-               (binding [spindel/*world* (:ctx room)]
+               (spindel/with-world (:ctx room)
                  (d/post! room (d/message :customer :agent (:content pending) nil {:role :user :plain? true})))
                (when (= ::timeout (deref (:ended episode) timeout-ms ::timeout))
                  (end! episode :timeout))

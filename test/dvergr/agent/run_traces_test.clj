@@ -23,7 +23,7 @@
                   chat-agent/messages->api-format (fn [messages _ _] messages)
                   model/chat (fn [_ _] {:content task :usage {:input-tokens 1 :output-tokens 1}
                                         :stop-reason :end-turn})]
-      (binding [spindel/*world* (:ctx room)]
+      (spindel/with-world (:ctx room)
         (let [h (program/hire! room team :writer {:task task :settlement :discard})]
           (is (= :completed (:run/status (spindel/value (program/owned-result h) 30000 ::timeout))))
           (program/run-chat-id (program/run-id h)))))))

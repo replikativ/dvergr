@@ -89,7 +89,7 @@
   "A Run world of `room` that writes a KB commit and committed, staged and
    uncommitted workspace files; returns its world and bases."
   [room {:keys [kb repo]} tag]
-  (let [rw (binding [spindel/*world* (:ctx room)] (world/open! room (random-uuid) :review))
+  (let [rw (spindel/with-world (:ctx room) (world/open! room (random-uuid) :review))
         ww (:ctx (:work rw))
         hk (systems/system ww kb)
         conn (gs/gy-connection (systems/system ww repo))]

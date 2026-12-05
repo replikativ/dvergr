@@ -72,7 +72,7 @@
                                   {:id :fixture
                                    :program {:kind :scripted :reply reply}})]
       (try
-        (binding [spindel/*world* (:ctx room)]
+        (spindel/with-world (:ctx room)
           (let [computation (evaluation/evaluate room team :fixture
                                                  (evidence/definition)
                                                  (evidence/evaluator))

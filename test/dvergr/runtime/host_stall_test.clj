@@ -19,7 +19,7 @@
 
 (defn- in-world [f]
   (let [w (rctx/world)]
-    (try (binding [spindel/*world* w] (f))
+    (try (spindel/with-world w (f))
          (finally
            (spindel/release-world! w)
            (is (true? (spindel/await-complete w 5000 false)) "the world completes")))))

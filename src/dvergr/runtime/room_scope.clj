@@ -51,7 +51,7 @@
     (throw (ex-info "A room task is started from the host" {:type ::in-body})))
   (let [control (spindel/stream w)
         pos (spindel/position control)
-        task (binding [spindel/*world* w]
+        task (spindel/with-world w
                (spindel/task-with
                 {:fork-local true}
                 (loop [p pos]
@@ -106,7 +106,7 @@
   (host/refuse-in-body! "room-scope/spawn!" {})
   (if owner
     (owner-spawn! owner f)
-    (binding [spindel/*world* w] (f))))
+    (spindel/with-world w (f))))
 
 (defn close!
   "Cancel `owner` and wait up to `timeout-ms` until it and everything it ran

@@ -68,8 +68,9 @@
         ;; unkeyed `for` items and repeated reads (#406).
         ;; ead3734a: validate sandbox item work against its owning task scope.
         ;; #418: join managed fork cleanup before a room releases its stores.
+        ;; feat/sp-facade: the `sp` facade (with-world, current-world, Clojure sequence names).
         org.replikativ/spindel     {:git/url "https://github.com/replikativ/spindel"
-                                    :git/sha "4707272059dada7d773bca389954a098c8b83d83"
+                                    :git/sha "6216a6caaa8467ade2de9bf3030e269304d37ee9"
                                     :exclusions [org.replikativ/yggdrasil]}
         ;; probabilistic inference in forkable worlds, split out of spindel:
         ;; the sandbox's infer/ and dist/ namespaces (foerster.core, .dist).
@@ -83,8 +84,9 @@
         ;; 7b67d0be: Foerster on Spindel's final namespaces.
         ;; 5e8b04bb (#120): cancellation at a chain's start.
         ;; d3bd13cc (#121): on Spindel 6d1210d3; a parked inference's cancel.
+        ;; deps/sp-facade: on spindel feat/sp-facade (with-world).
         org.replikativ/foerster    {:git/url "https://github.com/replikativ/foerster"
-                                    :git/sha "7b18c2fb38bd9a32e0b013dcb80aec83f52d76c7"
+                                    :git/sha "c4e09a31f1c4dfaf15d7fcac3e25528902862a22"
                                     :exclusions [org.replikativ/spindel]}
 
         ;; muschel — bash → AST → safely runnable shell.
@@ -201,7 +203,7 @@
                        io.forward/clojure-mail {:mvn/version "1.0.8"} ; mail intake
                        org.replikativ/briefkasten {:mvn/version "0.1.2"} ; briefkasten (mail)
                        org.replikativ/spindel-tui {:git/url "https://github.com/replikativ/spindel-tui"
-                                                   :git/sha "92f19902ff3c029b20fb8ed70064e0bbec8c7002"}
+                                                   :git/sha "2c9bfae23f6f41cb94ee9fb4128e35f06d10d50b"}
                        org.replikativ/pg-datahike {:mvn/version "0.1.319"}
                        org.xerial/sqlite-jdbc {:mvn/version "3.50.3.0"}
                        org.replikativ/rechentafel {:mvn/version "0.1.11"} ; SpreadsheetBench
@@ -219,7 +221,7 @@
                        io.forward/clojure-mail {:mvn/version "1.0.8"} ; mail intake
                        org.replikativ/briefkasten {:mvn/version "0.1.2"} ; briefkasten (mail)
                        org.replikativ/spindel-tui {:git/url "https://github.com/replikativ/spindel-tui"
-                                                   :git/sha "92f19902ff3c029b20fb8ed70064e0bbec8c7002"}
+                                                   :git/sha "2c9bfae23f6f41cb94ee9fb4128e35f06d10d50b"}
                        org.replikativ/pg-datahike {:mvn/version "0.1.319"}
                        org.xerial/sqlite-jdbc {:mvn/version "3.50.3.0"}
                        org.replikativ/rechentafel {:mvn/version "0.1.11"} ; SpreadsheetBench
@@ -283,7 +285,7 @@
                        org.replikativ/scriptum    {:local/root "../scriptum"}
                        org.replikativ/yggdrasil   {:local/root "../yggdrasil" :exclusions [is.simm/partial-cps]}
                        org.replikativ/spindel-tui {:git/url "https://github.com/replikativ/spindel-tui"
-                                                   :git/sha "92f19902ff3c029b20fb8ed70064e0bbec8c7002"}
+                                                   :git/sha "2c9bfae23f6f41cb94ee9fb4128e35f06d10d50b"}
                        org.replikativ/muschel     {:local/root "../muschel"}}}
 
   ;; CLI: the user-facing entry. Starts daemon + nREPL + TUI.
@@ -293,7 +295,7 @@
   ;; because spindel-tui is on the classpath via this alias.
   :cli {:extra-paths ["src-clients"]
         :extra-deps  {org.replikativ/spindel-tui {:git/url "https://github.com/replikativ/spindel-tui"
-                                                  :git/sha "92f19902ff3c029b20fb8ed70064e0bbec8c7002"}
+                                                  :git/sha "2c9bfae23f6f41cb94ee9fb4128e35f06d10d50b"}
                       metosin/reitit-ring {:mvn/version "0.7.2"} metosin/reitit-malli {:mvn/version "0.7.2"} metosin/reitit-middleware {:mvn/version "0.7.2"} metosin/reitit-swagger {:mvn/version "0.7.2"} io.github.nextjournal/markdown {:mvn/version "0.7.222"} ; web (reitit, sans swagger-ui — add reitit-swagger-ui for the /docs page)
                       io.forward/clojure-mail    {:mvn/version "1.0.8"}    ; mail intake
                       org.replikativ/briefkasten {:mvn/version "0.1.2"} ; briefkasten (mail)

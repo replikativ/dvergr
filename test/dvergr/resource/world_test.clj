@@ -13,11 +13,11 @@
   (let [w (rctx/world) other (rctx/world)]
     (try
       (testing "the host's bound world, else none"
-        (is (nil? (binding [spindel/*world* nil] (world/charging-world))))
-        (is (identical? w (binding [spindel/*world* w] (world/charging-world)))))
+        (is (nil? (spindel/with-world nil (world/charging-world))))
+        (is (identical? w (spindel/with-world w (world/charging-world)))))
       (testing "a body charges in its own world, whatever the host binds"
-        (is (identical? w (binding [spindel/*world* other]
-                            (spindel/value (binding [spindel/*world* w]
+        (is (identical? w (spindel/with-world other
+                            (spindel/value (spindel/with-world w
                                              (spindel/task (world/charging-world)))
                                            5000 ::timeout)))))
       (testing "wallet state, identity and the debit ordinal are the world's"
@@ -34,14 +34,14 @@
             (is (= (:world-id (world/wallet-state fork)) (spindel/world-id w)))
             (is (not= (spindel/world-id fork) (spindel/world-id w)))
             (is (= ::resource/unfunded-world
-                   (try (binding [spindel/*world* fork] (resource/current-payer))
+                   (try (spindel/with-world fork (resource/current-payer))
                         (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))))
             (finally (spindel/release-world! fork)))))
       (testing "an unfunded world charges the bound payer"
         (let [payer {:room {:id :bound} :wallet :bound-wallet}]
-          (is (= payer (binding [spindel/*world* (rctx/world)
-                                 resource/*spend-wallet* {:payer payer}]
-                         (resource/current-payer))))))
+          (is (= payer (spindel/with-world (rctx/world)
+                         (binding [resource/*spend-wallet* {:payer payer}]
+                           (resource/current-payer)))))))
       (finally
         (spindel/release-world! w)
         (spindel/release-world! other)))))
@@ -53,7 +53,7 @@
         ran (promise)
         started (promise)]
     (try
-      (let [t (binding [spindel/*world* w]
+      (let [t (spindel/with-world w
                 (spindel/task
                  (spindel/await-op
                   (fn [_resolve reject]

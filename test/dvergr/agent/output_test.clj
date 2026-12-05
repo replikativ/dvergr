@@ -29,7 +29,7 @@
                                  publish? (assoc :agent/output value)))
                     :verify (fn [_ _] {:checks {:done true} :reward 1.0})})]
     (try
-      (binding [spindel/*world* (:ctx room)]
+      (spindel/with-world (:ctx room)
         (let [result (spindel/value (evaluation/evaluate room team :worker env evaluator {:parent-run parent}))]
           (f room parent sibling (:run/id result))))
       (finally

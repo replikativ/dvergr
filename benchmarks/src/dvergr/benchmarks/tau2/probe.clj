@@ -108,7 +108,7 @@
       (chat-context/add-message! chat-ctx {:role :assistant :content t2/first-agent-message})
       (doseq [m history] (chat-context/add-message! chat-ctx m))
       (let [outcome (loop [step 0]
-                      (let [o (binding [spindel/*world* (:ctx room)]
+                      (let [o (spindel/with-world (:ctx room)
                                 (chat-agent/run-agent-turn!
                                  chat-ctx {:provider provider :model model :tools tool-map
                                            :tool-ctx tool-ctx :auto-compact? false :turn-number step}))]

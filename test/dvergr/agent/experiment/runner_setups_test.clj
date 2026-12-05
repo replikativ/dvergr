@@ -87,7 +87,7 @@
         options {:team team :experiment definition
                  :capabilities {:evaluator evaluator :world-setups {(:ref a) a (:ref b) b}}}]
     (try
-      (binding [spindel/*world* (:ctx room)]
+      (spindel/with-world (:ctx room)
         (let [first-run (spindel/value (runner/run-in room options))
               resumed (spindel/value (runner/run-in room options))]
           (is (= {:a 1 :b 1} (frequencies @prepared)))

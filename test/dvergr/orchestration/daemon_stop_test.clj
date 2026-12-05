@@ -158,7 +158,7 @@
         real-stop control/stop!]
     (try
       ;; control-world work that outlives the control stop's wait (shortened)
-      (binding [spindel/*world* (:world ctl)]
+      (spindel/with-world (:world ctl)
         (spindel/task (host/uninterrupted (deliver entered true) (deref release 20000 nil))))
       (is (true? (deref entered 5000 false)))
       (with-redefs-fn

@@ -538,8 +538,8 @@
   (spindel/host-call!
    w
    (fn []
-     (let [never (binding [spindel/*world* w] (spindel/deferred))
-           t (binding [spindel/*world* w] (spindel/task (spindel/await never)))]
+     (let [never (spindel/with-world w (spindel/deferred))
+           t (spindel/with-world w (spindel/task (spindel/await never)))]
        (try
          (spindel/on-joined t on-join)
          (finally (own-watcher! t)))))))
@@ -556,7 +556,7 @@
    it and the task joins once the evaluation has exited. Refused inside a
    body (B7).
 
-   `spindel/*world*` is bound to `:execution-context`, else the world the
+   `spindel/with-world` selects `:execution-context`, else the world the
    interpreter is registered in, so a `(task …)` the code starts runs there.
 
    Options: `:timeout-ms` (a deadline: interpreted fn entries and sandbox
@@ -755,7 +755,7 @@
                          (captured-output
                           stdout stderr
                           (metered (fn []
-                                     (try (binding [spindel/*world* world]
+                                     (try (spindel/with-world world
                                             (eval-value! sci-ctx code (:writer stdout) (:writer stderr)
                                                          realize? output-limit))
                                           (catch Throwable error
@@ -1284,7 +1284,7 @@
            (runtime-ctx/selected-world spindel-ctx)))
         workspace  (geschichte/optional-workspace spindel-ctx)
         filesystem (when workspace (geschichte/filesystem workspace))]
-    (binding [spindel/*world* spindel-ctx]
+    (spindel/with-world spindel-ctx
       ;; The agent's DATA lives in ITS room (fork-aware) — `*room*` = the room's own
       ;; datahike (messages store), `*kb*` = its knowledge base — never system-db.
       ;; system-db (`sys-conn`) backs ONLY the global registry surface: the narrow
@@ -1417,7 +1417,7 @@
    Failed scratch cleanup remains owned and prevents interpreter removal."
   [ctx capability-id]
   (when capability-id
-    (binding [spindel/*world* ctx]
+    (spindel/with-world ctx
       (when (binding-of ctx capability-id)
         (let [resolver (runtime-ctx/sandbox-binding-resolver ctx capability-id)
               swap! (fn [f & args]

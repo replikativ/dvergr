@@ -23,11 +23,11 @@
 (deftest fixture-capabilities-follow-context-forks
   (let [parent (d/make-room {:ctx (ctx/world) :id :fixture-parent :store (memory/make)})]
     (try
-      (binding [spindel/*world* (:ctx parent)]
+      (spindel/with-world (:ctx parent)
         ((:prepare (discovery/world-setup)) {:room parent})
         (let [child (d/fork-room parent {:isolation :ctx})]
           (try
-            (binding [spindel/*world* (:ctx child)]
+            (spindel/with-world (:ctx child)
               (is (= discovery/fixture-id (:id (spindel/get-in-world (:ctx child) [:dvergr.sandbox.ns.io/http-fixture]))))
               (let [sci (sandbox/fork-for-session (:ctx child))]
                 (sandbox/setup-agent-namespaces! sci (:ctx child))
@@ -80,7 +80,7 @@
                             (throw (ex-info "Candidate tool failed" {:content content})))
                           {:content (str/trim (subs content 3)) :tool-calls nil
                            :usage {:input-tokens 0 :output-tokens 0} :stop-reason :end-turn})))]
-        (binding [spindel/*world* (:ctx room)]
+        (spindel/with-world (:ctx room)
           (let [computation (evaluation/evaluate room team :researcher
                                                  (discovery/definition) (discovery/evaluator)
                                                  {:world-setup (discovery/world-setup)})

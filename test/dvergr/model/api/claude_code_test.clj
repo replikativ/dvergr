@@ -49,7 +49,7 @@
   (future
     (let [w (rctx/world)]
       (try
-        (let [t (binding [spindel/*world* w] (spindel/task (host/stall-bounded (f))))
+        (let [t (spindel/with-world w (spindel/task (host/stall-bounded (f))))
               r (try (spindel/value t 30000 ::timeout) (catch Throwable e e))]
           (spindel/await-joined t 30000 false)
           r)

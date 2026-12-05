@@ -39,7 +39,7 @@
         caps (provider/capabilities [q] {:agent-generate (scripted steps seen)})
         env (provider/environment-def q caps {:timeout-ms 120000})
         team (provider/candidate-roster [{:id engine :model "claude-code-sonnet" :engine engine}])]
-    (binding [spindel/*world* (:ctx room)]
+    (spindel/with-world (:ctx room)
       (:attempt-receipt
        (spindel/value (evaluation/evaluate room team engine env (:evaluator caps) {:protocol (:protocol caps)})
                       130000 ::timeout)))))
@@ -160,7 +160,7 @@
                       caps (provider/capabilities [q] {:agent-generate (replies contents)})
                       env (provider/environment-def q caps {:timeout-ms 120000})
                       team (provider/candidate-roster [{:id :sqlite :model "claude-code-sonnet" :engine :sqlite}])]
-                  (binding [spindel/*world* (:ctx room)]
+                  (spindel/with-world (:ctx room)
                     (:attempt-receipt
                      (spindel/value (evaluation/evaluate room team :sqlite env (:evaluator caps) {:protocol (:protocol caps)})
                                     130000 ::timeout)))))]

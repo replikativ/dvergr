@@ -692,7 +692,7 @@
                      (cond-> spec
                        (:model spec) (update :model registry/resolve-alias)))
         ;; Host initialization runs outside the engine's world processing.
-        instructions (binding [spindel/*world* (:ctx work-room)]
+        instructions (spindel/with-world (:ctx work-room)
                        (llm-instructions agent tool-map))
         ;; resuming from a checkpoint: the conversation so far is the stopped
         ;; Run's, up to its checkpoint, system prompt included; the inputs id
@@ -1067,7 +1067,7 @@
                     _ (update-llm-metrics! rc merge {:inputs-id (inputs-id inputs)})
                     ;; the program's code acts in the Run's world: a `(task …)`
                     ;; it starts runs there
-                    result (binding [spindel/*world* (:ctx work-room)]
+                    result (spindel/with-world (:ctx work-room)
                              (let [sci-ctx (chat-context/sci-context-in chat-ctx (:ctx work-room))]
                                (enter-candidate! rc)
                                (sci-program/execute!

@@ -64,7 +64,7 @@
 (defn- say [chat-ctx content]
   (chat-context/add-message! chat-ctx {:role :assistant :content content}))
 
-(defn- in-world [room f] (binding [spindel/*world* (:ctx room)] (f)))
+(defn- in-world [room f] (spindel/with-world (:ctx room) (f)))
 
 (defn- await-handle [room h] (in-world room #(deref h 60000 ::timeout)))
 

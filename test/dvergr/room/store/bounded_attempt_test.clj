@@ -40,7 +40,7 @@
                       :verify (fn [_ evidence]
                                 {:checks {:exact? (= {:answer 42} (:result evidence))} :reward 1.0})})]
       (try
-        (binding [spindel/*world* (:ctx room)]
+        (spindel/with-world (:ctx room)
           (store/-store-message! st (:id room) source-message)
           (let [result (spindel/value (evaluation/evaluate room team :candidate env evaluator))
                 id (:run/id result)]

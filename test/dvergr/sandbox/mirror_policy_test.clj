@@ -22,7 +22,7 @@
   [& body]
   `(let [world# (runtime/world)]
      (try
-       (binding [spindel/*world* world#] ~@body)
+       (spindel/with-world world# ~@body)
        (finally (spindel/release-world! world#)))))
 
 (deftest denies-by-default

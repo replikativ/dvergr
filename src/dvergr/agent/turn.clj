@@ -71,7 +71,7 @@
                                   [:effects :handlers])
                           effects))
        fork-projection? (assoc :ephemeral-databases {})))
-    (binding [spindel/*world* execution-ctx]
+    (spindel/with-world execution-ctx
       (when-let [sci (chat-ctx/sci-context-in cctx execution-ctx)]
         (sandbox/setup-agent-namespaces! sci execution-ctx
                                          :room-conn db-conn :kb-conn kb-conn :room-id room-id
@@ -241,7 +241,7 @@
   ([chat-ctx execution-ctx run-cancelled?]
    (fn []
      (or (boolean (and run-cancelled? (run-cancelled?)))
-         (binding [spindel/*world* execution-ctx]
+         (spindel/with-world execution-ctx
            (= :cancelled (chat-ctx/get-status chat-ctx)))))))
 
 ;; ----------------------------------------------------------------------------

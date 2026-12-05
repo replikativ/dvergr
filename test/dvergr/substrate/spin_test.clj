@@ -14,7 +14,7 @@
 (defn- await-park! [w reached-await]
   (is (true? (deref reached-await 5000 false)))
   ;; Run a subsequent turn so the body has suspended before the host acts.
-  (let [marker (binding [spindel/*world* w] (spindel/task :parked))]
+  (let [marker (spindel/with-world w (spindel/task :parked))]
     (is (= :parked (spindel/value marker 5000 ::stranded)))))
 
 (deftest a-task-cancelled-at-an-await-joins-without-resuming
@@ -22,7 +22,7 @@
         pending (spindel/deferred w)
         parked (promise)
         exited (promise)
-        task (binding [spindel/*world* w]
+        task (spindel/with-world w
                (spindel/task
                 (try
                   (deliver parked true)
@@ -45,7 +45,7 @@
         first-await (promise)
         second-await (promise)
         exited (promise)
-        child (binding [spindel/*world* w]
+        child (spindel/with-world w
                 (spindel/spin
                  (try
                    (deliver first-await true)
@@ -54,7 +54,7 @@
                    (spindel/await second-input)
                    (deliver exited :resumed)
                    (finally (deliver exited :unwound)))))
-        parent (binding [spindel/*world* w] (spindel/task (spindel/await child)))]
+        parent (spindel/with-world w (spindel/task (spindel/await child)))]
     (try
       (await-park! w first-await)
       (spindel/deliver! first-input :first)

@@ -71,7 +71,7 @@
 (defn- evaluate! [room tasks task-id answer]
   (let [caps (provider/capabilities tasks {:agent-generate (scripted answer)})
         env (provider/environment-def (get tasks task-id) caps {:timeout-ms 60000})]
-    (binding [spindel/*world* (:ctx room)]
+    (spindel/with-world (:ctx room)
       (spindel/value (evaluation/evaluate room (team) :scripted env (:evaluator caps)
                                           {:world-setup (:world-setup caps)
                                            :protocol (:protocol caps)})))))
@@ -189,7 +189,7 @@
                                               (swap! requests conj {:action-space action-space :opts opts
                                                                     :messages messages})
                                               (get responses action-space))]
-                (binding [spindel/*world* (:ctx room)]
+                (spindel/with-world (:ctx room)
                   (let [result (spindel/value (evaluation/evaluate room team :dv env (:evaluator caps)
                                                                    {:world-setup (:world-setup caps)
                                                                     :protocol (:protocol caps)}))
@@ -242,7 +242,7 @@
         room (d/make-room {:id :bfcl/dv-outage :ctx (ctx/world) :store (memory/make)})]
     (try
       (with-redefs [model-chat/chat (fn [_ _] (swap! calls inc) (throw (ex-info "HTTP 503 unavailable" {})))]
-        (binding [spindel/*world* (:ctx room)]
+        (spindel/with-world (:ctx room)
           (let [result (spindel/value (evaluation/evaluate room team :dv env (:evaluator caps)
                                                            {:world-setup (:world-setup caps)
                                                             :protocol (:protocol caps)}))

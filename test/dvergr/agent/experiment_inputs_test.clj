@@ -93,7 +93,7 @@
      ~@body))
 
 (defn- run! [room team definition & [opts]]
-  (binding [spindel/*world* (:ctx room)]
+  (spindel/with-world (:ctx room)
     (spindel/value (experiment/run room team definition evaluators
                                    (merge {:resume? true :complete-only? true} opts)))))
 

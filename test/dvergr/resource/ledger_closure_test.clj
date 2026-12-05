@@ -127,12 +127,12 @@
                              (when charged (resource/charge-spend! charged))
                              {:done true})}]
         (try
-          (let [handle (binding [spindel/*world* (:ctx room)]
+          (let [handle (spindel/with-world (:ctx room)
                          (program/hire-prepared-in! room room team :candidate
                                                     {:task "one model call" :settlement :discard
                                                      :resources {usd 1000000M dispatch 2M}}
                                                     nil protocol))
-                result (binding [spindel/*world* (:ctx room)]
+                result (spindel/with-world (:ctx room)
                          (try (spindel/value (program/owned-result handle) 30000 ::timeout)
                               (catch Throwable t t)))
                 run-id (program/run-id handle)]
@@ -166,14 +166,12 @@
               (throw (IOException. "store unavailable"))
               (commit!)))
           (fn []
-            (binding [spindel/*world* (:ctx child)
-                      resource/*model-scope* {:dispatch-owner owner}
-                      dispatch/*dispatch-bound* 5000M
-                      gateway/*request-fn* (constantly {:status 200})]
-              (is (thrown? clojure.lang.ExceptionInfo
-                           (dispatch/with-dispatch-accounting
-                             (gateway/request! request)
-                             (dispatch/settle-dispatches! 1200M)))))
+            (spindel/with-world (:ctx child)
+              (binding [resource/*model-scope* {:dispatch-owner owner} dispatch/*dispatch-bound* 5000M gateway/*request-fn* (constantly {:status 200})]
+                (is (thrown? clojure.lang.ExceptionInfo
+                             (dispatch/with-dispatch-accounting
+                               (gateway/request! request)
+                               (dispatch/settle-dispatches! 1200M))))))
             (is (= [:exited] (map :phase (vals (:calls @owner))))
                 "the owner keeps the unacknowledged release")
             (d/discard child)

@@ -14,7 +14,7 @@
 (defn- in-body
   "`(f)` in a body of world `w`; its value, or its error's messages."
   [w f]
-  (try {:value (binding [spindel/*world* w] (spindel/value (task (f)) 10000 ::timeout))}
+  (try {:value (spindel/with-world w (spindel/value (task (f)) 10000 ::timeout))}
        (catch Exception e {:error (messages e)})))
 
 (deftest lineage
@@ -42,12 +42,12 @@
         sibling (runtime-ctx/fork-world! parent)
         unrelated (runtime-ctx/world)]
     (try
-      (binding [spindel/*world* parent]
+      (spindel/with-world parent
         (is (identical? owner (runtime-ctx/selected-world owner))
             "a coordinator retains the child-owned handle, not its own projection"))
       (is (= {:value true} (in-body parent #(identical? owner (runtime-ctx/selected-world owner))))
           "also from a body of the ancestor")
-      (binding [spindel/*world* owner]
+      (spindel/with-world owner
         (is (identical? owner (runtime-ctx/selected-world parent))))
       (doseq [w [unrelated sibling]]
         (is (some #(re-find #"cannot reach room state" (str %))
@@ -55,7 +55,7 @@
       (finally (run! spindel/release-world! [owner sibling unrelated parent])))))
 
 (defn- run [owner opts]
-  (binding [spindel/*world* owner]
+  (spindel/with-world owner
     (try
       (let [model (fn [] (task (sample (dist/normal 0.0 1.0) :id :x)
                                (identical? owner (runtime-ctx/selected-world owner))))]
@@ -73,7 +73,7 @@
         (is (= {:values [false false]} (run owner {:method :smc :particles 2 :world-policy :fork}))))
       (testing "host code bound to an unrelated world still gets the owner"
         (let [other (runtime-ctx/world)]
-          (try (binding [spindel/*world* other]
+          (try (spindel/with-world other
                  (is (identical? owner (runtime-ctx/selected-world owner))))
                (finally (spindel/release-world! other)))))
       (finally (spindel/release-world! owner)))))
@@ -94,10 +94,10 @@
              (spindel/host-call! other #(refusal (fn [] (runtime-ctx/descendant-world? foreign owner)))))
           "from another world's item it is unknown: refused")
       (is (= ::runtime-ctx/lineage-unknown
-             (spindel/host-call! other #(refusal (fn [] (binding [spindel/*world* foreign] (runtime-ctx/selected-world owner))))))
+             (spindel/host-call! other #(refusal (fn [] (spindel/with-world foreign (runtime-ctx/selected-world owner))))))
           "a handle is never given its owner for a fork whose lineage is unknown")
       (spindel/release-world! released)
       (is (not= ::timeout (spindel/await-complete released 5000 ::timeout)))
       (is (= ::runtime-ctx/lineage-unknown (refusal #(runtime-ctx/descendant-world? released owner))))
-      (is (= ::runtime-ctx/lineage-unknown (refusal #(binding [spindel/*world* released] (runtime-ctx/selected-world owner)))))
+      (is (= ::runtime-ctx/lineage-unknown (refusal #(spindel/with-world released (runtime-ctx/selected-world owner)))))
       (finally (run! spindel/release-world! [foreign other owner])))))

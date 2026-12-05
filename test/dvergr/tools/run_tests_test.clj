@@ -33,14 +33,14 @@
       (finally (spindel/release-world! ec)))))
 
 (defn- define! [sci-ctx ec code]
-  (binding [spindel/*world* ec]
+  (spindel/with-world ec
     (let [r (sandbox/eval-code sci-ctx code)]
       (when-not (:success r)
         (throw (ex-info (str "setup eval failed: " (get-in r [:error :message])) {})))
       r)))
 
 (defn- invoke [sci-ctx ec args]
-  (binding [spindel/*world* ec]
+  (spindel/with-world ec
     ((:execute (run-tests-tool)) args {:sci-ctx sci-ctx})))
 
 (deftest runs-the-sessions-own-passing-tests

@@ -48,7 +48,7 @@
   ;; R4 through the registry: one parked SCI task, resumed in its world and
   ;; in a fork that has its own interpreter, against two diverging heaps
   (let [w (rctx/world)
-        d (binding [spindel/*world* w] (spindel/deferred))
+        d (spindel/with-world w (spindel/deferred))
         p (interpreters/register! (sandbox/create-interpreter) w)
         _ (sci/intern p (sci/create-ns 'user nil) 'd d)
         t (ev w p "(def seen (atom [])) (task (let [x (await d)] (swap! seen conj x) @seen))")
@@ -67,7 +67,7 @@
 
 (deftest release-retires-and-a-released-interpreter-refuses-to-resume
   (let [w (rctx/world)
-        d (binding [spindel/*world* w] (spindel/deferred))
+        d (spindel/with-world w (spindel/deferred))
         p (interpreters/register! (sandbox/create-interpreter) w)
         k (interpreters/key-of p)
         _ (sci/intern p (sci/create-ns 'user nil) 'd d)

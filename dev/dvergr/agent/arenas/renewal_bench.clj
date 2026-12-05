@@ -131,7 +131,7 @@
         result
         (value-then-join
          room
-         (binding [spindel/*world* (:ctx room)]
+         (spindel/with-world (:ctx room)
            (experiment/run
             room team definition
             {renewal/verifier-ref (renewal/evaluator)}

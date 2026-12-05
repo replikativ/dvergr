@@ -24,7 +24,7 @@
       (recur))))
 
 (defn- ask! [room actor text timeout-ms]
-  (binding [spindel/*world* (:ctx room)]
+  (spindel/with-world (:ctx room)
     (spindel/value (d/ask room actor {:content text}) timeout-ms ::timeout)))
 
 (deftest namespace-preparation-does-not-own-the-engine-drain
@@ -37,7 +37,7 @@
       (with-redefs [load/require!
                     (fn [symbol]
                       (when (= 'dvergr.intake.bash symbol)
-                        (deliver entered {:ctx spindel/*world* :in-run? (spindel/in-run?)})
+                        (deliver entered {:ctx (spindel/current-world) :in-run? (spindel/in-run?)})
                         (wait-for-release! gate))
                       (require! symbol))]
         (d/join room (d/echo :sibling (:ctx room)))
@@ -509,7 +509,7 @@
                         (swap! fork-calls inc)
                         (apply fork! args)
                         (finally (deliver exited true))))]
-        (binding [spindel/*world* (:ctx room)]
+        (spindel/with-world (:ctx room)
           (let [work (d/simulate-reply room :unused {:content "must not start"})
                 waiter (spindel/task (spindel/await work))]
             (is (true? (deref entered 5000 false)))
@@ -558,7 +558,7 @@
                            (.await gate)
                            (spindel/task :shared)))
               world (:ctx room)]
-          (binding [spindel/*world* world]
+          (spindel/with-world world
             (let [task (new-task)
                   second-task (if shared-task? task (new-task))
                   first-waiter (spindel/task (spindel/await task))]
@@ -623,7 +623,7 @@
         (d/join room (llm/llm-agent {:id :agent :tools #{}
                                      :spec {:provider :test :model "fixture"}
                                      :run-turn-fn (fn [_ _] :complete)}))
-        (let [waiter (binding [spindel/*world* (:ctx room)]
+        (let [waiter (spindel/with-world (:ctx room)
                        (spindel/task (spindel/await (d/simulate-reply room :agent {:content "hypothetical"}))))]
           (is (= true (deref entered 30000 ::timeout)))
           (is (identical? @child (registry/lookup (:id @child))))
@@ -636,7 +636,7 @@
           (is (not= :discarded (deref finished 0 nil)) "interruption cannot acknowledge a live fork")
           (is (identical? @child (registry/lookup (:id @child))))
           (is (seq (preparation/open-leases @child)))
-          (binding [spindel/*world* (:ctx room)]
+          (spindel/with-world (:ctx room)
             (is (= :alive (spindel/value (spindel/task :alive) 3000 ::timeout))))
           (.countDown gate)
           (let [result (deref finished 30000 ::timeout)]
@@ -677,7 +677,7 @@
         (d/join room (llm/llm-agent {:id :agent :tools #{}
                                      :spec {:provider :test :model "fixture"}
                                      :run-turn-fn (fn [_ _] :complete)}))
-        (binding [spindel/*world* (:ctx room)]
+        (spindel/with-world (:ctx room)
           (let [task (d/imagine-conversation
                       room
                       (fn [fork]

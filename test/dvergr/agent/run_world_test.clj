@@ -46,7 +46,7 @@
 (deftest a-runs-deadline-is-one-race-in-its-task
   (let [r (room)]
     (try
-      (binding [spindel/*world* (:ctx r)]
+      (spindel/with-world (:ctx r)
         (let [started (System/nanoTime)
               h (program/hire-prepared-in! r r team :slow {:task :t :settlement :discard} nil nil
                                            {:deadline-nanos (+ started 300000000)})
@@ -61,7 +61,7 @@
   (let [r (room) entered (CountDownLatch. 1) release (CountDownLatch. 1) exited (CountDownLatch. 1)
         protocol (blocking-protocol entered release exited)]
     (try
-      (binding [spindel/*world* (:ctx r)]
+      (spindel/with-world (:ctx r)
         (let [h (program/hire-prepared-in! r r team :quick {:task :t :settlement :discard} nil protocol)]
           (is (.await entered 5000 TimeUnit/MILLISECONDS))
           (reset! interrupted 0)
@@ -86,7 +86,7 @@
         settle world/settle!]
     (try
       (with-redefs [world/settle! (fn [w status] (swap! at-settle conj (.getCount exited)) (settle w status))]
-        (binding [spindel/*world* (:ctx r)]
+        (spindel/with-world (:ctx r)
           (let [h (program/hire-prepared-in! r r team :quick {:task :t :settlement :automatic} nil protocol)]
             (is (.await entered 5000 TimeUnit/MILLISECONDS))
             (is (= [] @at-settle) "no settlement while the work runs")
@@ -98,7 +98,7 @@
 (deftest a-review-run-world-is-closed-and-stays-open
   (let [r (room)]
     (try
-      (binding [spindel/*world* (:ctx r)]
+      (spindel/with-world (:ctx r)
         (let [h (program/hire! r team :quick {:task :t :settlement :review})
               result (deref h 5000 ::timeout)
               fork (registry/lookup (:run/world result))]

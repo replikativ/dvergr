@@ -23,11 +23,11 @@
 
 (defn call-with-room-world
   "Call `(f w)` with a fresh room world `w` (`dvergr.runtime.ctx/world`) bound
-   as `spindel/*world*`; release it afterwards and join it: the running test fails
+   under `spindel/with-world`; release it afterwards and join it: the running test fails
    when the world does not complete (something it ran outlived the test)."
   [f]
   (let [w (rctx/world)]
-    (try (binding [spindel/*world* w] (f w))
+    (try (spindel/with-world w (f w))
          (finally
            (spindel/release-world! w)
            (t/is (true? (spindel/await-complete w join-ms false))
@@ -35,7 +35,7 @@
 
 (defmacro with-room-world
   "`(with-room-world [w] body…)`: body with a fresh room world `w`, bound as
-   `spindel/*world*`, released and joined afterwards."
+   under `spindel/with-world`, released and joined afterwards."
   [[sym] & body]
   `(call-with-room-world (fn [~sym] ~@body)))
 

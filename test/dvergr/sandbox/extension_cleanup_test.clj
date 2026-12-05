@@ -23,7 +23,7 @@
   (let [runtime (ctx/world)
         room (discourse/make-room {:id (keyword (str "cleanup-" (random-uuid)))
                                    :ctx runtime :store (memory/make)})]
-    (try (binding [spindel/*world* runtime] (f runtime room))
+    (try (spindel/with-world runtime (f runtime room))
          (finally (discourse/close-room! room)))))
 
 (deftest extension-release-keeps-per-id-acks-and-original-functions

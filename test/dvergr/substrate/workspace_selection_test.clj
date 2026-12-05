@@ -88,7 +88,7 @@
   ;; an ambient world
   (with-workspaces ["room-repo-owned"]
     (fn [w _]
-      (binding [spindel/*world* w]
+      (spindel/with-world w
         (doseq [f [#(g/current-system nil) #(g/current-workspace nil) #(g/selected-system-id nil)
                    #(g/workspace-selected? nil) #(g/select-workspace! nil "room-repo-owned")]]
           (is (= ::systems/no-world (:type (ex-data (try (f) nil (catch Throwable t t)))))))
@@ -149,8 +149,8 @@
         (doseq [value [nil "missing"]]
           (corrupt-selection! w value)
           (doseq [resolve-workspace [#(g/optional-workspace w)
-                                     #(binding [spindel/*world* w] (bash/default-workspace))
-                                     #(binding [spindel/*world* w] (sandbox-workspace/workspace-root))
+                                     #(spindel/with-world w (bash/default-workspace))
+                                     #(spindel/with-world w (sandbox-workspace/workspace-root))
                                      #(tools/make-context {:execution-ctx w})
                                      #(sandbox/setup-agent-namespaces! sci w)]]
             (is (thrown? clojure.lang.ExceptionInfo (resolve-workspace)))))))))
@@ -161,7 +161,7 @@
       (let [failure (ex-info "lookup failed" {})]
         (with-redefs [g/current-workspace (fn [_] (throw failure))]
           (is (nil? (g/optional-workspace w)))
-          (binding [spindel/*world* w]
+          (spindel/with-world w
             (is (nil? (bash/default-workspace)))
             (is (nil? (sandbox-workspace/workspace-root))))
           (is (nil? (:workspace (tools/make-context {:execution-ctx w})))))
@@ -169,7 +169,7 @@
           (is (identical? failure (try (g/optional-workspace w) nil (catch Throwable e e)))))))))
 
 (deftest worldless-consumers-have-no-implicit-workspace
-  (binding [spindel/*world* nil]
+  (spindel/with-world nil
     (is (nil? (g/optional-workspace nil)))
     (is (nil? (bash/default-workspace)))
     (is (nil? (sandbox-workspace/workspace-root)))
@@ -188,7 +188,7 @@
       (repo/write! (get conns "room-repo-attached") "attached_only.clj"
                    (.getBytes "(ns attached-only) (def value :attached)" "UTF-8"))
       (g/select-workspace! w "room-repo-owned")
-      (binding [spindel/*world* w]
+      (spindel/with-world w
         (let [mounts (with-redefs [system-rooms/room-repos (constantly [{:path "attached"}])]
                        (system-rooms/room-load-roots w :room))]
           (binding [sandbox-workspace/*workspace-roots* mounts]

@@ -78,7 +78,7 @@
           env (provider/environment-def dom "0" caps {:timeout-ms 60000})
           room (d/make-room {:ctx (rctx/world) :id :tau2/provider-retail :store (memory/make)})]
       (try
-        (binding [spindel/*world* (:ctx room)]
+        (spindel/with-world (:ctx room)
           (let [result @(evaluation/evaluate room (team) :gold env (:evaluator caps)
                                              {:world-setup (:world-setup caps)
                                               :protocol (:protocol caps)})
@@ -124,7 +124,7 @@
           room (d/make-room {:ctx (rctx/world) :id :tau2/provider-judge :store (memory/make)})]
       (is (some #{"NL_ASSERTION"} (get-in task ["evaluation_criteria" "reward_basis"])))
       (try
-        (binding [spindel/*world* (:ctx room)]
+        (spindel/with-world (:ctx room)
           (let [result @(evaluation/evaluate room (team) :gold env (:evaluator caps)
                                              {:world-setup (:world-setup caps)
                                               :protocol (:protocol caps)})
@@ -164,7 +164,7 @@
                 :candidates (roster/agents team)
                 :repetitions 1})
           run-exp (fn [room]
-                    (binding [spindel/*world* (:ctx room)]
+                    (spindel/with-world (:ctx room)
                       @(experiment/run room team exp
                                        {(evaluation/evaluator-ref (:evaluator caps)) (:evaluator caps)}
                                        {:world-setups {(evaluation/world-setup-ref (:world-setup caps)) (:world-setup caps)}
@@ -217,7 +217,7 @@
                                    :store (memory/make)})]
             (try
               (with-redefs [model-chat/chat (scripted-chat responses)]
-                (binding [spindel/*world* (:ctx room)]
+                (spindel/with-world (:ctx room)
                   (let [result @(evaluation/evaluate room team :dv env (:evaluator caps)
                                                      {:world-setup (:world-setup caps)
                                                       :protocol (:protocol caps)})
@@ -299,7 +299,7 @@
                                                (boolean (seq (preparation/open-leases (:room episode))))))
                                  (try (after-greeting) (finally (deliver greeted true))))))))}
                 (fn []
-                  (binding [spindel/*world* (:ctx room)]
+                  (spindel/with-world (:ctx room)
                     (let [result @(evaluation/evaluate room team :dv env (:evaluator caps)
                                                        {:world-setup (:world-setup caps)
                                                         :protocol (:protocol caps)})
@@ -335,7 +335,7 @@
           room (d/make-room {:ctx (rctx/world) :id :tau2/provider-dv-outage :store (memory/make)})]
       (try
         (with-redefs [model-chat/chat (fn [_ _] (throw (ex-info "HTTP 503 unavailable" {})))]
-          (binding [spindel/*world* (:ctx room)]
+          (spindel/with-world (:ctx room)
             (let [result @(evaluation/evaluate room team :dv env (:evaluator caps)
                                                {:world-setup (:world-setup caps)
                                                 :protocol (:protocol caps)})
@@ -362,7 +362,7 @@
       (try
         (with-redefs [episode/install-tau2-fns! (fn [& _] (throw (ex-info "SCI namespace install failed" {})))
                       model-chat/chat (fn [_ _] (swap! calls inc) {:content "Done. ###STOP###" :usage usage})]
-          (binding [spindel/*world* (:ctx room)]
+          (spindel/with-world (:ctx room)
             (let [result @(evaluation/evaluate room team :dv env (:evaluator caps)
                                                {:world-setup (:world-setup caps)
                                                 :protocol (:protocol caps)})

@@ -543,7 +543,7 @@
                              room-id)
         current-room   (fn []
                          (when-let [room-id (current-room-id)]
-                           (binding [spindel/*world* (selected-ctx)]
+                           (spindel/with-world (selected-ctx)
                              (room-lookup* room-id))))
         room!          (fn []
                          (or (current-room)
@@ -603,7 +603,7 @@
                                      {:type ::parent-run-exceeds-authority
                                       :parent-run (:parent-run opts)
                                       :current-run ambient-parent})))
-                           (binding [spindel/*world* (:ctx work-room)]
+                           (spindel/with-world (:ctx work-room)
                              (let [admit-child!
                                    #(hire-in* control-room work-room roster agent-ref
                                               (if (and ambient-parent
@@ -620,18 +620,18 @@
           ([roster experiment opts]
            (let [work-room (room!)
                  control-room (control-room! work-room)]
-             (binding [spindel/*world* (:ctx work-room)]
+             (spindel/with-world (:ctx work-room)
                (start-experiment* control-room work-room roster experiment opts agent-program-ceiling)))))
         invoke-experiment-fn
         (fn [ref roster opts]
           (let [work-room (room!)
                 control-room (control-room! work-room)]
-            (binding [spindel/*world* (:ctx work-room)]
+            (spindel/with-world (:ctx work-room)
               (invoke-experiment* control-room work-room agent-program-ceiling ref roster opts))))
         observe-fn     (fn [handle-or-id]
                          (let [work-room (room!)
                                control-room (control-room! work-room)]
-                           (binding [spindel/*world* (:ctx work-room)]
+                           (spindel/with-world (:ctx work-room)
                              (when-let [scope (:parent-run agent-program-ceiling)]
                                (require-scoped-run!* control-room scope (if (uuid? handle-or-id) handle-or-id (run-id* handle-or-id))))
                              (observe* control-room handle-or-id))))
@@ -646,7 +646,7 @@
                                (ex-info
                                 "agent/inspect requires an ambient Run scope"
                                 {:type ::inspection-scope-required})))
-                            (binding [spindel/*world* (:ctx work-room)]
+                            (spindel/with-world (:ctx work-room)
                               (let [view (snapshot* control-room scope-run-id opts)
                                     receipt-id (issue-receipt* scope-run-id)
                                     receipt
@@ -674,7 +674,7 @@
           ([id opts]
            (let [work-room (room!)
                  control-room (control-room! work-room)]
-             (binding [spindel/*world* (:ctx work-room)]
+             (spindel/with-world (:ctx work-room)
                (read-output* control-room (:parent-run agent-program-ceiling) id opts)))))
         cancel-fn      (fn [handle-or-id]
                          ;; Run cancellation tokens are process-local. Binding
@@ -682,7 +682,7 @@
                          ;; hire/observe and ready for a Spindel-local registry.
                          (let [work-room (room!)
                                control-room (control-room! work-room)]
-                           (binding [spindel/*world* (:ctx work-room)]
+                           (spindel/with-world (:ctx work-room)
                              (when-let [scope (:parent-run agent-program-ceiling)]
                                (require-scoped-run!* control-room scope (if (uuid? handle-or-id) handle-or-id (run-id* handle-or-id))))
                              (cancel* control-room handle-or-id))))

@@ -789,7 +789,7 @@
                                (:room-id (binding-resolver)))
                              room-id)
         in-ctx    (fn [f]
-                    (binding [spindel/*world* (selected-ctx)] (f)))
+                    (spindel/with-world (selected-ctx) (f)))
         managed-connection #(room-database current-room-id selected-ctx %)
         no-room   (fn [op] (throw (ex-info (str op " needs a room — this sandbox isn't attached to one "
                                                 "(only :mem databases are available here).") {})))

@@ -93,7 +93,7 @@
   (testing "continuous observation can defer integration until a safe boundary"
     (let [ctx (runtime/world)]
       (try
-        (binding [spindel/*world* ctx]
+        (spindel/with-world ctx
           (let [incoming (spindel/signal ctx nil)
                 boundary (spindel/signal ctx :before-model)
                 plan (spindel/spin

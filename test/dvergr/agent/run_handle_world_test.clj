@@ -33,19 +33,19 @@
   (let [a (room "handle-a")
         b (room "handle-b")
         team (roster/make-agent (roster/make-roster) {:id :worker :program {:kind :echo :delay-ms 300}})
-        h (binding [spindel/*world* (:ctx a)]
+        h (spindel/with-world (:ctx a)
             (program/hire! a team :worker {:task 1 :settlement :discard}))]
     (try
       (is (= (spindel/world-id (:ctx a)) (spindel/world-id (:ctx b)))
           "two roots, one family-local id")
       (testing "the other root can neither observe nor cancel it"
-        (binding [spindel/*world* (:ctx b)]
+        (spindel/with-world (:ctx b)
           (is (foreign? #(deref h 5000 ::timeout)))
           (is (foreign? #(program/result h)))
           (is (foreign? #(program/cancel! h)))
           (is (foreign? #(program/cancel! b h)))))
       (testing "its own world can"
-        (binding [spindel/*world* (:ctx a)]
+        (spindel/with-world (:ctx a)
           (is (= :completed (:run/status (deref h 10000 ::timeout))))
           (is (= :completed (:run/status (run/run a (program/run-id h)))) "never cancelled")))
       (finally

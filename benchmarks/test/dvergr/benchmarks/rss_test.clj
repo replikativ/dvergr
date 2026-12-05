@@ -41,7 +41,7 @@
 (deftest standalone-setup-requires-a-workspace
   (let [runtime (ctx/world)]
     (try
-      (binding [spindel/*world* runtime]
+      (spindel/with-world runtime
         (with-redefs [g/filesystem (constantly nil)]
           (is (thrown-with-msg? clojure.lang.ExceptionInfo #"registered Geschichte workspace"
                                 ((:prepare (rss/world-setup)) {:room {:ctx runtime}})))))
@@ -76,7 +76,7 @@
                       (str "(spit " (pr-str rss/dependency-path) " \"restored upstream dependency\") "))
                     "result)")]
       (try
-        (binding [spindel/*world* (:ctx room)]
+        (spindel/with-world (:ctx room)
           ;; Parent has a different dependency; setup must replace only the fork.
           (fs/write-string! (g/filesystem (g/current-workspace (:ctx room))) rss/dependency-path "parent sentinel" false)
           (let [ws (g/current-workspace (:ctx room))]

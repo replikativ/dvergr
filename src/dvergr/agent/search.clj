@@ -389,7 +389,7 @@
   (validate-options! opts)
   (let [search-id (or search-id (random-uuid))]
     (with-search-lock search-id
-      (binding [spindel/*world* (:ctx room)]
+      (spindel/with-world (:ctx room)
         (let [run-ids (mapv run-id-of members)
               _ (let [known (get (swap! search-members update search-id #(or % (set run-ids))) search-id)]
                   (when (not= known (set run-ids))

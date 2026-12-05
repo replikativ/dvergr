@@ -40,7 +40,7 @@
 (defn- branch!
   "In the checkpoint world: resolve the workspace store, which branches it."
   []
-  (systems/system spindel/*world* "workspace"))
+  (systems/system (spindel/current-world) "workspace"))
 
 (def ^:private cleanup-refusal
   "When set, the workspace's settlement cleanup (its overlay's discard)
@@ -101,7 +101,7 @@
            branches (db/branches conn)
            value (evaluation/with-checkpoint-world!
                    room room at-c1
-                   (fn [] (String. ^bytes (geschichte.repo/read (:conn (gs/current-workspace spindel/*world*)) "state.md")
+                   (fn [] (String. ^bytes (geschichte.repo/read (:conn (gs/current-workspace (spindel/current-world))) "state.md")
                                    "UTF-8")))]
        (is (= "C1" value))
        (is (= branches (db/branches conn)))))))
@@ -145,7 +145,7 @@
    (fn [room conn]
      (#'fixture/commit! conn "C1")
      (let [sel (selected conn)
-           refused (spindel/value (binding [spindel/*world* (:ctx room)]
+           refused (spindel/value (spindel/with-world (:ctx room)
                                     (spindel/task (try (evaluation/with-checkpoint-world! room room sel (constantly :x))
                                                        (catch Throwable t (:type (ex-data t)))))))]
        (is (= ::evaluation/native-on-drain refused))))))

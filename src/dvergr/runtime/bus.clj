@@ -32,7 +32,6 @@
    lock): use `dvergr.discourse/post`, which runs it through `spindel/blocking`."
   (:require [org.replikativ.spindel.core :as spindel]
             [dvergr.runtime.host :as host]
-            [org.replikativ.spindel.seq :as spindel-seq]
             [taoensso.telemere :as tel]))
 
 ;; ============================================================================
@@ -131,7 +130,7 @@
   "Call `f` with the bus's world bound for host-created positions (a body
    creates them in its own run)."
   [bus f]
-  (binding [spindel/*world* (:world bus)] (f)))
+  (spindel/with-world (:world bus) (f)))
 
 (defn tail-position
   "A position at the bus's tail: a reader there sees every message appended
@@ -556,7 +555,7 @@
    `(pred msg)` is truthy. Created in the running body, else in the bus's
    world."
   [bus position pred]
-  (in-bus-world bus #(spindel-seq/afilter (fn [m] (and (map? m) (not (history? m)) (pred m))) position)))
+  (in-bus-world bus #(spindel/filter (fn [m] (and (map? m) (not (history? m)) (pred m))) position)))
 
 (defn- newest-view
   "A view of the raw stream `position`: each read waits for a message

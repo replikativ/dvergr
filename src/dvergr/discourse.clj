@@ -2929,7 +2929,7 @@
 ;; Binding a room's world
 
 (defmacro with-room
-  "Evaluate `body` with the room's world bound as `spindel/*world*` (D2): the
+  "Evaluate `body` under `spindel/with-world` of the room's world (D2): the
    entry-point binding for host code that creates tasks or positions in it.
    `room` may be a Room (its `:ctx`, its world, is used) or a world.
 
@@ -2942,7 +2942,7 @@
    world."
   [room & body]
   `(let [r# ~room]
-     (binding [spindel/*world* (or (:ctx r#) r#)]
+     (spindel/with-world (or (:ctx r#) r#)
        ~@body)))
 
 (defmacro with-fork-ctx
@@ -3484,7 +3484,7 @@
   (spindel/spin
    (host/blocking
     (let [fork (fork-room room)]
-      (try (binding [spindel/*world* (:ctx fork)] (f fork))
+      (try (spindel/with-world (:ctx fork) (f fork))
            (finally
              (let [result (discard-outcome fork)]
                (when-not (= :discarded (:outcome result))

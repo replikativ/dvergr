@@ -74,7 +74,7 @@
   (let [r (room)]
     (try
       (d/join r (agent :worker (reply-turn "hello back")))
-      (let [reply (spindel/value (binding [spindel/*world* (:ctx r)] (d/ask r :worker {:content "hi"})) wait-ms nil)]
+      (let [reply (spindel/value (spindel/with-world (:ctx r) (d/ask r :worker {:content "hi"})) wait-ms nil)]
         (is (= "hello back" (:content reply)))
         (is (true? (await-run-end (:id r) wait-ms)))
         (is (= [:completed] (mapv :run/status (runs r))))
@@ -109,7 +109,7 @@
       (is (true? (await-run-end (:id r) wait-ms)))
       (is (= [[:cancelled :cancel-requested]] (mapv (juxt :run/status :run/reason) (runs r))))
       (is (zero? @running))
-      (let [reply (spindel/value (binding [spindel/*world* (:ctx r)] (d/ask r :worker {:content "next"})) wait-ms nil)]
+      (let [reply (spindel/value (spindel/with-world (:ctx r) (d/ask r :worker {:content "next"})) wait-ms nil)]
         (is (= "second" (:content reply)) "a cancel directive does not mute later turns"))
       (finally (is (nil? (d/close-room! r {:deadline-ms wait-ms})))))))
 

@@ -69,7 +69,7 @@
       (is (false? (boolean (run/cancel-requested? id))) "observation expiry never cancels work")
       (is (= :running (:status (jobs/status-in room id))))
       (is (= ::jobs/worker-required
-             (spindel/value (binding [spindel/*world* (:ctx room)]
+             (spindel/value (spindel/with-world (:ctx room)
                               (spindel/task (try (jobs/await-in! room id (deadline 100)) nil
                                                  (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))))
                             5000 ::timeout))

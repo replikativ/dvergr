@@ -39,7 +39,7 @@
 
 ;; macros can't be re-exported via (def … @#'…) — delegate explicitly
 (defmacro with-room
-  "Bind a room's world (`org.replikativ.spindel.core/*world*`) for a block. See `dvergr.discourse/with-room`."
+  "Select a room's world (`org.replikativ.spindel.core/with-world`) for a block. See `dvergr.discourse/with-room`."
   [room & body]
   `(dvergr.discourse/with-room ~room ~@body))
 

@@ -53,7 +53,7 @@
                                    (is (= parent (get-in host [:authority :parent-run])))
                                    (swap! calls conj [team opts]) :observed)}}]
     (try
-      (binding [spindel/*world* ctx]
+      (spindel/with-world ctx
         (with-redefs [registry/lookup (constantly room)]
           (agent-ns/add-programming-ns! interpreter (:id room) ctx
                                         {:parent-run parent :experiment-capabilities scope}

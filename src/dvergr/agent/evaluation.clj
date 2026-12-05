@@ -127,7 +127,7 @@
                                   :meta {:purpose purpose :room-id (:id room) :cleanup/token token}})
                   (catch Throwable error (throw (failure nil error))))
         outcome (try
-                  {:ok (binding [spindel/*world* (:world fork)]
+                  {:ok (spindel/with-world (:world fork)
                          (let [value (f)]
                            (when-not (roster/data-value? value)
                              (throw (ex-info (str label " must return portable metadata")
@@ -146,7 +146,7 @@
 (defn with-checkpoint-world!
   "HOST-only blocking metadata computation in a checkpoint world: a layer
    fork of `world-parent`'s world whose stores start at `checkpoints`, with
-   `spindel/*world*` bound to it while `f` runs, then discarded with one
+   `spindel/with-world` of it while `f` runs, then discarded with one
    deadline. No Run, Room, wallet, preparer or provider dispatch is created.
    A discard that does not finish leaves the fork held under the failure's
    `:cleanup/token` for `recover-native-cleanup!`. Never call in a body."
@@ -228,7 +228,7 @@
 
    `prepare` runs after the candidate Run and its isolated world exist, but
    before resource allocation or candidate work. This is host work with the
-   candidate's world bound to `spindel/*world*`. Its private causal trigger is
+   candidate's world selected with `spindel/with-world`. Its private causal trigger is
    already durable. It receives
    `{:room isolated-work-room :run/id uuid :environment EnvironmentDef}` and may
    transact only against that fork-local world. Its optional return value must

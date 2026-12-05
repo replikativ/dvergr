@@ -25,7 +25,7 @@
       (let [room-id (:id (ops/invoke @current principal/local-principal :room/create {:slug "pending-review"}))
             room (ops/resolve-room @current room-id)
             fork-id (:id (ops/invoke @current principal/local-principal :room/fork {:room room-id}))]
-        (binding [spindel/*world* (:ctx room)]
+        (spindel/with-world (:ctx room)
           (is (review/claim! room run-id fork-id policy))
           (is (nil? (review/decision room run-id))))
         (daemon/stop! @current)
@@ -33,12 +33,12 @@
         (sdb/reset-conn!)
         (reset! current (daemon/start! {:agents {}}))
         (let [room (ops/resolve-room @current room-id)
-              rv (binding [spindel/*world* (:ctx room)] (review/decision room run-id))]
+              rv (spindel/with-world (:ctx room) (review/decision room run-id))]
           (is (= :escalated (:review/decision rv)))
           (is (= policy (:review/effective-policy rv)))
           (is (re-find #"restart" (str (:review/reasons rv))))
           (is (= 1 (count (filter #(= :review/escalated (get-in % [:metadata :kind])) (d/messages room)))))
-          (binding [spindel/*world* (:ctx room)]
+          (spindel/with-world (:ctx room)
             (review/recover-interrupted! room)
             (is (= rv (review/decision room run-id)))
             (is (false? (review/claim! room run-id fork-id policy))))))

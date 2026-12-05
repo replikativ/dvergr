@@ -649,7 +649,7 @@
   [opts]
   (let [room-id (keyword (str "paired-bench-" (random-uuid)))
         room (d/make-room {:id room-id :ctx (rctx/world) :store (memory/make)})
-        t (try (binding [spindel/*world* (:ctx room)]
+        t (try (spindel/with-world (:ctx room)
                  (paired-experiment room opts))
                (catch Throwable error
                  (d/close-room! room)
@@ -728,18 +728,18 @@
         started-at (System/currentTimeMillis)
         started-nanos (System/nanoTime)]
     (try
-      (let [handle (binding [spindel/*world* (:ctx room)]
+      (let [handle (spindel/with-world (:ctx room)
                      (program/hire! room team :orchestrator
                                     (merge hire-opts
                                            {:task task :settlement settlement})))
-            initial-result (binding [spindel/*world* (:ctx room)]
+            initial-result (spindel/with-world (:ctx room)
                              (deref handle timeout-ms ::timeout))
             timed-out? (= ::timeout initial-result)
             _ (when timed-out?
-                (binding [spindel/*world* (:ctx room)]
+                (spindel/with-world (:ctx room)
                   (program/cancel! handle)))
             result (if timed-out?
-                     (binding [spindel/*world* (:ctx room)]
+                     (spindel/with-world (:ctx room)
                        (deref handle cancel-timeout-ms
                               {:run/id (program/run-id handle)
                                :run/status :failed

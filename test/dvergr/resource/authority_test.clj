@@ -89,10 +89,10 @@
             account (forks/world-wallet room (:ctx funded))
             child (d/fork-room funded {:isolation :ctx})]
         (is (= 4M (usd room account)))
-        (binding [spindel/*world* (:ctx child)
-                  resource/*spend-wallet* (resource/spending (resource/room-spend-wallet room) [:unfunded])]
-          (is (thrown? clojure.lang.ExceptionInfo (resource/charge-spend! 1M))
-              "an unfunded child must not fall back to a bound ancestor payer"))
+        (spindel/with-world (:ctx child)
+          (binding [resource/*spend-wallet* (resource/spending (resource/room-spend-wallet room) [:unfunded])]
+            (is (thrown? clojure.lang.ExceptionInfo (resource/charge-spend! 1M))
+                "an unfunded child must not fall back to a bound ancestor payer")))
         (is (thrown? clojure.lang.ExceptionInfo (forks/world-wallet room (:ctx child))))
         (d/discard child)
         (is (= 4M (usd room account)) "the child's discard cannot refund its parent's live grant")
@@ -112,7 +112,7 @@
             copies (repeatedly 3 #(spindel/fork! (:ctx funded)))]
         (doseq [c copies]
           (is (thrown? clojure.lang.ExceptionInfo (forks/world-wallet room c)))
-          (binding [spindel/*world* c]
+          (spindel/with-world c
             (is (thrown? clojure.lang.ExceptionInfo (resource/charge-spend! 1M)))))
         (doseq [c copies] (spindel/release-world! c))
         (is (= 3M (usd room (forks/world-wallet room (:ctx funded)))) "nothing was spent or split")
@@ -187,21 +187,21 @@
             child-wallet (forks/world-wallet room (:ctx child))
             payer (resource/room-spend-wallet room)]
         (testing "a charge in the funded world is taken from its share"
-          (binding [resource/*spend-wallet* (resource/spending payer [:test :child])
-                    spindel/*world* (:ctx child)]
-            (is (= 2M (:charged (resource/charge-spend! 2M)))))
+          (spindel/with-world (:ctx child)
+            (binding [resource/*spend-wallet* (resource/spending payer [:test :child])]
+              (is (= 2M (:charged (resource/charge-spend! 2M))))))
           (is (= 1M (usd room child-wallet)))
           (is (= 7M (usd room room-wallet)) "the Room paid only the grant"))
         (testing "the share bounds the world's spend"
-          (binding [resource/*spend-wallet* (resource/spending payer [:test :child-more])
-                    spindel/*world* (:ctx child)]
-            (let [{:keys [charged exhausted?]} (resource/charge-spend! 5M)]
-              (is (= 1M charged))
-              (is exhausted?)))
+          (spindel/with-world (:ctx child)
+            (binding [resource/*spend-wallet* (resource/spending payer [:test :child-more])]
+              (let [{:keys [charged exhausted?]} (resource/charge-spend! 5M)]
+                (is (= 1M charged))
+                (is exhausted?))))
           (is (= 0M (usd room child-wallet))))
         (testing "a funded world is charged where no charge scope is bound"
           (let [other (d/fork-room room {:isolation :ctx :fork-opts {:grant {resource/microdollars 2M}}})]
-            (binding [spindel/*world* (:ctx other)]
+            (spindel/with-world (:ctx other)
               (is (= 1M (:charged (resource/charge-spend! 1M)))))
             (is (= 1M (usd room (forks/world-wallet room (:ctx other)))))
             (is (= 5M (usd room room-wallet)) "7M less the 2M granted")
@@ -209,9 +209,9 @@
             (sealed! other)
             (is (= 6M (usd room room-wallet)) "the 1M left came back")))
         (testing "outside a funded world the charge scope's payer pays, as before"
-          (binding [resource/*spend-wallet* (resource/spending payer [:test :root])
-                    spindel/*world* (:ctx room)]
-            (resource/charge-spend! 1M))
+          (spindel/with-world (:ctx room)
+            (binding [resource/*spend-wallet* (resource/spending payer [:test :root])]
+              (resource/charge-spend! 1M)))
           (is (= 5M (usd room room-wallet))))
         (d/merge-room room child)
         (sealed! child)

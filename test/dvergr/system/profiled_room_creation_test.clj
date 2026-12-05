@@ -138,7 +138,7 @@
         ;; body (provisioning is host work)
         (test-support/with-room-world [w]
           (is (= ::rooms/requires-host
-                 (:type (ex-data (try (spindel/value (binding [spindel/*world* w]
+                 (:type (ex-data (try (spindel/value (spindel/with-world w
                                                        (spindel/task (rooms/provision-profiled-room!
                                                                       {:slug "child" :repository-profile :fixture/knowledge}
                                                                       (policies events))))

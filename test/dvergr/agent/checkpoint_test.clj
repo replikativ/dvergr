@@ -177,9 +177,9 @@
   [room steps & [{:keys [settlement] :or {settlement :discard}}]]
   (with-redefs [providers/ensure-initialized! (constantly nil)
                 chat-agent/run-agent-turn! (fn [chat-ctx opts] ((nth steps (:turn-number opts)) chat-ctx opts))]
-    (let [handle (binding [spindel/*world* (:ctx room)]
+    (let [handle (spindel/with-world (:ctx room)
                    (program/hire! room team :worker {:task "checkpoint" :settlement settlement}))]
-      [(program/run-id handle) (binding [spindel/*world* (:ctx room)] (deref handle 60000 ::timeout))])))
+      [(program/run-id handle) (spindel/with-world (:ctx room) (deref handle 60000 ::timeout))])))
 
 (defn- record-tx? [args]
   (let [tx (second args)]
@@ -390,11 +390,11 @@
                                               (landed)
                                               (apply transact args))
                                           :else (apply transact args)))]
-              (reset! handle (binding [spindel/*world* (:ctx room)]
+              (reset! handle (spindel/with-world (:ctx room)
                                (program/hire! room team :worker {:task "checkpoint" :settlement :discard})))
               (is (true? (deref held-at-writer 30000 false)) "the gap's record write is held")
-              (binding [spindel/*world* (:ctx room)] (program/cancel! @handle))
-              (let [result (binding [spindel/*world* (:ctx room)] (deref @handle 60000 ::timeout))
+              (spindel/with-world (:ctx room) (program/cancel! @handle))
+              (let [result (spindel/with-world (:ctx room) (deref @handle 60000 ::timeout))
                     id (program/run-id @handle)]
                 (is (= :cancelled (:run/status result)) "it ends cancelled, after the join")
                 (case order

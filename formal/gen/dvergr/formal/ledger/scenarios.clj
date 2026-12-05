@@ -329,7 +329,7 @@
                  (throw (java.io.IOException. "store unavailable"))
                  (commit!)))
              (fn []
-               (with-bindings {#'spindel/*world* (:ctx child)
+               (with-bindings {#'org.replikativ.spindel.impl.engine/*world* (:ctx child)
                                #'resource/*model-scope* {:dispatch-owner owner}
                                #'dispatch-acct/*dispatch-bound* 5000M
                                request-fn (constantly {:status 200})}
@@ -352,7 +352,7 @@
       (resource/mint! room {:id (random-uuid) :resources {usd 1000M}})
       (let [child (d/fork-room room {:isolation :ctx :fork-opts {:grant {usd 300M}}})
             wid (forks/wallet-id (:id (d/fork-handle child)))]
-        (binding [spindel/*world* (:ctx child)] (resource/charge-spend! 300M))
+        (spindel/with-world (:ctx child) (resource/charge-spend! 300M))
         (d/discard child)
         (lifecycle/await-closed! room wid 10000))
       (finally

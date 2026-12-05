@@ -52,7 +52,7 @@
   (chat-context/add-message! chat-ctx {:role :assistant :content "The result is 2."})
   :complete)
 
-(defn- in-world [room f] (binding [spindel/*world* (:ctx room)] (f)))
+(defn- in-world [room f] (spindel/with-world (:ctx room) (f)))
 
 (defn- await-handle [room h] (in-world room #(deref h 60000 ::timeout)))
 

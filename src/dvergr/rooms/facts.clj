@@ -94,7 +94,7 @@
    host with `spindel/value` / `spindel/observe!`."
   [room f]
   (when-let [signal (facts-signal room)]
-    (binding [spindel/*world* (:ctx room)]
+    (spindel/with-world (:ctx room)
       (spindel/spin
        (spindel/track signal)
        (host/blocking (f room))))))

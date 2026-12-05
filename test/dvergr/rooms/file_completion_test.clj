@@ -336,7 +336,7 @@
     (fn [room {:keys [system conn]} _]
       (let [before (snapshot conn)
             ;; from a body (a task in the room's world): host work refuses
-            closed (spindel/value (binding [spindel/*world* (:ctx room)]
+            closed (spindel/value (spindel/with-world (:ctx room)
                                     (spindel/task (files/write-to-completion! room system {"out/drain.md" {:text "refuse"}} {})))
                                   10000 ::timeout)]
         (is (= :not-started (:completion closed)))

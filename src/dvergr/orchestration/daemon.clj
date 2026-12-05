@@ -650,7 +650,7 @@
    close a channel under the store); the stop waits for it."
   [control {:keys [interval-ms] :or {interval-ms 21600000} :as gc-cfg}]
   (reset! gc-task
-          (binding [spindel/*world* (:world control)]
+          (spindel/with-world (:world control)
             (spindel/task
              (host/uninterrupted (run-gc-sweep! gc-cfg)) ; boot sweep
              (loop []

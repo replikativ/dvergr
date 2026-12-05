@@ -86,7 +86,7 @@
                      :candidates [(roster/agent team :alpha)]})
         room (d/make-room {:id :ops-evaluation-unknown :ctx (rctx/world) :store (memory/make)})]
     (try
-      (binding [spindel/*world* (:ctx room)]
+      (spindel/with-world (:ctx room)
         (rreg/register! room)
         (let [{:keys [scorecard]} (spindel/value (experiment/run room team definition {(:ref evaluator) evaluator}))
               original-id (:scorecard/content-id scorecard)
@@ -123,7 +123,7 @@
         room (d/make-room {:id :ops-evaluation-test :ctx (rctx/world) :store (memory/make)})
         daemon {:execution-ctx (:ctx room)}]
     (try
-      (binding [spindel/*world* (:ctx room)]
+      (spindel/with-world (:ctx room)
         (rreg/register! room)
         (let [{:keys [scorecard]} (spindel/value (experiment/run room team definition
                                                                  {(:ref exact-evaluator) exact-evaluator}

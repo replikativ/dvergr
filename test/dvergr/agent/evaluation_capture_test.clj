@@ -64,7 +64,7 @@
                             :completed :done))})
         env (definition {:world {:isolation :ctx :settlement :discard
                                  :protocol (evaluation/protocol-ref protocol)}})
-        done (binding [spindel/*world* (:ctx room)]
+        done (spindel/with-world (:ctx room)
                (launch! room (evaluation/evaluate room team :candidate env check {:protocol protocol})))]
     (is (= true (deref entered 5000 ::timeout)))
     (when (= :cancelled status)
@@ -95,7 +95,7 @@
                        first :attempt/evidence :captured)))
             (is (= [id] @captured))
             (is (= :discarded (get-in result [:run/result :run/settlement-status])))
-            (binding [spindel/*world* (:ctx room)]
+            (spindel/with-world (:ctx room)
               (is (nil? (registry/lookup (get-in result [:run/result :run/world])))))
             (is (nil? (spindel/get-in-world (:ctx room) [:test :source])))
             (is (empty? (run/active-runs (:id room)))))
@@ -148,7 +148,7 @@
             {#'program/execute-program
              (fn [& _] (spindel/task (deliver started true) (spindel/sleep 60000)))}
             (fn []
-              (let [done (binding [spindel/*world* (:ctx room)]
+              (let [done (spindel/with-world (:ctx room)
                            (launch! room (evaluation/evaluate
                                           room team :candidate
                                           (definition {:world {:isolation :ctx :settlement :discard
@@ -199,7 +199,7 @@
                            (deliver started true)
                            (deref unblock 30000 nil)))))
         (fn []
-          (let [done (binding [spindel/*world* (:ctx room)]
+          (let [done (spindel/with-world (:ctx room)
                        (launch! room (evaluation/evaluate room team :candidate (definition {}) check)))]
             (is (= true (deref started 5000 ::timeout)))
             (let [held (daemon/release-rooms! {:deadline-ms 300})]
@@ -229,7 +229,7 @@
                  ;; after the setup's own cleanup ran
                  {:cleaned? (spindel/get-in-world (:ctx room) [:test :cleaned])}))]
     (try
-      (binding [spindel/*world* (:ctx room)]
+      (spindel/with-world (:ctx room)
         (let [result (result!
                       (launch! room
                                (evaluation/evaluate
@@ -246,7 +246,7 @@
                    (fn [_] (atom :not-portable))]]
     (let [room (d/make-room {:id :capture-error :ctx (rctx/world) :store (memory/make)})]
       (try
-        (binding [spindel/*world* (:ctx room)]
+        (spindel/with-world (:ctx room)
           (let [done (launch! room (evaluation/evaluate room team :candidate
                                                         (definition {}) (evaluator capture)))
                 error (:error (deref done 15000 nil))]
@@ -264,7 +264,7 @@
   (let [room (d/make-room {:id :capture-parallel :ctx (rctx/world) :store (memory/make)})
         check (evaluator (fn [{:keys [run-id]}] {:run-id run-id}))]
     (try
-      (binding [spindel/*world* (:ctx room)]
+      (spindel/with-world (:ctx room)
         (let [results (result!
                        (launch! room
                                 ;; owned by the room's runtime, never a root task a

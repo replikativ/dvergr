@@ -13,7 +13,7 @@
   (with-open [server (ServerSocket. 0)]
     (let [w (rctx/world)
           reading (promise) exited (atom nil)
-          t (binding [spindel/*world* w]
+          t (spindel/with-world w
               (spindel/task
                (host/cancellable
                 (let [sock (Socket. "127.0.0.1" (.getLocalPort server))]
@@ -36,9 +36,9 @@
 
 (deftest cancellable-work-returns-its-value-and-rethrows
   (let [w (rctx/world)]
-    (is (= 42 (spindel/value (binding [spindel/*world* w] (spindel/task (host/cancellable (* 6 7)))) 5000 nil)))
+    (is (= 42 (spindel/value (spindel/with-world w (spindel/task (host/cancellable (* 6 7)))) 5000 nil)))
     (is (thrown-with-msg? clojure.lang.ExceptionInfo #"boom"
-                          (spindel/value (binding [spindel/*world* w] (spindel/task (host/cancellable (throw (ex-info "boom" {})))))
+                          (spindel/value (spindel/with-world w (spindel/task (host/cancellable (throw (ex-info "boom" {})))))
                                          5000 nil)))
     (spindel/release-world! w)
     (is (true? (spindel/await-complete w 5000 false)))))
@@ -50,7 +50,7 @@
   ;; second hook or the interrupt lands first.
   (let [w (rctx/world)
         closed (promise) started (promise) never (promise) seen (atom nil)
-        t (binding [spindel/*world* w]
+        t (spindel/with-world w
             (spindel/task
              (host/cancellable
               (host-scope/on-cancel! #(throw (ex-info "first destructor failed" {})))
@@ -59,7 +59,7 @@
               (reset! seen (try (deref never 10000 :not-interrupted)
                                 (catch InterruptedException _ :interrupted))))))]
     (is (true? (deref started 5000 false)))
-    (binding [spindel/*world* w] (spindel/cancel-task! t))
+    (spindel/with-world w (spindel/cancel-task! t))
     (is (true? (spindel/await-joined t 5000 false)) "joined at once, not after the work's own bound")
     (is (true? (deref closed 5000 false)) "the second hook ran")
     (is (= :interrupted @seen) "the interrupt reached the work")

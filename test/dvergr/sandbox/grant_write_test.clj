@@ -115,7 +115,7 @@
       (if (:success r) {:ok (:value r)} {:err (get-in r [:error :message])}))))
 
 (defn- in-room [k f]
-  (binding [spindel/*world* (get-in @world [k :room-ctx])] (f)))
+  (spindel/with-world (get-in @world [k :room-ctx]) (f)))
 
 (defn- titles
   "The `:entity/title`s in the KB of room `k`, read on the host."
@@ -143,7 +143,7 @@
     (is (identical? live-room (registry/lookup (:id live-room))))
     (is (every? (fn [[id adapter]]
                   (identical? adapter (systems/system ec id))) before))
-    (let [attempt (binding [spindel/*world* ec]
+    (let [attempt (spindel/with-world ec
                     (spindel/task (srooms/ensure-granted-kb! (:room-id a) (:kb-id b))))]
       (is (thrown-with-msg? clojure.lang.ExceptionInfo #"requires a host thread"
                             (spindel/value attempt 5000 ::timeout))))
@@ -313,13 +313,13 @@
                      (let [sci-ctx (sandbox/fork-for-session ctx)]
                        (sandbox/setup-agent-namespaces! sci-ctx ctx :room-id room-uuid)
                        (fn [code]
-                         (binding [spindel/*world* ctx]
+                         (spindel/with-world ctx
                            (let [r (sandbox/eval-code sci-ctx (str "(require '[datahike.api :as d] '[dvergr.room :as room]) " code))]
                              (if (:success r) {:ok (:value r)} {:err (get-in r [:error :message])}))))))
-        fork-of (fn [] (binding [spindel/*world* (:ctx room)]
+        fork-of (fn [] (spindel/with-world (:ctx room)
                          (discourse/fork-room room {:isolation :ctx})))]
     (sdb/attach! room-uuid (:kb-id c) :read-write)
-    (binding [spindel/*world* (:ctx room)]
+    (spindel/with-world (:ctx room)
       (#'srooms/register-system-into! (:ctx room) {:system/type :kb :system/scope (:kb-path c)}))
     (in-room :c #(dh/transact (srooms/room-kb-conn (spindel/current-world) (get-in @world [:c :room-id]))
                               [{:entity/title "c-victim"}]))
@@ -361,7 +361,7 @@
                 (is (not (contains? (titles :c) "c-via-other")) "C's KB is unchanged")
                 (in-room (str "(room/discard! " (pr-str (:slug fork)) ")")))
               (finally
-                (binding [spindel/*world* (:ctx other)]
+                (spindel/with-world (:ctx other)
                   (try (governance/ungovern! (:conn (:store other))) (catch Throwable _))
                   (discourse/close-room! other))))))
         (testing "a fork that writes only what the room may write merges"
@@ -374,7 +374,7 @@
         (testing "and so does a fork of a fork, into it: the durable room's grants govern"
           (let [fork (fork-of)
                 in-fork (sandbox-in (:ctx fork))
-                nested (binding [spindel/*world* (:ctx fork)]
+                nested (spindel/with-world (:ctx fork)
                          (discourse/fork-room fork {:isolation :ctx}))
                 in-nested (sandbox-in (:ctx nested))]
             (is (= {:ok 2} (in-nested "(count (:tx-data (d/transact room/*kb* [{:entity/title \"own-from-nested\"}])))")))
@@ -384,7 +384,7 @@
                    (in-fork "(contains? (set (d/q '[:find [?t ...] :where [_ :entity/title ?t]] @room/*kb*)) \"own-from-nested\")")))
             (in-room (str "(room/discard! " (pr-str (:slug fork)) ")")))))
       (finally
-        (binding [spindel/*world* (:ctx room)]
+        (spindel/with-world (:ctx room)
           (try (governance/ungovern! (:conn (:store room))) (catch Throwable _))
           (discourse/close-room! room))))))
 
@@ -434,7 +434,7 @@
       (testing "another attached system is unaffected"
         (is (:ok (ev "(d/transact (room/db \"room-c-kb\") [{:entity/title \"unrestricted-attached\"}])")))
         (is (contains? (titles :c) "unrestricted-attached"))
-        (binding [spindel/*world* ec]
+        (spindel/with-world ec
           (is (= :success
                  (:type ((:execute (get @tools/registry "knowledge_add"))
                          {:title "unrestricted-tool"}
@@ -442,7 +442,7 @@
                           :room-id (:room-id a) :execution-ctx ec})))))
         (is (contains? (titles :c) "unrestricted-tool")))
       (testing "the system predicate includes the trunk policy"
-        (binding [spindel/*world* ec]
+        (spindel/with-world ec
           (is (false? ((srooms/system-write-check (:room-id a))
                        (str "room-kb-" (.getName (io/file (:kb-path a)))))))))
       (finally (srooms/set-trunk-write-policy! nil)))
@@ -461,13 +461,13 @@
         evaluate (fn [ctx code]
                    (let [sci-ctx (sandbox/fork-for-session ctx)]
                      (sandbox/setup-agent-namespaces! sci-ctx ctx :room-id rid)
-                     (binding [spindel/*world* ctx]
+                     (spindel/with-world ctx
                        (sandbox/eval-code sci-ctx (str "(require '[datahike.api :as d] '[dvergr.room :as room]) " code)))))]
     (try
       (srooms/set-trunk-write-policy! (fn [room-id _] (when (= rid room-id) :fork-only)))
       (is (false? (:success (evaluate (:ctx room) "(d/transact room/*kb* [{:entity/title \"refused\"}])"))))
       (testing "a fork sharing the trunk context does not unlock its handles"
-        (let [fork (binding [spindel/*world* (:ctx room)]
+        (let [fork (spindel/with-world (:ctx room)
                      (discourse/fork-room room {:isolation :none}))]
           (try
             (is (re-find #"this room's workflow writes through forks"
@@ -482,7 +482,7 @@
                               #"this room's workflow writes through forks"
                               (files/write! room {"policy.txt" {:text "refused"}}
                                             {:boundary (constantly nil)})))
-        (binding [spindel/*world* (:ctx room)]
+        (spindel/with-world (:ctx room)
           (is (= :error
                  (:type ((:execute (get @tools/registry "knowledge_add"))
                          {:title "tool-refused"}
@@ -501,7 +501,7 @@
             (is (false? @ran))))
         (is (re-find #"this room's workflow writes through forks"
                      (get-in (evaluate (:ctx room) "(spit \"/policy.txt\" \"refused\")") [:error :message]))))
-      (let [fork (binding [spindel/*world* (:ctx room)]
+      (let [fork (spindel/with-world (:ctx room)
                    (discourse/fork-room room {:isolation :ctx}))]
         (is (string? (:commit (files/write! fork {"policy.txt" {:text "accepted"}} {}))))
         (is (true? (effects/perform! (tools/effect-boundary {:room fork})
@@ -509,15 +509,15 @@
                                      (constantly true))))
         (is (:success (evaluate (:ctx fork) "(d/transact room/*kb* [{:entity/title \"fork-accepted\"}])")))
         (is (= true (:value (evaluate (:ctx fork) "(:writable? (first (filter #(= \"fork-policy-kb\" (:name %)) (room/databases))))"))))
-        (binding [spindel/*world* (:ctx room)]
+        (spindel/with-world (:ctx room)
           (is (:ok? (forks/merge! fork :expect-state (forks/state-token fork))))))
       (is (= "accepted" (:text (files/read-file room "policy.txt" {}))))
-      (binding [spindel/*world* (:ctx room)]
+      (spindel/with-world (:ctx room)
         (is (= #{"fork-accepted"}
                (set (dh/q '[:find [?t ...] :where [_ :entity/title ?t]] @(srooms/room-kb-conn (spindel/current-world) rid))))))
       (finally
         (srooms/set-trunk-write-policy! nil)
-        (binding [spindel/*world* (:ctx room)]
+        (spindel/with-world (:ctx room)
           (try (governance/ungovern! (:conn (:store room))) (catch Throwable _)))
         (discourse/close-room! room)))))
 
@@ -525,10 +525,10 @@
   (let [room (registry/lookup (droom/create-room! {:slug slug :title slug :parent-id false}))
         rid (:room/id (sdb/room-by-slug slug))]
     (try
-      (binding [spindel/*world* (:ctx room)] (f room rid))
+      (spindel/with-world (:ctx room) (f room rid))
       (finally
         (srooms/set-trunk-write-policy! nil)
-        (binding [spindel/*world* (:ctx room)]
+        (spindel/with-world (:ctx room)
           (try (governance/ungovern! (:conn (:store room))) (catch Throwable _)))
         (discourse/close-room! room)))))
 
@@ -616,7 +616,7 @@
             (sandbox/setup-agent-namespaces! sci (:ctx room) :room-id rid)
             (srooms/set-trunk-write-policy! (fn [r s] (when (and (= rid r) (= other-id s)) :fork-only)))
             (is (string? (:commit (files/write! room {"repo-a.txt" {:text "allowed"}} {}))))
-            (binding [spindel/*world* nil]
+            (spindel/with-world nil
               (is (string? (:commit (files/write! room {"repo-a-host.txt" {:text "allowed"}}
                                                   {:boundary (tools/effect-boundary {:room room})})))))
             (doseq [code ["(spit \"/repo-a-sci.txt\" \"allowed\")"
