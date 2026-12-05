@@ -57,6 +57,24 @@
           (doseq [[id _] @opened] (systems/unregister! w id))
           (doseq [[_ conn] @opened] (d/release conn)))))))
 
+(deftest tools-use-an-explicit-geschichte-workspace-descriptor
+  (with-workspaces ["room-repo-explicit"]
+    (fn [w _]
+      (let [workspace (g/current-workspace w)
+            principal principal/local-principal
+            context (tools/make-context {:workspace workspace :principal principal})
+            filesystem (:filesystem context)]
+        (is (= "/" (:cwd context)))
+        (is (= :success (:type (tools/execute "write_file"
+                                              {:path "explicit.txt" :content "explicit"}
+                                              context))))
+        (is (= "explicit" (fs/read-file (g/filesystem workspace) "/explicit.txt")))
+        (is (identical? filesystem (:filesystem (tools/make-context {:workspace workspace
+                                                                     :filesystem filesystem
+                                                                     :principal principal}))))
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Expected a host workspace descriptor"
+                              (tools/make-context {:workspace {} :cwd "." :principal principal})))))))
+
 (defn- current-id [w] (some-> (g/current-system w) protocols/system-id str))
 
 (defn- corrupt-selection! [w value]
@@ -133,7 +151,7 @@
           (doseq [resolve-workspace [#(g/optional-workspace w)
                                      #(binding [spindel/*world* w] (bash/default-workspace))
                                      #(binding [spindel/*world* w] (sandbox-workspace/workspace-root))
-                                     #(#'tools/resolve-default-workspace w)
+                                     #(tools/make-context {:execution-ctx w})
                                      #(sandbox/setup-agent-namespaces! sci w)]]
             (is (thrown? clojure.lang.ExceptionInfo (resolve-workspace)))))))))
 
@@ -146,7 +164,7 @@
           (binding [spindel/*world* w]
             (is (nil? (bash/default-workspace)))
             (is (nil? (sandbox-workspace/workspace-root))))
-          (is (nil? (#'tools/resolve-default-workspace w))))
+          (is (nil? (:workspace (tools/make-context {:execution-ctx w})))))
         (with-redefs [g/current-workspace (fn [w] (g/select-workspace! w "room-repo-owned") (throw failure))]
           (is (identical? failure (try (g/optional-workspace w) nil (catch Throwable e e)))))))))
 
@@ -159,7 +177,7 @@
     (is (= :no-changes (:status (deps/sync-deps! nil))))
     (is (not (.contains (prompt/assemble-system-prompt "Work." {:tools #{:clojure_eval}})
                         "## Your workspace guide (AGENTS.md)")))
-    (is (nil? (#'tools/resolve-default-workspace nil)))))
+    (is (nil? (:workspace (tools/make-context {}))))))
 
 (deftest selected-workspace-precedes-attachments-and-must-remain-available
   (with-workspaces ["room-repo-attached" "room-repo-owned"]

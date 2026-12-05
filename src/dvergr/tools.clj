@@ -191,21 +191,18 @@
   [{:keys [execution-ctx room]}]
   (some-> (or execution-ctx (:ctx room)) runtime-ctx/selected-world))
 
-(defn- resolve-default-workspace [w]
-  (when-let [workspace (geschichte/optional-workspace w)]
-    {:workspace workspace
-     :filesystem (geschichte/filesystem
-                  workspace)}))
-
 (defn make-context
   "Create an execution context for tool calls.
 
    Options:
-   - :cwd           - Working directory. If omitted: \"/\" of the given
-                      :filesystem, or of the Geschichte workspace of the
-                      world of `:execution-ctx` (else `:room`'s; a fork's
-                      branch in a fork), else a registered native Git worktree.
-                      Without any workspace, file tools refuse when invoked.
+   - :cwd           - Working directory. If omitted, \"/\" of the virtual
+                      filesystem or the path of a registered native Git
+                      worktree. Without any workspace, file tools refuse.
+   - :workspace     - Explicit registered Geschichte workspace descriptor
+                      supplied by the host. Otherwise resolve it in the world
+                      of `:execution-ctx` or `:room` if no filesystem is supplied.
+   - :filesystem    - Explicit Muschel filesystem, or one built from the
+                      resolved Geschichte workspace.
    - :sci-ctx       - SCI context for sandboxed eval
    - :db-conn       - Datahike connection for queries
    - :chat-ctx      - ChatContext for budget tracking
@@ -222,12 +219,14 @@
   [{:keys [cwd workspace filesystem sci-ctx db-conn chat-ctx tools isolation
            eval-ns execution-ctx] :as options}]
   (let [w (options-world options)
-        virtual (when-not (or workspace filesystem)
-                  (resolve-default-workspace w))]
+        workspace (cond
+                    (some? workspace) (geschichte/assert-workspace-current! workspace)
+                    (nil? filesystem) (geschichte/optional-workspace w))
+        filesystem (or filesystem (when workspace (geschichte/filesystem workspace)))]
     (merge options
-           {:cwd (or cwd (if (or filesystem virtual) "/" (when w (git/current-worktree-path w))))
-            :workspace (or workspace (:workspace virtual))
-            :filesystem (or filesystem (:filesystem virtual))
+           {:cwd (or cwd (if filesystem "/" (when w (git/current-worktree-path w))))
+            :workspace workspace
+            :filesystem filesystem
             :sci-ctx sci-ctx
             :db-conn db-conn
             :chat-ctx chat-ctx
