@@ -151,6 +151,19 @@
                                             (mapv (fn [_] (message shared)) (range 3))))))
         (is (zero? @encoded))))))
 
+(deftest the-structural-cap-bounds-tool-uses-before-their-names-are-read
+  (let [read-names (atom 0)
+        error (with-redefs [capture/max-nodes 1000]
+                (let [uses (mapv (fn [i] {:tool-use/id (str "u" i) :tool-use/name (str "tool-" i)})
+                                 (range (inc capture/max-nodes)))]
+                  (error-data #(capture/prepare
+                                [(assoc (message :assistant "") :message/tool-uses uses)]
+                                (reify clojure.lang.ILookup
+                                  (valAt [_ _] (swap! read-names inc) nil)
+                                  (valAt [_ _ d] (swap! read-names inc) d))))))]
+    (is (= {:type ::capture/invalid-conversation :reason :too-large} error))
+    (is (zero? @read-names) "no tool definition was looked up")))
+
 (defn- envelope!
   "Publish a hand-made v2 envelope over `texts` ({:bytes b :declared n}) and
    return its manifest."
