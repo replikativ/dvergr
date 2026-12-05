@@ -163,7 +163,10 @@
               (is (= "explicit\n" (slurp (str (fs/path dir "state.txt")))))
               (is (= 0 (:exit (bash/run owner "export DVERGR_SESSION_PROBE=physical" :host host))))
               (is (= "physical\n" (:stdout (bash/run owner "echo $DVERGR_SESSION_PROBE" :host host))))
-              (is (= "\n" (:stdout (bash/run owner "echo $DVERGR_SESSION_PROBE" :host other-host))))))))
+              (is (= "\n" (:stdout (bash/run owner "echo $DVERGR_SESSION_PROBE" :host other-host))))
+              (let [sessions (vals (spindel/get-in-world root [:dvergr/bash-session]))]
+                (is (= 2 (count sessions)))
+                (is (every? #(not (contains? (get-in % [:state :env]) :fs)) sessions)))))))
       (finally
         (spindel/release-world! root)
         (fs/delete-tree dir)))))

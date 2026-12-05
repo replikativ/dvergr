@@ -440,7 +440,10 @@
   (-swap-env! [_ f]
     (let [w (world-of)
           old (spindel/get-in-world w (conj path :env))
-          new (get-in (spindel/update-in-world! w (conj path :env) f) (conj path :env))]
+          ;; Muschel attaches these runtime values on each command.
+          new (get-in (spindel/update-in-world! w (conj path :env)
+                                                #(dissoc (f %) :fs :interrupt-fn :trace))
+                      (conj path :env))]
       (doseq [l (vals @listeners)] (try (l old new) (catch Throwable _ nil)))
       new))
   (-fork [this] this)
