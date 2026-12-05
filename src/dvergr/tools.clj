@@ -197,26 +197,6 @@
      :filesystem (geschichte/filesystem
                   workspace)}))
 
-(defn- resolve-default-cwd
-  "Working directory for tool calls when none is supplied. Priority:
-
-     1. \"/\" of the Geschichte workspace of world `w`
-        (`geschichte/current-workspace`; in a fork, the fork's branch), so
-        per-fork tool calls are anchored to it.
-     2. a registered native git system's working path in `w`, if any.
-     3. the isolated `.dvergr/workspace` clone (`git/safe-workspace-root`),
-        never the host JVM cwd.
-
-   Failures (no world, no workspace) fall through silently."
-  [w]
-  (or (when (resolve-default-workspace w) "/")
-      (try
-        (when w (git/current-worktree-path w))
-        (catch Throwable _ nil))
-      ;; no git system in scope → the isolated .dvergr/workspace clone, NEVER the
-      ;; host cwd (the dvergr source tree). See safe-workspace-root / security audit.
-      (git/safe-workspace-root)))
-
 (defn make-context
   "Create an execution context for tool calls.
 
@@ -224,7 +204,8 @@
    - :cwd           - Working directory. If omitted: \"/\" of the given
                       :filesystem, or of the Geschichte workspace of the
                       world of `:execution-ctx` (else `:room`'s; a fork's
-                      branch in a fork), else `resolve-default-cwd`.
+                      branch in a fork), else a registered native Git worktree.
+                      Without any workspace, file tools refuse when invoked.
    - :sci-ctx       - SCI context for sandboxed eval
    - :db-conn       - Datahike connection for queries
    - :chat-ctx      - ChatContext for budget tracking
@@ -244,7 +225,7 @@
         virtual (when-not (or workspace filesystem)
                   (resolve-default-workspace w))]
     (merge options
-           {:cwd (or cwd (when (or filesystem virtual) "/") (resolve-default-cwd w))
+           {:cwd (or cwd (if (or filesystem virtual) "/" (when w (git/current-worktree-path w))))
             :workspace (or workspace (:workspace virtual))
             :filesystem (or filesystem (:filesystem virtual))
             :sci-ctx sci-ctx
@@ -256,12 +237,16 @@
             :execution-ctx execution-ctx
             :abort (or (:abort options) (atom false))})))
 
+(defn- require-host-cwd [cwd]
+  (or cwd
+      (throw (ex-info "This file tool requires a workspace" {:type ::workspace-required}))))
+
 (defn- physical-path
   "`path` on the host disk, clamped to `cwd` like the sandbox's own file
    access: canonical (symlinks and `..` resolved), under `cwd`, and not a
    sensitive path. An absolute path is kept when it lies under `cwd`."
   [cwd path]
-  (let [base (.getCanonicalFile (java.io.File. (str (or cwd "."))))
+  (let [base (.getCanonicalFile (java.io.File. (str (require-host-cwd cwd))))
         file (.getCanonicalFile (if (fs/absolute? path) (java.io.File. (str path)) (java.io.File. base (str path))))]
     (when-not (.startsWith (.toPath file) (.toPath base))
       (throw (ex-info (str "Path outside the workspace: " path) {:path (str path) :workspace (str base)})))
@@ -597,7 +582,7 @@
            (map #(if (str/starts-with? % prefix) (subs % (count prefix)) %))
            (filter #(.matches matcher (java.nio.file.Paths/get % (make-array String 0))))
            vec))
-    (fs/glob cwd pattern)))
+    (fs/glob (require-host-cwd cwd) pattern)))
 
 (def ^:private tool-effects
   "How each registry tool passes the effect boundary (`dvergr.effects`), so a
@@ -1060,7 +1045,7 @@
                            glob (conj (str "--include=" glob))
                            true (into ["-e" pattern "--" "."]))
                      pb (doto (ProcessBuilder. ^java.util.List cmd)
-                          (.directory (io/file cwd))
+                          (.directory (io/file (require-host-cwd cwd)))
                           (.redirectError java.lang.ProcessBuilder$Redirect/DISCARD))
                      proc (.start pb)
                      stdout (slurp (.getInputStream proc))
@@ -1949,6 +1934,7 @@ Note: changes take effect on the next agent restart or reload."
 
    clj-kondo is a linter for Clojure that catches errors, warnings, and style issues.
    Use this to check code quality before committing or to find issues in existing code.
+   Requires a host filesystem workspace.
 
    Options:
    - lint: Paths to lint (files or directories, required)
@@ -1971,11 +1957,14 @@ Note: changes take effect on the next agent restart or reload."
                             :config {:type "object"
                                      :description "Optional clj-kondo config map"}}
                :required ["lint"]}
-  :execute (fn [{:keys [lint config]} {:keys [cwd]}]
+  :execute (fn [{:keys [lint config]} {:keys [cwd filesystem]}]
              (try
-               (let [run! (load/resolve! 'clj-kondo.core/run!)
-                      ;; Paths under cwd only, like the file tools
+               (when filesystem
+                 (throw (ex-info "clj-kondo requires a host filesystem workspace"
+                                 {:type ::host-workspace-required})))
+               (let [cwd (require-host-cwd cwd)
                      paths (mapv #(physical-path cwd %) lint)
+                     run! (load/resolve! 'clj-kondo.core/run!)
                      ;; no cache: linting reads, and the cache would write
                      ;; `.clj-kondo/.cache` past the boundary
                      opts (cond-> {:lint paths :cache false}

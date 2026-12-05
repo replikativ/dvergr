@@ -22,8 +22,7 @@
             [dvergr.sandbox.workspace :as workspace]
             [datahike.api :as dh]
             [taoensso.telemere :as tel]
-            [dvergr.model.pricing :as pricing]
-            [dvergr.substrate.git :as git]))
+            [dvergr.model.pricing :as pricing]))
 
 ;; ============================================================================
 ;; Convert ChatContext messages to API format
@@ -411,7 +410,7 @@
               ;; through so individual tools (clojure_eval, future shell)
               ;; can short-circuit; we also check between tools.
               ctx (or (some-> tool-ctx (assoc :cancel? cancel?))
-                      (tools/make-context {:cwd (git/safe-workspace-root)
+                      (tools/make-context {:execution-ctx (chat-ctx/selected-execution-context chat-ctx)
                                            :cancel? cancel?
                                            :actor actor}))
 
@@ -435,8 +434,7 @@
                                                                             :tool-use-id id :run-id run-id
                                                                             :started-at start-time}))
                                     ;; P2c: resolve clojure_eval's (require …) against
-                                    ;; the room's own + attached repos (load-fn falls
-                                    ;; back to the base workspace if absent).
+                                    ;; the room's own and attached repos.
                                    result (try
                                             (binding [workspace/*workspace-roots* (:workspace-roots ctx)]
                                               (tools/execute name input (assoc ctx :tool-use-id id)))
