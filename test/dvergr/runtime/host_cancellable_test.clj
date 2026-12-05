@@ -44,25 +44,24 @@
     (is (true? (spindel/await-complete w 5000 false)))))
 
 (deftest a-failing-cancel-hook-keeps-neither-the-later-hooks-nor-the-interrupt
-  ;; the first destructor throws; the second closes what unblocks the work,
-  ;; and the interrupt still reaches the work's thread
+  ;; the first destructor throws; the second still runs, and the interrupt
+  ;; still reaches the work's thread. The work waits on something only the
+  ;; interrupt can end, so the assertion does not depend on whether the
+  ;; second hook or the interrupt lands first.
   (let [w (rctx/world)
-        closed (promise) started (promise) seen (atom nil)
+        closed (promise) started (promise) never (promise) seen (atom nil)
         t (binding [spindel/*world* w]
             (spindel/task
              (host/cancellable
               (host-scope/on-cancel! #(throw (ex-info "first destructor failed" {})))
               (host-scope/on-cancel! #(deliver closed true))
               (deliver started true)
-              ;; the close and the interrupt race: the interrupt may end the
-              ;; wait itself
-              (reset! seen (try (let [v (deref closed 10000 :not-closed)]
-                                  (if (Thread/interrupted) :interrupted v))
+              (reset! seen (try (deref never 10000 :not-interrupted)
                                 (catch InterruptedException _ :interrupted))))))]
     (is (true? (deref started 5000 false)))
     (binding [spindel/*world* w] (spindel/cancel-task! t))
     (is (true? (spindel/await-joined t 5000 false)) "joined at once, not after the work's own bound")
-    (is (realized? closed) "the second hook ran")
+    (is (true? (deref closed 5000 false)) "the second hook ran")
     (is (= :interrupted @seen) "the interrupt reached the work")
     (spindel/release-world! w)
     (is (true? (spindel/await-complete w 5000 false)))))
