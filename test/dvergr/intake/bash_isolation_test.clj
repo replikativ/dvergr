@@ -115,6 +115,19 @@
       (is (= "replacement" (:stdout (bash parent "cat shared.txt"))))
       (is (= "child" (:stdout (bash parent "cat new.txt")))))))
 
+(deftest merge-refuses-inherited-edits-in-a-reverted-intermediate-commit
+  (let [parent (chat-on (:ctx *room*))]
+    (is (= 0 (:exit (bash parent "echo inherited > shared.txt"))))
+    (let [fork (d/fork-room *room* {:isolation :ctx :clone-participants? false})
+          child (chat-on (:ctx fork))]
+      (is (= 0 (:exit (bash parent "rm shared.txt"))))
+      (is (= 0 (:exit (bash child "git add shared.txt && git commit -m intermediate"))))
+      (is (= 0 (:exit (bash child "git rm shared.txt && git commit -m revert"))))
+      (let [error (try (d/merge-room *room* fork) nil
+                       (catch clojure.lang.ExceptionInfo error error))]
+        (is (= ::g/inherited-edits-need-lock (:type (ex-data error))))
+        (is (= ["shared.txt"] (:paths (ex-data error))))))))
+
 (deftest force-merge-cannot-publish-inherited-edits-that-the-parent-replaced
   (let [parent (chat-on (:ctx *room*))]
     (is (= 0 (:exit (bash parent "echo inherited > shared.txt"))))

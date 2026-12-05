@@ -535,18 +535,25 @@
         (let [parent (gy/connection (systems/view (systems/parent-world w) sid))
               parent-tree (when (Thread/holdsLock (workspace-lock parent))
                             (repo/tree parent (or (get (repo/refs parent) (repo/current-ref child)) :empty)))
-              child-tree (repo/tree child tip)
+              sources (if (= :head tip)
+                        (repo/log child {:limit Long/MAX_VALUE
+                                         :exclude (into #{} (map :geschichte.commit/id) (query/commits basis))})
+                        [tip])
+              trees (map #(repo/tree child %) sources)
               conflicts (filterv
                          (fn [path]
                            (let [ours (get parent-tree path)
-                                 theirs (get child-tree path)
                                  original (get base-tree path)
                                  inherited-work (get base-worktree path)]
-                             (and (not= original theirs)
-                                  (or (nil? parent-tree)
-                                      (and (not= ours theirs)
-                                           (not (and (not= original inherited-work)
-                                                     (= ours inherited-work))))))))
+                             (and (not (and parent-tree
+                                            (not= original inherited-work)
+                                            (= ours inherited-work)))
+                                  (some (fn [tree]
+                                          (let [theirs (get tree path)]
+                                            (and (not= original theirs)
+                                                 (or (nil? parent-tree)
+                                                     (not= ours theirs)))))
+                                        trees))))
                          (sort inherited))]
           (when (seq conflicts)
             (throw (ex-info (if parent-tree
@@ -558,8 +565,8 @@
 (defn assert-publication-basis!
   "Allow publishing paths with inherited uncommitted edits only under the
    matching parent workspace lock, when its committed values are compatible.
-   Check all scoped workspaces or only `sid`. `tip` is `:head` for publication
-   or `:worktree` before staging."
+   Check all scoped workspaces or only `sid`. `:head` checks the new commit
+   history for publication and `:worktree` checks the tree before staging."
   ([fork tip]
    (doseq [[sid locator] (ygg/locators fork)]
      (assert-workspace-publication-basis! (:world fork) sid locator tip)))
