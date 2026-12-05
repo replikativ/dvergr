@@ -161,9 +161,9 @@
                   other-host (bash/make-host {:workspace (str (fs/create-dirs (fs/path dir "other")))})]
               (is (= 0 (:exit (bash/run owner "echo explicit > state.txt" :host host))))
               (is (= "explicit\n" (slurp (str (fs/path dir "state.txt")))))
-              (is (= 0 (:exit (bash/run owner "mkdir nested && cd nested" :host host))))
-              (is (= "/nested\n" (:stdout (bash/run owner "pwd" :host host))))
-              (is (= "/\n" (:stdout (bash/run owner "pwd" :host other-host))))))))
+              (is (= 0 (:exit (bash/run owner "export DVERGR_SESSION_PROBE=physical" :host host))))
+              (is (= "physical\n" (:stdout (bash/run owner "echo $DVERGR_SESSION_PROBE" :host host))))
+              (is (= "\n" (:stdout (bash/run owner "echo $DVERGR_SESSION_PROBE" :host other-host))))))))
       (finally
         (spindel/release-world! root)
         (fs/delete-tree dir)))))

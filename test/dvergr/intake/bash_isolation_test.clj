@@ -54,8 +54,8 @@
     (is (re-find #"AGENTS.md|README" (:stdout (bash chat "ls"))))
     (testing "an explicit host for this workspace uses its existing session"
       (let [host (b/make-host {:workspace workspace})]
-        (is (= 0 (:exit (b/run chat "mkdir scoped && cd scoped" :host host))))
-        (is (= "/scoped" (:stdout (bash chat "pwd"))))))))
+        (is (= 0 (:exit (b/run chat "export DVERGR_SESSION_PROBE=managed" :host host))))
+        (is (= "managed" (:stdout (bash chat "echo $DVERGR_SESSION_PROBE"))))))))
 
 (deftest fork-has-an-independent-virtual-workspace-on-the-same-logical-branch
   (let [parent (chat-on (:ctx *room*))
