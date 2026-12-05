@@ -77,13 +77,22 @@
 (defn- outcomes [source inputs]
   (try
     (with-open [reader (PushbackReader. (StringReader. source))]
-      (let [expression (edn/read reader)
-            _ (when-not (= ::eof (edn/read {:eof ::eof} reader))
+      (let [eof (Object.)
+            expression (edn/read reader)
+            _ (when-not (identical? eof (edn/read {:eof eof} reader))
                 (throw (ex-info "Expected exactly one expression" {})))
             calculate (executable expression)]
         (mapv (fn [[n fee]] (calculate {'n n 'fee fee})) inputs)))
     (catch Exception _ nil)
     (catch StackOverflowError _ nil)))
+
+(defn- task-value! [task]
+  (try
+    (spindel/value task)
+    (catch InterruptedException e
+      (spindel/cancel-task! task)
+      (spindel/await-joined task)
+      (throw e))))
 
 (defn- evaluate! [room captures {:keys [label mode program args setup metadata hold?]}]
   (let [team (roster/make-agent
@@ -136,12 +145,7 @@
                                             (cond-> {:from :foerster
                                                      :hold? hold? :metrics metadata}
                                               setup (assoc :world-setup setup)))]
-        (try
-          (spindel/value evaluation)
-          (catch InterruptedException e
-            (spindel/cancel-task! evaluation)
-            (spindel/await-joined evaluation)
-            (throw e)))))))
+        (task-value! evaluation)))))
 
 (defn- attempt-summary [result]
   (let [receipt (:attempt-receipt result)]
@@ -171,20 +175,39 @@
        (spit path replacement)
        {:before before :after (slurp path)}))")
 
-(defn- retain! [worlds summary]
+(defn- with-cleanups
+  "Run every registered cleanup in reverse order. Keep the first failure and
+   attach later failures so that cleanup never obscures a failed experiment."
+  [work]
+  (let [actions (atom [])
+        failure (volatile! nil)
+        result (try (work #(swap! actions conj %))
+                    (catch Throwable e (vreset! failure e) nil))]
+    (doseq [close! (rseq @actions)]
+      (try (close!)
+           (catch Throwable e
+             (if-let [primary @failure]
+               (when-not (identical? primary e) (.addSuppressed ^Throwable primary e))
+               (vreset! failure e)))))
+    (if-let [error @failure] (throw error) result)))
+
+(defn- retain! [{:keys [worlds on-close!]} summary]
   (let [fork (registry/lookup (:workspace-id summary))]
     (when-not fork
       (throw (ex-info "Attempt did not retain its workspace" summary)))
+    (on-close! #(let [report (forks/discard-deferred! fork :coding-benchmark)]
+                  (when-not (:ok? report)
+                    (throw (ex-info "Retained workspace discard failed" report)))))
     (swap! worlds conj fork)
     {:summary summary :fork fork
      :checkpoint {"workspace" (checkpoint/geschichte-origin
                                (workspace/current-system (:ctx fork)))}}))
 
-(defn- prefix! [room {:keys [worlds captures]}]
+(defn- prefix! [room {:keys [captures] :as lifetime}]
   (let [summary (attempt-summary
                  (evaluate! room captures {:label :prefix :program prefix-source
                                            :args [source-path dirty] :hold? true}))
-        prefix (retain! worlds summary)]
+        prefix (retain! lifetime summary)]
     (when-not (= 1.0 (:reward summary))
       (throw (ex-info "The sandbox prefix did not produce its observation" summary)))
     ;; A later write gives the retained parent a different worktree. Children
@@ -203,7 +226,7 @@
     {:source source :usage usage}))
 
 (defn- branch!
-  [room proposer {:keys [worlds captures]} mode strategy {:keys [summary checkpoint]}]
+  [room proposer {:keys [captures] :as lifetime} mode strategy {:keys [summary checkpoint]}]
   (let [start (System/nanoTime)
         observation (:evidence summary)
         provenance {:strategy strategy :stage mode
@@ -226,11 +249,11 @@
         action (assoc (attempt-summary result) :action (assoc provenance :source source :usage usage)
                       :elapsed-with-proposal-ms (elapsed-ms start))]
     (if (= mode :visible)
-      (retain! worlds action)
+      (retain! lifetime action)
       action)))
 
 (defn- enumerate! [room proposer lifetime]
-  (spindel/value
+  (task-value!
    (infer/infer
     (fn []
       (spindel/task
@@ -242,7 +265,7 @@
     {:method :enumerate :max-branches 2 :seed 7})))
 
 (defn- smc! [room proposer lifetime prefix threshold]
-  (spindel/value
+  (task-value!
    (infer/infer
     (fn []
       (spindel/task
@@ -269,18 +292,14 @@
         baseline-branches (db/branches conn)
         worlds (atom [])
         captures (atom {})
-        lifetime {:worlds worlds :captures captures}
-        posterior (try
-                    (case method
-                      :enumerate (enumerate! room proposer lifetime)
-                      (:smc :independent)
-                      (smc! room proposer lifetime (prefix! room lifetime)
-                            (if (= :smc method) ##Inf 0.0)))
-                    (finally
-                      (doseq [fork (rseq @worlds)]
-                        (let [cleanup (forks/discard-deferred! fork :coding-benchmark)]
-                          (when-not (:ok? cleanup)
-                            (throw (ex-info "Retained workspace discard failed" cleanup)))))))
+        posterior (with-cleanups
+                    (fn [on-close!]
+                      (let [lifetime {:worlds worlds :captures captures :on-close! on-close!}]
+                        (case method
+                          :enumerate (enumerate! room proposer lifetime)
+                          (:smc :independent)
+                          (smc! room proposer lifetime (prefix! room lifetime)
+                                (if (= :smc method) ##Inf 0.0))))))
         particles (:particles posterior)
         weights (weights/normalize-log-weights (mapv second particles))
         branches (->> (map (fn [[particle _] weight]
@@ -340,26 +359,37 @@
   ([proposer] (run! proposer :enumerate))
   ([proposer method]
    (let [config {:store {:backend :memory :id (random-uuid)}
-                 :schema-flexibility :write :value-caps :default :keep-history? true :commit-graph? true}]
-     (db/create-database config)
-     (try
-       (let [conn (db/connect config)
-             room (discourse/make-room {:id (keyword (str "coding-" (random-uuid)))
-                                        :ctx (runtime/world) :store (memory/make)})]
-         (try
-           (repo/init! conn)
-           (repo/write! conn (subs source-path 1) (bytes/utf8 committed))
-           (repo/stage-all! conn)
-           (repo/commit! conn {:message "Seed quote-order fixture" :author "coding benchmark"})
-           (binding [spindel/*world* (:ctx room)]
-             (registry/register! room)
-             (systems/register! (:ctx room) (gy/create conn {:system-name "workspace"}) :repo)
-             (workspace/select-workspace! (:ctx room) "workspace")
-             (experiment! room conn proposer method))
-           (finally
-             (try (discourse/close-room! room)
-                  (finally (db/release conn))))))
-       (finally (db/delete-database config))))))
+                 :schema-flexibility :write :value-caps :default :keep-history? true :commit-graph? true}
+         store-in-use? (volatile! false)]
+     (with-cleanups
+       (fn [on-close!]
+         (db/create-database config)
+         (on-close! #(when-not @store-in-use? (db/delete-database config)))
+         (let [conn (db/connect config)]
+           (on-close! #(when-not @store-in-use? (db/release conn)))
+           (let [ctx (runtime/world)
+                 room (try
+                        (discourse/make-room {:id (keyword (str "coding-" (random-uuid)))
+                                              :ctx ctx :store (memory/make)})
+                        (catch Throwable e
+                          (try (spindel/release-world! ctx)
+                               (spindel/await-complete ctx)
+                               (catch Throwable cleanup (.addSuppressed e cleanup)))
+                          (throw e)))]
+             (vreset! store-in-use? true)
+             (on-close! #(do
+                           (when-let [open (discourse/close-room! room)]
+                             (throw (ex-info "Benchmark room is still using its store"
+                                             (assoc open :database-config config))))
+                           (vreset! store-in-use? false)))
+             (repo/init! conn)
+             (repo/write! conn (subs source-path 1) (bytes/utf8 committed))
+             (repo/stage-all! conn)
+             (repo/commit! conn {:message "Seed quote-order fixture" :author "coding benchmark"})
+             (binding [spindel/*world* (:ctx room)]
+               (systems/register! (:ctx room) (gy/create conn {:system-name "workspace"}) :repo)
+               (workspace/select-workspace! (:ctx room) "workspace")
+               (experiment! room conn proposer method)))))))))
 
 (defn -main [& [method]]
   (prn (run! scripted-proposer (keyword (or method "enumerate"))))

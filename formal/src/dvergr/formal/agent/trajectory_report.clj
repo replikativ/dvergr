@@ -78,6 +78,7 @@
 
 (defn -main [path]
   (with-open [reader (PushbackReader. (io/reader path))]
-    (let [report (edn/read {:eof ::eof} reader)]
-      (check! (= ::eof (edn/read {:eof ::eof} reader)) :trailing-data {:path path})
+    (let [eof (Object.)
+          report (edn/read reader)]
+      (check! (identical? eof (edn/read {:eof eof} reader)) :trailing-data {:path path})
       (prn (validate! report)))))

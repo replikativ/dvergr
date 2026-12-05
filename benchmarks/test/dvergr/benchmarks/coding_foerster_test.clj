@@ -75,6 +75,57 @@
     (is (every? true? (vals (:cleanup report))))))
 
 (deftest invalid-edits-are-unscorable
-  (doseq [source [nil "" "false" "nil" "0 42" "(eval '(+ 1 2))" "(* 999999999999 n)"]]
+  (doseq [source [nil "" "false" "nil" "0 42" "0 :dvergr.benchmarks.coding-foerster/eof 42" "(eval '(+ 1 2))" "(* 999999999999 n)"]]
     (testing (pr-str source)
       (is (nil? (#'benchmark/outcomes source [[0 2]]))))))
+
+(deftest cleanup-continues-after-failures
+  (doseq [work-fails? [true false]]
+    (let [visited (atom [])
+          primary (ex-info "experiment" {})
+          first-cleanup (ex-info "first cleanup" {})
+          last-cleanup (ex-info "last cleanup" {})
+          error (try
+                  (#'benchmark/with-cleanups
+                   (fn [on-close!]
+                     (on-close! #(do (swap! visited conj 1) (throw last-cleanup)))
+                     (on-close! #(swap! visited conj 2))
+                     (on-close! #(do (swap! visited conj 3) (throw first-cleanup)))
+                     (when work-fails? (throw primary))))
+                  nil
+                  (catch Exception e e))]
+      (is (= [3 2 1] @visited))
+      (is (identical? (if work-fails? primary first-cleanup) error))
+      (is (= (if work-fails? [first-cleanup last-cleanup] [last-cleanup])
+             (vec (.getSuppressed error)))))))
+
+(deftest interrupt-joins-the-proposer-before-returning
+  (let [entered (promise)
+        interrupted (promise)
+        exited (promise)
+        returned (promise)
+        gate (java.util.concurrent.Semaphore. 0)
+        worker (Thread.
+                (fn []
+                  (try
+                    (benchmark/run!
+                     (fn [request]
+                       (deliver entered true)
+                       (try (.acquire gate)
+                            (catch InterruptedException _
+                              (deliver interrupted true)
+                              (.acquireUninterruptibly gate))
+                            (finally (deliver exited true)))
+                       (benchmark/scripted-proposer request)))
+                    (deliver returned :completed)
+                    (catch Throwable e (deliver returned e)))))]
+    (.setDaemon worker true)
+    (.start worker)
+    (try
+      (is (= true (deref entered 60000 :timeout)))
+      (.interrupt worker)
+      (is (= true (deref interrupted 10000 :timeout)))
+      (is (false? (realized? returned)))
+      (finally (.release gate 2)))
+    (is (instance? InterruptedException (deref returned 60000 :timeout)))
+    (is (realized? exited))))

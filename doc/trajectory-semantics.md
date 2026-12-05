@@ -207,7 +207,9 @@ resources and count toward measured usage.
 
 The adapter uses Ollama's loopback chat endpoint and reports its prompt and
 output token counts. Zero API charges mean the inference runs locally.
-Wall time through cleanup includes inference, execution and settlement.
+The trajectory clock starts with the fixture ready and stops after inference,
+execution, fork settlement and the cleanup checks. Creating the fixture and
+closing its root room and database sit outside that interval.
 Concurrent benchmark JVMs need distinct `DVERGR_HOME` directories for
 their Run journals. This fixture measures frozen-model inference on one
 task. Comparing policies requires repeated trials on held-out tasks and
