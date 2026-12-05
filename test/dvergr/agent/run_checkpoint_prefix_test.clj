@@ -62,7 +62,7 @@
         create-message! chat-schema/create-message-entity!]
     ;; The real message factory still creates IDs and validates message/tool
     ;; schemas. Only timestamps are made strictly increasing: load-messages
-    ;; sorts by Date alone, and timestamp ties must not obscure this distinct
+    ;; orders legacy rows by Date, and timestamp ties must not obscure this distinct
     ;; late-input probe. No provider, persistence, checkpoint, Run admission
     ;; or world settlement implementation is substituted.
     (with-redefs [providers/ensure-initialized! (constantly nil)
@@ -113,7 +113,8 @@
                                conn {:chat-id old-chat :role :user :content "arrived after the checkpoint"})
                               :message/created-at (java.util.Date. (long (inc last-ms))))]
               (swap! clock max (inc last-ms))
-              (dh/transact conn [late])
+              ;; written as every Run-chat message is: with its durable place
+              (dh/transact conn (chat-schema/with-message-seq late))
               (is (= (conj original (first (prefix [late])))
                      (prefix (chat-context/load-messages conn old-chat)))
                   "The extra row is real, ordered after the old prefix, and readable")
