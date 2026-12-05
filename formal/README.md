@@ -368,3 +368,37 @@ clojure -Sdeps '{:aliases {:rec {:extra-paths ["formal/gen"]
 
 (about a minute and a half). Regenerated fixtures differ from the committed ones in their dates and
 instants (real epoch milliseconds); both replay.
+
+## Trajectory observations and event accounting
+
+`dvergr.formal.agent.trajectory` models a binary fork from one causal parent.
+The parent contributes one shared prefix log and one immutable capture. The
+capture maps keys to optional opaque observation values. Each child starts
+with that capture and an empty local event log. A pure read returns a value
+and the same branch. An extension adds one local event and supplies the
+branch's next observation layer.
+
+Events are trace-local natural numbers representing receipt or charge
+identities. Accounting counts occurrences across the prefix and both local
+logs, with one contribution from the prefix. It does not deduplicate logs.
+The proofs are parametric in the capture, query key, and event histories.
+
+| Theorem | Guarantee |
+|---|---|
+| `traj-children-see-capture` | For every key at the fork, each child's observation is the captured value, including an absent value. |
+| `traj-read-preserves-branch` | A pure read returns the current observation and preserves the whole branch, including its local event log. |
+| `traj-prefix-accounted`, `traj-prefix-once` | If an identity occurs zero times in both local logs, its accounted count is its prefix count. If the prefix contains that identity exactly once, the accounted count is one. |
+| `traj-left-extension-frame`, `traj-right-extension-frame` | An extension preserves the shared prefix and the entire sibling branch. |
+| `traj-sibling-extensions-commute` | Applying a left extension and a right extension with fixed inputs in either order gives the same fork. |
+| `traj-fresh-left-event-once`, `traj-fresh-right-event-once` | An identity whose accounted count is zero before a local extension has count one afterward. |
+| `traj-left-extension-preserves-other-count`, `traj-right-extension-preserves-other-count` | An extension with a different identity leaves the queried identity's count unchanged. |
+
+The proofs assume the caller assigns event identities consistently across
+the prefix and the children and meets the stated ownership and freshness
+conditions. They treat the capture and later observation layers as inputs.
+The model covers one binary fork. Runtime integration is tested separately,
+including how persisted trajectories are selected, captured, and attributed.
+The theorems make no claims about provider behavior or inference correctness.
+
+Run `clojure -M:test -n dvergr.formal.agent.trajectory-test` from `formal/`
+to check these proofs independently of the ledger fixtures.
