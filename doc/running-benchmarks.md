@@ -255,3 +255,6 @@ in fresh JVMs and record the SCI version, hardware, and JVM options.
 CircleCI schedules five repetitions on `engine-v2` each Monday at 06:17 UTC
 and stores the raw EDN results as an artifact. Ordinary PR tests check isolation,
 verdicts and retirement without a wall-clock performance threshold.
+
+For the coding repair experiment, including scripted runs, local-model
+proposals and shared-prefix accounting, see [Run the coding trajectory](trajectory-semantics.md#run-the-coding-trajectory).

@@ -155,3 +155,38 @@ weight, requires an additional statistical argument. Record the inner
 configuration, seeds where available, and the reference to its result. Charge
 the inner work once to the outer execution. See [Dvergr's evaluation contract](evaluation-model.md)
 and [Rainforth on nested probabilistic programs](https://proceedings.mlr.press/r16/rainforth18a.html).
+
+## Run the coding trajectory
+
+The fixture repairs a small Clojure expression for an order total. A Dvergr
+Run creates the failing source and records an observed example. Each child
+starts from that same captured workspace. A host proposer sees the task,
+strategy, stage and observation. SCI writes the proposed expression in the
+child workspace, and a host verifier interprets its restricted arithmetic
+grammar and checks the result. The model receives no workspace handle.
+
+From the repository root, run the scripted two-branch experiment with
+`clojure -M:repair-bench -m dvergr.benchmarks.coding-foerster enumerate`.
+The two strategies have equal prior weight. In the fixture one fails and one
+passes. Giving a pass twice the weight of a failure produces normalized
+weights of 1/3 and 2/3. Choosing the passing repair would be a separate
+decision. The [formal report check](../formal/README.md#trajectory-observations-and-event-accounting)
+replays the shared prefix and child receipts from an enumeration report.
+
+To replace the scripted proposer with an installed local model, run
+`clojure -M:repair-bench -m dvergr.benchmarks.local-repair phi3:mini 11434 enumerate`.
+With a stochastic proposer this enumerates the two *strategy choices* and
+draws one completion per strategy. It cannot enumerate the model's possible
+completions. Choose `independent` or `smc` for four two-stage particles.
+Both request eight completions. SMC uses visible feedback when choosing
+ancestors before the second stage. The final weight corrects for that
+intermediate preference. Attempts discarded during selection still consume
+resources and count toward measured usage.
+
+The adapter uses Ollama's loopback chat endpoint and reports its prompt and
+output token counts. Zero API charges mean the inference runs locally.
+Wall time through cleanup includes inference, execution and settlement.
+Concurrent benchmark JVMs need distinct `DVERGR_HOME` directories for
+their Run journals. This fixture measures frozen-model inference on one
+task. Comparing policies requires repeated trials on held-out tasks and
+reporting unsuccessful completions as well as successes.
