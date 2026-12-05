@@ -27,6 +27,7 @@
             [datahike.api :as dh]
             [datahike.versioning :as dv]
             [dvergr.agent.conversation-capture :as capture]
+            [dvergr.artifact :as artifact]
             [dvergr.room.store :as store]
             [dvergr.runtime.byte-pool :as byte-pool]
             [dvergr.runtime.host :as host]
@@ -120,14 +121,15 @@
                 :checkpoint/bases bases}
         record (assoc record :checkpoint/id (record-id record))]
     (validate! record)
-    (when-not (= record (edn/read-string (pr-str record)))
+    (when-not (= record (edn/read-string (artifact/canonical-edn record)))
       (invalid! "Checkpoint record does not round-trip through EDN" {}))
     record))
 
 (defn encode
-  "The durable form of `record` (`:run/checkpoint`): EDN."
+  "The durable form of `record` (`:run/checkpoint`): canonical EDN, the same
+   whatever printer vars the calling thread binds."
   [record]
-  (pr-str record))
+  (artifact/canonical-edn record))
 
 (defn decode
   "The record of durable `:run/checkpoint` string `s`, or nil."

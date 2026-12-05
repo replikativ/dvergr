@@ -4,7 +4,8 @@
    transaction must confirm, the move by a resume's claim, the release, plain
    Run writes, the loader's check, and real collection before and after each
    move. Storage-boundary fixtures only: no Run executes."
-  (:require [clojure.test :refer [deftest is testing]]
+  (:require [clojure.edn :as edn]
+            [clojure.test :refer [deftest is testing]]
             [datahike.api :as d]
             [datahike.gc-guard :as gc-guard]
             [datahike.store :as ds]
@@ -333,3 +334,47 @@
             (is (until #(not (gc-guard/in-flight? store-id))) "and the guard closed after")
             (is (= [t1] (mapv :message/content (:messages (loaded fixture id))))))
           (finally (deliver gate true)))))))
+
+(def ^:private hostile-printers
+  "Printer bindings a REPL or a conveyed host frame may carry: each would
+   truncate, decorate or reshape a plain `pr-str` of an envelope or record."
+  [{#'*print-length* 2 #'*print-level* 2 #'*print-meta* true #'*print-namespace-maps* true}
+   {#'*print-length* 1 #'*print-level* 1 #'*print-dup* true #'*print-readably* nil
+    #'*print-namespace-maps* false}])
+
+(defn- on-thread
+  "`f`'s value (or throwable), run on a fresh thread with `bindings`."
+  [bindings f]
+  (let [p (promise)]
+    (doto (Thread. #(deliver p (try (with-bindings bindings (f)) (catch Throwable t t)))) .start)
+    (deref p 30000 ::timeout)))
+
+(deftest printer-bindings-do-not-change-what-a-checkpoint-is
+  (with-store
+    (fn [{:keys [room store] :as fixture}]
+      (let [[capturing recording] hostile-printers
+            run (running! fixture)
+            id (:run/id run)
+            messages [(message (text "document" 6000))
+                      (assoc (message "a short note") :message/reasoning "why it matters")]
+            plain (capture/prepare messages)
+            captured
+            (on-thread capturing
+                       #(let [prepared (capture/prepare messages)]
+                          [prepared (checkpoint/make-record
+                                     {:run id :control-room (:run/room run) :step 0
+                                      :agent {:agent/id :worker :agent/tags #{:a :b :c}} :task "fixture"
+                                      :conversation (capture/manifest prepared) :bases {}})]))
+            [prepared record] (when (vector? captured) captured)]
+        (is (vector? captured) (str "captured under hostile printer bindings: " captured))
+        (is (= (:ref plain) (:ref prepared)) "the envelope's id does not depend on the printer")
+        (is (= (vec (:bytes plain)) (vec (:bytes prepared))) "nor do its bytes")
+        (is (= (:value plain) (edn/read-string (String. ^bytes (:bytes prepared) "UTF-8")))
+            "its bytes read back exactly")
+        (let [written (on-thread recording
+                                 #(store/-record-run-checkpoint! store (:id room) id nil record prepared))]
+          (is (not (instance? Throwable written)) (str "recorded on another thread: " written)))
+        (is (= (:checkpoint/id record) (held-id fixture id)))
+        (is (= record (checkpoint/run-record (row-of fixture id))) "the stored record reads back exactly")
+        (is (= messages (:messages (on-thread recording #(loaded fixture id)))) "restored exactly")
+        (is (= messages (:messages (loaded fixture id))))))))

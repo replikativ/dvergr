@@ -19,8 +19,23 @@
   (-get-value [this ref]
     "Load the value named by `ref`, or nil when the content is unavailable."))
 
+(defn canonical-edn
+  "`pr-str` of `value` under fixed printer settings: the EDN that content
+   ids, hashes and stored bytes are made of, whatever printer vars the calling
+   thread binds (a REPL's, or ones conveyed into host work). Unbound length
+   and level (never truncated), no metadata, no print-dup, readable strings,
+   no namespace-map syntax."
+  ^String [value]
+  (binding [*print-length* nil
+            *print-level* nil
+            *print-meta* false
+            *print-dup* false
+            *print-readably* true
+            *print-namespace-maps* false]
+    (pr-str value)))
+
 (defn- encode [value]
-  (.getBytes (pr-str value) StandardCharsets/UTF_8))
+  (.getBytes (canonical-edn value) StandardCharsets/UTF_8))
 
 (defn- decode [bytes]
   (edn/read-string (String. ^bytes bytes StandardCharsets/UTF_8)))
