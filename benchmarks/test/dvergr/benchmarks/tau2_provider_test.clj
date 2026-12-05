@@ -13,13 +13,16 @@
             [dvergr.agent.experiment :as experiment]
             [dvergr.agent.roster :as roster]
             [dvergr.agent.run :as run]
+            [dvergr.agent.room-context :as room-context]
             [dvergr.benchmarks.tau2.core :as t2]
+            [dvergr.benchmarks.tau2.episode :as episode]
             [dvergr.benchmarks.tau2.experiment :as tx]
             [dvergr.benchmarks.tau2.provider :as provider]
             [dvergr.discourse :as d]
             [dvergr.model.chat :as model-chat]
             [dvergr.room.registry :as registry]
             [dvergr.room.store.memory :as memory]
+            [dvergr.runtime.preparation :as preparation]
             [org.replikativ.spindel.core :as spindel]))
 
 (def ^:private checkout?
@@ -229,6 +232,97 @@
                     (is (empty? (run/active-runs (:id room)))))))
               (finally (d/close-room! room)))))))))
 
+(deftest the-greeting-phase-does-not-race-the-agent-s-first-preparation
+  ;; The customer answers the greeting at once, and the agent prepares its
+  ;; working context for that turn under a room lease. The interleaving held
+  ;; open deterministically: the episode's greeting phase runs while that
+  ;; first preparation holds its lease, and the preparation finishes only
+  ;; once the greeting phase is over. Reaching for the agent's context in the
+  ;; greeting phase faulted the episode here ("live participant
+  ;; preparation"); the REPL's namespace is installed by the first turn, so
+  ;; every tool call still reaches the graded log, and the first model call
+  ;; sees the greeting and the customer's plain reply, once each.
+  (if-not checkout?
+    (support/skip! "the-greeting-phase-does-not-race-the-agent-s-first-preparation: no ../tau2-bench checkout")
+    (let [dom (without-nl (t2/load-domain "retail"))
+          gold (get-in dom [:tasks "0" "evaluation_criteria" "actions"])
+          code (str "(doseq [[n a] " (pr-str (mapv (fn [{:strs [name arguments]}] [name arguments]) gold))
+                    "] ((ns-resolve 'tau2 (symbol n)) a))")
+          responses [{:content "" :usage usage
+                      :tool-calls [{:id "e1" :name "clojure_eval" :input {:code code}}]}
+                     {:content "Done. ###STOP###" :usage usage}]]
+      (doseq [action-space [:tools :repl]]
+        (testing (str action-space)
+          (let [responses (if (= :repl action-space)
+                            responses
+                            (conj (mapv (fn [{:strs [name arguments action_id]}]
+                                          {:content "" :usage usage
+                                           :tool-calls [{:id action_id :name name :input arguments}]})
+                                        gold)
+                                  {:content "Done. ###STOP###" :usage usage}))
+                caps (provider/capabilities dom {:user-fn (constantly {:content "I need help with an exchange."})})
+                env (provider/environment-def dom "0" caps {:timeout-ms 120000})
+                team (tx/candidate-roster [{:id :dv :harness :dvergr :action-space action-space
+                                            :model "claude-code-sonnet"}] dom)
+                room (d/make-room {:ctx (rctx/world) :id (keyword "tau2" (str "greeting-race-" (name action-space)))
+                                   :store (memory/make)})
+                preparing (promise)
+                greeted (promise)
+                ;; what each side saw when it stopped waiting for the other
+                lease-open-at-greeting (promise)
+                staged-after-greeting (promise)
+                first? (atom true)
+                seen (atom [])
+                chat (scripted-chat responses)
+                stage room-context/stage-ctx!
+                attach @#'episode/attach!]
+            (try
+              (with-redefs-fn
+                {#'model-chat/chat (fn [messages opts] (swap! seen conj messages) (chat messages opts))
+                 ;; the agent's first preparation, inside its lease: wait for
+                 ;; the greeting phase to be over
+                 #'room-context/stage-ctx!
+                 (fn [room agent-id & args]
+                   (when (and (= :agent agent-id) (compare-and-set! first? true false))
+                     (deliver preparing true)
+                     (deliver staged-after-greeting (deref greeted 30000 false)))
+                   (apply stage room agent-id args))
+                 ;; the greeting phase, once that preparation holds its lease
+                 #'episode/attach!
+                 (fn [episode & args]
+                   (let [candidate (apply attach episode args)]
+                     (update candidate :after-greeting
+                             (fn [after-greeting]
+                               (fn []
+                                 (deliver lease-open-at-greeting
+                                          (and (deref preparing 30000 false)
+                                               (boolean (seq (preparation/open-leases (:room episode))))))
+                                 (try (after-greeting) (finally (deliver greeted true))))))))}
+                (fn []
+                  (binding [spindel/*world* (:ctx room)]
+                    (let [result @(evaluation/evaluate room team :dv env (:evaluator caps)
+                                                       {:world-setup (:world-setup caps)
+                                                        :protocol (:protocol caps)})
+                          receipt (:attempt-receipt result)
+                          attempt (first (attempts/attempts room {:limit 10}))]
+                      (is (true? (deref lease-open-at-greeting 0 nil))
+                          "the greeting phase ran while the first preparation held its lease")
+                      (is (true? (deref staged-after-greeting 0 nil))
+                          "the first preparation finished only after the greeting phase")
+                      (is (= :completed (:attempt/status receipt)) (pr-str (:run/result result)))
+                      (is (= 1.0 (:attempt/reward receipt)))
+                      (is (= (count gold)
+                             (count (filter #(= :tool (:kind %))
+                                            (get-in attempt [:attempt/evidence :trajectory]))))
+                          "every tool call reached the graded log")
+                      (testing "the first model call sees the greeting and the plain reply, once each"
+                        (let [texts (mapv #(str (:content %)) (first @seen))]
+                          (is (= 1 (count (filter #{t2/first-agent-message} texts))) (pr-str texts))
+                          (is (= 1 (count (filter #{"I need help with an exchange."} texts))) (pr-str texts))))))))
+              (finally
+                (deliver greeted true)
+                (d/close-room! room)))))))))
+
 (deftest dvergr-candidate-provider-failure-is-a-fault
   ;; The candidate's provider fails; the customer is scripted and fine. The
   ;; episode must fault (re-run), not be graded as the model's failure.
@@ -249,6 +343,34 @@
               (is (not (experiment/verdict? attempt))
                   (pr-str (select-keys (:attempt/receipt attempt)
                                        [:attempt/status :attempt/reward])))
+              (is (empty? (run/active-runs (:id room))))
+              (is (some? result)))))
+        (finally (d/close-room! room))))))
+
+(deftest dvergr-repl-setup-failure-is-a-fault
+  ;; The first turn installs the REPL's `tau2` namespace; that failing is the
+  ;; harness's, not the model's: the episode faults (re-run), and the model is
+  ;; never called.
+  (if-not checkout?
+    (support/skip! "dvergr-repl-setup-failure-is-a-fault: no ../tau2-bench checkout")
+    (let [dom (without-nl (t2/load-domain "retail"))
+          caps (provider/capabilities dom {:user-fn (constantly {:content "I need help with an exchange."})})
+          env (provider/environment-def dom "0" caps {:timeout-ms 120000})
+          team (tx/candidate-roster [{:id :dv :harness :dvergr :action-space :repl :model "claude-code-sonnet"}] dom)
+          room (d/make-room {:ctx (rctx/world) :id :tau2/provider-dv-repl-setup :store (memory/make)})
+          calls (atom 0)]
+      (try
+        (with-redefs [episode/install-tau2-fns! (fn [& _] (throw (ex-info "SCI namespace install failed" {})))
+                      model-chat/chat (fn [_ _] (swap! calls inc) {:content "Done. ###STOP###" :usage usage})]
+          (binding [spindel/*world* (:ctx room)]
+            (let [result @(evaluation/evaluate room team :dv env (:evaluator caps)
+                                               {:world-setup (:world-setup caps)
+                                                :protocol (:protocol caps)})
+                  attempt (first (attempts/attempts room {:limit 10}))]
+              (is (not (experiment/verdict? attempt))
+                  (pr-str (select-keys (:attempt/receipt attempt)
+                                       [:attempt/status :attempt/reward])))
+              (is (zero? @calls) "the model is never called")
               (is (empty? (run/active-runs (:id room))))
               (is (some? result)))))
         (finally (d/close-room! room))))))

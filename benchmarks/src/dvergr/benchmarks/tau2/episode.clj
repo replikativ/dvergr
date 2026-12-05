@@ -389,7 +389,8 @@
         system-prompt (agent-system-prompt domain agent)
         budget (double (or budget-dollars 5.0))
         model-steps (ctx-atom room :model-steps)
-        ctx-opts {:system-prompt system-prompt :budget-dollars budget}
+        ;; the REPL's `tau2` namespace, installed once, by the first turn
+        installed? (atom false)
         tool-map (case action-space
                    :tools (schema-tool-map episode (:tool-schemas domain) :assistant)
                    :repl {"clojure_eval" (tools/get-tool "clojure_eval")})]
@@ -410,46 +411,60 @@
        :run-turn-fn (fn [chat-ctx opts]
                       (if (> (swap! model-steps (fnil inc 0)) (or max-model-steps 100))
                         (do (end! episode :max-model-steps) :error)
-                        (let [failure (volatile! nil)
-                              outcome (binding [resource/*model-scope* (:model-scope episode)
-                                                resource/*spend-wallet* (:spend-wallet episode)
-                                                chat-agent/*turn-failure* failure]
-                                        (chat-agent/run-agent-turn! chat-ctx (dissoc opts :system-suffix)))]
-                          ;; the path to the model failing (transport, provider
-                          ;; limits) is not the model's: the episode faults and
-                          ;; is run again, as for the reference candidate
-                          (when (and (= :error outcome) (= :infrastructure (:kind @failure)))
-                            (fault! episode :agent-model
-                                    (ex-info (str "Model provider failed: " (:cause @failure))
-                                             {:failure @failure})))
-                          (when (= :continue outcome) (add-steps! episode 2))
-                          outcome)))})
-     ;; The working ctx hydrates from the store on first use, so it is
-     ;; resolved after the greeting is durable (both action spaces see it).
-     :after-greeting
-     (fn []
-       (let [chat-ctx (room-context/ensure-ctx! room :agent ctx-opts)]
-         (when (= :repl action-space)
-           (install-tau2-namespace! (cc/sci-context chat-ctx) episode))))
+                        ;; The first turn installs the REPL's `tau2` namespace in
+                        ;; the interpreter of the working context it runs with,
+                        ;; before the model can call `clojure_eval`. Not from the
+                        ;; episode's thread: the participant prepares that context
+                        ;; per turn, under a room lease, and the customer's reply
+                        ;; may already be preparing it. Failing to install is the
+                        ;; harness's, not the model's: the episode faults.
+                        (if-let [error (when (and (= :repl action-space) (not @installed?))
+                                         (try (install-tau2-namespace! (cc/sci-context chat-ctx) episode)
+                                              (reset! installed? true)
+                                              nil
+                                              (catch Throwable t t)))]
+                          (do (fault! episode :setup error) :error)
+                          (let [failure (volatile! nil)
+                                outcome (binding [resource/*model-scope* (:model-scope episode)
+                                                  resource/*spend-wallet* (:spend-wallet episode)
+                                                  chat-agent/*turn-failure* failure]
+                                          (chat-agent/run-agent-turn! chat-ctx (dissoc opts :system-suffix)))]
+                            ;; the path to the model failing (transport, provider
+                            ;; limits) is not the model's: the episode faults and
+                            ;; is run again, as for the reference candidate
+                            (when (and (= :error outcome) (= :infrastructure (:kind @failure)))
+                              (fault! episode :agent-model
+                                      (ex-info (str "Model provider failed: " (:cause @failure))
+                                               {:failure @failure})))
+                            (when (= :continue outcome) (add-steps! episode 2))
+                            outcome))))})
+     ;; Nothing: the working ctx hydrates from the store when the agent's
+     ;; first turn prepares it, which is after the greeting is durable (the
+     ;; customer answers the greeting), and that turn installs the REPL's
+     ;; namespace. Reaching for the ctx here raced that preparation.
+     :after-greeting (fn [])
+     ;; Read after the episode's Runs were cancelled: the context the turns
+     ;; ran with, if any turn prepared one (none: no usage, no transcript).
      :usage (fn []
-              (some-> (room-context/ensure-ctx! room :agent ctx-opts) cc/get-budget
+              (some-> (room-context/lookup (:id room) :agent) cc/get-budget
                       (select-keys [:used :by-type])))
      ;; The harness's own view, as portable data: every model message with
      ;; its tool uses (e.g. the clojure_eval code) and each tool result. The
      ;; system prompt is recorded by hash, not repeated here.
      :transcript (fn []
-                   (->> (cc/get-messages (room-context/ensure-ctx! room :agent ctx-opts))
-                        (remove #(= :system (:message/role %)))
-                        (mapv (fn [m]
-                                (cond-> {:role (:message/role m)
-                                         :content (str (:message/content m))}
-                                  (:message/tool-use-id m) (assoc :tool-use-id (str (:message/tool-use-id m)))
-                                  (seq (:message/tool-uses m))
-                                  (assoc :tool-uses
-                                         (mapv (fn [tu] {:id (str (:tool-use/id tu))
-                                                         :name (:tool-use/name tu)
-                                                         :input (pr-str (dissoc (:tool-use/input tu) :db/id))})
-                                               (:message/tool-uses m))))))))}))
+                   (some->> (room-context/lookup (:id room) :agent)
+                            cc/get-messages
+                            (remove #(= :system (:message/role %)))
+                            (mapv (fn [m]
+                                    (cond-> {:role (:message/role m)
+                                             :content (str (:message/content m))}
+                                      (:message/tool-use-id m) (assoc :tool-use-id (str (:message/tool-use-id m)))
+                                      (seq (:message/tool-uses m))
+                                      (assoc :tool-uses
+                                             (mapv (fn [tu] {:id (str (:tool-use/id tu))
+                                                             :name (:tool-use/name tu)
+                                                             :input (pr-str (dissoc (:tool-use/input tu) :db/id))})
+                                                   (:message/tool-uses m))))))))}))
 
 (defn- generate-loop
   "Model steps until a text message: tool calls go through the effect

@@ -246,9 +246,11 @@ REPL heap) all live in the episode Room's execution context
   clean fork point. Nothing is graded or certified; the Room stays open.
 - `branch!` forks the checkpoint Room's execution context (`:mode :frozen`,
   O(1) copy-on-write) into a new episode Room on the experiment store,
-  projects the candidate's working context into it (`room-context/fork-ctx!`),
-  rebinds the `tau2/*` tools to the branch's world, delivers the held
-  message and runs to the end. Each branch is an ordinary certified Attempt
+  projects the candidate's working context into it (`room-context/fork-ctx!`;
+  a checkpoint taken before the candidate's first turn has none, and the
+  branch's first turn hydrates one from the forked Room), delivers the held
+  message and runs to the end; the branch's first turn rebinds the `tau2/*`
+  tools to the branch's world. Each branch is an ordinary certified Attempt
   whose metrics and evidence carry `{:branch {:checkpoint-room :at}}`; its
   trajectory starts with the checkpoint's log. Branches never see each other
   and never change the checkpoint (`tau2_lab_test`: gold vs idle

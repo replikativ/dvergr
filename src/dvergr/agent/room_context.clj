@@ -439,7 +439,7 @@
               (append-inbound-to! cctx seen (:id m)
                                   (or (:role m) (if (= agent-id (:from m)) :assistant :user))
                                   (:content m)
-                                  (when (not= agent-id (:from m))
+                                  (when-not (or (= agent-id (:from m)) (get-in m [:metadata :plain?]))
                                     (display-name room (:from m)))
                                   (:ts m)
                                   (when (= agent-id (:from m)) (:reasoning m))))
@@ -574,7 +574,9 @@
                                         (or (:role m) (if (= agent-id (:from m)) :assistant :user))
                                         (:content m)
                                         ;; author nil for the agent's own history
-                                        (when (not= agent-id (:from m))
+                                        ;; and for a plain message (read as sent,
+                                        ;; as live admission does)
+                                        (when-not (or (= agent-id (:from m)) (get-in m [:metadata :plain?]))
                                           (display-name room (:from m)))
                                         (:ts m)
                                         ;; feed back only the agent's own reasoning
