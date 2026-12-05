@@ -15,6 +15,7 @@
             [dvergr.chat.outcome :as outcome]
             [dvergr.model.chat :as model-chat]
             [dvergr.model.provider :as model-provider]
+            [dvergr.model.provider-errors :as provider-errors]
             [dvergr.model.providers :as model-providers]
             [dvergr.model.registry :as model-registry]
             [dvergr.model.quirks :as quirks]
@@ -145,22 +146,16 @@
    empty reply fails the turn."
   nil)
 
-(def ^:private infrastructure-error
-  #"(?i)max retries|rate.?limit|too many requests|usage limit|quota|timed? ?out|timeout|connection|connect|unavailable|overloaded|provider not registered|http (5\d\d|40[18])|status (5\d\d|40[18])|interrupted|reset by peer|eof")
-
 (defn- failure-of-exception
   "Classify a turn exception: one that names its failure
    (`::failure {:kind :cause}` in its ex-data, e.g. a fake model's script that
    does not fit, `{:kind :fake-script}`) is that; transport and provider
    failures are infrastructure; anything else is a harness error, also not a
-   verdict."
+   verdict. Typed, never the exception's text
+   (`provider-errors/exception-failure`)."
   [^Throwable e]
-  (let [chain (take-while some? (iterate ex-cause e))
-        msgs (->> chain (keep ex-message) (str/join " | "))]
-    (or (some #(::failure (ex-data %)) chain)
-        {:kind :infrastructure
-         :cause (subs msgs 0 (min 300 (count msgs)))
-         :harness? (not (re-find infrastructure-error msgs))})))
+  (or (some #(::failure (ex-data %)) (take-while some? (iterate ex-cause e)))
+      (provider-errors/exception-failure e)))
 
 (defn- record-failure! [failure]
   (when-let [v *turn-failure*] (vreset! v failure)))

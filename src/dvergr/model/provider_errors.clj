@@ -34,3 +34,76 @@
          (subs redacted 0 max-length))
        redacted))))
 
+;; ---------------------------------------------------------------------------
+;; Failures a Run retains
+
+(def ^:private fault-classes
+  "How a fault of the path to a model is classified, first match wins: by
+   the HTTP status a provider answered with, else by its messages."
+  [["rate-limited" #(= 429 %) #"(?i)rate.?limit|too many requests|usage limit|quota"]
+   ["unauthorized" #{401 403} #"(?i)unauthori[sz]ed|forbidden"]
+   ["timeout" #{408 504} #"(?i)timed? ?out|timeout"]
+   ["provider-unavailable" #(and % (<= 500 % 599)) #"(?i)unavailable|overloaded|http 5\d\d|status 5\d\d"]
+   ["provider-rejected" #(and % (<= 400 % 499)) #"(?i)http 4\d\d|status 4\d\d"]
+   ["retries-exhausted" (constantly false) #"(?i)max retries"]
+   ["connection" (constantly false) #"(?i)connection|connect|reset by peer|eof"]
+   ["provider-not-registered" (constantly false) #"(?i)provider not registered"]
+   ["interrupted" (constantly false) #"(?i)interrupted"]])
+
+(def fault-causes
+  "The causes `exception-failure` names: a fault class, or `harness` (an
+   error of the harness itself)."
+  (conj (set (map first fault-classes)) "harness"))
+
+(defn exception-failure
+  "A turn's or model step's exception `e`, as the typed failure a Run
+   retains (`:failure` of its metrics, then of its Attempt's receipt):
+   `{:kind :infrastructure :cause class :harness? bool :exception name}`,
+   with `:status` when a provider answered with an HTTP status. The class
+   (`fault-causes`) is read from the status and the messages of `e`'s cause
+   chain; the messages themselves are never kept: a provider's may echo a
+   URL, a request excerpt or a host path."
+  [^Throwable e]
+  (let [chain (take-while some? (iterate ex-cause e))
+        msgs (str/join " | " (keep ex-message chain))
+        status (some (fn [t] (let [s (:status (ex-data t))]
+                               (when (and (int? s) (<= 100 s 599)) (long s))))
+                     chain)
+        cause (or (some (fn [[c by-status re]] (when (or (by-status status) (re-find re msgs)) c))
+                        fault-classes)
+                  "harness")]
+    (cond-> {:kind :infrastructure
+             :cause cause
+             :harness? (= "harness" cause)
+             :exception (.getName (class (last chain)))}
+      status (assoc :status status))))
+
+(def ^:private retained-keys
+  #{:kind :cause :status :exception :harness? :model-step :reason})
+
+(defn retained-failure
+  "Failure `f` as an Attempt's receipt retains it: its typed keys only, and
+   a `:cause` only when it is one of `fault-causes` or of `harness-causes`
+   (strings, or patterns a cause matches whole: the harness's own fixed
+   diagnostics, `dvergr.chat.outcome/harness-causes`), else `unclassified`.
+   Nil for nil."
+  [f harness-causes]
+  (when (map? f)
+    (let [f (select-keys f retained-keys)
+          cause (:cause f)]
+      (cond-> (into {} (filter (fn [[k v]]
+                                 (case k
+                                   (:kind :reason) (keyword? v)
+                                   :cause true
+                                   (:status :model-step) (int? v)
+                                   :exception (and (string? v) (re-matches #"[A-Za-z0-9_.$]{1,200}" v))
+                                   :harness? (boolean? v))))
+                    f)
+        (contains? f :cause)
+        (assoc :cause (if (or (contains? fault-causes cause)
+                              (some #(if (instance? java.util.regex.Pattern %)
+                                       (and (string? cause) (re-matches % cause))
+                                       (= % cause))
+                                    harness-causes))
+                        cause
+                        "unclassified"))))))
