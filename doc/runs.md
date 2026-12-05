@@ -239,7 +239,10 @@ used (port step 7). The earlier savepoint-based design is history
   (not resumable).
 - **Open.** A storage collection that cuts room history (D15) would remove merge bases;
   clamping such a cut to the oldest base a held record or an open fork needs comes with
-  that change. Room stores are collected at epoch today, so the check never fires.
+  that change. Room stores are collected at epoch today, so the check never fires. Until
+  then the room's history also keeps a superseded or released record's conversation and
+  texts reachable: the roots decide what the current rows hold, and the bytes become
+  collectable once history is cut.
 
 ## Processes: checkpoints and directives
 
