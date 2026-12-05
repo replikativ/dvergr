@@ -784,9 +784,12 @@ facts; it introduces no lifecycle, clock, mutable cell, or settlement authority.
 Probabilistic programs (foerster's inference, run on Spindel worlds) run in
 fresh worlds by default (`:world-policy :fresh`). A fresh world has no room
 state: a model there that calls a sandbox capability fails instead of acting on
-the room. A model that needs room state passes `{:world-policy :fork}`; then
-each particle and resampling descendant owns a canonical Yggdrasil fork, at
-the cost of a fork per particle. Before a result crosses into SCI, Dvergr removes the
+the room. A model can pass `{:world-policy :fork}` to inherit
+Spindel world state. In the pinned engine a savepoint branch has no writable
+Geschichte workspace. To try candidate edits, return choices from inference
+and run each edit in a discardable Dvergr Run with a managed workspace.
+See [nested repair experiments](trajectory-semantics.md#trying-edits-inside-another-agents-experiment).
+Before a result crosses into SCI, Dvergr removes the
 execution contexts and exposes only portable results, weights, statistics, and
 world descriptors. `infer/predict` likewise receives values rather than native
 contexts. For example:

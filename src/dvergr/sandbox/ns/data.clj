@@ -317,10 +317,10 @@
    otherwise. A fresh world has no room state: a model there that calls a
    sandbox capability fails (`dvergr.runtime.ctx/selected-world`), and a
    registered Yggdrasil system is absent. A model that needs room state asks
-   for `:world-policy :fork`: each particle then executes in a frozen
-   canonical Yggdrasil world and only its immutable result projection
-   survives; particle worlds are discarded before the inference Spin
-   completes. A fork per particle costs about three times as much.
+   for `:world-policy :fork` to inherit Spindel world state. The pinned engine
+   does not grant each savepoint branch a writable Geschichte workspace.
+   Try proposed file edits in managed Dvergr Runs. Only portable results are
+   returned to the sandbox.
 
    Namespaces added:
    - dist/   — foerster distributions: every constructor of foerster.dist
@@ -404,8 +404,8 @@
         'ess         :posterior/ess
         'worlds      :posterior/worlds}
        '{smc-infer [([model particles] [model particles opts]) "Run SMC over `model`, a fn of no arguments returning a task (each particle calls it in its own world), in fresh worlds by default; pass {:world-policy :fork} for a model that needs room state. :grant-microdollars (funding the particles from this Run's budget) is not available yet and is refused, as is :world-opts (fork options are the host's)."]
-         importance-sampling [([model particles] [model particles opts]) "Run importance sampling with canonical particle worlds by default."]
-         kernel-infer [([model kernel particles] [model kernel particles opts]) "Run a Spindel inference kernel with canonical particle worlds by default."]
+         importance-sampling [([model particles] [model particles opts]) "Run importance sampling in fresh worlds by default."]
+         kernel-infer [([model kernel particles] [model kernel particles opts]) "Run a Spindel inference kernel in fresh worlds by default."]
          steer [([{:keys [init step value reward done? max-steps]}]) "A model that steers a process by SMC: `step` (state → next state, a spin or value; its randomness — a model call, a tool — is the proposal), `value` (state → log ψ, the reward to come: a verifier, judge or process reward), `reward` (final state → log potential), `done?`. Targets p(trajectory)·exp(reward); resamples at every step on the twist log ψ_t − log ψ_{t−1}. Run it with smc-infer, e.g. (infer/smc-infer (infer/steer {...}) 8 {:resampling :stratified})."]
          query [([posterior query-fn]) "Compute numeric posterior statistics from portable program results."]
          predict [([posterior pred-fn samples]) "Resample portable posterior values and apply pred-fn; execution contexts never enter SCI."]

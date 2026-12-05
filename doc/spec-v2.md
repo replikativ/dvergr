@@ -301,6 +301,10 @@ fork dvergr makes and passes as foerster's frozen source. A fork the layer did n
 stores of its nearest managed ancestor through `view` (read-only, frozen bases) and cannot resolve
 `system` (writes). A fork with no managed ancestor resolves no store.
 
+Implementation status for F10: the pinned Foerster builds its frozen source with a raw Spindel
+fork. The managed-source handoff is outstanding. SCI agents trying alternative file edits
+can run each one in a managed Dvergr Run. See [nested repair experiments](trajectory-semantics.md#trying-edits-inside-another-agents-experiment).
+
 **F11 Closing an unsettled fork.** Closing a `:ctx` fork ends its runtime only; it stays unsettled
 and reviewable (the state of a `:review` Run world after its join). Deleting or archiving its parent
 room is refused while it has unsettled `:ctx` forks, unless the caller asks to discard them. Purging
