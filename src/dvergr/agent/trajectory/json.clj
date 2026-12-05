@@ -30,7 +30,7 @@
             [clojure.java.io :as io]
             [jsonista.core :as j])
   (:import (com.fasterxml.jackson.core JsonParser$Feature StreamReadConstraints)
-           (com.fasterxml.jackson.databind ObjectMapper)
+           (com.fasterxml.jackson.databind DeserializationFeature ObjectMapper)
            (java.io BufferedWriter OutputStreamWriter PushbackReader StringReader Writer)
            (java.nio.charset CodingErrorAction StandardCharsets)))
 
@@ -224,18 +224,46 @@
 (defn- malformed! [msg data]
   (throw (ex-info msg (assoc data :type ::malformed))))
 
-(defn- decode-edn [x]
-  (let [s (get x "$edn")]
+(defn- edn-nesting-within?
+  "Whether EDN text `s` opens at most `n` collections deep, read lexically
+   (strings, characters and comments skipped) before any of it is parsed."
+  [^String s n]
+  (let [len (.length s)]
+    (loop [i 0 depth 0]
+      (if (>= i len)
+        true
+        (let [c (.charAt s i)]
+          (case c
+            \" (let [j (loop [j (inc i)]
+                         (cond (>= j len) j
+                               (= \\ (.charAt s j)) (recur (+ j 2))
+                               (= \" (.charAt s j)) (inc j)
+                               :else (recur (inc j))))]
+                 (recur j depth))
+            \\ (recur (+ i 2) depth)
+            \; (let [j (.indexOf s "\n" i)] (recur (if (neg? j) len j) depth))
+            (\( \[ \{) (if (>= depth n) false (recur (inc i) (inc depth)))
+            (\) \] \}) (recur (inc i) (max 0 (dec depth)))
+            (recur (inc i) depth)))))))
+
+(defn- decode-edn
+  "The value of `$edn` marker `x` at nesting level `depth`: its value may
+   nest the rest of `max-depth`."
+  [x depth]
+  (let [s (get x "$edn")
+        budget (inc (- max-depth depth))]
     (when-not (and (= 1 (count x)) (string? s))
       (malformed! "Malformed $edn marker" {:keys (vec (keys x))}))
     ;; the bound before anything is read: a char is at least one byte
     (when (or (> (.length ^String s) max-edn-bytes)
               (> (reduce + 0 (map utf8-bytes s)) max-edn-bytes))
       (malformed! "$edn text exceeds its bound" {:max-bytes max-edn-bytes}))
+    (when-not (edn-nesting-within? s budget)
+      (malformed! "Value nests deeper than the domain allows" {:max-depth max-depth}))
     (let [v (try (read-edn s)
                  (catch clojure.lang.ExceptionInfo e (throw e))
                  (catch Exception e (malformed! "Unreadable $edn" {:error (.getName (class e))})))]
-      (when-not (and (edn-part? v) (within-depth? v max-depth))
+      (when-not (and (edn-part? v) (within-depth? v budget))
         (malformed! "$edn holds a value outside the domain" {:type-name (type-name v)}))
       v)))
 
@@ -248,25 +276,31 @@
       (malformed! "Malformed $omitted marker" {:keys (vec (keys x))}))
     (tagged-literal 'dvergr/omitted (into {} (map (fn [[k v]] [(keyword k) (if (integer? v) (long v) v)])) x))))
 
-(defn- decode* [x depth]
+(defn- decode*
+  "`x` decoded at nesting level `depth` (1 for the field itself). A marker
+   stands for its value, so it is no level of its own."
+  [x depth]
   (cond
+    (and (map? x) (contains? x "$edn")) (decode-edn x depth)
+    (and (map? x) (contains? x "$omitted")) (decode-omitted x)
+
     (or (map? x) (sequential? x))
     (do
       (when (> depth max-depth)
         (malformed! "Value nests deeper than the domain allows" {:max-depth max-depth}))
       (if (map? x)
-        (cond
-          (contains? x "$edn") (decode-edn x)
-          (contains? x "$omitted") (decode-omitted x)
-          :else
-          (persistent!
-           (reduce-kv (fn [m k v]
-                        (when-not (string? k)
-                          (malformed! "Object member name is not a string" {}))
-                        (when (and (.startsWith ^String k "$") (not (.startsWith ^String k "$$")))
-                          (malformed! "Unknown $ marker" {:key k}))
-                        (assoc! m (keyword (unescape-key k)) (decode* v (inc depth))))
-                      (transient {}) x)))
+        (persistent!
+         (reduce-kv (fn [m k v]
+                      (when-not (string? k)
+                        (malformed! "Object member name is not a string" {}))
+                      (when (and (.startsWith ^String k "$") (not (.startsWith ^String k "$$")))
+                        (malformed! "Unknown $ marker" {:key k}))
+                      (let [kw (keyword (unescape-key k))]
+                        ;; what the writer writes as a member: a simple keyword
+                        (when-not (strict-key? kw)
+                          (malformed! "Member name is no simple keyword" {}))
+                        (assoc! m kw (decode* v (inc depth)))))
+                    (transient {}) x))
         (mapv #(decode* % (inc depth)) x)))
 
     (or (nil? x) (boolean? x) (string? x)) x
@@ -281,17 +315,21 @@
   "The value `x` (as `read-line` reads it: string keys) stands for: the
    inverse of `encode`. A `$omitted` marker decodes to a `dvergr/omitted`
    tagged literal (`omitted?`). Throws (`::malformed`) on what `encode` never
-   writes: an unknown `$` key, a marker with other keys, `$edn` text over
-   `max-edn-bytes`, holding more than one form or a value outside the EDN
-   subset (a ratio, say), an integer outside the safe range, or nesting
-   deeper than `max-depth`."
+   writes: an unknown `$` key, a member name that is no simple keyword, a
+   marker with other keys, `$edn` text over `max-edn-bytes`, holding more
+   than one form or a value outside the EDN subset (a ratio, say), an
+   integer outside the safe range, or a value nesting deeper than
+   `max-depth` (counted as the writer counts it: a marker is no level; an
+   `$edn` text's nesting is bounded before it is parsed)."
   [x]
   (decode* x 1))
 
 (def ^:private ^ObjectMapper line-mapper
-  ;; string keys; a duplicate member refused while parsing; nesting bounded
+  ;; string keys; a duplicate member refused while parsing; nothing after
+  ;; the object; nesting bounded
   (let [^ObjectMapper m (j/object-mapper {})]
     (.configure m JsonParser$Feature/STRICT_DUPLICATE_DETECTION true)
+    (.configure m DeserializationFeature/FAIL_ON_TRAILING_TOKENS true)
     (.setStreamReadConstraints (.getFactory m)
                                (-> (StreamReadConstraints/builder)
                                    (.maxNestingDepth max-line-depth)
@@ -300,7 +338,8 @@
 
 (defn read-line
   "One exported line (a JSON object) as data with string keys: refuses a
-   duplicate member and nesting deeper than `max-line-depth`. Decode a
+   duplicate member, anything after the object and nesting deeper than
+   `max-line-depth`. Decode a
    value-domain field with `decode`."
   [^String s]
   (let [v (j/read-value s line-mapper)]

@@ -90,7 +90,9 @@
                               ["read_file" {:path "src"}]
                               ["edit_file" {:path (str host "/src/missing.clj") :old_string "a" :new_string "b"}]
                               ["clojure_edit" {:file_path (str host "/src/missing.clj") :form_type "defn"
-                                               :form_name "x" :operation "replace" :new_source "(defn x [])"}]]]
+                                               :form_name "x" :operation "replace" :new_source "(defn x [])"}]
+                              ;; an I/O error the tool does not word itself
+                              ["edit_file" {:path (str host "/src") :old_string "a" :new_string "b"}]]]
           (let [r (tools/execute tool input context)]
             (is (= :error (:type r)) tool)
             (is (not (str/includes? (pr-str r) host)) (pr-str r))

@@ -9,7 +9,9 @@
    authority."
   (:require [dvergr.agent.attempt :as attempt]
             [dvergr.agent.environment :as environment]
+            [dvergr.chat.schema :as chat-schema]
             [dvergr.discourse :as d]
+            [dvergr.room.run-traces :as run-traces]
             [dvergr.agent.evaluation :as evaluation]
             [dvergr.agent.program :as program]
             [dvergr.agent.roster :as roster]
@@ -417,17 +419,21 @@
              (by candidate (protocol! protocols definition) checkpoints)]))))
 
 (defn experiment-key
-  "The opaque id of ExperimentDef `experiment` in the room whose Attempts of
-   it are `attempts` (newest first): the `:experiment-key` the newest of them
-   recorded, else a new random UUID. Unlike its content id, a digest of the
-   definition and its dataset that confirms a guessed definition, it names
-   the experiment without saying anything about it: a trajectory's narrow
-   view groups by it (`dvergr.agent.trajectory`). Every run of the same
-   ExperimentDef in the room keeps it; Attempts certified before it was
-   recorded have none."
-  [attempts]
-  (or (some #(get-in % [:attempt/receipt :attempt/metrics :experiment-key]) attempts)
-      (random-uuid)))
+  "The opaque id of ExperimentDef `content-id` in `room`, whose Attempts of
+   it are `attempts` (newest first): the one the room records for it
+   (`chat.schema/experiment-key!`, created once in a transaction, so
+   concurrent first runs share it), created from the `:experiment-key` the
+   newest Attempt recorded or else a new random UUID. Unlike its content id,
+   a digest of the definition and its dataset that confirms a guessed
+   definition, it names the experiment without saying anything about it: a
+   trajectory's narrow view groups by it (`dvergr.agent.trajectory`).
+   Attempts certified before it was recorded have none."
+  [room content-id attempts]
+  (let [candidate (or (some #(get-in % [:attempt/receipt :attempt/metrics :experiment-key]) attempts)
+                      (random-uuid))]
+    (if-let [conn (run-traces/connection room)]
+      (chat-schema/experiment-key! conn content-id candidate)
+      candidate)))
 
 (defn- completed-cells
   "What this exact ExperimentDef already has in `room`, for a resume:
@@ -977,7 +983,7 @@
                                 :data {:experiment (:experiment/content-id experiment) :cells (count stale)}}
                                "Cells made with other inputs run again"))
                    {:current current :done done :stale stale
-                    :experiment-key (experiment-key prior)}))]
+                    :experiment-key (experiment-key room (:experiment/content-id experiment) prior)}))]
      ;; the cells' world-parent's runtime owns it on the host (F9)
      (d/owned-task
       (or (:world-parent opts) room)

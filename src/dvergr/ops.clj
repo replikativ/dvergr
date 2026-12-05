@@ -870,17 +870,28 @@
   [{:keys [view]}]
   (if (or (nil? view) (and (or (string? view) (keyword? view)) (= "narrow" (name view)))) :read :admin))
 
+(def ^:private export-file-name
+  "A file name `attempt_export` writes under exports/."
+  #"^[A-Za-z0-9][A-Za-z0-9._-]*\.jsonl$")
+
 (defn- trajectory-args
   "The arguments of `attempt_export` and `attempt_detail`, checked once for
    every binding (`invoke`, before authorization): `view` `narrow` or
    `full`, a string or a keyword, becomes the string; `limit` an integer in
    [1, 1000]. Anything else is a 400."
-  [{:keys [view limit] :as args}]
+  [{:keys [view limit environment file] :as args}]
   (when-not (or (nil? view)
                 (and (or (string? view) (keyword? view)) (contains? #{"narrow" "full"} (name view))))
     (op-error! "view must be narrow or full" ::invalid-args 400 {:arg :view}))
   (when-not (or (nil? limit) (and (int? limit) (<= 1 limit 1000)))
     (op-error! "limit must be an integer from 1 to 1000" ::invalid-args 400 {:arg :limit}))
+  (when-not (or (nil? file) (and (string? file) (re-matches export-file-name file)))
+    (op-error! "file must be a file name under exports/ ending in .jsonl" ::invalid-args 400 {:arg :file}))
+  (when (and (workflow/task-environment-id? environment)
+             (not= "full" (some-> view name)))
+    ;; the id is a digest of a task: filtering by it would confirm a guess
+    (op-error! "filtering by a workflow task's environment needs view full" ::invalid-args 400
+               {:arg :environment}))
   (cond-> args (some? view) (assoc :view (name view))))
 
 (defn- trajectory-read
@@ -1326,7 +1337,7 @@
              [:environment {:optional true} [:string {:description "environment id"}]]
              [:min-reward {:optional true} [:double {:description "keep Attempts scoring at least this"}]]
              [:file {:optional true} [:re {:description "a file name under exports/, e.g. competitors.jsonl"}
-                                      #"^[A-Za-z0-9][A-Za-z0-9._-]*\.jsonl$"]]]
+                                      export-file-name]]]
     :impl (fn [daemon {:keys [room view limit environment min-reward file]}]
             (when-let [r (resolve-room daemon room)]
               (trajectory-read

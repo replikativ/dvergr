@@ -466,6 +466,17 @@
     :db/index true
     :db/doc "Links to the tool-use/id in the assistant message (for joining)"}
 
+   {:db/ident :tool-call/message-id
+    :db/valueType :db.type/uuid
+    :db/cardinality :db.cardinality/one
+    :db/index true
+    :db/doc "The assistant message whose tool use this call executes (its :message/id); with :tool-call/position, the exact occurrence a trajectory joins the call's input to"}
+
+   {:db/ident :tool-call/position
+    :db/valueType :db.type/long
+    :db/cardinality :db.cardinality/one
+    :db/doc "The index of the call among its message's tool uses"}
+
    {:db/ident :tool-call/run-id
     :db/valueType :db.type/uuid
     :db/cardinality :db.cardinality/one
@@ -1021,6 +1032,35 @@
 ;; ============================================================================
 ;; Certified Experiment Scorecard Schema
 ;; ============================================================================
+
+(def experiment-key-schema
+  "The opaque id of each ExperimentDef run in a room (`experiment/experiment-key`):
+   created once, inside a transaction, so concurrent first runs share it."
+  [{:db/ident :experiment-key/content-id
+    :db/valueType :db.type/uuid
+    :db/unique :db.unique/identity
+    :db/cardinality :db.cardinality/one
+    :db/doc "The ExperimentDef's content id"}
+   {:db/ident :experiment-key/key
+    :db/valueType :db.type/uuid
+    :db/cardinality :db.cardinality/one
+    :db/doc "Its opaque id in this room: random, independent of the definition"}])
+
+(defn- create-experiment-key
+  "Transaction function: an `:experiment-key` entity for `content-id` with
+   `key`, unless one exists in `db` (the writer's basis)."
+  [db content-id key]
+  (if (d/entity db [:experiment-key/content-id content-id])
+    []
+    [{:experiment-key/content-id content-id :experiment-key/key key}]))
+
+(defn experiment-key!
+  "The opaque id in `conn`'s room of the ExperimentDef `content-id`: the one
+   recorded, else `candidate` recorded now (one transaction decides, so two
+   first runs get the same)."
+  [conn content-id candidate]
+  (d/transact conn [[:db.fn/call create-experiment-key content-id candidate]])
+  (:experiment-key/key (d/entity @conn [:experiment-key/content-id content-id])))
 
 (def scorecard-schema
   "Immutable typed index for one complete certified Experiment scorecard.
@@ -1639,6 +1679,7 @@
                       acquisition/schema
                       attempt-schema
                       scorecard-schema
+                      experiment-key-schema
                       attention-schema
                       review-schema
                       tool-call-schema
@@ -1915,10 +1956,19 @@
 (defn- assign-message-seq
   "Transaction function: `msg` with `:message/seq` one past the greatest of
    its chat's messages in `db` (the writer's basis, so concurrent adds never
-   share one). A database without the attribute gets `msg` as it is."
+   share one). A message already in `db` (a retry of a write whose
+   acknowledgement was lost) is left as it is: nothing is written, so it
+   keeps its place and its components. A database without the attribute
+   gets `msg` as it is."
   [db msg]
-  (if-not (contains? (d/schema db) :message/seq)
+  (cond
+    (some->> (:message/id msg) (vector :message/id) (d/entity db))
+    []
+
+    (not (contains? (d/schema db) :message/seq))
     [msg]
+
+    :else
     (let [chat (some->> (:message/chat msg) (d/entity db) :db/id)
           top (when chat
                 (d/q '[:find (max ?s) .

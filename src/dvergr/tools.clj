@@ -176,6 +176,16 @@
     (into #{} (map #(if (keyword? %) (str/replace (name %) "-" "_") (str %))) tools)
     :else #{}))
 
+(defn offered-names
+  "The names of the tools a tools spec offers a Run, as `normalize-tools`
+   resolves it now: those of `tool-names` that are registered (or the
+   spec's own map). Each is a name an author wrote, never one a model
+   produced."
+  [tools]
+  (if (map? tools)
+    (tool-names tools)
+    (into #{} (filter #(contains? @registry %)) (tool-names tools))))
+
 (defn tool-definitions
   "Return tool definitions in the format expected by LLM APIs.
    Returns both :input_schema (Anthropic) and :parameters (OpenAI).
@@ -895,7 +905,9 @@
             (catch InterruptedException e (throw e))
             (catch Exception e
               {:type :error
-               :error (.getMessage e)
+               ;; a file tool's I/O error names the host path it read:
+               ;; workspace-relative, as the tool's own messages are
+               :error (scrub-host (when-not (:filesystem ctx) (:cwd ctx)) (.getMessage e))
                :exception (class e)
                :authorization decision}))
           {:type :error

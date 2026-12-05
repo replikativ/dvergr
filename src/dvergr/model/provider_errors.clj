@@ -69,8 +69,9 @@
         status (some (fn [t] (let [s (:status (ex-data t))]
                                (when (and (int? s) (<= 100 s 599)) (long s))))
                      chain)
-        cause (or (some (fn [[c by-status re]] (when (or (by-status status) (re-find re msgs)) c))
-                        fault-classes)
+        ;; a recognized status decides before any message does
+        cause (or (some (fn [[c by-status]] (when (by-status status) c)) fault-classes)
+                  (some (fn [[c _ re]] (when (re-find re msgs) c)) fault-classes)
                   "harness")]
     (cond-> {:kind :infrastructure
              :cause cause

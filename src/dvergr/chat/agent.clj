@@ -164,7 +164,7 @@
   "Record a tool call as `:running` before it executes, so a call in flight is
    visible (and timed from its real start). Returns its id, or nil when the
    record could not be written; analytics never fail a turn."
-  [conn {:keys [name input tool-use-id run-id started-at]}]
+  [conn {:keys [name input tool-use-id run-id started-at message-id position]}]
   (let [call-id (java.util.UUID/randomUUID)]
     (try
       (dh/transact conn [(cond-> {:tool-call/id call-id
@@ -173,7 +173,11 @@
                                   :tool-call/tool-use-id tool-use-id
                                   :tool-call/status :running
                                   :tool-call/started-at (java.util.Date. (long started-at))}
-                           run-id (assoc :tool-call/run-id run-id))])
+                           run-id (assoc :tool-call/run-id run-id)
+                           ;; the exact occurrence: the assistant message and
+                           ;; the call's index among its tool uses
+                           message-id (assoc :tool-call/message-id message-id
+                                             :tool-call/position (long position)))])
       call-id
       (catch Exception e
         (tel/log! {:level :warn :id :agent/tool-call-persist-error :error e}
@@ -370,31 +374,31 @@
               (vswap! *run-activity* assoc :acted? true))
 
           ;; Add assistant message if there's content
-          _ (when (or (not (str/blank? content)) (seq tool-calls))
-              (chat-ctx/add-message! chat-ctx
-                                     {:role :assistant
-                                      :content (if (empty? content)
-                                                 (str "Tool calls: " (mapv :name tool-calls))
-                                                 content)
-                                      ;; Interleaved-thinking trace, fed back to
-                                      ;; the model next turn (see openai provider).
-                                      :reasoning reasoning
-                                      ;; Sanitize BEFORE persisting: a leaked
-                                      ;; GLM envelope in the name or a nil
-                                      ;; argument map, once durable, makes every
-                                      ;; later turn replay an invalid tool_call
-                                      ;; and 400 forever (bricks the room). This
-                                      ;; is the load-bearing guard.
-                                      :tool-uses (when (seq tool-calls)
-                                                   (mapv (fn [tc]
-                                                           (let [{:keys [id name input]}
-                                                                 (quirks/sanitize-tool-call tc)]
-                                                             {:tool-use/id id
-                                                              :tool-use/name name
-                                                              :tool-use/input input}))
-                                                         tool-calls))
-                                      :tokens (:output-tokens usage)
-                                      :turn-number turn-number}))
+          assistant (when (or (not (str/blank? content)) (seq tool-calls))
+                      (chat-ctx/add-message! chat-ctx
+                                             {:role :assistant
+                                              :content (if (empty? content)
+                                                         (str "Tool calls: " (mapv :name tool-calls))
+                                                         content)
+                                              ;; Interleaved-thinking trace, fed back to
+                                              ;; the model next turn (see openai provider).
+                                              :reasoning reasoning
+                                              ;; Sanitize BEFORE persisting: a leaked
+                                              ;; GLM envelope in the name or a nil
+                                              ;; argument map, once durable, makes every
+                                              ;; later turn replay an invalid tool_call
+                                              ;; and 400 forever (bricks the room). This
+                                              ;; is the load-bearing guard.
+                                              :tool-uses (when (seq tool-calls)
+                                                           (mapv (fn [tc]
+                                                                   (let [{:keys [id name input]}
+                                                                         (quirks/sanitize-tool-call tc)]
+                                                                     {:tool-use/id id
+                                                                      :tool-use/name name
+                                                                      :tool-use/input input}))
+                                                                 tool-calls))
+                                              :tokens (:output-tokens usage)
+                                              :turn-number turn-number}))
 
           ;; Surface embedder reply notes (e.g. unresolvable links) as system
           ;; messages the agent reads next turn — same channel as budget alerts.
@@ -421,7 +425,7 @@
               ;; remaining tools get a synthetic :cancelled result so the
               ;; LLM history stays coherent (one result per tool_use_id).
               results (reduce
-                       (fn [acc {:keys [id name input]}]
+                       (fn [acc [position {:keys [id name input]}]]
                          (let [cancelled? (and cancel? (cancel?))]
                            (if cancelled?
                              (conj acc {:id id
@@ -434,7 +438,9 @@
                                    call-id (when conn
                                              (record-tool-call-start! conn {:name name :input input
                                                                             :tool-use-id id :run-id run-id
-                                                                            :started-at start-time}))
+                                                                            :started-at start-time
+                                                                            :message-id (:message/id assistant)
+                                                                            :position position}))
                                     ;; P2c: resolve clojure_eval's (require …) against
                                     ;; the room's own and attached repos.
                                    result (try
@@ -451,7 +457,7 @@
                                  (record-tool-call-end! conn call-id result duration-ms))
                                (conj acc {:id id :result result :duration-ms duration-ms})))))
                        []
-                       tool-calls)
+                       (map-indexed vector tool-calls))
 
               _ (tel/log! {:level :info :id :agent/tool-results
                            :data {:tools (mapv (fn [r]

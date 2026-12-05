@@ -113,13 +113,29 @@
                      (map vector ids policies))]
     {:team team :ids ids}))
 
+(defn task-environment-id
+  "The environment id of a workflow task given without one: `workflow/task-`
+   and the start of the task's content hash, so the same task over time is
+   one environment."
+  [task]
+  (keyword "workflow" (str "task-" (subs (str (hasch/uuid task)) 0 8))))
+
+(defn task-environment-id?
+  "Whether `id` (a keyword or its string) is a `task-environment-id`: a
+   digest of a task, which confirms a guessed task, so a trajectory's narrow
+   view does not name it (`dvergr.agent.trajectory`)."
+  [id]
+  (let [s (cond (keyword? id) (subs (str id) 1) (string? id) id)]
+    (boolean (and s (re-matches #"workflow/task-[0-9a-f]{8}" s)))))
+
 (defn environment-def
   "The EnvironmentDef of `task`: its id is `environment-id` or the task's
-   content hash, so the same task over time is one environment, and its
-   Attempts line up. Verified by `evaluator` (default: completion)."
+   content hash (`task-environment-id`), so the same task over time is one
+   environment, and its Attempts line up. Verified by `evaluator` (default:
+   completion)."
   [task {:keys [timeout-ms evaluator environment-id effects]}]
   (environment/make-environment
-   {:id (or environment-id (keyword "workflow" (str "task-" (subs (str (hasch/uuid task)) 0 8))))
+   {:id (or environment-id (task-environment-id task))
     :task task
     :verifier (let [ref (evaluation/evaluator-ref (or evaluator completion-evaluator))]
                 (cond-> {:id (:verifier/id ref) :version (:verifier/version ref)}

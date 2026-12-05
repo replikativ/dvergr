@@ -38,6 +38,9 @@
             [dvergr.agent.run :as run]
             [dvergr.agent.spend :as agent-spend]
             [dvergr.agent.trajectory.json :as json]
+            [dvergr.agent.workflow :as workflow]
+            [dvergr.chat.outcome :as turn-outcome]
+            [dvergr.model.provider-errors :as provider-errors]
             [dvergr.chat.context :as chat-context]
             [dvergr.chat.tool-schema :as tool-schema]
             [dvergr.effects :as effects]
@@ -73,6 +76,11 @@
         (string? x) x
         :else (str x)))
 
+(def task-environment-label
+  "The narrow view's `environment.id` of a workflow task given without an id
+   (`workflow/task-environment-id?`): its id is a digest of the task."
+  "workflow/task")
+
 (defn- millis [x]
   (cond (instance? java.util.Date x) (.getTime ^java.util.Date x)
         (integer? x) (long x)
@@ -91,33 +99,46 @@
 (defn- call-records
   "The inputs the Run `run-id`'s tool calls were executed with, as its call
    records keep them (`:tool-call/input`, one record per executed call):
-   `{[tool-use-id tool-name] [input-edn …]}`, each in the order the calls
-   started."
+   `:exact`, `{[message-id tool-use-id] {position input-edn}}` for a record
+   that names its assistant message and the call's index in it, and
+   `:legacy`, `{[tool-use-id tool-name] [input-edn …]}` for one written
+   before records did."
   [conn run-id]
   (if-not (and conn run-id)
     {}
-    (->> (dh/q '[:find ?c ?tuid ?name ?input ?at
-                 :in $ ?rid
-                 :where [?c :tool-call/run-id ?rid] [?c :tool-call/tool-use-id ?tuid]
-                 [?c :tool-call/name ?name] [?c :tool-call/input ?input] [?c :tool-call/started-at ?at]]
-               @conn run-id)
-         (sort-by (fn [[c _ _ _ at]] [(inst-ms at) c]))
-         (reduce (fn [m [_ tuid tname input]] (update m [tuid tname] (fnil conj []) input)) {}))))
+    (let [db @conn
+          rows (dh/q '[:find ?c ?tuid ?name ?input
+                       :in $ ?rid
+                       :where [?c :tool-call/run-id ?rid] [?c :tool-call/tool-use-id ?tuid]
+                       [?c :tool-call/name ?name] [?c :tool-call/input ?input]]
+                     db run-id)]
+      (reduce (fn [m [c tuid tname input]]
+                (let [{:tool-call/keys [message-id position]}
+                      (dh/pull db '[:tool-call/message-id :tool-call/position] c)]
+                  (if message-id
+                    (assoc-in m [:exact [message-id tuid] position] input)
+                    (update-in m [:legacy [tuid tname]] (fnil conj []) input))))
+              {} rows))))
 
-(defn- next-record!
-  "The next unread call record of tool use `tu` (by id and name, in call
-   order) from `records` (a volatile of `call-records`), or nil."
-  [records tu]
+(defn- recorded-input
+  "The call record of tool use `tu`, the `position`th of message `m`: the
+   record of that message and tool-use id (at that position when the
+   message uses the id twice); else a record from before records named
+   their message, only when it is unambiguous (`uses`: how often the Run's
+   messages use that tool-use id and name; one use, one record); else nil."
+  [records uses m position tu]
   (let [k [(:tool-use/id tu) (:tool-use/name tu)]
-        [r & more] (get @records k)]
-    (when r
-      (vswap! records assoc k more)
-      r)))
+        exact (get-in records [:exact [(:message/id m) (:tool-use/id tu)]])
+        legacy (get-in records [:legacy k])]
+    (cond
+      (contains? exact position) (get exact position)
+      (= 1 (count exact)) (val (first exact))
+      (and (empty? exact) (= 1 (get uses k)) (= 1 (count legacy))) (first legacy))))
 
 (defn- tool-input
   "The input of tool use `tu` and how it is known (`input-basis`):
    - `call`: as the tool was called with it, read from the Run's call
-     record (`recorded`, its EDN);
+     record of exactly that occurrence (`recorded`, its EDN);
    - `stored`: as stored, exactly (a tool not registered when it was stored
      keeps its input as EDN; a call without input has `{}`);
    - `schema`: rebuilt from its typed entity with the tool's registered
@@ -142,18 +163,19 @@
 
 (defn- message
   "Message `m` of the Run's persisted chat, the `i`th in its durable order
-   (`chat-context/load-messages`). Narrow: its skeleton, naming each tool it
+   (`chat-context/read-messages`). Narrow: its skeleton, naming each tool it
    called only when that tool was `offered` to the Run (a name the model
    made up, or mangled, is null: it may be any text). Full: also its
    content, reasoning, turn, the tool calls (`{id, name, input,
-   input-basis}`, `tool-input`; `records` the Run's call records), the call
+   input-basis}`, `tool-input`; `records` the Run's call records, `uses`
+   how often each tool-use id and name occurs in the Run), the call
    a tool result answers, its output tokens and when it was written.
 
    A compaction marks the messages it covered `compacted?` and adds a
    `system` summary, also `compacted?`, that lists them
    (`compacted-message-ids`): from then on the model saw the summary in
    their place."
-  [full? offered records i m]
+  [full? offered records uses i m]
   (cond-> {:id (some-> (:message/id m) str)
            :seq i
            :role (text (:message/role m))
@@ -166,12 +188,14 @@
     full? (assoc :content (json/encode (:message/content m))
                  :reasoning (json/encode (:message/reasoning m))
                  :turn (:message/turn-number m)
-                 :tool-uses (mapv (fn [tu]
-                                    (let [[input basis] (tool-input tu (next-record! records tu))]
-                                      {:id (text (:tool-use/id tu))
-                                       :name (text (:tool-use/name tu))
-                                       :input (json/encode input)
-                                       :input-basis basis}))
+                 :tool-uses (into []
+                                  (map-indexed
+                                   (fn [position tu]
+                                     (let [[input basis] (tool-input tu (recorded-input records uses m position tu))]
+                                       {:id (text (:tool-use/id tu))
+                                        :name (text (:tool-use/name tu))
+                                        :input (json/encode input)
+                                        :input-basis basis})))
                                   (:message/tool-uses m))
                  :tool-use-id (text (:message/tool-use-id m))
                  :output-tokens (:message/tokens m)
@@ -300,10 +324,14 @@
          durable (when run-id (run/run room run-id))
          conn (when run-id (run-traces/connection room))
          messages (when run-id
-                    (chat-context/load-messages conn (program/run-chat-id run-id)))
+                    ;; strict: a failed read fails the trajectory, never
+                    ;; passes for an empty chat
+                    (chat-context/read-messages conn (program/run-chat-id run-id)))
          ;; the tools the Run was offered: the AgentDef's, by name
-         offered (tools/tool-names (get-in attempt [:attempt/agent :agent/tools]))
-         records (volatile! (if (and full? (seq messages)) (call-records conn run-id) {}))
+         offered (tools/offered-names (get-in attempt [:attempt/agent :agent/tools]))
+         records (if (and full? (seq messages)) (call-records conn run-id) {})
+         uses (frequencies (for [m messages tu (:message/tool-uses m)]
+                             [(:tool-use/id tu) (:tool-use/name tu)]))
          seed (get-in definition [:environment/world :effects :faults :seed])
          failure (:failure metrics)]
      (cond->
@@ -315,7 +343,12 @@
        :parent-run (some-> (:run/parent durable) str)
        :candidate (text (get-in attempt [:attempt/agent :agent/id]))
        :model (text (:attempt/model receipt*))
-       :environment (cond-> {:id (text (or (:environment/id env) (:environment/id definition)))}
+       :environment (cond-> {:id (let [id (or (:environment/id env) (:environment/id definition))]
+                                   ;; a workflow task's id is a digest of
+                                   ;; the task: narrow names its kind only
+                                   (if (and (not full?) (workflow/task-environment-id? id))
+                                     task-environment-label
+                                     (text id)))}
                       ;; the case's content id hashes its task; the task is
                       ;; the definition's (the receipt only names it)
                       full? (assoc :content-id (some-> (or (:environment/content-id env)
@@ -350,7 +383,10 @@
        ;; verdict) or a fault of the path to the model
        :failure (when failure
                   (cond-> {:type (text (:kind failure))}
-                    full? (assoc :cause (json/encode (:cause failure)))))
+                    ;; as the receipt retains it: an older receipt's raw
+                    ;; text is `unclassified`
+                    full? (assoc :cause (json/encode (:cause (provider-errors/retained-failure
+                                                              failure turn-outcome/harness-causes))))))
        :started-at (millis (:attempt/started-at receipt*))
        :elapsed-ms (:attempt/elapsed-ms receipt*)
        :spend (spend (:spend metrics))
@@ -360,7 +396,7 @@
        :settlement {:status (text (:run/settlement-status durable))
                     :observed-at (or observed-at (System/currentTimeMillis))}
        :effects (effects room attempt full?)
-       :messages (into [] (map-indexed (partial message full? offered records)) messages)
+       :messages (into [] (map-indexed (partial message full? offered records uses)) messages)
        ;; request capture is a later, opt-in step: no Run records one yet
        :capture {:status "disabled"}}
        full? (assoc :verification (verification (:verification metrics))

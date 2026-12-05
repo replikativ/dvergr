@@ -1687,6 +1687,26 @@
             (is (not (str/includes? (str (:run/error durable)) x)) x))))
       (finally (close-resource-test-room! room conn)))))
 
+(deftest a-protocol-s-provider-failure-is-retained-typed
+  (let [[room conn] (resource-test-room (keyword (str "protocol-fault-" (random-uuid))))
+        leak "https://api.test/v1?key=SECRET-KEY near /home/someone/prompt.txt"
+        team (roster/make-agent (roster/make-roster)
+                                {:id :candidate :model-policy {:provider :test :model "stub"}
+                                 :program {:kind :llm :max-model-steps 1}})
+        protocol {:run (fn [_] (throw (ex-info (str "API error 400: " leak) {:status 400})))}]
+    (try
+      (let [handle (binding [spindel/*world* (:ctx room)]
+                     (program/hire-prepared-in! room room team :candidate
+                                                {:task "fault" :settlement :discard} nil protocol))
+            owned (binding [spindel/*world* (:ctx room)] (program/owned-result handle))
+            result (try (spindel/value owned 30000 ::timeout) (catch Throwable t t))
+            durable (run/run room (program/run-id handle))]
+        (is (= :failed (:run/status durable)))
+        (is (= "Environment protocol failed: provider-rejected" (:run/error durable)))
+        (doseq [x ["SECRET-KEY" "/home/someone" "api.test"]]
+          (is (not (str/includes? (pr-str result) x)) x)))
+      (finally (close-resource-test-room! room conn)))))
+
 (deftest a-protocol-run-names-its-typed-task-in-its-context-id
   ;; `:case` and `":case"` are different tasks to a protocol
   (let [[room conn] (resource-test-room (keyword (str "context-protocol-" (random-uuid))))

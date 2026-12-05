@@ -536,10 +536,16 @@ verifier or an effect handler produced at run time:
 - `effects.denials` counts denials by dvergr's own handler ids
   (`effects/public-handler-ids`); any other handler's are counted as `other`.
 - A message's `tool-calls` names a tool only when it was offered to the Run
-  (the AgentDef's `:tools`, `tools/tool-names`); a call to any other name, a
-  provider-returned name that is no tool's included, is `null`.
+  (named by the AgentDef's `:tools` and registered, `tools/offered-names`); a
+  call to any other name, a provider-returned name that is no tool's
+  included, is `null`.
 - `seed` is an integer a JSON reader reads exactly: an evaluation refuses any
-  other fault seed, and an older Attempt's is `null`.
+  other fault seed (`false` and `null` included), and an older Attempt's is
+  `null`.
+- `environment.id` is the EnvironmentDef's id, except for a workflow task
+  given without one: that id is a digest of the task
+  (`workflow/task-environment-id`), so narrow names it `workflow/task`, and
+  `attempt_export` filters by such an id only in the full view.
 - `failure.type` is the failure's kind, a harness keyword.
 
 A **header** line is `type` (`header`), `schema`, `view`, `basis` (`{observed-at}`:
@@ -563,7 +569,7 @@ A **trajectory**, in both views:
 | `candidate` | string | the AgentDef id |
 | `model` | string or null | the model the candidate ran |
 | `environment` | object | `id` (string); full adds `content-id` (uuid string: the case) and `task` (the EnvironmentDef's task, a value) |
-| `experiment` | uuid string or null | the experiment's opaque id in its room (`experiment/experiment-key`: random, kept by every run of the same ExperimentDef in the room; null for an Attempt certified before it was recorded or outside an experiment) |
+| `experiment` | uuid string or null | the experiment's opaque id in its room (`experiment/experiment-key`: random, recorded once per ExperimentDef in the room inside a transaction, so concurrent first runs share it; null for an Attempt certified before it was recorded or outside an experiment) |
 | `repetition` | integer or null | the cell's repetition. The ExperimentDef, `candidate`, the case and `repetition` are the cell a resume keys on; one cell may have several Attempts (a stale cell re-runs), the newest is the cell's |
 | `seed` | integer or null | the seed of the faults the environment injects (`:world :effects :faults`), when it is a safe integer |
 | `startup` | object | `context-id` (uuid string or null: `program/context-id`, a grouping key over normalized startup data: the system prompt as sent, the tools offered sorted by name, the task; a protocol's task typed), `inputs-id` (uuid string or null: what the Run resolved at its start, `program/run-inputs`; what a resume compares), `drift` (boolean: a model's registry entry changed during the Run, so no single inputs id holds) |
@@ -573,7 +579,7 @@ A **trajectory**, in both views:
 | `checks` | array | `{name, pass}` (pass: the check was `true`), by name: the public checks (above); full: every check |
 | `verifier-trust` | string or null | `trusted`, `room` or `ad-hoc` |
 | `timed-out?` | boolean | its Run was stopped at the environment's deadline |
-| `failure` | object or null | `type`: why it did not complete (`model`: the candidate's own failure, a verdict; any other type a fault of the path to the model); full adds `cause` (a value: a fault class such as `rate-limited` or `provider-rejected`, or one of the harness's fixed diagnostics; never a provider's text, see below) |
+| `failure` | object or null | `type`: why it did not complete (`model`: the candidate's own failure, a verdict; any other type a fault of the path to the model); full adds `cause` (a value: a fault class such as `rate-limited` or `provider-rejected`, or one of the harness's fixed diagnostics, as the receipt boundary retains it; an older receipt's raw text is `unclassified`; never a provider's text, see below) |
 | `started-at`, `elapsed-ms` | integer or null | when the evaluation started (ms since the epoch), how long it took |
 | `spend` | spend or null | what the candidate cost (below) |
 | `judge-spend` | spend or null | what judging it cost: the experiment's cost, not the candidate's |
@@ -607,15 +613,22 @@ or null), `tool-uses` (`{id, name, input, input-basis}`: the name as the model
 made it), `tool-use-id` (the call a tool result answers), `output-tokens` and
 `created-at` (ms since the epoch). A tool use's `input` is what the tool was
 called with, and `input-basis` says how that is known: `call` (the Run's call
-record of it, exactly), `stored` (stored as given: a tool unregistered at the
+record of exactly that call: the record names its assistant message and the
+call's place in it; a record from before records did is taken only when the
+Run uses that tool-use id and name once and has one record of it), `stored` (stored as given: a tool unregistered at the
 time, or a call without input), `schema` (rebuilt from its typed store entity
 with the tool's registered schema: parameter names as declared, nested
 objects included, but values coerced to their declared types, an array of
 scalars as a set, undeclared parameters dropped) or `guessed` (no schema
 registered now: names read from the stored attributes). The durable order is
 the store's: a message added since `:message/seq` gets one past its chat's
-greatest inside the transaction that adds it; older messages come first, by
-creation time and then entity id (`chat.context/load-messages`). The chat
+greatest inside the transaction that adds it, and a retried write of a
+message already stored (its acknowledgement lost) writes nothing; older
+messages come first, by creation time and then entity id
+(`chat.context/read-messages`). A chat that cannot be read fails the
+trajectory, never passes for an empty one. A resumed Run's trajectory shows
+the messages its own chat persisted; the prefix it resumed from was its
+predecessor's, whose trajectory shows it. The chat
 keeps no per-turn cost, latency or input tokens: `spend` covers the whole
 Run. A compaction marks the messages it covered `compacted?` and adds a
 `system` summary, `compacted?` too, whose `compacted-message-ids` lists them:
@@ -643,17 +656,22 @@ integer and a double. A file is UTF-8, and a string that has no UTF-8 encoding
 not decoded.
 
 The reference reader (`dvergr.agent.trajectory.json`) enforces the grammar:
-`read-line` refuses a duplicate member while it parses and a line nested
-deeper than 96; `decode` refuses an unknown `$` key, a marker with other keys
-(`$edn` alone; `$omitted` with its reason, `type` and an optional `chars`),
-`$edn` text over 64 KiB before reading it, text holding more than one form or
-a value outside the EDN subset (a ratio), an integer outside the safe range
-and a value nested more than 64 deep; a JSON integer reads as a Long.
+`read-line` refuses a duplicate member while it parses, anything after the
+object, and a line nested deeper than 96; `decode` refuses an unknown `$`
+key, a member name that is no simple keyword (`a/b`: a qualified keyword is
+written as EDN), a marker with other keys (`$edn` alone; `$omitted` with its
+reason, `type` and an optional `chars`), `$edn` text over 64 KiB or opening
+too many collections, both checked before it is parsed, text holding more
+than one form or a value outside the EDN subset (a ratio), an integer outside
+the safe range and a value nested more than 64 deep, counted as the writer
+counts it (a marker is no level); a JSON integer reads as a Long.
 
 **What a Run keeps of its start.** Request capture is off (`capture`
-above), so no export or capture artifact holds a startup value: a Run's
-metrics, and its Attempt's receipt, keep only the content ids of what its
-model started with (`:context-id`, `:inputs-id`). The model's part of the
+above), so a Run writes no export or capture artifact of its startup values:
+its metrics, and its Attempt's receipt, keep only the content ids of what its
+model started with (`:context-id`, `:inputs-id`). An export an administrator
+asks for in the full view contains the startup messages the Run's chat
+kept. The model's part of the
 inputs is an allowlist of the registry fields that shape its requests
 (`program/run-inputs`); a field a host adds to an entry's top level never
 reaches it. To resume, a Run keeps operational state that does hold those
@@ -683,7 +701,8 @@ echo a URL, a request excerpt or a host path. The receipt keeps only those
 keys, and a cause that is neither a fault class nor one of the harness's
 fixed diagnostics (`chat.outcome/harness-causes`) as `unclassified`. The file
 tools name workspace-relative paths, never the host's, in what they return and
-in their errors: `read_file`, `write_file`, `edit_file`, `clojure_edit`,
+in their errors (an I/O error they do not word themselves included):
+`read_file`, `write_file`, `edit_file`, `clojure_edit`,
 `glob` (an entry that resolves outside the workspace through a link is left
 out) and `clj_kondo` (file names and messages). Effect receipts record a
 path as the model gave it; they are in the full view only.

@@ -498,8 +498,9 @@
                     (seq (remove #{:seed :rate :only :kinds} (keys (:faults fx))))
                     ;; the seed is public (a trajectory's narrow view): an
                     ;; integer a JSON reader reads exactly, nothing else
-                    (when-let [seed (get-in fx [:faults :seed])]
-                      (when-not (trajectory-json/safe-integer? seed) [:seed]))
+                    (when (and (contains? (:faults fx) :seed)
+                               (not (trajectory-json/safe-integer? (get-in fx [:faults :seed]))))
+                      [:seed])
                     (when-let [r (get-in fx [:faults :rate])]
                       (when-not (and (number? r) (<= 0 r 1)) [:rate]))
                     (seq (remove #{:error :timeout :rate-limit :server-error}
@@ -632,7 +633,9 @@
                   :elapsed-ms elapsed-ms
                   ;; Host-supplied metrics (e.g. an experiment's cell
                   ;; identity) never override what the evaluation measured.
-                  :metrics (cond-> (assoc (merge (dissoc extra-metrics :failure)
+                  ;; what the evaluator decides (the failure, the public
+                  ;; checks) no host metric sets
+                  :metrics (cond-> (assoc (merge (dissoc extra-metrics :failure :public-checks)
                                                  (cond-> metrics
                                                    ;; typed: never a provider's or
                                                    ;; an exception's text

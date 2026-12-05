@@ -574,36 +574,42 @@
     [1 s 0 0]
     [0 0 (inst-ms ts) eid]))
 
-(defn load-messages
-  "Load persisted messages for `chat-id` from datahike, in their durable
-   order (`message-order`: `:message/seq`, and creation time with an entity
-   id tie-break for messages written before it). Returns a vector of entity
-   maps in the same shape `add-message!` writes — empty vector if the chat
-   row is absent or the connection is nil.
-
-   Used to re-hydrate a freshly-created ChatContext from durable state
-   after a daemon restart."
+(defn read-messages
+  "The persisted messages of `chat-id` in their durable order
+   (`message-order`: `:message/seq`, and creation time with an entity id
+   tie-break for messages written before it), as entity maps in the shape
+   `add-message!` writes; empty when the chat row is absent or the
+   connection is nil. Throws when the store cannot be read: a reader that
+   reports what a chat holds (a trajectory export) must not mistake a failed
+   read for an empty chat."
   [db-conn chat-id]
   (if (nil? db-conn)
     []
-    (try
-      (let [db @db-conn
-            results (dh/q '[:find ?m ?ts
-                            :in $ ?cid
-                            :where
-                            [?c :chat/id ?cid]
-                            [?m :message/chat ?c]
-                            [?m :message/created-at ?ts]]
-                          db chat-id)
-            pulled (map (fn [[eid ts]] [eid ts (dh/pull db '[*] eid)]) results)]
-        (->> pulled
-             (sort-by (fn [[eid ts m]] (message-order eid ts m)))
-             (mapv #(nth % 2))))
-      (catch Exception e
-        (tel/log! {:level :warn :id :chat-ctx/load-messages-error
-                   :data {:chat-id chat-id :error (.getMessage e)}}
-                  "Failed to load persisted messages")
-        []))))
+    (let [db @db-conn
+          results (dh/q '[:find ?m ?ts
+                          :in $ ?cid
+                          :where
+                          [?c :chat/id ?cid]
+                          [?m :message/chat ?c]
+                          [?m :message/created-at ?ts]]
+                        db chat-id)
+          pulled (map (fn [[eid ts]] [eid ts (dh/pull db '[*] eid)]) results)]
+      (->> pulled
+           (sort-by (fn [[eid ts m]] (message-order eid ts m)))
+           (mapv #(nth % 2))))))
+
+(defn load-messages
+  "`read-messages`, or an empty vector (logged) when the store cannot be
+   read. Used to re-hydrate a freshly-created ChatContext from durable
+   state after a daemon restart."
+  [db-conn chat-id]
+  (try
+    (read-messages db-conn chat-id)
+    (catch Exception e
+      (tel/log! {:level :warn :id :chat-ctx/load-messages-error
+                 :data {:chat-id chat-id :error (.getMessage e)}}
+                "Failed to load persisted messages")
+      [])))
 
 (comment
   ;; Example usage:

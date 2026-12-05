@@ -1064,7 +1064,9 @@
                       :cancelled? (fn [] (cancel-requested? rc))}))))))
            (catch Throwable t
              (rethrow-cancelled t)
-             (throw (ex-info (str "Environment protocol failed: " (ex-message t))
+             ;; typed: the protocol's exception may carry a provider's text
+             (throw (ex-info (str "Environment protocol failed: "
+                                  (:cause (provider-errors/exception-failure t)))
                              {:type ::protocol-failed
                               :agent/id (:agent/id agent)}
                              t))))]

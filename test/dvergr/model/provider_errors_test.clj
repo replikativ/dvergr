@@ -16,7 +16,9 @@
             "provider-unavailable" 503]
            [(java.net.SocketTimeoutException. (str "Read timed out " leak)) "timeout" nil]
            [(java.net.ConnectException. (str "Connection refused " leak)) "connection" nil]
-           [(IllegalStateException. (str "a bug near " leak)) "harness" nil]]]
+           [(IllegalStateException. (str "a bug near " leak)) "harness" nil]
+           ;; a recognized status decides before the message
+           [(ex-info "API error 401: quota of this key" {:status 401}) "unauthorized" 401]]]
     (let [f (provider-errors/exception-failure e)]
       (is (= :infrastructure (:kind f)))
       (is (= cause (:cause f)) (ex-message e))

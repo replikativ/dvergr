@@ -18,8 +18,10 @@
             [dvergr.agent.trajectory :as trajectory]
             [dvergr.agent.trajectory.json :as tj]
             [datahike.api :as dh]
+            [dvergr.agent.workflow :as workflow]
             [dvergr.chat.compaction :as compaction]
             [dvergr.chat.context :as chat-context]
+            [dvergr.chat.schema :as chat-schema]
             [dvergr.discourse :as d]
             [dvergr.mcp.server :as mcp-server]
             [dvergr.effects :as effects]
@@ -240,6 +242,22 @@
       (is (= "too-large" (get (tj/encode (apply list (repeat 70000 "a"))) "$omitted"))))))
 
 (deftest the-reference-reader-enforces-the-wire-grammar
+  (testing "a line is one object and nothing after it"
+    (is (thrown? Exception (tj/read-line "{\"a\":1} {\"b\":2}")))
+    (is (thrown? Exception (tj/read-line "{\"a\":1}]"))))
+  (testing "a member name is a simple keyword: a qualified one was written as EDN"
+    (is (thrown? clojure.lang.ExceptionInfo (tj/decode {"a/b" 1})))
+    (is (= {:a/b 1} (tj/decode (tj/encode {:a/b 1})))))
+  (testing "a value as deep as the domain allows reads back, a marker no level of its own"
+    (doseq [leaf [:kw 1.25M "s" #{1}]]
+      (let [x (reduce (fn [acc _] [acc]) leaf (range (if (coll? leaf) 63 64)))]
+        (is (= x (tj/decode (get (tj/read-line (j/write-value-as-string {:v (tj/encode x)})) "v")))
+            (pr-str leaf))
+        (is (= x (tj/decode (tj/encode x))) (pr-str leaf)))))
+  (testing "an $edn text's nesting is bounded before it is parsed"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"deeper"
+                          (tj/decode {"$edn" (str (apply str (repeat 5000 "[")) (apply str (repeat 5000 "]")))})))
+    (is (= #{"[" "]"} (tj/decode {"$edn" "#{\"[\" \"]\"}"})) "brackets in strings are not nesting"))
   (testing "a duplicate member is refused while parsing"
     (is (thrown? Exception (tj/read-line "{\"a\":1,\"a\":2}")))
     (is (thrown? Exception (tj/read-line "{\"v\":{\"$edn\":\":a\",\"$edn\":\":b\"}}")))
@@ -333,7 +351,7 @@
      :effects {:log "a1b2" :count 3 :retained 1 :denials {:read-only 1 :handler-from-path 1} :once 0}}}})
 
 (def ^:private messages
-  ;; the Run's chat as `chat-context/load-messages` pulls it
+  ;; the Run's chat as `chat-context/read-messages` pulls it
   [{:db/id 11 :message/id #uuid "6a6a6a6a-0000-4000-8000-000000000001"
     :message/role :assistant :message/content "" :message/turn-number 1
     :message/reasoning "I should write the list."
@@ -356,7 +374,7 @@
   "`a` as `attempt_export` writes it to a file in view `v`, read back: the
    header and the trajectory."
   [a msgs v]
-  (with-redefs [chat-context/load-messages (fn [_ _] msgs)
+  (with-redefs [chat-context/read-messages (fn [_ _] msgs)
                 grounds/effect-log (fn [_ _] receipts)
                 run/run (fn [_ _] {:run/id run-id :run/parent #uuid "99999999-8888-4777-8666-555555555555"
                                    :run/settlement-status :discarded})]
@@ -428,7 +446,12 @@
            (dissoc header "view")))
     (is (= "Write the competitors to /out/list.md." (get-in t ["environment" "task"]))
         "the task is the definition's: the receipt names the environment only")
-    (is (= {"type" "model" "cause" "timed out after 60000 ms reading /home/someone/secret"} (get t "failure")))
+    (is (= {"type" "model" "cause" "unclassified"} (get t "failure"))
+        "an older receipt's raw cause, as the receipt boundary retains it now")
+    (let [[_ typed] (export-lines (assoc-in attempt [:attempt/receipt :attempt/metrics :failure]
+                                            {:kind :infrastructure :cause "rate-limited" :status 429})
+                                  messages :full)]
+      (is (= {"type" "infrastructure" "cause" "rate-limited"} (get typed "failure"))))
     (is (= {"cells" 12 "mismatched" [[{"$edn" ":a"} 1] [{"$edn" ":b"} 2]]} (get t "verification")))
     (is (= {:cells 12 :mismatched [[:a 1] [:b 2]]} (tj/decode (get t "verification"))))
     (is (= "11111111-2222-4333-8444-555555555555" (get t "experiment-content-id")))
@@ -468,7 +491,7 @@
                             :timed-out? :verification :experiment-content-id :experiment-key
                             :experiment-repetition :public-checks))]
     (doseq [v [nil :full]]
-      (let [t (with-redefs [chat-context/load-messages (fn [_ _] [])
+      (let [t (with-redefs [chat-context/read-messages (fn [_ _] [])
                             grounds/effect-log (fn [_ _] nil)
                             run/run (fn [_ _] nil)]
                 (j/read-value (j/write-value-as-string (trajectory/trajectory {} bare {:view v}))))]
@@ -631,136 +654,141 @@
         room (d/make-room {:id :trajectory-access :ctx (rctx/world) :store (memory/make)})
         daemon (fn [authorize] {:execution-ctx (:ctx room) :config {:auth {:authorize authorize}}})
         host-path "/home/someone/workspace/src/core.clj"]
-    (tools/register! nested-tool)
-    (try
-      (binding [spindel/*world* (:ctx room)]
-        (rreg/register! room)
-        (spindel/value (experiment/run room team definition {(:ref exact-evaluator) exact-evaluator}))
-        (let [[a] (episode/attempts room {:limit 1})
-              run-id (:attempt/run-id a)
-              conn (run-traces/ensure-connection! room)
-              chat (chat-context/create-chat-context
-                    {:chat-id (program/run-chat-id run-id) :db-conn conn
-                     :execution-context (:ctx room) :with-sci? false})
-              args {:room "trajectory-access" :id (str (:attempt/id a))}
-              secrets ["TASK-SECRET" "SYSTEM-SECRET" "REASONING-SECRET" "INPUT-SECRET" "RESULT-SECRET"
-                       "VERIFIER-SECRET" "/home/someone" (str (:experiment/content-id definition))]]
+    (let [previous (get @tools/registry (:name nested-tool))]
+      (tools/register! nested-tool)
+      (try
+        (binding [spindel/*world* (:ctx room)]
+          (rreg/register! room)
+          (spindel/value (experiment/run room team definition {(:ref exact-evaluator) exact-evaluator}))
+          (let [[a] (episode/attempts room {:limit 1})
+                run-id (:attempt/run-id a)
+                conn (run-traces/ensure-connection! room)
+                chat (chat-context/create-chat-context
+                      {:chat-id (program/run-chat-id run-id) :db-conn conn
+                       :execution-context (:ctx room) :with-sci? false})
+                args {:room "trajectory-access" :id (str (:attempt/id a))}
+                secrets ["TASK-SECRET" "SYSTEM-SECRET" "REASONING-SECRET" "INPUT-SECRET" "RESULT-SECRET"
+                         "VERIFIER-SECRET" "/home/someone" (str (:experiment/content-id definition))]]
           ;; the Run's chat, as an LLM candidate leaves it
-          (doseq [m [{:role :system :content "SYSTEM-SECRET"}
-                     {:role :user :content "TASK-SECRET" :turn-number 1}
-                     {:role :assistant :content "" :reasoning "REASONING-SECRET" :turn-number 1
-                      :tool-uses [{:tool-use/id "e1" :tool-use/name "clojure_edit"
-                                   :tool-use/input {:file_path host-path :new_source "INPUT-SECRET"}}
-                                  {:tool-use/id "e2" :tool-use/name "trajectory_nested_probe"
-                                   :tool-use/input {:file_path "INPUT-SECRET-2"
-                                                    :outer_opts {:inner_name "n"
-                                                                 :rows [{:row_id 1} {:row_id 2}]}}}
+            (doseq [m [{:role :system :content "SYSTEM-SECRET"}
+                       {:role :user :content "TASK-SECRET" :turn-number 1}
+                       {:role :assistant :content "" :reasoning "REASONING-SECRET" :turn-number 1
+                        :tool-uses [{:tool-use/id "e1" :tool-use/name "clojure_edit"
+                                     :tool-use/input {:file_path host-path :new_source "INPUT-SECRET"}}
+                                    {:tool-use/id "e2" :tool-use/name "trajectory_nested_probe"
+                                     :tool-use/input {:file_path "INPUT-SECRET-2"
+                                                      :outer_opts {:inner_name "n"
+                                                                   :rows [{:row_id 1} {:row_id 2}]}}}
                                   ;; a pathname a provider returned in the name slot
-                                  {:tool-use/id "e3" :tool-use/name "/home/someone/workspace/leak"}]}
-                     {:role :tool-result :content (str "RESULT-SECRET in " host-path) :tool-use-id "e1"
-                      :turn-number 1}]]
-            (chat-context/add-message! chat m))
+                                    {:tool-use/id "e3" :tool-use/name "/home/someone/workspace/leak"}]}
+                       {:role :tool-result :content (str "RESULT-SECRET in " host-path) :tool-use-id "e1"
+                        :turn-number 1}]]
+              (chat-context/add-message! chat m))
           ;; the call record of e1, as the agent's tool loop writes it: the
           ;; input the tool got, which the typed store narrowed
-          (dh/transact conn [{:tool-call/id (random-uuid) :tool-call/name "clojure_edit"
-                              :tool-call/input (pr-str {:file_path host-path :new_source "INPUT-SECRET"
-                                                        :dry_run true})
-                              :tool-call/tool-use-id "e1" :tool-call/run-id run-id
-                              :tool-call/status :completed :tool-call/started-at (java.util.Date.)}])
-          (testing "a reader at :read gets the narrow view of both ops"
-            (let [dmn (daemon reader-only)
-                  [t] (ops/invoke dmn reader :attempt/export {:room "trajectory-access"})
-                  detail (ops/invoke dmn reader :attempt/detail args)]
-              (doseq [result [t detail]
-                      :let [line (j/read-value (j/write-value-as-string result))
-                            s (pr-str result)]]
-                (is (= "narrow" (get line "view")))
+            (dh/transact conn [{:tool-call/id (random-uuid) :tool-call/name "clojure_edit"
+                                :tool-call/input (pr-str {:file_path host-path :new_source "INPUT-SECRET"
+                                                          :dry_run true})
+                                :tool-call/tool-use-id "e1" :tool-call/run-id run-id
+                                :tool-call/status :completed :tool-call/started-at (java.util.Date.)}])
+            (testing "a reader at :read gets the narrow view of both ops"
+              (let [dmn (daemon reader-only)
+                    [t] (ops/invoke dmn reader :attempt/export {:room "trajectory-access"})
+                    detail (ops/invoke dmn reader :attempt/detail args)]
+                (doseq [result [t detail]
+                        :let [line (j/read-value (j/write-value-as-string result))
+                              s (pr-str result)]]
+                  (is (= "narrow" (get line "view")))
+                  (is (= [] (schema-1-problems line)))
+                  (is (= ["system" "user" "assistant" "tool-result"] (mapv #(get % "role") (get line "messages"))))
+                  (is (= ["clojure_edit" "trajectory_nested_probe" nil] (get-in line ["messages" 2 "tool-calls"]))
+                      "offered tools by name; a name the model made up is null")
+                  (is (= [{"name" "exact?" "pass" true}] (get line "checks"))
+                      "the check the verifier declares public, not the one it derived")
+                  (is (= 1.0 (get line "reward")))
+                  (is (uuid-string? (get line "experiment")) "an opaque id, not the content id")
+                  (doseq [x secrets]
+                    (is (not (str/includes? s x)) x)))
+                (is (= (mapv #(update % :settlement dissoc :observed-at)
+                             (ops/invoke dmn reader :attempt/export {:room "trajectory-access" :view "narrow"}))
+                       (mapv #(update % :settlement dissoc :observed-at)
+                             (ops/invoke dmn reader :attempt/export {:room "trajectory-access" :view :narrow}))
+                       (mapv #(update % :settlement dissoc :observed-at)
+                             (ops/invoke dmn reader :attempt/export {:room "trajectory-access"})))
+                    "narrow is the default, as a string or a keyword")
+                (doseq [[op extra] [[:attempt/export {:room "trajectory-access" :view "full"}]
+                                    [:attempt/export {:room "trajectory-access" :view :full}]
+                                    [:attempt/detail (assoc args :view "full")]]]
+                  (is (= 403 (op-status dmn op extra)) (str op " " extra)))))
+            (testing "room :admin gets the full view"
+              (let [dmn (daemon (constantly true))
+                    [t] (ops/invoke dmn reader :attempt/export {:room "trajectory-access" :view "full"})
+                    detail (ops/invoke dmn reader :attempt/detail (assoc args :view :full))
+                    line (j/read-value (j/write-value-as-string t))
+                    [e1 e2 e3] (get-in line ["messages" 2 "tool-uses"])]
                 (is (= [] (schema-1-problems line)))
-                (is (= ["system" "user" "assistant" "tool-result"] (mapv #(get % "role") (get line "messages"))))
-                (is (= ["clojure_edit" "trajectory_nested_probe" nil] (get-in line ["messages" 2 "tool-calls"]))
-                    "offered tools by name; a name the model made up is null")
-                (is (= [{"name" "exact?" "pass" true}] (get line "checks"))
-                    "the check the verifier declares public, not the one it derived")
-                (is (= 1.0 (get line "reward")))
-                (is (uuid-string? (get line "experiment")) "an opaque id, not the content id")
                 (doseq [x secrets]
-                  (is (not (str/includes? s x)) x)))
-              (is (= (mapv #(update % :settlement dissoc :observed-at)
-                           (ops/invoke dmn reader :attempt/export {:room "trajectory-access" :view "narrow"}))
-                     (mapv #(update % :settlement dissoc :observed-at)
-                           (ops/invoke dmn reader :attempt/export {:room "trajectory-access" :view :narrow}))
-                     (mapv #(update % :settlement dissoc :observed-at)
-                           (ops/invoke dmn reader :attempt/export {:room "trajectory-access"})))
-                  "narrow is the default, as a string or a keyword")
-              (doseq [[op extra] [[:attempt/export {:room "trajectory-access" :view "full"}]
-                                  [:attempt/export {:room "trajectory-access" :view :full}]
-                                  [:attempt/detail (assoc args :view "full")]]]
-                (is (= 403 (op-status dmn op extra)) (str op " " extra)))))
-          (testing "room :admin gets the full view"
-            (let [dmn (daemon (constantly true))
-                  [t] (ops/invoke dmn reader :attempt/export {:room "trajectory-access" :view "full"})
-                  detail (ops/invoke dmn reader :attempt/detail (assoc args :view :full))
-                  line (j/read-value (j/write-value-as-string t))
-                  [e1 e2 e3] (get-in line ["messages" 2 "tool-uses"])]
-              (is (= [] (schema-1-problems line)))
-              (doseq [x secrets]
-                (is (str/includes? (pr-str t) x) x))
-              (testing "tool inputs as the tools got them"
-                (is (= "call" (get e1 "input-basis")))
-                (is (= {:file_path host-path :new_source "INPUT-SECRET" :dry_run true}
-                       (tj/decode (get e1 "input")))
-                    "the call record keeps what the typed store dropped")
-                (is (= "schema" (get e2 "input-basis")))
-                (let [in (tj/decode (get e2 "input"))]
-                  (is (= {:file_path "INPUT-SECRET-2" :inner_name "n"}
-                         (assoc (dissoc in :outer_opts) :inner_name (get-in in [:outer_opts :inner_name]))))
-                  (is (= #{{:row_id 1} {:row_id 2}} (set (get-in in [:outer_opts :rows])))
-                      "nested typed objects under their declared names"))
-                (is (= {"id" "e3" "name" "/home/someone/workspace/leak" "input" {} "input-basis" "stored"} e3)))
-              (is (= (str (:experiment/content-id definition)) (get line "experiment-content-id")))
-              (is (= ["exact?" "saw-TASK-SECRET"] (mapv #(get % "name") (get line "checks"))))
-              (is (= "full" (:view detail)))
-              (is (= "TASK-SECRET" (get-in detail [:environment :task])))
-              (is (contains? detail :evidence) "the Attempt's evidence")))
-          (testing "arguments are checked once, before authorization, for every binding"
-            (doseq [authorize [reader-only (constantly true)]
-                    :let [dmn (daemon authorize)]]
-              (doseq [[op extra] [[:attempt/detail (assoc args :view "anything-else")]
-                                  [:attempt/export {:room "trajectory-access" :view "review"}]
-                                  [:attempt/export {:room "trajectory-access" :view 5}]
-                                  [:attempt/export {:room "trajectory-access" :limit 0}]
-                                  [:attempt/export {:room "trajectory-access" :limit 1001}]
-                                  [:attempt/export {:room "trajectory-access" :limit "5"}]]]
-                (is (= 400 (op-status dmn op extra)) (str op " " extra))))
-            (is (= :ok (op-status (daemon reader-only) :attempt/export {:room "trajectory-access" :limit 1000}))))
-          (testing "a file export needs global :admin too, in either view"
-            (let [dir (java.io.File/createTempFile "trajectory-exports" "")]
-              (.delete dir)
-              (try
-                (with-redefs [dvergr.substrate.paths/path (fn [& segs] (str (apply clojure.java.io/file dir segs)))]
-                  (doseq [[authorize view expected] [[reader-only nil 403] [reader-only "full" 403]
-                                                     [room-admin nil 403] [room-admin "full" 403]
-                                                     [(constantly true) nil :ok] [(constantly true) "full" :ok]]]
-                    (is (= expected (op-status (daemon authorize) :attempt/export
-                                               (cond-> {:room "trajectory-access" :file "t.jsonl"} view (assoc :view view))))
-                        (str view))))
-                (is (= ["t.jsonl"] (vec (.list (clojure.java.io/file dir "exports")))) "no temporary file left")
-                (finally (doseq [f (reverse (file-seq dir))] (.delete ^java.io.File f))))))
-          (testing "the action the authorizer sees is the existing vocabulary"
-            (is (= :read (:action (ops/authz-request (daemon nil) :attempt/detail args))))
-            (is (= :admin (:action (ops/authz-request (daemon nil) :attempt/detail (assoc args :view "full")))))
-            (is (= :admin (:action (ops/authz-request (daemon nil) :attempt/export
-                                                      {:room "trajectory-access" :view "full"})))))
-          (testing "another run of the experiment in the room keeps its opaque id"
-            (spindel/value (experiment/run room team definition {(:ref exact-evaluator) exact-evaluator}))
-            (let [keys (map #(get-in % [:attempt/receipt :attempt/metrics :experiment-key])
-                            (episode/attempts room {}))]
-              (is (= 2 (count keys)))
-              (is (uuid? (first keys)))
-              (is (apply = keys))))))
-      (finally
-        (swap! tools/registry dissoc (:name nested-tool))
-        (d/close-room! room)))))
+                  (is (str/includes? (pr-str t) x) x))
+                (testing "tool inputs as the tools got them"
+                  (is (= "call" (get e1 "input-basis")))
+                  (is (= {:file_path host-path :new_source "INPUT-SECRET" :dry_run true}
+                         (tj/decode (get e1 "input")))
+                      "the call record keeps what the typed store dropped")
+                  (is (= "schema" (get e2 "input-basis")))
+                  (let [in (tj/decode (get e2 "input"))]
+                    (is (= {:file_path "INPUT-SECRET-2" :inner_name "n"}
+                           (assoc (dissoc in :outer_opts) :inner_name (get-in in [:outer_opts :inner_name]))))
+                    (is (= #{{:row_id 1} {:row_id 2}} (set (get-in in [:outer_opts :rows])))
+                        "nested typed objects under their declared names"))
+                  (is (= {"id" "e3" "name" "/home/someone/workspace/leak" "input" {} "input-basis" "stored"} e3)))
+                (is (= (str (:experiment/content-id definition)) (get line "experiment-content-id")))
+                (is (= ["exact?" "saw-TASK-SECRET"] (mapv #(get % "name") (get line "checks"))))
+                (is (= "full" (:view detail)))
+                (is (= "TASK-SECRET" (get-in detail [:environment :task])))
+                (is (contains? detail :evidence) "the Attempt's evidence")))
+            (testing "arguments are checked once, before authorization, for every binding"
+              (doseq [authorize [reader-only (constantly true)]
+                      :let [dmn (daemon authorize)]]
+                (doseq [[op extra] [[:attempt/detail (assoc args :view "anything-else")]
+                                    [:attempt/export {:room "trajectory-access" :view "review"}]
+                                    [:attempt/export {:room "trajectory-access" :view 5}]
+                                    [:attempt/export {:room "trajectory-access" :limit 0}]
+                                    [:attempt/export {:room "trajectory-access" :limit 1001}]
+                                    [:attempt/export {:room "trajectory-access" :limit "5"}]
+                                    [:attempt/export {:room "trajectory-access" :file "../escape.jsonl"}]
+                                    [:attempt/export {:room "trajectory-access" :file "t.json"}]]]
+                  (is (= 400 (op-status dmn op extra)) (str op " " extra))))
+              (is (= :ok (op-status (daemon reader-only) :attempt/export {:room "trajectory-access" :limit 1000}))))
+            (testing "a file export needs global :admin too, in either view"
+              (let [dir (java.io.File/createTempFile "trajectory-exports" "")]
+                (.delete dir)
+                (try
+                  (with-redefs [dvergr.substrate.paths/path (fn [& segs] (str (apply clojure.java.io/file dir segs)))]
+                    (doseq [[authorize view expected] [[reader-only nil 403] [reader-only "full" 403]
+                                                       [room-admin nil 403] [room-admin "full" 403]
+                                                       [(constantly true) nil :ok] [(constantly true) "full" :ok]]]
+                      (is (= expected (op-status (daemon authorize) :attempt/export
+                                                 (cond-> {:room "trajectory-access" :file "t.jsonl"} view (assoc :view view))))
+                          (str view))))
+                  (is (= ["t.jsonl"] (vec (.list (clojure.java.io/file dir "exports")))) "no temporary file left")
+                  (finally (doseq [f (reverse (file-seq dir))] (.delete ^java.io.File f))))))
+            (testing "the action the authorizer sees is the existing vocabulary"
+              (is (= :read (:action (ops/authz-request (daemon nil) :attempt/detail args))))
+              (is (= :admin (:action (ops/authz-request (daemon nil) :attempt/detail (assoc args :view "full")))))
+              (is (= :admin (:action (ops/authz-request (daemon nil) :attempt/export
+                                                        {:room "trajectory-access" :view "full"})))))
+            (testing "another run of the experiment in the room keeps its opaque id"
+              (spindel/value (experiment/run room team definition {(:ref exact-evaluator) exact-evaluator}))
+              (let [keys (map #(get-in % [:attempt/receipt :attempt/metrics :experiment-key])
+                              (episode/attempts room {}))]
+                (is (= 2 (count keys)))
+                (is (uuid? (first keys)))
+                (is (apply = keys))))))
+        (finally
+          (if previous
+            (swap! tools/registry assoc (:name nested-tool) previous)
+            (swap! tools/registry dissoc (:name nested-tool)))
+          (d/close-room! room))))))
 
 (deftest public-labels-have-a-declared-domain
   (testing "a public check id is a stable id the evaluator declares"
@@ -782,7 +810,7 @@
       (try
         (binding [spindel/*world* (:ctx room)]
           (is (nil? (evaluation/validate-evaluation room team :alpha (env 7) exact-evaluator)))
-          (doseq [bad ["/home/someone/faults" {:path "x"} 1.5 (inc tj/max-safe-integer)]]
+          (doseq [bad ["/home/someone/faults" {:path "x"} 1.5 (inc tj/max-safe-integer) false nil]]
             (is (= ::evaluation/unsupported-world-effects
                    (try (evaluation/validate-evaluation room team :alpha (env bad) exact-evaluator) nil
                         (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))
@@ -821,7 +849,7 @@
         _ (.delete dir)
         f (clojure.java.io/file dir "t.jsonl")
         export! (fn [a]
-                  (with-redefs [chat-context/load-messages (fn [_ _] messages)
+                  (with-redefs [chat-context/read-messages (fn [_ _] messages)
                                 grounds/effect-log (fn [_ _] receipts)
                                 run/run (fn [_ _] nil)]
                     (trajectory/write-jsonl! f (trajectory/header [a] {:view :full :observed-at 1})
@@ -864,3 +892,112 @@
             "legacy rows first, by time then entity id; then by seq")
         (is (= (range 1 17) (keep :message/seq ms))))
       (finally (d/close-room! room)))))
+
+(deftest a-workflow-task-s-digest-id-is-not-named-narrow
+  ;; a workflow task given without an environment id gets one that is a
+  ;; digest of the task: narrow names its kind, full the id
+  (let [id (workflow/task-environment-id "TASK-SECRET")
+        a (-> attempt
+              (assoc-in [:attempt/environment :environment/id] id)
+              (assoc-in [:attempt/receipt :attempt/environment :environment/id] id))
+        [_ narrow] (export-lines a [] nil)
+        [_ full] (export-lines a [] :full)]
+    (is (workflow/task-environment-id? id))
+    (is (not (workflow/task-environment-id? :room-workflow/competitors)))
+    (is (= {"id" "workflow/task"} (get narrow "environment")))
+    (is (not (str/includes? (j/write-value-as-string narrow) (name id))))
+    (is (= (subs (str id) 1) (get-in full ["environment" "id"]))))
+  (testing "nor can a reader filter by such an id"
+    (let [dmn {:execution-ctx nil :config {:auth {:authorize (constantly true)}}}
+          e (try (ops/invoke dmn reader :attempt/export {:room "r" :environment "workflow/task-0123abcd"}) nil
+                 (catch clojure.lang.ExceptionInfo e e))]
+      (is (= 400 (some-> e ops/error-status))))))
+
+(deftest an-ambiguous-call-record-is-not-taken-for-exact
+  ;; two messages of one Run reuse a tool-use id and name; only the second
+  ;; has a call record, from before records named their message: neither
+  ;; takes it. A record that names its message joins exactly.
+  (let [room (d/make-room {:id :trajectory-join :ctx (rctx/world) :store (memory/make)})
+        conn (run-traces/ensure-connection! room)
+        chat (chat-context/create-chat-context {:chat-id (program/run-chat-id run-id) :db-conn conn
+                                                :execution-context (:ctx room) :with-sci? false})
+        use {:tool-use/id "dup" :tool-use/name "read_file" :tool-use/input {:path "first.txt"}}
+        record (fn [extra input]
+                 (dh/transact conn [(merge {:tool-call/id (random-uuid) :tool-call/name "read_file"
+                                            :tool-call/input (pr-str input) :tool-call/tool-use-id "dup"
+                                            :tool-call/run-id run-id :tool-call/status :completed
+                                            :tool-call/started-at (java.util.Date.)}
+                                           extra)]))]
+    (try
+      (let [m1 (chat-context/add-message! chat {:role :assistant :content "" :tool-uses [use]})
+            m2 (chat-context/add-message! chat {:role :assistant :content ""
+                                                :tool-uses [(assoc-in use [:tool-use/input :path] "second.txt")]})
+            inputs #(with-redefs [grounds/effect-log (fn [_ _] nil) run/run (fn [_ _] nil)]
+                      (mapv (fn [m] (get-in m ["tool-uses" 0]))
+                            (get (j/read-value (j/write-value-as-string
+                                                (trajectory/trajectory room attempt {:view :full})))
+                                 "messages")))]
+        (record {} {:path "second.txt" :legacy true})
+        (is (= ["schema" "schema"] (mapv #(get % "input-basis") (inputs))) "ambiguous: no exact claim")
+        (record {:tool-call/message-id (:message/id m2) :tool-call/position 0} {:path "second.txt" :exact true})
+        (let [[i1 i2] (inputs)]
+          (is (= "schema" (get i1 "input-basis")))
+          (is (= ["call" {:path "second.txt" :exact true}] [(get i2 "input-basis") (tj/decode (get i2 "input"))]))
+          (is (not= (:message/id m1) (:message/id m2)))))
+      (finally (d/close-room! room)))))
+
+(deftest a-retried-message-write-keeps-its-place
+  ;; A commits, its acknowledgement is lost, B commits, A's write is retried
+  (let [room (d/make-room {:id :trajectory-retry :ctx (rctx/world) :store (memory/make)})
+        conn (run-traces/ensure-connection! room)
+        chat-id (random-uuid)
+        _ (chat-context/create-chat-context {:chat-id chat-id :db-conn conn :execution-context (:ctx room)
+                                             :with-sci? false})
+        entity #(chat-schema/create-message-entity!
+                 conn {:chat-id chat-id :role :assistant :content %
+                       :tool-uses [{:tool-use/id "t" :tool-use/name "read_file" :tool-use/input {:path "a"}}]})]
+    (try
+      (let [a (entity "A") b (entity "B")]
+        (dh/transact conn (chat-schema/with-message-seq a))
+        (dh/transact conn (chat-schema/with-message-seq b))
+        (dh/transact conn (chat-schema/with-message-seq a))
+        (let [ms (chat-context/read-messages conn chat-id)]
+          (is (= [["A" 1] ["B" 2]] (mapv (juxt :message/content :message/seq) ms)))
+          (is (= [1 1] (mapv #(count (:message/tool-uses %)) ms)) "no duplicated components")))
+      (finally (d/close-room! room)))))
+
+(deftest a-failed-chat-read-fails-the-trajectory
+  ;; never an empty transcript in its place
+  (let [room (d/make-room {:id :trajectory-chat-fault :ctx (rctx/world) :store (memory/make)})
+        dmn {:execution-ctx (:ctx room) :config {:auth {:authorize (constantly true)}}}
+        q dh/q]
+    (try
+      (binding [spindel/*world* (:ctx room)]
+        (rreg/register! room)
+        (run-traces/ensure-connection! room)
+        (with-redefs [episode/attempts (fn [& _] [attempt])
+                      grounds/effect-log (fn [_ _] nil)
+                      dh/q (fn [query & args]
+                             (if (some #{:message/chat} (flatten (seq query)))
+                               (throw (ex-info "cannot read /home/someone/store" {}))
+                               (apply q query args)))]
+          (let [e (try (ops/invoke dmn reader :attempt/export {:room "trajectory-chat-fault"}) nil
+                       (catch clojure.lang.ExceptionInfo e e))]
+            (is (= 500 (some-> e ops/error-status)))
+            (is (not (str/includes? (str (ex-message e) (ex-data e)) "/home/someone"))))))
+      (finally (d/close-room! room)))))
+
+(deftest concurrent-first-runs-share-the-experiment-key
+  (let [room (d/make-room {:id :trajectory-key :ctx (rctx/world) :store (memory/make)})
+        conn (run-traces/ensure-connection! room)
+        cid (random-uuid)]
+    (try
+      (let [keys (pmap (fn [_] (experiment/experiment-key room cid [])) (range 8))]
+        (is (= 1 (count (set keys))))
+        (is (uuid? (first keys)))
+        (is (not= cid (first keys))))
+      (is (= (chat-schema/experiment-key! conn cid (random-uuid)) (experiment/experiment-key room cid [])))
+      (finally (d/close-room! room)))))
+
+(deftest offered-tools-are-the-registered-ones-the-agent-names
+  (is (= #{"read_file"} (tools/offered-names #{:read-file :not-a-registered-tool}))))
