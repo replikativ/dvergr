@@ -108,6 +108,32 @@
       (is (= "child" (:stdout (bash parent "cat new.txt"))))
       (is (= "inherited" (:stdout (bash parent "cat shared.txt")))))))
 
+(deftest refused-worktree-merge-preserves-the-reviewed-child
+  (let [parent (chat-on (:ctx *room*))]
+    (is (= 0 (:exit (bash parent "echo inherited > shared.txt"))))
+    (let [fork (d/fork-room *room* {:isolation :ctx :clone-participants? false})
+          child (chat-on (:ctx fork))]
+      (is (= 0 (:exit (bash child "echo child > new.txt"))))
+      (is (= 0 (:exit (bash parent "echo replacement > shared.txt && git add . && git commit -m replacement"))))
+      (let [state (forks/state-token fork)
+            head (:stdout (bash child "git rev-parse HEAD"))
+            dirty (forks/uncommitted fork)
+            lock (g/workspace-lock (:conn (g/current-workspace (:ctx fork))))
+            check-basis! g/assert-publication-basis!]
+        (is (seq dirty))
+        (doseq [expected [state nil]]
+          (let [result (with-redefs [g/assert-publication-basis!
+                                     (fn [& args]
+                                       (when (= :worktree (last args))
+                                         (is (Thread/holdsLock lock)))
+                                       (apply check-basis! args))]
+                         (forks/merge! fork :expect-state expected))]
+            (is (false? (:ok? result)))
+            (is (re-find #"diverged from the inherited workspace edits" (str (:error result)))))
+          (is (= head (:stdout (bash child "git rev-parse HEAD"))))
+          (is (= dirty (forks/uncommitted fork)))
+          (is (= state (forks/state-token fork))))))))
+
 (deftest merge-without-a-workspace-lock-can-publish-an-unrelated-commit
   (let [parent (chat-on (:ctx *room*))]
     (is (= 0 (:exit (bash parent "echo inherited > shared.txt"))))
