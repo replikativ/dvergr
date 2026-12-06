@@ -530,6 +530,17 @@
 
 (declare effect-log observation-payer certification-candidate)
 
+(defn- limit-disposition
+  "What an Attempt stopped by the limit `stopped` (`stopped-by`) is, given its
+   EnvironmentDef's `:on-limit` (`on-limit`): `:fault`, re-run, or
+   `:verdict`, counted against the candidate. An explicit `:on-limit` holds
+   for every limit. Unset, the rule is per cause: a timeout is a fault (the
+   deadline may have passed for the host's reasons: a slow provider, a
+   loaded machine), a step-bound or budget stop a verdict (how the candidate
+   used the bounds it was given)."
+  [stopped on-limit]
+  (or on-limit (if (= :timeout stopped) :fault :verdict)))
+
 (defn- stopped-by
   "The limit that stopped the Run (`result`), or nil when none did: the
    environment's deadline (`timeout?`, `:timeout`), its LLM program's
@@ -578,7 +589,8 @@
         ;; scope: observing this Run again does not charge them twice
         judging (resource/spending (observation-payer room durable) [:observe run-id])
         stopped (stopped-by result timeout?)
-        on-limit (get-in definition [:environment/limits :on-limit])
+        disposition (when stopped
+                      (limit-disposition stopped (get-in definition [:environment/limits :on-limit])))
         ;; a scope lease on the payer: a payer that is closing refuses the
         ;; observation before any provider call
         evidence (resource/with-spend-scope judging
@@ -639,17 +651,17 @@
                              ;; a limit stopped it: "scored at the limit", not
                              ;; "finished"
                              stopped (assoc :stopped-by stopped)
-                             ;; An environment may count a limit stop against
-                             ;; the candidate (`:on-limit :verdict`) or re-run
-                             ;; it (`:fault`). Unsaid, a timeout is a fault and
-                             ;; a step or budget stop a verdict (the program's
-                             ;; model failure).
+                             ;; A limit stop is a fault (no model failure: the
+                             ;; cell re-runs) or a verdict (a model failure),
+                             ;; as `limit-disposition` rules. A model failure
+                             ;; the deadline's cancellation caused is the
+                             ;; timeout's, not the candidate's.
                              (and timeout? (= :model (get-in metrics [:failure :kind])))
                              (dissoc :failure)
-                             (and (#{:model-steps :budget} stopped) (= :fault on-limit))
+                             (and (#{:model-steps :budget} stopped) (= :fault disposition))
                              (dissoc :failure)
                              (and timeout?
-                                  (= :verdict on-limit)
+                                  (= :verdict disposition)
                                   (contains? #{nil :model} (get-in metrics [:failure :kind])))
                              (assoc :failure {:kind :model
                                               :cause (str "timed out after "
@@ -1007,8 +1019,7 @@
    handlers: faults, record, read-only, admission, host lists, quota).
    `:limits` may specify `:timeout-ms`, `:on-limit` (what an Attempt stopped
    by its deadline, model-step bound or budget is: `:fault`, re-run, or
-   `:verdict`, scored; unsaid, a timeout is a fault and a step or budget stop
-   a verdict), for an `:llm` program `:max-model-steps`, `:budget-dollars`
+   `:verdict`, scored; unset, per cause, `limit-disposition`), for an `:llm` program `:max-model-steps`, `:budget-dollars`
    and `:required-outputs` (absolute paths the task is scored on: a turn that
    ends without them is told once and continues), and the limit keys a
    protocol declares. `:cancel-timeout-ms` is accepted and has no effect: a
