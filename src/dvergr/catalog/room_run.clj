@@ -43,7 +43,8 @@
 (def ^:private options
   [[nil "--models MODELS" "Comma-separated model ids or aliases" :parse-fn #(str/split % #",")]
    [nil "--repetitions N" "Attempts per model" :default 1 :parse-fn #(Integer/parseInt %)]
-   [nil "--budget-dollars USD" "Budget per attempt" :parse-fn #(Double/parseDouble %)]
+   [nil "--budget-dollars USD" "Budget per attempt (over workflow.edn's :budget-dollars, default 0.50)"
+    :parse-fn #(Double/parseDouble %) :validate [#(and (pos? %) (Double/isFinite %)) "Must be positive"]]
    [nil "--timeout-ms MS" "Per attempt" :parse-fn #(Integer/parseInt %)]
    [nil "--max-model-steps N" "Model steps per attempt (1-256; over workflow.edn's :max-model-steps, default 128)"
     :parse-fn #(Integer/parseInt %) :validate [#(<= 1 % 256) "Must be from 1 to 256"]]

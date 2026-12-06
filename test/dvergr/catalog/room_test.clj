@@ -481,3 +481,42 @@
       (is (= (:experiment/content-id e200) (:experiment/content-id (experiment 200)))))
     (testing "an explicit limit is not the default one: the AgentDef says which it ran with"
       (is (not= (:experiment/content-id default) (:experiment/content-id e32))))))
+
+(deftest a-bundle-sets-its-candidates-budget
+  (let [funded (room-wf/bundle "competitors" (with-definition files assoc :budget-dollars 2.0))
+        plain (room-wf/bundle "competitors" files)
+        opts {:models ["claude-haiku-4-5"]}]
+    (testing "workflow.edn's :budget-dollars is the candidate program's"
+      (is (= [2.0] (map :budget-dollars (candidate-programs (room-wf/experiment-plan funded opts)))))
+      (is (= 2.0 (:budget-dollars (room-wf/plan funded opts))) "and catalog_start's"))
+    (testing "a caller's :budget-dollars overrides it, as :max-model-steps does"
+      (is (= [0.25] (map :budget-dollars
+                         (candidate-programs (room-wf/experiment-plan funded (assoc opts :budget-dollars 0.25))))))
+      (is (= 0.25 (:budget-dollars (room-wf/plan funded (assoc opts :budget-dollars 0.25))))))
+    (testing "without one the default applies: $0.50"
+      (is (= [{:kind :llm :budget-dollars 0.5}] (candidate-programs (room-wf/experiment-plan plain opts)))))
+    (testing "a positive, finite number"
+      (doseq [bad [0 -1 0.0 "2" ##Inf ##NaN]]
+        (is (some #(str/includes? % ":budget-dollars")
+                  (room-wf/check-files (with-definition files assoc :budget-dollars bad)))
+            (pr-str bad)))
+      (doseq [ok [1 0.01 2.5]]
+        (is (empty? (room-wf/check-files (with-definition files assoc :budget-dollars ok))) (pr-str ok))))))
+
+(deftest a-budget-is-part-of-the-experiment-s-identity
+  (let [experiment (fn [fs opts]
+                     (dvergr.agent.experiment.runner/experiment-def
+                      (assoc (room-wf/experiment-plan (room-wf/bundle "competitors" fs)
+                                                      (merge {:models ["claude-haiku-4-5"]} opts))
+                             :id :competitors)))
+        agent-ids #(mapv :candidate/agent-content-id (:experiment/candidates %))
+        cheap (experiment files {:budget-dollars 0.5})
+        rich (experiment files {:budget-dollars 2.0})]
+    (testing "results at $0.50 and at $2 are never one experiment"
+      (is (not= (agent-ids cheap) (agent-ids rich)))
+      (is (not= (:experiment/content-id cheap) (:experiment/content-id rich))))
+    (testing "the same budget is the same experiment"
+      (is (= (:experiment/content-id rich) (:experiment/content-id (experiment files {:budget-dollars 2.0})))))
+    (testing "a bundle's budget makes the candidate the one a caller's does"
+      (is (= (agent-ids rich)
+             (agent-ids (experiment (with-definition files assoc :budget-dollars 2.0) {})))))))

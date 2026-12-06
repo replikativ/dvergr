@@ -82,6 +82,11 @@
    ;; same range); absent: the program default. A caller's
    ;; :max-model-steps overrides it, as :timeout-ms
    [:max-model-steps {:optional true} [:int {:min 1 :max 256}]]
+   ;; each candidate's budget per attempt in USD (an LLM program's
+   ;; :budget-dollars: positive and finite); absent: 0.50. A caller's
+   ;; :budget-dollars overrides it, as :max-model-steps
+   [:budget-dollars {:optional true}
+    [:and number? [:> 0] [:fn {:error/message "must be finite"} #(Double/isFinite (double %))]]]
    ;; an attempt stopped by a limit (:timeout-ms, :max-model-steps or its
    ;; budget) is scored on the files it left, not given 0: for tasks whose
    ;; answer is a file kept up to date while the attempt works
@@ -566,6 +571,7 @@
    :workflow/writes (get-in b [:definition :workflow/writes])
    :timeout-ms (or (:timeout-ms opts) (get-in b [:definition :timeout-ms]))
    :max-model-steps (or (:max-model-steps opts) (get-in b [:definition :max-model-steps]))
+   :budget-dollars (or (:budget-dollars opts) (get-in b [:definition :budget-dollars]))
    :evaluator (evaluator b opts)
    :environment-id (keyword "room-workflow" (:name b))})
 
@@ -609,7 +615,10 @@
         ev (evaluator b {:params params :tier tier :judge-fn judge-fn})
         {:keys [team ids]} (workflow/candidates {:models models
                                                  :profile (or (get-in b [:definition :profile]) "developer")
-                                                 :budget-dollars budget-dollars :prompt prompt
+                                                 ;; the caller's over the bundle's, as :max-model-steps
+                                                 :budget-dollars (or budget-dollars
+                                                                     (get-in b [:definition :budget-dollars]))
+                                                 :prompt prompt
                                                  ;; the caller's over the bundle's, as :timeout-ms
                                                  :max-model-steps (or max-model-steps
                                                                       (get-in b [:definition :max-model-steps]))})]
