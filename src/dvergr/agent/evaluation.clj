@@ -296,8 +296,15 @@
 
    `run` is blocking host work, called under the Run's supervisor with
    `{:control-room :room (the isolated work Room) :run/id :agent (AgentDef)
-   :task :limits :cancelled? (fn [])}`. It must leave the work Room quiescent
-   (no participants, no live Runs) and return the Run's portable value.
+   :task :limits :max-model-steps :model-scope :cancelled? (fn [])}`. It must
+   leave the work Room quiescent (no participants, no live Runs) and return
+   the Run's portable value. `:max-model-steps` (an LLM AgentDef's; nil for
+   another) is its candidate's model-step bound, the environment's override
+   applied; the protocol applies it to the candidate's model calls, never to
+   its driver's. A candidate stopped there is returned as
+   `dvergr.agent.program/candidate-limit`: the Attempt is then stopped by
+   that bound (`:stopped-by :model-steps`, certified by the environment's
+   `:on-limit`) and its value is the Run's for the evaluator.
    `limit-keys` names the environment limits this protocol interprets, beyond
    the evaluator's own.
 

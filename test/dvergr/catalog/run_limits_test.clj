@@ -353,6 +353,68 @@
         (sdb/reset-conn!)
         (paths/set-home! prev)))))
 
+(def ^:private protocol-evaluator
+  (evaluation/make-evaluator
+   {:id :run-limits/stopped :version 1
+    :observe (fn [{:keys [default]}] default)
+    :verify (fn [_ _] {:checks {:observed? true} :reward 1.0})}))
+
+(defn- protocol-experiment!
+  "Run (resuming) the one-cell experiment of `team`'s candidate in the
+   protocol `p`'s environment with `limits`, in `room`."
+  [room team p limits]
+  (let [exp (experiment/make-experiment
+             {:id :run-limits/protocol-stop
+              :dataset (experiment/make-dataset {:id :run-limits/one
+                                                 :environments [(protocol-env p limits)]})
+              :candidates (roster/agents team)
+              :repetitions 1})]
+    (with-redefs [providers/ensure-initialized! (constantly nil)]
+      (spindel/with-world (:ctx room)
+        @(experiment/run room team exp {(evaluation/evaluator-ref protocol-evaluator) protocol-evaluator}
+                         {:protocols {(evaluation/protocol-ref p) p} :resume? true})))))
+
+(deftest a-protocol-s-candidate-stops-at-its-step-bound
+  (let [seen (atom nil)
+        ;; the protocol stops its candidate at the bound it is given
+        p (protocol-of (fn [{:keys [max-model-steps]}]
+                         (reset! seen max-model-steps)
+                         (program/candidate-limit :max-model-steps {:turns max-model-steps})))
+        team (candidate-team {:max-model-steps 7})]
+    (testing "the bound is the candidate's, the environment's override applied"
+      (let [r (:attempt-receipt (evaluate! team (protocol-env p {:timeout-ms 60000 :max-model-steps 5})
+                                           stop-evaluator (counting-model {}) {:protocol p}))
+            m (:attempt/metrics r)]
+        (is (= 5 @seen))
+        (is (= :failed (:attempt/status r)))
+        (is (= :model-steps (:stopped-by m)))
+        (is (= {:kind :model :cause "model-step bound reached" :limit :max-model-steps} (:failure m)))
+        (is (= {:turns 5} (:attempt/result r)) "its value so far is the evaluator's")
+        (is (experiment/verdict? {:attempt/receipt r}) "a verdict, by default")))
+    (testing "without the override, its AgentDef's"
+      (evaluate! team (protocol-env p {:timeout-ms 60000}) stop-evaluator (counting-model {}) {:protocol p})
+      (is (= 7 @seen)))
+    (testing "under :on-limit :fault it is a fault, and a resume runs its cell again"
+      (let [prev (paths/home)
+            room (do (paths/set-home! (home-dir)) (sdb/reset-conn!)
+                     (d/make-room {:id :run-limits/protocol-stop :ctx (rctx/world) :store (memory/make)}))]
+        (try
+          (let [first-run (protocol-experiment! room team p {:timeout-ms 60000 :on-limit :fault})
+                again (protocol-experiment! room team p {:timeout-ms 60000 :on-limit :fault})]
+            (is (not-any? #(experiment/verdict? %) (:attempts first-run)))
+            (is (not-any? :resumed? (:results again)) "the fault's cell runs again"))
+          (finally
+            (d/close-room! room)
+            (sdb/reset-conn!)
+            (paths/set-home! prev)))))
+    (testing "a protocol that ends on its own terms completes"
+      (let [r (:attempt-receipt (evaluate! team (protocol-env (protocol-of (fn [_] {:turns 3})) {:timeout-ms 60000})
+                                           stop-evaluator (counting-model {})
+                                           {:protocol (protocol-of (fn [_] {:turns 3}))}))]
+        (is (= :completed (:attempt/status r)))
+        (is (not (contains? (:attempt/metrics r) :stopped-by)))))
+    (is (thrown? Exception (program/candidate-limit :budget-dollars {})) "the step bound only")))
+
 ;; ---------------------------------------------------------------------------
 ;; A persisted Attempt is read as it was written
 

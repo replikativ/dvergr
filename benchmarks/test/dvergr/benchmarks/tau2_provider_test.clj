@@ -395,3 +395,65 @@
                                       dom)]
         (is (not= (:conversation/system-prompt-sha256 (meta-of team :a))
                   (:conversation/system-prompt-sha256 (meta-of team :b))))))))
+
+;; ---------------------------------------------------------------------------
+;; The candidate's own step bound
+
+(defn- limited-attempt
+  "The certified Attempt of a retail task 0 episode of candidate `spec`
+   (`tx/candidate-roster`) in an environment of `env-opts`
+   (`provider/environment-def`), the customer asking once, the reference
+   candidate's turns from `agent-generate`, the Dvergr candidate's from
+   `chat` (`model.chat/chat`)."
+  [spec env-opts {:keys [agent-generate chat]}]
+  (let [dom (without-nl (t2/load-domain "retail"))
+        caps (provider/capabilities dom (cond-> {:user-fn (constantly {:content "I need help with an exchange."})}
+                                          agent-generate (assoc :agent-generate (constantly agent-generate))))
+        env (provider/environment-def dom "0" caps (merge {:timeout-ms 120000} env-opts))
+        team (tx/candidate-roster [(assoc spec :id :limited :model "claude-code-sonnet")] dom)
+        room (d/make-room {:ctx (rctx/world) :id (keyword "tau2" (str "limited-" (random-uuid)))
+                           :store (memory/make)})]
+    (try
+      (with-redefs [model-chat/chat (or chat model-chat/chat)]
+        (spindel/with-world (:ctx room)
+          @(evaluation/evaluate room team :limited env (:evaluator caps)
+                                {:world-setup (:world-setup caps) :protocol (:protocol caps)})
+          (is (empty? (run/active-runs (:id room))))
+          (first (attempts/attempts room {:limit 10}))))
+      (finally (d/close-room! room)))))
+
+(deftest a-candidate-stops-at-its-step-bound-in-either-harness
+  (if-not checkout?
+    (support/skip! "a-candidate-stops-at-its-step-bound-in-either-harness: no ../tau2-bench checkout")
+    (let [{tool "name" args "arguments"}
+          (first (get-in (t2/load-domain "retail") [:tasks "0" "evaluation_criteria" "actions"]))
+          calls (atom 0)
+          ;; a tool call every model step, never a reply
+          busy (fn [_] (swap! calls inc)
+                 {:content "" :usage usage
+                  :tool-calls [{:id (str (random-uuid)) :name tool :arguments args}]})
+          busy-chat (fn [_ _] (swap! calls inc)
+                      {:content "" :usage usage
+                       :tool-calls [{:id (str (random-uuid)) :name tool :input args}]})]
+      (doseq [[harness opts] [[:reference {:agent-generate busy}] [:dvergr {:chat busy-chat}]]]
+        (testing (str harness ": its bound, the environment's override applied")
+          (reset! calls 0)
+          (let [a (limited-attempt {:harness harness :max-model-steps 50} {:max-model-steps 2} opts)
+                r (:attempt/receipt a)
+                m (:attempt/metrics r)]
+            (is (= :failed (:attempt/status r)) (pr-str (:failure m)))
+            (is (= :model-steps (:stopped-by m)))
+            (is (= {:kind :model :cause "model-step bound reached" :limit :max-model-steps} (:failure m)))
+            (is (= :max-model-steps (get-in a [:attempt/evidence :result :termination])))
+            (is (= 2 @calls) "two model steps: the third is not made")
+            (is (experiment/verdict? a) "a verdict, by default")))
+        (testing (str harness ": under :on-limit :fault, a fault")
+          (let [a (limited-attempt {:harness harness :max-model-steps 2} {:on-limit :fault} opts)]
+            (is (= :model-steps (get-in a [:attempt/receipt :attempt/metrics :stopped-by])))
+            (is (not (experiment/verdict? a))))))
+      (testing "tau2's own :max-steps ends the episode, not the candidate"
+        (let [a (limited-attempt {:harness :reference :max-model-steps 50} {:max-steps 4} {:agent-generate busy})
+              r (:attempt/receipt a)]
+          (is (= :completed (:attempt/status r)))
+          (is (= :max-steps (get-in a [:attempt/evidence :result :termination])))
+          (is (not (contains? (:attempt/metrics r) :stopped-by))))))))

@@ -965,6 +965,31 @@
                              "A Run checkpoint was not written; the Run goes on")))
                (recur (inc model-step))))))))))
 
+(defrecord CandidateLimit [limit value])
+
+(defn candidate-limit
+  "What an environment protocol's `:run` returns when it stopped its
+   candidate at the candidate's model-step bound (the protocol context's
+   `:max-model-steps`): `limit` is `:max-model-steps`, `value` the Run's
+   portable value so far. The Run fails as an LLM program's does at that
+   bound (a model failure naming its `:limit`), so its evaluation says the
+   bound stopped it (`:stopped-by :model-steps`) and certifies it by the
+   environment's `:on-limit`; `value` stays the Run's (`:run/value`) for its
+   evaluator. The protocol's own ends (a driver's step bound, say) are not
+   the candidate's: it returns those as its value."
+  [limit value]
+  (when-not (= :max-model-steps limit)
+    (throw (ex-info "A candidate limit is :max-model-steps"
+                    {:type ::invalid-candidate-limit :limit limit})))
+  (->CandidateLimit limit value))
+
+(defn- candidate-max-model-steps
+  "The model-step bound of an LLM AgentDef's candidate: its program's (else
+   the default), lowered by the environment's `:max-model-steps` (`limits`)."
+  [agent limits]
+  (let [own (or (get-in agent [:agent/program :max-model-steps]) default-max-model-steps)]
+    (min own (or (:max-model-steps limits) own))))
+
 (defn- execute-protocol-program
   "Run an environment protocol as this Run's program: a task (a child of the
    Run's task) whose body runs the protocol's `:run` as host work (`blocking`),
@@ -992,7 +1017,13 @@
    protocol returns: the path to the model failed, so the Attempt is a fault
    to re-run, not a verdict on the model. A protocol that binds
    `*turn-failure*` itself decides for its own turns; one whose turns run on
-   other threads must make such a failure fail its `:run`."
+   other threads must make such a failure fail its `:run`.
+
+   An LLM AgentDef's candidate gets its model-step bound as
+   `:max-model-steps` (`candidate-max-model-steps`: the environment's
+   override applied), which the protocol applies to the candidate's model
+   calls, not to its driver's; it returns `candidate-limit` when the bound
+   stops the candidate."
   [control-room work-room run-id agent task rc protocol]
   (spindel/task
    (let [failure (volatile! nil)
@@ -1026,6 +1057,8 @@
                       :agent pinned
                       :task task
                       :limits (::limits agent)
+                      :max-model-steps (when (= :llm (get-in agent [:agent/program :kind]))
+                                         (candidate-max-model-steps agent (::limits agent)))
                       :model-scope scope
                       ;; cancelling the Run interrupts this host work; a
                       ;; protocol that polls may also ask
@@ -1043,6 +1076,17 @@
                        {:type ::protocol-failed
                         :agent/id (:agent/id agent)
                         :failure @failure}))
+
+       (instance? CandidateLimit outcome)
+       (let [{:keys [limit value]} outcome
+             cause "model-step bound reached"]
+         (when-not (roster/data-value? value)
+           (throw (ex-info "Environment protocol must return portable data"
+                           {:type ::non-portable-protocol-value
+                            :agent/id (:agent/id agent)})))
+         ;; as the LLM program's loop records it: which limit, as data
+         (update-llm-metrics! rc assoc :failure {:kind :model :cause cause :limit limit})
+         (program-result :failed value limit cause))
 
        (not (roster/data-value? outcome))
        (throw (ex-info "Environment protocol must return portable data"
@@ -1436,8 +1480,10 @@
             :finish-opts {}})
 
          :failed
-         {:result {:run/id id :run/status :failed
-                   :run/reason reason :run/error diagnostic}
+         ;; a protocol's candidate stopped at its bound keeps the value so far
+         {:result (cond-> {:run/id id :run/status :failed
+                           :run/reason reason :run/error diagnostic}
+                    (some? value) (assoc :run/value value))
           :finish-opts {:reason reason :error diagnostic}}
 
          :waiting
