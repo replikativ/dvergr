@@ -18,13 +18,16 @@
            [(java.net.ConnectException. (str "Connection refused " leak)) "connection" nil]
            [(IllegalStateException. (str "a bug near " leak)) "harness" nil]
            ;; a recognized status decides before the message
-           [(ex-info "API error 401: quota of this key" {:status 401}) "unauthorized" 401]]]
+           [(ex-info "API error 401: quota of this key" {:status 401}) "unauthorized" 401]
+           ;; the part of the harness that failed, when the exception names it
+           [(ex-info (str "conversation failed (user-model): " leak) {:fault/source :user-model}) "harness" nil]]]
     (let [f (provider-errors/exception-failure e)]
       (is (= :infrastructure (:kind f)))
       (is (= cause (:cause f)) (ex-message e))
       (is (= status (:status f)))
       (is (= (= "harness" cause) (:harness? f)))
       (is (contains? provider-errors/fault-causes (:cause f)))
+      (is (= (:fault/source (ex-data e)) (:source f)))
       (doseq [x ["SECRET-KEY" "/home/someone" "api.test"]]
         (is (not (str/includes? (pr-str f) x)) x))
       (is (= f (provider-errors/retained-failure f outcome/harness-causes))

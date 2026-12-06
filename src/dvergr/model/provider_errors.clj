@@ -59,7 +59,10 @@
   "A turn's or model step's exception `e`, as the typed failure a Run
    retains (`:failure` of its metrics, then of its Attempt's receipt):
    `{:kind :infrastructure :cause class :harness? bool :exception name}`,
-   with `:status` when a provider answered with an HTTP status. The class
+   with `:status` when a provider answered with an HTTP status, and
+   `:source` when the exception names the part of the harness that failed
+   (a simple keyword under `:fault/source` in its ex-data, such as a
+   protocol's `:user-model`). The class
    (`fault-causes`) is read from the status and the messages of `e`'s cause
    chain; the messages themselves are never kept: a provider's may echo a
    URL, a request excerpt or a host path."
@@ -69,6 +72,9 @@
         status (some (fn [t] (let [s (:status (ex-data t))]
                                (when (and (int? s) (<= 100 s 599)) (long s))))
                      chain)
+        source (some (fn [t] (let [s (:fault/source (ex-data t))]
+                               (when (and (simple-keyword? s) (re-matches #"[a-z0-9-]{1,64}" (name s))) s)))
+                     chain)
         ;; a recognized status decides before any message does
         cause (or (some (fn [[c by-status]] (when (by-status status) c)) fault-classes)
                   (some (fn [[c _ re]] (when (re-find re msgs) c)) fault-classes)
@@ -77,10 +83,11 @@
              :cause cause
              :harness? (= "harness" cause)
              :exception (.getName (class (last chain)))}
-      status (assoc :status status))))
+      status (assoc :status status)
+      source (assoc :source source))))
 
 (def ^:private retained-keys
-  #{:kind :cause :status :exception :harness? :model-step :reason})
+  #{:kind :cause :status :exception :harness? :model-step :reason :source})
 
 (defn retained-failure
   "Failure `f` as an Attempt's receipt retains it: its typed keys only, and
@@ -94,7 +101,7 @@
           cause (:cause f)]
       (cond-> (into {} (filter (fn [[k v]]
                                  (case k
-                                   (:kind :reason) (keyword? v)
+                                   (:kind :reason :source) (keyword? v)
                                    :cause true
                                    (:status :model-step) (int? v)
                                    :exception (and (string? v) (re-matches #"[A-Za-z0-9_.$]{1,200}" v))

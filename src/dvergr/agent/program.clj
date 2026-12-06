@@ -1065,8 +1065,9 @@
            (catch Throwable t
              (rethrow-cancelled t)
              ;; typed: the protocol's exception may carry a provider's text
-             (throw (ex-info (str "Environment protocol failed: "
-                                  (:cause (provider-errors/exception-failure t)))
+             (throw (ex-info (let [{:keys [cause source]} (provider-errors/exception-failure t)]
+                               (str "Environment protocol failed"
+                                    (when source (str " (" (name source) ")")) ": " cause))
                              {:type ::protocol-failed
                               :agent/id (:agent/id agent)}
                              t))))]

@@ -223,9 +223,9 @@
               e (insp/episode xs (:room-id xs) (:attempt/id a))]
           (is (= :failed (get-in a [:attempt/receipt :attempt/status])))
           (is (= :infrastructure-error (:termination (insp/attempt-row a))))
-          (is (re-find #"user-model.*provider 529"
+          (is (re-find #"\(user-model\)"
                        (str (get-in a [:attempt/evidence :failure :message])))
-              "the evidence names what failed")
+              "the evidence names what failed: the part, typed, never the provider's text")
           (is (= :failed (:run/status (:episode-run e))))
           (is (contains? (:scorecard r) :incomplete) "no Scorecard for a faulted experiment")
           (is (= [{:candidate :gold :attempts 1 :failed 1 :episodes 0}]

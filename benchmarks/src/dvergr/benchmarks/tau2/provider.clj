@@ -95,7 +95,10 @@
                   ;; An infrastructure fault is a failed Run, never a verdict.
                   (throw (ex-info (str "tau2 conversation failed (" (name (:source failure)) "): "
                                        (:message failure))
-                                  {:type ::infrastructure-fault :failure failure})))
+                                  {:type ::infrastructure-fault :failure failure
+                                   ;; the part that failed, a public label
+                                   ;; (`provider-errors/exception-failure`)
+                                   :fault/source (:source failure)})))
                 outcome))})
 
      :evaluator
