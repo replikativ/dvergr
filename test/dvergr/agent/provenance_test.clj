@@ -236,13 +236,21 @@
                   ;; a candidate with a model, whose Run the protocol hosts
                   (roster/make-agent {:id :echo :model-policy {:provider :test :model "provenance-test-model"}
                                       :program {:kind :llm}})
-                  (roster/make-agent {:id :sci :program sci-program}))
+                  (roster/make-agent {:id :sci :program sci-program})
+                  ;; a candidate with no model policy, whose Run calls no model
+                  (roster/make-agent {:id :plain :program {:kind :echo}}))
             protocol-env (environment :provenance-test/protocol-case
                                       {:protocol (evaluation/protocol-ref protocol)})
             cases [[(experiment/make-experiment
                      {:id :provenance-test/protocol-exp
                       :dataset (experiment/make-dataset {:id :provenance-test/p :environments [protocol-env]})
                       :candidates [(roster/agent t :echo)]})
+                    {:protocols {(evaluation/protocol-ref protocol) protocol}}
+                    [:context-id :inputs-id]]
+                   [(experiment/make-experiment
+                     {:id :provenance-test/protocol-plain-exp
+                      :dataset (experiment/make-dataset {:id :provenance-test/pp :environments [protocol-env]})
+                      :candidates [(roster/agent t :plain)]})
                     {:protocols {(evaluation/protocol-ref protocol) protocol}}
                     [:context-id :inputs-id]]
                    [(experiment/make-experiment
@@ -263,6 +271,7 @@
           (is (= environment/provenance (get-in a [:attempt/receipt :attempt/provenance])))
           (doseq [k recorded]
             (is (uuid? (get metrics k)) (str (:experiment/id definition) " " k)))
+          (is (not (:inputs-drifted? metrics)) (str (:experiment/id definition) ": no model entry changed"))
           (is (uuid? (:experiment (trajectory/trajectory room a {}))))
           (is (true? (get-in second-pass [:results 0 :resumed?])) (pr-str (:experiment/id definition)))
           (is (= runs (count (run/runs room {:limit 100}))) "the resume ran nothing"))))))

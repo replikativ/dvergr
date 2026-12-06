@@ -581,7 +581,9 @@
      (let [agent (pin-model agent)]
        (cond-> {:inputs/kind :protocol
                 :protocol (:ref protocol)
-                :model (model-inputs (:agent/model-policy agent))}
+                ;; nil for a candidate with no model policy, as the Run's
+                ;; check of its model entry reads it (`model-entry-changed!`)
+                :model (some-> (:agent/model-policy agent) model-inputs)}
          (:inputs protocol)
          (assoc :protocol-inputs
                 (let [inputs ((:inputs protocol) agent)]
