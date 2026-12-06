@@ -456,6 +456,8 @@
   (let [limits (:environment/limits definition)
         world (:environment/world definition)
         model-limits (select-keys limits [:max-model-steps :budget-dollars])]
+    ;; a persisted EnvironmentDef may name a retired limit; new work may not
+    (environment/refuse-retired-limits! limits)
     (when-let [unknown (seq (remove (into #{:timeout-ms :cancel-timeout-ms :on-limit
                                             :max-model-steps :budget-dollars :required-outputs}
                                           (:limit-keys protocol))

@@ -15,6 +15,15 @@
             [dvergr.catalog.room :as room-wf]
             [dvergr.chat.agent :as chat-agent]
             [dvergr.discourse :as d]
+            [datahike.api :as dh]
+            [dvergr.agent.episode :as episode]
+            [dvergr.chat.compaction :as compaction]
+            [dvergr.chat.context :as chat-context]
+            [dvergr.chat.schema :as chat-schema]
+            [dvergr.model.registry :as registry]
+            [dvergr.resource :as resource]
+            [dvergr.room.store :as room-store]
+            [dvergr.room.store.datahike :as datahike-store]
             [dvergr.ops :as ops]
             [malli.core :as m]
             [dvergr.model.chat :as model-chat]
@@ -344,3 +353,86 @@
         (sdb/reset-conn!)
         (paths/set-home! prev)))))
 
+;; ---------------------------------------------------------------------------
+;; A persisted Attempt is read as it was written
+
+(defn- ledger-room
+  "A Room `id` on a Datahike store, as a daemon's room is."
+  [id]
+  (let [cfg {:store {:backend :memory :id (random-uuid)} :keep-history? true :schema-flexibility :write}
+        chat-id (random-uuid)]
+    (dh/create-database cfg)
+    (let [conn (dh/connect cfg)]
+      (chat-schema/ensure-full-schema! conn)
+      (dh/transact conn [(merge (chat-schema/create-chat-entity {:id chat-id :title (name id)})
+                                {:room/slug (room-store/room-id->slug id) :room/type :internal})])
+      (resource/install-connection! conn id chat-id)
+      (d/make-room {:id id :ctx (rctx/world) :store (datahike-store/make conn)}))))
+
+(defn- room-workflow-plan [fs]
+  (room-wf/experiment-plan (room-wf/bundle "competitors" fs)
+                           {:models ["claude-haiku-4-5"] :timeout-ms 60000}))
+
+(defn- run-room-workflow!
+  "Run (resuming) the room workflow `fs` in `room`, its candidates played by
+   `model`: the experiment's result."
+  [room fs model]
+  (let [plan (room-workflow-plan fs)
+        exp (runner/experiment-def (assoc (select-keys plan [:benchmark :environments :team :dataset])
+                                          :id :competitors))]
+    (with-redefs [providers/ensure-initialized! (constantly nil)
+                  chat-agent/messages->api-format (fn [messages _ _] messages)
+                  model-chat/chat model]
+      (spindel/value (runner/run-in room {:capabilities (:capabilities plan) :team (:team plan)
+                                          :experiment exp})))))
+
+(defn- as-249f41fe
+  "Call `f` writing what dvergr 249f41fe wrote: interpreter version 12, and a
+   room workflow's EnvironmentDef with `:on-timeout :verdict` where it now
+   says `:on-limit :verdict`, then a valid limit (`environment`'s canonical
+   form, its content ID over that data)."
+  [f]
+  (let [canonical @#'environment/environment-definition
+        admit @#'evaluation/require-supported-policy!]
+    (with-redefs [program/interpreter-version 12
+                  environment/make-environment
+                  (fn [opts]
+                    (canonical (update opts :limits #(-> % (dissoc :on-limit) (assoc :on-timeout :verdict)))))
+                  evaluation/require-supported-policy!
+                  (fn [definition agent protocol]
+                    (admit (update definition :environment/limits dissoc :on-timeout) agent protocol))]
+      (f))))
+
+(deftest an-attempt-of-the-old-format-stays-readable-beside-new-work
+  (let [prev (paths/home)
+        model (writer-model {:finish-after 1})
+        room (do (paths/set-home! (home-dir)) (sdb/reset-conn!)
+                 (ledger-room :run-limits/old-format))]
+    (try
+      (let [old (as-249f41fe #(run-room-workflow! room files model))
+            [a12] (:attempts old)
+            limits12 (get-in a12 [:attempt/environment :environment/limits])]
+        (is (= :verdict (:on-timeout limits12)) "written as 249f41fe wrote it")
+        (is (= 12 (get-in a12 [:attempt/receipt :attempt/metrics :interpreter-version])))
+        (testing "a different experiment at version 13 runs, resuming, in the same Room"
+          (let [new (run-room-workflow! room files model)
+                [a13] (:attempts new)]
+            (is (= 1 (count (:attempts new))) (pr-str (:incomplete new)))
+            (is (= 13 (get-in a13 [:attempt/receipt :attempt/metrics :interpreter-version])))
+            (is (= 1.0 (get-in a13 [:attempt/receipt :attempt/reward])))))
+        (testing "and the old Attempt is read as it was written"
+          (let [read (episode/attempt room (:attempt/id a12))]
+            (is (= (:attempt/content-id a12) (:attempt/content-id read)))
+            (is (= (:attempt/environment a12) (:attempt/environment read)))))
+        (testing "new work naming the retired limit is refused"
+          (let [{:keys [team capabilities]} (room-workflow-plan files)]
+            (is (thrown-with-msg? Exception #":on-timeout is retired: use :on-limit"
+                                  (spindel/with-world (:ctx room)
+                                    (spindel/value
+                                     (evaluation/evaluate room team (:agent/id (first (roster/agents team)))
+                                                          (:attempt/environment a12) (:evaluator capabilities)
+                                                          {:world-setup (:world-setup capabilities)}))))))))
+      (finally
+        (d/close-room! room)
+        (sdb/reset-conn!)
+        (paths/set-home! prev)))))

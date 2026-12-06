@@ -113,13 +113,11 @@
     (some? (:protocol/basis protocol))
     (assoc :protocol/basis (:protocol/basis protocol))))
 
-(defn make-environment
-  "Construct a portable, content-addressed EnvironmentDef.
-
-   Required options are keyword `:id`, portable `:task`, and `:verifier` as
-   `{:id keyword :version positive-int}`. Optional `:basis` identifies immutable
-   verifier source. `:limits`, `:world`, and `:metadata` are portable policy
-   data interpreted by the runner."
+(defn- environment-definition
+  "The canonical EnvironmentDef of `opts` (`make-environment`), whatever
+   execution policy it names: a definition read back is checked against it
+   (`validate-environment`), so a persisted one keeps its exact data and
+   content ID when today's policy no longer admits it."
   [{:keys [id version task verifier limits world metadata]
     :or {version 1 limits {} world {}}
     :as opts}]
@@ -142,10 +140,6 @@
   (when-not (map? limits)
     (invalid! "Environment :limits must be a map"
               ::invalid-limits {:limits limits}))
-  ;; retired: what an Attempt stopped by any limit is, `:on-limit`
-  (when (contains? limits :on-timeout)
-    (invalid! "Environment :limits :on-timeout is retired: use :on-limit"
-              ::retired-limit {:limit :on-timeout :use :on-limit}))
   (when-not (map? world)
     (invalid! "Environment :world must be a map"
               ::invalid-world {:world world}))
@@ -167,6 +161,27 @@
       (assoc definition
              :environment/content-id
              (hasch/uuid [:dvergr/environment-definition definition])))))
+
+(defn refuse-retired-limits!
+  "Refuse `limits` naming a retired limit: `:on-timeout`, now `:on-limit`
+   (what an Attempt stopped by any limit is). New work is refused; a
+   persisted EnvironmentDef that names it is still read as it was written."
+  [limits]
+  (when (and (map? limits) (contains? limits :on-timeout))
+    (invalid! "Environment :limits :on-timeout is retired: use :on-limit"
+              ::retired-limit {:limit :on-timeout :use :on-limit})))
+
+(defn make-environment
+  "Construct a portable, content-addressed EnvironmentDef.
+
+   Required options are keyword `:id`, portable `:task`, and `:verifier` as
+   `{:id keyword :version positive-int}`. Optional `:basis` identifies immutable
+   verifier source. `:limits`, `:world`, and `:metadata` are portable policy
+   data interpreted by the runner; a retired limit is refused
+   (`refuse-retired-limits!`)."
+  [opts]
+  (refuse-retired-limits! (:limits opts))
+  (environment-definition opts))
 
 (defn validate-environment
   "Validate that `environment` is canonical portable data and that its content
@@ -203,7 +218,7 @@
                       :world (:environment/world environment)}
                (contains? environment :environment/metadata)
                (assoc :metadata (:environment/metadata environment)))]
-    (when-not (= environment (make-environment spec))
+    (when-not (= environment (environment-definition spec))
       (invalid! "EnvironmentDef is not in canonical form"
                 ::non-canonical-definition {:value environment})))
   environment)
