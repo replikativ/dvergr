@@ -68,10 +68,11 @@ require the former.
 
 The explicit native model choices are `"codex-subscription-sol"`,
 `"codex-subscription-terra"`, and `"codex-subscription-luna"` (GPT-5.6), and
-`"codex-subscription-sol-6.1"`, `"codex-subscription-luna-6"` and
-`"codex-subscription-astra-6"` (GPT-6/6.1); their short aliases are
+`"codex-subscription-sol-6.1"`, `"codex-subscription-luna-6"`,
+`"codex-subscription-astra-6"`, `"codex-subscription-sol-6.2"` and
+`"codex-subscription-astra-6.2"` (GPT-6/6.1/6.2); their short aliases are
 `"codex-sol"`, `"codex-terra"`, `"codex-luna"`, `"codex-sol-6.1"`,
-`"codex-luna-6"` and `"codex-astra-6"`.
+`"codex-luna-6"`, `"codex-astra-6"`, `"codex-sol-6.2"` and `"codex-astra-6.2"`.
 
 The native transport reads `$CODEX_HOME/auth.json`, falling back to
 `~/.codex/auth.json`. If you have configured
@@ -173,7 +174,8 @@ Pin an agent to the native subscription model with:
 ```
 
 The optional aliases `codex-sol`, `codex-terra`, `codex-luna`,
-`codex-sol-6.1`, `codex-luna-6` and `codex-astra-6` select an explicit
+`codex-sol-6.1`, `codex-luna-6`, `codex-astra-6`, `codex-sol-6.2` and
+`codex-astra-6.2` select an explicit
 subscription model. To force the compatibility path, use provider and
 model `:codex-subscription-cli` / `"codex-subscription-cli"`.
 
