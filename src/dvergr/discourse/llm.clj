@@ -517,8 +517,10 @@
    own (K4), and returns the reply spec (carrying the Run's obligation) or nil.
    The Run's work is this task (`run/own!`): cancelling the Run cancels it,
    and its end is written once it joined (R7, R9). Without a reply the task
-   settles its Run itself (`run/settle!`)."
-  [{:keys [p room id msg run-id obligation chat-ctx runtime turn-ctx spec-atom
+   settles its Run itself (`run/settle!`); with one, the reply's posting does
+   (`emitted-outcome`, an atom: how a posted reply settles the Run, a turn that
+   stopped at a resumable boundary `:waiting` with its reason)."
+  [{:keys [p room id msg run-id obligation emitted-outcome chat-ctx runtime turn-ctx spec-atom
            compaction-opts race-compaction? run-turn-fn tools on-reply attention-policy]}]
   (spindel/task
    (let [compaction (atom nil)]
@@ -888,7 +890,13 @@
                          ;; Run itself; the end is written once this task joined (R9).
            (when (and outcome run-id (d/release-obligation! p obligation))
              (apply run/settle! run-id (cancel-sampled run-id outcome)))
-           (when (and reply run-id) (run/awaiting-reply! run-id))
+           (when (and reply run-id)
+             ;; a turn that ended at a resumable boundary (its budget, say)
+             ;; waits however its reply is posted: posting it does not
+             ;; complete the Run
+             (when-let [reason @wait-reason]
+               (reset! emitted-outcome [:waiting {:reason reason}]))
+             (run/awaiting-reply! run-id))
            reply)
          (catch Throwable t
                          ;; A cancellation records nothing: the Run reads as
@@ -1052,11 +1060,13 @@
                          ;; to post, dropped by a wrapper ([SKIP]), the agent left)
                          ;; or the turn's own; it is written once the turn's task
                          ;; has joined (R9).
+                         ;; how a posted reply settles the Run (`turn-task`)
+                         emitted-outcome (atom [:completed])
                          obligation
                          (when run-id
                            (d/reply-obligation!
                             p
-                            {:on-emitted (fn [_emitted] (run/settle! run-id :completed))
+                            {:on-emitted (fn [_emitted] (apply run/settle! run-id @emitted-outcome))
                              :on-failed (fn [error]
                                           (run/settle! run-id :failed
                                                        {:reason :reply-emission-failed
@@ -1079,7 +1089,8 @@
                                                :error error})
                                  (run/settle! run-id :completed {:reason reason})))}))
                          work (turn-task {:p p :room room :id id :msg msg :run-id run-id
-                                          :obligation obligation :chat-ctx chat-ctx
+                                          :obligation obligation :emitted-outcome emitted-outcome
+                                          :chat-ctx chat-ctx
                                           :runtime runtime :turn-ctx turn-ctx :spec-atom spec-atom
                                           :compaction-opts compaction :race-compaction? race-compaction?
                                           :run-turn-fn run-turn-fn :tools tools :on-reply on-reply
