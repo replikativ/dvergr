@@ -134,6 +134,8 @@
                          equal, so :max-weight alone picks arbitrarily.
     :generate            (fn [request]) -> response, the model
     :max-turns           (default 30)
+    :max-model-steps     the candidate's model-step bound: a particle ends
+                         before a model step past it (`provider/step`)
     :cancelled?          (fn []) -> true once the runner gives up: every
                          particle ends at its next turn
     :on-trajectories     (fn [trajectories]) receives every final particle's
@@ -143,8 +145,8 @@
   Returns the provider's outcome of the selected episode, with its usage the
   usage of every particle, and `:search` {:particles :model-steps
   :log-evidence :resamplings :weights :judge-calls :judge-usage}."
-  [task {:keys [particles twist reward resample-threshold select generate max-turns cancelled?
-                on-trajectories]
+  [task {:keys [particles twist reward resample-threshold select generate max-turns max-model-steps
+                cancelled? on-trajectories]
          :or {particles 4 twist :oracle reward :oracle resample-threshold 1.0
               select :max-reward max-turns 30}
          :as opts}]
@@ -170,7 +172,7 @@
                                       :step (fn [state]
                                               (if (and cancelled? (cancelled?))
                                                 (assoc state :termination :cancelled)
-                                                (off-thread #(provider/step state counted max-turns))))
+                                                (off-thread #(provider/step state counted max-turns max-model-steps))))
                                       :done? provider/done?
                                       :max-steps (inc max-turns)}
                                value (assoc :value value)

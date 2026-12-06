@@ -9,7 +9,8 @@
                    at a recorded instant, kept in the Run's forked world
      protocol      upstream's loop: the task's system and user prompt, the
                    toolset's tools, a model step at a time until a reply
-                   without tool calls or `:max-turns` (50) model steps; each
+                   without tool calls or `:max-turns` (50) model steps (the
+                   candidate's own bound, when lower, stops it before); each
                    call goes to the service with the world and its new world
                    comes back
      verifier      replays the recorded calls in one process on one world, as
@@ -24,6 +25,7 @@
   (:require [clojure.string :as str]
             [dvergr.agent.environment :as environment]
             [dvergr.agent.evaluation :as evaluation]
+            [dvergr.agent.program :as program]
             [dvergr.agent.roster :as roster]
             [dvergr.agent.spend :as spend]
             [dvergr.benchmarks.automationbench.episode :as ep]
@@ -79,11 +81,12 @@
      (evaluation/make-protocol
       {:id :automationbench/rollout :version version :basis (basis revision)
        :limit-keys #{:max-turns}
-       :run (fn [{:keys [room agent environment cancelled? model-scope]}]
+       :run (fn [{:keys [room agent environment cancelled? model-scope max-model-steps]}]
               (let [task (task-of environment)
                     max-turns (get-in environment [:environment/limits :max-turns] 50)
                     {:automationbench/keys [harness action-space repl-guidance]} (:agent/metadata agent)
                     episode {:room room :sidecar sidecar :task task :max-turns max-turns
+                             :max-model-steps max-model-steps
                              :cancelled? cancelled? :model-scope model-scope}
                     outcome (if (and (= :dvergr harness) (not agent-generate))
                               (harness/run-episode!
@@ -97,9 +100,13 @@
                                                      (agent-generate task)
                                                      (live/model-generate (:agent/model-policy agent)))
                                                    model-scope))))]
-                (assoc outcome
-                       :started-at (:at (ep/episode-state room))
-                       :world-digest (:digest (ep/episode-state room)))))})
+                (let [outcome (assoc outcome
+                                     :started-at (:at (ep/episode-state room))
+                                     :world-digest (:digest (ep/episode-state room)))]
+                  ;; the candidate's bound stopped it, not the protocol
+                  (if (= :max-model-steps (:termination outcome))
+                    (program/candidate-limit :max-model-steps outcome)
+                    outcome))))})
 
      :evaluator
      (evaluation/make-evaluator
@@ -127,7 +134,9 @@
        :verify (fn [definition {:keys [calls started-at world-digest] :as evidence}]
                  (let [{:keys [domain id toolset]} (task-of definition)
                        termination (get-in evidence [:result :termination])
-                       ran? (contains? #{:agent-stop :max-turns :agent-error} termination)]
+                       ;; the world as an episode left it, however it ended
+                       ;; (the candidate's step bound too)
+                       ran? (contains? #{:agent-stop :max-turns :max-model-steps :agent-error} termination)]
                    (if-not (and ran? started-at)
                      {:reward 0.0 :checks {:completed false}}
                      (let [replayed (sc/replay sidecar domain id {:toolset toolset :start-at started-at
@@ -151,9 +160,12 @@
 
 (defn environment-def
   "EnvironmentDef for one task: `{\"domain\" \"id\" \"contract\"}` as
-   `sidecar/tasks` lists it."
+   `sidecar/tasks` lists it. `:max-turns` is the protocol's own end;
+   `:max-model-steps` (optional) lowers the candidate's model-step bound,
+   `:on-limit` (optional) says what an Attempt stopped by a limit is
+   (`evaluation/limit-disposition`)."
   [{:strs [domain id contract]} {:keys [world-setup protocol evaluator]}
-   {:keys [toolset max-turns timeout-ms cancel-timeout-ms]
+   {:keys [toolset max-turns timeout-ms cancel-timeout-ms max-model-steps on-limit]
     :or {toolset "api" max-turns 50 timeout-ms (* 20 60 1000) cancel-timeout-ms 30000}}]
   (let [ver (evaluation/evaluator-ref evaluator)]
     (environment/make-environment
@@ -161,7 +173,9 @@
       :task {:domain domain :task-id id :toolset toolset :contract contract}
       :verifier (cond-> {:id (:verifier/id ver) :version (:verifier/version ver)}
                   (:verifier/basis ver) (assoc :basis (:verifier/basis ver)))
-      :limits {:max-turns max-turns :timeout-ms timeout-ms :cancel-timeout-ms cancel-timeout-ms}
+      :limits (cond-> {:max-turns max-turns :timeout-ms timeout-ms :cancel-timeout-ms cancel-timeout-ms}
+                max-model-steps (assoc :max-model-steps max-model-steps)
+                on-limit (assoc :on-limit on-limit))
       :world {:isolation :ctx :settlement :discard
               :setup (evaluation/world-setup-ref world-setup)
               :protocol (evaluation/protocol-ref protocol)}
