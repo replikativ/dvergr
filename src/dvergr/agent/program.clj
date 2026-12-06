@@ -1083,7 +1083,11 @@
                         :failure @failure}))
 
        (instance? CandidateLimit outcome)
-       (let [{:keys [limit value]} outcome
+       ;; the one limit a protocol stops its candidate at, whatever the
+       ;; record says (`->CandidateLimit` skips `candidate-limit`'s check):
+       ;; a protocol cannot claim the budget, or any other limit, stopped it
+       (let [{:keys [value]} outcome
+             limit :max-model-steps
              cause "model-step bound reached"]
          (when-not (roster/data-value? value)
            (throw (ex-info "Environment protocol must return portable data"

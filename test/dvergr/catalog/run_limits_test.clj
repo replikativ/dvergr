@@ -442,7 +442,14 @@
                                            {:protocol (protocol-of (fn [_] {:turns 3}))}))]
         (is (= :completed (:attempt/status r)))
         (is (not (contains? (:attempt/metrics r) :stopped-by)))))
-    (is (thrown? Exception (program/candidate-limit :budget-dollars {})) "the step bound only")))
+    (is (thrown? Exception (program/candidate-limit :budget-dollars {})) "the step bound only")
+    (testing "a record made past that check still stops at the step bound, never the budget"
+      (let [forged (protocol-of (fn [_] (program/->CandidateLimit :budget-dollars {:turns 1})))
+            r (:attempt-receipt (evaluate! team (protocol-env forged {:timeout-ms 60000})
+                                           stop-evaluator (counting-model {}) {:protocol forged}))
+            m (:attempt/metrics r)]
+        (is (= :model-steps (:stopped-by m)))
+        (is (= {:kind :model :cause "model-step bound reached" :limit :max-model-steps} (:failure m)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; A persisted Attempt is read as it was written
