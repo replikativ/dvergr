@@ -190,7 +190,16 @@
                                   :cost-by-type (update (:cost-by-type budget) resource-type (fnil + 0) cost)
                                   :crossed-thresholds new-crossed
                                   ::just-crossed threshold)
-                     unpriced? (assoc :unpriced? true)))))
+                     unpriced? (assoc :unpriced? true)
+                     ;; the same, per model: a chat may call more than one (a
+                     ;; summary's model beside the agent's), and what it spent
+                     ;; is each one's (`dvergr.agent.spend/of-budget`)
+                     model (update-in [:by-model model]
+                                      (fn [m]
+                                        (cond-> (-> m
+                                                    (update :used (fnil + 0) cost)
+                                                    (update-in [:by-type resource-type] (fnil + 0) amount))
+                                          unpriced? (assoc :unpriced? true))))))))
         threshold-info (::just-crossed new-state)
         ;; model spend on the one ledger: a Run with a microdollar wallet pays
         ;; from it, and has no more budget when it is empty

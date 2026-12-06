@@ -568,7 +568,11 @@
         m (:attempt/metrics r)]
     (is (= :budget (:stopped-by m)) (pr-str (:failure m)))
     (is (= 1 @candidate-calls) "the summary spent what was left: the candidate was not called again")
-    (is (= (+ 4250 7000) (get-in m [:spend :microdollars])) "the candidate's call and the summary, billed once")))
+    (is (= (+ 4250 7000) (get-in m [:spend :microdollars])) "the candidate's call and the summary, billed once")
+    (is (= {"claude-haiku-4-5" 4250 (:id summarizer) 7000}
+           (update-vals (get-in m [:spend :by-model]) :microdollars))
+        "each under its own model")
+    (is (= {:input 7000 :output 0} (get-in m [:spend :by-model (:id summarizer) :tokens])))))
 
 (deftest a-changed-billed-rate-is-a-changed-cell
   (let [dir (home-dir)

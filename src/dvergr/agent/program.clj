@@ -651,7 +651,7 @@
 
 ;; ---------------------------------------------------------------------------
 (defn- model-step-usage [budget uncertain?]
-  (cond-> (select-keys budget [:used :by-type :unreported-types])
+  (cond-> (select-keys budget [:used :by-type :by-model :unreported-types])
     uncertain? (update :unreported-types (fnil into #{}) [:input-tokens :output-tokens])))
 
 (defn- completed-model-step-usage [budget outcome cancelled? failure]
