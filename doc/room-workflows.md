@@ -245,7 +245,8 @@ Everything it keeps is in the home's stores: the bundle in the room's repository
 Attempts and Scorecard in the room's Datahike store. Running it again resumes, keeping cells
 that have a verdict made with the current inputs (the assembled system prompt, the tools, the
 resolved model: doc/running-benchmarks.md); cells that faulted run once more within the run. A
-changed bundle or model list is a new experiment in the same room, so its cells run afresh. `--max-model-steps N` sets the
+changed bundle or model list is a new experiment in the same room, so its cells run afresh.
+`--max-model-steps N` sets the
 candidates' model-step bound over the bundle's `:max-model-steps` (a different bound is a new
 experiment too); `--timeout-ms MS` likewise overrides the bundle's `:timeout-ms`, and `--budget-dollars USD` sets each attempt's budget. `--cases N` takes the
 first N cases of a dataset in a fixed shuffle (seed 20261001), so the same N gives the same
