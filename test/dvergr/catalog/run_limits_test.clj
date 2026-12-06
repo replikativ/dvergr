@@ -280,16 +280,24 @@
           m (:attempt/metrics r)]
       (is (= :timeout (:stopped-by m)))
       (is (true? (:timed-out? m)))
-      (is (= {:timer :environment :timeout-ms 3000} (:deadline m))))))
+      (is (= {:timer :environment :timeout-ms 3000} (:deadline m)))))
+  (testing "an environment that names no :timeout-ms: its default, as the evaluation resolved it"
+    (let [r (with-redefs [evaluation/default-timeout-ms 3000]
+              (evaluate-stop {} {:on-limit :verdict} (counting-model {:delay-ms 300})))
+          m (:attempt/metrics r)]
+      (is (= :timeout (:stopped-by m)))
+      (is (= {:timer :environment :timeout-ms 3000} (:deadline m)))
+      (is (= {:kind :model :cause "timed out after 3000 ms"} (:failure m))))))
 
 ;; ---------------------------------------------------------------------------
 ;; What the evaluation owns
 
 (deftest a-caller-cannot-say-which-limit-stopped-an-attempt
   (let [r (evaluate-stop {} {:timeout-ms 60000} (counting-model {:finish-after 1})
-                         {:metrics {:stopped-by :budget :cell :a}})]
+                         {:metrics {:stopped-by :budget :deadline {:timer :program :timeout-ms 1} :cell :a}})]
     (is (= :completed (:attempt/status r)))
     (is (not (contains? (:attempt/metrics r) :stopped-by)))
+    (is (not (contains? (:attempt/metrics r) :deadline)) "no timer fired: a caller cannot claim one")
     (is (= :a (get-in r [:attempt/metrics :cell])) "the caller's other metrics are kept")))
 
 (deftest the-retired-on-timeout-is-refused

@@ -461,6 +461,10 @@
                     {:type ::invalid-timeout :label label :value value})))
   value)
 
+(def ^:private default-timeout-ms
+  "An environment's deadline when its `:limits` name no `:timeout-ms`."
+  120000)
+
 (defn- require-supported-policy! [definition agent protocol]
   (let [limits (:environment/limits definition)
         world (:environment/world definition)
@@ -604,15 +608,16 @@
 (defn- certification-candidate
   [{:keys [room world-room setup-evidence execution-evidence definition evaluator agent run-id
            result durable started-at started-nanos timeout? extra-metrics effect-receipts
-           deadline-timer]}]
+           deadline-timer timeout-ms]}]
   (let [;; which timer the deadline was: the environment's, or a SCI
         ;; program's own shorter `:timeout-ms` (`program/run-deadline`), and
         ;; how long it was
         deadline (when timeout?
                    (if (= :program (:timer deadline-timer))
                      {:timer :program :timeout-ms (:timeout-ms deadline-timer)}
-                     {:timer :environment
-                      :timeout-ms (get-in definition [:environment/limits :timeout-ms])}))
+                     ;; the environment's, as `evaluate` resolved it (its
+                     ;; default when the definition names none)
+                     {:timer :environment :timeout-ms timeout-ms}))
         ;; the observation's model calls (a judge's), in their own charge
         ;; scope: observing this Run again does not charge them twice
         judging (resource/spending (observation-payer room durable) [:observe run-id])
@@ -669,7 +674,7 @@
                   :elapsed-ms elapsed-ms
                   ;; Host-supplied metrics (e.g. an experiment's cell
                   ;; identity) never override what the evaluation measured.
-                  :metrics (cond-> (assoc (merge (dissoc extra-metrics :failure :stopped-by) metrics)
+                  :metrics (cond-> (assoc (merge (dissoc extra-metrics :failure :stopped-by :deadline) metrics)
                                           :timed-out? environment-timeout?
                                           :verifier-trust (:tier evaluator)
                                           :spend attempt-spend
@@ -838,7 +843,7 @@
 
 (defn- scored-attempt
   "Observe and verify the ended Run while its deferred stores are held."
-  [{:keys [room definition evaluator agent result durable fork run-id handle timeout?
+  [{:keys [room definition evaluator agent result durable fork run-id handle timeout? timeout-ms
            setup-evidence captured world-sink started-at started-nanos metrics settlement]}]
   (when-let [report (:run/settlement-report result)]
     (throw (ex-info "Run world teardown requires recovery"
@@ -870,7 +875,7 @@
           :effect-receipts @world-sink
           :result result :durable durable
           :started-at started-at :started-nanos started-nanos
-          :timeout? timeout? :extra-metrics metrics
+          :timeout? timeout? :timeout-ms timeout-ms :extra-metrics metrics
           :deadline-timer (:deadline-timer (program/execution handle))})]
     {:attempt (attempt/make-attempt definition agent receipt evidence settlement)
      :evidence evidence
@@ -995,7 +1000,7 @@
         protocol (require-matching-protocol! definition protocol)
         agent (roster/agent team agent-ref)
         {:keys [timeout-ms cancel-timeout-ms]
-         :or {timeout-ms 120000 cancel-timeout-ms 10000}}
+         :or {timeout-ms default-timeout-ms cancel-timeout-ms 10000}}
         (:environment/limits definition)
         {:keys [settlement resources]
          :or {settlement :review}}
@@ -1060,8 +1065,12 @@
    One monotonic deadline (K5, R8) covers admission, setup, allocation and
    execution: admission is raced against it in this task, the rest is the
    Run's own deadline race. Admission expiry is a host fault, not a
-   model-quality Attempt; a late Run ends by the same deadline. A Run whose
-   deadline passed (`:run/reason :deadline`) is `:timed-out?`.
+   model-quality Attempt; a late Run ends by the same deadline. Which limit
+   stopped a Run is the receipt's `:stopped-by`; `:timed-out?` is only the
+   environment's deadline (`:stopped-by :timeout`): a SCI program's own
+   shorter timer also ends the Run with `:run/reason :deadline`, but it is
+   `:stopped-by :program-timeout`, `:timed-out?` false. A deadline's receipt
+   says which timer and how long (`:deadline`).
    Verification/certification run after the Run ended, outside the deadline.
 
    Cancelling the task cancels the Run (it holds it through a custody, a
@@ -1226,7 +1235,7 @@
                                    :run/reason (:run/reason durable)})))
                       (let [ctx {:room room :definition definition :evaluator evaluator :agent agent
                                  :result result :durable durable :fork fork :run-id run-id
-                                 :handle handle :timeout? timeout?
+                                 :handle handle :timeout? timeout? :timeout-ms timeout-ms
                                  :setup-evidence setup-evidence :captured captured :world-sink world-sink
                                  :started-at started-at :started-nanos started-nanos :metrics metrics
                                  :settlement settlement :hold? hold? :state state
