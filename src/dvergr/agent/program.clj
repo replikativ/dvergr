@@ -659,7 +659,7 @@
   ;; accounting (malformed usage). Never treat that as an acknowledged step.
   (model-step-usage budget
                     (or cancelled?
-                        (not (or (contains? #{:continue :complete} outcome)
+                        (not (or (contains? #{:continue :complete :budget-exhausted} outcome)
                                  (turn-outcome/stopped? outcome)
                                  (and (= :error outcome) (= :model (:kind failure))))))))
 
@@ -909,7 +909,9 @@
                                {:type ::missing-llm-result
                                 :agent/id (:agent/id agent)})))
 
-             (not= :continue outcome)
+             ;; `:budget-exhausted`: the turn's compaction summary spent the
+             ;; budget before its model call (below)
+             (not (#{:continue :budget-exhausted} outcome))
              (throw (ex-info "Unknown LLM model-step outcome"
                              {:type ::unknown-model-step-outcome
                               :outcome outcome

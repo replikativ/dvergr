@@ -458,8 +458,10 @@ Summary:")
 (defn summarize-messages
   "Generate a summary of messages using LLM.
 
-   Uses a cheap/fast model to minimize cost."
-  [messages {:keys [model provider]
+   Uses a cheap/fast model to minimize cost. `on-response` (optional) is
+   given the model's answer before its content is returned: whoever pays for
+   the summary accounts its usage there."
+  [messages {:keys [model provider on-response]
              :or {model "accounts/fireworks/models/minimax-m3"
                   provider :fireworks}}]
   (let [formatted (format-messages-for-summary messages)
@@ -469,6 +471,7 @@ Summary:")
                   {:model model
                    :provider provider
                    :tools []})]
+    (when on-response (on-response response))
     (:content response)))
 
 ;; ============================================================================
@@ -513,13 +516,15 @@ Summary:")
    - :summarizer - Custom summarizer fn (fn [messages opts] -> summary-string)
                    Use this for testing with deterministic summaries
    - :on-wiki-links - Callback fn receiving extracted wiki-links
+   - :on-response - Callback fn receiving the summarizer model's answer
+                    (`summarize-messages`), to account its usage
 
    Returns map with:
    - :compacted-count - Number of messages compacted
    - :tokens-saved - Approximate tokens freed
    - :wiki-links - Extracted wiki-links
    - :summary - Generated summary"
-  [chat-ctx & {:keys [model provider summarizer on-wiki-links context-window]
+  [chat-ctx & {:keys [model provider summarizer on-wiki-links on-response context-window]
                :or {model "accounts/fireworks/models/minimax-m3"
                     provider :fireworks
                     context-window 128000}}]
@@ -542,7 +547,8 @@ Summary:")
             summary (if summarizer
                       (summarizer compact-messages {:model model :provider provider})
                       (summarize-messages compact-messages
-                                          {:model model :provider provider}))
+                                          {:model model :provider provider
+                                           :on-response on-response}))
 
             ;; Extract wiki-links from compacted messages
             wiki-links (extract-all-wiki-links compact-messages)

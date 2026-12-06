@@ -527,3 +527,38 @@
         (d/close-room! room)
         (sdb/reset-conn!)
         (paths/set-home! prev)))))
+
+;; ---------------------------------------------------------------------------
+;; What a budget counts
+
+(def ^:private summarizer
+  {:id "test-summarizer" :name "Test summarizer" :provider :anthropic
+   :capabilities #{:tools} :pricing {:input 1 :output 1}})
+
+(deftest a-compaction-summary-is-counted-before-the-candidate-is-called-again
+  (let [candidate-calls (atom 0)
+        candidate (counting-model {:usage heavy})
+        ;; the summarizer is asked without tools; 7,000 tokens at $1/M: its
+        ;; call alone takes the $0.01 budget past what is left
+        model (fn [messages opts]
+                (if (= (:id summarizer) (:model opts))
+                  {:content "summary" :usage {:input-tokens 7000 :output-tokens 0} :stop-reason :end-turn}
+                  (do (swap! candidate-calls inc) (candidate messages opts))))
+        r (try
+            (with-redefs [compaction/maybe-compact!
+                          ;; compaction is due once the conversation holds a
+                          ;; tool result: the summary of it
+                          (fn [chat-ctx & {:keys [model provider on-response]}]
+                            (when (some #(= :tool-result (:message/role %)) (chat-context/get-messages chat-ctx))
+                              (compaction/summarize-messages [] {:model model :provider provider
+                                                                 :on-response on-response})))]
+              (:attempt-receipt
+               (evaluate! (candidate-team {:budget-dollars 0.01 :auto-compact? true
+                                           :compaction-model (:id summarizer)})
+                          (stop-env {:timeout-ms 60000}) stop-evaluator model nil
+                          (fn [_] (registry/ensure-models-loaded!) (registry/register-model! summarizer)))))
+            (finally (registry/unregister-model! (:id summarizer))))
+        m (:attempt/metrics r)]
+    (is (= :budget (:stopped-by m)) (pr-str (:failure m)))
+    (is (= 1 @candidate-calls) "the summary spent what was left: the candidate was not called again")
+    (is (= (+ 4250 7000) (get-in m [:spend :microdollars])) "the candidate's call and the summary, billed once")))

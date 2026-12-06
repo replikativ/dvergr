@@ -821,7 +821,9 @@
                      (do (reset! errored (turn-outcome/as-error result)) nil)
 
                                ;; LLM finished cleanly (no more tool calls).
-                     (not= result :continue) nil
+                     ;; (`:budget-exhausted`: the turn ended on its budget
+                     ;; before its model call, below)
+                     (not (#{:continue :budget-exhausted} result)) nil
 
                                ;; Budget exhausted → the turn ENDS here. Nothing
                                ;; is held: we say so in the room, mark the
