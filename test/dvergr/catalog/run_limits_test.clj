@@ -5,6 +5,9 @@
    the interpreter version that names it, and how an Attempt stopped by a
    limit is scored (doc/room-workflows.md, doc/evaluation-model.md)."
   (:require [dvergr.agent.experiment.runner :as runner]
+            [dvergr.agent.environment :as environment]
+            [dvergr.agent.evaluation :as evaluation]
+            [dvergr.agent.experiment :as experiment]
             [dvergr.tools.llm-call]
             [clojure.test :refer [deftest is testing]]
             [dvergr.agent.program :as program]
@@ -65,13 +68,15 @@
                          :input {:path "/out/competitors.md"}})]}))))
 
 (defn- counting-model
-  "A candidate that evaluates `(+ 1 n)` at its n-th call, every call
-   reporting `usage`, and ends its turn at call `finish-after`."
-  [{:keys [usage finish-after]}]
+  "A candidate that evaluates `(+ 1 n)` at its n-th call, `delay-ms` before
+   each call after the first, every call reporting `usage`. It ends its turn
+   at call `finish-after`; without it, never: a limit stops it."
+  [{:keys [usage finish-after delay-ms] :or {usage {:input-tokens 800 :output-tokens 50}}}]
   (fn [messages _opts]
     (model-provider/before-dispatch!)
     (let [n (tool-results messages)]
-      (if (>= n finish-after)
+      (when (and delay-ms (pos? n)) (Thread/sleep (long delay-ms)))
+      (if (and finish-after (>= n finish-after))
         {:content "Done." :tool-calls nil :usage usage :stop-reason :end-turn}
         {:content "" :usage usage :stop-reason :tool-use
          :tool-calls [{:id (str "e" (random-uuid)) :name "clojure_eval"
@@ -230,3 +235,51 @@
         (is (= reward (:attempt/reward r)))
         (is (false? (get-in r [:attempt/checks :completed?])))
         (is (true? (get-in r [:attempt/checks :found-all?])) "it had written the answer")))))
+
+(def ^:private stop-evaluator
+  (evaluation/make-evaluator
+   {:id :run-limits/stopped :version 1
+    :observe (fn [{:keys [default]}] default)
+    :verify (fn [_ _] {:checks {:observed? true} :reward 0.0})}))
+
+(defn- evaluate-stop
+  "The receipt of an evaluation of an LLM candidate with `program` options,
+   played by `model`, in an environment with `limits`."
+  [program limits model]
+  (let [prev (paths/home)]
+    (paths/set-home! (home-dir))
+    (sdb/reset-conn!)
+    (let [room (d/make-room {:id (keyword "run-limits" (str "stop-" (random-uuid)))
+                             :ctx (rctx/world) :store (memory/make)})
+          team (roster/make-agent (roster/make-roster)
+                                  {:id :candidate :tools #{:clojure-eval}
+                                   :model-policy {:provider :anthropic :model "claude-haiku-4-5"}
+                                   :program (merge {:kind :llm :auto-compact? false} program)})
+          env (environment/make-environment
+               {:id :run-limits/stop :task "count"
+                :verifier {:id :run-limits/stopped :version 1}
+                :limits (merge {:cancel-timeout-ms 2000} limits)
+                :world {:isolation :ctx :settlement :discard}})]
+      (try
+        (with-redefs [providers/ensure-initialized! (constantly nil)
+                      chat-agent/messages->api-format (fn [messages _ _] messages)
+                      model-chat/chat model]
+          (spindel/with-world (:ctx room)
+            (:attempt-receipt (spindel/value (evaluation/evaluate room team :candidate env stop-evaluator)))))
+        (finally
+          (d/close-room! room)
+          (sdb/reset-conn!)
+          (paths/set-home! prev))))))
+
+(deftest without-on-limit-a-timeout-is-a-fault-and-a-step-or-budget-stop-a-verdict
+  (doseq [[stopped-by program limits model unset explicit]
+          [[:timeout {} {:timeout-ms 3000} (counting-model {:delay-ms 300}) false :verdict]
+           [:model-steps {:max-model-steps 3} {:timeout-ms 60000} (counting-model {}) true :fault]
+           [:budget {:budget-dollars 0.01} {:timeout-ms 60000} (counting-model {:usage heavy}) true :fault]]
+          [label limits verdict?] [["unset: per cause" limits unset]
+                                   [(str "explicit " explicit) (assoc limits :on-limit explicit) (not unset)]]]
+    (testing (str (name stopped-by) ", :on-limit " label)
+      (let [r (evaluate-stop program limits model)]
+        (is (= stopped-by (get-in r [:attempt/metrics :stopped-by])) (pr-str (:attempt/metrics r)))
+        (is (= verdict? (experiment/verdict? {:attempt/receipt r}))
+            (if verdict? "a verdict: counted against the candidate" "a fault: the cell re-runs"))))))

@@ -110,7 +110,13 @@ world is discarded, and the terminal Run stays in the store for diagnosis.
 
 An EnvironmentDef's `:on-limit` (`:fault` or `:verdict`) says what an Attempt
 stopped by a limit is, whichever limit stopped it: the deadline, the step bound or
-the budget. Without it a timeout is a fault and a step or budget stop a verdict.
+the budget. Without it the rule is per cause:
+
+| Stopped by | `:on-limit` unset | `:on-limit :fault` | `:on-limit :verdict` |
+|---|---|---|---|
+| the deadline (`:timeout`) | a fault: the deadline may have passed for the host's reasons (a slow provider, a loaded machine), so the cell re-runs | a fault | a verdict |
+| the model-step bound (`:model-steps`) | a verdict: how the candidate used the steps it was given | a fault | a verdict |
+| the budget (`:budget`) | a verdict: how the candidate used the budget it was given | a fault | a verdict |
 The receipt names the limit, `:stopped-by` (`:timeout`, `:model-steps`, `:budget`),
 and evaluators are told it (`:stopped-by`), so one may score the files a stopped
 Attempt left (a room workflow's `:score-on-limit`).
