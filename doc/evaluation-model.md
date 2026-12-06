@@ -144,8 +144,13 @@ never its driver's, and returns `dvergr.agent.program/candidate-limit` when
 the bound stops the candidate. The Run then fails as an LLM program does at
 that bound (`:stopped-by :model-steps`, certified by `:on-limit`; a fault's
 cell runs again on resume) and its value stays the evaluator's. A
-protocol's own ends (tau2's `:max-steps`) are not the candidate's limits:
-the Run completes with them.
+protocol's own ends (tau2's `:max-steps`, the `:max-turns` of BIRD,
+SpreadsheetBench and AutomationBench) are not the candidate's limits: the
+Run completes with them. The multi-turn benchmark protocols (tau2, BIRD,
+SpreadsheetBench, AutomationBench) stop the candidate before a model call
+past its bound; BFCL's single exchange is within any bound. A protocol
+cannot name another limit: whatever its `CandidateLimit` says, the stop is
+the step bound's.
 
 A fault Attempt stays certified: it records what happened for diagnosis and
 for resume (a resumed experiment re-runs its cell). It is not a verdict
