@@ -24,6 +24,7 @@
             [dvergr.discourse.llm :as llm]
             [dvergr.agent.process :as proc]
             [dvergr.agent.run :as run]
+            [dvergr.discourse.attention :as attention]
             [dvergr.room.store.memory :as memory]
             [dvergr.chat.accounting :as acct]
             [dvergr.chat.compaction :as compaction]
@@ -191,6 +192,47 @@
       (is (= 20000 (get-in budget [:by-model (:id summarizer) :used])) "under its own model")
       (is (= 1 @calls) "no further turn once the summary spent what was left")
       (is (= [:racer] exhausted))))
+  (testing "a summary charged while the turn drains its inclusions: no further paid call"
+    ;; the turn's call is answered with money left; a message that arrived
+    ;; during it is included at that boundary, and the summary's charge lands
+    ;; while it is folded in, after the answer was checked
+    (let [calls (atom 0)
+          queued (promise)
+          go (promise)
+          charged (promise)
+          classify @#'llm/classify-attention!
+          append rc/append-inbound!
+          {:keys [exhausted run]}
+          (racing-run :race-budget-drain
+                      (fn [chat-ctx _]
+                        (let [n (swap! calls inc)]
+                          (when (= 1 n) (deref queued 5000 nil))
+                          (cc/add-message! chat-ctx {:role :assistant :content "working"})
+                          (if (= 1 n) :continue :complete)))
+                      {:before #(deref go 5000 nil)
+                       :after #(deliver charged true)
+                       :policy (fn [_] (attention/decision {:memory :include :control :continue
+                                                            :at :next-safe-boundary :reason :test/include}))
+                       :on-room (fn [room]
+                                  (future
+                                    (let [deadline (+ (System/currentTimeMillis) 5000)]
+                                      (while (and (zero? @calls) (< (System/currentTimeMillis) deadline))
+                                        (Thread/sleep 5)))
+                                    (let [trigger (some #(when (= "go" (:content %)) %) (d/log room))]
+                                      (spindel/with-world (:ctx room)
+                                        (d/post! room (d/reply :reviewer :racer "remember this" trigger))))))
+                       :redefs {#'llm/classify-attention!
+                                (fn [& args] (let [r (apply classify args)] (deliver queued true) r))
+                                #'rc/append-inbound!
+                                (fn [& args]
+                                  (when (some #{"remember this"} args)
+                                    (deliver go true)
+                                    (deref charged 5000 nil))
+                                  (apply append args))}})]
+      (is (realized? charged) "the summary was charged while the inclusion was folded in")
+      (is (= 1 @calls) "no candidate call is admitted once the budget is spent")
+      (is (= [:racer] exhausted))
+      (is (= [:waiting :budget-exhausted] [(:run/status run) (:run/reason run)]))))
   (testing "a summary landing after the turn's last check ends it on its budget when joined"
     (let [turned (promise)
           {:keys [budget exhausted run]}
