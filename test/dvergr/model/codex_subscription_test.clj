@@ -270,6 +270,8 @@
     (is (= "gpt-6-luna" (model-of "codex-subscription-luna-6")))
     (is (= "gpt-6.1-sol" (model-of "codex-subscription-sol-6.1")))
     (is (= "gpt-6-astra" (model-of "codex-subscription-astra-6")))
+    (is (= "gpt-6.2-sol" (model-of "codex-subscription-sol-6.2")))
+    (is (= "gpt-6.2-astra" (model-of "codex-subscription-astra-6.2")))
     (is (= "gpt-5.6-luna" (model-of "codex-subscription-luna")) "the 5.6 id keeps its model")))
 
 (deftest another-model-served-is-a-fault

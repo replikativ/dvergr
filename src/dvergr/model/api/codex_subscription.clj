@@ -46,6 +46,8 @@
    "codex-subscription-terra" "gpt-5.6-terra"
    "codex-subscription-luna" "gpt-5.6-luna"
    "codex-subscription-sol-6.1" "gpt-6.1-sol"
+   "codex-subscription-sol-6.2" "gpt-6.2-sol"
+   "codex-subscription-astra-6.2" "gpt-6.2-astra"
    "codex-subscription-luna-6" "gpt-6-luna"
    "codex-subscription-astra-6" "gpt-6-astra"})
 
@@ -460,7 +462,7 @@
         sid (session-id cache-key)
         effort (or (resolve-effort opts)
                    (:default-effort config)
-                   (if (#{"gpt-5.6-sol" "gpt-6.1-sol"} model) "low" "medium"))
+                   (if (#{"gpt-5.6-sol" "gpt-6.1-sol" "gpt-6.2-sol"} model) "low" "medium"))
         input (formatted-input messages)
         body-base {:model model
                    :input (if responses-lite?
