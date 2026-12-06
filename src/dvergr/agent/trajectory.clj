@@ -39,6 +39,7 @@
             [dvergr.agent.spend :as agent-spend]
             [dvergr.agent.trajectory.json :as json]
             [dvergr.agent.workflow :as workflow]
+            [dvergr.artifact :as artifact]
             [dvergr.chat.outcome :as turn-outcome]
             [dvergr.model.provider-errors :as provider-errors]
             [dvergr.chat.context :as chat-context]
@@ -88,9 +89,10 @@
 
 (defn- chars-of
   "The size of message content `c` in Unicode code points: of the string, or
-   of its EDN when it is not one (content blocks); 0 for none."
+   of its EDN when it is not one (content blocks; `artifact/canonical-edn`,
+   whatever the caller's printer bindings); 0 for none."
   [c]
-  (let [^String s (cond (nil? c) "" (string? c) c :else (pr-str c))]
+  (let [^String s (cond (nil? c) "" (string? c) c :else (artifact/canonical-edn c))]
     (.codePointCount s 0 (.length s))))
 
 ;; ---------------------------------------------------------------------------
@@ -267,11 +269,11 @@
 
 (defn- verification
   "What the verifier measured beside its checks (its `:metrics`), in the
-   value domain, when at most `max-verification-chars` as EDN; else a
-   `$omitted` marker with its size."
+   value domain, when at most `max-verification-chars` as EDN
+   (`artifact/canonical-edn`); else a `$omitted` marker with its size."
   [v]
   (when (some? v)
-    (let [n (count (pr-str v))]
+    (let [n (count (artifact/canonical-edn v))]
       (if (<= n max-verification-chars)
         (json/encode v)
         {"$omitted" "too-large" "type" "verification" "chars" n}))))
