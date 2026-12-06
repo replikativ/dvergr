@@ -15,6 +15,7 @@
             [dvergr.benchmarks.automationbench.sidecar :as sc]
             [dvergr.benchmarks.bird.provider :as bird]
             [dvergr.benchmarks.spreadsheetbench.provider :as sheets]
+            [dvergr.benchmarks.spreadsheetbench.experiment :as sheets-experiment]
             [dvergr.chat.agent :as chat-agent]
             [dvergr.discourse :as d]
             [dvergr.model.chat :as model-chat]
@@ -168,6 +169,38 @@
               caps (sheets/capabilities [task] {:agent-generate (read-then-submit seen)})]
           (check-own-end (twice! team (sheets/environment-def task caps {:timeout-ms 60000 :max-turns 1})
                                  caps))))
+      (finally (io/delete-file f true)))))
+
+;; A search over episodes is one candidate Run: its particles share one
+;; allowance, each call taken from it before it is made
+
+(deftest a-spreadsheetbench-search-shares-one-step-allowance
+  (let [f (workbook-file)
+        task {:id (str "toy-" (random-uuid)) :type "Cell-Level Manipulation" :instruction "Put 2 in B1."
+              :answer-position "B1" :init (str f) :golden (str f)}
+        calls (atom 0)
+        ;; every particle reads seven times and submits on its eighth call:
+        ;; four of them would make 32 calls
+        generate (fn [_task]
+                   (fn [{:keys [messages]}]
+                     (swap! calls inc)
+                     (let [t (count (filter #(= :assistant (:role %)) messages))]
+                       (if (< t 7)
+                         {:content "" :tool-calls [{:id (str "r" t) :name "read" :arguments {:range "'Sheet1'!A1:A1"}}]}
+                         {:content "" :tool-calls [{:id "s" :name "submit" :arguments {}}]}))))
+        caps (sheets/capabilities [task] {:agent-generate generate
+                                          :run-episode (#'sheets-experiment/search-episode
+                                                        {:particles 4 :twist :none :reward :none} nil)})
+        ;; the roster's bound: 30 steps
+        team (sheets/candidate-roster [{:id :one :model "claude-code-sonnet"}])]
+    (try
+      (let [[first-run _] (twice! team (sheets/environment-def task caps {:timeout-ms 120000}) caps)
+            a (only-attempt first-run)]
+        (is (<= @calls 30) "the search's calls, every particle's, within the candidate's 30")
+        (is (= :model-steps (get-in a [:attempt/receipt :attempt/metrics :stopped-by])))
+        (is (= :max-model-steps (get-in a [:attempt/evidence :result :termination])))
+        (is (= 30 (get-in a [:attempt/evidence :episode :search :model-steps])))
+        (is (experiment/verdict? a) "a verdict, by default"))
       (finally (io/delete-file f true)))))
 
 ;; ---------------------------------------------------------------------------
