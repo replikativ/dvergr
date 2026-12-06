@@ -22,12 +22,11 @@
          (or (get-in @run-traces [key :conn])
              (let [cfg (cond-> {:store {:backend :memory :id (random-uuid)}}
                          ;; Preserve the Run ledger's policy for full coding
-                         ;; transcripts; a call record's argument
-                         ;; (`:tool-call/argument`) is bounded by its recorder
-                         ;; (`dvergr.chat.agent`), not by the cap.
+                         ;; transcripts. A call record's argument declares
+                         ;; its own cap (`chat-schema/argument-limits`,
+                         ;; `:db/maxLength`), here and in a room's store alike.
                          (= key ::runs) (assoc :schema-flexibility :write :keep-history? false
-                                               :value-caps :default :max-string-length 0
-                                               :max-bytes-length 0))]
+                                               :value-caps :default :max-string-length 0))]
                (db/create-database cfg)
                (try
                  (let [conn (db/connect cfg)]

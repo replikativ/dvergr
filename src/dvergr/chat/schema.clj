@@ -12,6 +12,7 @@
             [dvergr.kb.schema :as kb]
             [dvergr.io.acquisition :as acquisition]
             [dvergr.artifact :as artifact]
+            [dvergr.cbor :as cbor]
             [dvergr.chat.tool-schema :as tool-schema]
             [dvergr.chat.tool-schema.datahike :as tool-schema-store]
             [dvergr.substrate.load :as load]))
@@ -347,6 +348,16 @@
 ;; Tool Call Schema
 ;; ============================================================================
 
+(def argument-limits
+  "The bounds of a tool call's recorded argument, for writing it
+   (`dvergr.chat.agent`) and reading it (`dvergr.agent.trajectory`) alike:
+   its encoding (`:tool-call/argument`) at most `:max-bytes` bytes and its
+   text (`:tool-call/input`) at most as many characters (each attribute
+   declares it, `:db/maxLength`, whatever a store's default cap), nested at
+   most `:max-depth` deep, at most `:max-items` values. An argument beyond
+   them is recorded without either."
+  {:max-bytes (* 1024 1024) :max-depth 64 :max-items 1000000})
+
 (def tool-call-schema
   "Schema for tool calls within messages.
    Note: Uses :tool-use/ prefix for component entities in messages."
@@ -404,17 +415,19 @@
    {:db/ident :tool-call/input
     :db/valueType :db.type/string
     :db/cardinality :db.cardinality/one
-    :db/doc "Tool input as EDN string, for reading; a record's exact input is :tool-call/argument"}
+    :db/maxLength (:max-bytes argument-limits)
+    :db/doc "Tool input as EDN text, for reading, absent when it does not print within `argument-limits`; a record's exact input is :tool-call/argument"}
 
    {:db/ident :tool-call/argument
     :db/valueType :db.type/bytes
     :db/cardinality :db.cardinality/one
-    :db/doc "The argument the call was dispatched with, in its boring (CBOR) encoding; absent when it has none"}
+    :db/maxLength (:max-bytes argument-limits)
+    :db/doc "The argument the call was dispatched with, in its boring (CBOR, archival profile) encoding; absent when it has none within `argument-limits`"}
 
    {:db/ident :tool-call/exact?
     :db/valueType :db.type/boolean
     :db/cardinality :db.cardinality/one
-    :db/doc "Whether :tool-call/argument decodes to a value = to the argument the call was dispatched with, checked when it was written"}
+    :db/doc "Whether :tool-call/argument decodes to exactly the argument the call was dispatched with (`dvergr.cbor/exactly=`: of the same kinds, metadata and float bits, not only `=`), checked when it was written"}
 
    {:db/ident :tool-call/result
     :db/valueType :db.type/string
@@ -1930,7 +1943,13 @@
                      :data {:tool-name tool-name :available (keys registry)}}
                     (str "tool-use for unregistered tool '" tool-name
                          "' stored with raw-EDN input (likely a model hallucination)")))
-        (assoc tool-use :tool-use/input (tool-schema/raw-input->entity tool-name (artifact/canonical-edn input))))
+        ;; its text within the argument's bounds, else none: printing an
+        ;; input of any size or depth must not fail the turn
+        (assoc tool-use :tool-use/input
+               (tool-schema/raw-input->entity
+                tool-name
+                (when (cbor/within? input argument-limits)
+                  (artifact/canonical-edn-within input (:max-bytes argument-limits))))))
 
       ;; No input at all — a legitimately arg-less call.
       :else

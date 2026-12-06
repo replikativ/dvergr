@@ -456,13 +456,21 @@
      tool-name - Name of the tool
      content   - The input map's EDN, printed by the caller with fixed
                  printer settings (`dvergr.artifact/canonical-edn`: never
-                 truncated by a caller's `*print-length*`)
+                 truncated by a caller's `*print-length*`), or nil when it
+                 has none within its bounds (the entity then keeps only
+                 the tool's name, and replays as `{}`)
 
    Returns:
      Map suitable for Datahike transact."
   [tool-name content]
-  {:tool-input.raw/tool-name tool-name
-   :tool-input.raw/content content})
+  (cond-> {:tool-input.raw/tool-name tool-name}
+    content (assoc :tool-input.raw/content content)))
+
+(defn raw-input?
+  "Whether stored tool input entity `input` is a raw one
+   (`raw-input->entity`), with its EDN text or without."
+  [input]
+  (or (contains? input :tool-input.raw/content) (contains? input :tool-input.raw/tool-name)))
 
 (defn read-raw-input
   "The argument map raw-EDN `content` (`raw-input->entity`) holds, or nil
@@ -489,8 +497,8 @@
    reconstruction all provider MessageFormatters share."
   [input]
   (or (when (map? input)
-        (if-let [raw (get input :tool-input.raw/content)]
-          (read-raw-input raw)
+        (if (raw-input? input)
+          (some-> (get input :tool-input.raw/content) read-raw-input)
           (-> input (dissoc :db/id) strip-ns-keys)))
       {}))
 

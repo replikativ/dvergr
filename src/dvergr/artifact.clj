@@ -34,6 +34,48 @@
             *print-namespace-maps* false]
     (pr-str value)))
 
+(defn- bounded-writer
+  "A Writer into `sb` that refuses (`::too-long`) to hold more than
+   `max-chars` characters."
+  ^java.io.Writer [^StringBuilder sb max-chars]
+  (let [max-chars (long max-chars)
+        room! (fn [^long n]
+                (when (> (+ (.length sb) n) max-chars)
+                  (throw (ex-info "Printed value exceeds its limit" {:type ::too-long}))))]
+    (proxy [java.io.Writer] []
+      (write
+        ([x] (cond (string? x) (do (room! (.length ^String x)) (.append sb ^String x))
+                   (integer? x) (do (room! 1) (.append sb (char (int x))))
+                   :else (do (room! (alength ^chars x)) (.append sb ^chars x))))
+        ([x off len]
+         (room! len)
+         (if (string? x)
+           (.append sb ^String x (int off) (int (+ (int off) (int len))))
+           (.append sb ^chars x (int off) (int len)))))
+      (flush [])
+      (close []))))
+
+(defn canonical-edn-within
+  "`canonical-edn` of `value` when it is at most `max-chars` characters,
+   else nil: printing stops at the limit. Nil also when printing fails: a
+   value whose printing throws, or recurses deeper than the stack allows
+   (walk an untrusted value's depth first, `dvergr.cbor/within?`, rather
+   than rely on this)."
+  [value max-chars]
+  (let [sb (StringBuilder.)]
+    (try
+      (binding [*print-length* nil
+                *print-level* nil
+                *print-meta* false
+                *print-dup* false
+                *print-readably* true
+                *print-namespace-maps* false
+                *out* (bounded-writer sb max-chars)]
+        (pr value))
+      (str sb)
+      (catch Exception _ nil)
+      (catch StackOverflowError _ nil))))
+
 (defn- encode [value]
   (.getBytes (canonical-edn value) StandardCharsets/UTF_8))
 

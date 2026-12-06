@@ -17,7 +17,9 @@
    routes follow `dvergr.ops/operations`, so an op a host registers is served
    too."
   (:require [boring.core :as boring]
+            [dvergr.cbor :as cbor]
             [dvergr.ops :as ops]
+            [malli.swagger :as malli-swagger]
             [muuntaja.core :as muu]
             [muuntaja.format.core :as muu-format]
             [reitit.ring :as ring]
@@ -42,7 +44,8 @@
 ;; CBOR (boring) for a response a client asks for with `Accept:
 ;; application/cbor`: the op's value as it is, keywords, UUIDs, instants,
 ;; sets and an exported trajectory's tool arguments included
-;; (doc/evaluation-model.md, "Trajectory export"). EDN and Transit are
+;; (doc/evaluation-model.md, "Trajectory export"). A value boring refuses
+;; to encode is a 406 that names no data (`handler`). EDN and Transit are
 ;; muuntaja's own defaults.
 (def ^:private cbor-format
   (muu-format/map->Format
@@ -75,16 +78,20 @@
           {:status (ops/error-status e) :body {:error (.getMessage e) :op (ops/op->name op)}}))
       {:status 503 :body {:error "No dvergr daemon running."}})))
 
-(defn- op-route [op {:keys [doc kind]}]
+(defn- op-route [op {:keys [doc kind result]}]
   (let [read?  (= :read kind)
         schema (ops/malli-schema op)]
     [(str "/" (ops/op->name op))
      {(if read? :get :post)
-      {:summary     doc
-       :operationId (ops/op->name op)
-       :tags        [(namespace op)]
-       :parameters  (if read? {:query schema} {:body schema})
-       :handler     (op-handler op)}}]))
+      (cond-> {:summary     doc
+               :operationId (ops/op->name op)
+               :tags        [(namespace op)]
+               :parameters  (if read? {:query schema} {:body schema})
+               :handler     (op-handler op)}
+        ;; what the op returns, described (swagger.json), not coerced: a
+        ;; response is the op's value as it is
+        result (assoc :swagger {:responses {200 {:description "the op's result"
+                                                 :schema (malli-swagger/transform result)}}}))}]))
 
 (defn- make-router [operations]
   (ring/router
@@ -126,4 +133,13 @@
    is present). Returns nil on a non-matching URI so the http-kit server falls
    through to its HTML routes."
   [req]
-  ((ring-handler-for (ops/operations)) req))
+  (try
+    ((ring-handler-for (ops/operations)) req)
+    (catch clojure.lang.ExceptionInfo e
+      ;; a result boring refuses to encode (`cbor-format`): not
+      ;; representable as asked; JSON still is
+      (if (cbor/unencodable? e)
+        {:status 406
+         :headers {"Content-Type" "application/json"}
+         :body "{\"error\":\"The result has no application/cbor encoding\"}"}
+        (throw e)))))

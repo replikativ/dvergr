@@ -24,7 +24,12 @@
       (is (= 200 (:status resp)))
       (doseq [op (keys ops/specification)]
         (is (contains? paths (str "api/v1/" (ops/op->name op)))
-            (str op " has an OpenAPI path"))))))
+            (str op " has an OpenAPI path")))
+      (testing "an op that declares its result describes it"
+        (doseq [[op method] [[:attempt/export :post] [:attempt/detail :get]]]
+          (is (map? (get-in doc [:paths (keyword (str "/api/v1/" (ops/op->name op))) method
+                                 :responses :200 :schema]))
+              (str op " has a response schema")))))))
 
 (deftest non-api-uri-falls-through
   (testing "the handler returns nil off /api/v1, so the html server takes over"

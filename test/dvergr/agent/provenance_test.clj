@@ -20,11 +20,14 @@
             [dvergr.agent.roster :as roster]
             [dvergr.agent.run :as run]
             [dvergr.agent.trajectory :as trajectory]
+            [dvergr.cbor :as cbor]
             [dvergr.chat.agent :as chat-agent]
             [dvergr.chat.compaction :as compaction]
             [dvergr.chat.context :as chat-context]
             [dvergr.chat.schema :as chat-schema]
             [dvergr.discourse :as d]
+            [dvergr.model.api.codex-subscription :as codex]
+            [dvergr.model.registry :as model-registry]
             [dvergr.room.registry :as rreg]
             [dvergr.room.run-traces :as run-traces]
             [dvergr.room.store :as store]
@@ -177,7 +180,15 @@
             (let [a (certify {:tau2/repetition 0})
                   r (:attempt/receipt a)]
               (is (= environment/provenance (:attempt/provenance r)))
-              (is (empty? (select-keys (:attempt/metrics r) (keys environment/public-metric-types)))))))))))
+              (is (empty? (select-keys (:attempt/metrics r) (keys environment/public-metric-types)))))
+            (testing "its times are Longs, whatever integral box they came in"
+              (let [a (conversation/certify! room case-def agent
+                                             {:run-id (random-uuid) :status :completed :started-at (int 1)
+                                              :elapsed-ms 1N :checks {:exact? true} :reward 1.0 :metrics {}
+                                              :evidence {:trace {:runs []}}})
+                    r (:attempt/receipt a)]
+                (is (= [Long Long] (mapv class [(:attempt/started-at r) (:attempt/elapsed-ms r)])))
+                (is (m/validate trajectory/narrow-schema (export a nil)))))))))))
 
 (deftest an-evaluation-s-host-names-no-public-metric
   (with-room :provenance-host-metrics
@@ -202,7 +213,8 @@
                          :dataset (experiment/make-dataset {:id :provenance-test/ds :environments [case-def]})
                          :candidates [(roster/agent t :alpha)] :repetitions 2})
             job {:candidate-id :alpha :environment-content-id (:environment/content-id case-def) :repetition 1}
-            refused #(refusal (fn [] (evaluation/evaluate-cell room %1 definition %2 exact-evaluator {})))
+            cells (#'experiment/cell-index definition)
+            refused #(refusal (fn [] (evaluation/evaluate-cell room %1 cells %2 exact-evaluator {})))
             changed (roster/make-agent (roster/make-roster {:id :provenance-test/team})
                                        {:id :alpha :program {:kind :echo} :tools #{:write-file}})]
         (doseq [j [(assoc job :candidate-id :beta)
@@ -211,7 +223,10 @@
           (is (= ::evaluation/unadmitted-cell (refused t j)) (pr-str j)))
         (is (= ::evaluation/unadmitted-cell (refused changed job))
             "the candidate's id names another AgentDef in this roster")
-        (let [{:keys [attempt-receipt]} (spindel/value (evaluation/evaluate-cell room t definition job
+        (is (= ::experiment/experiment-content-id-mismatch
+               (refusal #(#'experiment/cell-index (assoc definition :experiment/content-id (random-uuid)))))
+            "a run's cells are those of an ExperimentDef it validated")
+        (let [{:keys [attempt-receipt]} (spindel/value (evaluation/evaluate-cell room t cells job
                                                                                  exact-evaluator {}))
               metrics (:attempt/metrics attempt-receipt)]
           (is (= environment/provenance (:attempt/provenance attempt-receipt)))
@@ -280,13 +295,35 @@
   (let [spend {:microdollars 7 :tokens {:input 3 :output 2} :priced? true
                :by-model {"private label" {:microdollars 2 :tokens {:input 1} :priced? true}
                           "claude-haiku-4-5" {:microdollars 5 :tokens {:input 2 :output 2} :priced? true}}}
-        public (#'evaluation/public-spend spend)
+        public (#'evaluation/public-spend :spend spend)
         r (environment/certify-receipt case-def receipt-opts {:judge-spend public :spend public})
         t (export (assoc (attempt-of r) :attempt/receipt r) nil)]
     (is (= #{"claude-haiku-4-5" "other"} (set (keys (:by-model public)))))
     (is (= 2 (get-in public [:by-model "other" :microdollars])))
     (is (= #{"claude-haiku-4-5" "other"} (set (keys (get-in t [:judge-spend :by-model])))))
-    (is (not (str/includes? (pr-str t) "private label")))))
+    (is (not (str/includes? (pr-str t) "private label"))))
+  (testing "a spend is checked before its parts are folded"
+    (is (= ::environment/invalid-public-metric
+           (refusal #(#'evaluation/public-spend
+                      :spend {:microdollars 2 :tokens {} :priced? true
+                              :by-model {"label a" {:microdollars -1} "label b" {:microdollars 3}}})))
+        "two parts that sum to a valid cost are still malformed"))
+  (testing "a count a part did not report leaves the folded count unreported"
+    (let [s {:microdollars 2 :tokens {:input nil} :priced? true
+             :by-model {"label a" {:microdollars 1 :tokens {:input nil}}
+                        "label b" {:microdollars 1 :tokens {:input nil :output 2}}}}]
+      (is (= {:microdollars 2 :tokens {:input nil :output 2}}
+             (select-keys (get-in (#'evaluation/public-spend :spend s) [:by-model "other"])
+                          [:microdollars :tokens])))))
+  (testing "a registered model named other and the folded labels combine"
+    (model-registry/register-model! {:id "other" :provider :test})
+    (try
+      (let [s {:microdollars 7 :tokens {} :priced? true
+               :by-model {"other" {:microdollars 5 :tokens {:input 1}} "label a" {:microdollars 2 :tokens {:input 2}}}}]
+        (is (= {:microdollars 7 :tokens {:input 3}}
+               (select-keys (get-in (#'evaluation/public-spend :spend s) [:by-model "other"])
+                            [:microdollars :tokens]))))
+      (finally (model-registry/unregister-model! "other")))))
 
 ;; ---------------------------------------------------------------------------
 ;; R2: the stamp and the projection
@@ -312,7 +349,8 @@
                   (trajectory/trajectory {} stamped {:view :full :observed-at 1}))]
           (is (= (:experiment-key public-values) (:experiment t)))
           (is (= 1 (:repetition t)))
-          (is (= {:type :model :cause nil} (update (:failure t) :cause (constantly nil))))
+          (is (= {:type :model :cause nil} (:failure t))
+              "the failure's type, and its cause as retained: the measured failure has none")
           (is (true? (:verdict? t)))
           (is (= 3 (get-in t [:effects :count])))
           (is (= {:context-id (:context-id public-values) :inputs-id (:inputs-id public-values) :drift false}
@@ -358,19 +396,28 @@
   (doseq [[label argument exact?]
           [["a keyword a provider's key made" {(keyword "a 1 :b") 2} true]
            ["a keyword and a string key alike" {:payload {"x" 1 :x 2}} true]
+           ;; as the Codex provider parses a call's arguments (JSONista's
+           ;; keyword-key mapper): a small integer is an Integer, which
+           ;; boring reads back as the same Long
+           ["a provider's JSON integer" (#'codex/parse-arguments "{\"payload\":{\"n\":2}}") true]
            ["metadata" {:m ^{:m 1} {:a 1}} true]
            ["signed zero" {:z -0.0} true]
            ["a vector" {:v [1 2]} true]
            ["a list" {:l '(1 2)} true]
-           ["NaN" {:n ##NaN} false]
-           ["a deftype" {:o (->Opaque 1)} false]]]
+           ["NaN, the same bits" {:n ##NaN} true]
+           ["a deftype" {:o (->Opaque 1)} false]
+           ;; `=` to their decodings, not exactly them
+           ["empty metadata inside metadata" {:m (with-meta {:a 1} {:k (with-meta [1] {})})} false]
+           ["a sorted map of its own order" {:s (sorted-map-by > 1 :a 2 :b)} false]]]
     (with-chat (keyword (str "provenance-exact-" (hash label)))
       (fn [room conn chat]
         (is (uuid? (call! conn chat argument)) (str label ": the call is recorded"))
         (let [[[u]] (tool-uses room)]
           (is (= exact? (:exact? u)) label)
           (when exact?
-            (is (= argument (:argument u)) label)
+            (is (cbor/exactly= argument (:argument u)) label)
+            (when (contains? argument :l)
+              (is (seq? (get-in u [:argument :l])) "a list stays a list"))
             (is (= (meta (get-in argument [:m])) (meta (get-in u [:argument :m]))) label)
             (when (contains? argument :z)
               (is (= (Double/doubleToRawLongBits -0.0) (Double/doubleToRawLongBits (get-in u [:argument :z]))))))))))
@@ -498,3 +545,202 @@
     (let [src (slurp "src/dvergr/agent/trajectory.clj")]
       (doseq [x ["read-string" "edn/read" "json" "jsonista" "cheshire"]]
         (is (not (str/includes? src x)) x)))))
+
+;; ---------------------------------------------------------------------------
+;; Round 6: collections, cells, exactness, bounds, lossless files
+
+(deftest a-caller-s-collections-do-not-cross-the-boundary
+  (with-room :provenance-collections
+    (fn [room]
+      (let [;; one declared check, in a set ordered by local name only
+            by-name (sorted-set-by #(compare (name %1) (name %2)) :overall/pass)
+            evaluator (evaluation/make-evaluator
+                       {:id :provenance-test/exact :version 1 :basis "provenance-test:v1"
+                        :public-checks by-name
+                        :observe (fn [{:keys [default]}] default)
+                        :verify (fn [_ _] {:checks {:overall/pass true :private.derived/pass true} :reward 1.0})})
+            ;; host metrics in a map that takes the judge's bill for the spend
+            spend-alike (fn [k] (if (= k :judge-spend) :spend k))
+            host (sorted-map-by #(compare (spend-alike %1) (spend-alike %2)))
+            {:keys [attempt]} (spindel/value (evaluation/evaluate room (team) :alpha case-def evaluator
+                                                                  {:metrics host}))
+            narrow (trajectory/trajectory room attempt {})]
+        (is (m/validate trajectory/narrow-schema narrow))
+        (is (= [{:name :overall/pass :pass true}] (:checks narrow)) "only the declared check")
+        (is (not (str/includes? (pr-str narrow) "private.derived")))
+        (is (some? (:spend narrow)))
+        (is (nil? (:judge-spend narrow)) "no judge ran: no judge's bill")))))
+
+(deftest a-run-executes-its-own-experiment-def
+  (with-room :provenance-equal-defs
+    (fn [room]
+      (let [seen (atom [])
+            protocol (evaluation/make-protocol
+                      {:id :provenance-test/seen :version 1
+                       :run (fn [{:keys [task]}] (swap! seen conj (vec (keys task))) task)})
+            definition (fn [task]
+                         (experiment/make-experiment
+                          {:id :provenance-test/equal
+                           :dataset (experiment/make-dataset
+                                     {:id :provenance-test/eq
+                                      :environments [(environment/make-environment
+                                                      {:id :provenance-test/eq-case :task task
+                                                       :verifier {:id :provenance-test/exact :version 1
+                                                                  :basis "provenance-test:v1"}
+                                                       :limits {:timeout-ms 20000 :cancel-timeout-ms 5000}
+                                                       :world {:isolation :ctx :settlement :discard
+                                                               :protocol (evaluation/protocol-ref protocol)}})]})
+                           :candidates [(roster/agent (team) :alpha)]}))
+            ;; equal by `=` and by content id; their tasks' keys in two orders
+            ab (definition (array-map :a 1 :b 2))
+            ba (definition (array-map :b 2 :a 1))
+            run! #(spindel/value (experiment/run room (team) % evaluators
+                                                 {:protocols {(evaluation/protocol-ref protocol) protocol}}))]
+        (is (= ab ba))
+        (run! ab)
+        (run! ba)
+        (is (= [[:a :b] [:b :a]] @seen) "each run gave its cell its own task")))))
+
+(deftest exactly-is-stricter-than-equal
+  (let [v {:m (with-meta {:a 1} {:k (with-meta [1] {})})}
+        back (boring/decode (boring/encode v))]
+    (is (= v back) "boring keeps the value `=`")
+    (is (not (cbor/exactly= v back)) "and drops the inner empty metadata"))
+  (is (cbor/exactly= {:n (int 2)} {:n 2}) "an Integer is the Long boring reads")
+  (is (not (cbor/exactly= {:n 2} {:n 2N})) "a BigInt is not")
+  (is (not (cbor/exactly= {:n 2} {:n 2.0})))
+  (is (not (cbor/exactly= 1.0M 1.00M)) "a BigDecimal keeps its scale"))
+
+(deftest the-file-keeps-an-argument-exactly
+  (with-chat :provenance-file-exact
+    (fn [room conn chat]
+      (let [argument {:l '(1 2) :m ^{:k 1} {:a 1} :n (int 2)}
+            f (java.io.File/createTempFile "provenance" ".cbor")]
+        (try
+          (call! conn chat argument)
+          (let [t (with-redefs [grounds/effect-log (fn [_ _] nil) run/run (fn [_ _] nil)]
+                    (trajectory/trajectory room {:attempt/id run-id :attempt/run-id run-id :attempt/receipt {}}
+                                           {:view :full}))
+                _ (trajectory/write-export! f (trajectory/header [] {:view :full :observed-at 1}) [t])
+                [_ line] (trajectory/read-export f)
+                [[u]] (mapv :tool-uses (:messages line))]
+            (is (true? (:exact? u)))
+            (is (cbor/exactly= argument (:argument u)))
+            (is (seq? (get-in u [:argument :l])) "a list after the file, too")
+            (is (= {:k 1} (meta (get-in u [:argument :m])))))
+          (finally (.delete f)))))))
+
+(deftest recording-an-argument-is-bounded
+  (testing "a large string: neither its encoding nor its text, and the call is recorded"
+    (with-chat :provenance-large
+      (fn [_ conn chat]
+        (let [id (call! conn chat {:s (apply str (repeat (inc (* 1024 1024)) "x"))})]
+          (is (uuid? id))
+          (is (= {:tool-call/exact? false :tool-call/status :running}
+                 (dh/pull @conn [:tool-call/exact? :tool-call/status :tool-call/argument :tool-call/input]
+                          [:tool-call/id id])))))))
+  (testing "an argument 10^5 levels deep: its message and its record are written, nothing overflows"
+    (with-chat :provenance-deep
+      (fn [room conn chat]
+        (let [deep {:x (reduce (fn [a _] [a]) 1 (range 100000))}
+              m (chat-context/add-message! chat {:role :assistant :content ""
+                                                 :tool-uses [{:tool-use/id "c1" :tool-use/name "no_such_tool"
+                                                              :tool-use/input deep}]})
+              id (#'chat-agent/record-tool-call-start! conn {:name "no_such_tool" :input deep :tool-use-id "c1"
+                                                             :run-id run-id :started-at 0
+                                                             :message-id (:message/id m) :position 0})]
+          (is (uuid? id) "the call is recorded")
+          (is (= {:tool-call/exact? false}
+                 (dh/pull @conn [:tool-call/exact? :tool-call/argument :tool-call/input] [:tool-call/id id])))
+          (let [[[u]] (tool-uses room)]
+            (is (= {:basis :call :argument nil :exact? false} (select-keys u [:basis :argument :exact? :text])))))))
+    (testing "a record the store refuses leaves the call to run"
+      (with-chat :provenance-refused
+        (fn [_ conn _]
+          (with-redefs [dh/transact (fn [& _] (throw (ex-info "store down" {})))]
+            (is (nil? (#'chat-agent/record-tool-call-start! conn {:name "t" :input {:x 1} :tool-use-id "c1"
+                                                                  :run-id run-id :started-at 0}))))))))
+  (testing "an argument of more values than the limit is not proven, and its record keeps none"
+    (with-chat :provenance-many
+      (fn [room conn chat]
+        (let [id (call! conn chat {:v (vec (repeat 1000001 nil))})]
+          (is (= {:tool-call/exact? false}
+                 (dh/pull @conn [:tool-call/exact? :tool-call/argument] [:tool-call/id id])))
+          (is (= [:call nil false] ((juxt :basis :argument :exact?) (ffirst (tool-uses room))))))))))
+
+(deftest stored-arguments-decode-as-one-bounded-item
+  (doseq [[label bytes expected]
+          [["an item and trailing bytes" (byte-array (concat (boring/encode {:x 1}) (boring/encode 2)))
+            [:call nil false]]
+           ["the keyword a reader once used as its own marker"
+            (boring/encode :dvergr.agent.trajectory/none {:profile :archival})
+            [:call :dvergr.agent.trajectory/none true]]]]
+    (with-chat (keyword (str "provenance-stored-" (hash label)))
+      (fn [room conn chat]
+        (let [m (chat-context/add-message! chat {:role :assistant :content ""
+                                                 :tool-uses [{:tool-use/id "c1" :tool-use/name "no_such_tool"
+                                                              :tool-use/input {:x 1}}]})]
+          (dh/transact conn [{:tool-call/id (random-uuid) :tool-call/name "no_such_tool"
+                              :tool-call/argument bytes :tool-call/exact? true :tool-call/tool-use-id "c1"
+                              :tool-call/run-id run-id :tool-call/status :completed
+                              :tool-call/started-at (java.util.Date.)
+                              :tool-call/message-id (:message/id m) :tool-call/position 0}])
+          (is (= expected ((juxt :basis :argument :exact?) (ffirst (tool-uses room)))) label))))))
+
+(deftest a-borrowed-store-records-every-call
+  (let [cfg {:store {:backend :memory :id (random-uuid)} :keep-history? false :schema-flexibility :write
+             :value-caps :default}
+        _ (dh/create-database cfg)
+        conn (dh/connect cfg)
+        _ (chat-schema/ensure-full-schema! conn)
+        room (d/make-room {:id :provenance-borrowed :ctx (rctx/world) :store (dhs/make conn)})
+        argument {:s (apply str (repeat 10000 "x"))}]
+    (try
+      (is (identical? conn (run-traces/ensure-connection! room)) "the room's own store, its default caps")
+      (let [chat (chat-context/create-chat-context {:chat-id (program/run-chat-id run-id) :db-conn conn
+                                                    :execution-context (:ctx room) :with-sci? false})
+            pull #(dh/pull @conn [:tool-call/exact? :tool-call/argument :tool-call/input :tool-call/status]
+                           [:tool-call/id %])]
+        (testing "an argument above the store's 4096-byte default"
+          (let [r (pull (call! conn chat argument))]
+            (is (true? (:tool-call/exact? r)))
+            (is (some? (:tool-call/argument r)))
+            (is (= (pr-str argument) (:tool-call/input r)))))
+        (testing "a store that caps the argument tighter still records the call, not exact"
+          (dh/transact conn [{:db/ident :tool-call/argument :db/valueType :db.type/bytes
+                              :db/cardinality :db.cardinality/one :db/maxLength 100}])
+          (let [r (pull (call! conn chat argument))]
+            (is (= {:tool-call/exact? false :tool-call/status :running} r)))))
+      (finally (d/close-room! room) (dh/release conn)))))
+
+(deftest export-failures-are-classified-from-setup-to-cleanup
+  (let [dir (doto (java.io.File/createTempFile "provenance-dir" "") (.delete) (.mkdirs))
+        a-file (doto (io/file dir "a-file") (spit "x"))]
+    (try
+      (let [e (try (trajectory/write-export! (io/file a-file "t.cbor") (trajectory/header [] {:observed-at 1}) [])
+                   nil
+                   (catch clojure.lang.ExceptionInfo e e))]
+        (is (= {:type ::trajectory/export-failed :reason "io"} (ex-data e)) "its directory is a file")
+        (is (not (str/includes? (ex-message e) (str dir)))))
+      (finally (.delete a-file) (.delete dir)))))
+
+(deftest the-reader-is-bounded-and-streams
+  (let [f (java.io.File/createTempFile "provenance" ".cbor")
+        deep (reduce (fn [a _] [a]) 1 (range 300))]
+    (try
+      (trajectory/write-export! f (trajectory/header [] {:observed-at 1}) [{:deep deep} {:n 2}])
+      (is (= [:header {:deep deep} {:n 2}]
+             (update (trajectory/read-export f) 0 :type))
+          "what the writer writes, the reader reads with its defaults")
+      (is (= ::trajectory/too-large
+             (:type (ex-data (try (trajectory/read-export f {:max-bytes 64}) nil
+                                  (catch clojure.lang.ExceptionInfo e e)))))
+          "the whole file is bounded")
+      (is (= 3 (trajectory/reduce-export (fn [n _] (inc n)) 0 f {:max-items 1000}))
+          "an option merges with the defaults")
+      (finally (.delete f))))
+  (testing "trajectories are made one at a time"
+    (let [made (atom 0)]
+      (with-redefs [trajectory/trajectory (fn [& _] (swap! made inc) {})]
+        (first (trajectory/trajectories {} (vec (range 40)) {})))
+      (is (= 1 @made)))))

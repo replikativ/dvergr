@@ -407,6 +407,33 @@
      :resumed-by     (some-> (:run/resumed-by r) str)
      :resumes        (some-> (:run/resumes r) str)}))
 
+(def ^:private AttemptDetail
+  "The malli schema of `attempt_detail`'s full view: `attempt-data` with
+   its evidence, and the view."
+  [:map {:closed true}
+   [:view [:= "full"]]
+   [:id [:maybe :string]]
+   [:content-id [:maybe :string]]
+   [:run-id [:maybe :string]]
+   [:agent [:maybe :string]]
+   [:agent-hash [:maybe :string]]
+   [:environment [:map {:closed true} [:id [:maybe :string]] [:content-id [:maybe :string]] [:task :any]]]
+   [:provider [:maybe :string]]
+   [:model [:maybe :string]]
+   [:status [:maybe :string]]
+   [:verdict? :boolean]
+   [:started-at [:maybe :int]]
+   [:elapsed-ms [:maybe :int]]
+   [:reward [:maybe number?]]
+   [:checks [:maybe [:map-of :keyword :boolean]]]
+   [:verifier-trust [:maybe :string]]
+   [:spend [:maybe [:map-of :keyword :any]]]
+   [:judge-spend [:maybe [:map-of :keyword :any]]]
+   [:metrics [:maybe [:map-of :keyword :any]]]
+   [:certified-at [:maybe :int]]
+   [:evidence :any]
+   [:result :any]])
+
 (defn- attempt-data
   "One certified Attempt as a leaderboard row: who, on what, reward, checks,
    the bill. With `:full?`, also the evidence (transcripts, calls, traces)."
@@ -1331,7 +1358,8 @@
               "admin) adds those: the task, every message with its tool calls and results, the "
               "verifier's measurements, the failure's cause, the effect receipts. Inline (at most "
               "`limit`, default 20), or with `file` written as a CBOR sequence (RFC 8742: a header, "
-              "then one trajectory per Attempt; read it with boring, in Clojure, Python or Rust) "
+              "then one trajectory per Attempt, each written only when it encodes exactly; read it on a "
+              "JVM with dvergr.agent.trajectory/reduce-export) "
               "under the state root's exports/ directory, replacing a file of that name only once "
               "complete. `min-reward` keeps only Attempts scoring at least that.")
     ;; A write: with `file` it creates or overwrites a file, so it must not be a
@@ -1341,11 +1369,13 @@
             :also (fn [_ args] (when (:file args) [[:admin [:global]]]))}
     :args trajectory-args
     :kind :write
-    ;; inline, the trajectories of the view; with `file`, where and how many
-    :result [:or
-             [:vector trajectory/narrow-schema]
-             [:vector trajectory/full-schema]
-             [:map {:closed true} [:file :any] [:count :int]]]
+    ;; inline, the trajectories of the view; with `file`, where and how
+    ;; many; nil for a room that does not resolve
+    :result [:maybe
+             [:or
+              [:vector trajectory/narrow-schema]
+              [:vector trajectory/full-schema]
+              [:map {:closed true} [:file :string] [:count :int]]]]
     :schema [:map [:room Room]
              [:view {:optional true} TrajectoryView]
              [:limit {:optional true} [:int {:min 1 :max 1000 :description "max attempts (default 20)"}]]
@@ -1364,7 +1394,7 @@
                     (let [path (paths/path (str "exports/" file))]
                       {:file path :count (trajectory/export! r path opts)})
                     (vec (trajectory/trajectories r (trajectory/attempts r (dissoc opts :view))
-                                                  {:view view :observed-at (System/currentTimeMillis)})))))))}
+                                                  {:view view})))))))}
 
    :attempt/detail
    {:doc (str "One certified Attempt. `view` narrow (the default, room read): its trajectory as "
@@ -1374,8 +1404,9 @@
     :authz {:action by-view} ; `id` is looked up in `room` only
     :args trajectory-args
     :kind :read
-    ;; narrow: the trajectory; full: the Attempt with its evidence
-    :result [:maybe [:or trajectory/narrow-schema [:map [:view [:= "full"]]]]]
+    ;; narrow: the trajectory; full: the Attempt with its evidence; nil for
+    ;; a room that does not resolve or an Attempt it does not hold
+    :result [:maybe [:or trajectory/narrow-schema AttemptDetail]]
     :schema [:map [:room Room] [:id [:string {:description "attempt id"}]]
              [:view {:optional true} TrajectoryView]]
     :impl (fn [daemon {:keys [room id view]}]

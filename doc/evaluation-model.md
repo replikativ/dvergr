@@ -514,18 +514,25 @@ of a trajectory is a standard codec of that data.
 
 - **The file** is a CBOR sequence (RFC 8742) written with boring's
   `write-seq!` (`org.replikativ/boring`): a header item, then one trajectory
-  per Attempt, each written as it is read, with boring's sealed index, so a
-  reader can seek to the nth item. boring reads it item by item in Clojure
-  (`boring.core/decode-seq-from`; `trajectory/read-export`), Python and Rust.
-  A reader bounds its decoding with boring's `:max-depth` and `:max-items` and
-  a limit on the file's size; boring refuses a map with a duplicate key. A
-  file is published whole or not at all: the items go to a temporary file
-  beside it, which replaces the file only once complete, so a failed export
-  (a value boring has no encoding for, a full disk) leaves an earlier export
-  as it was, and its error names neither the path nor the data (`reason`:
-  `unencodable`, `io` or `error`).
+  per Attempt, each made and written one at a time, with boring's sealed
+  index, so a reader can seek to the nth item. The supported reader is `trajectory/reduce-export` on a
+  JVM (`read-export` collects its items): it decodes one item at a time
+  (`boring.core/decode-seq-from`), so memory is bounded by the largest item,
+  within `trajectory/export-limits`, which a caller's options merge over:
+  `:max-bytes` for the whole file (1 GiB), and for each item `:max-depth`
+  (1024, as deep as the writer writes) and `:max-items` (10^8); boring
+  refuses a map with a duplicate key. These are a file's limits; a tool
+  argument has smaller ones of its own (below). Other readers (boring's
+  Python and Rust ones) are not supported for this file yet. A file is
+  published whole or not at all: the items go to a temporary file beside it,
+  which replaces the file only once complete, so a failed export leaves an
+  earlier export as it was. Any failure, from creating the directory to
+  removing the temporary file, is one error that names neither the path nor
+  the data (`reason`: `unencodable`, a value boring refuses to encode; `io`;
+  `error`), its cause the first failure.
 - **Over HTTP** a client chooses by `Accept`. `application/cbor` is boring's
-  encoding of the op's value as it is. `application/edn` and
+  encoding of the op's value as it is; a value boring refuses to encode is a
+  406 that names no data, and JSON still serves it. `application/edn` and
   `application/transit+json` (or `+msgpack`) are muuntaja's, exact only for
   values in their domains: EDN is printed with `pr-str`, so a record or an
   object does not read back, and Transit refuses a type it has no handler for.
@@ -574,10 +581,15 @@ verifier or an effect handler produced at run time:
   same tools whenever it is read.
 - A spend's `by-model` names a model id only when it was a model of the
   registry when the Attempt was certified; the parts of any other label (one
-  an observer chose) are folded into one part, `"other"`.
-- `seed` is an integer: an evaluation refuses any other fault seed, and one
-  outside ±(2^53−1), `false` and nil included; an older Attempt's other value
-  is nil.
+  an observer chose) are folded into one part, `"other"`, combined with the
+  part of a registered model of that id if there is one. Certification checks
+  the spend before it folds it (a negative cost is refused, even when the
+  parts sum to a valid one), and a token count one part did not report (nil)
+  leaves the folded count unreported.
+- `seed` is an integer within ±(2^53−1) (`environment/public-seed?`): an
+  evaluation refuses any other fault seed, `false` and nil included, and a
+  trajectory shows any other value an older Attempt's definition holds as
+  nil.
 - `environment.id` is the EnvironmentDef's id, except for a workflow task
   given without one: that id is a digest of the task
   (`workflow/task-environment-id`), so narrow names it `:workflow/task`, and
@@ -595,8 +607,9 @@ record:
 - the experiment's cell (`:experiment-content-id`, `:experiment-candidate`,
   `:experiment-repetition`): the experiment runner admits it
   (`evaluation/evaluate-cell`: the candidate, the case and the repetition are
-  the ExperimentDef's, and the roster's AgentDef for the candidate is the
-  exact one it names, by content id), and the room's store gives the
+  those of the ExperimentDef the run validated, indexed once by that run for
+  its cells alone, and the roster's AgentDef for the candidate is the exact
+  one it names, by content id), and the room's store gives the
   experiment's opaque key (`:experiment-key`);
 - what the Run recorded at its start (`:context-id`, `:inputs-id`,
   `:inputs-drifted?`, `:offered-tools`; a field the runtime did not record
@@ -620,8 +633,10 @@ for a failed or cancelled Attempt), and its full effect log is not read.
 Scorecards, which read receipts rather than trajectories, still use its cell.
 
 A **header** item is `{:type :header :schema 1 :view … :basis {:observed-at
-…} :attempts […]}`: the view, when the live fields were read (ms since the
-epoch) and the ids of the trajectories that follow, in order.
+…} :attempts […]}`: the view, when the Attempts were selected (ms since the
+epoch) and the ids of the trajectories that follow, in order. Each
+trajectory's `:settlement :observed-at` says when its own live field was
+read.
 
 A **trajectory**, in both views:
 
@@ -647,10 +662,10 @@ A **trajectory**, in both views:
 | `:verifier-trust` | keyword or nil | `:trusted`, `:room` or `:ad-hoc` |
 | `:timed-out?` | boolean or nil | its Run was stopped at the environment's deadline |
 | `:failure` | map or nil | `:type`: why it did not complete (`:model`: the candidate's own failure, a verdict; any other type a fault of the path to the model); full adds `:cause` (a fault class such as `rate-limited` or `provider-rejected`, or one of the harness's fixed diagnostics, as the receipt boundary retains it; an older receipt's raw text is `unclassified`; never a provider's text, see below) |
-| `:started-at`, `:elapsed-ms` | integer or nil | when the evaluation started (ms since the epoch), how long it took |
+| `:started-at`, `:elapsed-ms` | integer or nil | when the evaluation started (ms since the epoch), how long it took: a receipt keeps both as Longs, whatever integral box it was given |
 | `:spend` | spend or nil | what the candidate cost (below) |
 | `:judge-spend` | spend or nil | what judging it cost: the experiment's cost, not the candidate's; nil when no judging call was recorded |
-| `:settlement` | map | `:status` (keyword or nil: what became of its world, `:discarded`, `:review`, `:merged`, …) and `:observed-at` (when that was read): live, so a later read can differ; there is no `final?` |
+| `:settlement` | map | `:status` (keyword or nil: what became of its world, `:discarded`, `:review`, `:merged`, …) and `:observed-at` (when that was read: just after its Run was, so the status held then): live, so a later read can differ; there is no `final?` |
 | `:effects` | map or nil | `:count`, `:denials` (by public handler id, above), `:once`; full: `:denials` by every handler, and `:status`, `:retained`, `:exact?` and `:receipts` (above) |
 | `:messages` | vector | the Run's chat, every message in its durable order (below) |
 | `:capture` | map | `{:status :disabled}`: no Run captures its model requests yet |
@@ -684,15 +699,24 @@ argument the tool was called with. `:basis` says how that is known:
 - `:call`: the Run's call record of exactly that call. A call record keeps
   the argument the call was dispatched with (`tools/execute`'s, after the
   provider client's mapping; a denied or unknown-tool call too) as its boring
-  encoding (`:tool-call/argument`: the `:archival` profile, nested at most 64
-  deep, at most 1 MiB) and whether that encoding decodes to exactly the
-  argument (`:tool-call/exact?`): equal, and at every level of the same kind
-  (a list is not a vector, a sorted collection not an unsorted one, a Float
-  not a Double), with the same metadata and the same floating-point bits (-0.0
-  is not 0.0). A NaN and a record type without a constructor boring knows
-  are not exact;
-  a value boring cannot encode, nested deeper or larger is recorded without
-  its argument. A record names its assistant message and the call's place in
+  encoding (`:tool-call/argument`, the `:archival` profile) and its EDN text
+  (`:tool-call/input`), within the argument's limits
+  (`chat.schema/argument-limits`: nested at most 64 deep, at most 10^6
+  values, at most 1 MiB of encoding and as many characters of text, which
+  each attribute declares as its own cap, whatever a store's default). The
+  recorder walks the argument against them before it encodes or prints it,
+  stops an encoding or a print at the limit, and decodes what it wrote as
+  one item, nothing after it; an argument beyond them is recorded without
+  either, and a store that refuses them gets the call without them, never no
+  record. It keeps whether that encoding decodes to exactly the argument
+  (`:tool-call/exact?`, `dvergr.cbor/exactly=`): equal, and at every level of
+  the same kind (a list is not a vector, a sorted collection not an unsorted
+  one or one of its own order, a symbol not a keyword, a Float not a Double,
+  a BigInt not a Long; an Integer, Short or Byte is the Long boring reads, as
+  a provider's JSON integer is one), with exactly the same metadata (an empty
+  metadata map is not none), the same floating-point bits (-0.0 is not 0.0, a
+  NaN is exactly a NaN of the same bits) and a BigDecimal's scale. A record
+  type without a constructor boring knows is not exact. A record names its assistant message and the call's place in
   it (`:tool-use/position`, numbered 0 to n−1 in the message's order when the
   message is first stored, `chat.schema/assign-message-seq`, by every writer:
   the Run's chat and the room store, singly or in a batch; a replay of a
@@ -704,11 +728,14 @@ argument the tool was called with. `:basis` says how that is known:
   named their message is taken only when the Run uses that id and name once
   and has one record of it: neither is ever exact. A record from before
   arguments were kept gives its EDN text as `:text` and no argument, and
-  bytes that do not decode within 64 levels and 10^6 items give no argument;
-  the exporter parses no text.
+  bytes that are not one item within the argument's limits (decoded as the
+  recorder checked them, its size first) give no argument, and their text if
+  the record kept one; the exporter parses no text.
 - `:stored`: as the message stored it: a tool not registered then keeps its
   input as EDN text (`:text`, no argument; never parsed, so a print cut short
-  by `*print-length*` stays text), a call without input `{}`.
+  by `*print-length*` stays text; within the argument's limits, else no text
+  at all, and the message replays the call with `{}`), a call without input
+  `{}`.
 - `:schema`: rebuilt from its typed store entity with the tool's registered
   schema: parameter names as declared, nested objects included, but values
   coerced to their declared types, an array of scalars as a set, undeclared

@@ -187,6 +187,19 @@
             (is (= [run-id run-id] (:attempts (first items)))))
           (finally (.delete f)))))))
 
+(deftest each-live-read-is-timed-by-itself
+  (with-store messages
+    (let [f (java.io.File/createTempFile "trajectory" ".cbor")]
+      (try
+        (with-redefs [trajectory/attempts (fn [_ _] [attempt attempt])
+                      run/run (fn [_ _] (Thread/sleep 5) {:run/id run-id :run/settlement-status :discarded})]
+          (is (= 2 (trajectory/export! {} f {:view :narrow}))))
+        (let [[header a b] (trajectory/read-export f)
+              selected (get-in header [:basis :observed-at])]
+          (is (< selected (get-in a [:settlement :observed-at]) (get-in b [:settlement :observed-at]))
+              "the header says when the Attempts were selected, each trajectory when its Run was read"))
+        (finally (.delete f))))))
+
 (deftest the-narrow-view-is-schema-1-and-carries-nothing-sensitive
   (let [[header t] (export-lines attempt messages nil)
         s (pr-str t)]
@@ -294,8 +307,10 @@
         (is (= [] (:messages t)))))))
 
 (deftest the-seed-is-an-integer-or-nil
+  ;; the integers an evaluation admits (`environment/public-seed?`), whatever
+  ;; a historical receipt's definition holds
   (doseq [[seed expected] [[7 7] [-3 -3] [{:path "/home/someone/faults.edn"} nil] ["/home/someone" nil]
-                           [(inc 9007199254740991) (inc 9007199254740991)] [1.5 nil]]]
+                           [9007199254740991 9007199254740991] [(inc 9007199254740991) nil] [1.5 nil]]]
     (let [a (assoc-in attempt [:attempt/environment :environment/world :effects :faults :seed] seed)
           [_ narrow-line] (export-lines a [] nil)
           [_ full-line] (export-lines a [] :full)]
@@ -516,6 +531,12 @@
                     [e1 e2 e3] (get-in line [:messages 2 :tool-uses])]
                 (is (m/validate (ops/result-schema :attempt/export) exported))
                 (is (m/validate (ops/result-schema :attempt/detail) detail))
+                (is (not (m/validate (ops/result-schema :attempt/detail) {:view "full"}))
+                    "the full detail's schema is its shape, not any map naming the view")
+                (let [missing (ops/invoke dmn reader :attempt/export {:room "trajectory-no-such-room"})]
+                  (is (nil? missing))
+                  (is (m/validate (ops/result-schema :attempt/export) missing)
+                      "a room that does not resolve: nil, inside the declared result"))
                 (is (nil? (full-problems line)))
                 (doseq [x secrets]
                   (is (str/includes? (pr-str line) x) x))

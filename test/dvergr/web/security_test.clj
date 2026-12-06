@@ -296,7 +296,15 @@
             bytes (if (bytes? body) body (.readAllBytes ^java.io.InputStream body))]
         (is (= 200 status))
         (is (str/starts-with? (get headers "Content-Type") "application/cbor"))
-        (is (= value (boring/decode bytes)))))))
+        (is (= value (boring/decode bytes)))))
+    (testing "a value boring refuses to encode is a 406 that names no data"
+      (with-redefs [ops/invoke (fn [_ _ _ _] {:measure (Object.)})]
+        (let [{:keys [status body]} (app (req :post "/api/v1/room_create"
+                                              :headers {"content-type" "application/json"
+                                                        "accept" "application/cbor"}
+                                              :body "{\"title\":\"x\"}"))]
+          (is (= 406 status))
+          (is (not (str/includes? (str body) "Object"))))))))
 
 (deftest schedule-html-is-escaped
   (let [app (app)]
