@@ -412,11 +412,11 @@
                                              (if (= 1 (swap! calls inc))
                                                {:content "" :tool-calls [tool-call] :usage {} :stop-reason :tool-use}
                                                {:content "done" :tool-calls [] :usage {} :stop-reason :stop}))]
-        (binding [spindel/*world* (:ctx r)]
+        (spindel/with-world (:ctx r)
           (d/join r ((requiring-resolve 'dvergr.discourse.llm/llm-agent)
                      {:id :worker :spec {:provider :test :model "stub"}
                       :tools {"read_file" (tools/get-tool "read_file")}})))
-        (binding [spindel/*world* (:ctx r)]
+        (spindel/with-world (:ctx r)
           (spindel/task (spindel/await (d/ask r :worker {:content "read it"}))))
         (do
           (is (true? (deref asked 30000 ::timeout)) "the turn reached the authorizer")))

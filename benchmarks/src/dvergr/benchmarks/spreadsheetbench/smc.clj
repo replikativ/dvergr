@@ -163,7 +163,7 @@
         final (kinds reward)
         ;; a potential may be a spin: the judge's, for a state it has not seen
         score (fn [state]
-                (binding [spindel/*world* world]
+                (spindel/with-world world
                   (let [v (final state)] (if (number? v) v (spindel/value v)))))
         model (fn []
                 (steer/model (cond-> {:init (provider/initial-state task)
@@ -176,7 +176,7 @@
                                value (assoc :value value)
                                final (assoc :reward final))))]
     (try
-      (let [measure (binding [spindel/*world* world]
+      (let [measure (spindel/with-world world
                       (spindel/value (infer/smc-infer model particles
                                                       {:resample-threshold resample-threshold
                                                        :resampling :stratified})

@@ -270,7 +270,7 @@
                                       (update-in rooms [key :controllers] disj reservation)
                                       rooms))))]
     (try
-      (let [room (or (binding [spindel/*world* owner-context] (room-registry/lookup room-id))
+      (let [room (or (spindel/with-world owner-context (room-registry/lookup room-id))
                      (throw (ex-info "Room work admission has no live lifecycle owner"
                                      {:type ::room-not-registered :room-id room-id})))
             native (start-native! room strategy opts work-fn)

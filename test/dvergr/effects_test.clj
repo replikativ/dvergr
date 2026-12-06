@@ -186,11 +186,11 @@
         sink (effects/make-sink)]
     (try
       (runtime-ctx/install-sandbox-binding! ec cap (assoc binding :capability-id cap))
-      (binding [spindel/*world* ec]
+      (spindel/with-world ec
         (sandbox/setup-agent-namespaces! sci-ctx ec :base-path (str root)
                                          :capability-id cap :receipts sink))
       (f {:root root :sink sink
-          :eval #(binding [spindel/*world* ec]
+          :eval #(spindel/with-world ec
                    (let [r (sandbox/eval-code sci-ctx %)]
                      (if (:success r) {:ok (:value r)} {:err (get-in r [:error :message])})))})
       (finally
@@ -301,7 +301,7 @@
     (let [ec (runtime-ctx/world)]
       (try
         (let [cctx (turn/new-working-ctx {:execution-ctx ec :title "meter" :durable? false})
-              r (binding [spindel/*world* ec]
+              r (spindel/with-world ec
                   (tools/execute "clojure_eval" {:code "(+ 1 2)"}
                                  (tools/make-context {:principal dvergr.principal/local-principal :sci-ctx (chat-context/sci-context-in cctx ec)
                                                       :chat-ctx cctx :execution-ctx ec
@@ -333,7 +333,7 @@
       (let [other (d/make-room {:id :authority-other :ctx (runtime-ctx/world)
                                 :store (memory/make)})]
         (try
-          (binding [spindel/*world* ec]
+          (spindel/with-world ec
             (let [fx (effects/boundary-resolver (constantly {:agent-id :var :room-runtime-id (:id home)})
                                                 sink
                                                 {:relations #(authority/relations (rreg/list-rooms))})
@@ -462,7 +462,7 @@
           root (.getAbsoluteFile (doto (io/file (System/getProperty "java.io.tmpdir") (str "world-" (random-uuid))) .mkdirs))]
       (try
         (effects/install-world! ec [[:read-only]])
-        (binding [spindel/*world* ec]
+        (spindel/with-world ec
           (sandbox/setup-agent-namespaces! sci-ctx ec :base-path (str root))
           (is (re-find #"read-only" (str (get-in (sandbox/eval-code sci-ctx "(spit \"x\" \"y\")") [:error :message])))))
         (finally (spindel/release-world! ec) (doseq [f (reverse (file-seq root))] (.delete f))))))
@@ -470,7 +470,7 @@
     (let [home (d/make-room {:id :world-effects-home :ctx (runtime-ctx/world) :store (memory/make)})
           ec (:ctx home)]
       (try
-        (binding [spindel/*world* ec]
+        (spindel/with-world ec
           (effects/install-world! ec [[:admit #{:read :write}]])
           (let [ops (ns-kb/room-ops-map ec nil (select-keys home [:id :incarnation]))
                 fork (rreg/lookup (:id (('fork! ops) (:id home))))]
@@ -558,7 +558,7 @@
       (let [cctx (turn/new-working-ctx {:execution-ctx ec :title "tools" :durable? false :agent-id :mcp/code
                                         :effects [[:read-only]]})
             tctx (tools/make-context {:principal dvergr.principal/local-principal :cwd (str root) :chat-ctx cctx :execution-ctx ec})
-            run #(binding [spindel/*world* ec] (tools/execute %1 %2 tctx))]
+            run #(spindel/with-world ec (tools/execute %1 %2 tctx))]
         (testing "a read runs; a write is refused by the world's read-only mode and never happens"
           (is (re-find #"inside" (str (:content (run "read_file" {:path "notes.md"})))))
           (let [w (run "write_file" {:path "out.md" :content "x"})]
@@ -604,7 +604,7 @@
                                             :effects [[:read-only]]})
                 tctx (tools/make-context {:principal dvergr.principal/local-principal :cwd (str root) :chat-ctx cctx :execution-ctx ec :db-conn conn
                                           :isolation :native})
-                run #(binding [spindel/*world* ec] (tools/execute %1 %2 tctx))]
+                run #(spindel/with-world ec (tools/execute %1 %2 tctx))]
             (with-redefs [dvergr.agent.persona/write-prompt! (touch :profile)
                           llm-call/cheap-llm-call (fn [& _] (swap! touched conj :model) {:text "x"})
                           dvergr.scheduler.core/create-schedule! (touch :schedule)
@@ -693,7 +693,7 @@
                                                 "nil-effect" (tool "nil-effect" :effect (fn [_] nil))
                                                 "bogus" (tool "bogus" :effect :bogus)
                                                 "reads" (tool "reads" :effect (fn [_] :reads))}})
-              run #(binding [spindel/*world* ec] (tools/execute % {} tctx))]
+              run #(spindel/with-world ec (tools/execute % {} tctx))]
           (doseq [n ["mystery" "write_file" "nil-effect" "bogus"]]
             (is (denied? (run n)) n))
           (is (= :success (:type (run "reads"))) "a tool that says it reads runs")
@@ -707,7 +707,7 @@
       (let [cctx (turn/new-working-ctx {:execution-ctx ec :title "native" :durable? false :agent-id :mcp/code
                                         :effects [[:admit #{:process :global}]]})
             tctx (tools/make-context {:principal dvergr.principal/local-principal :cwd (str root) :chat-ctx cctx :execution-ctx ec :isolation :native})
-            r (binding [spindel/*world* ec]
+            r (spindel/with-world ec
                 (tools/execute "clojure_eval" {:code "(+ 1 2)"} tctx))]
         (is (= :error (:type r)))
         (is (re-find #"not granted" (str (:error r)))))

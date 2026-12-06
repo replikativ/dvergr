@@ -33,7 +33,7 @@
   (or (dh/q '[:find (count ?e) . :where [?e :ledger/id _]] @conn) 0))
 
 (defn- roles+contents [chat-ctx]
-  (binding [spindel/*world* (:spindel-ctx chat-ctx)]
+  (spindel/with-world (:spindel-ctx chat-ctx)
     (mapv (juxt :message/role :message/content) (cctx/get-messages chat-ctx))))
 
 (defn- non-system-contents [chat-ctx]
@@ -43,7 +43,7 @@
 
 (deftest ensure-ctx-caches-and-seeds-from-store
   (let [c (rctx/world)]
-    (binding [spindel/*world* c]
+    (spindel/with-world c
       (let [room (d/make-room {:id :rc-seed :ctx c :store (mem/make)})]
         (d/post! room (d/message :alice :var "earlier message" nil {:role :user}))
         (Thread/sleep 150)
@@ -188,12 +188,12 @@
           (is (true? (deref constructor-entered 3000 ::timeout)))
           (let [unregister-result
                 (future
-                  (binding [spindel/*world* c]
+                  (spindel/with-world c
                     (registry/unregister! (:id room))))]
             (deliver release-constructor true)
             (is (not= ::timeout (deref ensure-result 10000 ::timeout)))
             (is (nil? (deref unregister-result 10000 ::timeout)))
-            (is (nil? (binding [spindel/*world* c]
+            (is (nil? (spindel/with-world c
                         (registry/lookup (:id room)))))
             (is (nil? (rc/lookup (:id room) :var)))
             (is (empty? (interpreters/in-world c)))
@@ -224,7 +224,7 @@
 
 (deftest room-observation-does-not-bypass-attention
   (let [c (rctx/world)]
-    (binding [spindel/*world* c]
+    (spindel/with-world c
       (let [room (d/make-room {:id :rc-no-eager-fold :ctx c :store (mem/make)})
             cc   (rc/ensure-ctx! room :var {:budget-dollars 1.0})]
         (try
@@ -241,7 +241,7 @@
 
 (deftest append-inbound-dedups-by-id
   (let [c (rctx/world)]
-    (binding [spindel/*world* c]
+    (spindel/with-world c
       (let [room (d/make-room {:id :rc-dedup :ctx c :store (mem/make)})
             cc   (rc/ensure-ctx! room :var {:budget-dollars 1.0})
             id   (random-uuid)]
@@ -306,7 +306,7 @@
   (testing "Run triggers and :include decisions enter provider input while
             durable :remember facts remain outside it"
     (let [c (rctx/world)]
-      (binding [spindel/*world* c]
+      (spindel/with-world c
         (let [room (d/make-room {:id :rc-cons :ctx c :store (mem/make)})
               trigger (d/message :alice :var "trigger" nil {:role :user})
               remembered (d/message :bob :var "remember only" nil {:role :user})]
@@ -340,7 +340,7 @@
 (deftest legacy-runs-materialize-a-provider-baseline
   (testing "pre-attention rooms keep non-trigger history even when Runs exist"
     (let [c (rctx/world)]
-      (binding [spindel/*world* c]
+      (spindel/with-world c
         (let [room (d/make-room {:id :rc-legacy-cutover :ctx c :store (mem/make)})
               trigger (d/message :alice :var "old trigger" nil {:role :user})
               context (d/message :bob :var "old supporting context" nil {:role :user})
@@ -386,7 +386,7 @@
 (deftest baseline-marker-lookup-is-not-history-bounded
   (testing "an aged migration marker cannot retroactively admit ignored speech"
     (let [c (rctx/world)]
-      (binding [spindel/*world* c]
+      (spindel/with-world c
         (let [room-id :rc-aged-baseline-marker
               room (d/make-room {:id room-id :ctx c :store (mem/make)})
               original (d/message :alice :var "legacy baseline" nil {:role :user})

@@ -348,8 +348,8 @@
   "Run `f` inside a body in `r`'s Room world: `:ran`, or the type of what it
    threw."
   [{:keys [room]} f]
-  (binding [spindel/*world* (:ctx room)]
-    (await! (future (spindel/value (binding [spindel/*world* (:ctx room)]
+  (spindel/with-world (:ctx room)
+    (await! (future (spindel/value (spindel/with-world (:ctx room)
                                      (spindel/task (try (f) :ran
                                                         (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))))
                                    30000 ::timeout))

@@ -274,7 +274,7 @@
   (let [room (:id (op :room/create {:title "rv-kb" :slug "rv-kb"}))
         parent (ops/resolve-room *daemon* room)
         rid (:room/id (sdb/room-by-slug "rv-kb"))
-        registry-id (binding [spindel/*world* (:ctx parent)]
+        registry-id (spindel/with-world (:ctx parent)
                       (let [conn (rooms/room-kb-conn (:ctx parent) rid)]
                         (dh/transact conn kb-pages/schema)
                         (dh/transact conn (mapv #(cond-> (update % :db/id + 10000)
@@ -287,13 +287,13 @@
                               [:diff/only-kb-pages {:system registry-id
                                                     :kinds #{:wiki/atom :wiki/overview :wiki/index}}]]
               :review/on-pass :propose}]
-    (binding [spindel/*world* (:ctx parent)]
+    (spindel/with-world (:ctx parent)
       (dh/transact (rooms/room-kb-conn (:ctx parent) rid) [{:db/id 10300 :S.Page/title "Concurrent notes" :S.Page/kind :note}]))
-    (binding [spindel/*world* (:ctx fork)]
+    (spindel/with-world (:ctx fork)
       (dh/transact (rooms/room-kb-conn (:ctx fork) rid) [{:db/id 10104 :block/content "<p>Edited</p>" :block/references 10100}]))
     (let [rv (review/review! parent (:id fork) spec)]
       (is (every? :pass? (:review/checks rv)) (pr-str (:review/checks rv))))
-    (binding [spindel/*world* (:ctx fork)]
+    (spindel/with-world (:ctx fork)
       (dh/transact (rooms/room-kb-conn (:ctx fork) rid) [{:db/id 10100 :grant/permission :owner}]))
     (let [rv (review/review! parent (:id fork) spec)]
       (is (not (get-in rv [:review/checks 1 :pass?])))
@@ -314,7 +314,7 @@
                       (fn [p request]
                         (swap! (if (= :model (first (:resource request))) admissions authorized) conj [p request])
                         (not (and deny-merge? (= :room/merge (:op request))))))
-        state #(binding [spindel/*world* (:ctx fork)] (dvergr.rooms.forks/state-token fork))
+        state #(spindel/with-world (:ctx fork) (dvergr.rooms.forks/state-token fork))
         before (state)
         reviewer (review/model-reviewer dmn parent (:id fork) spec {:principal/delegation {:id "delegation-1"}
                                                                     :principal/delegation-scope {:paths ["wiki/"]}})]
@@ -340,7 +340,7 @@
         (is (= (if exhaust? :waiting :completed) (:run/status r)))
         (is (= :discard (:run/settlement-policy r)))
         (is (= :discarded (:run/settlement-status r)))
-        (is (nil? (binding [spindel/*world* (:ctx parent)] (rreg/lookup (:run/world r))))
+        (is (nil? (spindel/with-world (:ctx parent) (rreg/lookup (:run/world r))))
             "the reviewer world is released")
         (when exhaust? (is (= 1 (count @calls)) "the reviewer stops at its budget limit"))
         (is (every? #(empty? (get-in % [:opts :tools])) @calls) "the model has no callable world tools")

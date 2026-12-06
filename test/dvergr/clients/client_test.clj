@@ -74,7 +74,7 @@
         (is (= :closed (client/close! right)))
         (is (true? (spindel/await-complete (:ctx right) 1000 false)))
         (is (false? (spindel/await-complete root 0 false)))
-        (is (= :alive (binding [spindel/*world* root]
+        (is (= :alive (spindel/with-world root
                         (spindel/value (spindel/task :alive) 3000 ::timeout)))))
       (finally (control/stop! plane)))))
 

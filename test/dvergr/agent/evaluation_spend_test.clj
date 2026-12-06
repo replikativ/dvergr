@@ -68,7 +68,7 @@
       (resource/mint! room {:id (random-uuid) :resources {resource/microdollars 100000M}})
       ;; $1 per 1M input tokens, $2 per 1M output: a call costs 200 microdollars
       (with-redefs [registry/pricing-of (fn [_] {:input 1 :output 2})]
-        (let [result (binding [spindel/*world* (:ctx room)]
+        (let [result (spindel/with-world (:ctx room)
                        (spindel/value (evaluation/evaluate room team :candidate env evaluator {:protocol protocol})))
               run-id (:run/id result)
               receipt (fn [scope] (room-store/-resource-receipt

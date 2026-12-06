@@ -62,7 +62,7 @@
   (let [caps (provider/capabilities [task] {:agent-generate (scripted steps)})
         env (provider/environment-def task caps {:timeout-ms 300000})
         team (provider/candidate-roster [{:id :scripted :model "claude-code-sonnet"}])]
-    (binding [spindel/*world* (:ctx room)]
+    (spindel/with-world (:ctx room)
       (:attempt-receipt
        (spindel/value (evaluation/evaluate room team :scripted env (:evaluator caps) {:protocol (:protocol caps)})
                       310000 ::timeout)))))

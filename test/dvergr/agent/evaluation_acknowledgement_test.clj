@@ -86,7 +86,7 @@
   (roster/make-agent (roster/make-roster) {:id :candidate :program program}))
 
 (defn- evaluate! [room team env ev opts]
-  (binding [spindel/*world* (:ctx room)]
+  (spindel/with-world (:ctx room)
     (try {:value (spindel/value (evaluation/evaluate room team :candidate env ev opts) 30000 ::timeout)}
          (catch clojure.lang.ExceptionInfo e {:error e}))))
 
@@ -276,7 +276,7 @@
                       (deliver admitted handle)
                       (deref publish 15000 nil)
                       handle))]
-      (binding [spindel/*world* (:ctx room)]
+      (spindel/with-world (:ctx room)
         (let [task (evaluation/evaluate room (team {:kind :echo}) :candidate env (evaluator (atom 0))
                                         {:world-setup setup})]
           (try
@@ -317,12 +317,12 @@
         real run/start!
         w2 (rctx/world)]
     (with-redefs [run/start! (fn [& args] (let [r (apply real args)] (swap! ids conj (:run/id r)) r))]
-      (let [outer (binding [spindel/*world* w2]
+      (let [outer (spindel/with-world w2
                     (spindel/task
                      (spindel/await (evaluation/evaluate room (team {:kind :echo}) :candidate env (evaluator (atom 0))
                                                          {:world-setup setup}))))]
         (is (deref in-cleanup 10000 false))
-        (binding [spindel/*world* w2] (spindel/cancel-task! outer))
+        (spindel/with-world w2 (spindel/cancel-task! outer))
         (spindel/release-world! w2)
         (deliver release true)
         (is (true? (spindel/await-complete w2 20000 ::not-complete))

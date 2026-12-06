@@ -329,12 +329,12 @@
                  (throw (java.io.IOException. "store unavailable"))
                  (commit!)))
              (fn []
-               (with-bindings {#'spindel/*world* (:ctx child)
-                               #'resource/*model-scope* {:dispatch-owner owner}
-                               #'dispatch-acct/*dispatch-bound* 5000M
-                               request-fn (constantly {:status 200})}
-                 (attempt #(dispatch-acct/call-with-dispatch-accounting!
-                            (fn [] (request! request) (dispatch-acct/settle-dispatches! 1200M)))))
+               (spindel/with-world (:ctx child)
+                 (with-bindings {#'resource/*model-scope* {:dispatch-owner owner}
+                                 #'dispatch-acct/*dispatch-bound* 5000M
+                                 request-fn (constantly {:status 200})}
+                   (attempt #(dispatch-acct/call-with-dispatch-accounting!
+                              (fn [] (request! request) (dispatch-acct/settle-dispatches! 1200M))))))
                (d/discard child)
                (reset! fail? false)
                (dispatch-acct/reconcile-dispatch-owner! owner room wid)))
@@ -352,7 +352,7 @@
       (resource/mint! room {:id (random-uuid) :resources {usd 1000M}})
       (let [child (d/fork-room room {:isolation :ctx :fork-opts {:grant {usd 300M}}})
             wid (forks/wallet-id (:id (d/fork-handle child)))]
-        (binding [spindel/*world* (:ctx child)] (resource/charge-spend! 300M))
+        (spindel/with-world (:ctx child) (resource/charge-spend! 300M))
         (d/discard child)
         (lifecycle/await-closed! room wid 10000))
       (finally

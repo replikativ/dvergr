@@ -42,7 +42,7 @@
     (try
       (with-redefs [g/current-workspace (constantly {})
                     g/filesystem (constantly filesystem)]
-        (binding [spindel/*world* runtime]
+        (spindel/with-world runtime
           ((:prepare (p/world-setup)) {:room room})
           (is (= p/seeded-source (fs/read-file filesystem p/source-path)))
           (is (= :file (:type (fs/stat filesystem p/test-path))))
@@ -107,7 +107,7 @@
                     "(load-string (slurp " (pr-str p/test-path) ")) "
                     "(clojure.test/run-tests 'permutation-repair-test)")]
       (try
-        (binding [spindel/*world* (:ctx room)]
+        (spindel/with-world (:ctx room)
           (let [ws (catalog-workspace/ensure-workspace! room)]
             (fs/write-string! (g/filesystem ws) "/README" "Permutation benchmark baseline" false)
             (doseq [argv [["add" "."] ["commit" "-m" "Parent fixture"]]]

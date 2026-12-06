@@ -73,7 +73,7 @@
         (try (f conn) (finally (dh/release conn))))
       (finally (dh/delete-database cfg)))))
 
-(defn- in-world [room f] (binding [spindel/*world* (:ctx room)] (f)))
+(defn- in-world [room f] (spindel/with-world (:ctx room) (f)))
 
 (defn- tool-step! [chat-ctx step]
   (let [id (str "memory-tool-" step)]

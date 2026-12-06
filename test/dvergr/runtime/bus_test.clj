@@ -19,7 +19,7 @@
   "Start a task in the bus's world that reads `(:position sub)` into `acc`
    (atom of vector), extracting items with `pick`. Returns the task."
   [bus sub acc pick]
-  (binding [spindel/*world* (:world bus)]
+  (spindel/with-world (:world bus)
     (spindel/task
      (loop [p (:position sub)]
        (when-let [[m nx] (spindel/await p)]
@@ -265,8 +265,8 @@
         source (new-bus {:relay-to target})
         withdraw! (bus/on-relay-fault! source #(deliver fault %))
         sub (bus/subscribe! source [:to :reader])
-        gate (binding [spindel/*world* (:world source)] (spindel/deferred))
-        reader (binding [spindel/*world* (:world source)]
+        gate (spindel/with-world (:world source) (spindel/deferred))
+        reader (spindel/with-world (:world source)
                  (spindel/task (spindel/await gate) (spindel/await (:position sub))))
         message {:id (random-uuid) :to :reader :type :user/message}]
     (try
@@ -276,7 +276,7 @@
       (is (= :failed (get-in (bus/health source) [:relay :state])))
       (is (= :open (:state (bus/health source))))
       (reset! fail? false)
-      (bus/restart-relay! source (fn [f] (binding [spindel/*world* (:world source)] (f))))
+      (bus/restart-relay! source (fn [f] (spindel/with-world (:world source) (f))))
       (let [[relayed next] (spindel/value first-at-target 5000 nil)
             marker (assoc message :id (random-uuid))]
         (is (= message relayed))

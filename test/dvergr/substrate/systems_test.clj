@@ -30,7 +30,7 @@
             sys (dh-adapter/create conn {:system-name "room-kb-x"})]
         (try
           (systems/register! w sys :kb)
-          (binding [spindel/*world* w]
+          (spindel/with-world w
             (doseq [f [#(systems/register! nil sys :kb) #(systems/unregister! nil "room-kb-x")
                        #(systems/metas nil) #(systems/system nil "room-kb-x")
                        #(systems/registered nil) #(rooms/room-kb-conn nil (random-uuid))

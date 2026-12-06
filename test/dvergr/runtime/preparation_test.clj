@@ -14,18 +14,18 @@
         entries {:agent {:resource :exact-owner}}
         retain! #(preparation/retain-room-cleanup! room entries (fn [_] (swap! releases inc)))]
     (try
-      (let [task (binding [spindel/*world* world]
+      (let [task (spindel/with-world world
                    (spindel/task
                     (let [refusal (try (retain!) ::unexpected
                                        (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))]
                       {:refusal refusal
-                       :worker (binding [spindel/*world* world]
+                       :worker (spindel/with-world world
                                  (future
                                    (let [lease (retain!)
                                          pending @(:resource lease)
                                          before @releases]
                                      (preparation/drain-room! room)
-                                     {:world spindel/*world* :active? (spindel/in-run?)
+                                     {:world (spindel/current-world) :active? (spindel/in-run?)
                                       :pending pending :before before})))})))
             {:keys [refusal worker]} (spindel/value task 3000 ::timeout)]
         (is (= ::preparation/blocking-cleanup refusal))

@@ -17,11 +17,11 @@
         descendant (runtime-ctx/fork-world! owner)]
     (try
       (is (identical? owner (runtime-ctx/selected-world owner)))
-      (binding [spindel/*world* parent]
+      (spindel/with-world parent
         (is (identical? owner (runtime-ctx/selected-world owner))))
-      (binding [spindel/*world* sibling]
+      (spindel/with-world sibling
         (is (identical? owner (runtime-ctx/selected-world owner))))
-      (binding [spindel/*world* descendant]
+      (spindel/with-world descendant
         (is (identical? descendant (runtime-ctx/selected-world owner))))
       (finally
         (spindel/release-world! descendant)

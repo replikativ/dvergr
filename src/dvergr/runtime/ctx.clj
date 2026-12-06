@@ -3,7 +3,7 @@
    room is a fork of it.
 
    Host code takes the world as an explicit argument; a body acts in
-   `spindel/current-world`; `spindel/*world*` is bound only at entry points (daemon
+   `spindel/current-world`; `spindel/with-world` selects it only at entry points (daemon
    start, request handlers, test fixtures). World state (`spindel/get-in-world`,
    `spindel/swap-world!`) holds plain data and world-neutral refs only, and forks
    by value; host objects live in host registries keyed by room id.
@@ -37,7 +37,7 @@
 
 (resource-world/install!
  {;; the running body's world, else the host's bound one
-  :charging-world (fn [] (or (spindel/current-world) spindel/*world*))
+  :charging-world spindel/current-world
   :wallet-state wallet-state
   :world-id spindel/world-id
   :next-debit! next-debit!})

@@ -38,7 +38,7 @@
     (let [room (d/make-room {:id (keyword (str "uri-room-" (random-uuid))) :ctx (rctx/world)
                              :store (memory/make)})]
       (try
-        (binding [spindel/*world* (:ctx room)]
+        (spindel/with-world (:ctx room)
           (d/join room (llm/llm-agent {:id :agent :spec {:provider :mock :model "mock"}
                                        :run-turn-fn (fn [_ _] :complete)})))
         (let [working (room-context/ensure-ctx! room :agent {:budget-dollars 1.0})

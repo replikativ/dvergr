@@ -90,7 +90,7 @@
   [account-id interval-ms]
   (some-> (first (reset-vals! sync-task nil)) cancel!)
   (if-let [c (control/current)]
-    (let [h (binding [spindel/*world* (:world c)]
+    (let [h (spindel/with-world (:world c)
               (spindel/task
                (loop []
                  (spindel/sleep interval-ms)

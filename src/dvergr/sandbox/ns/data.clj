@@ -81,7 +81,7 @@
 
 (defn- in-current
   "`(f world & args)` in the world the calling code acts in: the slice's in a
-   body, else `spindel/*world*` (bound by the evaluation)."
+   body, else `spindel/current-world` (selected by the evaluation)."
   [f]
   (fn [& args] (apply f (spindel/current-world) args)))
 

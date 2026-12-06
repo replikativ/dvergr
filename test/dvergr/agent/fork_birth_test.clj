@@ -15,6 +15,7 @@
             [dvergr.sandbox :as sandbox]
             [dvergr.sandbox.interpreters :as interpreters]
             [org.replikativ.spindel.core :as spindel]
+            [org.replikativ.spindel.impl.engine :as engine]
             [org.replikativ.spindel.sci :as spindel-sci]
             [sci.core :as sci]))
 
@@ -25,7 +26,7 @@
 (defn- with-agent [id f]
   (let [r (room id)]
     (try
-      (binding [spindel/*world* (:ctx r)]
+      (spindel/with-world (:ctx r)
         (d/join r (llm/llm-agent {:id :agent :spec {:provider :mock :model "mock"}
                                   :run-turn-fn (fn [_ _] :complete)})))
       (let [working (room-context/ensure-ctx! r :agent {:budget-dollars 1.0})]
@@ -78,14 +79,16 @@
   (with-agent :birth-a-prime
     (fn [r parent-i]
       (let [w (:ctx r)
-            gate (binding [spindel/*world* w] (spindel/deferred))]
+            gate (spindel/with-world w (spindel/deferred))]
         (sci/intern parent-i (sci/create-ns 'user nil) 'gate gate)
         (sci/intern parent-i (sci/create-ns 'user nil) 'here #(rctx/world-token (spindel/current-world)))
         (ev parent-i w "(def marks (atom #{})) (def bg (task (await gate) (swap! marks conj (here)))) :ok")
         (let [engine-fork! spindel/fork!
-              fork (with-redefs [spindel/fork! (fn [parent & args]
-                                                 (spindel/host-call! parent #(do (spindel/deliver! gate :go)
-                                                                                 (apply engine-fork! parent args))))]
+              forking (fn [parent & args]
+                        (spindel/host-call! parent #(do (spindel/deliver! gate :go)
+                                                        (apply engine-fork! parent args))))
+              ;; the room fork reaches the engine's fork! through spindel's own namespaces
+              fork (with-redefs [spindel/fork! forking engine/fork! forking]
                      (d/fork-room r {:isolation :ctx}))
               t (rctx/world-token (:ctx fork))]
           (is (wait-until #(contains? (ev (child-interp fork) (:ctx fork) "@marks") t))

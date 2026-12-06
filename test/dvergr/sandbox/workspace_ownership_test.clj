@@ -22,7 +22,7 @@
     (try
       (with-redefs [paths/home (constantly (str home))]
         (testing "a fresh bare world computes without initializing a project"
-          (binding [spindel/*world* b]
+          (spindel/with-world b
             (is (nil? (:cwd (tools/make-context {:execution-ctx b}))))
             (is (= 42 (:value (sandbox/eval-code (sandbox/create-base-ctx) "(+ 40 2)"))))
             (render)
@@ -32,15 +32,16 @@
             (is (not (fs/exists? (fs/file home "geschichte-workspace"))))))
         (testing "the operator can still explicitly open the legacy checkout"
           (fs/create-dirs legacy)
-          (binding [spindel/*world* a workspace/*workspace-dir* legacy]
-            (let [ctx (tools/make-context {:execution-ctx a :cwd (str legacy)})]
-              (tools/workspace-write! ctx "private_fixture.clj" "(ns private-fixture) (def answer 17)")
-              (tools/workspace-write! ctx "AGENTS.md" guide))
-            (is (= 17 (:value (sandbox/eval-code (sandbox/create-base-ctx)
-                                                 "(require 'private-fixture) private-fixture/answer"))))
-            (is (str/includes? (render) guide))))
+          (spindel/with-world a
+            (binding [workspace/*workspace-dir* legacy]
+              (let [ctx (tools/make-context {:execution-ctx a :cwd (str legacy)})]
+                (tools/workspace-write! ctx "private_fixture.clj" "(ns private-fixture) (def answer 17)")
+                (tools/workspace-write! ctx "AGENTS.md" guide))
+              (is (= 17 (:value (sandbox/eval-code (sandbox/create-base-ctx)
+                                                   "(require 'private-fixture) private-fixture/answer"))))
+              (is (str/includes? (render) guide)))))
         (testing "a second world in the same home sees neither source nor instructions"
-          (binding [spindel/*world* b]
+          (spindel/with-world b
             (is (false? (:success (sandbox/eval-code (sandbox/create-base-ctx)
                                                      "(require 'private-fixture)"))))
             (is (not (str/includes? (render) guide)))

@@ -84,7 +84,7 @@
     (let [conn (db/connect config)]
       (try
         (repo/init! conn)
-        (binding [spindel/*world* (:ctx room)]
+        (spindel/with-world (:ctx room)
           (registry/register! room)
           (systems/register! (:ctx room) (gy/create conn {:system-name "workspace"}) :repo)
           (gs/select-workspace! (:ctx room) "workspace")

@@ -189,7 +189,7 @@
     (try
       (let [cctx (turn/new-working-ctx {:execution-ctx ec :title "prompt-examples"
                                         :durable? false})]
-        (binding [spindel/*world* ec]
+        (spindel/with-world ec
           (f (chat-context/sci-context-in cctx ec))))
       (finally (spindel/release-world! ec)))))
 
@@ -497,7 +497,7 @@
         (data-ns/add-spindel-extras-ns! sci-ctx (:ctx room)
                                         {:room-id (:id room)
                                          :room-incarnation (:incarnation room)})
-        (binding [spindel/*world* (:ctx room)]
+        (spindel/with-world (:ctx room)
           (let [run (fn [n]
                       (let [example (second (get @#'sandbox/ns-guide n))]
                         ;; from the code on: the agent example opens with prose

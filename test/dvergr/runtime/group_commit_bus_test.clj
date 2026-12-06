@@ -300,7 +300,7 @@
                   statuses))
         b (new-bus {:durable-append! (fn [m] (first (write [m]))) :durable-append-batch! write})
         body-id (random-uuid)
-        poster (binding [spindel/*world* (:world b)]
+        poster (spindel/with-world (:world b)
                  (spindel/task (host/blocking (bus/post! b {:id body-id :to :x :content "body"}))))]
     (is (true? (deref entered 2000 ::timeout)) "the body's post is being committed")
     (let [others (mapv (fn [i] (future (try (bus/post! b {:id (random-uuid) :to :x :content i}) nil

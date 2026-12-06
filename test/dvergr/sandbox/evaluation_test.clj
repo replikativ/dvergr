@@ -120,7 +120,7 @@
 
 (deftest evaluation-is-refused-inside-a-body
   (with-interpreter [w i]
-    (let [t (binding [spindel/*world* w] (spindel/task (sandbox/eval-code i "1")))]
+    (let [t (spindel/with-world w (spindel/task (sandbox/eval-code i "1")))]
       (is (re-find #"host work" (second (outcome t)))))))
 
 (deftest result-maps-keep-their-shape
@@ -224,7 +224,7 @@
 
 (deftest an-interrupt-of-an-evaluation-never-lands-in-a-detached-tasks-slice
   (with-interpreter [w i]
-    (let [d (binding [spindel/*world* w] (spindel/deferred))
+    (let [d (spindel/with-world w (spindel/deferred))
           user (sci/create-ns 'user nil)
           bg-started (promise)
           thread (promise)]
@@ -250,7 +250,7 @@
 
 (deftest a-later-evaluations-deadline-neither-kills-nor-charges-a-detached-task
   (with-interpreter [w i]
-    (let [d (binding [spindel/*world* w] (spindel/deferred))
+    (let [d (spindel/with-world w (spindel/deferred))
           user (sci/create-ns 'user nil)]
       (sci/intern i user 'd d)
       (sci/intern i user 'release #(spindel/deliver! d 1))

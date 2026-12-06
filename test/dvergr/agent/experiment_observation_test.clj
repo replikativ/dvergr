@@ -38,7 +38,7 @@
                                              :invocations {offer (fn [& _] (throw (AssertionError. "Observation readmitted work")))}}}
         context {:control-room room :run-id parent :agent-program-ceiling authority
                  :deadline-nanos (+ (System/nanoTime) 30000000000)}
-        start #(binding [spindel/*world* (:ctx room)]
+        start #(spindel/with-world (:ctx room)
                  (subexperiment/start! room room team definition {} authority
                                        {:observation-ref offer :return-receipt? true}))]
     (try
@@ -112,7 +112,7 @@
                      :dataset (experiment/make-dataset {:id :feedback/data :environments [env]})
                      :candidates [(roster/agent team :echo)]})]
     (try
-      (let [receipt (binding [spindel/*world* (:ctx room)]
+      (let [receipt (spindel/with-world (:ctx room)
                       (subexperiment/start! room room team definition {} authority
                                             {:observation-ref offer :return-receipt? true}))
             result (observation/await! ctx (:job receipt) 0)

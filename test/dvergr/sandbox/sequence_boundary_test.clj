@@ -12,7 +12,7 @@
   (let [runtime (rctx/world)
         interpreter (sandbox/fork-for-session runtime)]
     (try
-      (binding [spindel/*world* runtime] (f runtime interpreter))
+      (spindel/with-world runtime (f runtime interpreter))
       (finally
         (sci/retire! interpreter)
         (spindel/release-world! runtime)))))

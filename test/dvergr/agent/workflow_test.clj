@@ -40,7 +40,7 @@
 (defmacro ^:private with-room [[sym id] & body]
   `(let [~sym (d/make-room {:id ~id :ctx (rctx/world) :store (memory/make)})]
      (try
-       (binding [spindel/*world* (:ctx ~sym)] (rreg/register! ~sym))
+       (spindel/with-world (:ctx ~sym) (rreg/register! ~sym))
        ~@body
        (finally
          (d/close-room! ~sym)))))
@@ -63,7 +63,7 @@
             (is (= 2 (count (:attempts result))))
             (testing "the job is a Run of the room, and its attempts are its children"
               (let [job-id (java.util.UUID/fromString job)
-                    tree (binding [spindel/*world* (:ctx room)]
+                    tree (spindel/with-world (:ctx room)
                            (run/runs room {:root-run-id job-id}))]
                 (is (= :workflow (:run/kind (first (filter #(= job-id (:run/id %)) tree)))))
                 (is (= 2 (count (filter #(= job-id (:run/parent %)) tree)))
@@ -99,20 +99,20 @@
 (deftest a-merge-is-pinned-to-the-reviewed-state
   (with-room [room :workflow-pin-test]
     (let [daemon {:execution-ctx (:ctx room)}
-          fork (binding [spindel/*world* (:ctx room)] (forks/fork! room))
+          fork (spindel/with-world (:ctx room) (forks/fork! room))
           fid (name (:id fork))]
       (with-redefs [forks/state-token (fn [_] "state-now")]
         (is (= "state-now" (:state (ops/invoke daemon dvergr.principal/local-principal :room/review {:room fid}))))
         (is (thrown-with-msg? clojure.lang.ExceptionInfo #"changed since it was reviewed"
                               (ops/invoke daemon dvergr.principal/local-principal :room/merge {:room fid :expect-state "state-then"})))
-        (is (some? (binding [spindel/*world* (:ctx room)] (rreg/lookup (:id fork))))
+        (is (some? (spindel/with-world (:ctx room) (rreg/lookup (:id fork))))
             "a refused merge leaves the fork open")
         (is (= fid (:merged (ops/invoke daemon dvergr.principal/local-principal :room/merge {:room fid :expect-state "state-now"}))))))))
 
 (deftest a-failed-merge-is-reported-as-a-failure
   (with-room [room :workflow-merge-fail-test]
     (let [daemon {:execution-ctx (:ctx room)}
-          fork (binding [spindel/*world* (:ctx room)] (forks/fork! room))]
+          fork (spindel/with-world (:ctx room) (forks/fork! room))]
       (with-redefs [forks/reconcile-merge! (fn [& _] {:ok? false :error "parent is gone"})]
         (is (thrown-with-msg? clojure.lang.ExceptionInfo #"failed: parent is gone"
                               (ops/invoke daemon dvergr.principal/local-principal :room/merge {:room (name (:id fork))}))))
@@ -127,7 +127,7 @@
         daemon {:execution-ctx (:ctx host)}
         room (d/make-room {:id :workflow-child :ctx (rctx/world) :store (memory/make)})]
     (try
-      (binding [spindel/*world* (:ctx host)] (rreg/register! room))
+      (spindel/with-world (:ctx host) (rreg/register! room))
       (with-redefs [workflow/candidates echo-candidates]
         (let [job (:id (ops/invoke daemon dvergr.principal/local-principal :workflow/start
                                    {:room "workflow-child" :task "summarise" :attempts 2
@@ -160,4 +160,4 @@
           (is discarded?)
           (is (= world (:world row)))
           (is (= :discarded (:run/settlement-status (run/run room run-id))))
-          (is (nil? (binding [spindel/*world* (:ctx room)] (rreg/lookup world)))))))))
+          (is (nil? (spindel/with-world (:ctx room) (rreg/lookup world)))))))))

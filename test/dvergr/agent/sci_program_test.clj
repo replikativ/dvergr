@@ -113,7 +113,7 @@
 (deftest a-real-sci-run-needs-no-model-and-records-its-inputs
   (let [room (discourse/make-room {:id :sci-value-test :ctx (rctx/world) :store (memory/make)})]
     (try
-      (binding [spindel/*world* (:ctx room)]
+      (spindel/with-world (:ctx room)
         (registry/register! room)
         (doseq [value [nil false :dvergr.agent.program/sci-timeout {:answer 42}]]
           (let [result @(program/hire! room
@@ -141,7 +141,7 @@
           revised (definition (str "(require '[org.replikativ.spindel.core :refer [task await]])\n"
                                    "(defn main [t] @(task (await (task t))))"))]
       (try
-        (binding [spindel/*world* (:ctx room)]
+        (spindel/with-world (:ctx room)
           (registry/register! room)
           (let [failed @(program/hire! room (team stored) :coordinator {:task :work :settlement :discard})]
             (is (= :failed (:run/status failed)))
@@ -162,7 +162,7 @@
                       ") handle (agent/hire! team :child {:task task :role :worker :settlement :discard})"
                       " result @(agent/result-spin handle)] (:run/value result)))"))]
     (try
-      (binding [spindel/*world* (:ctx room)]
+      (spindel/with-world (:ctx room)
         (registry/register! room)
         (let [h (program/hire-in! room room (team parent) :coordinator {:task :work :settlement :discard}
                                   {:delegation-policy policy})
@@ -179,7 +179,7 @@
 (deftest program-kind-refusal-precedes-world-or-wallet-admission
   (let [room (discourse/make-room {:id :sci-refusal-test :ctx (rctx/world) :store (memory/make)})]
     (try
-      (binding [spindel/*world* (:ctx room)]
+      (spindel/with-world (:ctx room)
         (with-redefs [world/open! (fn [& _] (throw (ex-info "unexpected world admission" {})))]
           (is (thrown-with-msg? clojure.lang.ExceptionInfo #"exceeds"
                                 (program/hire-in! room room
@@ -208,7 +208,7 @@
                         result @(agent/run-experiment! team exp {:resources {\"microUSD\" 20M \"model-dispatch\" 1M}})]
                     {:status (:status result) :entries (count (get-in result [:scorecard :scorecard/entries])) :job (:job result)}))")]
     (try
-      (binding [spindel/*world* (:ctx room)]
+      (spindel/with-world (:ctx room)
         (registry/register! room)
         (resource/install-unit! room {:symbol "model-dispatch" :name "Dispatches" :precision 0})
         (resource/mint! room {:id (random-uuid) :resources resources})
@@ -229,7 +229,7 @@
   (let [room (discourse/make-room {:id :sci-private-world-test :ctx (rctx/world) :store (memory/make)})
         code (definition "(def private-counter (atom 0)) (defn main [task] (spit \"/out/value.edn\" (pr-str task)) {:count (swap! private-counter inc) :file (slurp \"/out/value.edn\")})")]
     (try
-      (binding [spindel/*world* (:ctx room)]
+      (spindel/with-world (:ctx room)
         (registry/register! room)
         (workspace/ensure-workspace! room)
         (workspace/seed! room {"/out/value.edn" "trunk"})
@@ -245,7 +245,7 @@
         code (assoc (definition "(defn main [_] (try (loop [] (recur)) (catch Throwable _ :caught)))")
                     :timeout-ms 500)]
     (try
-      (binding [spindel/*world* (:ctx room)]
+      (spindel/with-world (:ctx room)
         (registry/register! room)
         (let [handle (program/hire! room (team code) :coordinator {:task nil :settlement :discard})
               result @handle]
@@ -266,7 +266,7 @@
                     (agent/hire! team :slow {:task :pending :settlement :discard})
                     (throw (ex-info \"source failed\" {}))))")]
     (try
-      (binding [spindel/*world* (:ctx room)]
+      (spindel/with-world (:ctx room)
         (registry/register! room)
         (let [h (program/hire-in! room room (team code) :coordinator {:task nil :settlement :discard}
                                   {:delegation-policy policy})
@@ -282,7 +282,7 @@
         entered (promise) release (promise) interrupted (promise) checked (promise)
         resources {"microUSD" 100M "model-dispatch" 2M}]
     (try
-      (binding [spindel/*world* (:ctx room)]
+      (spindel/with-world (:ctx room)
         (registry/register! room)
         (resource/install-unit! room {:symbol "model-dispatch" :name "Dispatches" :precision 0})
         (resource/mint! room {:id (random-uuid) :resources resources})
@@ -320,7 +320,7 @@
     (try
       (spit file "undecided")
       (with-redefs [git/safe-workspace-root (constantly (str dir))]
-        (binding [spindel/*world* (:ctx room)]
+        (spindel/with-world (:ctx room)
           (registry/register! room)
           (let [handle (program/hire! room (team (definition "(defn main [_] (spit \"decision\" \"edited\"))"))
                                       :coordinator {:task :repair :settlement :discard})
@@ -388,7 +388,7 @@
   (let [room (discourse/make-room {:id :nested-repairs :ctx (rctx/world) :store (memory/make)})
         observed (atom [])]
     (try
-      (binding [spindel/*world* (:ctx room)]
+      (spindel/with-world (:ctx room)
         (let [handle (start-nested-repairs! room observed)
               result @handle
               [marker status job-id] (:run/value result)
@@ -413,7 +413,7 @@
         release (promise)
         execute! source/execute!]
     (try
-      (binding [spindel/*world* (:ctx room)]
+      (spindel/with-world (:ctx room)
         (with-redefs [source/execute!
                       (fn [sci-ctx program task check!]
                         (let [result (execute! sci-ctx program task check!)]

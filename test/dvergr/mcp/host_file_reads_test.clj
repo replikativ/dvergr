@@ -203,7 +203,7 @@
           (is (get-in (tool send "room_read" {:room handle :path "identity.txt"}) [:result :isError]))
           (is (:error (send "resources/read" {:uri (str "room://" handle "/files/identity.txt")})))
           (is (= n (count @calls))))
-        (binding [spindel/*world* (:ctx room)]
+        (spindel/with-world (:ctx room)
           (let [before @calls
                 result (spindel/value
                         (spindel/task

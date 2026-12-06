@@ -272,7 +272,7 @@
        (is (= (:id root) (:thread-root-id c)) "the child takes its parent's root from the same batch")
        (is (= [(:id root) (:id root)] (mapv :thread-root-id (filter #(#{(:id root) (:id child)} (:id %)) (discourse/log room)))))
        (is (= ::discourse/post-in-body
-              (:type (ex-data (failure #(spindel/value (binding [spindel/*world* (:ctx room)]
+              (:type (ex-data (failure #(spindel/value (spindel/with-world (:ctx room)
                                                          (spindel/task (discourse/post-batch! room [(discourse/message :human :x "b" nil)])))
                                                        3000 nil))))))
        (is (nil? (discourse/close-room! room)))
@@ -311,7 +311,7 @@
   (fixture
    (fn [make!]
      (let [room (make! (keyword (str "host-only-" (random-uuid))))
-           in-body (fn [f] (:type (ex-data (failure #(spindel/value (binding [spindel/*world* (:ctx room)]
+           in-body (fn [f] (:type (ex-data (failure #(spindel/value (spindel/with-world (:ctx room)
                                                                       (spindel/task (f)))
                                                                     3000 nil)))))]
        (is (= ::host/requires-host (in-body #(room-scope/spawn! (:ctx room) nil (fn [] (spindel/task nil))))))
@@ -671,7 +671,7 @@
              foreign (spindel/fork! (:ctx room))
              in (fn [w] (count (filter #(identical? w %) @ticks)))]
          (spindel/swap-world! foreign assoc ::touched true)
-         (binding [spindel/*world* foreign] (spindel/task :touched))
+         (spindel/with-world foreign (spindel/task :touched))
          (Thread/sleep 200)
          (is (pos? (in (:ctx room))) "the room's runtime runs in its world")
          (is (zero? (in (:ctx fork))) "nor in the fork room's world")

@@ -26,7 +26,7 @@
                     (swap! log conj [:exit v]))))]
     (try
       (let [c (work/create! (:id room) (:incarnation room) (:ctx room) {} :latest {} work-fn)]
-        (binding [spindel/*world* (:ctx room)]
+        (spindel/with-world (:ctx room)
           (work/submit! c :a)
           (is (true? (deref a-entered 5000 false)))
           (work/submit! c :b)
@@ -46,7 +46,7 @@
                     value))]
     (try
       (let [c (work/create! (:id room) (:incarnation room) (:ctx room) {} :latest {} work-fn)]
-        (binding [spindel/*world* (:ctx room)]
+        (spindel/with-world (:ctx room)
           (work/submit! c :computation)
           (work/close! c)
           (is (true? (spindel/await-joined (work/completion c) 10000 false))))
@@ -58,7 +58,7 @@
 (deftest a-borrowed-task-fails-the-item-without-cancelling-the-task
   (let [room (d/make-room {:id (keyword (str "work-join-" (random-uuid))) :ctx (rctx/world) :store (memory/make)})]
     (try
-      (binding [spindel/*world* (:ctx room)]
+      (spindel/with-world (:ctx room)
         (let [gate (spindel/deferred)
               borrowed (spindel/task (spindel/await gate))
               c (work/create! (:id room) (:incarnation room) (:ctx room) {} :serial {} (constantly borrowed))]

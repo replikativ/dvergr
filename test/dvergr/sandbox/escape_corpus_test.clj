@@ -61,7 +61,7 @@
    `{:ok value}` or `{:err message}`. The binding is load-bearing — see the ns
    docstring."
   [sci-ctx ec code]
-  (binding [spindel/*world* ec]
+  (spindel/with-world ec
     (let [r (sandbox/eval-code sci-ctx code)]
       (if (:success r)
         {:ok (:value r)}
@@ -84,7 +84,7 @@
       (sdb/reset-conn!)
       (with-sandbox
         (fn [sci-ctx ec]
-          (let [room (binding [spindel/*world* ec]
+          (let [room (spindel/with-world ec
                        (d/make-room {:id :escape-room :ctx ec :store (mem/make)}))
                 created (str "escape-created-" (random-uuid))]
             (try
@@ -135,7 +135,7 @@
                         (finally
                           (rreg/set-discourse-root! previous)))))))
               (finally
-                (binding [spindel/*world* ec]
+                (spindel/with-world ec
                   (some-> (rreg/lookup (rstore/slug->room-id created)) d/close-room!))
                 (d/close-room! room))))))
       (finally
@@ -377,7 +377,7 @@
    approved each request. Nothing auto-approves by default, and an unapproved
    request would park waiting for a human."
   [ec]
-  (binding [spindel/*world* ec]
+  (spindel/with-world ec
     (deps/install-policy! (fn [_ _] :approve))))
 
 (deftest add-libs-cannot-open-host-eval-or-raw-http

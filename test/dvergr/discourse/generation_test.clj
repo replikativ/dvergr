@@ -85,7 +85,7 @@
   ;; the call's host work has exited (K3)
   (let [c (rctx/world)
         entered (promise) exited (atom false)
-        caller (binding [spindel/*world* c]
+        caller (spindel/with-world c
                  (spindel/task
                   (let [h (gen/future-handle c (fn [] (deliver entered true)
                                                  (try (Thread/sleep 60000)

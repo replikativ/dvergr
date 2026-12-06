@@ -486,7 +486,7 @@
          key (or session-key
                  (:id (require-workspace (geschichte/optional-workspace world))))
          path (session-path key)]
-     (binding [spindel/*world* world]
+     (spindel/with-world world
        (or (spindel/get-in-world world (conj path :session))
            (let [s (world-session world-of (conj path :state) (make-sandboxed-env {:cwd "/"}))]
              (get-in (spindel/update-in-world! world (conj path :session) #(or % s))
@@ -509,7 +509,7 @@
    this is keyed by workspace path."
   [chat-ctx]
   (let [world (chat-ctx/selected-execution-context chat-ctx)]
-    (binding [spindel/*world* world]
+    (spindel/with-world world
       (let [ws (require-workspace (default-workspace))
             key (:id ws)
             path (host-path key)]

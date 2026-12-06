@@ -69,12 +69,12 @@
         #(with-stub-provider
            (fn [& _] (swap! calls inc) {:status 200 :body (silent-stream closed)})
            (fn []
-             (let [t (binding [chat/*stream-idle-ms* 300
-                               spindel/*world* w]
-                       (spindel/task (host/stall-bounded
-                                      (try
-                                        (chat/chat [{:role "user" :content "hi"}] {:model "m" :provider :test-stream})
-                                        (finally (deliver worker-exited true))))))
+             (let [t (spindel/with-world w
+                       (binding [chat/*stream-idle-ms* 300]
+                         (spindel/task (host/stall-bounded
+                                        (try
+                                          (chat/chat [{:role "user" :content "hi"}] {:model "m" :provider :test-stream})
+                                          (finally (deliver worker-exited true)))))))
                    e (try (spindel/value t 10000 ::timeout) (catch clojure.lang.ExceptionInfo e e))]
                (is (= ::host/stalled (:type (ex-data e))) (pr-str e))
                (is (true? (spindel/await-joined t 5000 false)) "the call joined")
@@ -111,7 +111,7 @@
     (fn []
       (let [w (rctx/world)]
         (try
-          (is (= "ok" (:content (spindel/value (binding [spindel/*world* w]
+          (is (= "ok" (:content (spindel/value (spindel/with-world w
                                                  (spindel/task (host/stall-bounded
                                                                 (chat/chat [{:role "user" :content "hi"}]
                                                                            {:model "m" :provider :test-stream}))))

@@ -131,9 +131,9 @@
   "Hire the worker in `r`'s Room whose model steps are `steps`; await its end."
   [{:keys [room]} steps & [{:keys [settlement] :or {settlement :discard}}]]
   (with-redefs [chat-agent/run-agent-turn! (fn [chat-ctx opts] ((nth steps (:turn-number opts)) chat-ctx opts))]
-    (let [handle (binding [spindel/*world* (:ctx room)]
+    (let [handle (spindel/with-world (:ctx room)
                    (program/hire! room team :worker {:task "checkpoint" :settlement settlement}))]
-      [(program/run-id handle) (binding [spindel/*world* (:ctx room)] (deref handle 120000 ::timeout))])))
+      [(program/run-id handle) (spindel/with-world (:ctx room) (deref handle 120000 ::timeout))])))
 
 (defn- write-kb! [r w value]
   (let [conn (:conn (systems/system w (:kb r)))]
@@ -300,7 +300,7 @@
         at-2 (atom nil)
         returned? (atom nil)
         steps [(fn [c opts]
-                 (reset! child (binding [spindel/*world* (:ctx room)]
+                 (reset! child (spindel/with-world (:ctx room)
                                  (program/hire-in! room (get-in opts [:tool-ctx :room]) team :worker
                                                    {:task "child" :parent-run (:run-id opts) :settlement :discard})))
                  (say c "hired")
@@ -310,7 +310,7 @@
                  (deliver child-gate true)
                  ;; the child's end is published under the lifecycle lock that
                  ;; also records its return to the family
-                 (binding [spindel/*world* (:ctx room)] (await! @child 60000 "the child Run's end"))
+                 (spindel/with-world (:ctx room) (await! @child 60000 "the child Run's end"))
                  (reset! returned? (run/family-quiescent? (:run-id opts)))
                  (say c "child returned")
                  :continue)
@@ -326,9 +326,9 @@
                       (do (await! child-gate 60000 "the parent's release of the child")
                           (say chat-ctx "child done") :complete)))]
       (try
-        (let [handle (binding [spindel/*world* (:ctx room)]
+        (let [handle (spindel/with-world (:ctx room)
                        (program/hire! room team :worker {:task "parent" :settlement :discard}))
-              result (binding [spindel/*world* (:ctx room)] (deref handle 120000 ::timeout))]
+              result (spindel/with-world (:ctx room) (deref handle 120000 ::timeout))]
           (is (= :completed (:run/status result)) (pr-str (select-keys result [:run/status :run/error])))
           (is (true? @returned?) "the child returned")
           (is (nil? @at-1) "no checkpoint while the child was out")
@@ -373,7 +373,7 @@
 (deftest pin!-is-idempotent-by-comparing-heads
   (let [r (room! "ckpt-pins")
         room (:room r)
-        rw (binding [spindel/*world* (:ctx room)] (world/open! room (random-uuid) :discard))
+        rw (spindel/with-world (:ctx room) (world/open! room (random-uuid) :discard))
         ww (:ctx (:work rw))
         kb0 (write-kb! r ww 0)
         conn (workspace r ww)

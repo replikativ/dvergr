@@ -144,7 +144,7 @@
         (chat-context/add-message! chat-ctx {:role :system :content system}))
       (doseq [{:keys [role content]} messages]
         (chat-context/add-message! chat-ctx {:role role :content content}))
-      (let [outcome (binding [spindel/*world* (:ctx room)]
+      (let [outcome (spindel/with-world (:ctx room)
                       (chat-agent/run-agent-turn!
                        chat-ctx {:provider provider :model model
                                  :tools tool-map

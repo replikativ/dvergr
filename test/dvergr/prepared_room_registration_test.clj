@@ -52,7 +52,7 @@
   "`(f)` called inside a task body (of a world of its own); its value."
   [f]
   (let [w (spindel/world) result (promise)]
-    (binding [spindel/*world* w]
+    (spindel/with-world w
       (spindel/task (deliver result (f))))
     (try (deref result 3000 ::timeout)
          (finally (spindel/release-world! w)))))

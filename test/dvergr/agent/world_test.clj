@@ -16,7 +16,7 @@
 
 (defn- with-parent [f]
   (let [parent (d/make-room {:id (keyword (str "workspace-settle-" (random-uuid))) :ctx (rctx/world) :store (memory/make)})
-        connection (binding [spindel/*world* (:ctx parent)]
+        connection (spindel/with-world (:ctx parent)
                      (:conn (catalog/ensure-workspace! parent)))]
     (try
       (catalog/seed! parent {"/old.txt" "remove" "/keep.txt" "unchanged"})
@@ -24,7 +24,7 @@
       (finally (d/close-room! parent) (db/release connection)))))
 
 (defn- pending-files! [room]
-  (binding [spindel/*world* (:ctx room)]
+  (spindel/with-world (:ctx room)
     (let [filesystem (workspace/filesystem (workspace/current-workspace (:ctx room)))]
       (fs/mkdir filesystem "/out")
       (with-open [sink (fs/-open-sink filesystem "/out/run.bin" false)]
@@ -33,7 +33,7 @@
       (fs/delete filesystem "/old.txt"))))
 
 (defn- tree [room]
-  (binding [spindel/*world* (:ctx room)]
+  (spindel/with-world (:ctx room)
     (repo/worktree (:conn (workspace/current-workspace (:ctx room))))))
 
 (deftest automatic-settlement-commits-binary-mode-and-deletion-after-quiescence
@@ -48,7 +48,7 @@
           (let [after (tree parent)]
             (is (= #{"out/run.bin" "keep.txt"} (set (keys after))))
             (is (= 0x81ED (get-in after ["out/run.bin" :mode])))
-            (binding [spindel/*world* (:ctx parent)]
+            (spindel/with-world (:ctx parent)
               (is (= [0 -1 -128 10 42]
                      (vec (content/read-by-id (:conn (workspace/current-workspace (:ctx parent)))
                                               (get-in after ["out/run.bin" :content])))))))
@@ -60,7 +60,7 @@
       (let [w (world/open! parent (random-uuid) :automatic)]
         (try
           (pending-files! (:work w))
-          (binding [spindel/*world* (:ctx parent)]
+          (spindel/with-world (:ctx parent)
             (fs/write-string! (workspace/filesystem (workspace/current-workspace (:ctx parent))) "/dirty.txt" "parent change" false))
           (let [result (world/settle! w :completed)]
             (is (= :review (:status result)))

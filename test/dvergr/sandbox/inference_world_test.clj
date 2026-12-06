@@ -185,7 +185,7 @@
                             (funded {:world-policy :fresh :grant-microdollars 10})))
       (is (thrown-with-msg? clojure.lang.ExceptionInfo #"positive number"
                             (funded {:world-policy :fork :grant-microdollars -1})))
-      (binding [spindel/*world* w]
+      (spindel/with-world w
         (is (thrown-with-msg? clojure.lang.ExceptionInfo #"no budget"
                               (funded {:world-policy :fork :grant-microdollars 10}))))
       (is (= ::data-ns/world-opts-refused

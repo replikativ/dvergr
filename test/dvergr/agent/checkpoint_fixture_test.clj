@@ -29,7 +29,7 @@
                (evaluation/with-checkpoint-fixture!
                  room room selected
                  (fn []
-                   (let [child (:conn (workspace/current-workspace spindel/*world*))]
+                   (let [child (:conn (workspace/current-workspace (spindel/current-world)))]
                      (repo/write! child "case.md" (bytes/utf8 "CASE-ONLY"))
                      (repo/stage-all! child)
                      (repo/commit! child {:message "Build selected case"})
@@ -55,7 +55,7 @@
            _ (reset! @#'lifetime/cleanup-refusal (ex-info "Test cleanup refusal" {:private/owner (atom conn)}))
            error (failure #(evaluation/with-checkpoint-fixture!
                              room room selected
-                             (fn [] (systems/system spindel/*world* "workspace") (atom :not-portable))))
+                             (fn [] (systems/system (spindel/current-world) "workspace") (atom :not-portable))))
            token (:cleanup/token (ex-data error))]
        (try
          (is (= ::evaluation/checkpoint-fixture-cleanup-required (:type (ex-data error))))

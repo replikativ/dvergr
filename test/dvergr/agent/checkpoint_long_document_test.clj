@@ -71,7 +71,7 @@
                                        :ctx (rctx/world)
                                        :store (datahike-store/make conn)})]
         (try
-          (binding [spindel/*world* (:ctx room)]
+          (spindel/with-world (:ctx room)
             (f room conn))
           (finally
             (discourse/close-room! room)

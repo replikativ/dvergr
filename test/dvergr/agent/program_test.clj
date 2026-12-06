@@ -129,7 +129,7 @@
                                 {:id :candidate :program {:kind :scripted :reply "must not run"}})]
     (try
       (resource/mint! room {:id (random-uuid) :resources {resource/microdollars 100M}})
-      (binding [spindel/*world* (:ctx room)]
+      (spindel/with-world (:ctx room)
         (with-redefs [resource/allocate-run!
                       (fn [& args] (deliver entered true) @release (apply allocate args))]
           (let [handle (program/hire-prepared-in!
@@ -209,9 +209,9 @@
   (let [room (test-room :program-hire)
         team (test-roster)]
     (try
-      (let [handle (binding [spindel/*world* (:ctx room)]
+      (let [handle (spindel/with-world (:ctx room)
                      (program/hire! room team :analyst {:task "investigate"}))
-            result (binding [spindel/*world* (:ctx room)] @handle)
+            result (spindel/with-world (:ctx room) @handle)
             durable (program/observe room handle)
             messages (d/messages room {:limit 10})
             trigger (first (filter #(= (:run/trigger durable) (:id %)) messages))
@@ -249,7 +249,7 @@
     (try
       (resource/mint! room {:id (random-uuid)
                             :resources {resource/microdollars 10M}})
-      (let [handle (binding [spindel/*world* (:ctx room)]
+      (let [handle (spindel/with-world (:ctx room)
                      (program/hire! room team :worker
                                     {:task :work
                                      :resources {resource/microdollars 4M}}))]
@@ -259,7 +259,7 @@
         (is (= {resource/microdollars 6M} (resource/balance room)))
         (is (= :completed
                (:run/status
-                (binding [spindel/*world* (:ctx room)] @handle))))
+                (spindel/with-world (:ctx room) @handle))))
         ;; Public completion is durability-first: unused authority has already
         ;; returned through the stable receipt before the handle resolves.
         (is (= {resource/microdollars 10M} (resource/balance room)))
@@ -402,14 +402,14 @@
       (with-redefs-fn
         {#'program/execute-program execute-program}
         (fn []
-          (binding [spindel/*world* (:ctx room)]
+          (spindel/with-world (:ctx room)
             (let [parent (program/hire!
                           room team :parent
                           {:task :coordinate
                            :resources {resource/microdollars 10M}})
                   [rc parent-work] (deref parent-runtime 2000
                                           [::timeout nil])
-                  child (binding [spindel/*world* (:ctx parent-work)]
+                  child (spindel/with-world (:ctx parent-work)
                           (#'program/own-child!
                            rc
                            #(do
@@ -428,7 +428,7 @@
                      (resource/run-balance room (program/run-id child))))
               (is (= :child-done
                      (:run/value
-                      (binding [spindel/*world* (:ctx parent-work)]
+                      (spindel/with-world (:ctx parent-work)
                         (deref child 5000 ::timeout)))))
               (is (= :parent-done (:run/value (deref parent 5000 ::timeout))))
               (is (= {resource/microdollars 10M} (resource/balance room)))
@@ -466,7 +466,7 @@
       (with-redefs-fn
         {#'program/execute-program execute-program}
         (fn []
-          (binding [spindel/*world* (:ctx room)]
+          (spindel/with-world (:ctx room)
             (let [parent (program/hire!
                           room team :parent
                           {:task :coordinate
@@ -475,7 +475,7 @@
                                           [::timeout nil])
                   child-future
                   (future
-                    (binding [spindel/*world* (:ctx parent-work)]
+                    (spindel/with-world (:ctx parent-work)
                       (#'program/own-child!
                        rc
                        #(do
@@ -496,7 +496,7 @@
                 (is (not= ::timeout child))
                 (is (run/cancel-requested? (program/run-id child)))
                 (let [child-result
-                      (binding [spindel/*world* (:ctx parent-work)]
+                      (spindel/with-world (:ctx parent-work)
                         (deref child 4000 ::timeout))]
                   (is (= :cancelled (:run/status child-result))
                       (pr-str {:result child-result
@@ -518,7 +518,7 @@
       (resource/mint! room {:id (random-uuid)
                             :resources {resource/microdollars 3M}})
       (is (thrown? Throwable
-                   (binding [spindel/*world* (:ctx room)]
+                   (spindel/with-world (:ctx room)
                      (program/hire! room team :analyst
                                     {:task :too-expensive
                                      :resources {resource/microdollars 4M}}))))
@@ -555,7 +555,7 @@
                ;; Simulate transport/process acknowledgement loss after the
                ;; PResourceStore transaction and stable receipt committed.
                (throw (ex-info "lost allocation acknowledgement" {})))]
-             (binding [spindel/*world* (:ctx room)]
+             (spindel/with-world (:ctx room)
                (program/hire! room team :analyst
                               {:task :uncertain-allocation
                                :resources {resource/microdollars 2M}})))))
@@ -580,14 +580,14 @@
         team (test-roster)]
     (try
       (let [handle
-            (binding [spindel/*world* (:ctx room)]
+            (spindel/with-world (:ctx room)
               (program/hire-prepared-in!
                room room team :analyst
                {:task :fixture-fails
                 :resources {resource/microdollars 1M}}
                (fn [_]
                  (throw (ex-info "fixture failed" {})))))
-            result (binding [spindel/*world* (:ctx room)]
+            result (spindel/with-world (:ctx room)
                      (deref handle 5000 ::timeout))
             durable (program/observe room handle)]
         (is (not= ::timeout result))
@@ -604,13 +604,13 @@
         team (test-roster)]
     (try
       (let [handle
-            (binding [spindel/*world* (:ctx room)]
+            (spindel/with-world (:ctx room)
               (program/hire-prepared-in!
                room room team :analyst
                {:task :too-expensive
                 :resources {resource/microdollars 1M}}
                (constantly nil)))
-            result (binding [spindel/*world* (:ctx room)]
+            result (spindel/with-world (:ctx room)
                      (deref handle 5000 ::timeout))
             durable (program/observe room handle)]
         (is (not= ::timeout result))
@@ -640,21 +640,21 @@
           {:receipt :committed})
         resource/run-balance (fn [& _] {})]
         (let [handle
-              (binding [spindel/*world* (:ctx room)]
+              (spindel/with-world (:ctx room)
                 (program/hire-prepared-in!
                  room room team :analyst
                  {:task :allocated-off-drain
                   :resources {resource/microdollars 1M}}
                  (constantly nil)))]
           (is (= true (deref allocation-entered 2000 ::timeout)))
-          (binding [spindel/*world* (:ctx room)]
+          (spindel/with-world (:ctx room)
             (spindel/task (deliver drain-progress true)))
           (is (= true (deref drain-progress 500 ::timeout))
               "the Room execution context remains reactive during allocation")
           (deliver release-allocation true)
           (is (= :completed
                  (:run/status
-                  (binding [spindel/*world* (:ctx room)]
+                  (spindel/with-world (:ctx room)
                     (deref handle 5000 ::timeout)))))))
       (finally
         (deliver release-allocation true)
@@ -665,12 +665,12 @@
         team (test-roster)]
     (try
       (testing "review retains an inspectable fork after execution"
-        (let [handle (binding [spindel/*world* (:ctx room)]
+        (let [handle (spindel/with-world (:ctx room)
                        (program/hire! room team :analyst
                                       {:task "proposal" :settlement :review}))
-              result (binding [spindel/*world* (:ctx room)] @handle)
+              result (spindel/with-world (:ctx room) @handle)
               durable (program/observe room handle)
-              fork (binding [spindel/*world* (:ctx room)]
+              fork (spindel/with-world (:ctx room)
                      (registry/lookup (:run/world durable)))]
           (is (= :completed (:run/status result)))
           (is (= :review (:run/settlement-status result)))
@@ -678,19 +678,19 @@
           (is (= (:run/id durable) (some-> fork :meta deref :run-id)))
           (is (= :open (:fork/status (d/fork-descriptor fork))))
           (is (d/room-closed? fork) "a reviewed Run world's runtime ended with its Run")
-          (let [action (binding [spindel/*world* (:ctx room)]
+          (let [action (spindel/with-world (:ctx room)
                          (forks/merge! fork))]
             (is (:ok? action) (pr-str action)))
           (is (= :merged (:fork/status (d/fork-descriptor fork))))
           (is (= :merged (:run/settlement-status
                           (program/observe room handle))))))
       (testing "review authority can be promoted to durable governance"
-        (let [handle (binding [spindel/*world* (:ctx room)]
+        (let [handle (spindel/with-world (:ctx room)
                        (program/hire! room team :analyst
                                       {:task "governed proposal" :settlement :review}))
-              _result (binding [spindel/*world* (:ctx room)] @handle)
+              _result (spindel/with-world (:ctx room) @handle)
               durable (program/observe room handle)
-              fork (binding [spindel/*world* (:ctx room)]
+              fork (spindel/with-world (:ctx room)
                      (registry/lookup (:run/world durable)))
               proposal-id (random-uuid)
               prepared (atom nil)
@@ -707,14 +707,14 @@
                                     [:fork/settlement :status])))
           (is (true? (forks/release-adoption! transfer)))))
       (testing "discard removes a successful work plane"
-        (let [handle (binding [spindel/*world* (:ctx room)]
+        (let [handle (spindel/with-world (:ctx room)
                        (program/hire! room team :analyst
                                       {:task "ephemeral" :settlement :discard}))
-              result (binding [spindel/*world* (:ctx room)] @handle)
+              result (spindel/with-world (:ctx room) @handle)
               durable (program/observe room handle)]
           (is (= :discarded (:run/settlement-status result)))
           (is (= :policy (:run/settlement-reason durable)))
-          (is (binding [spindel/*world* (:ctx room)]
+          (is (spindel/with-world (:ctx room)
                 (nil? (registry/lookup (:run/world durable)))))))
       (finally
         (d/close-room! room)))))
@@ -723,7 +723,7 @@
   (let [room (test-room :program-compose)
         team (test-roster)]
     (try
-      (binding [spindel/*world* (:ctx room)]
+      (spindel/with-world (:ctx room)
         (let [a (program/hire! room team :analyst {:task "research"})
               b (program/hire! room team :reviewer {:task {:review "claim"}})
               joined (spindel/task
@@ -736,19 +736,19 @@
 (deftest recursive-hire-separates-control-room-from-immediate-world-parent
   (let [control-room (test-room :program-recursive-control)
         parent-run (:run/id (run/start! control-room :orchestrator (random-uuid) nil))
-        parent-world (binding [spindel/*world* (:ctx control-room)]
+        parent-world (spindel/with-world (:ctx control-room)
                        (world/open! control-room parent-run :review))
         work-parent (:work parent-world)
         team (test-roster)]
     (try
-      (let [handle (binding [spindel/*world* (:ctx work-parent)]
+      (let [handle (spindel/with-world (:ctx work-parent)
                      (program/hire-in! control-room work-parent team :analyst
                                        {:task "nested"
                                         :parent-run parent-run
                                         :settlement :review}))
-            result (binding [spindel/*world* (:ctx work-parent)] @handle)
+            result (spindel/with-world (:ctx work-parent) @handle)
             durable (program/observe control-room handle)
-            child-world (binding [spindel/*world* (:ctx work-parent)]
+            child-world (spindel/with-world (:ctx work-parent)
                           (registry/lookup (:run/world durable)))]
         (is (= :completed (:run/status result)))
         (is (= parent-run (:run/parent durable)))
@@ -756,12 +756,12 @@
         (is (= (:id work-parent) (:parent-id child-world))
             "the nested world settles only into its immediate parent")
         (is (= (:run/id durable) (:run-id @(:meta child-world))))
-        (binding [spindel/*world* (:ctx work-parent)]
+        (spindel/with-world (:ctx work-parent)
           (d/discard child-world)))
       (finally
         (run/await-family! control-room parent-run)
         (run/finish! parent-run :completed)
-        (binding [spindel/*world* (:ctx control-room)]
+        (spindel/with-world (:ctx control-room)
           (d/discard work-parent))
         (d/close-room! control-room)))))
 
@@ -795,11 +795,11 @@
                            (when-let [e @failure] (throw e)))
                          {:done true})}
         run! (fn [opts]
-               (let [handle (binding [spindel/*world* (:ctx room)]
+               (let [handle (spindel/with-world (:ctx room)
                               (program/hire-prepared-in! room room team :candidate
                                                          (merge {:task "protocol" :settlement :discard} opts)
                                                          nil protocol))
-                     owned (binding [spindel/*world* (:ctx room)] (program/owned-result handle))]
+                     owned (spindel/with-world (:ctx room) (program/owned-result handle))]
                  (try (spindel/value owned 30000 ::timeout) (catch Throwable t t))))]
     (try
       (resource/install-unit! room {:symbol resource/model-dispatches
@@ -833,7 +833,7 @@
         team (test-roster)
         cleaned (atom [])]
     (try
-      (binding [spindel/*world* (:ctx room)]
+      (spindel/with-world (:ctx room)
         (let [handle
               (program/hire-prepared-in!
                room room team :analyst
@@ -854,7 +854,7 @@
         team (test-roster)
         cleaned (atom [])]
     (try
-      (binding [spindel/*world* (:ctx room)]
+      (spindel/with-world (:ctx room)
         (let [handle
               (program/hire-prepared-in!
                room room team :analyst
@@ -898,7 +898,7 @@
         cleaned (promise)
         release-worker (java.util.concurrent.CountDownLatch. 1)]
     (try
-      (binding [spindel/*world* (:ctx room)]
+      (spindel/with-world (:ctx room)
         (let [handle (program/hire-prepared-in!
                       room room team :analyst {:task :work :settlement :discard}
                       (fn [{register! :register-cleanup!}]
@@ -934,7 +934,7 @@
     (.shutdownNow rejecting-executor)
     (try
       (set-agent-send-off-executor! rejecting-executor)
-      (binding [spindel/*world* (:ctx room)]
+      (spindel/with-world (:ctx room)
         (let [handle (program/hire-prepared-in!
                       room room team :analyst
                       {:task :work :settlement :discard}
@@ -958,7 +958,7 @@
         entered (promise)
         cleaned (atom [])]
     (try
-      (binding [spindel/*world* (:ctx room)]
+      (spindel/with-world (:ctx room)
         (let [handle
               (program/hire-prepared-in!
                room room team :analyst
@@ -1000,7 +1000,7 @@
                           (when-not released? (recur))))
                       (deliver allocation-returned true))
                     resource/run-balance (fn [& _] {})]
-        (binding [spindel/*world* (:ctx room)]
+        (spindel/with-world (:ctx room)
           (let [handle
                 (program/hire-prepared-in!
                  room room team :analyst
@@ -1033,7 +1033,7 @@
               {:id :slow
                :program {:kind :scripted :delay-ms 500 :reply "too late"}})]
     (try
-      (binding [spindel/*world* (:ctx room)]
+      (spindel/with-world (:ctx room)
         (let [handle (program/hire! room team :slow {:task "stop"})]
           (is (some? (program/observe room handle))
               "hire! returns only after durable admission")
@@ -1051,7 +1051,7 @@
         team (test-roster)
         parent-id (:run/id (run/start! room :orchestrator (random-uuid) nil))]
     (try
-      (binding [spindel/*world* (:ctx room)]
+      (spindel/with-world (:ctx room)
         (let [handle (program/hire! room team :analyst
                                     {:task "child" :parent-run parent-id})]
           @handle
@@ -1065,7 +1065,7 @@
   (let [room (test-room :program-validation)
         team (test-roster)]
     (try
-      (binding [spindel/*world* (:ctx room)]
+      (spindel/with-world (:ctx room)
         (is (thrown? clojure.lang.ExceptionInfo
                      (program/hire! room team :missing {:task "work"})))
         (is (thrown? clojure.lang.ExceptionInfo
@@ -1092,7 +1092,7 @@
     (try
       (run/close-room-admission! room)
       (with-redefs [d/post! (fn [& _] (swap! posts inc))]
-        (binding [spindel/*world* (:ctx room)]
+        (spindel/with-world (:ctx room)
           (is (thrown-with-msg?
                clojure.lang.ExceptionInfo
                #"admission is closed"
@@ -1119,7 +1119,7 @@
                               (original-post target message))]
         (let [hire-future
               (future
-                (binding [spindel/*world* (:ctx room)]
+                (spindel/with-world (:ctx room)
                   (program/hire! room team :slow {:task "racing close"})))
               _ (is (= true (deref entered-post 5000 ::timeout)))
               admitted-id (:run/id (first (run/active-runs (:id room))))
@@ -1176,7 +1176,7 @@
         (fn []
           (let [hire-future
                 (future
-                  (binding [spindel/*world* (:ctx room)]
+                  (spindel/with-world (:ctx room)
                     (program/hire! room team :slow {:task "racing close"})))
                 _ (is (= true (deref entered-post 5000 ::timeout)))
                 admitted-id (:run/id (first (run/active-runs (:id room))))
@@ -1204,7 +1204,7 @@
               {:id :slow
                :program {:kind :scripted :delay-ms 500 :reply "too late"}})]
     (try
-      (binding [spindel/*world* (:ctx room)]
+      (spindel/with-world (:ctx room)
         (dotimes [_ 10]
           (let [handle (program/hire! room team :slow {:task "race"})]
             (is (= :winner (spindel/value (spindel/task (spindel/await-any [(spindel/task :winner)
@@ -1228,7 +1228,7 @@
               {:id :slow
                :program {:kind :scripted :delay-ms 2000 :reply "too late"}})]
     (try
-      (binding [spindel/*world* (:ctx room)]
+      (spindel/with-world (:ctx room)
         (dotimes [_ 5]
           (let [handle (program/hire! room team :slow {:task "race"})
                 consumer (program/owned-result (random-uuid) handle)]
@@ -1252,7 +1252,7 @@
                   {:id :slow
                    :program {:kind :scripted :delay-ms 5000 :reply :slow}}))]
     (try
-      (binding [spindel/*world* (:ctx room)]
+      (spindel/with-world (:ctx room)
         (let [fast (program/hire! room team :fast {:task :solve})
               slow (program/hire! room team :slow {:task :solve})]
           (is (= :fast
@@ -1276,7 +1276,7 @@
               {:id :slow
                :program {:kind :scripted :delay-ms 75 :reply "shared"}})]
     (try
-      (binding [spindel/*world* (:ctx room)]
+      (spindel/with-world (:ctx room)
         (let [handle (program/hire! room team :slow {:task "observe"})
               observer (fn [] (spindel/task (spindel/await (program/result handle))))]
           (is (= :winner (spindel/value (spindel/task (spindel/await-any [(spindel/task :winner) (observer)])))))
@@ -1294,7 +1294,7 @@
               (roster/make-roster)
               {:id :worker :program {:kind :scripted :reply "durable"}})]
     (try
-      (binding [spindel/*world* (:ctx room)]
+      (spindel/with-world (:ctx room)
         (let [handle (program/hire! room team :worker {:task "persist"})]
           (is (= ::timeout (deref handle 100 ::timeout))
               "completion remains unresolved while its terminal receipt fails")
@@ -1314,7 +1314,7 @@
         team (test-roster)
         deliveries (atom 0)]
     (try
-      (binding [spindel/*world* (:ctx room)]
+      (spindel/with-world (:ctx room)
         (d/join room
                 (d/participant
                  {:id :analyst
@@ -1333,11 +1333,11 @@
               {:id :slow
                :program {:kind :scripted :delay-ms 500 :reply "done"}})]
     (try
-      (let [handle (binding [spindel/*world* (:ctx b)]
+      (let [handle (spindel/with-world (:ctx b)
                      (program/hire! b team :slow {:task "private"}))]
         (is (false? (program/cancel! a (program/run-id handle))))
         (is (true? (program/cancel! b (program/run-id handle))))
-        (binding [spindel/*world* (:ctx b)] @handle)
+        (spindel/with-world (:ctx b) @handle)
         (is (= :cancelled (:run/status (program/observe b handle)))))
       (finally
         (d/close-room! a)
@@ -1349,19 +1349,19 @@
         ;; a host fork of the room's world: not the world that hired the Run
         fork-ctx (spindel/fork! (:ctx room))]
     (try
-      (let [handle (binding [spindel/*world* (:ctx room)]
+      (let [handle (spindel/with-world (:ctx room)
                      (program/hire! room team :analyst {:task "owned"}))]
         (is (thrown-with-msg?
              clojure.lang.ExceptionInfo
              #"another world"
-             (binding [spindel/*world* fork-ctx]
+             (spindel/with-world fork-ctx
                (program/result handle))))
         (is (thrown-with-msg?
              clojure.lang.ExceptionInfo
              #"another world"
-             (binding [spindel/*world* fork-ctx]
+             (spindel/with-world fork-ctx
                (program/cancel! handle))))
-        (binding [spindel/*world* (:ctx room)]
+        (spindel/with-world (:ctx room)
           (is (= :completed (:run/status @handle)))))
       (finally
         (spindel/release-world! fork-ctx)
@@ -1378,7 +1378,7 @@
         watch-key (Object.)]
     (run/watch-runs! watch-key #(swap! events conj %))
     (try
-      (let [handle (binding [spindel/*world* (:ctx fork)]
+      (let [handle (spindel/with-world (:ctx fork)
                      (program/hire! fork team :slow {:task "discard"}))
             id (program/run-id handle)]
         (d/discard fork)
@@ -1389,7 +1389,7 @@
                                   (= id (:run/id run)))
                          (:run/status run)))
                      @events)))
-        (is (binding [spindel/*world* (:ctx parent)]
+        (is (spindel/with-world (:ctx parent)
               (nil? (registry/lookup (:id fork))))))
       (finally
         (run/unwatch-runs! watch-key)
@@ -1401,7 +1401,7 @@
               (roster/make-roster)
               {:id :slow
                :program {:kind :scripted :delay-ms 500 :reply "too late"}})
-        handle (binding [spindel/*world* (:ctx room)]
+        handle (spindel/with-world (:ctx room)
                  (program/hire! room team :slow {:task "close"}))]
     (d/close-room! room)
     (is (empty? (run/active-runs (:id room))))
@@ -1480,14 +1480,14 @@
       (with-redefs-fn
         {#'program/execute-program execute-program}
         (fn []
-          (binding [spindel/*world* (:ctx room)]
+          (spindel/with-world (:ctx room)
             (let [parent (program/hire! room team :parent
                                         {:task :coordinate :resources {resource/microdollars 1000M}})
                   parent-id (program/run-id parent)
                   [rc parent-work] (deref parent-runtime 5000 [::timeout nil])
                   grants (budget/split {resource/microdollars 1000M} {:candidate 1/2 :judge 1/4})
                   child (fn [role]
-                          (binding [spindel/*world* (:ctx parent-work)]
+                          (spindel/with-world (:ctx parent-work)
                             (#'program/own-child!
                              rc
                              #(program/hire-in! room parent-work team :worker
@@ -1507,7 +1507,7 @@
                         :unassigned {resource/microdollars 7M}}
                        (budget/spend-by-role room parent-id))))
               (deliver release-workers true)
-              (binding [spindel/*world* (:ctx parent-work)]
+              (spindel/with-world (:ctx parent-work)
                 (deref candidate 5000 ::timeout)
                 (deref judge 5000 ::timeout))
               (deliver release-parent true)
@@ -1636,11 +1636,11 @@
                                       (swap! calls conj opts)
                                       {:content "" :usage {:input-tokens 0 :output-tokens 0}
                                        :stop-reason :end-turn})]
-        (let [handle (binding [spindel/*world* (:ctx room)]
+        (let [handle (spindel/with-world (:ctx room)
                        (program/hire! room team :worker
                                       {:task "No hidden calls" :settlement :discard
                                        :resources {resource/cli-run-admissions 1M}}))
-              result (binding [spindel/*world* (:ctx room)] @handle)]
+              result (spindel/with-world (:ctx room) @handle)]
           (is (= :failed (:run/status result)))
           (is (= 2 (count @calls)) (pr-str result))
           (is (every? #(= :text (:execution-mode %)) @calls))
@@ -1673,11 +1673,11 @@
                       (chat-context/account-tokens! ctx :output-tokens 1 {:model model})
                       (chat-context/add-message! ctx {:role :assistant :content "Tool calls: [fixture]"})
                       turn-outcome/repeated-tool-call)]
-        (let [handle (binding [spindel/*world* (:ctx room)]
+        (let [handle (spindel/with-world (:ctx room)
                        (program/hire! room team :worker
                                       {:task "produce a file" :settlement :discard
                                        :limits {:required-outputs ["/out/missing"]}}))
-              result (binding [spindel/*world* (:ctx room)] @handle)
+              result (spindel/with-world (:ctx room) @handle)
               durable (run/run room (program/run-id handle))]
           (is (= :failed (:run/status result) (:run/status durable)))
           (is (= :repeated-tool-call (:run/reason result) (:run/reason durable)))
@@ -1735,10 +1735,10 @@
                           (chat-context/add-message!
                            chat-ctx {:role :assistant :content "The result is 2."})
                           :complete)))]
-        (let [handle (binding [spindel/*world* (:ctx room)]
+        (let [handle (spindel/with-world (:ctx room)
                        (program/hire! room team :researcher
                                       {:task "calculate"}))
-              result (binding [spindel/*world* (:ctx room)] @handle)
+              result (spindel/with-world (:ctx room) @handle)
               durable (program/observe room handle)
               messages (d/messages room {:limit 20})
               activity (first (filter #(= :_activity (:to %)) messages))]
@@ -1812,9 +1812,9 @@
                               :continue)
                         (do (vswap! chat-agent/*run-activity* assoc :silent? true)
                             :complete)))]
-        (let [handle (binding [spindel/*world* (:ctx room)]
+        (let [handle (spindel/with-world (:ctx room)
                        (program/hire! room team :booker {:task "book"}))
-              result (binding [spindel/*world* (:ctx room)] @handle)]
+              result (spindel/with-world (:ctx room) @handle)]
           (is (= :completed (:run/status result)))
           (is (= "" (:run/value result)))
           (is (= [true true true] @bound) "every step of the Run sees its activity")))
@@ -1856,9 +1856,9 @@
                          :tool-calls nil
                          :usage {:input-tokens 0 :output-tokens 0}
                          :stop-reason :end-turn}))]
-        (let [root (binding [spindel/*world* (:ctx room)]
+        (let [root (spindel/with-world (:ctx room)
                      (program/hire! room team :orchestrator {:task "delegate"}))
-              result (binding [spindel/*world* (:ctx room)] @root)
+              result (spindel/with-world (:ctx room) @root)
               children (remove #(= (program/run-id root) (:run/id %))
                                (run/runs room))]
           (is (= :completed (:run/status result)))
@@ -1889,7 +1889,7 @@
                         (chat-context/add-message!
                          chat-ctx {:role :assistant :content task})
                         :complete))]
-        (binding [spindel/*world* (:ctx room)]
+        (spindel/with-world (:ctx room)
           (let [a (program/hire! room team :particle {:task :a})
                 b (program/hire! room team :particle {:task :b})]
             (is (= #{":a" ":b"}
@@ -1914,13 +1914,13 @@
                     (fn [_ _]
                       (swap! calls inc)
                       :continue)]
-        (let [handle (binding [spindel/*world* (:ctx room)]
+        (let [handle (spindel/with-world (:ctx room)
                        (program/hire!
                         room team :particle
                         {:task :bounded
                          :limits {:max-model-steps 1
                                   :budget-dollars 0.01}}))
-              result (binding [spindel/*world* (:ctx room)] @handle)]
+              result (spindel/with-world (:ctx room) @handle)]
           (is (= :failed (:run/status result)))
           (is (= 1 @calls))
           (is (= {:max-model-steps 1 :budget-dollars 0.01}
@@ -1941,7 +1941,7 @@
         (doseq [[tool-name expected-settlement]
                 [["spawn_agent" :merged]
                  ["propose_change" :review]]]
-          (let [result (binding [spindel/*world* (:ctx room)]
+          (let [result (spindel/with-world (:ctx room)
                          (tools/execute
                           tool-name {:task "inspect" :profile "worker"}
                           {:principal dvergr.principal/local-principal :room room
@@ -1960,7 +1960,7 @@
             ;; Assert the user-facing adapter as well as the durable projection.
             (is (re-find #"delegated evidence" (:content result)))
             (when (= :review expected-settlement)
-              (binding [spindel/*world* (:ctx room)]
+              (spindel/with-world (:ctx room)
                 (d/discard (registry/lookup (:run/world durable))))))))
       (finally
         (run/await-family! room parent-run)
@@ -1981,10 +1981,10 @@
                       (chat-context/add-message!
                        chat-ctx {:role :assistant :content "audited result"})
                       :complete)]
-        (let [handle (binding [spindel/*world* (:ctx room)]
+        (let [handle (spindel/with-world (:ctx room)
                        (program/hire! room team :audited
                                       {:task "inspect" :settlement :discard}))
-              result (binding [spindel/*world* (:ctx room)] @handle)
+              result (spindel/with-world (:ctx room) @handle)
               durable (program/observe room handle)
               roles (dh/q '[:find [?role ...]
                             :in $ ?chat-id
@@ -2011,9 +2011,9 @@
       (with-redefs [providers/ensure-initialized! (constantly nil)
                     chat-agent/run-agent-turn! (fn [_ _] :continue)
                     chat-context/budget-exceeded? (constantly true)]
-        (let [handle (binding [spindel/*world* (:ctx room)]
+        (let [handle (spindel/with-world (:ctx room)
                        (program/hire! room team :bounded {:task "bounded"}))
-              result (binding [spindel/*world* (:ctx room)] @handle)]
+              result (spindel/with-world (:ctx room) @handle)]
           (is (= {:run/id (program/run-id handle)
                   :run/status :waiting
                   :run/reason :budget-exhausted
@@ -2026,7 +2026,7 @@
           (is (empty? (filter #(= (program/run-id handle)
                                   (get-in % [:metadata :run-id]))
                               (d/messages room {:limit 10}))))
-          (binding [spindel/*world* (:ctx room)]
+          (spindel/with-world (:ctx room)
             (d/discard (registry/lookup (:run/world result))))))
       (finally
         (d/close-room! room)))))
@@ -2053,12 +2053,12 @@
                           (do (chat-context/add-message! chat-ctx {:role :assistant :content "done"})
                               :complete)
                           :continue))]
-          (let [handle (binding [spindel/*world* (:ctx room)]
+          (let [handle (spindel/with-world (:ctx room)
                          (program/hire! room team :worker
                                         {:task "bounded" :settlement :discard
                                          :resources {resource/model-dispatches 2M}}))
                 finished (promise)]
-            (binding [spindel/*world* (:ctx room)]
+            (spindel/with-world (:ctx room)
               (let [owned (program/owned-result handle)]
                 (future (deliver finished (try (spindel/value owned) (catch Throwable t t))))))
             (let [result (deref finished 30000 ::timeout)]
@@ -2101,13 +2101,13 @@
       (resource/mint! room {:id (random-uuid) :resources {resource/model-dispatches 2M}})
       (with-redefs-fn {(ns-resolve 'dvergr.resource 'resource-store!) (constantly wrapped)}
         (fn []
-          (let [handle (binding [spindel/*world* (:ctx room)]
+          (let [handle (spindel/with-world (:ctx room)
                          (program/hire-prepared-in! room room team :candidate
                                                     {:task "pending accounting" :settlement :discard
                                                      :resources {resource/model-dispatches 2M}} nil protocol))
                 id (program/run-id handle)
                 dispatch-owner (deref owner 10000 nil)]
-            (binding [spindel/*world* (:ctx room)]
+            (spindel/with-world (:ctx room)
               (let [owned (program/owned-result handle)]
                 (future (deliver finished (try (spindel/value owned) (catch Throwable t t))))))
             (is (some? dispatch-owner))
@@ -2151,7 +2151,7 @@
                         (if (cancel?)
                           :cancelled
                           (do (Thread/sleep 5) (recur)))))]
-        (binding [spindel/*world* (:ctx room)]
+        (spindel/with-world (:ctx room)
           (let [handle (program/hire! room team :worker {:task "stop"})]
             (is (= true (deref started 10000 ::timeout)))
             (is (true? (program/cancel! handle)))
@@ -2181,7 +2181,7 @@
                             (if (cancel?)
                               :cancelled
                               (do (Thread/sleep 5) (recur)))))))]
-        (binding [spindel/*world* (:ctx room)]
+        (spindel/with-world (:ctx room)
           (let [handle (program/hire! room team :worker {:task "stop structurally"})]
             (is (= true (deref entered-second 10000 ::timeout)))
             (is (= :winner
@@ -2217,7 +2217,7 @@
                       :complete)
                     chat-context/release-sci-in!
                     (fn [_ _] (throw (ex-info "cleanup exploded" {})))]
-        (binding [spindel/*world* (:ctx room)]
+        (spindel/with-world (:ctx room)
           (let [result @(program/hire! room team :worker {:task "clean up"})]
             (is (= :failed (:run/status result)))
             (is (= "cleanup exploded" (:run/error result)))
@@ -2249,7 +2249,7 @@
                        :tool-calls nil
                        :usage {:input-tokens 0 :output-tokens 0}
                        :stop-reason :end-turn})]
-        (binding [spindel/*world* (:ctx room)]
+        (spindel/with-world (:ctx room)
           (is (= "done" (:run/value
                          @(program/hire! room team :with-tool {:task "one"}))))
           (is (= "done" (:run/value
@@ -2282,11 +2282,11 @@
                       (chat-context/add-message!
                        chat-ctx {:role :assistant :content "ready"})
                       :complete)]
-        (binding [spindel/*world* (:ctx room)]
+        (spindel/with-world (:ctx room)
           (let [handle (program/hire! room team :worker {:task "initialize"})]
             (is (= true (deref entered 10000 ::timeout)))
             (let [unrelated (future
-                              (binding [spindel/*world* (:ctx room)]
+                              (spindel/with-world (:ctx room)
                                 @(spindel/task :responsive)))]
               (is (= :responsive (deref unrelated 1000 ::timeout))
                   "an unrelated Spin drains while context/schema/SCI setup blocks"))
@@ -2317,7 +2317,7 @@
                       (swap! init-calls inc)
                       (throw (ex-info "cancelled init must not run" {})))]
         (let [hiring (future
-                       (binding [spindel/*world* (:ctx room)]
+                       (spindel/with-world (:ctx room)
                          (program/hire! room team :worker {:task "stop"})))
               _ (is (= true (deref entered-post 5000 ::timeout)))
               run-id (:run/id (first (run/active-runs (:id room))))
@@ -2355,7 +2355,7 @@
                     turn/post-turn-activity! (fn [& _]
                                                (deliver between true)
                                                @release)]
-        (binding [spindel/*world* (:ctx room)]
+        (spindel/with-world (:ctx room)
           (let [handle (program/hire! room team :worker {:task "observe"})]
             (is (= true (deref between 10000 ::timeout)))
             (is (true? (program/cancel! handle)))
@@ -2390,7 +2390,7 @@
                               (Thread/sleep 10)
                               (catch InterruptedException _ nil))
                             (recur)))))]
-        (binding [spindel/*world* (:ctx room)]
+        (spindel/with-world (:ctx room)
           (let [handle (program/hire! room team :worker {:task "drain"})]
             (is (= true (deref started 10000 ::timeout)))
             (let [closing (future (d/close-room! room))]
@@ -2448,7 +2448,7 @@
            (chat-context/add-message! chat-ctx {:role :assistant :content "child answer"})
            :complete)}
         (fn []
-          (binding [spindel/*world* (:ctx room)]
+          (spindel/with-world (:ctx room)
             (let [parent (program/hire! room team :parent
                                         {:task :coordinate
                                          :resources {resource/microdollars 1000000M
@@ -2458,7 +2458,7 @@
                   ceiling (#'program/child-program-authority parent-id supervisor)
                   sci-ctx (sandbox/fork-for-session (:ctx parent-work))
                   hire (fn [resources]
-                         (binding [spindel/*world* (:ctx parent-work)]
+                         (spindel/with-world (:ctx parent-work)
                            (sandbox/eval-code
                             sci-ctx
                             (str "(require '[dvergr.agent :as agent]) "
@@ -2562,7 +2562,7 @@
                                   {:status 200 :body (java.io.ByteArrayInputStream.
                                                       (.getBytes sse "UTF-8"))})}
         (fn []
-          (binding [spindel/*world* (:ctx room)]
+          (spindel/with-world (:ctx room)
             (let [parent (program/hire! room team :parent
                                         {:task :coordinate
                                          :resources {resource/microdollars 1000000M
@@ -2571,7 +2571,7 @@
                   [supervisor parent-work] (deref parent-runtime 5000 [::timeout nil])
                   sci-ctx (sandbox/fork-for-session (:ctx parent-work))
                   hire (fn [resources]
-                         (binding [spindel/*world* (:ctx parent-work)]
+                         (spindel/with-world (:ctx parent-work)
                            (:value
                             (sandbox/eval-code
                              sci-ctx
@@ -2618,7 +2618,7 @@
         sum-in (fn [ceiling code]
                  (let [sci-ctx (sandbox/fork-for-session (:ctx room))]
                    (agent-ns/add-programming-ns! sci-ctx (:id room) (:ctx room) ceiling)
-                   (binding [spindel/*world* (:ctx room)]
+                   (spindel/with-world (:ctx room)
                      (sandbox/eval-code sci-ctx (str "(require '[dvergr.agent :as agent]) " code)))))]
     (try
       (resource/mint! room {:id (random-uuid) :resources (md 100M)})
@@ -2664,7 +2664,7 @@
                  (host/blocking
                   (deliver child-id
                            (program/run-id
-                            (binding [spindel/*world* (:ctx work-room)]
+                            (spindel/with-world (:ctx work-room)
                               (#'program/own-child!
                                rc #(program/hire-in! control-room work-room team :child
                                                      {:task :work :parent-run run-id}))))))
@@ -2675,7 +2675,7 @@
         (try
           (with-redefs-fn {#'program/execute-program execute-program}
             (fn []
-              (binding [spindel/*world* (:ctx room)]
+              (spindel/with-world (:ctx room)
                 (let [parent (program/hire! room team :parent {:task :coordinate})]
                   (deref parent 10000 ::timeout)
                   (is (= expected (:run/status (run/run room (deref child-id 1000 nil))))
@@ -2716,11 +2716,11 @@
                         resource/claim-cli-entry! (fn [room run-id]
                                                     (when-not entered? (claim! room run-id))
                                                     (claim! room run-id))]
-            (let [handle (binding [spindel/*world* (:ctx room)]
+            (let [handle (spindel/with-world (:ctx room)
                            (program/hire! room team :worker
                                           {:task "Enter once" :settlement :discard
                                            :resources {resource/cli-run-admissions 1M}}))
-                  result (binding [spindel/*world* (:ctx room)] @handle)]
+                  result (spindel/with-world (:ctx room) @handle)]
               (is (= (if entered? 1 0) (count @calls)) (pr-str result))
               (is (false? (claim! room (program/run-id handle))) "its one entry is claimed")))
           (finally (close-resource-test-room! room conn)))))))

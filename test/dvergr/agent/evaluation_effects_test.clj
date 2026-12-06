@@ -27,7 +27,7 @@
                :reward (if (:completed? evidence) 1.0 0.0)})}))
 
 (defn- run! [room definition]
-  (let [r (binding [spindel/*world* (:ctx room)]
+  (let [r (spindel/with-world (:ctx room)
             (spindel/value (evaluation/evaluate room team :candidate definition evaluator) 15000 ::timeout))]
     (when (= ::timeout r) (throw (ex-info "Test timed out" {})))
     r))

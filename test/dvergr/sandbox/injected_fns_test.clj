@@ -42,7 +42,7 @@
     (try
       (testing "fork! with no opts is ISOLATED: its own ctx, writes stay in it"
         (let [view (fork! parent)
-              fork (binding [spindel/*world* (:ctx parent)] (rreg/lookup (:id view)))]
+              fork (spindel/with-world (:ctx parent) (rreg/lookup (:id view)))]
           (swap! forks conj fork)
           (is (= {:id (:id fork) :fork? true} (select-keys view [:id :fork?]))
               "a fork comes back as data")
@@ -57,22 +57,22 @@
             (is (= (:id fork) (:id (('discard! ops) (:slug fork)))))
             (is (:error (('discard! ops) view)) "a settled fork is gone: not found")
             (is (:error (('merge! ops) (:slug parent) view)) "a discarded fork does not merge")
-            (is (nil? (binding [spindel/*world* (:ctx parent)]
+            (is (nil? (spindel/with-world (:ctx parent)
                         (rreg/lookup (:id fork))))
                 "discarded fork left the registry"))))
       (testing "explicit opts still win"
-        (let [shared (binding [spindel/*world* (:ctx parent)]
+        (let [shared (spindel/with-world (:ctx parent)
                        (rreg/lookup (:id (fork! parent {:isolation :none}))))]
           (swap! forks conj shared)
           (is (identical? (:ctx shared) (:ctx parent)))))
       (testing "merge! accepts refs"
-        (let [fork (binding [spindel/*world* (:ctx parent)]
+        (let [fork (spindel/with-world (:ctx parent)
                      (rreg/lookup (:id (fork! parent))))]
           (swap! forks conj fork)
           (is (= (:id parent)
                  (:id (('merge! ops) (:slug parent) (:slug fork))))
               "merge! returns the parent")
-          (is (nil? (binding [spindel/*world* (:ctx parent)]
+          (is (nil? (spindel/with-world (:ctx parent)
                       (rreg/lookup (:id fork))))
               "merged fork left the registry")))
       (testing "unknown refs are reported, not NPEs"
@@ -94,14 +94,14 @@
                                    {:effects (constantly {:handlers [(fn [e next]
                                                                        (swap! effects conj (:effect e))
                                                                        (next e))]})})
-        fork!  #(binding [spindel/*world* (:ctx parent)]
+        fork!  #(spindel/with-world (:ctx parent)
                   (let [view (('fork! ops) parent)]
                     [view (rreg/lookup (:id view))]))
-        registered? #(some? (binding [spindel/*world* (:ctx parent)] (rreg/lookup (:id %))))
+        registered? #(some? (spindel/with-world (:ctx parent) (rreg/lookup (:id %))))
         refusal #(try (%) nil (catch clojure.lang.ExceptionInfo e (ex-data e)))
         in-task (fn [f]
                   (let [ready (spindel/deferred (:ctx parent))
-                        task (binding [spindel/*world* (:ctx parent)]
+                        task (spindel/with-world (:ctx parent)
                                (spindel/task (spindel/await ready) (f)))]
                     (spindel/deliver! ready true)
                     (spindel/value task 5000 ::timeout)))
@@ -118,7 +118,7 @@
         (is (registered? view) "the fork is untouched")
         (is (nil? (d/settlement-claim fork)) "and unclaimed"))
       (testing "a bound-fn that captured the off-drain binding, run on the drain"
-        (let [call (binding [spindel/*world* nil]
+        (let [call (spindel/with-world nil
                      (bound-fn [] (refusal #(('discard! ops) (:id view)))))]
           (is (= {:type ::kb-ns/settle-in-drain :op 'discard!} (in-task call)))
           (is (registered? view))))

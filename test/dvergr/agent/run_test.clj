@@ -401,7 +401,7 @@
   (let [[room st] (run-room :owned-cancel)
         run-id (:run/id (run/start! room :agent (d/message :alice :agent "work") nil))
         started (promise) exited (atom false)
-        h (binding [spindel/*world* (:ctx room)]
+        h (spindel/with-world (:ctx room)
             (spindel/task (host/blocking (deliver started true)
                                          (try (Thread/sleep 60000)
                                               (finally (Thread/sleep 100) (reset! exited true))))))]
@@ -423,7 +423,7 @@
         owned (spindel/deferred (:ctx room))
         go (promise)
         ;; own! comes before the work can end: the task waits for it
-        h (binding [spindel/*world* (:ctx room)]
+        h (spindel/with-world (:ctx room)
             (spindel/task (spindel/await owned)
                           (run/settle! run-id :failed {:reason :error :error (ex-info "boom" {})})
                      ;; still running after it settled: the Run stays live
@@ -442,7 +442,7 @@
 (deftest an-owned-run-stopped-without-an-outcome-reads-cancelled
   (let [[room st] (run-room :owned-abandoned)
         run-id (:run/id (run/start! room :agent (d/message :alice :agent "work") nil))
-        h (binding [spindel/*world* (:ctx room)]
+        h (spindel/with-world (:ctx room)
             (spindel/task (spindel/await (spindel/deferred (:ctx room)))))]
     (try
       (run/own! run-id h)
@@ -457,7 +457,7 @@
   (let [[room st] (run-room :owned-sticky)
         run-id (:run/id (run/start! room :agent (d/message :alice :agent "work") nil))
         _ (run/cancel-run! run-id)
-        h (binding [spindel/*world* (:ctx room)]
+        h (spindel/with-world (:ctx room)
             (spindel/task (spindel/await (spindel/deferred (:ctx room)))))]
     (try
       (run/own! run-id h)

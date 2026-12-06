@@ -215,7 +215,7 @@
               :world {:isolation :ctx :settlement :discard}
               :limits {:timeout-ms 5000 :cancel-timeout-ms 5000}})]
     (try
-      (binding [spindel/*world* (:ctx room)]
+      (spindel/with-world (:ctx room)
         (registry/register! room)
         (resource/install-unit! room {:symbol "model-dispatch" :name "Dispatches" :precision 0})
         (resource/mint! room {:id (random-uuid) :resources grant})
@@ -283,7 +283,7 @@
     (let [w (rctx/world)]
       (try
         (let [original (ex-info "Refused" {})
-              failure (binding [spindel/*world* w]
+              failure (spindel/with-world w
                         (spindel/value (spindel/task (@#'program/failed-world-construction original #(swap! disposed inc)))
                                        5000 ::timeout))]
           (is (= 1 @disposed) "No blocking disposer executes on the engine")

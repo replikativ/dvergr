@@ -140,7 +140,7 @@
           :limits {:timeout-ms 60000}
           :world (cond-> {:isolation :ctx :settlement :discard}
                    setup (assoc :setup (evaluation/world-setup-ref setup)))})]
-    (binding [spindel/*world* (:ctx room)]
+    (spindel/with-world (:ctx room)
       (let [evaluation (evaluation/evaluate room team label definition evaluator
                                             (cond-> {:from :foerster
                                                      :hold? hold? :metrics metadata}
@@ -386,7 +386,7 @@
              (repo/write! conn (subs source-path 1) (bytes/utf8 committed))
              (repo/stage-all! conn)
              (repo/commit! conn {:message "Seed quote-order fixture" :author "coding benchmark"})
-             (binding [spindel/*world* (:ctx room)]
+             (spindel/with-world (:ctx room)
                (systems/register! (:ctx room) (gy/create conn {:system-name "workspace"}) :repo)
                (workspace/select-workspace! (:ctx room) "workspace")
                (experiment! room conn proposer method)))))))))

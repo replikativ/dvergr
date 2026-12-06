@@ -138,12 +138,12 @@
        (chat-context/add-message! chat-ctx {:role :user :content message})
        (let [outcome (loop [step 0]
                        (let [failure (volatile! nil)
-                             o (binding [spindel/*world* (:ctx room)
-                                         chat-agent/*turn-failure* failure]
-                                 (chat-agent/run-agent-turn!
-                                  chat-ctx {:provider provider :model model-id
-                                            :tools tool-map :tool-ctx tool-ctx
-                                            :auto-compact? false :turn-number step}))]
+                             o (spindel/with-world (:ctx room)
+                                 (binding [chat-agent/*turn-failure* failure]
+                                   (chat-agent/run-agent-turn!
+                                    chat-ctx {:provider provider :model model-id
+                                              :tools tool-map :tool-ctx tool-ctx
+                                              :auto-compact? false :turn-number step})))]
                          ;; the path to the model failing (transport, provider
                          ;; limits) is not the model's: the episode fails and
                          ;; is recorded as a failure, not graded

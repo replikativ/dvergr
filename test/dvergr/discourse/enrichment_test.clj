@@ -16,7 +16,7 @@
 ;; ============================================================================
 
 (defn- ask [room text timeout-ms]
-  (binding [spindel/*world* (:ctx room)]
+  (spindel/with-world (:ctx room)
     (spindel/value (d/ask room :a {:content text}) timeout-ms ::timeout)))
 
 (defn- recording-participant [events delivered]

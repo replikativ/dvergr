@@ -45,7 +45,7 @@
                    (sc/tasks (sc/shared!) ["simple"]))
         env (provider/environment-def task caps {:timeout-ms 60000})
         team (provider/candidate-roster [spec])]
-    (binding [spindel/*world* (:ctx room)]
+    (spindel/with-world (:ctx room)
       @(evaluation/evaluate room team (:id spec) env (:evaluator caps)
                             {:world-setup (:world-setup caps) :protocol (:protocol caps)}))))
 

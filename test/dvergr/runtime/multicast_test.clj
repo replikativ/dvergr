@@ -15,7 +15,7 @@
         barriers (zipmap labels (repeatedly promise))
         subs (mapv #(bus/subscribe! (:bus room)
                                     (if (= :typed %) [:type :user/message] [:to %])) labels)
-        readers (binding [spindel/*world* (:ctx room)]
+        readers (spindel/with-world (:ctx room)
                   (mapv (fn [[label sub]]
                           (spindel/task
                            (loop [p (:position sub)]

@@ -22,7 +22,7 @@
     (throw (InterruptedException. "Child observation cannot execute on this thread")))
   (when (or (run/cancel-requested? run-id) (>= (System/nanoTime) deadline-nanos))
     (refuse! :owner-expired))
-  (let [parent (binding [spindel/*world* (:ctx control-room)] (run/run control-room run-id))]
+  (let [parent (spindel/with-world (:ctx control-room) (run/run control-room run-id))]
     (when-not (= :running (:run/status parent)) (refuse! :owner-not-running)))
   (into {} (map (juxt invocations/content-id identity))
         (invocations/refs (:experiment-capabilities agent-program-ceiling))))
@@ -49,7 +49,7 @@
   [{:keys [control-room run-id] :as ctx} offset]
   (when-not (and (integer? offset) (<= 0 offset 1000000)) (refuse! :invalid-input))
   (let [offers (scope! ctx)
-        rows (binding [spindel/*world* (:ctx control-room)]
+        rows (spindel/with-world (:ctx control-room)
                (run/runs control-room {:parent-run-id run-id :limit 129 :offset offset}))
         _ (scope! ctx)]
     (cond-> {:children (->> (take 128 rows) (filter #(admitted? run-id offers %))
@@ -64,12 +64,12 @@
   [{:keys [control-room run-id deadline-nanos] :as ctx} id offset]
   (when-not (and (uuid? id) (integer? offset) (<= 0 offset 4096)) (refuse! :invalid-input))
   (let [offers (scope! ctx)
-        child (binding [spindel/*world* (:ctx control-room)] (run/run control-room id))]
+        child (spindel/with-world (:ctx control-room) (run/run control-room id))]
     (when-not (admitted? run-id offers child) (refuse! :not-admitted-child))
     (let [disclosure (get-in offers [(:run/job-offer child) :invocation/public-feedback])
           page-size (if disclosure feedback/page-size 32)
           status (jobs/await-in! control-room id deadline-nanos)
-          child (binding [spindel/*world* (:ctx control-room)] (run/run control-room id))
+          child (spindel/with-world (:ctx control-room) (run/run control-room id))
           base {:job id :status (:status status) :settled? true :result-state (:run/job-result-state child)}
           result
           (if (= :available (:run/job-result-state child))
@@ -82,14 +82,14 @@
               ;; Certified Attempt ids are their Run ids. A same-Experiment
               ;; scorecard from an earlier invocation is still the wrong result.
               (doseq [entry entries]
-                (let [attempt-run (binding [spindel/*world* (:ctx control-room)]
+                (let [attempt-run (spindel/with-world (:ctx control-room)
                                     (run/run control-room (:attempt/id entry)))]
                   (when-not (= id (:run/parent attempt-run)) (refuse! :foreign-result-attempt))))
               (cond-> (assoc base :scorecard-id (:scorecard/content-id card)
                              :entry-count (count entries) :offset offset
                              :entries
                              (mapv (fn [entry]
-                                     (let [row (binding [spindel/*world* (:ctx control-room)]
+                                     (let [row (spindel/with-world (:ctx control-room)
                                                  (run/run control-room (:attempt/id entry)))
                                            _ (when-not (= id (:run/parent row)) (refuse! :foreign-result-attempt))
                                            projected (cond-> (assoc (select-keys entry [:candidate/agent-content-id :attempt/id

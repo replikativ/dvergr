@@ -317,7 +317,7 @@
         cells (* (count (:experiment/candidates experiment))
                  (count (get-in experiment [:experiment/dataset :dataset/environments]))
                  (:experiment/repetitions experiment))]
-    (binding [spindel/*world* (:ctx (or world-parent room))]
+    (spindel/with-world (:ctx (or world-parent room))
       (experiment/run
        room team experiment
        {(evaluation/evaluator-ref evaluator) evaluator}

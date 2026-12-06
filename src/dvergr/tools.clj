@@ -2276,7 +2276,7 @@ Note: changes take effect on the next agent restart or reload."
                          :program {:kind :llm
                                    :budget-dollars (or budget 0.50)
                                    :max-model-steps default-delegate-model-steps}})
-          handle       (binding [spindel/*world* ctx]
+          handle       (spindel/with-world ctx
                          (let [admit-child!
                                #(hire-in! control-room room roster agent-id
                                           (cond-> {:task task
@@ -2289,7 +2289,7 @@ Note: changes take effect on the next agent restart or reload."
                              (own-child! admit-child!)
                              (admit-child!))))]
       (try
-        (let [result (binding [spindel/*world* ctx] @handle)]
+        (let [result (spindel/with-world ctx @handle)]
           {:type :success
            :content (if (= :completed (:run/status result))
                       (str "Sub-agent (" profile-name ") result:\n\n"
@@ -2302,7 +2302,7 @@ Note: changes take effect on the next agent restart or reload."
                       :world (:run/world result)
                       :settlement (:run/settlement-status result)}})
         (catch InterruptedException e
-          (binding [spindel/*world* ctx]
+          (spindel/with-world ctx
             (cancel! control-room handle))
           (.interrupt (Thread/currentThread))
           (throw e))))))

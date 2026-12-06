@@ -160,12 +160,12 @@
                          (d/make-room {:id (keyword (str "eval-census-" (random-uuid)))
                                        :ctx (rctx/world) :store (memory/make)})))
             evaluate (fn [room task timeout-ms]
-                       (binding [spindel/*world* (:ctx room)]
+                       (spindel/with-world (:ctx room)
                          (evaluation/evaluate room team :candidate (env task timeout-ms) evaluator
                                               {:protocol protocol})))
             ;; the limits of the Runs the test stops never expire in it
             by-room (mapv (fn [r]
-                            (binding [spindel/*world* (:ctx r)] (registry/register! r))
+                            (spindel/with-world (:ctx r) (registry/register! r))
                             {:room r
                              :by-evaluation (evaluate r :by-evaluation hold-ms)
                              :by-run (evaluate r :by-run hold-ms)

@@ -23,7 +23,7 @@
   [id opts f]
   (let [r (room id)]
     (try
-      (binding [spindel/*world* (:ctx r)]
+      (spindel/with-world (:ctx r)
         (d/join r (llm/llm-agent {:id :agent :spec {:provider :mock :model "mock"}
                                   :run-turn-fn (fn [_ _] :complete)})))
       (let [working (room-context/ensure-ctx! r :agent (merge {:budget-dollars 1.0} opts))]
@@ -70,7 +70,7 @@
       (sandbox/setup-agent-namespaces! parent-i (:ctx r) :room-id (:id r))
       (let [view (ev parent-i (:ctx r) (str "(def mine :parent-def) (dvergr.room/fork! " (pr-str (:id r)) ")"))]
         (is (:fork? view) (pr-str view))
-        (let [fork (binding [spindel/*world* (:ctx r)] (dvergr.room.registry/lookup (:id view)))
+        (let [fork (spindel/with-world (:ctx r) (dvergr.room.registry/lookup (:id view)))
               child-i (cc/sci-context-in (room-context/lookup (:id view) :agent) (:ctx fork))]
           (is (= :parent-def (ev child-i (:ctx fork) "mine")) "the fork's heap has the agent's defs")
           (is (map? (ev parent-i (:ctx r) (str "(dvergr.room/discard! " (pr-str (:id view)) ")")))))))))

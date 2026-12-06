@@ -84,7 +84,7 @@
           (try
             ;; the allocation is host work of the Job's task: its failure ends
             ;; the Job, whose wallet closes before the result is published
-            (binding [spindel/*world* (:ctx room)]
+            (spindel/with-world (:ctx room)
               (let [result (spindel/value (subexperiment/start!
                                            room room team definition {:resources grant}
                                            {:experiment-capabilities {:evaluators {(evaluation/evaluator-ref scorer) scorer}
@@ -103,7 +103,7 @@
       ;; the result is published before the Job releases its live lease
       (is (loop [n 0] (or (empty? (run/active-runs (:id room)))
                           (when (< n 500) (Thread/sleep 10) (recur (inc n))))))
-      (binding [spindel/*world* (:ctx room)]
+      (spindel/with-world (:ctx room)
         (let [job (first (run/runs room))]
           (is (= :failed (:run/status job)))
           (is (= {} (resource/run-balance room (:run/id job))))))
@@ -142,11 +142,11 @@
                                         {:world-parent clean}))
         authority {:parent-run parent :experiment-capabilities (assoc scope :invocations {offer handler})}]
     (try
-      (binding [spindel/*world* (:ctx control)] (registry/register! control))
-      (binding [spindel/*world* (:ctx clean)] (registry/register! clean))
+      (spindel/with-world (:ctx control) (registry/register! control))
+      (spindel/with-world (:ctx clean) (registry/register! clean))
       (resource/mint! control {:id (random-uuid) :resources grant})
       (resource/allocate-run! control parent nil grant)
-      (binding [spindel/*world* (:ctx control)]
+      (spindel/with-world (:ctx control)
         (let [result (spindel/value (invocations/invoke! control control authority offer team {:resources grant}))]
           (is (= :completed (:status result)))
           (is (= [(:id clean)] @seen))
@@ -203,7 +203,7 @@
                              (when (.compareAndSet acquired true false)
                                (.release gate) (swap! releases inc)))}]
     (try
-      (binding [spindel/*world* (:ctx room)]
+      (spindel/with-world (:ctx room)
         (registry/register! room)
         (let [result (subexperiment/start! room room team definition {} authority options)]
           (is (true? (deref held 10000 false)))

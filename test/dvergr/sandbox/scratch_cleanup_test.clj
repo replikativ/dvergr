@@ -20,7 +20,7 @@
         (is (= (rctx/update-sandbox-binding! world :cap identity) (rctx/sandbox-binding world :cap))
             "an update returns the binding"))
       (let [fork (rctx/fork-world! w)]
-        (binding [spindel/*world* fork]
+        (spindel/with-world fork
           (is (empty? (ns-datahike/dispose-ephemeral-databases!
                        (rctx/sandbox-binding-resolver fork :cap)
                        (fn [f & args] (apply rctx/update-sandbox-binding! fork :cap f args))))

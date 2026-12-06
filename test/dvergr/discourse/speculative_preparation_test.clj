@@ -16,7 +16,7 @@
           gate (CountDownLatch. 1)
           children (atom [])]
       (try
-        (binding [spindel/*world* (:ctx room)]
+        (spindel/with-world (:ctx room)
           (let [workflow (fn [child]
                            (swap! children conj child)
                            (.countDown entered)
@@ -54,7 +54,7 @@
                       (let [outcome (discard! fork)]
                         (deliver discarded (= :discarded (:outcome outcome)))
                         outcome))]
-        (binding [spindel/*world* (:ctx room)]
+        (spindel/with-world (:ctx room)
           (let [work (d/imagine-conversation
                       room (fn [fork]
                              (deliver child fork)
@@ -77,7 +77,7 @@
         held {:outcome :lost :settlement {:op :merged} :in-progress? true}]
     (try
       (with-redefs [d/discard-outcome (constantly held)]
-        (binding [spindel/*world* (:ctx room)]
+        (spindel/with-world (:ctx room)
           (let [work (d/imagine-conversation
                       room (fn [fork] (deliver child fork) (spindel/task :complete)))
                 error (try (spindel/value work 10000 ::timeout) nil
@@ -104,7 +104,7 @@
                         (when (and (= id (:first @entries)) @fail?)
                           (throw (ex-info "fixture cleanup failed" {})))
                         (release! cctx world)))]
-        (binding [spindel/*world* (:ctx room)]
+        (spindel/with-world (:ctx room)
           (let [work (d/imagine-conversation
                       room (fn [fork]
                              (deliver child fork)

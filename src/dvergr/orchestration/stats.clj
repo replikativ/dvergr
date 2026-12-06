@@ -181,7 +181,7 @@
   ;; Shutdown fences admission under this lock before it snapshots the tasks.
   (locking stats-refreshes
     (when-not (:stopping? @stats-refreshes)
-      (let [task (binding [spindel/*world* world] (start!))]
+      (let [task (spindel/with-world world (start!))]
         (swap! stats-refreshes update :tasks conj task)
         (spindel/on-joined task #(swap! stats-refreshes update :tasks disj task))
         task))))

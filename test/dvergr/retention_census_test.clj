@@ -94,7 +94,7 @@
 (defn- attempt!
   "One finished attempt in `room`: its Attempt row."
   [room {:keys [protocol evaluator env team]}]
-  (let [t (binding [spindel/*world* (:ctx room)]
+  (let [t (spindel/with-world (:ctx room)
             (evaluation/evaluate room team :candidate env evaluator {:protocol protocol}))
         v (spindel/value t wait-ms ::timeout)]
     (when (= ::timeout v)

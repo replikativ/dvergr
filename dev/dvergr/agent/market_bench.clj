@@ -21,7 +21,7 @@
 
 (defn evaluate
   "Return the evaluation task (`dvergr.agent.evaluation/evaluate`), made in
-   the caller's world (`spindel/*world*`)."
+   the caller's world (`spindel/current-world`)."
   [room provider model]
   (evaluation/evaluate room (candidate provider model) :analyst
                        (evidence/definition) (evidence/evaluator)))

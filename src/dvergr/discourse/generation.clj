@@ -59,7 +59,7 @@
    Use for scripted bots, mocks, fast non-blocking generation."
   [w f]
   (let [done (spindel/deferred w)]
-    (binding [spindel/*world* w]
+    (spindel/with-world w
       (spindel/task
        (spindel/deliver! done
                          (try (f)
@@ -83,7 +83,7 @@
    world so the participant stays reactive."
   [w f]
   (let [done (spindel/deferred w)
-        t (binding [spindel/*world* w]
+        t (spindel/with-world w
             (spindel/task
              (try
                ;; a provider stream or subprocess registers its close with
@@ -124,7 +124,7 @@
    accumulator."
   [w token-source accumulate-fn acc0]
   (let [done (spindel/deferred w)
-        t (binding [spindel/*world* w]
+        t (spindel/with-world w
             (spindel/task
              (try
                (spindel/deliver!
@@ -154,7 +154,7 @@
    :cancel! cancels all underlying handles."
   [w & handles]
   (let [done (spindel/deferred w)]
-    (binding [spindel/*world* w]
+    (spindel/with-world w
       (spindel/task
        (let [tagged (vec (map-indexed (fn [i h] (spindel/spin [i (spindel/await (:done h))])) handles))
              [winner v] (spindel/await-any tagged)]
@@ -170,7 +170,7 @@
    to construct a second handle and use its :done."
   [w primary recover-fn]
   (let [done (spindel/deferred w)]
-    (binding [spindel/*world* w]
+    (spindel/with-world w
       (spindel/task
        (let [v (spindel/await (:done primary))]
          (if (error-result? v)
