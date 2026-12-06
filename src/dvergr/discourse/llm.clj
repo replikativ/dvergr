@@ -490,6 +490,18 @@
                @wait-reason [:waiting {:reason @wait-reason}]
                :else [:completed {}])}))
 
+(defn- end-on-budget!
+  "Host side of a turn that ends on its budget: said in the room, the process
+   marked awaiting a decision. Nothing is held: resumption is an ordinary
+   inbound message (a human raises the room budget and speaks)."
+  [room id chat-ctx run-id msg]
+  (when room
+    (let [b (cc/get-budget chat-ctx)
+          used  (/ (:used b) (double acct/MICRODOLLARS-PER-DOLLAR))
+          total (/ (:total b) (double acct/MICRODOLLARS-PER-DOLLAR))]
+      (turn/post-budget-warning! room id used total run-id msg)))
+  (proc/budget-exhausted! id chat-ctx))
+
 (defn- cancel-sampled
   "The `[status opts]` a turn settles its Run with once it has taken the
    Run's obligation back (its finalization boundary): a cancellation requested
@@ -659,9 +671,13 @@
                (reset! compaction
                        (spindel/task
                         (host/blocking
-                         (try (compaction/maybe-compact!
-                               chat-ctx :model (:model compaction-opts))
-                              (catch Throwable _ nil))))))
+                         ;; its summary is a model call of this chat: accounted
+                         ;; in its budget, under its own model, as a sync one is
+                         (let [summarizer (ca/summarizer-model (:model compaction-opts))]
+                           (try (compaction/maybe-compact!
+                                 chat-ctx :model summarizer
+                                 :on-response (ca/summary-accounting chat-ctx summarizer))
+                                (catch Throwable _ nil)))))))
              (let [;; Admit one immutable spec snapshot for the
                                    ;; whole provider/tool step. A switch directive
                                    ;; changes `spec-atom`, settles this call, and
@@ -834,13 +850,7 @@
                                ;; The durable room log IS the continuation.
                      (host/blocking (cc/budget-exceeded? chat-ctx))
                      (do
-                       (host/blocking
-                        (when room
-                          (let [b (cc/get-budget chat-ctx)
-                                used  (/ (:used b) (double acct/MICRODOLLARS-PER-DOLLAR))
-                                total (/ (:total b) (double acct/MICRODOLLARS-PER-DOLLAR))]
-                            (turn/post-budget-warning! room id used total run-id msg)))
-                        (proc/budget-exhausted! id chat-ctx))
+                       (host/blocking (end-on-budget! room id chat-ctx run-id msg))
                        (reset! wait-reason :budget-exhausted)
                        nil)
 
@@ -851,8 +861,15 @@
                                              ;; not the end of the whole Run.
                              (host/blocking (drain-inclusions! pending-safe-inclusions))
                              (recur (inc turn)))))))))
-                       ;; a compaction still in flight ends with the turn
-         (when-let [c @compaction] (spindel/await c))
+                       ;; a compaction still in flight ends with the turn; a
+                       ;; summary that landed after the turn's last budget
+                       ;; check and spent what was left ends it on its budget
+         (when-let [c @compaction]
+           (spindel/await c)
+           (when (and (not= :budget-exhausted @wait-reason)
+                      (host/blocking (cc/budget-exceeded? chat-ctx)))
+             (host/blocking (end-on-budget! room id chat-ctx run-id msg))
+             (reset! wait-reason :budget-exhausted)))
 
                      ;; Resolve the final safe boundary, then quiescence. Keeping
                      ;; these queues distinct makes `:quiescent` strictly later

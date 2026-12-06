@@ -22,8 +22,12 @@
             [org.replikativ.spindel.core :as spindel]
             [dvergr.discourse :as d]
             [dvergr.discourse.llm :as llm]
+            [dvergr.agent.process :as proc]
             [dvergr.chat.accounting :as acct]
-            [dvergr.chat.context :as cc]))
+            [dvergr.chat.compaction :as compaction]
+            [dvergr.chat.context :as cc]
+            [dvergr.model.chat :as model-chat]
+            [dvergr.model.registry :as registry]))
 
 (defn- spendthrift-turn-fn
   "A turn-fn that burns `per-turn` dollars and always wants ANOTHER turn.
@@ -110,3 +114,79 @@
       (ask-and-wait r :spender 10000)
       (is (>= @calls 2)
           "after the budget was raised, an ordinary message must resume work"))))
+
+;; ---------------------------------------------------------------------------
+;; A summary made beside the turn (`:race-with-turn`) is spent from the budget
+
+(def ^:private summarizer
+  {:id "race-test-summarizer" :name "Race test summarizer" :provider :anthropic
+   :capabilities #{:tools} :pricing {:input 1 :output 1}})
+
+(defn- racing-run
+  "Ask an agent with a $0.01 budget that compacts beside its turn
+   (`:race-with-turn`), with `summarizer` at $1/M: its one summary of 20,000
+   input tokens spends $0.02. `turn-fn` is the agent's turn (`:run-turn-fn`);
+   `before` and `after` (optional) run before the summary is made and once it
+   is accounted. Returns
+   `{:budget :exhausted}`: the chat's budget and the agents the turn loop said
+   were out of money."
+  [id turn-fn {:keys [before after]}]
+  (let [room (d/room id (ctx/world))
+        seen-ctx (atom nil)
+        exhausted (atom [])]
+    (try
+      (registry/ensure-models-loaded!)
+      (registry/register-model! summarizer)
+      (with-redefs [compaction/should-compact? (constantly true)
+                    compaction/maybe-compact!
+                    (fn [chat-ctx & {:keys [model on-response]}]
+                      (reset! seen-ctx chat-ctx)
+                      (when before (before))
+                      (compaction/summarize-messages [] {:model model :provider :anthropic
+                                                         :on-response on-response})
+                      (when after (after)))
+                    model-chat/chat (fn [_ _] {:content "summary" :stop-reason :end-turn
+                                               :usage {:input-tokens 20000 :output-tokens 0}})
+                    proc/budget-exhausted! (fn [agent-id _] (swap! exhausted conj agent-id))]
+        (spindel/with-world (:ctx room)
+          (d/join room (llm/llm-agent
+                        {:id :racer
+                         :spec {:provider :mock :model "mock" :system-prompt "work"}
+                         :budget {:dollars 0.01}
+                         :compaction {:auto? true :strategy :race-with-turn :model (:id summarizer)}
+                         :run-turn-fn turn-fn})))
+        (ask-and-wait room :racer 10000))
+      {:budget (some-> @seen-ctx cc/get-budget) :exhausted @exhausted}
+      (finally
+        (d/close-room! room)
+        (registry/unregister-model! (:id summarizer))))))
+
+(deftest a-summary-made-beside-the-turn-is-spent-from-its-budget
+  (testing "a summary landing while the turn runs ends the turn loop at its next check"
+    (let [calls (atom 0)
+          summarized (promise)
+          {:keys [budget exhausted]}
+          (racing-run :race-budget-1
+                      (fn [chat-ctx _]
+                        ;; the first turn wants another, once the summary is in
+                        (let [n (swap! calls inc)]
+                          (when (= 1 n) (deref summarized 5000 nil))
+                          (cc/add-message! chat-ctx {:role :assistant :content "working"})
+                          (if (= 1 n) :continue :complete)))
+                      {:after #(deliver summarized true)})]
+      (is (= 20000 (:used budget)) "the summary's spend is the chat's")
+      (is (= 20000 (get-in budget [:by-model (:id summarizer) :used])) "under its own model")
+      (is (= 1 @calls) "no further turn once the summary spent what was left")
+      (is (= [:racer] exhausted))))
+  (testing "a summary landing after the turn's last check ends it on its budget when joined"
+    (let [turned (promise)
+          {:keys [budget exhausted]}
+          (racing-run :race-budget-2
+                      (fn [chat-ctx _]
+                        (cc/add-message! chat-ctx {:role :assistant :content "done"})
+                        (deliver turned true)
+                        :complete)
+                      ;; the summary is made once the turn has answered
+                      {:before #(deref turned 5000 nil)})]
+      (is (= 20000 (:used budget)))
+      (is (= [:racer] exhausted) "the turn ends on its budget, as the room is told"))))

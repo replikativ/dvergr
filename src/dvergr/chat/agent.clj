@@ -229,6 +229,25 @@
    {:settled? (boolean (:usage-settled response)) :prompt-tokens (:input-tokens usage)
     :parts (cond-> [] (:input-tokens usage) (conj :input) (:output-tokens usage) (conj :output))}))
 
+(defn summarizer-model
+  "The model a compaction of a chat summarizes with: its `compaction-model`,
+   else the registry default."
+  [compaction-model]
+  (or compaction-model
+      (model-registry/get-default :compaction-model)
+      "accounts/fireworks/models/minimax-m3"))
+
+(defn summary-accounting
+  "The `:on-response` of a compaction's summary (`compaction/compact!`): the
+   summary is a model call of the chat, accounted in `chat-ctx` under its
+   own model (`summarizer` when the answer names none), so its spend counts
+   against the chat's budget whoever started the compaction."
+  [chat-ctx summarizer]
+  (fn [response]
+    (account-answer! chat-ctx
+                     (or (:model response) (model-registry/resolve-alias summarizer))
+                     response)))
+
 (declare run-model-step!)
 
 (defn run-agent-turn!
@@ -278,9 +297,8 @@
     ;; call of this turn: accounted in this chat, under its own model
     (let [summarized? (volatile! false)]
       (when auto-compact?
-        (let [summarizer (or compaction-model
-                             (model-registry/get-default :compaction-model)
-                             "accounts/fireworks/models/minimax-m3")]
+        (let [summarizer (summarizer-model compaction-model)
+              account! (summary-accounting chat-ctx summarizer)]
           (compaction/maybe-compact! chat-ctx
                                      :model summarizer
                                      :provider (or provider :fireworks)
@@ -290,10 +308,7 @@
                                      :on-response
                                      (fn [response]
                                        (vreset! summarized? true)
-                                       (account-answer! chat-ctx
-                                                        (or (:model response)
-                                                            (model-registry/resolve-alias summarizer))
-                                                        response)))))
+                                       (account! response)))))
       (if (and @summarized? (chat-ctx/budget-exceeded? chat-ctx))
         ;; the summary spent what was left: the model is not called
         :budget-exhausted
