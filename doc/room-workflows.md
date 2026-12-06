@@ -35,10 +35,12 @@ A directory in the room's repository, `workflows/<name>/`:
 
 It is ordinary room content: versioned, forked and merged with the room, reviewable as a diff.
 
-An Attempt that runs past `:timeout-ms` scores 0, whatever it wrote. With `:score-on-timeout
-true` it is scored on the files it left instead, its `:completed?` check false and its
-receipt marked timed out: for tasks whose answer is a file the agent keeps current while it
-works.
+An Attempt that runs past `:timeout-ms`, or stops at its model-step bound (`:max-model-steps`),
+scores 0, whatever it wrote. With `:score-on-timeout true` a timed-out or step-limited Attempt
+is scored on the files it left instead, its `:completed?` check false and its receipt saying
+which limit stopped it (timed out: `:timed-out? true`; step bound: `:failure {:cause
+"model-step bound reached" :limit :max-model-steps}`, status `:failed`): for tasks whose
+answer is a file the agent keeps current while it works. Any other failure still scores 0.
 
 `:max-model-steps` (an integer from 1 to 256, the bound an LLM AgentDef's program allows) is
 how many model steps a candidate may take in one Attempt; without it the program default, 32,

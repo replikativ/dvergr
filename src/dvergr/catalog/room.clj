@@ -82,7 +82,8 @@
    ;; same range); absent: the program default. A caller's
    ;; :max-model-steps overrides it, as :timeout-ms
    [:max-model-steps {:optional true} [:int {:min 1 :max 256}]]
-   ;; a timed-out attempt is scored on the files it left, not given 0: for
+   ;; a timed-out or step-limited attempt (stopped at :timeout-ms or at
+   ;; :max-model-steps) is scored on the files it left, not given 0: for
    ;; tasks whose answer is a file kept up to date while the attempt works
    [:score-on-timeout {:optional true} :boolean]])
 
@@ -509,18 +510,19 @@
                           :denials (:denials (effects/receipt-totals (some-> (effects/world-sink (:ctx world)) deref)))}
                    (:fetched definition)
                    (assoc :fetched (bounded-pages (effects/fetched-pages (effects/world-recording (:ctx world)))))))
-      :observe (fn [{:keys [default result environment timed-out?] captured :execution/evidence}]
+      :observe (fn [{:keys [default result environment timed-out? step-limited?] captured :execution/evidence}]
                  (let [input {:files (:files captured) :fetched (:fetched captured {})
                               :params params :gold (gold-of b environment)}
                        requests (when judge (judge-requests checker input max-requests))]
                    (cond-> (assoc default :run-status (:run/status result) :timed-out? (boolean timed-out?)
+                                  :step-limited? (boolean step-limited?)
                                   :files (:files captured)
                                   :fetched (:fetched captured {}) :denials (:denials captured {}))
                      requests (assoc :judgements (into {} (map (fn [{:keys [id] :as request}]
                                                                  [id (judge environment request)]))
                                                        requests)
                                      :judge-requests requests))))
-      :verify (fn [environment {:keys [run-status timed-out? files fetched judgements denials]}]
+      :verify (fn [environment {:keys [run-status timed-out? step-limited? files fetched judgements denials]}]
                 (let [{:keys [checks reward]} (run-checker checker {:files files :fetched fetched
                                                                     :judgements (or judgements {})
                                                                     :params params :gold (gold-of b environment)})]
@@ -529,7 +531,9 @@
                              (seq (:blocked-sources definition))
                              (assoc :no-blocked-fetch? (zero? (get denials :blocked 0))))
                    :reward (if (or (= :completed run-status)
-                                   (and timed-out? (:score-on-timeout definition)))
+                                   ;; stopped by a limit, not by its own
+                                   ;; failure: the files it left are its answer
+                                   (and (or timed-out? step-limited?) (:score-on-timeout definition)))
                              reward
                              0.0)}))})))
 
