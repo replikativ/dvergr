@@ -155,7 +155,11 @@
   [experiment-room definition agent
    {:keys [run-id status started-at elapsed-ms checks reward metrics evidence]}]
   (let [{:keys [provider model]} (:agent/model-policy agent)
-        receipt (environment/make-attempt-receipt
+        ;; the certification boundary: a conversation records no public
+        ;; metric in this version (no evaluator, no Run start record, no
+        ;; judging recorder), and `metrics` names none
+        ;; (`environment/public-metric-types`)
+        receipt (environment/certify-receipt
                  definition
                  (cond-> {:run-id run-id
                           :provider (or provider :dvergr)
@@ -167,6 +171,7 @@
                           :checks checks
                           :reward reward}
                    (contains? evidence :result) (assoc :result (:result evidence))
-                   (contains? evidence :trace) (assoc :trace (:trace evidence))))]
+                   (contains? evidence :trace) (assoc :trace (:trace evidence)))
+                 {})]
     (attempt/persist! experiment-room
                       (attempt/make-attempt definition agent receipt evidence :discard))))

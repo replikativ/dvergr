@@ -9,7 +9,8 @@
    outcome in `dvergr.chat.outcome`. The LOOPING around this core
    is the driver's job — production rooms drive it from
    `dvergr.discourse.llm` (the participant on-message turn loop)."
-  (:require [clojure.string :as str]
+  (:require [boring.core :as boring]
+            [clojure.string :as str]
             [dvergr.artifact :as artifact]
             [dvergr.chat.context :as chat-ctx]
             [dvergr.chat.compaction :as compaction]
@@ -175,12 +176,66 @@
 (defn- record-failure! [failure]
   (when-let [v *turn-failure*] (vreset! v failure)))
 
+(def ^:private max-argument-bytes
+  "The largest argument a call record keeps in its encoding."
+  (* 1024 1024))
+
+(defn- kind
+  "The kind of value `x` is, as `exactly=` compares it: a record by its
+   class; a map, a set, sorted or not; a vector; a seq; any other value by
+   its class."
+  [x]
+  (cond (record? x) (class x)
+        (map? x) (if (sorted? x) :sorted-map :map)
+        (set? x) (if (sorted? x) :sorted-set :set)
+        (vector? x) :vector
+        (seq? x) :seq
+        :else (class x)))
+
+(defn- exactly=
+  "Whether `b` is `a` exactly, more strictly than `=`: equal, and at every
+   level of the same kind (`kind`: a list is not a vector, a sorted map not
+   an unsorted one, a Float not a Double), with the same metadata, and a
+   floating-point number with the same bits (-0.0 is not 0.0; a NaN is not
+   `=` to itself, so never exactly)."
+  [a b]
+  (and (= (kind a) (kind b))
+       (= (meta a) (meta b))
+       (cond
+         (map? a) (and (= (count a) (count b))
+                       (every? (fn [[k v]] (when-let [e (find b k)]
+                                             (and (exactly= k (key e)) (exactly= v (val e)))))
+                               a))
+         (set? a) (and (= (count a) (count b))
+                       (every? #(and (contains? b %) (exactly= % (get b %))) a))
+         (sequential? a) (and (= (count a) (count b)) (every? true? (map exactly= a b)))
+         (instance? Double a) (and (= a b) (= (Double/doubleToRawLongBits a) (Double/doubleToRawLongBits b)))
+         (instance? Float a) (and (= a b) (= (Float/floatToRawIntBits a) (Float/floatToRawIntBits b)))
+         (instance? java.math.BigDecimal a) (.equals ^java.math.BigDecimal a b)
+         :else (= a b))))
+
+(defn- argument-record
+  "What a call record keeps of the argument `input` its call is dispatched
+   with: `[bytes exact?]`, its boring encoding (the `:archival` profile,
+   nesting at most 64 deep, at most `max-argument-bytes`) and whether that decodes to exactly `input`
+   (`exactly=`: a NaN, a record without a registered constructor, and a
+   list, which this boring version reads back as a vector, do not), or `[nil false]`
+   when it has none (a type boring does not encode, too deep, too large)."
+  [input]
+  (try
+    (let [^bytes bs (boring/encode input {:profile :archival :max-depth 64})]
+      (if (<= (alength bs) max-argument-bytes)
+        [bs (exactly= input (boring/decode bs {:max-depth 64}))]
+        [nil false]))
+    (catch Exception _ [nil false])))
+
 (defn- record-tool-call-start!
   "Record a tool call as `:running` before it executes, so a call in flight is
    visible (and timed from its real start). Returns its id, or nil when the
    record could not be written; analytics never fail a turn."
   [conn {:keys [name input tool-use-id run-id started-at message-id position]}]
-  (let [call-id (java.util.UUID/randomUUID)]
+  (let [call-id (java.util.UUID/randomUUID)
+        argument (argument-record input)]
     (try
       (dh/transact conn [(cond-> {:tool-call/id call-id
                                   :tool-call/name name
@@ -188,10 +243,14 @@
                                   ;; is what the call was made with,
                                   ;; whatever the thread binds
                                   :tool-call/input (artifact/canonical-edn input)
+                                  ;; the argument itself, and whether its
+                                  ;; encoding is exactly it
+                                  :tool-call/exact? (second argument)
                                   :tool-call/tool-use-id tool-use-id
                                   :tool-call/status :running
                                   :tool-call/started-at (java.util.Date. (long started-at))}
                            run-id (assoc :tool-call/run-id run-id)
+                           (first argument) (assoc :tool-call/argument (first argument))
                            ;; the exact occurrence: the assistant message and
                            ;; the call's index among its tool uses
                            message-id (assoc :tool-call/message-id message-id

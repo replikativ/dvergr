@@ -52,10 +52,12 @@
    (a resumed experiment re-runs its failed cells)."
   [attempts]
   (let [cell (fn [a] (let [m (get-in a [:attempt/receipt :attempt/metrics])]
-                       [(:experiment-content-id m)
+                       ;; tau2's own keys; a receipt from before them
+                       ;; has the generic ones
+                       [(or (:tau2/experiment-content-id m) (:experiment-content-id m))
                         (:attempt/agent-def-hash a)
                         (get-in a [:attempt/environment :environment/content-id])
-                        (or (:experiment-repetition m) (:repetition m))]))
+                        (or (:tau2/repetition m) (:experiment-repetition m) (:repetition m))]))
         completed (set (map cell (filter #(= :completed (get-in % [:attempt/receipt :attempt/status]))
                                          attempts)))]
     (vec (remove #(and (not= :completed (get-in % [:attempt/receipt :attempt/status]))

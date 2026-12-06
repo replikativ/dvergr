@@ -388,7 +388,7 @@
     (is (= :write (:action (ops/authz-request (daemon nil) :workflow/start {:room "r" :task "t"})))))
   (testing "an export to a file writes the host's state root"
     (let [[seen authz] (recorder (constantly true))]
-      (ops/authorize! (daemon authz) alice :attempt/export {:room "authz-open" :file "x.jsonl"})
+      (ops/authorize! (daemon authz) alice :attempt/export {:room "authz-open" :file "x.cbor"})
       (is (some #{[:admin [:global] nil]} @seen))))
   (testing "the full view of an Attempt (transcript, tool inputs and results) is the room's :admin"
     (doseq [op [:attempt/export :attempt/detail]]

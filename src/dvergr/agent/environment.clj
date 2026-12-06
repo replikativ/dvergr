@@ -210,16 +210,51 @@
   (select-keys (validate-environment environment)
                [:environment/id :environment/version :environment/content-id]))
 
-(def owned-metric-types
-  "The metrics of a receipt that one writer owns, with their types (nil
-   allowed): an experiment runner's cell (`:experiment-content-id`,
-   `:experiment-candidate`, `:experiment-repetition`, given to the
-   evaluation as its `:experiment-cell`, and `:experiment-key`, which the
-   Room's store mints, `dvergr.room.store/-experiment-key!`), and what the
-   Run recorded at its start (`:context-id`, `:inputs-id`,
-   `:inputs-drifted?`, `:offered-tools`, `dvergr.agent.program`). An
-   evaluation's host `:metrics` sets none of them; a trajectory's narrow
-   view shows them (`dvergr.agent.trajectory`)."
+(defn- spend-part? [s]
+  (and (map? s)
+       (nat-int? (:microdollars s 0))
+       (nat-int? (:notional-microdollars s 0))
+       (contains? #{nil true false} (:priced? s))
+       (or (nil? (:tokens s))
+           (and (map? (:tokens s)) (every? keyword? (keys (:tokens s)))
+                (every? #(or (nil? %) (nat-int? %)) (vals (:tokens s)))))))
+
+(defn- spend-value?
+  "A spend as `dvergr.agent.spend` folds one: microdollars, tokens and
+   `priced?`, and its parts by model id (a string)."
+  [s]
+  (and (spend-part? s)
+       (or (nil? (:by-model s))
+           (and (map? (:by-model s))
+                (every? string? (keys (:by-model s)))
+                (every? spend-part? (vals (:by-model s)))))))
+
+(defn- effect-totals? [e]
+  (and (map? e)
+       (every? #(or (nil? %) (nat-int? %)) [(:count e) (:once e) (:retained e)])
+       (or (nil? (:denials e))
+           (and (map? (:denials e)) (every? nat-int? (vals (:denials e)))))
+       (or (nil? (:log e)) (string? (:log e)))))
+
+(def public-metric-types
+  "The public metrics of a receipt, with their types: every metric a
+   trajectory reads (`dvergr.agent.trajectory`), directly or through a field
+   it derives. Each has one owner, and only the certification boundary
+   (`certify-receipt`) writes them, from that owner's record:
+
+   - an experiment runner's cell (`:experiment-content-id`,
+     `:experiment-candidate`, `:experiment-repetition`: the job
+     `dvergr.agent.evaluation/evaluate-cell` admitted) and its key in the
+     room (`:experiment-key`, `dvergr.room.store/-experiment-key!`);
+   - what the runtime recorded at the Run's start (`:context-id`,
+     `:inputs-id`, `:inputs-drifted?`, `:offered-tools`,
+     `dvergr.agent.program`);
+   - what the evaluation measured: the failure, the spend and the judging's
+     spend, the effect totals, the deadline, the verifier's trust, public
+     checks and measurements.
+
+   A receipt built from a caller's metrics (`make-attempt-receipt`) names
+   none of them."
   {:experiment-content-id uuid?
    :experiment-key uuid?
    :experiment-candidate keyword?
@@ -227,17 +262,42 @@
    :context-id uuid?
    :inputs-id uuid?
    :inputs-drifted? boolean?
-   :offered-tools #(and (vector? %) (every? string? %))})
+   :offered-tools #(and (vector? %) (every? string? %))
+   :failure #(and (map? %) (keyword? (:kind %)))
+   :spend spend-value?
+   :judge-spend spend-value?
+   :effects effect-totals?
+   :timed-out? boolean?
+   :verifier-trust keyword?
+   :public-checks #(and (vector? %) (every? keyword? %))
+   :verification map?})
 
-(defn- owned-metrics!
-  "Refuse `metrics` holding an owned metric (`owned-metric-types`) of
-   another type."
+(def provenance
+  "The provenance version `certify-receipt` stamps a receipt with
+   (`:attempt/provenance`): every public metric (`public-metric-types`) of a
+   stamped receipt, present or absent, is the boundary's."
+  1)
+
+(defn stamped?
+  "Whether `receipt` was certified by the boundary (`certify-receipt`)."
+  [receipt]
+  (= provenance (:attempt/provenance receipt)))
+
+(defn public-metric
+  "Public metric `k` of `receipt` when the receipt is stamped and the value
+   has its type; else nil. A receipt from before the stamp may hold
+   anything under any key."
+  [receipt k]
+  (when (stamped? receipt)
+    (let [v (get-in receipt [:attempt/metrics k])]
+      (when ((get public-metric-types k) v) v))))
+
+(defn- public-metrics!
+  "Refuse caller `metrics` that name a public metric, whatever its value."
   [metrics]
-  (doseq [[k ok?] owned-metric-types
-          :let [v (get metrics k)]
-          :when (and (some? v) (not (ok? v)))]
-    (invalid! (str "Attempt receipt metric " k " has the wrong type")
-              ::invalid-owned-metric {:metric k :type (some-> v class .getName)})))
+  (when-let [named (seq (filter #(contains? metrics %) (keys public-metric-types)))]
+    (invalid! "Attempt receipt metrics name metrics only the certification boundary writes"
+              ::public-metrics {:metrics (set named)})))
 
 (def ^:private attempt-option-keys
   #{:run-id :provider :model :status :started-at :elapsed-ms :metrics
@@ -247,7 +307,7 @@
   #{:attempt/id :attempt/run-id :attempt/environment :attempt/provider
     :attempt/model :attempt/status :attempt/started-at :attempt/elapsed-ms
     :attempt/metrics :attempt/checks :attempt/reward :attempt/result
-    :attempt/trace :attempt/resources :attempt/content-id})
+    :attempt/trace :attempt/resources :attempt/content-id :attempt/provenance})
 
 (def ^:private required-attempt-receipt-keys
   #{:attempt/id :attempt/run-id :attempt/environment :attempt/provider
@@ -316,23 +376,18 @@
                 ::non-portable-attempt-data {:label label :value value})))
   true)
 
-(defn make-attempt-receipt
-  "Create an immutable verified-attempt receipt for one unique root Run.
-
-   This constructor is intentionally host-only: SCI may author EnvironmentDefs,
-   but the trusted runner supplies checks and reward after observing durable
-   effects. `started-at` is epoch milliseconds; metrics/resources/trace remain
-   portable data so the receipt can live in Datahike or Geschichte."
-  [environment {:keys [run-id provider model status started-at elapsed-ms metrics
+(defn- receipt*
+  "The receipt of `opts` (as `make-attempt-receipt`) with `metrics` as its
+   metrics and `stamp` (nil, or `provenance`) as its provenance."
+  [environment {:keys [run-id provider model status started-at elapsed-ms
                        checks reward result trace resources]
-                :as opts}]
+                :as opts}
+   metrics stamp]
   (validate-environment environment)
   (when-let [unknown (seq (remove attempt-option-keys (keys opts)))]
     (invalid! "Attempt receipt contains unknown keys"
               ::unknown-attempt-keys {:unknown (set unknown)}))
   (let [environment-ref (environment-ref environment)
-        metrics (or metrics {})
-        _ (owned-metrics! metrics)
         _ (attempt-fields! {:run-id run-id :environment environment-ref
                             :provider provider :model model :status status
                             :started-at started-at :elapsed-ms elapsed-ms
@@ -348,15 +403,50 @@
                          :attempt/elapsed-ms elapsed-ms
                          :attempt/metrics metrics
                          :attempt/checks checks
-                         ;; a JSON number: certified as a double (a ratio,
-                         ;; BigDecimal or BigInt reward is coerced; a
-                         ;; non-finite one is refused above)
+                         ;; certified as a double (a ratio, BigDecimal or
+                         ;; BigInt reward is coerced; a non-finite one is
+                         ;; refused above)
                          :attempt/reward (double reward)}
                   (contains? opts :result) (assoc :attempt/result result)
                   (contains? opts :trace) (assoc :attempt/trace trace)
-                  (contains? opts :resources) (assoc :attempt/resources resources))]
+                  (contains? opts :resources) (assoc :attempt/resources resources)
+                  stamp (assoc :attempt/provenance stamp))]
     (assoc receipt :attempt/content-id
            (hasch/uuid [:dvergr/environment-attempt receipt]))))
+
+(defn make-attempt-receipt
+  "Create an immutable verified-attempt receipt for one unique root Run, from
+   a caller's values: its `:metrics` name no public metric
+   (`public-metric-types`, whatever the value), and the receipt is not
+   stamped, so no view shows a public field of it.
+
+   This constructor is intentionally host-only: SCI may author EnvironmentDefs,
+   but the trusted runner supplies checks and reward after observing durable
+   effects. `started-at` is epoch milliseconds; metrics/resources/trace remain
+   portable data so the receipt can live in Datahike or Geschichte."
+  [environment opts]
+  (let [metrics (or (:metrics opts) {})]
+    (when (map? metrics) (public-metrics! metrics))
+    (receipt* environment opts metrics nil)))
+
+(defn certify-receipt
+  "The certification boundary: the receipt of `opts` (as
+   `make-attempt-receipt`, its `:metrics` the caller's, naming no public
+   metric) with `measured`, the public metrics (`public-metric-types`)
+   their owners recorded, each of its type, stamped `provenance`. Internal:
+   called by `dvergr.agent.evaluation` and `dvergr.agent.conversation`
+   only, each from the named owner's record."
+  [environment opts measured]
+  (let [metrics (or (:metrics opts) {})
+        measured (into {} (remove (comp nil? val)) measured)]
+    (when (map? metrics) (public-metrics! metrics))
+    (when-let [unknown (seq (remove public-metric-types (keys measured)))]
+      (invalid! "Certified metrics name no public metric"
+                ::unknown-public-metrics {:metrics (set unknown)}))
+    (doseq [[k v] measured :when (not ((get public-metric-types k) v))]
+      (invalid! (str "Public metric " k " has the wrong type")
+                ::invalid-public-metric {:metric k :type (some-> v class .getName)}))
+    (receipt* environment opts (merge metrics measured) provenance)))
 
 (defn validate-attempt-receipt
   "Reject a malformed or stale attempt receipt before persistence/projection.
@@ -394,6 +484,15 @@
                     :result (:attempt/result receipt)
                     :trace (:attempt/trace receipt)
                     :resources (:attempt/resources receipt)})
+  (when (contains? receipt :attempt/provenance)
+    (when-not (= provenance (:attempt/provenance receipt))
+      (invalid! "Attempt receipt names a provenance this version does not know"
+                ::unknown-provenance {:provenance (:attempt/provenance receipt)}))
+    (doseq [[k ok?] public-metric-types
+            :let [v (get-in receipt [:attempt/metrics k])]
+            :when (and (some? v) (not (ok? v)))]
+      (invalid! (str "Certified receipt metric " k " has the wrong type")
+                ::invalid-public-metric {:metric k :type (some-> v class .getName)})))
   (let [claimed (:attempt/content-id receipt)
         actual (hasch/uuid [:dvergr/environment-attempt
                             (dissoc receipt :attempt/content-id)])]

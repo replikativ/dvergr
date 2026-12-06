@@ -21,9 +21,13 @@
            (throw (ex-info "Room chat store is closed" {:room (:id room)})))
          (or (get-in @run-traces [key :conn])
              (let [cfg (cond-> {:store {:backend :memory :id (random-uuid)}}
-                         ;; Preserve the Run ledger's policy for full coding transcripts.
+                         ;; Preserve the Run ledger's policy for full coding
+                         ;; transcripts; a call record's argument
+                         ;; (`:tool-call/argument`) is bounded by its recorder
+                         ;; (`dvergr.chat.agent`), not by the cap.
                          (= key ::runs) (assoc :schema-flexibility :write :keep-history? false
-                                               :value-caps :default :max-string-length 0))]
+                                               :value-caps :default :max-string-length 0
+                                               :max-bytes-length 0))]
                (db/create-database cfg)
                (try
                  (let [conn (db/connect cfg)]

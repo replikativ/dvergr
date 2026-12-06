@@ -404,7 +404,17 @@
    {:db/ident :tool-call/input
     :db/valueType :db.type/string
     :db/cardinality :db.cardinality/one
-    :db/doc "Tool input as EDN string"}
+    :db/doc "Tool input as EDN string, for reading; a record's exact input is :tool-call/argument"}
+
+   {:db/ident :tool-call/argument
+    :db/valueType :db.type/bytes
+    :db/cardinality :db.cardinality/one
+    :db/doc "The argument the call was dispatched with, in its boring (CBOR) encoding; absent when it has none"}
+
+   {:db/ident :tool-call/exact?
+    :db/valueType :db.type/boolean
+    :db/cardinality :db.cardinality/one
+    :db/doc "Whether :tool-call/argument decodes to a value = to the argument the call was dispatched with, checked when it was written"}
 
    {:db/ident :tool-call/result
     :db/valueType :db.type/string
@@ -1952,20 +1962,33 @@
     tool-use-id (assoc :message/tool-use-id tool-use-id)
     turn-number (assoc :message/turn-number (long turn-number))))
 
+(defn- with-positions
+  "`msg` with each of its tool uses' index among them
+   (`:tool-use/position`), the occurrence its call record names too
+   (`:tool-call/position`), when `db` has the attribute."
+  [db msg]
+  (if (and (seq (:message/tool-uses msg)) (contains? (d/schema db) :tool-use/position))
+    (update msg :message/tool-uses
+            #(into [] (map-indexed (fn [i tu] (assoc tu :tool-use/position (long i)))) %))
+    msg))
+
 (defn assign-message-seq
-  "Transaction function: `msg` with `:message/seq` one past the greatest of
-   its chat's messages in `db` (the writer's basis, so concurrent adds never
-   share one). A message already in `db` (a retry of a write whose
-   acknowledgement was lost) is left as it is: nothing is written, so it
-   keeps its place and its components. A database without the attribute
-   gets `msg` as it is."
+  "Transaction function, the one every first write of a message goes
+   through (a Run chat's, `with-message-seq`; a room store's, single and
+   batch): `msg` with `:message/seq` one past the greatest of its chat's
+   messages in `db` (the writer's basis, so concurrent adds never share
+   one), and its tool uses numbered in their order (`with-positions`). A
+   message already in `db` (a retry of a write whose acknowledgement was
+   lost) is left as it is: nothing is written, so it keeps its place and
+   its components, whatever order a retry gives them. A database without
+   the attribute gets `msg` as it is."
   [db msg]
   (cond
     (some->> (:message/id msg) (vector :message/id) (d/entity db))
     []
 
     (not (contains? (d/schema db) :message/seq))
-    [msg]
+    [(with-positions db msg)]
 
     :else
     (let [chat (some->> (:message/chat msg) (d/entity db) :db/id)
@@ -1974,18 +1997,13 @@
                        :in $ ?c
                        :where [?m :message/chat ?c] [?m :message/seq ?s]]
                      db chat))]
-      [(assoc msg :message/seq (inc (long (or top 0))))])))
+      [(assoc (with-positions db msg) :message/seq (inc (long (or top 0))))])))
 
 (defn with-message-seq
   "The transaction data that adds message entity `msg` with its durable
-   place in its chat (`:message/seq`, assigned by the writer), and each of
-   its tool uses with its index among them (`:tool-use/position`), the
-   occurrence its call record names (`:tool-call/position`)."
+   place in its chat and its tool uses' positions (`assign-message-seq`)."
   [msg]
-  [[:db.fn/call assign-message-seq
-    (cond-> msg
-      (seq (:message/tool-uses msg))
-      (update :message/tool-uses #(into [] (map-indexed (fn [i tu] (assoc tu :tool-use/position (long i)))) %)))]])
+  [[:db.fn/call assign-message-seq msg]])
 
 (defn create-message-entity
   "Create a message entity using one coherent snapshot of the tool registry."

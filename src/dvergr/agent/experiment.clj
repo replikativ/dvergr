@@ -265,16 +265,6 @@
       setup (assoc :world-setup setup)
       protocol (assoc :protocol protocol))))
 
-(defn- experiment-cell
-  "The cell's identity, recorded in the Attempt's receipt metrics so a later
-   run of the same ExperimentDef can find it (resume) before any Scorecard
-   exists; the evaluation records it with the ExperimentDef's opaque key in
-   the room (`evaluation/evaluate`'s `:experiment-cell`)."
-  [experiment job]
-  {:experiment-content-id (:experiment/content-id experiment)
-   :experiment-candidate (get-in job [:candidate :candidate/id])
-   :experiment-repetition (:repetition job)})
-
 (defn- jobs [experiment]
   (for [candidate (:experiment/candidates experiment)
         definition (get-in experiment
@@ -337,10 +327,12 @@
        ;; One cell's failure to certify is that cell's, not the experiment's.
        (let [result (try
                       (assoc (spindel/await
-                              (evaluation/evaluate room team (:candidate/agent candidate)
-                                                   definition (evaluator! evaluators definition)
-                                                   (assoc (cell-evaluation-opts capabilities opts definition)
-                                                          :experiment-cell (experiment-cell experiment job))))
+                              (evaluation/evaluate-cell room team experiment
+                                                        {:candidate-id (:candidate/id candidate)
+                                                         :environment-content-id (:environment/content-id definition)
+                                                         :repetition (:repetition job)}
+                                                        (evaluator! evaluators definition)
+                                                        (cell-evaluation-opts capabilities opts definition)))
                              :experiment/job (experiment-job job))
                       (catch Throwable t
                         (if contain?

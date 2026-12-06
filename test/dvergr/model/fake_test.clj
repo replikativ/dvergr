@@ -64,12 +64,12 @@
               (op daemon :attempt/list {:room "fake-memo" :limit 100}))))))
 
 (defn- export-lines
-  "The room's `attempt_export` lines (JSON-ready maps, view full), by case."
+  "The room's `attempt_export` trajectories (view full), by case."
   [b home]
   (let [case-of (cases b home)]
     (runner/with-home home
       (fn [daemon]
-        (into (sorted-map) (map (juxt #(case-of (get-in % [:environment :content-id])) identity))
+        (into (sorted-map) (map (juxt #(case-of (str (get-in % [:environment :content-id]))) identity))
               (op daemon :attempt/export {:room "fake-memo" :limit 100 :view "full"}))))))
 
 (defn- stable-attempt
@@ -86,7 +86,7 @@
       (update-in [:evidence :trace :runs] (partial mapv #(dissoc % :run/id :run/parent)))))
 
 (defn- stable-line
-  "An export line without its volatile fields: the Attempt's, its Run's and
+  "A trajectory without its volatile fields: the Attempt's, its Run's and
    parent Run's ids, the room's opaque experiment key, its start, duration
    and when its settlement was read, each message's id and creation time,
    and each effect's duration."
@@ -131,23 +131,23 @@
                (get-in beta [:evidence :judgements])))))
     (testing "the report says fake models ran"
       (is (str/includes? (:report run) "**Fake models:** fake/judge, fake/replay")))
-    (testing "the export lines carry the trajectory"
+    (testing "the exported trajectories carry the Run"
       (let [lines (export-lines b home)
             line (get lines "alpha")]
         (is (= #{"alpha" "beta"} (set (keys lines))))
-        (is (= {:type "trajectory" :schema 1 :view "full"} (select-keys line [:type :schema :view])))
+        (is (= {:type :trajectory :schema 1 :view :full} (select-keys line [:type :schema :view])))
         (is (true? (:verdict? line)))
-        (is (= "complete" (get-in line [:effects :status])) "the effect log is complete")
+        (is (= :complete (get-in line [:effects :status])) "the effect log is complete")
         (is (= "fake/replay" (:model line)))
         (is (zero? (get-in line [:spend :microdollars])))
         (is (= [["fake-0-0" "read_file"] ["fake-1-0" "write_file"] ["fake-1-1" "write_file"]]
                (vec (for [m (:messages line) u (:tool-uses m)]
                       [(:id u) (:name u)]))))
-        (is (= {:id "fake-0-0" :name "read_file" :input {"path" "/docs/matter.md"} :input-basis "call"}
+        (is (= {:id "fake-0-0" :name "read_file" :argument {:path "/docs/matter.md"} :exact? true :basis :call}
                (first (mapcat :tool-uses (:messages line))))
-            "a tool call as data: its input as the tool took it, no store entity ids")
-        (is (some #(= "/out/memo.md" (get-in % [:resource "path"])) (get-in line [:effects :receipts])))))
-    (testing "the same bundle, cases and scripts give the same Attempts and export lines"
+            "a tool call as data: its argument exactly as the tool took it, no store entity ids")
+        (is (some #(= "/out/memo.md" (get-in % [:resource :path])) (get-in line [:effects :receipts])))))
+    (testing "the same bundle, cases and scripts give the same Attempts and trajectories"
       (let [home2 (tmp "dvergr-fake-home-")
             run2 (bench! b home2 :repetitions 1)]
         (is (zero? (:failed-cells run2)))

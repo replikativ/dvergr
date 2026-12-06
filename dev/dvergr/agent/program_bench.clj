@@ -795,8 +795,10 @@
                      :status (:run/status result)
                      :started-at started-at
                      :elapsed-ms elapsed-ms
-                     :metrics (merge (:run/metrics result)
-                                     {:timed-out? timed-out?})
+                     ;; the raw entry: a bench receipt is unstamped and
+                     ;; names no public metric (`environment/public-metric-types`)
+                     :metrics (apply dissoc (:run/metrics result)
+                                     (keys environment/public-metric-types))
                      :checks checks
                      :reward reward
                      :result parsed

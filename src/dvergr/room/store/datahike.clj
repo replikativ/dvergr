@@ -386,6 +386,13 @@
                        :transfer/id transfer-id})))
     []))
 
+;; the tool uses of a pulled message in their order (`:tool-use/position`,
+;; numbered when the message was first written), without the index
+(defn- ordered-tool-uses [m]
+  (let [tus (:message/tool-uses m)]
+    (mapv #(dissoc % :tool-use/position)
+          (if (every? :tool-use/position tus) (sort-by :tool-use/position tus) tus))))
+
 (def ^:private message-pull-pattern
   '[:message/id :message/role :message/content
     :message/created-at :message/source-user
@@ -410,7 +417,7 @@
     :message/notification-task
     :message/notification-elapsed
     {:message/tool-uses
-     [:tool-use/id :tool-use/name
+     [:tool-use/id :tool-use/name :tool-use/position
       {:tool-use/input [*]}]}
     {:message/activities
      [:activity/id :activity/run-id :activity/kind :activity/verb
@@ -1459,7 +1466,7 @@
                                    (assoc :notification/elapsed
                                           (:message/notification-elapsed m))
                                    (seq (:message/tool-uses m))
-                                   (assoc :tool-uses (:message/tool-uses m))
+                                   (assoc :tool-uses (ordered-tool-uses m))
                                    (seq (:message/activities m))
                                    (assoc :activities (:message/activities m))
                                    (seq (:message/reasoning m))
@@ -1480,7 +1487,7 @@
                     ;; Surface structured tool-uses so rich frontends render an
                     ;; agent's tool activity inline (same as the chat-ctx view).
                        (seq (:message/tool-uses m))
-                       (assoc :tool-uses (:message/tool-uses m))
+                       (assoc :tool-uses (ordered-tool-uses m))
                     ;; Surface the interleaved-thinking trace so seeding can feed
                     ;; it back to reasoning models (MiniMax M2 / Kimi / DeepSeek).
                        (seq (:message/reasoning m))

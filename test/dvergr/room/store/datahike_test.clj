@@ -54,17 +54,19 @@
          {:id :datahike/exact :task {:answer 42}
           :verifier {:id :datahike/exact :version 1}
           :world {:isolation :ctx :settlement :review}})
-        receipt
-        (environment/make-attempt-receipt
-         definition
-         {:run-id run-id :provider :dvergr :model "echo"
-          :status :completed :started-at 1000 :elapsed-ms 10
-          :metrics (merge {:program-kind :echo :model-resolution :not-applicable
-                           :agent-version 1 :agent-def-hash (hasch/uuid agent)
-                           :interpreter-version 5}
-                          extra-metrics)
-          :checks {:exact? true :portable? true} :reward 1.0
-          :trace {:runs [{:run/id run-id :run/status :completed}]}})]
+        public (select-keys extra-metrics (keys environment/public-metric-types))
+        opts {:run-id run-id :provider :dvergr :model "echo"
+              :status :completed :started-at 1000 :elapsed-ms 10
+              :metrics (merge {:program-kind :echo :model-resolution :not-applicable
+                               :agent-version 1 :agent-def-hash (hasch/uuid agent)
+                               :interpreter-version 5}
+                              (apply dissoc extra-metrics (keys public)))
+              :checks {:exact? true :portable? true} :reward 1.0
+              :trace {:runs [{:run/id run-id :run/status :completed}]}}
+        ;; public metrics only through the certification boundary
+        receipt (if (seq public)
+                  (environment/certify-receipt definition opts public)
+                  (environment/make-attempt-receipt definition opts))]
     (attempt/make-attempt definition agent receipt
                           {:trace {:runs [{:run/id run-id
                                            :run/status :completed}]}}

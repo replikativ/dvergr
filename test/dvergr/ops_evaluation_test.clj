@@ -150,9 +150,9 @@
                                     {:room "ops-evaluation-test" :id (:id (first rows)) :view "full"})
                     narrow (ops/invoke daemon dvergr.principal/local-principal :attempt/detail
                                        {:room "ops-evaluation-test" :id (:id (first rows))})]
-                (is (= (:id (first rows)) (:id one) (:attempt narrow)))
+                (is (= (:id (first rows)) (:id one) (str (:attempt narrow))))
                 (is (contains? one :evidence) "the full detail carries the evidence")
-                (is (= "narrow" (:view narrow)) "a detail is narrow unless asked for full")
+                (is (= :narrow (:view narrow)) "a detail is narrow unless asked for full")
                 (is (not (contains? narrow :evidence))))
               (is (= 1 (count (ops/invoke daemon dvergr.principal/local-principal :attempt/list
                                           {:room "ops-evaluation-test" :environment "ops-test/t1"}))))))

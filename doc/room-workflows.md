@@ -140,17 +140,17 @@ dispatch governance of a governed Run, since it sends nothing.
 **Labelling.** The model id is part of the ExperimentDef and the judge model part of the
 verifier's basis, so a fake score never shares a Scorecard with a real one. The report says
 when fake models ran on the Attempts it shows (`**Fake models:** fake/judge, fake/replay ran
-here …`, `dvergr.catalog.report/fake-note`), and every Attempt and export line names
+here …`, `dvergr.catalog.report/fake-note`), and every Attempt and exported trajectory names
 `fake/replay` as its model.
 
 **Determinism.** The same bundle, cases and scripts give the same Attempts and
-`attempt_export` lines, except for these volatile fields: an Attempt's `:id`, `:run-id`,
+`attempt_export` trajectories, except for these volatile fields: an Attempt's `:id`, `:run-id`,
 `:content-id` (it hashes them), `:started-at`, `:elapsed-ms`, `:certified-at`, the effect
 log's id (`[:metrics :effects :log]`), the room's opaque experiment key
 (`[:metrics :experiment-key]`) and the Run ids in its trace (`:run/id`,
-`:run/parent`); a full export line's `attempt`, `run`, `parent-run`, `experiment` (the room's
-opaque key), `started-at`, `elapsed-ms`, `settlement.observed-at`, each message's `id` and
-`created-at`, and each effect receipt's `ms`. `dvergr.model.fake-test` runs a bundle twice and
+`:run/parent`); a full trajectory's `:attempt`, `:run`, `:parent-run`, `:experiment` (the room's
+opaque key), `:started-at`, `:elapsed-ms`, `[:settlement :observed-at]`, each message's `:id` and
+`:created-at`, and each effect receipt's `:ms`. `dvergr.model.fake-test` runs a bundle twice and
 compares the rest.
 
 ## Trust

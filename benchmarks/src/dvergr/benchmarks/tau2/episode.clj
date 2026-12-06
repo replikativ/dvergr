@@ -861,8 +861,11 @@
         started-nanos (System/nanoTime)
         room-id (keyword "tau2" (str "ep-" (random-uuid)))
         harness (get-in agent [:agent/metadata :conversation/harness] :dvergr)
-        base-metrics {:repetition (or repetition 0)
-                      :experiment-content-id experiment-content-id
+        ;; tau2's own grouping: the experiment content id is a public
+        ;; metric only an experiment runner's admitted cell records
+        ;; (`dvergr.agent.environment/public-metric-types`)
+        base-metrics {:tau2/repetition (or repetition 0)
+                      :tau2/experiment-content-id experiment-content-id
                       :harness harness}
         {episode-run :run opened :opened}
         (conv/open-episode! experiment-room agent (environment/environment-ref definition) room-id)
@@ -933,8 +936,8 @@
          started-nanos (System/nanoTime)
          harness (get-in agent [:agent/metadata :conversation/harness] :dvergr)
          branch-info {:checkpoint-room (:id parent) :at at}
-         base-metrics {:repetition (or repetition 0)
-                       :experiment-content-id experiment-content-id
+         base-metrics {:tau2/repetition (or repetition 0)
+                       :tau2/experiment-content-id experiment-content-id
                        :harness harness
                        :branch branch-info}
          room (d/fork-room parent {:isolation :ctx})

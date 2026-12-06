@@ -12,7 +12,7 @@
             [dvergr.runtime.host-scope :as host-scope]
             [clojure.string :as str]
             [dvergr.agent.environment :as environment]
-            [dvergr.agent.trajectory.json :as trajectory-json]
+            [dvergr.model.registry :as model-registry]
             [dvergr.chat.outcome :as turn-outcome]
             [dvergr.model.provider-errors :as provider-errors]
             [dvergr.effects :as effects]
@@ -498,9 +498,10 @@
                     (when-let [hs (:deny-hosts fx)] (when-not (and (coll? hs) (every? string? hs)) [:deny-hosts]))
                     (seq (remove #{:seed :rate :only :kinds} (keys (:faults fx))))
                     ;; the seed is public (a trajectory's narrow view): an
-                    ;; integer a JSON reader reads exactly, nothing else
+                    ;; integer every reader reads exactly, a JSON one too
                     (when (and (contains? (:faults fx) :seed)
-                               (not (trajectory-json/safe-integer? (get-in fx [:faults :seed]))))
+                               (not (let [x (get-in fx [:faults :seed])]
+                                      (and (int? x) (<= -9007199254740991 x 9007199254740991)))))
                       [:seed])
                     (when-let [r (get-in fx [:faults :rate])]
                       (when-not (and (number? r) (<= 0 r 1)) [:rate]))
@@ -582,9 +583,28 @@
     (resource/spend-wallet room parent)
     (resource/room-spend-wallet room)))
 
+;; The labels of a public spend
+(defn- public-label?
+  "Whether model id `id` is one a narrow trajectory may name: a model of the
+   registry (declared by an author), not a label an observer chose."
+  [id]
+  (and (string? id)
+       (some? (try (model-registry/get-model id) (catch Exception _ nil)))))
+
+(defn- public-spend
+  "Spend `s` with its parts of models the registry does not know
+   (`public-label?`) folded into one part, `other`."
+  [s]
+  (when s
+    (let [{known true unknown false} (group-by #(public-label? (key %)) (:by-model s))]
+      (cond-> (assoc s :by-model (into {} known))
+        (seq unknown)
+        (assoc-in [:by-model "other"]
+                  (dissoc (spend/total (map #(dissoc (val %) :by-model) unknown)) :by-model))))))
+
 (defn- certification-candidate
   [{:keys [room world-room setup-evidence execution-evidence definition evaluator agent run-id
-           result durable started-at started-nanos timeout? extra-metrics effect-receipts]}]
+           result durable started-at started-nanos timeout? extra-metrics cell effect-receipts]}]
   (let [;; the observation's model calls (a judge's), in their own charge
         ;; scope: observing this Run again does not charge them twice
         judging (resource/spending (observation-payer room durable) [:observe run-id])
@@ -623,8 +643,44 @@
         judge-spend (some-> (seq @(:calls judging)) spend/of-calls)
         log (effect-log room effect-receipts)
         elapsed-ms (long (/ (- (System/nanoTime) started-nanos) 1000000))
+        public-keys (set (keys environment/public-metric-types))
+        ;; typed: never a provider's or an exception's text; a timed-out
+        ;; Run's own failure is the timeout's (below)
+        failure (when-not (and timeout? (= :model (get-in metrics [:failure :kind])))
+                  (some-> (:failure metrics)
+                          (provider-errors/retained-failure turn-outcome/harness-causes)))
+        failure (if (and timeout?
+                         (= :verdict (get-in definition [:environment/limits :on-timeout]))
+                         (contains? #{nil :model} (get-in metrics [:failure :kind])))
+                  ;; An environment may count a timeout against the
+                  ;; candidate (a verdict: it did not finish in time) rather
+                  ;; than as a fault to re-run.
+                  {:kind :model
+                   :cause (str "timed out after "
+                               (get-in definition [:environment/limits :timeout-ms])
+                               " ms")}
+                  failure)
+        public-checks (vec (sort (filter (:public-checks evaluator) (keys checks))))
+        ;; the certification boundary: each public metric from its owner's
+        ;; record (`environment/public-metric-types`)
+        measured (merge
+                  ;; the runtime's record of the Run's start
+                  (select-keys metrics [:context-id :inputs-id :inputs-drifted? :offered-tools])
+                  ;; an experiment runner's admitted cell and its key
+                  cell
+                  {:failure failure
+                   :timed-out? (boolean timeout?)
+                   :verifier-trust (:tier evaluator)
+                   :spend (public-spend attempt-spend)
+                   ;; absent when the judging recorder saw no call
+                   :judge-spend (public-spend judge-spend)
+                   :effects (:metrics log)
+                   :public-checks (when (seq public-checks) public-checks)
+                   ;; what the verifier measured beside its checks (which
+                   ;; cells mismatched, how many compared)
+                   :verification (when (seq verification) verification)})
         receipt
-        (environment/make-attempt-receipt
+        (environment/certify-receipt
          definition
          (cond-> {:run-id run-id
                   :provider provider
@@ -632,46 +688,16 @@
                   :status (:run/status result)
                   :started-at started-at
                   :elapsed-ms elapsed-ms
-                  ;; Host-supplied metrics (e.g. an experiment's cell
-                  ;; identity) never override what the evaluation measured.
-                  ;; what the evaluator decides (the failure, the public
-                  ;; checks) no host metric sets
-                  :metrics (cond-> (assoc (merge (dissoc extra-metrics :failure :public-checks)
-                                                 (cond-> metrics
-                                                   ;; typed: never a provider's or
-                                                   ;; an exception's text
-                                                   (:failure metrics)
-                                                   (update :failure provider-errors/retained-failure
-                                                           turn-outcome/harness-causes)))
-                                          :timed-out? timeout?
-                                          :verifier-trust (:tier evaluator)
-                                          :spend attempt-spend
-                                          :effects (:metrics log))
-                             judge-spend (assoc :judge-spend judge-spend)
-                             ;; the checks the verifier declares public
-                             (some (:public-checks evaluator) (keys checks))
-                             (assoc :public-checks (vec (sort (filter (:public-checks evaluator) (keys checks)))))
-                             ;; what the verifier measured beside its checks
-                             ;; (which cells mismatched, how many compared)
-                             (seq verification) (assoc :verification verification)
-                             ;; An environment may count a timeout against the
-                             ;; candidate (a verdict: it did not finish in time)
-                             ;; rather than as a fault to re-run.
-                             (and timeout? (= :model (get-in metrics [:failure :kind])))
-                             (dissoc :failure)
-                             (and timeout?
-                                  (= :verdict (get-in definition [:environment/limits :on-timeout]))
-                                  (contains? #{nil :model} (get-in metrics [:failure :kind])))
-                             (assoc :failure {:kind :model
-                                              :cause (str "timed out after "
-                                                          (get-in definition [:environment/limits :timeout-ms])
-                                                          " ms")}))
+                  ;; the host's metrics (none public: `preflight`) and what
+                  ;; the evaluation knows of the execution beside them
+                  :metrics (merge extra-metrics (apply dissoc metrics public-keys))
                   :checks checks
                   :reward reward}
            (contains? evidence :result) (assoc :result (:result evidence))
            (contains? evidence :trace) (assoc :trace (:trace evidence))
            (contains? evidence :resources) (assoc :resources
-                                                  (:resources evidence))))]
+                                                  (:resources evidence)))
+         measured)]
     {:evidence evidence :receipt receipt
      :artifacts (if-let [a (:artifact log)] [a] [])}))
 
@@ -807,7 +833,7 @@
 (defn- scored-attempt
   "Observe and verify the ended Run while its deferred stores are held."
   [{:keys [room definition evaluator agent result durable fork run-id handle timeout?
-           setup-evidence captured world-sink started-at started-nanos metrics settlement]}]
+           setup-evidence captured world-sink started-at started-nanos metrics cell settlement]}]
   (when-let [report (:run/settlement-report result)]
     (throw (ex-info "Run world teardown requires recovery"
                     {:type ::settlement-recovery-required :run/id run-id
@@ -838,7 +864,7 @@
           :effect-receipts @world-sink
           :result result :durable durable
           :started-at started-at :started-nanos started-nanos
-          :timeout? timeout? :extra-metrics metrics})]
+          :timeout? timeout? :extra-metrics metrics :cell cell})]
     {:attempt (attempt/make-attempt definition agent receipt evidence settlement)
      :evidence evidence
      :receipt receipt
@@ -948,14 +974,11 @@
                            :cleanup (cleanup! fork :evaluation-certification-failed)}
                           error)))))))
 
-(def ^:private cell-keys
-  "An `:experiment-cell`: which ExperimentDef, candidate and repetition."
-  #{:experiment-content-id :experiment-candidate :experiment-repetition})
-
-(defn- cell-metrics
-  "The receipt metrics of experiment cell `cell` in `room`: the cell, and
-   its ExperimentDef's opaque key in the room, minted by the room's store
-   (`rstore/-experiment-key!`); without a store that keeps keys, none."
+(defn- cell-measured
+  "The public metrics of admitted experiment cell `cell` (`evaluate-cell`)
+   in `room`: the cell, and its ExperimentDef's opaque key in the room,
+   minted by the room's store (`rstore/-experiment-key!`); without a store
+   that keeps keys, none."
   [room cell]
   (let [st (:store room)
         key (when (satisfies? rstore/PExperimentKeyStore st)
@@ -972,15 +995,11 @@
   (when-not (or (nil? metrics) (and (map? metrics) (roster/data-value? metrics)))
     (throw (ex-info "Evaluation :metrics must be a portable map"
                     {:type ::invalid-metrics :metrics metrics})))
-  ;; an experiment runner's cell and the Run's startup are theirs
-  (when-let [owned (seq (filter (set (keys environment/owned-metric-types)) (keys metrics)))]
-    (throw (ex-info "Evaluation :metrics names metrics an experiment runner or the Run owns"
+  ;; the public metrics are their owners' (`environment/public-metric-types`),
+  ;; whatever value the host names
+  (when-let [owned (seq (filter #(contains? metrics %) (keys environment/public-metric-types)))]
+    (throw (ex-info "Evaluation :metrics names metrics only their owners record"
                     {:type ::owned-metrics :metrics (set owned)})))
-  (when-let [cell (:experiment-cell opts)]
-    (when-not (and (map? cell) (= cell-keys (set (keys cell)))
-                   (every? (fn [[k v]] ((get environment/owned-metric-types k) v)) cell))
-      (throw (ex-info "Evaluation :experiment-cell must be an ExperimentDef's content id, a candidate id and a repetition"
-                      {:type ::invalid-experiment-cell}))))
   (let [world-setup (require-matching-setup! definition world-setup)
         protocol (require-matching-protocol! definition protocol)
         agent (roster/agent team agent-ref)
@@ -992,7 +1011,7 @@
         (:environment/world definition)
         model-limits (when agent (require-supported-policy! definition agent protocol))]
     (when-let [unknown (seq (remove #{:from :parent-run :world-setup
-                                      :protocol :metrics :experiment-cell :world-parent
+                                      :protocol :metrics :world-parent
                                       :hold? :experiment-capabilities :delegation-policy}
                                     (keys opts)))]
       (throw (ex-info "Evaluation contains unknown options"
@@ -1026,6 +1045,8 @@
   ([room team agent-ref definition evaluator opts]
    (preflight room team agent-ref definition evaluator opts)
    nil))
+
+(declare evaluate*)
 
 (defn evaluate
   "Return a task which evaluates one AgentDef in one EnvironmentDef: created
@@ -1069,57 +1090,62 @@
    Options may provide `:from` and structural `:parent-run`. `:world-parent`
    (default `room`) is the Room the attempt's world forks: a world inside
    another Run's world, while `room` keeps the durable Run and Attempt.
-   `:metrics` are the host's, recorded on the receipt, none of the metrics
-   another writer owns (`environment/owned-metric-types`). An experiment
-   runner gives its cell as `:experiment-cell` (`:experiment-content-id`,
-   `:experiment-candidate`, `:experiment-repetition`): the receipt records
-   it with the ExperimentDef's opaque key in `room` (`cell-metrics`). The
+   `:metrics` are the host's, recorded on the receipt, none of the public
+   metrics (`environment/public-metric-types`, which their owners record:
+   an experiment runner's cell only through `evaluate-cell`). The
    task's value contains portable evidence/receipt plus the process-local
    RunHandle; callers settle a retained world through the existing room-fork
    APIs."
   ([room team agent-ref definition evaluator]
    (evaluate room team agent-ref definition evaluator {}))
-  ([room team agent-ref definition evaluator
-    {:keys [from parent-run world-setup protocol metrics experiment-cell world-parent hold?]
-     :or {from :environment} :as opts}]
-   (let [{:keys [world-setup protocol agent timeout-ms settlement resources model-limits]}
-         (preflight room team agent-ref definition evaluator opts)
-         ;; host metrics, and an experiment runner's cell with its key
-         metrics (cond-> metrics experiment-cell (merge (cell-metrics room experiment-cell)))]
-     (let [;; the evaluation's process-local claim record: who holds the Run's
+  ([room team agent-ref definition evaluator opts]
+   (evaluate* room team agent-ref definition evaluator opts nil)))
+
+(defn- evaluate*
+  "`evaluate`, of admitted experiment cell `cell` (`evaluate-cell`) or of
+   none (nil)."
+  [room team agent-ref definition evaluator
+   {:keys [from parent-run world-setup protocol metrics world-parent hold?]
+    :or {from :environment} :as opts}
+   cell]
+  (let [{:keys [world-setup protocol agent timeout-ms settlement resources model-limits]}
+        (preflight room team agent-ref definition evaluator opts)
+        ;; an admitted cell, with its key in the room
+        cell (when cell (cell-measured room cell))]
+    (let [;; the evaluation's process-local claim record: who holds the Run's
            ;; world (admission, the Run, the scorer, the commit, the custody)
-           state (atom {:phase :admitting})
-           settlement-outcome (atom {:status :not-needed})
-           discard! (discard-once settlement-outcome)
+          state (atom {:phase :admitting})
+          settlement-outcome (atom {:status :not-needed})
+          discard! (discard-once settlement-outcome)
            ;; the world-parent's runtime owns it on the host (F9)
-           owner-room (or world-parent room)
-           task
-           (d/owned-task
-            owner-room
-            (fn [] (spindel/task
-                    (let [started-at (System/currentTimeMillis)
-                          started-nanos (System/nanoTime)
-                          deadline-nanos (+ started-nanos (* 1000000 timeout-ms))
-                          hire-opts (cond-> {:task (:environment/task definition)
-                                             :from from
+          owner-room (or world-parent room)
+          task
+          (d/owned-task
+           owner-room
+           (fn [] (spindel/task
+                   (let [started-at (System/currentTimeMillis)
+                         started-nanos (System/nanoTime)
+                         deadline-nanos (+ started-nanos (* 1000000 timeout-ms))
+                         hire-opts (cond-> {:task (:environment/task definition)
+                                            :from from
                                      ;; Verification is a two-phase gate over
                                      ;; this same RunWorld. Existing merge/adoption
                                      ;; operations reject it until trusted scoring.
-                                             :settlement :deferred}
-                                      parent-run (assoc :parent-run parent-run)
-                                      (seq resources) (assoc :resources resources)
-                                      (seq model-limits) (assoc :limits model-limits))
-                          setup-evidence (atom nil)
+                                            :settlement :deferred}
+                                     parent-run (assoc :parent-run parent-run)
+                                     (seq resources) (assoc :resources resources)
+                                     (seq model-limits) (assoc :limits model-limits))
+                         setup-evidence (atom nil)
                   ;; Per-invocation host handoff, not another world-state store.
                   ;; Portable captured evidence enters the durable Attempt.
-                          captured (atom ::pending)
-                          world-effects (get-in definition [:environment/world :effects])
+                         captured (atom ::pending)
+                         world-effects (get-in definition [:environment/world :effects])
                   ;; every Attempt world keeps its receipts: what the candidate's
                   ;; effects were, kept with the Attempt (durable, content-addressed)
-                          world-sink (effects/make-sink)
-                          prepare-world!
-                          (fn [context]
-                            (effects/set-world-sink! (:ctx (:room context)) world-sink)
+                         world-sink (effects/make-sink)
+                         prepare-world!
+                         (fn [context]
+                           (effects/set-world-sink! (:ctx (:room context)) world-sink)
                     ;; The environment's effect handlers (faults, recording,
                     ;; read-only) apply to everything that runs in the isolated
                     ;; world, the candidate's sandbox and an external agent's MCP
@@ -1127,107 +1153,107 @@
                     ;; meet the same faults, so comparisons stay paired.
                     ;; Registered before the capture below, so released after it
                     ;; (cleanup is LIFO): a capture may read the world's recording.
-                            (when world-effects
-                              (let [{:keys [specs release recording]} (effects/environment-handlers! world-effects)
-                                    world (:ctx (:room context))]
-                                ((:register-cleanup! context) (fn [] (release) nil))
-                                (effects/install-world! world specs)
-                                (when recording (effects/set-world-recording! world recording))))
-                            (when-let [capture (:capture evaluator)]
+                           (when world-effects
+                             (let [{:keys [specs release recording]} (effects/environment-handlers! world-effects)
+                                   world (:ctx (:room context))]
+                               ((:register-cleanup! context) (fn [] (release) nil))
+                               (effects/install-world! world specs)
+                               (when recording (effects/set-world-recording! world recording))))
+                           (when-let [capture (:capture evaluator)]
                       ;; Register first: cleanup is LIFO, so capture sees the
                       ;; final substrate after other resource cleanup.
-                              ((:register-cleanup! context)
-                               (fn []
-                                 (reset! captured
-                                         (try
-                                           (let [evidence
-                                                 (capture {:room room
-                                                           :world/room (:room context)
-                                                           :run-id (:run/id context)
-                                                           :environment definition})]
-                                             (when-not (roster/data-value? evidence)
-                                               (throw (ex-info "Captured evidence must be portable"
-                                                               {:type ::invalid-captured-evidence})))
-                                             {:ok evidence})
-                                           (catch Throwable error {:error error})))
-                                 nil)))
-                            (when world-setup
-                              (let [evidence ((:prepare world-setup)
-                                              (assoc context :environment definition))]
-                                (when-not (roster/data-value? evidence)
-                                  (throw (ex-info "World setup evidence must be portable"
-                                                  {:type ::non-portable-setup-evidence
-                                                   :setup (:ref world-setup)})))
-                                (reset! setup-evidence evidence))))
+                             ((:register-cleanup! context)
+                              (fn []
+                                (reset! captured
+                                        (try
+                                          (let [evidence
+                                                (capture {:room room
+                                                          :world/room (:room context)
+                                                          :run-id (:run/id context)
+                                                          :environment definition})]
+                                            (when-not (roster/data-value? evidence)
+                                              (throw (ex-info "Captured evidence must be portable"
+                                                              {:type ::invalid-captured-evidence})))
+                                            {:ok evidence})
+                                          (catch Throwable error {:error error})))
+                                nil)))
+                           (when world-setup
+                             (let [evidence ((:prepare world-setup)
+                                             (assoc context :environment definition))]
+                               (when-not (roster/data-value? evidence)
+                                 (throw (ex-info "World setup evidence must be portable"
+                                                 {:type ::non-portable-setup-evidence
+                                                  :setup (:ref world-setup)})))
+                               (reset! setup-evidence evidence))))
                   ;; Like the world setup, the protocol is told which exact
                   ;; environment it is hosting.
-                          hosted-protocol
-                          (when protocol
-                            (update protocol :run
-                                    (fn [run] (fn [context]
-                                                (run (assoc context :environment definition))))))
-                          admit! (fn []
-                                   (let [handle (program/hire-prepared-in!
-                                                 room (or world-parent room) team agent-ref
-                                                 hire-opts prepare-world! hosted-protocol
-                                                 (cond-> (assoc (select-keys opts [:experiment-capabilities :delegation-policy])
-                                                                :deadline-nanos deadline-nanos)
-                                                   (seq (:checkpoints world-setup))
-                                                   (assoc :checkpoints (:checkpoints world-setup))))]
-                                     (swap! state #(cond-> (assoc % :handle handle)
-                                                     (= :admitting (:phase %)) (assoc :phase :running)))
-                                     handle))
+                         hosted-protocol
+                         (when protocol
+                           (update protocol :run
+                                   (fn [run] (fn [context]
+                                               (run (assoc context :environment definition))))))
+                         admit! (fn []
+                                  (let [handle (program/hire-prepared-in!
+                                                room (or world-parent room) team agent-ref
+                                                hire-opts prepare-world! hosted-protocol
+                                                (cond-> (assoc (select-keys opts [:experiment-capabilities :delegation-policy])
+                                                               :deadline-nanos deadline-nanos)
+                                                  (seq (:checkpoints world-setup))
+                                                  (assoc :checkpoints (:checkpoints world-setup))))]
+                                    (swap! state #(cond-> (assoc % :handle handle)
+                                                    (= :admitting (:phase %)) (assoc :phase :running)))
+                                    handle))
                   ;; Admission (fork the world, the Run's durable start) blocks
                   ;; on the store: host work of the custody, raced against the
                   ;; deadline (K5), not interrupted half way. The custody holds
                   ;; the Run until this body ends: a late admission's Run is
                   ;; cancelled, has ended and its world is discarded before the
                   ;; evaluation has joined.
-                          left (remaining-ms deadline-nanos)
-                          _ (when-not (pos? left)
-                              (throw (ex-info "Environment deadline expired before admission"
-                                              {:type ::admission-timeout :timeout-ms timeout-ms
-                                               :phase :admission})))
-                          admitted (spindel/deferred (spindel/current-world))
-                          _custody (spindel/task (spindel/await-op (custody-op admit! admitted state discard! settlement-outcome)))
-                          handle (spindel/await-any [(spindel/task (spindel/await admitted))
-                                                     (spindel/task (spindel/sleep left) ::admission-timeout)])
-                          _ (when (= ::admission-timeout handle)
-                              (throw (ex-info "Environment deadline expired during admission; late Run cleanup remains owned"
-                                              {:type ::admission-timeout :timeout-ms timeout-ms
-                                               :phase :admission})))
-                          _ (when-let [e (::admission-error handle)] (throw e))
+                         left (remaining-ms deadline-nanos)
+                         _ (when-not (pos? left)
+                             (throw (ex-info "Environment deadline expired before admission"
+                                             {:type ::admission-timeout :timeout-ms timeout-ms
+                                              :phase :admission})))
+                         admitted (spindel/deferred (spindel/current-world))
+                         _custody (spindel/task (spindel/await-op (custody-op admit! admitted state discard! settlement-outcome)))
+                         handle (spindel/await-any [(spindel/task (spindel/await admitted))
+                                                    (spindel/task (spindel/sleep left) ::admission-timeout)])
+                         _ (when (= ::admission-timeout handle)
+                             (throw (ex-info "Environment deadline expired during admission; late Run cleanup remains owned"
+                                             {:type ::admission-timeout :timeout-ms timeout-ms
+                                              :phase :admission})))
+                         _ (when-let [e (::admission-error handle)] (throw e))
                   ;; the evaluation holds the Run through its custody: a cancel
                   ;; (or this body's end without a certification) cancels the
                   ;; Run and waits for its end
-                          result (spindel/await (program/result handle))
-                          _ (swap! state assoc :result result)
-                          run-id (program/run-id handle)
-                          durable (host/blocking (program/observe room handle))
+                         result (spindel/await (program/result handle))
+                         _ (swap! state assoc :result result)
+                         run-id (program/run-id handle)
+                         durable (host/blocking (program/observe room handle))
                   ;; the Run's deadline stopped it; a Run someone else cancelled
                   ;; before its deadline is not timed out
-                          timeout? (= :deadline (:run/reason durable))
-                          fork (host/blocking (some-> (:run/world result) registry/lookup))]
-                      (when (contains? #{:world-setup-failed :world-setup-cancelled} (:run/reason durable))
+                         timeout? (= :deadline (:run/reason durable))
+                         fork (host/blocking (some-> (:run/world result) registry/lookup))]
+                     (when (contains? #{:world-setup-failed :world-setup-cancelled} (:run/reason durable))
                 ;; Setup is trusted environment construction, not candidate
                 ;; work. It has an auditable Run and settled world but must
                 ;; never produce a reward-bearing Attempt or enter the evaluator.
-                        (throw
-                         (ex-info (or (:run/error durable)
-                                      "Environment world setup did not complete")
-                                  {:type ::world-setup-failed
-                                   :run/id run-id
-                                   :run/world (:run/world result)
-                                   :run/status (:run/status durable)
-                                   :run/reason (:run/reason durable)})))
-                      (let [ctx {:room room :definition definition :evaluator evaluator :agent agent
-                                 :result result :durable durable :fork fork :run-id run-id
-                                 :handle handle :timeout? timeout?
-                                 :setup-evidence setup-evidence :captured captured :world-sink world-sink
-                                 :started-at started-at :started-nanos started-nanos :metrics metrics
-                                 :settlement settlement :hold? hold? :state state
-                                 :cleanup! discard! :settlement-outcome settlement-outcome}
-                            scored (host/cancellable (score! ctx))]
+                       (throw
+                        (ex-info (or (:run/error durable)
+                                     "Environment world setup did not complete")
+                                 {:type ::world-setup-failed
+                                  :run/id run-id
+                                  :run/world (:run/world result)
+                                  :run/status (:run/status durable)
+                                  :run/reason (:run/reason durable)})))
+                     (let [ctx {:room room :definition definition :evaluator evaluator :agent agent
+                                :result result :durable durable :fork fork :run-id run-id
+                                :handle handle :timeout? timeout?
+                                :setup-evidence setup-evidence :captured captured :world-sink world-sink
+                                :started-at started-at :started-nanos started-nanos :metrics metrics :cell cell
+                                :settlement settlement :hold? hold? :state state
+                                :cleanup! discard! :settlement-outcome settlement-outcome}
+                           scored (host/cancellable (score! ctx))]
                         ;; The claim is the first act of the commit's start:
                         ;; the engine arbitrates that start against the task's
                         ;; cancel (an operation either starts or never does). A
@@ -1235,13 +1261,57 @@
                         ;; world is discarded once the task joined
                         ;; (settle-abandoned!). The start first: the commit
                         ;; runs, uninterrupted, and the cancel waits for it.
-                        (host/uninterrupted
-                         (let [[old _] (swap-vals! state #(if (= :abandoned (:phase %)) % (assoc % :phase :certifying)))]
-                           (when (= :abandoned (:phase old))
+                       (host/uninterrupted
+                        (let [[old _] (swap-vals! state #(if (= :abandoned (:phase %)) % (assoc % :phase :certifying)))]
+                          (when (= :abandoned (:phase old))
                              ;; the custody claimed the world first (the
                              ;; evaluation was cancelled): nothing persists
-                             (throw (ex-info "Evaluation abandoned before its certification"
-                                             {:type ::certification-failed :run/id run-id}))))
-                         (commit! ctx scored)))))))]
-       (.put ^java.util.Map settlement-outcomes task settlement-outcome)
-       task))))
+                            (throw (ex-info "Evaluation abandoned before its certification"
+                                            {:type ::certification-failed :run/id run-id}))))
+                        (commit! ctx scored)))))))]
+      (.put ^java.util.Map settlement-outcomes task settlement-outcome)
+      task)))
+
+(def ^:private cell-indexes
+  "Each ExperimentDef's candidates by id and environments by content id,
+   built once per ExperimentDef a runner holds (`evaluate-cell`)."
+  (java.util.Collections/synchronizedMap (java.util.WeakHashMap.)))
+
+(defn- cell-index [experiment]
+  (or (.get ^java.util.Map cell-indexes experiment)
+      (let [index {:candidates (into {} (map (juxt :candidate/id identity)) (:experiment/candidates experiment))
+                   :environments (into {} (map (juxt :environment/content-id identity))
+                                       (get-in experiment [:experiment/dataset :dataset/environments]))}]
+        (.put ^java.util.Map cell-indexes experiment index)
+        index)))
+
+(defn evaluate-cell
+  "Internal (the experiment runner's, `dvergr.agent.experiment`): `evaluate`
+   one cell of ExperimentDef `experiment`, `job` naming it
+   (`{:candidate-id :environment-content-id :repetition}`). The cell is
+   admitted first: its candidate and environment are the ExperimentDef's,
+   its repetition an integer below the ExperimentDef's count, and `team`'s
+   AgentDef for the candidate the exact one it names (its content id). What
+   runs is derived from the admitted cell (the candidate's AgentDef, the
+   EnvironmentDef), and the receipt records the cell with its key in `room`
+   (`environment/public-metric-types`). `evaluator` and `opts` as
+   `evaluate`."
+  {:no-doc true}
+  [room team experiment {:keys [candidate-id environment-content-id repetition]} evaluator opts]
+  (let [{:keys [candidates environments]} (cell-index experiment)
+        candidate (get candidates candidate-id)
+        definition (get environments environment-content-id)
+        n (:experiment/repetitions experiment)]
+    (when-not (and candidate definition (uuid? (:experiment/content-id experiment))
+                   (int? repetition) (int? n) (<= 0 repetition) (< repetition n))
+      (throw (ex-info "Experiment cell is not one of its ExperimentDef's"
+                      {:type ::unadmitted-cell :candidate-id candidate-id
+                       :environment-content-id environment-content-id :repetition repetition})))
+    (let [agent (roster/agent team (:candidate/agent candidate))]
+      (when-not (and agent (= (:candidate/agent-content-id candidate) (hasch/uuid agent)))
+        (throw (ex-info "Roster AgentDef is not the experiment candidate's"
+                        {:type ::unadmitted-cell :candidate-id candidate-id}))))
+    (evaluate* room team (:candidate/agent candidate) definition evaluator opts
+               {:experiment-content-id (:experiment/content-id experiment)
+                :experiment-candidate candidate-id
+                :experiment-repetition (long repetition)})))

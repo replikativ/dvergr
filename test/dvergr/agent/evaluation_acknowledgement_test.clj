@@ -39,7 +39,8 @@
             [dvergr.substrate.paths :as paths]
             [dvergr.substrate.systems :as systems]
             [dvergr.system.db :as sdb]
-            [jsonista.core :as json]
+            [malli.core :as m]
+            [malli.error :as me]
             [org.replikativ.spindel.core :as spindel]))
 
 (use-fixtures :once
@@ -647,30 +648,35 @@
 
 (defn- export-rows
   "`attempts` of `room` exported to a file in `view`, read back: the
-   trajectory lines after the header."
+   trajectories after the header, each of its view's schema."
   ([room attempts] (export-rows room attempts :narrow))
   ([room attempts view]
-   (let [file (.toFile (java.nio.file.Files/createTempFile "attempt-evidence-" ".jsonl"
+   (let [file (.toFile (java.nio.file.Files/createTempFile "attempt-evidence-" ".cbor"
                                                            (make-array java.nio.file.attribute.FileAttribute 0)))
          opts {:view view :observed-at (System/currentTimeMillis)}]
      (try
-       (trajectory/write-jsonl! file (trajectory/header attempts opts) (trajectory/trajectories room attempts opts))
-       (let [[header & rows] (mapv json/read-value (str/split-lines (slurp file)))]
-         (is (= "header" (get header "type")))
+       (trajectory/write-export! file (trajectory/header attempts opts) (trajectory/trajectories room attempts opts))
+       (let [[header & rows] (trajectory/read-export file)]
+         (is (m/validate trajectory/header-schema header))
+         (doseq [row rows]
+           (is (m/validate (if (= :full view) trajectory/full-schema trajectory/narrow-schema) row)
+               (pr-str (me/humanize (m/explain (if (= :full view) trajectory/full-schema trajectory/narrow-schema)
+                                               row)))))
          (vec rows))
        (finally (.delete file))))))
 
-(deftest jsonl-distinguishes-verdicts-and-faults-with-the-same-status
+(deftest an-export-distinguishes-verdicts-and-faults-with-the-same-status
   (let [attempt (fn [kind]
                   {:attempt/id (random-uuid)
                    :attempt/receipt {:attempt/status :cancelled
                                      :attempt/reward 0
+                                     :attempt/provenance environment/provenance
                                      :attempt/metrics {:timed-out? true :failure {:kind kind}}}})
         [verdict fault] (export-rows {} [(attempt :model) (attempt :infrastructure)])]
-    (is (= ["cancelled" "cancelled"] (mapv #(get % "status") [verdict fault])))
-    (is (= [true false] (mapv #(get % "verdict?") [verdict fault])))))
+    (is (= [:cancelled :cancelled] (mapv :status [verdict fault])))
+    (is (= [true false] (mapv :verdict? [verdict fault])))))
 
-(deftest capped-effect-log-preserves-totals-and-reports-loss-in-jsonl
+(deftest capped-effect-log-preserves-totals-and-reports-loss-in-an-export
   (let [{:keys [room conn cfg]} (datahike-room "ack-capped-log")]
     (try
       (let [outcome (evaluate-with-effects!
@@ -686,14 +692,14 @@
             attempt (get-in outcome [:value :attempt])
             [row] (export-rows room [attempt] :full)
             [narrow] (export-rows room [attempt])
-            receipts (get-in row ["effects" "receipts"])]
-        (is (= true (get row "verdict?")))
-        (is (= {"count" 2001 "once" 1 "denials" {"blocked" 1}} (get narrow "effects"))
+            receipts (get-in row [:effects :receipts])]
+        (is (= true (:verdict? row)))
+        (is (= {:count 2001 :once 1 :denials {:blocked 1}} (:effects narrow))
             "a reader sees the totals, no receipts")
-        (is (= {"status" "truncated" "count" 2001 "retained" 2000 "once" 1 "denials" {"blocked" 1} "exact?" true}
-               (dissoc (get row "effects") "receipts")))
+        (is (= {:status :truncated :count 2001 :retained 2000 :once 1 :denials {:blocked 1} :exact? true}
+               (dissoc (:effects row) :receipts)))
         (is (= 2000 (count receipts)))
-        (is (every? #(= "fs/read" (get % "effect")) receipts)))
+        (is (every? #(= :fs/read (:effect %)) receipts)))
       (finally (d/close-room! room) (dh/release conn) (dh/delete-database cfg)))))
 
 (deftest the-effect-log-is-kept-as-long-as-its-attempt

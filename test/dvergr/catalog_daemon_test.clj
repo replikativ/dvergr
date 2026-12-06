@@ -11,7 +11,6 @@
             [dvergr.agent.experiment.runner :as runner]
             [dvergr.agent.trajectory :as trajectory]
             [dvergr.agent.trajectory-test :as trajectory-test]
-            [jsonista.core :as json]
             [dvergr.agent.review :as review]
             [dvergr.agent.run :as run]
             [dvergr.catalog.room :as room-wf]
@@ -441,36 +440,36 @@
                     [f] (ops/invoke *daemon* dvergr.principal/local-principal :attempt/export
                                     {:room (:room started) :limit 1 :view "full"})]
                 (is (= 1.0 (:reward t)))
-                (is (= "room" (:verifier-trust t)))
-                (is (= [] (trajectory-test/schema-1-problems (json/read-value (json/write-value-as-string t)))))
-                (is (some #(= "tool-result" (:role %)) (:messages t)) (pr-str (:messages t)))
+                (is (= :room (:verifier-trust t)))
+                (is (nil? (trajectory-test/narrow-problems t)))
+                (is (some #(= :tool-result (:role %)) (:messages t)) (pr-str (:messages t)))
                 (is (some #(= ["write_file"] (:tool-calls %)) (:messages t)) (pr-str (:messages t)))
                 (is (not-any? #(contains? % :content) (:messages t)) "narrow: no message text")
                 (is (pos? (get-in t [:effects :count])))
-                (is (= [] (trajectory-test/schema-1-problems (json/read-value (json/write-value-as-string f)))))
+                (is (nil? (trajectory-test/full-problems f)))
                 (is (str/includes? (get-in f [:environment :task]) "Simmis") "the task, the EnvironmentDef's")
                 (is (some #(string? (:content %)) (:messages f)))
-                (is (some #(= "fs/write" (:effect %)) (get-in f [:effects :receipts])) (pr-str (:effects f)))
+                (is (some #(= :fs/write (:effect %)) (get-in f [:effects :receipts])) (pr-str (:effects f)))
                 (is (some? (:bundle f)) "the full view names the bundle"))
-              (let [{:keys [file count]} (ops/invoke *daemon* dvergr.principal/local-principal :attempt/export {:room (:room started) :file "competitors.jsonl"})
-                    [header & lines] (trajectory/read-lines file)]
+              (let [{:keys [file count]} (ops/invoke *daemon* dvergr.principal/local-principal :attempt/export {:room (:room started) :file "competitors.cbor"})
+                    [header & lines] (trajectory/read-export file)]
                 (is (pos? count))
                 (is (= count (clojure.core/count lines)))
-                (is (= "header" (get header "type")))
-                (is (= (mapv #(get % "attempt") lines) (get header "attempts")))
+                (is (= :header (:type header)))
+                (is (= (mapv :attempt lines) (:attempts header)))
                 (testing "a real export is schema 1, narrow, its cell and startup ids present"
                   (doseq [line lines]
-                    (is (= [] (trajectory-test/schema-1-problems line)) (pr-str line))
-                    (is (= "narrow" (get line "view"))))
+                    (is (nil? (trajectory-test/narrow-problems line)) (pr-str line))
+                    (is (= :narrow (:view line))))
                   (let [line (first lines)]
-                    (is (every? some? (map #(get line %) ["experiment" "repetition" "parent-run"]))
+                    (is (every? some? (map line [:experiment :repetition :parent-run]))
                         (pr-str line))
-                    (is (not (contains? line "bundle")) "the bundle's content id is the full view's")
-                    (is (= ["completed?"] (mapv #(get % "name") (get line "checks")))
+                    (is (not (contains? line :bundle)) "the bundle's content id is the full view's")
+                    (is (= [:completed?] (mapv :name (:checks line)))
                         "the harness's check by name; the bundle checker's are its author's labels")
-                    (is (some? (get-in line ["startup" "context-id"])) (pr-str (get line "startup")))
-                    (is (some? (get-in line ["startup" "inputs-id"])) (pr-str (get line "startup")))
-                    (is (not (str/includes? (json/write-value-as-string line) "Simmis")) "no task text")))))
+                    (is (some? (get-in line [:startup :context-id])) (pr-str (:startup line)))
+                    (is (some? (get-in line [:startup :inputs-id])) (pr-str (:startup line)))
+                    (is (not (str/includes? (pr-str line) "Simmis")) "no task text")))))
             (testing "and its Scorecard says who vouches for the rewards"
               (let [[sc] (ops/invoke *daemon* dvergr.principal/local-principal :scorecard/list {:room (:room started)})]
                 (is (= ["room"] (:verifier-trust (ops/invoke *daemon* dvergr.principal/local-principal :scorecard/detail

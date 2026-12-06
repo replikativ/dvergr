@@ -17,6 +17,8 @@
                projects it to a JSON-Schema inputSchema via `malli.json-schema`
                (`input-schema`), and the HTTP/JSON API (`dvergr.web.api`) uses it
                directly for request coercion + the OpenAPI doc.
+     :result — optionally, the MALLI schema of what `:impl` returns (the
+               trajectory ops'; `result-schema`).
      :impl   — `(fn [daemon args] -> data)`. It binds the daemon execution
                context, resolves handles (room id/slug → Room), calls the
                ALREADY-shared op (`dvergr.agent.ops` / `dvergr.rooms` /
@@ -872,7 +874,7 @@
 
 (def ^:private export-file-name
   "A file name `attempt_export` writes under exports/."
-  #"^[A-Za-z0-9][A-Za-z0-9._-]*\.jsonl$")
+  #"^[A-Za-z0-9][A-Za-z0-9._-]*\.cbor$")
 
 (defn- trajectory-args
   "The arguments of `attempt_export` and `attempt_detail`, checked once for
@@ -888,7 +890,7 @@
   (when-not (or (nil? limit) (and (int? limit) (<= 1 limit 1000)))
     (op-error! "limit must be an integer from 1 to 1000" ::invalid-args 400 {:arg :limit}))
   (when-not (or (nil? file) (and (string? file) (re-matches export-file-name file)))
-    (op-error! "file must be a file name under exports/ ending in .jsonl" ::invalid-args 400 {:arg :file}))
+    (op-error! "file must be a file name under exports/ ending in .cbor" ::invalid-args 400 {:arg :file}))
   (when-not (or (nil? environment) (string? environment) (keyword? environment))
     (op-error! "environment must be a string" ::invalid-args 400 {:arg :environment}))
   (let [environment (if (keyword? environment) (subs (str environment) 1) environment)]
@@ -1328,9 +1330,10 @@
               "tools it called; no task, message text, tool input or result. `view` full (room "
               "admin) adds those: the task, every message with its tool calls and results, the "
               "verifier's measurements, the failure's cause, the effect receipts. Inline (at most "
-              "`limit`, default 20), or with `file` written as JSON lines (a header, then one "
-              "trajectory per line) under the state root's exports/ directory, replacing a file of "
-              "that name only once complete. `min-reward` keeps only Attempts scoring at least that.")
+              "`limit`, default 20), or with `file` written as a CBOR sequence (RFC 8742: a header, "
+              "then one trajectory per Attempt; read it with boring, in Clojure, Python or Rust) "
+              "under the state root's exports/ directory, replacing a file of that name only once "
+              "complete. `min-reward` keeps only Attempts scoring at least that.")
     ;; A write: with `file` it creates or overwrites a file, so it must not be a
     ;; GET (the HTTP API routes reads as GETs, which a cross-site page can issue).
     :authz {:action by-view
@@ -1338,12 +1341,17 @@
             :also (fn [_ args] (when (:file args) [[:admin [:global]]]))}
     :args trajectory-args
     :kind :write
+    ;; inline, the trajectories of the view; with `file`, where and how many
+    :result [:or
+             [:vector trajectory/narrow-schema]
+             [:vector trajectory/full-schema]
+             [:map {:closed true} [:file :any] [:count :int]]]
     :schema [:map [:room Room]
              [:view {:optional true} TrajectoryView]
              [:limit {:optional true} [:int {:min 1 :max 1000 :description "max attempts (default 20)"}]]
              [:environment {:optional true} [:string {:description "environment id"}]]
              [:min-reward {:optional true} [:double {:description "keep Attempts scoring at least this"}]]
-             [:file {:optional true} [:re {:description "a file name under exports/, e.g. competitors.jsonl"}
+             [:file {:optional true} [:re {:description "a file name under exports/, e.g. competitors.cbor"}
                                       export-file-name]]]
     :impl (fn [daemon {:keys [room view limit environment min-reward file]}]
             (when-let [r (resolve-room daemon room)]
@@ -1366,6 +1374,8 @@
     :authz {:action by-view} ; `id` is looked up in `room` only
     :args trajectory-args
     :kind :read
+    ;; narrow: the trajectory; full: the Attempt with its evidence
+    :result [:maybe [:or trajectory/narrow-schema [:map [:view [:= "full"]]]]]
     :schema [:map [:room Room] [:id [:string {:description "attempt id"}]]
              [:view {:optional true} TrajectoryView]]
     :impl (fn [daemon {:keys [room id view]}]
@@ -2081,6 +2091,12 @@
    API coerces against directly."
   [op]
   (:schema (get (operations) op)))
+
+(defn result-schema
+  "The malli schema of what op `op` returns (`:result`), or nil when its spec
+   declares none."
+  [op]
+  (:result (get (operations) op)))
 
 (defn input-schema
   "JSON Schema for op `op`'s args — the malli `:schema` projected via

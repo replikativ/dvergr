@@ -16,8 +16,10 @@
    so mounting this handler elsewhere needs an authentication of its own. The
    routes follow `dvergr.ops/operations`, so an op a host registers is served
    too."
-  (:require [dvergr.ops :as ops]
+  (:require [boring.core :as boring]
+            [dvergr.ops :as ops]
             [muuntaja.core :as muu]
+            [muuntaja.format.core :as muu-format]
             [reitit.ring :as ring]
             [reitit.coercion.malli]
             [reitit.ring.coercion :as coercion]
@@ -37,11 +39,24 @@
 ;; JSON encoder that tolerates the values ops return — keyword map keys → names,
 ;; and anything Jackson doesn't know (java.time instants, UUIDs, keyword *values*)
 ;; → its string form, so a read never 500s on serialization.
+;; CBOR (boring) for a response a client asks for with `Accept:
+;; application/cbor`: the op's value as it is, keywords, UUIDs, instants,
+;; sets and an exported trajectory's tool arguments included
+;; (doc/evaluation-model.md, "Trajectory export"). EDN and Transit are
+;; muuntaja's own defaults.
+(def ^:private cbor-format
+  (muu-format/map->Format
+   {:name "application/cbor"
+    :encoder [(fn [_]
+                (reify muu-format/EncodeToBytes
+                  (encode-to-bytes [_ data _] (boring/encode data))))]}))
+
 (def ^:private m
   (muu/create
    (-> muu/default-options
        (assoc-in [:formats "application/json" :encoder-opts]
                  {:encode-key-fn name :date-format "yyyy-MM-dd'T'HH:mm:ss'Z'"})
+       (assoc-in [:formats "application/cbor"] cbor-format)
        (assoc :default-format "application/json"))))
 
 (defn- op-handler [op]

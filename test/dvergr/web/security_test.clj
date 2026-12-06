@@ -2,7 +2,8 @@
   "The web server's browser boundary: Host (DNS rebinding), Origin, the CSRF
    token, side-effect-free GETs, no wildcard CORS, and escaped HTML. Requests
    go straight to `server/handler`, so no port is bound."
-  (:require [clojure.java.shell]
+  (:require [boring.core :as boring]
+            [clojure.java.shell]
             [clojure.java.io]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
@@ -275,12 +276,27 @@
             (is (#{404 405} (:status resp)) (str op " is not a GET"))))
         (testing "a file export is one of them"
           (is (= :write (:kind (ops/specification :attempt/export))))
-          (is (#{404 405} (:status (app (req :get "/api/v1/attempt_export" :query "room=r&file=x.jsonl")))))))
+          (is (#{404 405} (:status (app (req :get "/api/v1/attempt_export" :query "room=r&file=x.cbor")))))))
       (testing "a machine client (JSON, no Origin) needs no session"
         (is (= 200 (:status (app (req :post "/api/v1/room_create"
                                       :headers {"content-type" "application/json"}
                                       :body "{\"title\":\"x\"}")))))
         (is (= [:room/create] (map first @calls)))))))
+
+(deftest an-api-client-may-ask-for-cbor
+  ;; the op's value as it is (keywords, UUIDs, instants, sets), boring CBOR
+  (let [app (app)
+        value {:id #uuid "6a6a6a6a-0000-4000-8000-000000000001" :view :full :at #inst "2026-12-05T10:11:12.345-00:00"
+               :checks #{:a :b} :argument {(keyword "a 1 :b") 2 "x" [1 2]}}]
+    (with-redefs [ops/invoke (fn [_ _ _ _] value)]
+      (let [{:keys [status headers body]} (app (req :post "/api/v1/room_create"
+                                                    :headers {"content-type" "application/json"
+                                                              "accept" "application/cbor"}
+                                                    :body "{\"title\":\"x\"}"))
+            bytes (if (bytes? body) body (.readAllBytes ^java.io.InputStream body))]
+        (is (= 200 status))
+        (is (str/starts-with? (get headers "Content-Type") "application/cbor"))
+        (is (= value (boring/decode bytes)))))))
 
 (deftest schedule-html-is-escaped
   (let [app (app)]
