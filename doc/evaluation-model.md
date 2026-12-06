@@ -101,11 +101,49 @@ world is discarded, and the terminal Run stays in the store for diagnosis.
 | native LLM reached its deadline before handing a candidate request to its provider (`:provider-not-entered`) | no |
 | stopped at the deadline although its candidate had returned in time: the Run's own output missed it (`:late-publication`) | no |
 | completed by the deadline | yes, a verdict |
-| failed through the candidate itself (`:failure {:kind :model}`: no answer after a corrective retry, a step or budget bound) | yes, a verdict |
-| stopped at the deadline while its candidate ran, with `:on-timeout :verdict` | yes, a verdict (a model failure) |
-| stopped at the deadline while its candidate ran, with `:on-timeout :fault` (the default) | yes, a fault |
+| failed through the candidate itself (`:failure {:kind :model}`: no answer after a corrective retry, a step or budget bound or a SCI program's own timer without `:on-limit :fault`) | yes, a verdict |
+| stopped at the environment's deadline while its candidate ran, with `:on-limit :verdict` | yes, a verdict (a model failure) |
+| stopped at the environment's deadline while its candidate ran, with `:on-limit :fault` or none (the default) | yes, a fault |
+| stopped at its step or budget bound or its program's own timer, with `:on-limit :fault` | yes, a fault |
 | failed on the path to the model (`:failure {:kind :infrastructure}`), or another program error | yes, a fault |
 | cancelled by someone else while its candidate ran | yes, a fault |
+
+An EnvironmentDef's `:on-limit` (`:fault` or `:verdict`) says what an Attempt
+stopped by a limit is, whichever limit stopped it: the environment's deadline,
+a SCI program's own timer, the step bound or the budget. Without it the rule is
+per cause:
+
+| Stopped by | `:on-limit` unset | `:on-limit :fault` | `:on-limit :verdict` |
+|---|---|---|---|
+| the deadline (`:timeout`) | a fault: the deadline may have passed for the host's reasons (a slow provider, a loaded machine), so the cell re-runs | a fault | a verdict |
+| the model-step bound (`:model-steps`) | a verdict: how the candidate used the steps it was given | a fault | a verdict |
+| the budget (`:budget`) | a verdict: how the candidate used the budget it was given | a fault | a verdict |
+| a SCI program's own `:timeout-ms`, shorter than the environment's (`:program-timeout`) | a verdict: the candidate's own bound | a fault | a verdict |
+
+The receipt names the limit, `:stopped-by` (`:timeout`, `:program-timeout`,
+`:model-steps`, `:budget`), and evaluators are told it (`:stopped-by`), so one
+may score the files a stopped Attempt left (a room workflow's
+`:score-on-limit`). A deadline's receipt also says which timer it was and how
+long (`:deadline {:timer :environment|:program :timeout-ms n}`); only the
+environment's sets `:timed-out?`. `:stopped-by` is the evaluation's: a caller's
+`:metrics` cannot set it.
+
+An environment protocol's candidate has the same limits. The Run resolves the
+LLM AgentDef's budget once (`:max-model-steps`, `:dollars` and their `:basis`,
+notional in an evaluation) and gives it to the protocol as `:budget`; the
+protocol applies it to the candidate's model calls, never to its driver's, and
+returns `dvergr.agent.program/candidate-limit` when one stops the candidate.
+The Run then fails as an LLM program does at that limit and its value stays
+the evaluator's. A protocol's own ends (tau2's `:max-steps`) are not the
+candidate's limits: the Run completes with them.
+
+The Runs of one evaluated Attempt share its budget: a Run its candidate
+delegates to (`spawn_agent`, the delegation tools, a sandbox hire) draws from
+the candidate's allowance at its basis, whatever its own settlement, besides
+its own cap. When the allowance is spent every Run of the Attempt stops at its
+budget (`:stopped-by :budget` on the receipt), and the receipt's `:spend` is the
+whole Attempt's, each model's calls attributed to it. Interactive delegation
+keeps per-Run budgets.
 
 A fault Attempt stays certified: it records what happened for diagnosis and
 for resume (a resumed experiment re-runs its cell). It is not a verdict

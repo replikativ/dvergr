@@ -25,6 +25,7 @@
             [dvergr.agent.conversation :as conv]
             [dvergr.agent.environment :as environment]
             [dvergr.agent.room-context :as room-context]
+            [dvergr.agent.spend :as spend]
             [dvergr.runtime.host :as host]
             [dvergr.agent.run :as run]
             [dvergr.benchmarks.tau2.core :as t2]
@@ -38,6 +39,7 @@
             [dvergr.discourse.attention :as attention]
             [dvergr.discourse.generation :as gen]
             [dvergr.discourse.llm :as llm]
+            [dvergr.model.pricing :as pricing]
             [dvergr.model.providers :as providers]
             [dvergr.sandbox :as sandbox]
             [dvergr.sandbox.ns.doc :as ns-doc]
@@ -377,17 +379,35 @@
 
 (defn- enqueue-policy [_] (attention/enqueue :tau2/half-duplex))
 
+(def candidate-limits
+  "The episode terminations that are a limit of the candidate's own budget
+   (`converse!`'s `:budget`), not one of tau2's: each with the limit it is
+   (`dvergr.agent.program/candidate-limit`)."
+  {:max-model-steps :max-model-steps
+   :agent-budget :budget-dollars})
+
+(defn- candidate-budget
+  "What the candidate's model calls may use: the episode's `:budget` (the
+   protocol's, resolved by the Run), else its AgentDef's own bound at the
+   bill (an episode run outside the evaluation path)."
+  [episode agent]
+  (or (:budget episode)
+      (let [{:keys [max-model-steps budget-dollars]} (:agent/program agent)]
+        {:max-model-steps (or max-model-steps 100)
+         :dollars (double (or budget-dollars 5.0))
+         :basis :billed})))
+
 (defn- dvergr-candidate
   "Dvergr's production LLM participant with the environment's tools. Returns
-   `{:participant :after-greeting (fn []) :usage (fn [])}`."
+   `{:participant :after-greeting (fn []) :usage (fn []) :spend (fn [])
+   :transcript (fn [])}`."
   [episode agent]
   (providers/ensure-initialized!)
   (let [{:keys [domain room]} episode
         {:keys [provider model]} (:agent/model-policy agent)
-        {:keys [max-model-steps budget-dollars]} (:agent/program agent)
+        {:keys [max-model-steps dollars basis]} (candidate-budget episode agent)
         action-space (get-in agent [:agent/metadata :conversation/action-space] :tools)
         system-prompt (agent-system-prompt domain agent)
-        budget (double (or budget-dollars 5.0))
         model-steps (ctx-atom room :model-steps)
         ;; the REPL's `tau2` namespace, installed once, by the first turn
         installed? (atom false)
@@ -400,7 +420,10 @@
        :ctx (:ctx room)
        :spec {:provider provider :model model :system-prompt system-prompt}
        :tools tool-map
-       :budget {:dollars budget}
+       ;; its budget counts what its `:basis` says (the tokens at list
+       ;; price in an evaluation); running out ends its turn waiting, which
+       ;; ends the episode (`:agent-budget`, `watch-candidate-runs!`)
+       :budget {:dollars dollars :basis basis}
        :compaction {:auto? false}
        :room-safe? false
        :attention-policy enqueue-policy
@@ -409,8 +432,16 @@
        ;; model step that ran tools (the text reply is counted by the
        ;; customer when it arrives).
        :run-turn-fn (fn [chat-ctx opts]
-                      (if (> (swap! model-steps (fnil inc 0)) (or max-model-steps 100))
+                      (cond
+                        ;; the next model call needs budget left: a turn the
+                        ;; customer started after the call that spent it ends
+                        ;; on its budget before calling
+                        (cc/budget-exceeded? chat-ctx) :budget-exhausted
+
+                        (> (swap! model-steps (fnil inc 0)) max-model-steps)
                         (do (end! episode :max-model-steps) :error)
+
+                        :else
                         ;; The first turn installs the REPL's `tau2` namespace in
                         ;; the interpreter of the working context it runs with,
                         ;; before the model can call `clojure_eval`. Not from the
@@ -448,6 +479,10 @@
      :usage (fn []
               (some-> (room-context/lookup (:id room) :agent) cc/get-budget
                       (select-keys [:used :by-type])))
+     ;; what its calls cost, as its budget counted them
+     :spend (fn []
+              (some->> (room-context/lookup (:id room) :agent) cc/get-budget
+                       (spend/of-budget model)))
      ;; The harness's own view, as portable data: every model message with
      ;; its tool uses (e.g. the clojure_eval code) and each tool result. The
      ;; system prompt is recorded by hash, not repeated here.
@@ -469,13 +504,16 @@
 (defn- generate-loop
   "Model steps until a text message: tool calls go through the effect
    interpreter as `requestor`. Returns the text, or nil once the episode has
-   ended. Throws on provider failure."
-  [episode role generate request-fn history requestor]
+   ended. Throws on provider failure. `bound` (optional), before each model
+   call: true when the call may not be made (it ended the episode); `charge!`
+   (optional), each call's usage."
+  [episode role generate request-fn history requestor & [{:keys [bound charge!]}]]
   (loop []
-    (when-not (ended? episode)
+    (when-not (or (ended? episode) (and bound (bound)))
       (let [{:keys [content tool-calls usage]} (generate (request-fn @history))
             calls (not-empty (vec tool-calls))]
         (add-usage! episode role usage)
+        (when charge! (charge! usage))
         (swap! history conj (cond-> {:role :assistant :content content}
                               calls (assoc :tool-calls calls)))
         (if calls
@@ -498,7 +536,27 @@
         system (t2/agent-system-prompt domain)
         tools (:tool-schemas domain)
         history (doto (ctx-atom room :agent-history)
-                  (swap! #(or % [{:role :assistant :content t2/first-agent-message}])))]
+                  (swap! #(or % [{:role :assistant :content t2/first-agent-message}])))
+        ;; its budget, counted per call as an LLM program's chat counts it:
+        ;; each call's price on the budget's basis, summed
+        {:keys [max-model-steps dollars basis]} (candidate-budget episode agent)
+        model (get-in agent [:agent/model-policy :model])
+        counted (doto (ctx-atom room :agent-budget)
+                  (swap! #(or % {:model-steps 0 :charged 0 :spend spend/zero})))
+        bound (fn []
+                (let [{:keys [model-steps charged]} @counted]
+                  (when-let [termination (cond (>= charged (* dollars 1e6)) :agent-budget
+                                               (>= model-steps max-model-steps) :max-model-steps)]
+                    (end! episode termination)
+                    true)))
+        charge! (fn [usage]
+                  (let [priced (if (= :notional basis)
+                                 (pricing/notional-usage model usage)
+                                 (pricing/priced-usage model usage))]
+                    (swap! counted #(-> %
+                                        (update :model-steps inc)
+                                        (update :charged + (or (:microdollars priced) 0))
+                                        (update :spend (fn [s] (spend/total [s (spend/of-usage model usage)])))))))]
     {:participant
      (d/participant
       {:id :agent
@@ -526,7 +584,7 @@
                      (swap! history conj {:role :user :content (:content msg)})
                      (generate-loop episode :agent generate
                                     (fn [h] {:system system :messages h :tools tools})
-                                    history :assistant)))
+                                    history :assistant {:bound bound :charge! charge!})))
                 _ (host/blocking (run/register-cancel-hook! run-id ::model-call (:cancel! h)))
                 reply (spindel/await (:done h))]
             (host/blocking
@@ -551,6 +609,8 @@
                      nil)))))))})
      :after-greeting (fn [])
      :usage (fn [] (get-in @(:state episode) [:usage :agent]))
+     ;; each call at its own price, summed
+     :spend (fn [] (:spend @counted))
      ;; The reference loop has no state beyond the graded log.
      :transcript (fn [] nil)}))
 
@@ -783,20 +843,26 @@
    prepared with `prepare-world!`: join the candidate and the simulated
    customer, deliver the greeting, wait for termination (or `cancelled?`),
    then cancel and await candidate Runs and leave the Room quiescent.
+   `budget` (`{:max-model-steps :dollars :basis}`, the protocol's) bounds the
+   candidate's model calls, not the customer's: reaching it ends the episode
+   (`candidate-limits`), `:candidate-spend` is what they cost as it counted.
 
    Blocking host work. Returns portable data:
-   `{:termination :steps :errors :usage :failure :agent-runs :transcript}`; the graded log
+   `{:termination :steps :errors :usage :candidate-spend :failure :agent-runs
+   :transcript}`; the graded log
    and final world stay in the Room's context (`episode-snapshot`). An
    infrastructure fault is returned under `:failure`, never thrown, so the
    caller decides how to certify it."
-  [{:keys [room domain task agent agent-generate user limits timeout-ms cancelled? model-scope]
+  [{:keys [room domain task agent agent-generate user limits budget timeout-ms cancelled? model-scope]
     :or {limits {:max-steps 200 :max-errors 10} timeout-ms (* 30 60 1000)
          cancelled? (constantly false)}}]
   (let [room-id (:id room)
         ;; the protocol worker's spend binding, for the candidate's turns on
         ;; its participant thread
         episode (assoc (new-episode domain task limits room nil)
-                       :model-scope model-scope :spend-wallet resource/*spend-wallet*)
+                       :model-scope model-scope :spend-wallet resource/*spend-wallet*
+                       ;; the candidate's (`candidate-budget`), not the customer's
+                       :budget budget)
         _ (reset! (:state episode) {:seq 0 :steps 0 :errors 0 :log [] :usage {}})
         _ (watch-candidate-runs! episode)
         candidate* (volatile! nil)]
@@ -830,6 +896,7 @@
          :steps steps :errors errors
          :usage (cond-> usage
                   @candidate* (assoc :agent ((:usage @candidate*))))
+         :candidate-spend (when @candidate* ((:spend @candidate*)))
          :agent-runs @(:turns episode)
          :transcript (when @candidate* ((:transcript @candidate*)))
          :failure failure})

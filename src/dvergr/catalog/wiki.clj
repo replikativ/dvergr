@@ -529,7 +529,7 @@
       :verifier {:id (:verifier/id ref) :version (:verifier/version ref)}
       ;; Not finishing in time is the candidate's verdict, not a fault.
       :limits {:timeout-ms (or timeout-ms (* 10 60 1000)) :cancel-timeout-ms 30000
-               :on-timeout :verdict}
+               :on-limit :verdict}
       :world {:isolation :ctx :settlement :discard
               :setup (evaluation/world-setup-ref setup)}})))
 
@@ -619,7 +619,7 @@
                 :task (task-v2 params)
                 :verifier {:id (:verifier/id ref) :version (:verifier/version ref)}
                 :limits {:timeout-ms (or timeout-ms (* 10 60 1000)) :cancel-timeout-ms 30000
-                         :on-timeout :verdict}
+                         :on-limit :verdict}
                 :world {:isolation :ctx :settlement :discard
                         :setup (evaluation/world-setup-ref setup)}
                 :metadata metadata}))]

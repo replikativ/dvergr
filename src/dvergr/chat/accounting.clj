@@ -184,6 +184,20 @@
          "  Remaining: " (fmt-dollars remaining)
          " (" (int (* 100 (- 1.0 pct-used))) "%)")))
 
+(defn format-resource-lines
+  "The five costliest resources of `by-cost` (resource-type -> microdollars),
+   one line each, with their natural units from `by-units` beside."
+  [by-cost by-units]
+  (let [fmt-dollars (fn [micros]
+                      (format "$%.6f" (/ micros (double MICRODOLLARS-PER-DOLLAR))))]
+    (->> by-cost
+         (sort-by val >)
+         (take 5)
+         (map (fn [[k v]]
+                (str "  " (name k) ": " (fmt-dollars v)
+                     (when-let [n (get by-units k)] (str " (" n ")")))))
+         (str/join "\n"))))
+
 (defn format-detailed-budget
   "Format detailed budget including breakdown by resource.
 
@@ -194,18 +208,10 @@
 
    Returns: Formatted string"
   ([status by-cost] (format-detailed-budget status by-cost nil))
-  ([{:keys [total used remaining pct-used] :as status} by-cost by-units]
-   (let [fmt-dollars (fn [micros]
-                       (format "$%.6f" (/ micros (double MICRODOLLARS-PER-DOLLAR))))
-         resource-lines (->> by-cost
-                             (sort-by val >)
-                             (take 5)
-                             (map (fn [[k v]]
-                                    (str "  " (name k) ": " (fmt-dollars v)
-                                         (when-let [n (get by-units k)] (str " (" n ")"))))))]
-     (str (format-budget status)
-          (when (seq resource-lines)
-            (str "\n\nTop Resources:\n" (str/join "\n" resource-lines)))))))
+  ([status by-cost by-units]
+   (str (format-budget status)
+        (when (seq by-cost)
+          (str "\n\nTop Resources:\n" (format-resource-lines by-cost by-units))))))
 
 ;; ============================================================================
 ;; Cost Estimation (Pre-execution)

@@ -25,7 +25,7 @@ A directory in the room's repository, `workflows/<name>/`:
 
 | File | What |
 |---|---|
-| `workflow.edn` | `{:title :doc :params {…defaults} :task "template with {param}" :profile :capture ["/out"] :outputs ["/out/answer.edn"] :timeout-ms :score-on-timeout :max-model-steps}` |
+| `workflow.edn` | `{:title :doc :params {…defaults} :task "template with {param}" :profile :capture ["/out"] :outputs ["/out/answer.edn"] :timeout-ms :score-on-limit :max-model-steps :budget-dollars}` |
 | `checker.clj` | a namespace with `(check {:files … :params … :gold …}) → {:checks {k bool} :reward 0..1}`, over the files the Attempt left under the captured directories (receipts later) |
 | `gold.edn`, `fixtures/` | the reference facts and the documents a benchmark world starts from, or |
 | `generator.clj` | `(world seed opts) → {:docs … :gold …}`, for generated benchmark sets with splits |
@@ -35,19 +35,36 @@ A directory in the room's repository, `workflows/<name>/`:
 
 It is ordinary room content: versioned, forked and merged with the room, reviewable as a diff.
 
-An Attempt that runs past `:timeout-ms`, or stops at its model-step bound (`:max-model-steps`),
-scores 0, whatever it wrote. With `:score-on-timeout true` a timed-out or step-limited Attempt
-is scored on the files it left instead, its `:completed?` check false and its receipt saying
-which limit stopped it (timed out: `:timed-out? true`; step bound: `:failure {:cause
-"model-step bound reached" :limit :max-model-steps}`, status `:failed`): for tasks whose
-answer is a file the agent keeps current while it works. Any other failure still scores 0.
+An Attempt stopped by a limit (it runs past `:timeout-ms`, reaches its model-step bound
+`:max-model-steps`, exhausts its budget, or a SCI program's own timer stops it) scores 0,
+whatever it wrote. With `:score-on-limit
+true` it is scored on the files it left instead, its `:completed?` check false: for tasks whose
+answer is a file the agent keeps current while it works. Either way its receipt says which limit
+stopped it, `:stopped-by` (`:timeout`, `:program-timeout`, `:model-steps` or `:budget`), beside the cause (timed out:
+`:timed-out? true`; step bound: `:failure {:cause "model-step bound reached" :limit
+:max-model-steps}`; budget: `:failure {:cause "budget exhausted" :limit :budget-dollars}`), so a
+leaderboard can tell an Attempt that finished from one scored at a limit. Any other failure still
+scores 0. A room workflow's Attempts count a limit stop against the candidate (`:on-limit
+:verdict`, [evaluation-model.md](evaluation-model.md#what-is-certified)). Their budget counts the
+tokens at list price (`:budget-basis :notional`, [agent-programs.md](agent-programs.md)), so a
+subscription candidate is bounded by `:budget-dollars` too.
 
 `:max-model-steps` (an integer from 1 to 256, the bound an LLM AgentDef's program allows) is
-how many model steps a candidate may take in one Attempt; without it the program default, 32,
+how many model steps a candidate may take in one Attempt; without it the program default, 128,
 applies. A caller's value overrides the bundle's, as for `:timeout-ms`: `catalog_benchmark`'s
 `max-model-steps` argument, `room-run --max-model-steps N`. The bound is part of the
 candidate's AgentDef, so it is part of the ExperimentDef's content id: results at two bounds
-are two experiments, never pooled.
+are two experiments, never pooled. The default is not in the AgentDef; a changed default comes
+with a new interpreter version (`dvergr.agent.program/interpreter-version`), which is part of
+every LLM Attempt's inputs id, so a resume runs the cells made under the old default again.
+
+`:budget-dollars` (a positive number of USD) is each candidate's budget in one Attempt; without
+it $0.50. A bundle whose task needs more declares it. A caller's value overrides the bundle's,
+as for `:max-model-steps`: `catalog_benchmark`'s and `catalog_start`'s `budget-dollars`
+argument, `room-run --budget-dollars USD`. The budget is the candidate's AgentDef's
+`:budget-dollars`, so a different budget is a different ExperimentDef, never pooled. An
+Attempt counts it at list price (`:budget-basis :notional`), so it bounds a subscription
+candidate too.
 
 `:outputs` names the files the answer must be in. An LLM candidate that ends its turn while
 one is missing is told so once and continues, instead of finishing with nothing to score (a
@@ -248,7 +265,7 @@ resolved model: doc/running-benchmarks.md); cells that faulted run once more wit
 changed bundle or model list is a new experiment in the same room, so its cells run afresh.
 `--max-model-steps N` sets the
 candidates' model-step bound over the bundle's `:max-model-steps` (a different bound is a new
-experiment too); `--timeout-ms MS` likewise overrides the bundle's `:timeout-ms`, and `--budget-dollars USD` sets each attempt's budget. `--cases N` takes the
+experiment too); `--timeout-ms MS` likewise overrides the bundle's `:timeout-ms`, and `--budget-dollars USD` the bundle's `:budget-dollars`. `--cases N` takes the
 first N cases of a dataset in a fixed shuffle (seed 20261001), so the same N gives the same
 cases every time. It prints each candidate's reward and two costs, then the report from
 `experiment_report` (to stdout, or to `--report FILE` when given), and exits 1 when cells did

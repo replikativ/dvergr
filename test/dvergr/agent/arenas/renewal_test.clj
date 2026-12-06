@@ -1,5 +1,6 @@
 (ns dvergr.agent.arenas.renewal-test
-  (:require [clojure.edn :as edn]
+  (:require [dvergr.test-support :as support]
+            [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
@@ -243,103 +244,104 @@
                        content))))
 
 (deftest deterministic-model-certifies-a-consequential-recursive-business-run
-  (with-production-room
-    (fn [room]
-      (let [previous-tool (tools/get-tool "renewal_plan")]
-        (try
-          (renewal/register-tool!)
-          (renewal/provision-review-capacity!
-           room {:id (random-uuid) :amount 1})
-          (let [environment (renewal/environment-def)
-                team (-> (roster/make-roster {:id :renewal/candidates})
-                         (roster/make-agent
-                          {:id :simulated-model
-                           :tools #{:clojure-eval :renewal-plan}
-                           :model-policy {:provider :test :model "deterministic"}
-                           :program {:kind :llm :max-model-steps 3
-                                     :budget-dollars 2.0 :auto-compact? false}}))
-                definition
-                (experiment/make-experiment
-                 {:id :business/renewal-intervention-v1
-                  :dataset (experiment/make-dataset
-                            {:id :business/renewal-intervention-v1
-                             :environments [environment]})
-                  :candidates [(roster/agent team :simulated-model)]})
-                calls (atom 0)]
-            (with-redefs
-             [providers/ensure-initialized! (constantly nil)
-              chat-agent/messages->api-format (fn [messages _ _] messages)
-              model-chat/chat
-              (fn [messages _]
-                (case (swap! calls inc)
-                  1 {:content ""
-                     :tool-calls [{:id "collect-evidence"
-                                   :name "clojure_eval"
-                                   :input {:code recursive-evidence-program}}]
-                     :usage {:input-tokens 10 :output-tokens 20}
-                     :stop-reason :tool-use}
-                  2 (let [{:keys [sales support]}
-                          (read-tool-edn (tool-result messages "collect-evidence"))]
-                      {:content ""
-                       :tool-calls
-                       [{:id "propose-plan"
-                         :name "renewal_plan"
-                         :input {:account "acme"
-                                 :risk "high"
-                                 :action "executive-escalation"
-                                 :evidence [(str (:renewal.signal/id sales))
-                                            (str (:renewal.signal/id support))]}}]
-                       :usage {:input-tokens 30 :output-tokens 20}
-                       :stop-reason :tool-use})
-                  3 (let [plan (read-tool-edn
-                                (tool-result messages "propose-plan"))]
-                      {:content (pr-str {:plan/id (:plan/id plan)})
-                       :tool-calls nil
-                       :usage {:input-tokens 30 :output-tokens 10}
-                       :stop-reason :end-turn})
-                  (throw (ex-info "deterministic model called too often"
-                                  {:calls @calls}))))]
-              (let [{:keys [attempts scorecard]}
-                    (spindel/value (experiment/run
-                                    room team definition
-                                    {renewal/verifier-ref (renewal/evaluator)}
-                                    {:parallelism 1
-                                     :world-setups {renewal/setup-ref (renewal/world-setup)}}))
-                    attempt (first attempts)
-                    checks (get-in attempt [:attempt/receipt :attempt/checks])
-                    evidence (:attempt/evidence attempt)
-                    run-id (:attempt/run-id attempt)
-                    durable-runs (run/runs room {:limit 20})
-                    parent-conn (:conn (:store room))]
-                (is (= 3 @calls))
-                (is (= 1 (count attempts)))
-                (is (every? true? (vals checks)) (pr-str checks))
-                (is (= 1.0 (get-in attempt [:attempt/receipt :attempt/reward])))
-                (let [extra-plan ((:verify (renewal/evaluator))
-                                  environment (assoc evidence :plan-count 2))
-                      forged-child
-                      ((:verify (renewal/evaluator))
-                       environment
-                       (update-in evidence [:children 0 :run/agent-def-hash]
-                                  (constantly (random-uuid))))]
-                  (is (false? (get-in extra-plan [:checks :one-plan?]))
-                      "an additional candidate-authored plan loses certification")
-                  (is (zero? (:reward extra-plan)))
-                  (is (false? (get-in forged-child
-                                      [:checks :specialist-definitions?]))
-                      "arbitrary scripted provenance cannot impersonate the fixture")
-                  (is (zero? (:reward forged-child))))
-                (is (= scorecard
-                       (experiment/scorecard room (:scorecard/content-id scorecard))))
-                (is (= :discarded
-                       (:run/settlement-status
-                        (some #(when (= run-id (:run/id %)) %) durable-runs))))
-                (is (every? #(nil? (registry/lookup (:run/world %))) durable-runs))
-                (is (nil? (dh/q '[:find ?id . :where [?e :arena/id ?id]]
-                                @parent-conn)))
-                (is (= {} (resource/balance room))
-                    "the review unit is consumed even though speculative state is discarded"))))
-          (finally
-            (if previous-tool
-              (tools/register! previous-tool)
-              (swap! tools/registry dissoc "renewal_plan"))))))))
+  (support/with-free-models ["deterministic"]
+    (with-production-room
+      (fn [room]
+        (let [previous-tool (tools/get-tool "renewal_plan")]
+          (try
+            (renewal/register-tool!)
+            (renewal/provision-review-capacity!
+             room {:id (random-uuid) :amount 1})
+            (let [environment (renewal/environment-def)
+                  team (-> (roster/make-roster {:id :renewal/candidates})
+                           (roster/make-agent
+                            {:id :simulated-model
+                             :tools #{:clojure-eval :renewal-plan}
+                             :model-policy {:provider :test :model "deterministic"}
+                             :program {:kind :llm :max-model-steps 3
+                                       :budget-dollars 2.0 :auto-compact? false}}))
+                  definition
+                  (experiment/make-experiment
+                   {:id :business/renewal-intervention-v1
+                    :dataset (experiment/make-dataset
+                              {:id :business/renewal-intervention-v1
+                               :environments [environment]})
+                    :candidates [(roster/agent team :simulated-model)]})
+                  calls (atom 0)]
+              (with-redefs
+               [providers/ensure-initialized! (constantly nil)
+                chat-agent/messages->api-format (fn [messages _ _] messages)
+                model-chat/chat
+                (fn [messages _]
+                  (case (swap! calls inc)
+                    1 {:content ""
+                       :tool-calls [{:id "collect-evidence"
+                                     :name "clojure_eval"
+                                     :input {:code recursive-evidence-program}}]
+                       :usage {:input-tokens 10 :output-tokens 20}
+                       :stop-reason :tool-use}
+                    2 (let [{:keys [sales support]}
+                            (read-tool-edn (tool-result messages "collect-evidence"))]
+                        {:content ""
+                         :tool-calls
+                         [{:id "propose-plan"
+                           :name "renewal_plan"
+                           :input {:account "acme"
+                                   :risk "high"
+                                   :action "executive-escalation"
+                                   :evidence [(str (:renewal.signal/id sales))
+                                              (str (:renewal.signal/id support))]}}]
+                         :usage {:input-tokens 30 :output-tokens 20}
+                         :stop-reason :tool-use})
+                    3 (let [plan (read-tool-edn
+                                  (tool-result messages "propose-plan"))]
+                        {:content (pr-str {:plan/id (:plan/id plan)})
+                         :tool-calls nil
+                         :usage {:input-tokens 30 :output-tokens 10}
+                         :stop-reason :end-turn})
+                    (throw (ex-info "deterministic model called too often"
+                                    {:calls @calls}))))]
+                (let [{:keys [attempts scorecard]}
+                      (spindel/value (experiment/run
+                                      room team definition
+                                      {renewal/verifier-ref (renewal/evaluator)}
+                                      {:parallelism 1
+                                       :world-setups {renewal/setup-ref (renewal/world-setup)}}))
+                      attempt (first attempts)
+                      checks (get-in attempt [:attempt/receipt :attempt/checks])
+                      evidence (:attempt/evidence attempt)
+                      run-id (:attempt/run-id attempt)
+                      durable-runs (run/runs room {:limit 20})
+                      parent-conn (:conn (:store room))]
+                  (is (= 3 @calls))
+                  (is (= 1 (count attempts)))
+                  (is (every? true? (vals checks)) (pr-str checks))
+                  (is (= 1.0 (get-in attempt [:attempt/receipt :attempt/reward])))
+                  (let [extra-plan ((:verify (renewal/evaluator))
+                                    environment (assoc evidence :plan-count 2))
+                        forged-child
+                        ((:verify (renewal/evaluator))
+                         environment
+                         (update-in evidence [:children 0 :run/agent-def-hash]
+                                    (constantly (random-uuid))))]
+                    (is (false? (get-in extra-plan [:checks :one-plan?]))
+                        "an additional candidate-authored plan loses certification")
+                    (is (zero? (:reward extra-plan)))
+                    (is (false? (get-in forged-child
+                                        [:checks :specialist-definitions?]))
+                        "arbitrary scripted provenance cannot impersonate the fixture")
+                    (is (zero? (:reward forged-child))))
+                  (is (= scorecard
+                         (experiment/scorecard room (:scorecard/content-id scorecard))))
+                  (is (= :discarded
+                         (:run/settlement-status
+                          (some #(when (= run-id (:run/id %)) %) durable-runs))))
+                  (is (every? #(nil? (registry/lookup (:run/world %))) durable-runs))
+                  (is (nil? (dh/q '[:find ?id . :where [?e :arena/id ?id]]
+                                  @parent-conn)))
+                  (is (= {} (resource/balance room))
+                      "the review unit is consumed even though speculative state is discarded"))))
+            (finally
+              (if previous-tool
+                (tools/register! previous-tool)
+                (swap! tools/registry dissoc "renewal_plan")))))))))

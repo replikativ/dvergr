@@ -320,9 +320,9 @@ With `src` and `dev` on the classpath and the chosen provider registered:
 The result uses ordinary Run and certified Attempt projections. Join evaluation
 cleanup before closing the caller-owned Room; an in-memory store is not restart
 durability. The candidate has no tools, a 180-second deadline, a ten-second
-cancellation grace and a two-request provider-loop fuse. Its nominal dollar
-budget is not a token quota for zero-priced subscription models. Track actual
-usage and elapsed time separately.
+cancellation grace and a two-request provider-loop fuse. Its dollar budget counts
+the tokens at list price (an evaluation's `:budget-basis :notional`), so it bounds a
+zero-priced subscription model too; the bill on the receipt stays what was paid.
 
 Deterministic tests in `dvergr.benchmarks.market-evidence-test` cover evidence
 validation, strict output parsing, scripted certification, persistence and

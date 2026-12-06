@@ -2,6 +2,7 @@
   "Shared by tests."
   (:require [clojure.test :as t]
             [datahike.api :as dh]
+            [dvergr.model.registry :as registry]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.substrate.systems :as systems]
             [geschichte.repo :as repo]
@@ -108,3 +109,23 @@
   "The `:datum/text` values of a Datahike connection, sorted."
   [conn]
   (sort (dh/q '[:find [?t ...] :where [_ :datum/text ?t]] @conn)))
+
+(defn call-with-free-models
+  "Calls `f` with the model ids `ids` registered as free by intent
+   (`:free? true`): the stand-ins a test's fake `model.chat/chat` answers for.
+   An evaluation's notional budget refuses a model it cannot price."
+  [ids f]
+  (let [before (select-keys @registry/registry ids)]
+    (try
+      (doseq [id ids] (registry/register-model! {:id id :free? true}))
+      (f)
+      (finally
+        (doseq [id ids]
+          (if-let [entry (get before id)]
+            (registry/register-model! entry)
+            (registry/unregister-model! id)))))))
+
+(defmacro with-free-models
+  "Runs `body` with `ids` registered as free models (`call-with-free-models`)."
+  [ids & body]
+  `(call-with-free-models ~ids (fn [] ~@body)))

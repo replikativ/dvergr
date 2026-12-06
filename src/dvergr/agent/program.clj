@@ -36,6 +36,7 @@
             [dvergr.chat.context :as chat-context]
             [dvergr.chat.outcome :as turn-outcome]
             [dvergr.discourse :as d]
+            [dvergr.model.pricing :as pricing]
             [dvergr.model.providers :as providers]
             [dvergr.model.registry :as registry]
             [dvergr.model.api.claude-code :as claude-code]
@@ -61,9 +62,9 @@
    to a Participant is a separate, explicit speech act."
   :_runs)
 
-(def interpreter-version 12)
+(def interpreter-version 13)
 
-(def ^:private default-max-model-steps 32)
+(def ^:private default-max-model-steps 128)
 
 ;; ---------------------------------------------------------------------------
 ;; The Run's execution context (process-local, never durable or forked)
@@ -85,7 +86,18 @@
     (contains? host-options :experiment-capabilities)
     (assoc :experiment-capabilities (:experiment-capabilities host-options))
     (contains? host-options :delegation-policy)
-    (assoc :delegation-policy (:delegation-policy host-options))))
+    (assoc :delegation-policy (:delegation-policy host-options))
+    (contains? host-options :attempt-allowance)
+    (assoc :attempt-allowance (:attempt-allowance host-options))))
+
+(defn- shared-allowance
+  "The allowance Run `rc` draws from with the Runs of its attempt, once its
+   owner (the evaluated candidate, `attempt-allowance`) has set it: an atom
+   of a chat budget, `{:basis :total :used :by-type :notional-used
+   :by-model}`. Nil for a Run outside an evaluated attempt."
+  [rc]
+  (when-let [cell (:budget (:attempt-allowance rc))]
+    (when @cell cell)))
 
 (defn- update-llm-metrics! [rc f & args]
   (apply swap! (:metrics rc) f args)
@@ -145,6 +157,10 @@
            :own-child! #(own-child! rc %)}
     (contains? rc :experiment-capabilities)
     (assoc :experiment-capabilities (:experiment-capabilities rc))
+    ;; the attempt's allowance: a child draws from it at its basis, however
+    ;; its own files are settled
+    (shared-allowance rc)
+    (assoc :attempt-allowance (:attempt-allowance rc))
     (contains? rc :delegation-policy)
     (merge (select-keys (:delegation-policy rc) [:max-attempts :max-parallelism])
            {:delegation-policy (:delegation-policy rc)})))
@@ -435,16 +451,24 @@
   "What the Run's model is, resolved now: the alias resolved to its registry
    id, the provider, and the registry entry that shapes every request (API
    type, quirks such as sampling defaults, output limit, context size,
-   capabilities, instruction role, reasoning efforts). Its prices and display
-   names are not in it: they change what a call costs or is called, not what
-   the model is asked. A models.dev refresh that changes a limit changes it."
+   capabilities, instruction role, reasoning efforts). A models.dev refresh
+   that changes a limit changes it. Its prices are in it as well, as the
+   Run's dollar bound counts them: its own (`:pricing`, `:long-context`, the
+   bill) and, for a model whose tokens are worth another's (`:list-price-of`),
+   that model's schedule (`:list-price`, the notional basis): a changed price
+   changes how far the same budget lets the candidate go. Its display name is
+   not in it."
   [{:keys [provider model]}]
   (registry/ensure-models-loaded!)
   (let [id (when model (registry/resolve-alias model))
-        definition (when id (registry/get-model id))]
-    (merge (dissoc definition :id :name :pricing :list-price-of)
-           {:provider (or provider (:provider definition))
-            :model id})))
+        definition (when id (registry/get-model id))
+        reference (:list-price-of definition)]
+    (cond-> (merge (dissoc definition :id :name :list-price-of)
+                   {:provider (or provider (:provider definition))
+                    :model id})
+      reference (assoc :list-price
+                       (merge {:model reference}
+                              (select-keys (registry/get-model reference) [:pricing :long-context]))))))
 
 (defn- tool-inputs
   "The tools a model is offered, as it is offered them: each one's name,
@@ -535,8 +559,9 @@
      tools offered (`tool-inputs`), the resolved model (`model-inputs`) and,
      when its AgentDef names sandbox extensions, what they resolve to in the
      process's extension registry (`extensions/refs`), which the Run installs.
-   - A protocol (`protocol`, the environment's): its ref, the resolved model
-     of the AgentDef's policy, and what the protocol's own `:inputs` says
+   - A protocol (`protocol`, the environment's): the interpreter version, its
+     ref, the resolved model of the AgentDef's policy, and what the
+     protocol's own `:inputs` says
      (`dvergr.agent.evaluation/make-protocol`).
    - A SCI program: exact program data, interpreter version and resolved
      sandbox extension revisions. Task data remains the EnvironmentDef's input.
@@ -551,6 +576,9 @@
      protocol
      (let [agent (pin-model agent)]
        (cond-> {:inputs/kind :protocol
+                ;; the interpreter runs the protocol's candidate: its limits
+                ;; and how a stop is certified are this version's
+                :interpreter-version interpreter-version
                 :protocol (:ref protocol)
                 :model (model-inputs (:agent/model-policy agent))}
          (:inputs protocol)
@@ -586,7 +614,7 @@
   (when (some? inputs) (hasch/uuid [:dvergr/run-inputs inputs])))
 
 (defn- new-program-context
-  [control-room work-room run-id agent budget-dollars chat-id rc]
+  [control-room work-room run-id agent budget-dollars budget-basis chat-id rc]
   (let [system-id (room-context/room-system-id work-room)
         ;; Model messages, tool results, authorization receipts, and costs are
         ;; control-plane evidence. Keep that trace in the parent even when the
@@ -604,6 +632,7 @@
                    :agent-id (:agent/id agent)
                    :sandbox-extensions (:agent/sandbox agent)
                    :budget-dollars budget-dollars
+                   :budget-basis budget-basis
                    :db-conn work-db
                    :trace-conn trace-db
                    :kb-conn (when system-id (system-rooms/room-kb-conn (:ctx work-room) system-id))
@@ -613,7 +642,8 @@
                    ;; provider-free children, or children whose grant funds
                    ;; their provider calls (`child-program-authority`)
                    :agent-program-ceiling (child-program-authority run-id rc)})]
-    chat-ctx))
+    (cond-> chat-ctx
+      (shared-allowance rc) (assoc :allowance (shared-allowance rc)))))
 
 (defn- llm-tool-context [control-room room chat-ctx agent run-id rc]
   (let [system-id (room-context/room-system-id room)
@@ -645,7 +675,9 @@
 
 ;; ---------------------------------------------------------------------------
 (defn- model-step-usage [budget uncertain?]
-  (cond-> (select-keys budget [:used :by-type :unreported-types])
+  ;; `:notional-used` what a `:notional` budget counted, `:by-model` whose
+  ;; usage it was (`dvergr.agent.spend/of-budget`)
+  (cond-> (select-keys budget [:used :by-type :unreported-types :notional-used :by-model])
     uncertain? (update :unreported-types (fnil into #{}) [:input-tokens :output-tokens])))
 
 (defn- completed-model-step-usage [budget outcome cancelled? failure]
@@ -656,7 +688,7 @@
   ;; accounting (malformed usage). Never treat that as an acknowledged step.
   (model-step-usage budget
                     (or cancelled?
-                        (not (or (contains? #{:continue :complete} outcome)
+                        (not (or (contains? #{:continue :complete :budget-exhausted} outcome)
                                  (turn-outcome/stopped? outcome)
                                  (and (= :error outcome) (= :model (:kind failure))))))))
 
@@ -667,7 +699,7 @@
 
 (defn- init-llm-runtime!
   "Host work: build an LLM Run's working context, tools and model inputs."
-  [control-room work-room run-id chat-id agent task rc limits budget-dollars]
+  [control-room work-room run-id chat-id agent task rc limits budget-dollars budget-basis]
   (when-let [expected (get-in agent [:agent/program :provider-policy])]
     (when-not (= expected (claude-code/execution-policy))
       (throw (ex-info "Admitted Claude Code policy changed" {:type ::provider-policy-drift}))))
@@ -680,7 +712,7 @@
                        {:id (resource/cli-admission-id run-id)
                         :resources {resource/cli-run-admissions 1M}}))
   (let [chat-ctx
-        (new-program-context control-room work-room run-id agent budget-dollars chat-id rc)
+        (new-program-context control-room work-room run-id agent budget-dollars budget-basis chat-id rc)
         _ (register-cleanup! rc #(chat-context/release-sci-in! chat-ctx (:ctx work-room)))
         {:keys [tool-map tool-ctx]}
         (llm-tool-context control-room work-room chat-ctx agent run-id rc)
@@ -718,6 +750,8 @@
         :inputs-id (inputs-id inputs)
         :provider (:provider model-spec)
         :model (:model model-spec)
+        ;; what the budget counted (`budget-basis`)
+        :budget-basis budget-basis
         :model-steps 0
         :usage {}}
         (seq limits) (assoc :limits {:max-model-steps (:max-model-steps limits)
@@ -734,6 +768,87 @@
      :provider-policy (:provider-policy inputs)
      :model-spec model-spec}))
 
+(defn- budget-basis
+  "What an LLM Run of `agent` counts against its dollar budget: the AgentDef's
+   `:budget-basis`, else the tokens at list price for a Run under
+   verification (`deferred?` settlement: an evaluation), so its Runs are
+   resource-bounded and comparable whatever pays for their calls, and the
+   bill for an interactive Run, which is not stopped by money it does not
+   spend."
+  [agent deferred?]
+  (get-in agent [:agent/program :budget-basis] (if deferred? :notional :billed)))
+
+(defn- list-priced!
+  "Refuse `model` (resolved) for a budget that counts tokens at list price
+   when it has none: a model that bills nothing and names no `:list-price-of`,
+   one whose reference is not a registered model, and one that is not
+   registered at all would count nothing, and the dollar bound would not bind.
+   A registry entry with `:free? true` (a deterministic fake) is free by
+   intent and counts nothing."
+  [model]
+  (let [definition (registry/get-model model)
+        reference (:list-price-of definition)
+        priced (some-> (pricing/list-price-model model) registry/pricing-of)]
+    (when-not (or (:free? definition)
+                  (and (number? (:input priced)) (number? (:output priced))
+                       (pos? (+ (:input priced) (:output priced)))))
+      (throw (ex-info (cond
+                        (nil? definition)
+                        (str "Model " model " is not registered: a notional budget cannot price its tokens")
+                        (and reference (nil? (registry/get-model reference)))
+                        (str "Model " model " names list price model " reference
+                             ", which is not registered: a notional budget cannot price its tokens")
+                        reference
+                        (str "Model " model "'s list price model " reference
+                             " has no price: a notional budget cannot price its tokens")
+                        :else
+                        (str "Model " model " has no price and names no :list-price-of:"
+                             " a notional budget cannot price its tokens"))
+                      {:type ::unpriced-notional-model
+                       :model model
+                       :list-price-of reference})))))
+
+(defn- admit-budget-basis!
+  "At admission: a Run of `agent` whose budget will count tokens at list
+   price (`budget-basis` under its `settlement`, or the basis of the
+   attempt `allowance` it draws from) calls only models with a
+   list price (`list-priced!`): the candidate's and, for its own program
+   (no `protocol`), its compaction model's."
+  [agent protocol settlement allowance]
+  (when (and (= :llm (get-in agent [:agent/program :kind]))
+             (= :notional (or (some-> allowance :budget deref :basis)
+                              (budget-basis agent (= :deferred settlement)))))
+    (let [spec (resolve-model-spec agent)]
+      (registry/ensure-models-loaded!)
+      (doseq [model (cond-> [(:model spec)]
+                      (not protocol) (conj (:model (compaction-spec agent spec))))
+              :when model]
+        (list-priced! model)))))
+
+(defn- candidate-budget
+  "The limits an LLM candidate of `agent` runs under in Run `run-id`, resolved
+   once, at its start: `:max-model-steps`, `:dollars` (its program's, under the
+   hire's `limits`, and never above what the Run's microdollar wallet holds)
+   and their `:basis` (`budget-basis`, or the attempt's for a Run that draws
+   from its allowance, `shared-allowance`). Its own program's loop and an
+   environment protocol's candidate (`:budget` of the protocol's context)
+   count against the same."
+  [control-room work-room rc agent limits]
+  (let [run-id (:run-id rc)
+        {:keys [max-model-steps budget-dollars]
+         :or {max-model-steps default-max-model-steps budget-dollars 1.0}} (:agent/program agent)
+        dollars (min (double budget-dollars)
+                     (double (or (:budget-dollars limits) budget-dollars)))]
+    {:max-model-steps (min max-model-steps (or (:max-model-steps limits) max-model-steps))
+     ;; the one ledger (doc/worlds-and-forks.md, Worlds, savepoints and
+     ;; budgets): a Run allocated microdollars spends its wallet
+     :dollars (cond-> dollars
+                (resource/spend-wallet control-room run-id)
+                (min (/ (double (resource/wallet-microdollars control-room run-id)) 1e6)))
+     ;; a Run of an evaluated attempt counts at the attempt's basis
+     :basis (or (some-> (shared-allowance rc) deref :basis)
+                (budget-basis agent (= :deferred (some-> work-room :meta deref :settlement-policy))))}))
+
 (defn- execute-llm-program
   "Run a bounded Dvergr-native model/tool loop as a task (a child of the
    Run's task). Each blocking model round-trip is host work of that task
@@ -746,21 +861,21 @@
    (`checkpoint/write!`); a resumed Run (`::resume`) starts from its
    predecessor's checkpoint: its conversation and the next step."
   [control-room work-room run-id chat-id agent task trigger rc limits]
-  (let [{:keys [max-model-steps budget-dollars auto-compact?]
-         :or {max-model-steps default-max-model-steps
-              budget-dollars 1.0
-              auto-compact? true}} (:agent/program agent)
-        max-model-steps (min max-model-steps
-                             (or (:max-model-steps limits) max-model-steps))
-        budget-dollars (min (double budget-dollars)
-                            (double (or (:budget-dollars limits)
-                                        budget-dollars)))
-        ;; the one ledger (doc/worlds-and-forks.md, Worlds, savepoints and
-        ;; budgets): a Run allocated microdollars spends its wallet
+  (let [{:keys [auto-compact?] :or {auto-compact? true}} (:agent/program agent)
+        {max-model-steps :max-model-steps budget-dollars :dollars budget-basis :basis}
+        (candidate-budget control-room work-room rc agent limits)
         spend-wallet (resource/spend-wallet control-room run-id)
-        budget-dollars (cond-> budget-dollars
-                         spend-wallet
-                         (min (/ (double (resource/wallet-microdollars control-room run-id)) 1e6)))
+        ;; the evaluated candidate sets its attempt's allowance: it and every
+        ;; Run it delegates to draw from one budget, at its basis
+        _ (when (= run-id (get-in rc [:attempt-allowance :owner]))
+            (compare-and-set! (get-in rc [:attempt-allowance :budget]) nil
+                              {:basis budget-basis
+                               :total (long (* budget-dollars 1e6))
+                               :used 0 :by-type {}}))
+        ;; A Run under verification (deferred settlement: an evaluation), or
+        ;; one of its attempt (`shared-allowance`): no one extends its budget
+        deferred? (or (= :deferred (some-> work-room :meta deref :settlement-policy))
+                      (some? (shared-allowance rc)))
         ;; files the task is scored on: a turn that ends without them is
         ;; told once and continues
         required-outputs (seq (:required-outputs limits))
@@ -769,7 +884,8 @@
      (let [{:keys [chat-ctx tool-map tool-ctx model-spec model-inputs compaction provider-policy]}
            (try
              (host/blocking
-              (init-llm-runtime! control-room work-room run-id chat-id agent task rc limits budget-dollars))
+              (init-llm-runtime! control-room work-room run-id chat-id agent task rc limits budget-dollars
+                                 budget-basis))
              (catch Throwable t
                (rethrow-cancelled t)
                (throw (ex-info "LLM runtime initialization failed"
@@ -906,7 +1022,9 @@
                                {:type ::missing-llm-result
                                 :agent/id (:agent/id agent)})))
 
-             (not= :continue outcome)
+             ;; `:budget-exhausted`: the turn's compaction spent the budget
+             ;; before the model call (below)
+             (not (#{:continue :budget-exhausted} outcome))
              (throw (ex-info "Unknown LLM model-step outcome"
                              {:type ::unknown-model-step-outcome
                               :outcome outcome
@@ -917,8 +1035,10 @@
              ;; verification (deferred settlement: an evaluation) has no one to
              ;; extend it, and a waiting Run cannot be certified: running out of
              ;; budget is then its verdict, scored like any failure.
-             (if (= :deferred (some-> work-room :meta deref :settlement-policy))
-               (let [f {:kind :model :cause "budget exhausted" :model-step model-step}]
+             (if deferred?
+               (let [f {:kind :model :cause "budget exhausted"
+                        ;; which limit stopped it, as data (`:limit`)
+                        :limit :budget-dollars :model-step model-step}]
                  (update-llm-metrics! rc assoc :failure f)
                  (throw (ex-info "LLM program exhausted its budget"
                                  {:type ::budget-exhausted
@@ -930,7 +1050,7 @@
              (do (update-llm-metrics! rc assoc :failure
                                       {:kind :model :cause "model-step bound reached"
                                        ;; which limit stopped it, as data: an
-                                       ;; evaluator may score it (`:step-limited?`)
+                                       ;; evaluator may score it (`:stopped-by`)
                                        :limit :max-model-steps
                                        :model-step model-step})
                  (throw (ex-info "LLM program exceeded its model-step bound"
@@ -960,6 +1080,30 @@
                              "A Run checkpoint was not written; the Run goes on")))
                (recur (inc model-step))))))))))
 
+(defrecord CandidateLimit [limit value])
+
+(def ^:private limit-causes
+  ;; the failure an LLM program's loop records at each limit
+  {:budget-dollars "budget exhausted"
+   :max-model-steps "model-step bound reached"})
+
+(defn candidate-limit
+  "What an environment protocol's `:run` returns when its candidate reached
+   a limit of its `:budget` (the protocol context's: `:max-model-steps`,
+   `:dollars` and their `:basis`) and the protocol stopped it there: `limit`
+   is `:max-model-steps` or `:budget-dollars`, `value` the Run's portable
+   value so far. The Run fails as an LLM program's does at that limit (a
+   model failure naming its `:limit`), so an evaluation says which limit
+   stopped it (`:stopped-by`) and certifies it by the environment's
+   `:on-limit`; `value` stays the Run's (`:run/value`) for its evaluator to
+   observe. The protocol's own ends (a driver's step bound, say) are not
+   limits of the candidate: it returns those as its value."
+  [limit value]
+  (when-not (contains? limit-causes limit)
+    (throw (ex-info "A candidate limit is :max-model-steps or :budget-dollars"
+                    {:type ::invalid-candidate-limit :limit limit})))
+  (->CandidateLimit limit value))
+
 (defn- execute-protocol-program
   "Run an environment protocol as this Run's program: a task (a child of the
    Run's task) whose body runs the protocol's `:run` as host work (`blocking`),
@@ -981,6 +1125,11 @@
    `[:protocol run-id]`), and a protocol carries that binding to its other
    threads as `dvergr.benchmarks.live/scoped` does.
 
+   An LLM candidate's limits are resolved once (`candidate-budget`) and given
+   to the protocol as `:budget` (`{:max-model-steps :dollars :basis}`), which
+   it applies to the candidate's model calls, not to its driver's; it
+   returns `candidate-limit` when one stops the candidate.
+
    A model turn the protocol runs on its thread (`chat.agent`'s
    `run-agent-turn!`) that fails for `:infrastructure` (transport, provider
    limits; see `chat-agent/*turn-failure*`) fails the Run, whatever the
@@ -996,9 +1145,12 @@
            (host/blocking
             (let [;; the model the inputs id names, resolved once
                   pinned (pin-model (dissoc agent ::limits ::protocol))
-                  inputs (run-inputs pinned protocol rc)]
+                  inputs (run-inputs pinned protocol rc)
+                  budget (when (= :llm (get-in agent [:agent/program :kind]))
+                           (candidate-budget control-room work-room rc agent (::limits agent)))]
               ;; what the protocol presents, as `run-inputs` predicts it
-              (update-llm-metrics! rc (constantly {:inputs-id (inputs-id inputs)}))
+              (update-llm-metrics! rc (constantly (cond-> {:inputs-id (inputs-id inputs)}
+                                                    budget (assoc :budget-basis (:basis budget)))))
               (let [scope (some-> (resource/model-scope control-room run-id)
                                   (assoc :cancel? #(cancel-requested? rc)
                                          :dispatch-owner (:dispatch-owner rc)))]
@@ -1021,6 +1173,7 @@
                       :agent pinned
                       :task task
                       :limits (::limits agent)
+                      :budget budget
                       :model-scope scope
                       ;; cancelling the Run interrupts this host work; a
                       ;; protocol that polls may also ask
@@ -1038,6 +1191,17 @@
                        {:type ::protocol-failed
                         :agent/id (:agent/id agent)
                         :failure @failure}))
+
+       (instance? CandidateLimit outcome)
+       (let [{:keys [limit value]} outcome
+             cause (limit-causes limit)]
+         (when-not (roster/data-value? value)
+           (throw (ex-info "Environment protocol must return portable data"
+                           {:type ::non-portable-protocol-value
+                            :agent/id (:agent/id agent)})))
+         ;; as the LLM program's loop records it: which limit, as data
+         (update-llm-metrics! rc assoc :failure {:kind :model :cause cause :limit limit})
+         (program-result :failed value limit cause))
 
        (not (roster/data-value? outcome))
        (throw (ex-info "Environment protocol must return portable data"
@@ -1062,7 +1226,7 @@
                   ;; Keep the Run cancellation visible to later SCI checkpoints.
                   _ (host-scope/on-cancel! #(vreset! stopped? true))
                   chat-ctx
-                  (new-program-context control-room work-room run-id agent 0.0 chat-id rc)]
+                  (new-program-context control-room work-room run-id agent 0.0 :billed chat-id rc)]
               (register-cleanup!
                rc
                #(chat-context/release-sci-in! chat-ctx (:ctx work-room)))
@@ -1099,13 +1263,13 @@
   #{:task :from :parent-run :settlement :resources :limits :role})
 
 (defn- validate-program!
-  [{:keys [kind delay-ms max-model-steps budget-dollars auto-compact? compaction-model execution-mode single-use? provider-policy]
+  [{:keys [kind delay-ms max-model-steps budget-dollars budget-basis auto-compact? compaction-model execution-mode single-use? provider-policy]
     :as program} agent-ref agent]
   (let [allowed (case kind
                   :scripted #{:kind :delay-ms :reply :result}
                   :echo #{:kind :delay-ms}
                   :sci #{:kind :source :entrypoint :args :timeout-ms}
-                  :llm #{:kind :max-model-steps :budget-dollars
+                  :llm #{:kind :max-model-steps :budget-dollars :budget-basis
                          :auto-compact? :compaction-model :execution-mode :single-use? :provider-policy}
                   nil)]
     (when-not allowed
@@ -1136,6 +1300,10 @@
                          (pos? (double (or budget-dollars 1.0))))))
       (throw (ex-info "LLM program :budget-dollars must be positive"
                       {:type ::invalid-budget :budget-dollars budget-dollars})))
+    (when (and (= :llm kind) (contains? program :budget-basis)
+               (not (contains? #{:billed :notional} budget-basis)))
+      (throw (ex-info "LLM program :budget-basis must be :billed or :notional"
+                      {:type ::invalid-budget-basis :budget-basis budget-basis})))
     (when (and (= :llm kind) (some? auto-compact?) (not (boolean? auto-compact?)))
       (throw (ex-info "LLM program :auto-compact? must be boolean"
                       {:type ::invalid-auto-compact :auto-compact? auto-compact?})))
@@ -1431,8 +1599,10 @@
             :finish-opts {}})
 
          :failed
-         {:result {:run/id id :run/status :failed
-                   :run/reason reason :run/error diagnostic}
+         ;; a protocol's candidate stopped at a limit keeps the value so far
+         {:result (cond-> {:run/id id :run/status :failed
+                           :run/reason reason :run/error diagnostic}
+                    (some? value) (assoc :run/value value))
           :finish-opts {:reason reason :error diagnostic}}
 
          :waiting
@@ -1458,15 +1628,18 @@
   (max 0 (long (Math/ceil (/ (- deadline-nanos (System/nanoTime)) 1000000.0)))))
 
 (defn- run-deadline
-  "The Run's one deadline (R8): the host's absolute `:deadline-nanos`, or a
-   SCI program's own `:timeout-ms` when that is earlier."
+  "The Run's one deadline (R8), `[nanos timer]`: the host's absolute
+   `:deadline-nanos` (`{:timer :host}`), or a SCI program's own `:timeout-ms`
+   when that is earlier (`{:timer :program :timeout-ms n}`); nil without
+   either."
   [rc agent]
   (let [sci-ms (when (= :sci (get-in agent [:agent/program :kind]))
                  (get-in agent [:agent/program :timeout-ms]))
-        sci (when sci-ms (+ (System/nanoTime) (* 1000000 (long sci-ms))))]
+        sci (when sci-ms (+ (System/nanoTime) (* 1000000 (long sci-ms))))
+        host (:deadline-nanos rc)]
     (cond
-      (and sci (:deadline-nanos rc)) (min sci (:deadline-nanos rc))
-      :else (or sci (:deadline-nanos rc)))))
+      (and sci (or (nil? host) (< sci host))) [sci {:timer :program :timeout-ms (long sci-ms)}]
+      host [host {:timer :host}])))
 
 (defn- record-outcome!
   "Record `value` as the Run's outcome in `outcome` (its work's end, or
@@ -1480,10 +1653,11 @@
    task (K5): on timeout the pipeline is the loser, cancelled and joined with
    this task; a deadline already expired starts no pipeline. Records the
    outcome in `outcome`; a cancelled Run records none."
-  [{:keys [rc agent outcome phase prepare-world! deadline-at] :as ctx}]
+  [{:keys [rc agent outcome phase prepare-world! deadline-at deadline-timer] :as ctx}]
   (spindel/task
-   (let [deadline (run-deadline rc agent)
+   (let [[deadline timer] (run-deadline rc agent)
          _ (reset! deadline-at deadline)
+         _ (reset! deadline-timer timer)
          ;; a deadline that expired before the Run's task started (a late
          ;; admission: the deadline covers admission too) leaves no time for
          ;; any work; started anyway, the pipeline would race a zero-length
@@ -1519,12 +1693,14 @@
    (with its value or its own failure), by how much that return missed the
    Run's deadline (`:overdue-ms`, monotonic clock, measured when the Run's
    task had the return), whether an LLM candidate reached the transport
-   (`:provider-entered?`), and whether every registered cleanup succeeded
-   (`:cleanup` `:ok` or `:failed`)."
-  [phase returned deadline provider-entry cleanup-error]
+   (`:provider-entered?`), whether every registered cleanup succeeded
+   (`:cleanup` `:ok` or `:failed`), and which timer the Run's deadline was
+   (`:deadline-timer`, `run-deadline`: the host's or the program's own)."
+  [phase returned deadline timer provider-entry cleanup-error]
   (cond-> {:phase phase
            :candidate-returned? (some? returned)
            :cleanup (if cleanup-error :failed :ok)}
+    timer (assoc :deadline-timer timer)
     provider-entry (assoc :provider-entered? @provider-entry)
     (and returned deadline (> (- (long returned) (long deadline)) 0))
     (assoc :overdue-ms (long (Math/ceil (/ (- (long returned) (long deadline)) 1000000.0))))))
@@ -1536,7 +1712,7 @@
    owns, so their wallets close first), the wallet's seal (or its await
    deadline), then the durable end and the result."
   [{:keys [control-room run-world id rc allocation-state completion outcome
-           phase prepare-world! returned deadline-at ended execution world-finish]}]
+           phase prepare-world! returned deadline-at deadline-timer ended execution world-finish]}]
   (try
     (let [cleanup-error
           (try
@@ -1558,7 +1734,14 @@
             ;; acknowledgement before trying to acquire that same claim.
             (finally (deliver world-finish true)))]
       (let [o @outcome]
-        (let [metrics @(:metrics rc)
+        (let [metrics (cond-> @(:metrics rc)
+                        ;; what its attempt drew from its allowance, its
+                        ;; delegates' Runs included: the evaluated
+                        ;; candidate's receipt spend (`spend/of-metrics`)
+                        (and (= id (get-in rc [:attempt-allowance :owner])) (shared-allowance rc))
+                        (assoc :attempt-usage
+                               (select-keys @(shared-allowance rc)
+                                            [:basis :used :by-type :notional-used :by-model])))
               stopped-reason (cond
                                (and prepare-world! (not= :candidate @phase)) :world-setup-cancelled
                                (run/cancel-requested? id) :cancel-requested
@@ -1570,7 +1753,8 @@
                  {:reason :cleanup-error :error cleanup-error}]
                 (:result o) [(:result o) (:finish-opts o)]
                 :else [{:run/id id :run/status :cancelled} {:reason stopped-reason}])
-              _ (reset! execution (execution-acknowledgement @phase @returned @deadline-at (:provider-entered? rc) cleanup-error))
+              _ (reset! execution (execution-acknowledgement @phase @returned @deadline-at @deadline-timer
+                                                             (:provider-entered? rc) cleanup-error))
               result (cond-> result metrics (assoc :run/metrics metrics))
               {:keys [result finish-opts]} (settlement-result run-world result)
               closure (await-run-wallet! control-room id allocation-state)
@@ -1658,6 +1842,7 @@
                     {:type ::invalid-protocol})))
   (let [opts      (assoc raw-opts :from from)
         agent     (delegation/check-agent! (validate-hire! roster agent-ref opts) host-options)
+        _ (admit-budget-basis! agent protocol settlement (:attempt-allowance host-options))
         actor     (:agent/id agent)
         id        (or preset-id (random-uuid))
         chat-id   (run-chat-id id)
@@ -1683,7 +1868,14 @@
                       (deliver world-finish true)
                       (throw (failed-world-construction error @construction-cleanup))))
         work-room (:work run-world)
-        rc (run-context control-room id host-options)
+        rc (run-context control-room id
+                        (cond-> host-options
+                          ;; an evaluated candidate's attempt: the Runs it
+                          ;; delegates to draw from its allowance
+                          ;; (`shared-allowance`), set when its LLM program
+                          ;; starts. A deferred Run of an attempt has one.
+                          (and (= :deferred settlement) (not (:attempt-allowance host-options)))
+                          (assoc :attempt-allowance {:owner id :budget (atom nil)})))
         dispose-world! #((if (= :deferred settlement) d/discard-deferred d/discard) work-room)
         ;; The handle's completion lives in the hiring world and is made
         ;; before admission: once the Run is admitted, nothing but its own end
@@ -1803,7 +1995,7 @@
                :prepare-world! prepare-world! :completion completion
                :outcome outcome :phase phase :ended ended :execution execution
                :world-finish world-finish
-               :returned (atom nil) :deadline-at deadline-at}
+               :returned (atom nil) :deadline-at deadline-at :deadline-timer (atom nil)}
           started (try
                     ;; the fork room's runtime owns the Run's work (O1, F9)
                     (d/spawn-run-in! work-room #(run-task-body ctx))
@@ -1970,7 +2162,8 @@
   ([control-room world-parent roster agent-ref opts]
    (hire-in! control-room world-parent roster agent-ref opts {}))
   ([control-room world-parent roster agent-ref opts host-options]
-   (when-let [unknown (seq (remove (conj (set delegation/host-option-keys) :checkpoints) (keys host-options)))]
+   (when-let [unknown (seq (remove (conj (set delegation/host-option-keys) :checkpoints :attempt-allowance)
+                                   (keys host-options)))]
      (throw (ex-info "Unknown host hiring capabilities" {:unknown (set unknown)})))
    (hire-prepared-in! control-room world-parent roster agent-ref opts nil nil host-options)))
 

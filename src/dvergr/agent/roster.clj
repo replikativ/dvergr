@@ -209,8 +209,9 @@
      {:kind :echo :delay-ms milliseconds}
      {:kind :scripted :delay-ms milliseconds :reply value}
 
-   An LLM program uses {:kind :llm :max-model-steps n :budget-dollars n}
-   together with AgentDef :model-policy and :tools. A pinned SCI program uses
+   An LLM program uses {:kind :llm :max-model-steps n :budget-dollars n
+   :budget-basis :billed|:notional} together with AgentDef :model-policy and
+   :tools. A pinned SCI program uses
    {:kind :sci :source string :entrypoint qualified-symbol :args vector
     :timeout-ms n}, with bounded portable input/output and explicit admission.
    `:delay-ms` is optional;

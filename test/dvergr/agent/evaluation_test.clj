@@ -1198,7 +1198,7 @@
                :program {:kind :scripted :delay-ms 10000 :reply :late}})
         env (definition :test/external-cancel
               {:task :late
-               :limits {:timeout-ms 8000 :cancel-timeout-ms 15000 :on-timeout :verdict}})
+               :limits {:timeout-ms 8000 :cancel-timeout-ms 15000 :on-limit :verdict}})
         observed (atom ::unobserved)
         evaluator
         (evaluation/make-evaluator

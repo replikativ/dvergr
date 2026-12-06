@@ -24,8 +24,7 @@
    solved task compares across a subscription, a customer's own key and a
    paid run; the bill (`:microdollars`) stays what was paid."
   (:require [dvergr.agent.measurements :as measurements]
-            [dvergr.model.pricing :as pricing]
-            [dvergr.model.registry :as registry]))
+            [dvergr.model.pricing :as pricing]))
 
 (def ^:private token-keys
   ;; provider usage key -> canonical token key -> accounting resource type
@@ -64,17 +63,11 @@
   [model usage]
   (:microdollars (pricing/priced-usage model usage)))
 
-(defn- list-price-model
-  "The model whose list price `model`'s tokens are worth: its `:list-price-of`
-   (a subscription model), else itself."
-  [model]
-  (or (some-> model registry/get-model :list-price-of) model))
-
 (defn- notional
   "Microdollars `usage` would cost at list price, or nil when `model` has no
    list price model (then the notional cost is the cost)."
   [model usage]
-  (let [reference (list-price-model model)]
+  (let [reference (pricing/list-price-model model)]
     (when (not= reference model)
       (price reference usage))))
 
@@ -103,6 +96,11 @@
   [spends]
   (measurements/summarize spends))
 
+(defn total
+  "Fold spends."
+  [spends]
+  (reduce merge-spend zero (remove nil? spends)))
+
 (defn of-usage
   "The spend of one provider usage record under `model`, at its own price
    (`priced`, `pricing/priced-usage` as its answer carried it), else at the
@@ -116,10 +114,11 @@
                worth (assoc :notional-microdollars worth))]
      (assoc one :by-model (if model {model one} {})))))
 
-(defn of-budget
-  "The spend a chat budget already accounted (`:used` microdollars, `:by-type`
-   natural units), attributed to `model`."
-  [model {:keys [used by-type unreported-types unpriced?]}]
+(defn- of-budget-part
+  "The spend of the part of a chat budget one model used (`by-type` natural
+   units, `used` microdollars and, under a `:notional` basis, the
+   `notional-used` it counted)."
+  [model {:keys [used by-type notional-used] :as part} unreported-types unpriced?]
   ;; a chat budget accounts uncached input under :input-tokens and cached
   ;; input apart (`dvergr.chat.agent`); a spend's input counts both
   ;; and the writes kept an hour apart from the other writes, a usage counts
@@ -130,37 +129,62 @@
         by-type (cond-> by-type (pos? cached) (update :input-tokens (fnil + 0) cached))
         by-type (apply dissoc by-type unreported-types)
         tokens (tokens-of by-type)
-        worth (when-not (seq unreported-types) (notional model by-type))
+        ;; what the budget counted, call by call, each at its own band: the
+        ;; amount that stopped the Run is the amount on its receipt
+        worth (if (contains? part :notional-used)
+                (long notional-used)
+                (when-not (seq unreported-types) (notional model by-type)))
         one (cond-> {:microdollars (long (or used 0)) :tokens tokens
                      :priced? (and (not (seq unreported-types)) (not unpriced?))}
               worth (assoc :notional-microdollars worth))]
     (assoc one :by-model (if model {model one} {}))))
 
+(defn of-budget
+  "The spend a chat budget already accounted (`:used` microdollars, `:by-type`
+   natural units, `:notional-used` under a `:notional` basis), each model's
+   part attributed to it (`:by-model`) and the rest, usage no model made, to
+   `model`."
+  [model {:keys [used by-type notional-used by-model unreported-types unpriced?] :as budget}]
+  (if (seq by-model)
+    (let [parts (vals by-model)
+          rest-used (- (long (or used 0)) (reduce + 0 (map #(long (:used % 0)) parts)))
+          rest-by-type (into {} (remove (comp zero? val))
+                             (apply merge-with - (or by-type {}) (map :by-type parts)))
+          rest (cond-> {:used rest-used :by-type rest-by-type}
+                 (contains? budget :notional-used)
+                 (assoc :notional-used (- (long notional-used)
+                                          (reduce + 0 (map #(long (:notional-used % 0)) parts)))))]
+      (total (cons (when (or (pos? rest-used) (seq rest-by-type) (pos? (:notional-used rest 0)))
+                     (of-budget-part model rest unreported-types unpriced?))
+                   (map (fn [[m part]] (of-budget-part m part unreported-types unpriced?)) by-model))))
+    (of-budget-part model (select-keys budget [:used :by-type :notional-used]) unreported-types unpriced?)))
+
 (defn of-metrics
   "The spend of a Run's `:run/metrics`, as an LLM program leaves them:
-   `{:model m :usage {:used μ$ :by-type {...}}}`."
-  [{:keys [model usage]}]
-  (if (map? usage) (of-budget model usage) zero))
+   `{:model m :usage {:used μ$ :by-type {...}}}`, or the evaluated
+   candidate's whole attempt, its delegates' Runs included, when it drew
+   from an attempt allowance (`:attempt-usage`, the same shape)."
+  [{:keys [model usage attempt-usage]}]
+  (cond (map? attempt-usage) (of-budget model attempt-usage)
+        (map? usage) (of-budget model usage)
+        :else zero))
 
 (defn of-roles
   "The spend of per-role usage as a protocol reports it,
-   `{role usage-or-budget}` with the model per role in `models`
+   `{role usage-or-budget-or-spend}` with the model per role in `models`
    (`{role model-id}`, a role absent = unpriced)."
   [models usages]
   (reduce-kv (fn [acc role usage]
                (let [model (get models role)]
                  (merge-spend acc
                               (cond
+                                ;; already a spend: each call at its own price
+                                (and (map? usage) (contains? usage :by-model)) usage
                                 (and (map? usage) (contains? usage :used)) (of-budget model usage)
                                 (usage-map? usage) (of-usage model usage)
                                 :else zero))))
              zero
              (or usages {})))
-
-(defn total
-  "Fold spends."
-  [spends]
-  (reduce merge-spend zero (remove nil? spends)))
 
 (defn of-calls
   "The spend of the model calls a charge scope recorded

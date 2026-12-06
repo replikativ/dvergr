@@ -21,6 +21,7 @@
   (:require [clojure.string :as str]
             [dvergr.agent.environment :as environment]
             [dvergr.agent.evaluation :as evaluation]
+            [dvergr.agent.program :as program]
             [dvergr.agent.spend :as spend]
             [dvergr.benchmarks.tau2.core :as t2]
             [dvergr.benchmarks.tau2.episode :as episode]
@@ -74,7 +75,7 @@
        ;; the system prompt the candidate runs with: a resume re-runs cells
        ;; made with another
        :inputs (fn [agent] {:system-prompt (episode/agent-system-prompt domain agent)})
-       :run (fn [{:keys [room agent environment cancelled? model-scope]}]
+       :run (fn [{:keys [room agent environment cancelled? model-scope budget]}]
               (let [task (task-of domain environment)
                     limits (merge {:max-steps 200 :max-errors 10}
                                   (select-keys (:environment/limits environment)
@@ -89,6 +90,8 @@
                               :user (live/scoped (if user-generate (user-generate task) user-gen)
                                                  model-scope)
                               :limits limits :cancelled? cancelled?
+                              ;; the candidate's own limits, resolved by the Run
+                              :budget budget
                               ;; The evaluation's own timeout cancels the Run.
                               :timeout-ms nil})]
                 (when-let [failure (:failure outcome)]
@@ -96,7 +99,10 @@
                   (throw (ex-info (str "tau2 conversation failed (" (name (:source failure)) "): "
                                        (:message failure))
                                   {:type ::infrastructure-fault :failure failure})))
-                outcome))})
+                ;; the candidate stopped at its own limit, not at one of tau2's
+                (if-let [limit (episode/candidate-limits (:termination outcome))]
+                  (program/candidate-limit limit outcome)
+                  outcome)))})
 
      :evaluator
      (evaluation/make-evaluator
@@ -136,7 +142,11 @@
                                  :message (:run/error durable)})
                      :trajectory (vec log)
                      :episode (select-keys outcome [:steps :errors :usage :agent-runs])
-                     :spend (spend/of-roles role-models (:usage outcome))
+                     ;; the candidate's as its budget counted it, call by call
+                     :spend (spend/of-roles role-models
+                                            (cond-> (:usage outcome)
+                                              (:candidate-spend outcome)
+                                              (assoc :agent (:candidate-spend outcome))))
                      :transcript (:transcript outcome)
                      :world (:world snapshot)
                      :facts (when (#{:agent-stop :user-stop} termination) (:facts snapshot))

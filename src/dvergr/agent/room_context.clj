@@ -371,7 +371,7 @@
    `own-cleanup!` registers physical post-worker cleanup with that owner. The
    returned stage is usable only after `publish-staged!` accepts its exact
    captured cache entry. An unchanged sandbox reuses the existing interpreter."
-  [room agent-id {:keys [system-prompt budget-dollars limit sandbox]} lease own-cleanup!]
+  [room agent-id {:keys [system-prompt budget-dollars budget-basis limit sandbox]} lease own-cleanup!]
   (spindel/with-world (:ctx room)
     (let [k [(:id room) agent-id]
           previous (preparation/with-current! lease #(current-entry! room agent-id))
@@ -409,7 +409,7 @@
               opts {:execution-ctx (:ctx room)
                     :chat-id (stable-chat-id room-id agent-id)
                     :title (str (name agent-id) "-" (name room-id))
-                    :agent-id agent-id :budget-dollars budget-dollars
+                    :agent-id agent-id :budget-dollars budget-dollars :budget-basis budget-basis
                     :db-conn (some-> room :store :conn)
                     :kb-conn (some->> room-uuid (srooms/room-kb-conn (:ctx room)))
                     :room-id room-uuid :room-runtime-id room-id
@@ -477,7 +477,7 @@
    `:sandbox :participant` takes them from the agent's Participant in the
    room, read under the room monitor (none declared names none); for an
    agent that is not one, the context is taken as it is."
-  [room agent-id {:keys [system-prompt budget-dollars limit sandbox]} cleanups]
+  [room agent-id {:keys [system-prompt budget-dollars budget-basis limit sandbox]} cleanups]
   (let [room-id (:id room)
         k       [room-id agent-id]]
     ;; Room forking and unregister hold the same monitor. Cache reads belong
@@ -511,6 +511,7 @@
                      :title          (str (name agent-id) "-" (name room-id))
                      :agent-id       agent-id
                      :budget-dollars budget-dollars
+                     :budget-basis   budget-basis
                      ;; A storeless room owns its chat ledger. Only an actual
                      ;; room database is exposed as the agent's room capability.
                      :db-conn        (some-> room :store :conn)

@@ -63,7 +63,8 @@
           priced (or (:priced result)
                      (pricing/priced-usage model usage))]
       (chat-ctx/account-priced-usage! chat-ctx model priced
-                                      {:settled? (boolean (:usage-settled result))
+                                      {:usage usage
+                                       :settled? (boolean (:usage-settled result))
                                        :prompt-tokens (:input-tokens usage)}))))
 
 (defn account-response!

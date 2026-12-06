@@ -1,5 +1,6 @@
 (ns dvergr.benchmarks.discovery-test
-  (:require [clojure.test :refer [deftest is]]
+  (:require [dvergr.test-support :as support]
+            [clojure.test :refer [deftest is]]
             [clojure.string :as str]
             [datahike.api :as dh]
             [dvergr.agent.evaluation :as evaluation]
@@ -54,74 +55,75 @@
                   (filter #(str/includes? (:description %) "supports") hits))}))))
 
 (deftest provider-free-discovery-uses-real-tools-world-and-certification
-  (let [cfg {:store {:backend :memory :id (random-uuid)} :schema-flexibility :write}
-        _ (dh/create-database cfg)
-        conn (dh/connect cfg)
-        _ (schema/ensure-full-schema! conn)
-        room (d/make-room {:ctx (ctx/world) :id :discovery-workflow :store (store/make conn)
-                           :meta {:http-capture discovery/capture-policy}})
-        team (roster/make-agent (roster/make-roster)
-                                {:id :researcher :tools #{:clojure_eval}
-                                 :model-policy {:provider :test :model "stub"}
-                                 :program {:kind :llm :max-model-steps 2 :auto-compact? false}})
-        calls (atom 0)]
-    (try
-      (with-redefs [providers/ensure-initialized! (constantly nil)
-                    git/ensure-repo! (fn [root] (.mkdirs (java.io.File. (str root))) root)
-                    chat-agent/messages->api-format (fn [messages _ _] messages)
-                    model-chat/chat
-                    (fn [messages _]
-                      (if (= 1 (swap! calls inc))
-                        {:content "" :tool-calls [{:id "discovery" :name "clojure_eval"
-                                                   :input {:code candidate-code}}]
-                         :usage {:input-tokens 0 :output-tokens 0} :stop-reason :tool-use}
-                        (let [content (:message/content (last (filter #(= :tool-result (:message/role %)) messages)))]
-                          (when-not (and (string? content) (str/starts-with? content "=> "))
-                            (throw (ex-info "Candidate tool failed" {:content content})))
-                          {:content (str/trim (subs content 3)) :tool-calls nil
-                           :usage {:input-tokens 0 :output-tokens 0} :stop-reason :end-turn})))]
-        (spindel/with-world (:ctx room)
-          (let [computation (evaluation/evaluate room team :researcher
-                                                 (discovery/definition) (discovery/evaluator)
-                                                 {:world-setup (discovery/world-setup)})
-                result (spindel/value computation)]
-            (let [receipt (:attempt-receipt result)
-                  rows (acquisition/list-for-run conn (:id room) (:run/id result) 10)]
-              (is (= 1.0 (:attempt/reward receipt)) (pr-str (:evidence result)))
-              (is (every? true? (vals (:attempt/checks receipt))))
-              (is (= 3 (count rows)))
-              (is (every? #(= discovery/fixture-id (:acquisition/fixture-id %)) rows))
-              (is (= :discarded (get-in result [:run/result :run/settlement-status])))
-              (is (nil? (spindel/get-in-world (:ctx room) [:dvergr.sandbox.ns.io/http-fixture])))
-              (is (= 2 @calls))
-              (let [run-id (:run/id result)
-                    answer (evidence/parse-answer (get-in result [:evidence :result]))
-                    score #(discovery/score room run-id %)
-                    scope {:conn conn :room-id (:id room) :run-id run-id
-                           :artifacts (:artifacts (:store room))
-                           :capture-policy discovery/capture-policy}
-                    search (fn [query]
-                             (acquisition/record-request!
-                              {:url web/search-url :query-params {:q query}}
-                              #((web/transport discovery/pages)
-                                {:url web/search-url :query-params {:q query}})))]
-                (is (zero? (:reward (score (assoc answer :search (random-uuid))))))
-                (is (zero? (:reward (score (assoc answer :search "not-a-uuid")))))
-                (is (zero? (:reward (discovery/score room (random-uuid) answer))))
-                (is (zero? (:reward (score (assoc answer :search (:receipt (first (:alternatives answer))))))))
-                (binding [acquisition/*scope* scope]
-                  (let [narrow (search "approval")
-                        foreign (binding [acquisition/*scope* (assoc scope :run-id (random-uuid))]
-                                  (search "agent teams"))]
-                    (doseq [response [narrow foreign]]
-                      (is (zero? (:reward (score (assoc answer :search (get-in response [:dvergr/acquisition :id])))))))))
-                (doseq [status [:failed :waiting :cancelled]]
-                  (is (zero? (:reward ((:verify (discovery/evaluator)) (discovery/definition)
-                                                                       (assoc (:evidence result) :execution-status status))))))
-                (dh/transact conn [{:acquisition/id (:search answer)
-                                    :acquisition/fixture-id (random-uuid)}])
-                (is (zero? (:reward (score answer)))))))))
-      (finally
-        (d/close-room! room)
-        (dh/release conn)
-        (dh/delete-database cfg)))))
+  (support/with-free-models ["stub"]
+    (let [cfg {:store {:backend :memory :id (random-uuid)} :schema-flexibility :write}
+          _ (dh/create-database cfg)
+          conn (dh/connect cfg)
+          _ (schema/ensure-full-schema! conn)
+          room (d/make-room {:ctx (ctx/world) :id :discovery-workflow :store (store/make conn)
+                             :meta {:http-capture discovery/capture-policy}})
+          team (roster/make-agent (roster/make-roster)
+                                  {:id :researcher :tools #{:clojure_eval}
+                                   :model-policy {:provider :test :model "stub"}
+                                   :program {:kind :llm :max-model-steps 2 :auto-compact? false}})
+          calls (atom 0)]
+      (try
+        (with-redefs [providers/ensure-initialized! (constantly nil)
+                      git/ensure-repo! (fn [root] (.mkdirs (java.io.File. (str root))) root)
+                      chat-agent/messages->api-format (fn [messages _ _] messages)
+                      model-chat/chat
+                      (fn [messages _]
+                        (if (= 1 (swap! calls inc))
+                          {:content "" :tool-calls [{:id "discovery" :name "clojure_eval"
+                                                     :input {:code candidate-code}}]
+                           :usage {:input-tokens 0 :output-tokens 0} :stop-reason :tool-use}
+                          (let [content (:message/content (last (filter #(= :tool-result (:message/role %)) messages)))]
+                            (when-not (and (string? content) (str/starts-with? content "=> "))
+                              (throw (ex-info "Candidate tool failed" {:content content})))
+                            {:content (str/trim (subs content 3)) :tool-calls nil
+                             :usage {:input-tokens 0 :output-tokens 0} :stop-reason :end-turn})))]
+          (spindel/with-world (:ctx room)
+            (let [computation (evaluation/evaluate room team :researcher
+                                                   (discovery/definition) (discovery/evaluator)
+                                                   {:world-setup (discovery/world-setup)})
+                  result (spindel/value computation)]
+              (let [receipt (:attempt-receipt result)
+                    rows (acquisition/list-for-run conn (:id room) (:run/id result) 10)]
+                (is (= 1.0 (:attempt/reward receipt)) (pr-str (:evidence result)))
+                (is (every? true? (vals (:attempt/checks receipt))))
+                (is (= 3 (count rows)))
+                (is (every? #(= discovery/fixture-id (:acquisition/fixture-id %)) rows))
+                (is (= :discarded (get-in result [:run/result :run/settlement-status])))
+                (is (nil? (spindel/get-in-world (:ctx room) [:dvergr.sandbox.ns.io/http-fixture])))
+                (is (= 2 @calls))
+                (let [run-id (:run/id result)
+                      answer (evidence/parse-answer (get-in result [:evidence :result]))
+                      score #(discovery/score room run-id %)
+                      scope {:conn conn :room-id (:id room) :run-id run-id
+                             :artifacts (:artifacts (:store room))
+                             :capture-policy discovery/capture-policy}
+                      search (fn [query]
+                               (acquisition/record-request!
+                                {:url web/search-url :query-params {:q query}}
+                                #((web/transport discovery/pages)
+                                  {:url web/search-url :query-params {:q query}})))]
+                  (is (zero? (:reward (score (assoc answer :search (random-uuid))))))
+                  (is (zero? (:reward (score (assoc answer :search "not-a-uuid")))))
+                  (is (zero? (:reward (discovery/score room (random-uuid) answer))))
+                  (is (zero? (:reward (score (assoc answer :search (:receipt (first (:alternatives answer))))))))
+                  (binding [acquisition/*scope* scope]
+                    (let [narrow (search "approval")
+                          foreign (binding [acquisition/*scope* (assoc scope :run-id (random-uuid))]
+                                    (search "agent teams"))]
+                      (doseq [response [narrow foreign]]
+                        (is (zero? (:reward (score (assoc answer :search (get-in response [:dvergr/acquisition :id])))))))))
+                  (doseq [status [:failed :waiting :cancelled]]
+                    (is (zero? (:reward ((:verify (discovery/evaluator)) (discovery/definition)
+                                                                         (assoc (:evidence result) :execution-status status))))))
+                  (dh/transact conn [{:acquisition/id (:search answer)
+                                      :acquisition/fixture-id (random-uuid)}])
+                  (is (zero? (:reward (score answer)))))))))
+        (finally
+          (d/close-room! room)
+          (dh/release conn)
+          (dh/delete-database cfg))))))

@@ -35,7 +35,7 @@
 
      ;; Reactive signals: signal handles of spindel-ctx
             messages-signal   ; vector of messages
-            budget-signal     ; {:total :used :by-type}
+            budget-signal     ; {:total :used :by-type :basis :notional-used :by-model}
             status-signal     ; :active :paused :completed etc
 
      ;; Datahike
@@ -140,6 +140,14 @@
   [chat-ctx]
   @(selected chat-ctx :budget-signal))
 
+(defn charged
+  "What `budget` counts against its `:total`, in microdollars: the bill
+   (`:used`) under the `:billed` basis, the same tokens at list price
+   (`:notional-used`, `dvergr.model.pricing/notional-usage`) under
+   `:notional`. `:used` stays the bill either way."
+  [{:keys [basis used notional-used]}]
+  (if (= :notional basis) (or notional-used 0) used))
+
 (defn get-status
   "Get current status from chat context."
   [chat-ctx]
@@ -148,6 +156,30 @@
 ;; ============================================================================
 ;; Signal Mutations
 ;; ============================================================================
+
+(defn- accrue-attribution
+  "`budget` with one usage's list-price count (`:notional-used`, under a
+   `:notional` basis) and its attribution to `model` (`:by-model`: whose
+   tokens and cost they are, as a receipt attributes them)."
+  [{:keys [basis] :as budget} resource-type amount model cost notional-cost]
+  (let [notional? (= :notional basis)]
+    (cond-> budget
+      notional? (update :notional-used (fnil + 0) (or notional-cost cost))
+      model (update-in [:by-model model]
+                       (fn [m]
+                         (cond-> (-> (or m {:used 0 :by-type {}})
+                                     (update :used + cost)
+                                     (update-in [:by-type resource-type] (fnil + 0) amount))
+                           notional? (update :notional-used (fnil + 0) (or notional-cost cost))))))))
+
+(defn- accrue
+  "`budget` with one usage accounted: its bill, its natural units, its
+   list-price count and its model (`accrue-attribution`)."
+  [budget resource-type amount model cost notional-cost]
+  (-> budget
+      (accrue-attribution resource-type amount model cost notional-cost)
+      (update :used (fnil + 0) cost)
+      (update-in [:by-type resource-type] (fnil + 0) amount)))
 
 (defn account-usage!
   "Account resource usage in the chat with cost calculation.
@@ -160,11 +192,12 @@
 
    Returns:
      {:cost-microdollars N :threshold-crossed? bool :threshold-level kw}"
-  [chat-ctx resource-type amount & {:keys [model provider tool settled?] :as opts}]
+  [chat-ctx resource-type amount & {:keys [model provider tool settled? notional-cost] :as opts}]
   ;; `opts` may carry :prompt-tokens, for the pricing band (`acct/calculate-cost`);
   ;; `:cost`, the price the usage already has (`dvergr.model.pricing`, nil when
   ;; its model is unpriced: then nothing is priced or charged for it, and the
-  ;; budget says it holds unpriced usage);
+  ;; budget says it holds unpriced usage); `:notional-cost`, its price at list
+  ;; price, which a `:notional` budget counts (`charged`; nil: the cost);
   ;; `:settled?` when the answer's settlement already paid it on the ledger
   ;; (`:usage-settled`): recorded and counted, not charged again
   (let [given? (contains? opts :cost)
@@ -177,9 +210,12 @@
         ;; transient `::just-crossed` key always reflects this call (nil if none).
         new-state
         (swap! (selected chat-ctx :budget-signal)
-               (fn [{:keys [total used by-type crossed-thresholds] :as budget}]
+               (fn [{:keys [total used by-type crossed-thresholds basis] :as budget}]
                  (let [new-used (+ used cost)
-                       pct-used (if (pos? total) (/ (double new-used) total) 0.0)
+                       budget (accrue-attribution budget resource-type amount model cost notional-cost)
+                       pct-used (if (pos? total)
+                                  (/ (double (charged (assoc budget :used new-used))) total)
+                                  0.0)
                        threshold (acct/check-thresholds pct-used (or crossed-thresholds #{}))
                        new-crossed (if threshold
                                      (conj (or crossed-thresholds #{}) (:pct threshold))
@@ -191,6 +227,11 @@
                                   :crossed-thresholds new-crossed
                                   ::just-crossed threshold)
                      unpriced? (assoc :unpriced? true)))))
+        ;; an evaluated attempt's Runs (its candidate and every Run it
+        ;; delegates to) draw from one allowance (`:allowance`): this usage
+        ;; is counted there too
+        _ (when-let [allowance (:allowance chat-ctx)]
+            (swap! allowance accrue resource-type amount model cost notional-cost))
         threshold-info (::just-crossed new-state)
         ;; model spend on the one ledger: a Run with a microdollar wallet pays
         ;; from it, and has no more budget when it is empty
@@ -199,8 +240,9 @@
                      (:exhausted? (resource/charge-spend! cost)))
         _ (when exhausted?
             ;; the budget ends at what was used: `:used` stays the spend
-            ;; (receipts and reports read it), the total comes down to it
-            (swap! (selected chat-ctx :budget-signal) (fn [b] (assoc b :total (min (:total b) (:used b))))))]
+            ;; (receipts and reports read it), the total comes down to what
+            ;; the budget counts
+            (swap! (selected chat-ctx :budget-signal) (fn [b] (assoc b :total (min (:total b) (charged b))))))]
 
     ;; Persist via THE ledger writer (acct/record-usage!): the ledger row +
     ;; the :chat/budget-used rollup land in one atomic transact there. This
@@ -224,18 +266,27 @@
 (defn account-priced-usage!
   "Account one answer's usage, priced once (`dvergr.model.pricing/priced-usage`,
    carried on the response as `:priced`), part by part at the price each
-   carries: nothing is priced again here. `opts`: `:settled?` (its settlement
-   paid it), `:prompt-tokens`, `:parts` (which parts to account even at zero,
-   default those with tokens). Returns `{part result}`."
-  [chat-ctx model priced {:keys [settled? prompt-tokens parts]}]
-  (into {}
-        (for [part [:cache-read :cache-write :cache-write-1h :input :output]
-              :let [{:keys [tokens microdollars]} (get-in priced [:components part])]
-              :when (or (pos? (or tokens 0)) (contains? (set parts) part))]
-          [part (account-tokens! chat-ctx (pricing/component-resource-types part)
-                                 (or tokens 0)
-                                 {:model model :prompt-tokens prompt-tokens :settled? settled?
-                                  :cost (when (:priced? priced) microdollars)})])))
+   carries: nothing is priced again here. `opts`: `:usage` (the answer's
+   usage, which a `:notional` budget prices at list price,
+   `pricing/notional-usage`), `:settled?` (its settlement paid it),
+   `:prompt-tokens`, `:parts` (which parts to account even at zero, default
+   those with tokens). Returns `{part result}`."
+  [chat-ctx model priced {:keys [usage settled? prompt-tokens parts]}]
+  (let [notional (when (= :notional (:basis (get-budget chat-ctx)))
+                   ;; a model that is its own list price: the price it has
+                   (if (= model (pricing/list-price-model model))
+                     priced
+                     (pricing/notional-usage model usage)))]
+    (into {}
+          (for [part [:cache-read :cache-write :cache-write-1h :input :output]
+                :let [{:keys [tokens microdollars]} (get-in priced [:components part])]
+                :when (or (pos? (or tokens 0)) (contains? (set parts) part))]
+            [part (account-tokens! chat-ctx (pricing/component-resource-types part)
+                                   (or tokens 0)
+                                   (cond-> {:model model :prompt-tokens prompt-tokens :settled? settled?
+                                            :cost (when (:priced? priced) microdollars)}
+                                     (:priced? notional)
+                                     (assoc :notional-cost (get-in notional [:components part :microdollars]))))]))))
 
 (defn account-tokens!
   "Account token usage in the chat.
@@ -248,9 +299,9 @@
             answer's settlement paid it (`:usage-settled`)"
   ([chat-ctx type amount]
    (account-tokens! chat-ctx type amount {}))
-  ([chat-ctx type amount {:keys [model prompt-tokens settled?] :as opts}]
+  ([chat-ctx type amount {:keys [model prompt-tokens settled? notional-cost] :as opts}]
    (apply account-usage! chat-ctx type amount :model model :prompt-tokens prompt-tokens
-          :settled? settled?
+          :settled? settled? :notional-cost notional-cost
           (when (contains? opts :cost) [:cost (:cost opts)]))))
 
 (defn mark-usage-incomplete!
@@ -332,10 +383,15 @@
 ;; ============================================================================
 
 (defn budget-remaining
-  "Get remaining budget for chat in microdollars."
+  "Get remaining budget for chat in microdollars (`charged`: by its basis):
+   its own, or what is left of the allowance it draws from (`:allowance`,
+   shared by an evaluated attempt's Runs) when that is less."
   [chat-ctx]
-  (let [{:keys [total used]} (get-budget chat-ctx)]
-    (- total used)))
+  (let [budget (get-budget chat-ctx)
+        own (- (:total budget) (charged budget))]
+    (if-let [shared (some-> (:allowance chat-ctx) deref)]
+      (min own (- (:total shared) (charged shared)))
+      own)))
 
 (defn budget-remaining-dollars
   "Get remaining budget for chat in dollars (for display)."
@@ -350,16 +406,16 @@
 (defn budget-pct-used
   "Get percentage of budget used (0.0 to 1.0)."
   [chat-ctx]
-  (let [{:keys [total used]} (get-budget chat-ctx)]
+  (let [{:keys [total] :as budget} (get-budget chat-ctx)]
     (if (pos? total)
-      (/ (double used) total)
+      (/ (double (charged budget)) total)
       0.0)))
 
 (defn format-budget-status
   "Format budget status for display."
   [chat-ctx]
-  (let [{:keys [total used]} (get-budget chat-ctx)
-        status (acct/budget-status total used)]
+  (let [{:keys [total] :as budget} (get-budget chat-ctx)
+        status (acct/budget-status total (charged budget))]
     (acct/format-budget status)))
 
 (defn check-budget!
@@ -384,6 +440,8 @@
        :title - Chat title
        :budget-dollars - Budget in dollars (default $1.00)
        :budget - Legacy: budget in microdollars
+       :budget-basis - What the budget counts (`charged`): `:billed` (default),
+                       the bill, or `:notional`, the tokens at list price
        :db-conn - Datahike connection to use (the room path passes the room's
                   own store); without it a local DB is created
        :db-path - Path for that local DB (default in-memory)
@@ -399,9 +457,10 @@
    (Geschichte workspace, Datahike branches) live on the fork's ctx. The
    ChatContext retains its interpreter's registry key; callers resolve the
    interpreter of a world through `sci-context-in`."
-  [{:keys [chat-id title budget-dollars budget db-path with-sci?
+  [{:keys [chat-id title budget-dollars budget budget-basis db-path with-sci?
            db-conn execution-context]
     :or {budget-dollars 1.0
+         budget-basis :billed
          with-sci? true}}]
   (let [chat-id (or chat-id (random-uuid))
 
@@ -474,15 +533,18 @@
           [0 {}])
 
         initial-budget
-        (if existing-chat
-          {:total (or (:chat/budget-total existing-chat) budget-microdollars)
-           :used  restored-used
-           :by-type restored-by-type
-           :crossed-thresholds #{}}
-          {:total budget-microdollars
-           :used 0
-           :by-type {}
-           :crossed-thresholds #{}})
+        (cond-> (if existing-chat
+                  {:total (or (:chat/budget-total existing-chat) budget-microdollars)
+                   :used  restored-used
+                   :by-type restored-by-type
+                   :crossed-thresholds #{}}
+                  {:total budget-microdollars
+                   :used 0
+                   :by-type {}
+                   :crossed-thresholds #{}})
+          ;; a notional budget starts counting here: a Run's chat is new
+          ;; (a resumed Run gets a budget of its own, `program/resume!`)
+          (= :notional budget-basis) (assoc :basis :notional :notional-used 0))
 
         ;; Signals of the owning world.
         [messages-signal budget-signal status-signal]

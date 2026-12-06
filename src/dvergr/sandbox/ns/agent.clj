@@ -72,6 +72,7 @@
           [:kind [:= :llm]]
           [:max-model-steps {:optional true} [:int {:min 1 :max 256}]]
           [:budget-dollars {:optional true} [:and 'number? 'pos?]]
+          [:budget-basis {:optional true} [:enum :billed :notional]]
           [:auto-compact? {:optional true} :boolean]
           [:compaction-model {:optional true} :string]]]])
 
@@ -610,7 +611,8 @@
                                                        (not (contains? opts :parent-run)))
                                                 (assoc opts :parent-run ambient-parent)
                                                 opts)
-                                              (select-keys agent-program-ceiling [:experiment-capabilities :delegation-policy]))]
+                                              (select-keys agent-program-ceiling [:experiment-capabilities :delegation-policy
+                                                                                  :attempt-allowance]))]
                                (if-let [own-child! (:own-child! agent-program-ceiling)]
                                  (own-child! admit-child!)
                                  (admit-child!))))))
