@@ -268,8 +268,11 @@ and its partial world is retained for review. A Run under deferred settlement (a
 evaluation) has no one to raise it: it fails with `{:kind :model :cause "budget
 exhausted" :limit :budget-dollars}`, which its evaluation scores like a step-bound
 stop (`:stopped-by :budget`,
-[evaluation-model.md](evaluation-model.md#what-is-certified)). Connecting measured
-provider usage to the Run's conserved wallet is a separate next contract.
+[evaluation-model.md](evaluation-model.md#what-is-certified)). The summary an
+automatic compaction asks for is one of the Run's model calls: its bill counts
+against the budget once, and a summary that spends what was left ends the step
+before the candidate's model is called again. Connecting measured provider usage
+to the Run's conserved wallet is a separate next contract.
 
 ## Conserved resource delegation
 

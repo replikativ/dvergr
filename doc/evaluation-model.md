@@ -126,8 +126,26 @@ may score the files a stopped Attempt left (a room workflow's
 `:score-on-limit`). A deadline's receipt also says which timer it was and how
 long (`:deadline {:timer :environment|:program :timeout-ms n}`); only the
 environment's sets `:timed-out?`. `:stopped-by` is the evaluation's: a caller's
-`:metrics` cannot set it. The retired `:on-timeout` is refused, in an
-EnvironmentDef's `:limits` and in a protocol's `:limit-keys`.
+`:metrics` cannot set it, nor `:deadline`. A deadline the environment
+does not name is its default (120000 ms), and the receipt says so.
+
+The retired `:on-timeout` is refused for new work: in an EnvironmentDef
+made today, at an evaluation's admission, in a protocol's `:limit-keys`
+(with `:score-on-timeout`), and as an op's argument (an MCP or REPL call
+naming `score-on-timeout` or `on-timeout` is told where the replacement
+lives, before the op does anything; so is a `budget-dollars` that is not a
+positive, finite number). An Attempt persisted with it is read as it was
+written: its EnvironmentDef keeps its data and content ID.
+
+An environment protocol's candidate has the step bound too. The Run gives
+the protocol its LLM AgentDef's `:max-model-steps`, the environment's
+override applied; the protocol applies it to the candidate's model calls,
+never its driver's, and returns `dvergr.agent.program/candidate-limit` when
+the bound stops the candidate. The Run then fails as an LLM program does at
+that bound (`:stopped-by :model-steps`, certified by `:on-limit`; a fault's
+cell runs again on resume) and its value stays the evaluator's. A
+protocol's own ends (tau2's `:max-steps`) are not the candidate's limits:
+the Run completes with them.
 
 A fault Attempt stays certified: it records what happened for diagnosis and
 for resume (a resumed experiment re-runs its cell). It is not a verdict
