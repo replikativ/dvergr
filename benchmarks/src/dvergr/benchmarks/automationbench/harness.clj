@@ -120,7 +120,7 @@
   "Dvergr's agent loop on the task in `room`'s world. `spec` is `{:provider
    :model :action-space :budget-dollars}`. Returns what
    `episode/run-episode!` returns, `:usage` being the chat budget."
-  [{:keys [room max-turns cancelled? model-scope] :as episode}
+  [{:keys [room max-turns max-model-steps cancelled? model-scope] :as episode}
    {:keys [provider model action-space budget-dollars guidance]
     :or {action-space :tools budget-dollars 2.0 guidance :compute}}]
   (let [{:keys [system messages tools]} (ep/task-prompt room)
@@ -162,6 +162,8 @@
               (cond
                 (and cancelled? (cancelled?)) [:cancelled turn]
                 (>= turn max-turns) [:max-turns turn]
+                ;; the candidate's bound: no model step past it
+                (and max-model-steps (>= turn max-model-steps)) [:max-model-steps turn]
                 :else
                 (let [failure (volatile! nil)
                       outcome (spindel/with-world (:ctx room)

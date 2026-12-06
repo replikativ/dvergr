@@ -74,8 +74,10 @@
   options."
   [search export]
   (let [judge (some-> (:judge-model search) live/model-generate)]
-    (fn [task {:keys [generate max-turns cancelled?]}]
-      (smc/run task (cond-> (assoc search :generate generate :max-turns max-turns :cancelled? cancelled?)
+    (fn [task {:keys [generate max-turns max-model-steps cancelled?]}]
+      (smc/run task (cond-> (assoc search :generate generate :max-turns max-turns
+                                   ;; the candidate's allowance, the search's whole
+                                   :max-model-steps max-model-steps :cancelled? cancelled?)
                       judge (assoc :judge judge)
                       export (assoc :on-trajectories
                                     #(export-records! export (smc/training-records task %))))))))

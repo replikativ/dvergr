@@ -8,7 +8,8 @@
    and its substrate, not of the loop: the candidate sees the question, BIRD's
    evidence and the schema, has a `query` tool (run a query, see up to 50
    rows) and a `submit` tool (the answer), and at most `:max-turns` model
-   steps. The engine is the candidate's (`:bird/engine` in its AgentDef):
+   steps (its own model-step bound, when lower, stops the candidate
+   before: `program/candidate-limit`). The engine is the candidate's (`:bird/engine` in its AgentDef):
 
      :sqlite       SQL on SQLite, as upstream
      :pg-datahike  SQL on the same data in Datahike, through pg-datahike
@@ -26,6 +27,7 @@
             [datahike.pg.sql.classify :as pg-classify]
             [dvergr.agent.environment :as environment]
             [dvergr.agent.evaluation :as evaluation]
+            [dvergr.agent.program :as program]
             [dvergr.agent.roster :as roster]
             [dvergr.agent.spend :as spend]
             [dvergr.benchmarks.bird.compat :as compat]
@@ -505,8 +507,10 @@
 
 (defn- episode!
   "The query/submit loop. Returns `{:termination :submitted :queries :usage
-   :transcript :model-steps}`."
-  [{:keys [question engine nested? generate max-turns cancelled?]}]
+   :transcript :model-steps}`. `max-turns` is the protocol's own end
+   (`:max-turns`); `max-model-steps`, the candidate's bound, ends it before a
+   model step past it (`:max-model-steps`)."
+  [{:keys [question engine nested? generate max-turns max-model-steps cancelled?]}]
   (let [{:keys [db-id]} question
         user (str "Question: " (:question question)
                   (when-not (str/blank? (:evidence question)) (str "\nEvidence: " (:evidence question)))
@@ -519,6 +523,7 @@
         (cond
           (and cancelled? (cancelled?)) (done :cancelled nil turn history usage)
           (>= turn max-turns) (done :max-turns nil turn history usage)
+          (and max-model-steps (>= turn max-model-steps)) (done :max-model-steps nil turn history usage)
           :else
           (let [{:keys [content tool-calls] :as response}
                 (generate {:system (system-prompt engine nested?) :messages history :tools tools})
@@ -593,15 +598,20 @@
        ;; re-runs cells made with another system prompt or tool schema
        :inputs (fn [agent] {:system-prompt (system-prompt (engine-of agent) (nested-of agent))
                             :tools tools})
-       :run (fn [{:keys [agent environment cancelled? model-scope]}]
-              (let [question (question-of by-id environment)]
-                (episode! {:question question :engine (engine-of agent) :nested? (nested-of agent)
-                           :max-turns (get-in environment [:environment/limits :max-turns] 20)
-                           :cancelled? cancelled?
-                           :generate (live/scoped (if agent-generate
-                                                    (agent-generate question)
-                                                    (live/model-generate (:agent/model-policy agent)))
-                                                  model-scope)})))})
+       :run (fn [{:keys [agent environment cancelled? model-scope max-model-steps]}]
+              (let [question (question-of by-id environment)
+                    outcome (episode! {:question question :engine (engine-of agent) :nested? (nested-of agent)
+                                       :max-turns (get-in environment [:environment/limits :max-turns] 20)
+                                       :max-model-steps max-model-steps
+                                       :cancelled? cancelled?
+                                       :generate (live/scoped (if agent-generate
+                                                                (agent-generate question)
+                                                                (live/model-generate (:agent/model-policy agent)))
+                                                              model-scope)})]
+                ;; the candidate's bound stopped it, not the protocol
+                (if (= :max-model-steps (:termination outcome))
+                  (program/candidate-limit :max-model-steps outcome)
+                  outcome)))})
      :evaluator
      (evaluation/make-evaluator
       {:id :bird/execution-accuracy :version version :basis basis :tier :trusted
@@ -633,16 +643,24 @@
                              :correct correct?}}))})}))
 
 (defn environment-def
-  "EnvironmentDef of one question."
+  "EnvironmentDef of one question. `:max-turns` is the protocol's own end;
+   `:max-model-steps` (optional) lowers the candidate's model-step bound,
+   `:on-limit` (optional) says what an Attempt stopped by a limit is
+   (`evaluation/limit-disposition`)."
   [{:keys [db-id question-id difficulty]} {:keys [protocol evaluator]}
-   {:keys [max-turns timeout-ms] :or {max-turns 20 timeout-ms (* 10 60 1000)}}]
+   {:keys [max-turns timeout-ms max-model-steps on-limit] :or {max-turns 20 timeout-ms (* 10 60 1000)}
+    :as limits}]
+  ;; the limits are projected below: a key they do not name would be lost
+  (environment/refuse-retired-limits! limits)
   (let [ver (evaluation/evaluator-ref evaluator)]
     (environment/make-environment
      {:id (keyword (str "bird." db-id) (str "q-" question-id))
       :task {:db-id db-id :question-id question-id}
       :verifier (cond-> {:id (:verifier/id ver) :version (:verifier/version ver)}
                   (:verifier/basis ver) (assoc :basis (:verifier/basis ver)))
-      :limits {:max-turns max-turns :timeout-ms timeout-ms :cancel-timeout-ms 30000}
+      :limits (cond-> {:max-turns max-turns :timeout-ms timeout-ms :cancel-timeout-ms 30000}
+                max-model-steps (assoc :max-model-steps max-model-steps)
+                on-limit (assoc :on-limit on-limit))
       :world {:isolation :ctx :settlement :discard
               :protocol (evaluation/protocol-ref protocol)}
       :metadata {:benchmark :bird :difficulty difficulty}})))

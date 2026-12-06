@@ -134,6 +134,12 @@
                          equal, so :max-weight alone picks arbitrarily.
     :generate            (fn [request]) -> response, the model
     :max-turns           (default 30)
+    :max-model-steps     the candidate's model-step allowance, one for the
+                         whole search: every particle's model call takes a
+                         step of it before it is made, and a particle the
+                         allowance leaves without one ends there. A search
+                         the allowance cut short ends `:max-model-steps`,
+                         its selected episode the evidence
     :cancelled?          (fn []) -> true once the runner gives up: every
                          particle ends at its next turn
     :on-trajectories     (fn [trajectories]) receives every final particle's
@@ -143,17 +149,24 @@
   Returns the provider's outcome of the selected episode, with its usage the
   usage of every particle, and `:search` {:particles :model-steps
   :log-evidence :resamplings :weights :judge-calls :judge-usage}."
-  [task {:keys [particles twist reward resample-threshold select generate max-turns cancelled?
-                on-trajectories]
+  [task {:keys [particles twist reward resample-threshold select generate max-turns max-model-steps
+                cancelled? on-trajectories]
          :or {particles 4 twist :oracle reward :oracle resample-threshold 1.0
               select :max-reward max-turns 30}
          :as opts}]
   (let [world (ctx/world)
         usage (atom {})
+        ;; the model calls taken from the allowance, by every particle
         steps (atom 0)
+        cut-short? (atom false)
+        reserve! (fn []
+                   (let [[before after] (swap-vals! steps (fn [n]
+                                                            (if (and max-model-steps (>= n max-model-steps))
+                                                              n
+                                                              (inc n))))]
+                     (or (> after before) (do (reset! cut-short? true) false))))
         counted (fn [request]
                   (let [response (generate request)]
-                    (swap! steps inc)
                     (swap! usage #(merge-with (fn [a b] (if (and (number? a) (number? b)) (+ a b) b))
                                               % (select-keys (:usage response) [:input-tokens :output-tokens :cache-read-tokens])))
                     response))
@@ -168,8 +181,16 @@
         model (fn []
                 (steer/model (cond-> {:init (provider/initial-state task)
                                       :step (fn [state]
-                                              (if (and cancelled? (cancelled?))
+                                              (cond
+                                                (and cancelled? (cancelled?))
                                                 (assoc state :termination :cancelled)
+                                                ;; a model call is taken from the
+                                                ;; shared allowance before it is
+                                                ;; made (a step at `max-turns`
+                                                ;; makes none)
+                                                (and (< (:turn state) max-turns) (not (reserve!)))
+                                                (assoc state :termination :max-model-steps)
+                                                :else
                                                 (off-thread #(provider/step state counted max-turns))))
                                       :done? provider/done?
                                       :max-steps (inc max-turns)}
@@ -190,7 +211,10 @@
                      :max-weight (first (apply max-key second ps))
                      :sample (first (nth ps (weights/sample-categorical (weights/normalize-log-weights weights)))))
             state (m/get-value chosen)
-            state (cond-> state (not (provider/done? state)) (assoc :termination :max-turns))]
+            state (cond-> state (not (provider/done? state)) (assoc :termination :max-turns))
+            ;; the allowance stopped the search, whatever the selected
+            ;; particle's own end: it is the candidate's stop
+            state (cond-> state @cut-short? (assoc :termination :max-model-steps))]
         (assoc (provider/outcome state)
                :usage @usage
                :search {:particles particles :model-steps @steps

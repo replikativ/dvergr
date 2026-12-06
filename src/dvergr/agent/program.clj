@@ -61,9 +61,9 @@
    to a Participant is a separate, explicit speech act."
   :_runs)
 
-(def interpreter-version 12)
+(def interpreter-version 13)
 
-(def ^:private default-max-model-steps 32)
+(def ^:private default-max-model-steps 128)
 
 ;; ---------------------------------------------------------------------------
 ;; The Run's execution context (process-local, never durable or forked)
@@ -435,14 +435,17 @@
   "What the Run's model is, resolved now: the alias resolved to its registry
    id, the provider, and the registry entry that shapes every request (API
    type, quirks such as sampling defaults, output limit, context size,
-   capabilities, instruction role, reasoning efforts). Its prices and display
-   names are not in it: they change what a call costs or is called, not what
-   the model is asked. A models.dev refresh that changes a limit changes it."
+   capabilities, instruction role, reasoning efforts), and the rates it bills
+   at (`:pricing`, its `:long-context` band): a Run's budget is counted at
+   them, so a changed rate can change where a budget stops it. Its display
+   name is not in it, nor the list price a subscription model's tokens are
+   worth (`:list-price-of`, reporting only). A models.dev refresh that
+   changes a limit or a rate changes it."
   [{:keys [provider model]}]
   (registry/ensure-models-loaded!)
   (let [id (when model (registry/resolve-alias model))
         definition (when id (registry/get-model id))]
-    (merge (dissoc definition :id :name :pricing :list-price-of)
+    (merge (dissoc definition :id :name :list-price-of)
            {:provider (or provider (:provider definition))
             :model id})))
 
@@ -551,6 +554,9 @@
      protocol
      (let [agent (pin-model agent)]
        (cond-> {:inputs/kind :protocol
+                ;; the interpreter runs the protocol's candidate: its limits
+                ;; and how a stop is certified are this version's
+                :interpreter-version interpreter-version
                 :protocol (:ref protocol)
                 :model (model-inputs (:agent/model-policy agent))}
          (:inputs protocol)
@@ -645,7 +651,7 @@
 
 ;; ---------------------------------------------------------------------------
 (defn- model-step-usage [budget uncertain?]
-  (cond-> (select-keys budget [:used :by-type :unreported-types])
+  (cond-> (select-keys budget [:used :by-type :by-model :unreported-types])
     uncertain? (update :unreported-types (fnil into #{}) [:input-tokens :output-tokens])))
 
 (defn- completed-model-step-usage [budget outcome cancelled? failure]
@@ -656,7 +662,7 @@
   ;; accounting (malformed usage). Never treat that as an acknowledged step.
   (model-step-usage budget
                     (or cancelled?
-                        (not (or (contains? #{:continue :complete} outcome)
+                        (not (or (contains? #{:continue :complete :budget-exhausted} outcome)
                                  (turn-outcome/stopped? outcome)
                                  (and (= :error outcome) (= :model (:kind failure))))))))
 
@@ -906,7 +912,9 @@
                                {:type ::missing-llm-result
                                 :agent/id (:agent/id agent)})))
 
-             (not= :continue outcome)
+             ;; `:budget-exhausted`: the turn's compaction summary spent the
+             ;; budget before its model call (below)
+             (not (#{:continue :budget-exhausted} outcome))
              (throw (ex-info "Unknown LLM model-step outcome"
                              {:type ::unknown-model-step-outcome
                               :outcome outcome
@@ -918,7 +926,9 @@
              ;; extend it, and a waiting Run cannot be certified: running out of
              ;; budget is then its verdict, scored like any failure.
              (if (= :deferred (some-> work-room :meta deref :settlement-policy))
-               (let [f {:kind :model :cause "budget exhausted" :model-step model-step}]
+               (let [f {:kind :model :cause "budget exhausted"
+                        ;; which limit stopped it, as data (`:limit`)
+                        :limit :budget-dollars :model-step model-step}]
                  (update-llm-metrics! rc assoc :failure f)
                  (throw (ex-info "LLM program exhausted its budget"
                                  {:type ::budget-exhausted
@@ -930,7 +940,7 @@
              (do (update-llm-metrics! rc assoc :failure
                                       {:kind :model :cause "model-step bound reached"
                                        ;; which limit stopped it, as data: an
-                                       ;; evaluator may score it (`:step-limited?`)
+                                       ;; evaluator may score it (`:stopped-by`)
                                        :limit :max-model-steps
                                        :model-step model-step})
                  (throw (ex-info "LLM program exceeded its model-step bound"
@@ -960,6 +970,31 @@
                              "A Run checkpoint was not written; the Run goes on")))
                (recur (inc model-step))))))))))
 
+(defrecord CandidateLimit [limit value])
+
+(defn candidate-limit
+  "What an environment protocol's `:run` returns when it stopped its
+   candidate at the candidate's model-step bound (the protocol context's
+   `:max-model-steps`): `limit` is `:max-model-steps`, `value` the Run's
+   portable value so far. The Run fails as an LLM program's does at that
+   bound (a model failure naming its `:limit`), so its evaluation says the
+   bound stopped it (`:stopped-by :model-steps`) and certifies it by the
+   environment's `:on-limit`; `value` stays the Run's (`:run/value`) for its
+   evaluator. The protocol's own ends (a driver's step bound, say) are not
+   the candidate's: it returns those as its value."
+  [limit value]
+  (when-not (= :max-model-steps limit)
+    (throw (ex-info "A candidate limit is :max-model-steps"
+                    {:type ::invalid-candidate-limit :limit limit})))
+  (->CandidateLimit limit value))
+
+(defn- candidate-max-model-steps
+  "The model-step bound of an LLM AgentDef's candidate: its program's (else
+   the default), lowered by the environment's `:max-model-steps` (`limits`)."
+  [agent limits]
+  (let [own (or (get-in agent [:agent/program :max-model-steps]) default-max-model-steps)]
+    (min own (or (:max-model-steps limits) own))))
+
 (defn- execute-protocol-program
   "Run an environment protocol as this Run's program: a task (a child of the
    Run's task) whose body runs the protocol's `:run` as host work (`blocking`),
@@ -987,7 +1022,13 @@
    protocol returns: the path to the model failed, so the Attempt is a fault
    to re-run, not a verdict on the model. A protocol that binds
    `*turn-failure*` itself decides for its own turns; one whose turns run on
-   other threads must make such a failure fail its `:run`."
+   other threads must make such a failure fail its `:run`.
+
+   An LLM AgentDef's candidate gets its model-step bound as
+   `:max-model-steps` (`candidate-max-model-steps`: the environment's
+   override applied), which the protocol applies to the candidate's model
+   calls, not to its driver's; it returns `candidate-limit` when the bound
+   stops the candidate."
   [control-room work-room run-id agent task rc protocol]
   (spindel/task
    (let [failure (volatile! nil)
@@ -1021,6 +1062,8 @@
                       :agent pinned
                       :task task
                       :limits (::limits agent)
+                      :max-model-steps (when (= :llm (get-in agent [:agent/program :kind]))
+                                         (candidate-max-model-steps agent (::limits agent)))
                       :model-scope scope
                       ;; cancelling the Run interrupts this host work; a
                       ;; protocol that polls may also ask
@@ -1038,6 +1081,21 @@
                        {:type ::protocol-failed
                         :agent/id (:agent/id agent)
                         :failure @failure}))
+
+       (instance? CandidateLimit outcome)
+       ;; the one limit a protocol stops its candidate at, whatever the
+       ;; record says (`->CandidateLimit` skips `candidate-limit`'s check):
+       ;; a protocol cannot claim the budget, or any other limit, stopped it
+       (let [{:keys [value]} outcome
+             limit :max-model-steps
+             cause "model-step bound reached"]
+         (when-not (roster/data-value? value)
+           (throw (ex-info "Environment protocol must return portable data"
+                           {:type ::non-portable-protocol-value
+                            :agent/id (:agent/id agent)})))
+         ;; as the LLM program's loop records it: which limit, as data
+         (update-llm-metrics! rc assoc :failure {:kind :model :cause cause :limit limit})
+         (program-result :failed value limit cause))
 
        (not (roster/data-value? outcome))
        (throw (ex-info "Environment protocol must return portable data"
@@ -1431,8 +1489,10 @@
             :finish-opts {}})
 
          :failed
-         {:result {:run/id id :run/status :failed
-                   :run/reason reason :run/error diagnostic}
+         ;; a protocol's candidate stopped at its bound keeps the value so far
+         {:result (cond-> {:run/id id :run/status :failed
+                           :run/reason reason :run/error diagnostic}
+                    (some? value) (assoc :run/value value))
           :finish-opts {:reason reason :error diagnostic}}
 
          :waiting
@@ -1458,15 +1518,18 @@
   (max 0 (long (Math/ceil (/ (- deadline-nanos (System/nanoTime)) 1000000.0)))))
 
 (defn- run-deadline
-  "The Run's one deadline (R8): the host's absolute `:deadline-nanos`, or a
-   SCI program's own `:timeout-ms` when that is earlier."
+  "The Run's one deadline (R8), `[nanos timer]`: the host's absolute
+   `:deadline-nanos` (`{:timer :host}`), or a SCI program's own `:timeout-ms`
+   when that is earlier (`{:timer :program :timeout-ms n}`); nil without
+   either."
   [rc agent]
   (let [sci-ms (when (= :sci (get-in agent [:agent/program :kind]))
                  (get-in agent [:agent/program :timeout-ms]))
-        sci (when sci-ms (+ (System/nanoTime) (* 1000000 (long sci-ms))))]
+        sci (when sci-ms (+ (System/nanoTime) (* 1000000 (long sci-ms))))
+        host (:deadline-nanos rc)]
     (cond
-      (and sci (:deadline-nanos rc)) (min sci (:deadline-nanos rc))
-      :else (or sci (:deadline-nanos rc)))))
+      (and sci (or (nil? host) (< sci host))) [sci {:timer :program :timeout-ms (long sci-ms)}]
+      host [host {:timer :host}])))
 
 (defn- record-outcome!
   "Record `value` as the Run's outcome in `outcome` (its work's end, or
@@ -1480,10 +1543,11 @@
    task (K5): on timeout the pipeline is the loser, cancelled and joined with
    this task; a deadline already expired starts no pipeline. Records the
    outcome in `outcome`; a cancelled Run records none."
-  [{:keys [rc agent outcome phase prepare-world! deadline-at] :as ctx}]
+  [{:keys [rc agent outcome phase prepare-world! deadline-at deadline-timer] :as ctx}]
   (spindel/task
-   (let [deadline (run-deadline rc agent)
+   (let [[deadline timer] (run-deadline rc agent)
          _ (reset! deadline-at deadline)
+         _ (reset! deadline-timer timer)
          ;; a deadline that expired before the Run's task started (a late
          ;; admission: the deadline covers admission too) leaves no time for
          ;; any work; started anyway, the pipeline would race a zero-length
@@ -1519,12 +1583,14 @@
    (with its value or its own failure), by how much that return missed the
    Run's deadline (`:overdue-ms`, monotonic clock, measured when the Run's
    task had the return), whether an LLM candidate reached the transport
-   (`:provider-entered?`), and whether every registered cleanup succeeded
-   (`:cleanup` `:ok` or `:failed`)."
-  [phase returned deadline provider-entry cleanup-error]
+   (`:provider-entered?`), whether every registered cleanup succeeded
+   (`:cleanup` `:ok` or `:failed`), and which timer the Run's deadline was
+   (`:deadline-timer`, `run-deadline`: the host's or the program's own)."
+  [phase returned deadline timer provider-entry cleanup-error]
   (cond-> {:phase phase
            :candidate-returned? (some? returned)
            :cleanup (if cleanup-error :failed :ok)}
+    timer (assoc :deadline-timer timer)
     provider-entry (assoc :provider-entered? @provider-entry)
     (and returned deadline (> (- (long returned) (long deadline)) 0))
     (assoc :overdue-ms (long (Math/ceil (/ (- (long returned) (long deadline)) 1000000.0))))))
@@ -1536,7 +1602,7 @@
    owns, so their wallets close first), the wallet's seal (or its await
    deadline), then the durable end and the result."
   [{:keys [control-room run-world id rc allocation-state completion outcome
-           phase prepare-world! returned deadline-at ended execution world-finish]}]
+           phase prepare-world! returned deadline-at deadline-timer ended execution world-finish]}]
   (try
     (let [cleanup-error
           (try
@@ -1570,7 +1636,8 @@
                  {:reason :cleanup-error :error cleanup-error}]
                 (:result o) [(:result o) (:finish-opts o)]
                 :else [{:run/id id :run/status :cancelled} {:reason stopped-reason}])
-              _ (reset! execution (execution-acknowledgement @phase @returned @deadline-at (:provider-entered? rc) cleanup-error))
+              _ (reset! execution (execution-acknowledgement @phase @returned @deadline-at @deadline-timer
+                                                             (:provider-entered? rc) cleanup-error))
               result (cond-> result metrics (assoc :run/metrics metrics))
               {:keys [result finish-opts]} (settlement-result run-world result)
               closure (await-run-wallet! control-room id allocation-state)
@@ -1803,7 +1870,7 @@
                :prepare-world! prepare-world! :completion completion
                :outcome outcome :phase phase :ended ended :execution execution
                :world-finish world-finish
-               :returned (atom nil) :deadline-at deadline-at}
+               :returned (atom nil) :deadline-at deadline-at :deadline-timer (atom nil)}
           started (try
                     ;; the fork room's runtime owns the Run's work (O1, F9)
                     (d/spawn-run-in! work-room #(run-task-body ctx))

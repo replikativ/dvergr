@@ -22,8 +22,18 @@
             [org.replikativ.spindel.core :as spindel]
             [dvergr.discourse :as d]
             [dvergr.discourse.llm :as llm]
+            [dvergr.agent.process :as proc]
+            [dvergr.agent.run :as run]
+            [dvergr.agent.turn :as turn]
+            [dvergr.chat.agent :as chat-agent]
+            [dvergr.model.providers :as providers]
+            [dvergr.discourse.attention :as attention]
+            [dvergr.room.store.memory :as memory]
             [dvergr.chat.accounting :as acct]
-            [dvergr.chat.context :as cc]))
+            [dvergr.chat.compaction :as compaction]
+            [dvergr.chat.context :as cc]
+            [dvergr.model.chat :as model-chat]
+            [dvergr.model.registry :as registry]))
 
 (defn- spendthrift-turn-fn
   "A turn-fn that burns `per-turn` dollars and always wants ANOTHER turn.
@@ -110,3 +120,204 @@
       (ask-and-wait r :spender 10000)
       (is (>= @calls 2)
           "after the budget was raised, an ordinary message must resume work"))))
+
+;; ---------------------------------------------------------------------------
+;; A summary made beside the turn (`:race-with-turn`) is spent from the budget
+
+(def ^:private summarizer
+  {:id "race-test-summarizer" :name "Race test summarizer" :provider :anthropic
+   :capabilities #{:tools} :pricing {:input 1 :output 1}})
+
+(defn- racing-run
+  "Ask an agent with a $0.01 budget that compacts beside its turn
+   (`:race-with-turn`), with `summarizer` at $1/M: its one summary of 20,000
+   input tokens spends $0.02. `turn-fn` is the agent's turn (`:run-turn-fn`);
+   `before` and `after` (optional) run before the summary is made and once it
+   is accounted; `policy` is the agent's attention policy, `on-room` is given
+   the Room before the ask, `redefs` more `with-redefs-fn` bindings. Returns
+   `{:budget :exhausted :run}`: the chat's budget, the agents the turn loop
+   said were out of money and the stored Run of the ask."
+  [id turn-fn {:keys [before after policy on-room redefs]}]
+  (let [room (d/make-room {:id id :ctx (ctx/world) :store (memory/make)})
+        seen-ctx (atom nil)
+        exhausted (atom [])]
+    (try
+      (registry/ensure-models-loaded!)
+      (registry/register-model! summarizer)
+      (with-redefs-fn
+        (merge {#'compaction/should-compact? (constantly true)
+                #'compaction/maybe-compact!
+                (fn [chat-ctx & {:keys [model on-response]}]
+                  (reset! seen-ctx chat-ctx)
+                  (when before (before))
+                  (compaction/summarize-messages [] {:model model :provider :anthropic
+                                                     :on-response on-response})
+                  (when after (after)))
+                #'model-chat/chat (fn [_ _] {:content "summary" :stop-reason :end-turn
+                                             :usage {:input-tokens 20000 :output-tokens 0}})
+                #'proc/budget-exhausted! (fn [agent-id _] (swap! exhausted conj agent-id))}
+               redefs)
+        (fn []
+          (spindel/with-world (:ctx room)
+            (d/join room (llm/llm-agent
+                          (cond-> {:id :racer
+                                   :spec {:provider :mock :model "mock" :system-prompt "work"}
+                                   :budget {:dollars 0.01}
+                                   :compaction {:auto? true :strategy :race-with-turn :model (:id summarizer)}
+                                   :run-turn-fn turn-fn}
+                            policy (assoc :attention-policy policy)))))
+          (when on-room (on-room room))
+          (ask-and-wait room :racer 10000)
+          ;; the Run ends once its reply is posted
+          (let [deadline (+ (System/currentTimeMillis) 10000)]
+            (while (and (seq (run/active-runs (:id room))) (< (System/currentTimeMillis) deadline))
+              (Thread/sleep 5)))))
+      {:budget (some-> @seen-ctx cc/get-budget) :exhausted @exhausted
+       :run (first (run/runs room))}
+      (finally
+        (d/close-room! room)
+        (registry/unregister-model! (:id summarizer))))))
+
+(deftest a-summary-made-beside-the-turn-is-spent-from-its-budget
+  (testing "a summary landing while the turn runs ends the turn loop at its next check"
+    (let [calls (atom 0)
+          summarized (promise)
+          {:keys [budget exhausted]}
+          (racing-run :race-budget-1
+                      (fn [chat-ctx _]
+                        ;; the first turn wants another, once the summary is in
+                        (let [n (swap! calls inc)]
+                          (when (= 1 n) (deref summarized 5000 nil))
+                          (cc/add-message! chat-ctx {:role :assistant :content "working"})
+                          (if (= 1 n) :continue :complete)))
+                      {:after #(deliver summarized true)})]
+      (is (= 20000 (:used budget)) "the summary's spend is the chat's")
+      (is (= 20000 (get-in budget [:by-model (:id summarizer) :used])) "under its own model")
+      (is (= 1 @calls) "no further turn once the summary spent what was left")
+      (is (= [:racer] exhausted))))
+  (testing "a summary charged while the turn drains its inclusions: no further paid call"
+    ;; the turn's call is answered with money left; a message that arrived
+    ;; during it is included at that boundary, and the summary's charge lands
+    ;; while it is folded in, after the answer was checked
+    (let [calls (atom 0)
+          queued (promise)
+          go (promise)
+          charged (promise)
+          classify @#'llm/classify-attention!
+          append rc/append-inbound!
+          {:keys [exhausted run]}
+          (racing-run :race-budget-drain
+                      (fn [chat-ctx _]
+                        (let [n (swap! calls inc)]
+                          (when (= 1 n) (deref queued 5000 nil))
+                          (cc/add-message! chat-ctx {:role :assistant :content "working"})
+                          (if (= 1 n) :continue :complete)))
+                      {:before #(deref go 5000 nil)
+                       :after #(deliver charged true)
+                       :policy (fn [_] (attention/decision {:memory :include :control :continue
+                                                            :at :next-safe-boundary :reason :test/include}))
+                       :on-room (fn [room]
+                                  (future
+                                    (let [deadline (+ (System/currentTimeMillis) 5000)]
+                                      (while (and (zero? @calls) (< (System/currentTimeMillis) deadline))
+                                        (Thread/sleep 5)))
+                                    (let [trigger (some #(when (= "go" (:content %)) %) (d/log room))]
+                                      (spindel/with-world (:ctx room)
+                                        (d/post! room (d/reply :reviewer :racer "remember this" trigger))))))
+                       :redefs {#'llm/classify-attention!
+                                (fn [& args] (let [r (apply classify args)] (deliver queued true) r))
+                                #'rc/append-inbound!
+                                (fn [& args]
+                                  (when (some #{"remember this"} args)
+                                    (deliver go true)
+                                    (deref charged 5000 nil))
+                                  (apply append args))}})]
+      (is (realized? charged) "the summary was charged while the inclusion was folded in")
+      (is (= 1 @calls) "no candidate call is admitted once the budget is spent")
+      (is (= [:racer] exhausted))
+      (is (= [:waiting :budget-exhausted] [(:run/status run) (:run/reason run)]))))
+  (testing "a summary landing after the turn's last check ends it on its budget when joined"
+    (let [turned (promise)
+          {:keys [budget exhausted run]}
+          (racing-run :race-budget-2
+                      (fn [chat-ctx _]
+                        (cc/add-message! chat-ctx {:role :assistant :content "done"})
+                        (deliver turned true)
+                        :complete)
+                      ;; the summary is made once the turn has answered
+                      {:before #(deref turned 5000 nil)})]
+      (is (= 20000 (:used budget)))
+      (is (= [:racer] exhausted) "the turn ends on its budget, as the room is told")
+      (is (= [:waiting :budget-exhausted] [(:run/status run) (:run/reason run)])
+          "its reply is posted, and the Run waits on its budget (doc/runs.md)"))))
+
+(deftest a-spent-chat-launches-no-paid-call
+  ;; a new message on a chat whose budget is spent: neither its summary nor
+  ;; its candidate is called, whether it compacts beside the turn or before it
+  (doseq [strategy [:race-with-turn :sync-before-turn]]
+    (testing (name strategy)
+      (let [room (d/make-room {:id (keyword "spent" (str (name strategy) "-" (random-uuid)))
+                               :ctx (ctx/world) :store (memory/make)})
+            calls (atom {})
+            compactable? (atom false)]
+        (try
+          (registry/ensure-models-loaded!)
+          (registry/register-model! summarizer)
+          (with-redefs [providers/ensure-initialized! (constantly nil)
+                        chat-agent/messages->api-format (fn [messages _ _] messages)
+                        compaction/should-compact? (fn [& _] @compactable?)
+                        compaction/maybe-compact!
+                        (fn [_ & {:keys [model on-response]}]
+                          (when @compactable?
+                            (compaction/summarize-messages [] {:model model :provider :anthropic
+                                                               :on-response on-response})))
+                        ;; every call reports 20,000 input tokens: $0.02 at Haiku's
+                        ;; price, past the $0.01 budget
+                        model-chat/chat (fn [_ opts]
+                                          (swap! calls update (:model opts) (fnil inc 0))
+                                          {:content "an answer" :stop-reason :end-turn :tool-calls nil
+                                           :usage {:input-tokens 20000 :output-tokens 0}})]
+            (spindel/with-world (:ctx room)
+              (d/join room (llm/llm-agent
+                            {:id :spent
+                             :spec {:provider :anthropic :model "claude-haiku-4-5" :system-prompt "work"}
+                             :tools #{}
+                             :budget {:dollars 0.01}
+                             :compaction {:auto? true :strategy strategy :model (:id summarizer)}})))
+            (ask-and-wait room :spent 10000)
+            (is (= {"claude-haiku-4-5" 1} @calls) "the first message spends the budget")
+            ;; its history now needs compacting, and its budget is spent
+            (reset! compactable? true)
+            (spindel/with-world (:ctx room)
+              (d/post! room (d/message :human :spent "and now?")))
+            (let [deadline (+ (System/currentTimeMillis) 10000)]
+              (while (and (or (< (count (run/runs room)) 2) (seq (run/active-runs (:id room))))
+                          (< (System/currentTimeMillis) deadline))
+                (Thread/sleep 5)))
+            (is (= {"claude-haiku-4-5" 1} @calls) "neither the summarizer nor the candidate is called")
+            (is (some #(= [:waiting :budget-exhausted] [(:run/status %) (:run/reason %)])
+                      (run/runs room))
+                "the message's Run waits on its budget"))
+          (finally
+            (d/close-room! room)
+            (registry/unregister-model! (:id summarizer))))))))
+
+(deftest a-turn-on-a-spent-chat-launches-no-summary
+  ;; `run-agent-turn!`'s own compaction, for every caller: its summary is a
+  ;; paid call, not launched once the budget is spent
+  (let [w (ctx/world)
+        summaries (atom 0)]
+    (try
+      (spindel/with-world w
+        (let [c (turn/new-working-ctx {:execution-ctx w :title "spent" :budget-dollars 0.01})]
+          (swap! (:budget-signal c) update :used + 20000)
+          (with-redefs [providers/ensure-initialized! (constantly nil)
+                        chat-agent/messages->api-format (fn [messages _ _] messages)
+                        compaction/maybe-compact! (fn [& _] (swap! summaries inc) nil)
+                        model-chat/chat (fn [_ _] {:content "an answer" :stop-reason :end-turn :tool-calls nil
+                                                   :usage {:input-tokens 10 :output-tokens 0}})]
+            (cc/add-message! c {:role :user :content "go"})
+            (chat-agent/run-agent-turn! c {:provider :anthropic :model "claude-haiku-4-5"
+                                           :tools {} :auto-compact? true}))
+          (is (zero? @summaries))))
+      (finally (spindel/release-world! w)))))

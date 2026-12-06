@@ -81,7 +81,7 @@ failure). The reasons an `:agent-turn` Run ends with (`dvergr.discourse.llm`,
 | `:completed` | `:silent` | The reply opted for silence (`[SKIP]`, `[NO_REPLY]`, blank; `dvergr.discourse.enrichment/with-silence`). |
 | `:completed` | `:withheld` | A wrapper dropped the reply without giving a reason. |
 | `:completed` | another keyword | A wrapper dropped the reply and named its own reason (`withhold-reply!`). |
-| `:waiting` | `:budget-exhausted`, `:attention-suspended` | The turn stopped at a resumable boundary. |
+| `:waiting` | `:budget-exhausted`, `:attention-suspended` | The turn stopped at a resumable boundary, also when it posted a reply. |
 | `:failed` | `:error` | The turn or its handler threw. |
 | `:failed` | `:repeated-tool-call` | The turn repeated identical tool calls and results without progress. No placeholder is posted as an answer. |
 | `:failed` | `:reply-emission-failed` | Posting the reply failed. |
@@ -458,7 +458,7 @@ The deadline's boundary is the candidate's return: the Run records when its task
 had the candidate program's value or failure, on the monotonic clock, against
 the deadline (`program/execution`, `:overdue-ms`). A Run that completed with an
 overdue return (its timer was processed late) fails certification as a host
-fault and discards the uncertified world, even with `:on-timeout :verdict`; so
+fault and discards the uncertified world, even with `:on-limit :verdict`; so
 does a Run stopped at its deadline after its candidate had returned in time
 (its own output was late). Neither rewrites the durable Run or manufactures a
 quality verdict ([evaluation-model.md](evaluation-model.md#what-is-certified)).

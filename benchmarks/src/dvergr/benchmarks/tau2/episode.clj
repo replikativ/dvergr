@@ -377,6 +377,20 @@
 
 (defn- enqueue-policy [_] (attention/enqueue :tau2/half-duplex))
 
+(def candidate-limits
+  "The episode terminations that are a limit of the candidate's own, not one
+   of tau2's: each with the limit it is (`dvergr.agent.program/candidate-limit`)."
+  {:max-model-steps :max-model-steps})
+
+(defn- candidate-max-model-steps
+  "The candidate's model-step bound: the episode's (the protocol's, as the
+   Run resolved it), else its AgentDef's own (an episode run outside the
+   evaluation path)."
+  [episode agent]
+  (or (:max-model-steps episode)
+      (get-in agent [:agent/program :max-model-steps])
+      100))
+
 (defn- dvergr-candidate
   "Dvergr's production LLM participant with the environment's tools. Returns
    `{:participant :after-greeting (fn []) :usage (fn [])}`."
@@ -384,7 +398,8 @@
   (providers/ensure-initialized!)
   (let [{:keys [domain room]} episode
         {:keys [provider model]} (:agent/model-policy agent)
-        {:keys [max-model-steps budget-dollars]} (:agent/program agent)
+        {:keys [budget-dollars]} (:agent/program agent)
+        max-model-steps (candidate-max-model-steps episode agent)
         action-space (get-in agent [:agent/metadata :conversation/action-space] :tools)
         system-prompt (agent-system-prompt domain agent)
         budget (double (or budget-dollars 5.0))
@@ -409,7 +424,7 @@
        ;; model step that ran tools (the text reply is counted by the
        ;; customer when it arrives).
        :run-turn-fn (fn [chat-ctx opts]
-                      (if (> (swap! model-steps (fnil inc 0)) (or max-model-steps 100))
+                      (if (> (swap! model-steps (fnil inc 0)) max-model-steps)
                         (do (end! episode :max-model-steps) :error)
                         ;; The first turn installs the REPL's `tau2` namespace in
                         ;; the interpreter of the working context it runs with,
@@ -469,10 +484,11 @@
 (defn- generate-loop
   "Model steps until a text message: tool calls go through the effect
    interpreter as `requestor`. Returns the text, or nil once the episode has
-   ended. Throws on provider failure."
-  [episode role generate request-fn history requestor]
+   ended. Throws on provider failure. `bound` (optional), before each model
+   call: true when the call may not be made (it ended the episode)."
+  [episode role generate request-fn history requestor & [bound]]
   (loop []
-    (when-not (ended? episode)
+    (when-not (or (ended? episode) (and bound (bound)))
       (let [{:keys [content tool-calls usage]} (generate (request-fn @history))
             calls (not-empty (vec tool-calls))]
         (add-usage! episode role usage)
@@ -498,7 +514,15 @@
         system (t2/agent-system-prompt domain)
         tools (:tool-schemas domain)
         history (doto (ctx-atom room :agent-history)
-                  (swap! #(or % [{:role :assistant :content t2/first-agent-message}])))]
+                  (swap! #(or % [{:role :assistant :content t2/first-agent-message}])))
+        ;; its model-step bound, as the Dvergr participant's: a call past it
+        ;; is not made, the episode ends (`candidate-limits`)
+        max-model-steps (candidate-max-model-steps episode agent)
+        model-steps (ctx-atom room :model-steps)
+        bound (fn []
+                (if (> (swap! model-steps (fnil inc 0)) max-model-steps)
+                  (do (end! episode :max-model-steps) true)
+                  false))]
     {:participant
      (d/participant
       {:id :agent
@@ -526,7 +550,7 @@
                      (swap! history conj {:role :user :content (:content msg)})
                      (generate-loop episode :agent generate
                                     (fn [h] {:system system :messages h :tools tools})
-                                    history :assistant)))
+                                    history :assistant bound)))
                 _ (host/blocking (run/register-cancel-hook! run-id ::model-call (:cancel! h)))
                 reply (spindel/await (:done h))]
             (host/blocking
@@ -783,20 +807,24 @@
    prepared with `prepare-world!`: join the candidate and the simulated
    customer, deliver the greeting, wait for termination (or `cancelled?`),
    then cancel and await candidate Runs and leave the Room quiescent.
+   `max-model-steps` (the protocol's) bounds the candidate's model calls, not
+   the customer's: reaching it ends the episode (`candidate-limits`).
 
    Blocking host work. Returns portable data:
    `{:termination :steps :errors :usage :failure :agent-runs :transcript}`; the graded log
    and final world stay in the Room's context (`episode-snapshot`). An
    infrastructure fault is returned under `:failure`, never thrown, so the
    caller decides how to certify it."
-  [{:keys [room domain task agent agent-generate user limits timeout-ms cancelled? model-scope]
+  [{:keys [room domain task agent agent-generate user limits max-model-steps timeout-ms cancelled? model-scope]
     :or {limits {:max-steps 200 :max-errors 10} timeout-ms (* 30 60 1000)
          cancelled? (constantly false)}}]
   (let [room-id (:id room)
         ;; the protocol worker's spend binding, for the candidate's turns on
         ;; its participant thread
         episode (assoc (new-episode domain task limits room nil)
-                       :model-scope model-scope :spend-wallet resource/*spend-wallet*)
+                       :model-scope model-scope :spend-wallet resource/*spend-wallet*
+                       ;; the candidate's (`candidate-max-model-steps`)
+                       :max-model-steps max-model-steps)
         _ (reset! (:state episode) {:seq 0 :steps 0 :errors 0 :log [] :usage {}})
         _ (watch-candidate-runs! episode)
         candidate* (volatile! nil)]

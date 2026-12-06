@@ -445,3 +445,26 @@
   (let [preview (surface/tool-result {:type :success :content (apply str (repeat (inc surface/max-text-chars) "z"))})]
     (is (false? (:isError preview)))
     (is (clojure.string/includes? (get-in preview [:content 0 :text]) "result cut at"))))
+
+(deftest a-retired-argument-or-a-bad-budget-is-refused-at-the-call
+  ;; a raw tools/call, past the published (closed) schema: the arguments are
+  ;; refused before the op is authorized, let alone run
+  (with-redefs [server/current-daemon (fn [] {})
+                ops/authorize! (fn [& _] (throw (ex-info "the op was reached" {})))]
+    (let [s (session {:dvergr/profile "admin"})
+          call (fn [tool arguments]
+                 (:result (json-rpc/handle-message s {:jsonrpc "2.0" :id 9 :method "tools/call"
+                                                      :params {:name tool :arguments arguments}})))
+          text #(-> % :content first :text)]
+      (doseq [[tool arguments expected]
+              [["catalog_benchmark" {"workflow" "wiki/v2" "models" ["m"] "score-on-timeout" true}
+                #":score-on-timeout is retired: use a room workflow's workflow.edn :score-on-limit"]
+               ["catalog_benchmark" {"workflow" "wiki/v2" "models" ["m"] "on-timeout" "verdict"}
+                #":on-timeout is retired: use an EnvironmentDef's :limits :on-limit"]
+               ["catalog_start" {"workflow" "wiki/v2" "budget-dollars" -1}
+                #"budget-dollars must be a positive, finite number of USD, not -1"]
+               ["catalog_start" {"workflow" "wiki/v2" "budget-dollars" 0}
+                #"budget-dollars must be a positive, finite number of USD, not 0"]]]
+        (let [r (call tool arguments)]
+          (is (true? (:isError r)) (pr-str [tool arguments]))
+          (is (re-find expected (str (text r))) (text r)))))))

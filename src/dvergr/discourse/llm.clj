@@ -490,6 +490,18 @@
                @wait-reason [:waiting {:reason @wait-reason}]
                :else [:completed {}])}))
 
+(defn- end-on-budget!
+  "Host side of a turn that ends on its budget: said in the room, the process
+   marked awaiting a decision. Nothing is held: resumption is an ordinary
+   inbound message (a human raises the room budget and speaks)."
+  [room id chat-ctx run-id msg]
+  (when room
+    (let [b (cc/get-budget chat-ctx)
+          used  (/ (:used b) (double acct/MICRODOLLARS-PER-DOLLAR))
+          total (/ (:total b) (double acct/MICRODOLLARS-PER-DOLLAR))]
+      (turn/post-budget-warning! room id used total run-id msg)))
+  (proc/budget-exhausted! id chat-ctx))
+
 (defn- cancel-sampled
   "The `[status opts]` a turn settles its Run with once it has taken the
    Run's obligation back (its finalization boundary): a cancellation requested
@@ -505,8 +517,10 @@
    own (K4), and returns the reply spec (carrying the Run's obligation) or nil.
    The Run's work is this task (`run/own!`): cancelling the Run cancels it,
    and its end is written once it joined (R7, R9). Without a reply the task
-   settles its Run itself (`run/settle!`)."
-  [{:keys [p room id msg run-id obligation chat-ctx runtime turn-ctx spec-atom
+   settles its Run itself (`run/settle!`); with one, the reply's posting does
+   (`emitted-outcome`, an atom: how a posted reply settles the Run, a turn that
+   stopped at a resumable boundary `:waiting` with its reason)."
+  [{:keys [p room id msg run-id obligation emitted-outcome chat-ctx runtime turn-ctx spec-atom
            compaction-opts race-compaction? run-turn-fn tools on-reply attention-policy]}]
   (spindel/task
    (let [compaction (atom nil)]
@@ -653,124 +667,146 @@
          (loop [turn 0]
            (do
                              ;; the turn's own compaction: a child task, joined
-                             ;; with the turn
+                             ;; with the turn. Its summary is a paid call: none
+                             ;; is launched once the budget is spent (the
+                             ;; candidate's admission below ends the turn)
              (when (and race-compaction? (nil? @compaction)
+                        (not (host/blocking (cc/budget-exceeded? chat-ctx)))
                         (host/blocking (compaction/should-compact? chat-ctx)))
                (reset! compaction
                        (spindel/task
                         (host/blocking
-                         (try (compaction/maybe-compact!
-                               chat-ctx :model (:model compaction-opts))
-                              (catch Throwable _ nil))))))
-             (let [;; Admit one immutable spec snapshot for the
+                         ;; its summary is a model call of this chat: accounted
+                         ;; in its budget, under its own model, as a sync one is
+                         (let [summarizer (ca/summarizer-model (:model compaction-opts))]
+                           (try (compaction/maybe-compact!
+                                 chat-ctx :model summarizer
+                                 :on-response (ca/summary-accounting chat-ctx summarizer))
+                                (catch Throwable _ nil)))))))
+             (if (host/blocking (cc/budget-exceeded? chat-ctx))
+               ;; Admission of a candidate call (the first, after a
+               ;; `:continue`, a restart or a switch): none once the budget
+               ;; is spent, a racing summary's charge included. The turn
+               ;; ENDS here; nothing is held: we say so in the room, mark
+               ;; the process :awaiting-decision, and stop. Resumption is an
+               ;; ordinary inbound message: a human raises the room budget
+               ;; and speaks; the next turn re-enters with the chat-ctx
+               ;; seeded from the store. The durable room log IS the
+               ;; continuation. A call admitted before a charge lands may
+               ;; finish.
+               (do
+                 (host/blocking (end-on-budget! room id chat-ctx run-id msg))
+                 (reset! wait-reason :budget-exhausted)
+                 nil)
+               (let [;; Admit one immutable spec snapshot for the
                                    ;; whole provider/tool step. A switch directive
                                    ;; changes `spec-atom`, settles this call, and
                                    ;; the restart admits the new snapshot. `/model`
                                    ;; remains the room-local model override.
-                   admitted-spec
-                   (host/blocking
-                    (let [room-model-override
-                          (when room
-                            (commands/model-override (:id room) id))]
-                      (admit-model-spec
-                       (cond-> @spec-atom
-                         room-model-override
-                         (assoc :model room-model-override)))))
-                   admitted-tool-ctx
-                   (assoc tool-ctx :model-policy
-                          (select-keys admitted-spec
-                                       [:provider :model]))
+                     admitted-spec
+                     (host/blocking
+                      (let [room-model-override
+                            (when room
+                              (commands/model-override (:id room) id))]
+                        (admit-model-spec
+                         (cond-> @spec-atom
+                           room-model-override
+                           (assoc :model room-model-override)))))
+                     admitted-tool-ctx
+                     (assoc tool-ctx :model-policy
+                            (select-keys admitted-spec
+                                         [:provider :model]))
                                    ;; the provider call: host work of a child task (K4)
-                   h (gen/future-handle
-                      turn-ctx
-                      #(run-turn-fn chat-ctx
-                                    (assoc turn-opts
-                                           :provider (:provider admitted-spec)
-                                           :model (:model admitted-spec)
-                                           :tool-ctx admitted-tool-ctx
-                                           :turn-number turn
-                                           :spec admitted-spec
-                                           :tools tools
-                                           :run-id run-id)))
-                   decision
-                   (if-let [start @ahead]
+                     h (gen/future-handle
+                        turn-ctx
+                        #(run-turn-fn chat-ctx
+                                      (assoc turn-opts
+                                             :provider (:provider admitted-spec)
+                                             :model (:model admitted-spec)
+                                             :tool-ctx admitted-tool-ctx
+                                             :turn-number turn
+                                             :spec admitted-spec
+                                             :tools tools
+                                             :run-id run-id)))
+                     decision
+                     (if-let [start @ahead]
                                    ;; Arbiter: reads the inbox ahead of the
                                    ;; participant until the call settles.
-                     (let [done (spindel/spin {::llm-done (spindel/await (:done h))})]
-                       (loop [pos start]
-                         (let [r (spindel/await-any [pos done])]
-                           (cond
-                             (and (map? r) (contains? r ::llm-done))
-                             (do (reset! ahead pos)
-                                 {:tag :llm-done :result (::llm-done r)})
+                       (let [done (spindel/spin {::llm-done (spindel/await (:done h))})]
+                         (loop [pos start]
+                           (let [r (spindel/await-any [pos done])]
+                             (cond
+                               (and (map? r) (contains? r ::llm-done))
+                               (do (reset! ahead pos)
+                                   {:tag :llm-done :result (::llm-done r)})
 
                                              ;; the room's log ended: wait for the call
-                             (nil? r)
-                             (do (reset! ahead nil)
-                                 {:tag :llm-done :result (spindel/await (:done h))})
+                               (nil? r)
+                               (do (reset! ahead nil)
+                                   {:tag :llm-done :result (spindel/await (:done h))})
 
-                             :else
-                             (let [[m nx] r]
-                               (if (= ::d/consumed (d/inbox-mark p m))
-                                 (recur nx)
-                                 (case (:type m)
-                                   :directive/raise-budget
-                                   (do (d/consume! p m)
-                                       (host/blocking (apply-raise-budget! chat-ctx m))
-                                       (recur nx))
+                               :else
+                               (let [[m nx] r]
+                                 (if (= ::d/consumed (d/inbox-mark p m))
+                                   (recur nx)
+                                   (case (:type m)
+                                     :directive/raise-budget
+                                     (do (d/consume! p m)
+                                         (host/blocking (apply-raise-budget! chat-ctx m))
+                                         (recur nx))
 
-                                   :directive/system-message
-                                   (do (d/consume! p m)
-                                       (host/blocking (apply-system-message! chat-ctx m))
-                                       (recur nx))
+                                     :directive/system-message
+                                     (do (d/consume! p m)
+                                         (host/blocking (apply-system-message! chat-ctx m))
+                                         (recur nx))
 
-                                   :probe/memory
-                                   (do (d/consume! p m)
-                                       (when room
-                                         (let [probe (host/blocking (probe-memory-reply chat-ctx m))]
-                                           (d/post room (assoc probe :from id))))
-                                       (recur nx))
+                                     :probe/memory
+                                     (do (d/consume! p m)
+                                         (when room
+                                           (let [probe (host/blocking (probe-memory-reply chat-ctx m))]
+                                             (d/post room (assoc probe :from id))))
+                                         (recur nx))
 
-                                   :directive/cancel
-                                   (do (d/consume! p m)
-                                       (reset! ahead nx)
-                                       {:tag :cancel})
+                                     :directive/cancel
+                                     (do (d/consume! p m)
+                                         (reset! ahead nx)
+                                         {:tag :cancel})
 
-                                   :directive/switch-model
-                                   (do (d/consume! p m)
-                                       (swap! spec-atom merge (:payload m))
-                                       (reset! ahead nx)
-                                       {:tag :switch})
+                                     :directive/switch-model
+                                     (do (d/consume! p m)
+                                         (swap! spec-atom merge (:payload m))
+                                         (reset! ahead nx)
+                                         {:tag :switch})
 
                                                  ;; Default: classify conversational
                                                  ;; content at the thread-aware attention
                                                  ;; boundary.
-                                   (let [arbitration
-                                         (host/blocking (classify-attention!
-                                                         {:attention-policy attention-policy
-                                                          :active msg :incoming m
-                                                          :participant p :room room :agent id
-                                                          :run-id run-id
-                                                          :fold-inbound! fold-inbound!
-                                                          :pending-safe pending-safe-inclusions
-                                                          :pending-quiescent pending-quiescent-inclusions}))]
-                                     (if (= :enqueue (:disposition arbitration))
+                                     (let [arbitration
+                                           (host/blocking (classify-attention!
+                                                           {:attention-policy attention-policy
+                                                            :active msg :incoming m
+                                                            :participant p :room room :agent id
+                                                            :run-id run-id
+                                                            :fold-inbound! fold-inbound!
+                                                            :pending-safe pending-safe-inclusions
+                                                            :pending-quiescent pending-quiescent-inclusions}))]
+                                       (if (= :enqueue (:disposition arbitration))
                                                        ;; a later execution: it stays at its
                                                        ;; position, with its decision
-                                       (do (d/defer! p m {::deferred-attention (:deferred arbitration)})
-                                           (recur nx))
-                                       (do (d/consume! p m)
-                                           (if-let [preempt (:preempt arbitration)]
-                                             (do (reset! ahead nx) preempt)
-                                             (recur nx))))))))))))
+                                         (do (d/defer! p m {::deferred-attention (:deferred arbitration)})
+                                             (recur nx))
+                                         (do (d/consume! p m)
+                                             (if-let [preempt (:preempt arbitration)]
+                                               (do (reset! ahead nx) preempt)
+                                               (recur nx))))))))))))
                                    ;; No inbox (room-less participant that was
                                    ;; never joined): plain await, no steering.
-                     {:tag :llm-done :result (spindel/await (:done h))})]
+                       {:tag :llm-done :result (spindel/await (:done h))})]
                          ;; Mirror this turn's tool calls into the room as 🔧
                          ;; play-by-play rows (same as daemon agents).
-               (when room
-                 (host/blocking (turn/post-turn-activity! room id chat-ctx posted run-id msg)))
-               (if (not= :llm-done (:tag decision))
+                 (when room
+                   (host/blocking (turn/post-turn-activity! room id chat-ctx posted run-id msg)))
+                 (if (not= :llm-done (:tag decision))
                                ;; Preempted: cancel the in-flight call through
                                ;; the SAME path as Esc (status :cancelled → the
                                ;; SSE :cancel? poll → CancellationException
@@ -780,77 +816,68 @@
                                ;; result). Then AWAIT THE SETTLE — never a hard
                                ;; future-cancel — so history is coherent before
                                ;; the next step.
-                 (do
-                   (if (= :cancel (:tag decision))
+                   (do
+                     (if (= :cancel (:tag decision))
                                      ;; the turn ends: stop its call (K1); :done
                                      ;; is delivered once the call joined
-                     ((:cancel! h))
+                       ((:cancel! h))
                                      ;; a steer: the call settles softly (the
                                      ;; :cancel? poll), keeping history coherent
-                     (host/blocking (cc/set-status! chat-ctx :cancelled)))
-                   (spindel/await (:done h))
-                   (host/blocking
-                    (cc/set-status! chat-ctx :active)
+                       (host/blocking (cc/set-status! chat-ctx :cancelled)))
+                     (spindel/await (:done h))
+                     (host/blocking
+                      (cc/set-status! chat-ctx :active)
                                    ;; `:next-safe-boundary` is reached when the
                                    ;; provider call settles. Admit all earlier
                                    ;; non-preempting includes before restarting.
-                    (drain-inclusions! pending-safe-inclusions))
-                   (case (:tag decision)
-                     :cancel (do (reset! stopped? true) nil)
-                     :switch (recur turn)
-                     :attention
-                     (let [{:keys [control plan decision-id]
-                            attention-decision :decision} decision
-                           incoming (:msg decision)]
-                       (host/blocking
-                        (when (and (= :include (:memory attention-decision))
-                                   (not= :now (:at attention-decision)))
-                          (fold-inbound! incoming))
-                        (record-attention-applied!
-                         room id incoming plan run-id decision-id))
-                       (case control
-                         :restart (recur (inc turn))
-                         :suspend (do (reset! wait-reason :attention-suspended) nil)
-                         :cancel (do (reset! stopped? true) nil)))))
-                 (let [result (:result decision)]
-                   (cond
-                     (gen/error-result? result)
-                     (do (reset! errored (:dvergr.discourse.generation/error result)) nil)
+                      (drain-inclusions! pending-safe-inclusions))
+                     (case (:tag decision)
+                       :cancel (do (reset! stopped? true) nil)
+                       :switch (recur turn)
+                       :attention
+                       (let [{:keys [control plan decision-id]
+                              attention-decision :decision} decision
+                             incoming (:msg decision)]
+                         (host/blocking
+                          (when (and (= :include (:memory attention-decision))
+                                     (not= :now (:at attention-decision)))
+                            (fold-inbound! incoming))
+                          (record-attention-applied!
+                           room id incoming plan run-id decision-id))
+                         (case control
+                           :restart (recur (inc turn))
+                           :suspend (do (reset! wait-reason :attention-suspended) nil)
+                           :cancel (do (reset! stopped? true) nil)))))
+                   (let [result (:result decision)]
+                     (cond
+                       (gen/error-result? result)
+                       (do (reset! errored (:dvergr.discourse.generation/error result)) nil)
 
-                     (turn-outcome/stopped? result)
-                     (do (reset! errored (turn-outcome/as-error result)) nil)
+                       (turn-outcome/stopped? result)
+                       (do (reset! errored (turn-outcome/as-error result)) nil)
 
                                ;; LLM finished cleanly (no more tool calls).
-                     (not= result :continue) nil
+                     ;; (`:budget-exhausted`: the turn's own summary spent
+                     ;; the budget before its model call; the next
+                     ;; admission ends it)
+                       (not (#{:continue :budget-exhausted} result)) nil
 
-                               ;; Budget exhausted → the turn ENDS here. Nothing
-                               ;; is held: we say so in the room, mark the
-                               ;; process :awaiting-decision, and stop.
-                               ;; Resumption is an ordinary inbound message. A human
-                               ;; raises the room budget and speaks; the next turn
-                               ;; re-enters with the chat-ctx seeded from the store.
-                               ;; The durable room log IS the continuation.
-                     (host/blocking (cc/budget-exceeded? chat-ctx))
-                     (do
-                       (host/blocking
-                        (when room
-                          (let [b (cc/get-budget chat-ctx)
-                                used  (/ (:used b) (double acct/MICRODOLLARS-PER-DOLLAR))
-                                total (/ (:total b) (double acct/MICRODOLLARS-PER-DOLLAR))]
-                            (turn/post-budget-warning! room id used total run-id msg)))
-                        (proc/budget-exhausted! id chat-ctx))
-                       (reset! wait-reason :budget-exhausted)
-                       nil)
-
-                               ;; Normal :continue, budget OK → next turn.
-                     :else (do
+                               ;; :continue → the next call, if it is admitted
+                       :else (do
                                              ;; Provider/tool `:continue` is the
                                              ;; next safe integration boundary,
                                              ;; not the end of the whole Run.
-                             (host/blocking (drain-inclusions! pending-safe-inclusions))
-                             (recur (inc turn)))))))))
-                       ;; a compaction still in flight ends with the turn
-         (when-let [c @compaction] (spindel/await c))
+                               (host/blocking (drain-inclusions! pending-safe-inclusions))
+                               (recur (inc turn))))))))))
+                       ;; a compaction still in flight ends with the turn; a
+                       ;; summary that landed after the turn's last budget
+                       ;; check and spent what was left ends it on its budget
+         (when-let [c @compaction]
+           (spindel/await c)
+           (when (and (not= :budget-exhausted @wait-reason)
+                      (host/blocking (cc/budget-exceeded? chat-ctx)))
+             (host/blocking (end-on-budget! room id chat-ctx run-id msg))
+             (reset! wait-reason :budget-exhausted)))
 
                      ;; Resolve the final safe boundary, then quiescence. Keeping
                      ;; these queues distinct makes `:quiescent` strictly later
@@ -869,7 +896,13 @@
                          ;; Run itself; the end is written once this task joined (R9).
            (when (and outcome run-id (d/release-obligation! p obligation))
              (apply run/settle! run-id (cancel-sampled run-id outcome)))
-           (when (and reply run-id) (run/awaiting-reply! run-id))
+           (when (and reply run-id)
+             ;; a turn that ended at a resumable boundary (its budget, say)
+             ;; waits however its reply is posted: posting it does not
+             ;; complete the Run
+             (when-let [reason @wait-reason]
+               (reset! emitted-outcome [:waiting {:reason reason}]))
+             (run/awaiting-reply! run-id))
            reply)
          (catch Throwable t
                          ;; A cancellation records nothing: the Run reads as
@@ -1033,11 +1066,13 @@
                          ;; to post, dropped by a wrapper ([SKIP]), the agent left)
                          ;; or the turn's own; it is written once the turn's task
                          ;; has joined (R9).
+                         ;; how a posted reply settles the Run (`turn-task`)
+                         emitted-outcome (atom [:completed])
                          obligation
                          (when run-id
                            (d/reply-obligation!
                             p
-                            {:on-emitted (fn [_emitted] (run/settle! run-id :completed))
+                            {:on-emitted (fn [_emitted] (apply run/settle! run-id @emitted-outcome))
                              :on-failed (fn [error]
                                           (run/settle! run-id :failed
                                                        {:reason :reply-emission-failed
@@ -1060,7 +1095,8 @@
                                                :error error})
                                  (run/settle! run-id :completed {:reason reason})))}))
                          work (turn-task {:p p :room room :id id :msg msg :run-id run-id
-                                          :obligation obligation :chat-ctx chat-ctx
+                                          :obligation obligation :emitted-outcome emitted-outcome
+                                          :chat-ctx chat-ctx
                                           :runtime runtime :turn-ctx turn-ctx :spec-atom spec-atom
                                           :compaction-opts compaction :race-compaction? race-compaction?
                                           :run-turn-fn run-turn-fn :tools tools :on-reply on-reply

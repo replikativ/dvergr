@@ -116,9 +116,13 @@
                worth (assoc :notional-microdollars worth))]
      (assoc one :by-model (if model {model one} {})))))
 
-(defn of-budget
-  "The spend a chat budget already accounted (`:used` microdollars, `:by-type`
-   natural units), attributed to `model`."
+(defn total
+  "Fold spends."
+  [spends]
+  (reduce merge-spend zero (remove nil? spends)))
+
+(defn- budget-spend
+  "The spend of one model's part of a chat budget (`of-budget`)."
   [model {:keys [used by-type unreported-types unpriced?]}]
   ;; a chat budget accounts uncached input under :input-tokens and cached
   ;; input apart (`dvergr.chat.agent`); a spend's input counts both
@@ -135,6 +139,29 @@
                      :priced? (and (not (seq unreported-types)) (not unpriced?))}
               worth (assoc :notional-microdollars worth))]
     (assoc one :by-model (if model {model one} {}))))
+
+(defn of-budget
+  "The spend a chat budget already accounted (`:used` microdollars, `:by-type`
+   natural units). A budget that kept it per model (`:by-model`,
+   `chat.context/account-usage!`) is each model's; what no model accounted
+   (a tool's charge, usage restored without its model) and a budget without
+   `:by-model` are `model`'s."
+  [model {:keys [by-model] :as budget}]
+  (if (empty? by-model)
+    (budget-spend model budget)
+    (let [shared (select-keys budget [:unreported-types])
+          parts (vals by-model)
+          used (- (:used budget 0) (reduce + 0 (map #(:used % 0) parts)))
+          by-type (into {}
+                        (remove (comp zero? val))
+                        (reduce (fn [acc [k v]] (update acc k (fnil - 0) v))
+                                (or (:by-type budget) {})
+                                (mapcat :by-type parts)))]
+      (total (cond-> (mapv (fn [[m part]] (budget-spend m (merge part shared))) by-model)
+               (or (not (zero? used)) (seq by-type))
+               (conj (budget-spend model (assoc shared :used used :by-type by-type
+                                                :unpriced? (and (:unpriced? budget)
+                                                                (not-any? :unpriced? parts))))))))))
 
 (defn of-metrics
   "The spend of a Run's `:run/metrics`, as an LLM program leaves them:
@@ -156,11 +183,6 @@
                                 :else zero))))
              zero
              (or usages {})))
-
-(defn total
-  "Fold spends."
-  [spends]
-  (reduce merge-spend zero (remove nil? spends)))
 
 (defn of-calls
   "The spend of the model calls a charge scope recorded

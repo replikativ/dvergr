@@ -257,14 +257,21 @@ context assembly, compaction, tool dispatch, SCI isolation, cancellation,
 activity messages, and Run settlement; providers—including Codex and Claude
 subscription transports—only supply model responses.
 
-`:max-model-steps` bounds automatic model/effect integration (default 32,
+`:max-model-steps` bounds automatic model/effect integration (default 128,
 maximum 256). A step is one provider exchange, not a conversational turn and
 not Dvergr's scheduling clock. Reactive attention may queue, merge, observe,
 fork, or switch work around these discrete transport boundaries.
 `:budget-dollars` is still a provider-loop ceiling (default $1), not itself a
-Kontor debit. When it is exceeded after a tool-bearing model step, the Run
-settles as `:waiting` with reason `:budget-exhausted`; no process remains active,
-and its partial world is retained for review. Connecting measured provider usage
+Kontor debit. When it is exceeded after a tool-bearing model step, an interactive
+Run settles as `:waiting` with reason `:budget-exhausted`; no process remains active,
+and its partial world is retained for review. A Run under deferred settlement (an
+evaluation) has no one to raise it: it fails with `{:kind :model :cause "budget
+exhausted" :limit :budget-dollars}`, which its evaluation scores like a step-bound
+stop (`:stopped-by :budget`,
+[evaluation-model.md](evaluation-model.md#what-is-certified)). The summary an
+automatic compaction asks for is one of the Run's model calls: its bill counts
+against the budget once, and a summary that spends what was left ends the step
+before the candidate's model is called again. Connecting measured provider usage
 to the Run's conserved wallet is a separate next contract.
 
 ## Conserved resource delegation

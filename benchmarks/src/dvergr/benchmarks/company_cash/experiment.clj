@@ -56,10 +56,10 @@
      {:id :company-cash/executable-model :version 1
       :basis {:bundle (str (:id b)) :policy options :source source-id}
       :capture (:capture base)
-      :observe (fn [{:keys [environment result timed-out?] :as event}]
+      :observe (fn [{:keys [environment result stopped-by] :as event}]
                  (let [evidence ((:observe base) event)
                        runnable? (or (= :completed (:run/status result))
-                                     (and timed-out? (get-in b [:definition :score-on-timeout])))
+                                     (and stopped-by (get-in b [:definition :score-on-limit])))
                        observations (some-> (catalog/case-of b environment)
                                             (get-in [:fixtures "/inputs/observations.edn"]) edn/read-string)]
                    (assoc evidence :model-verdict

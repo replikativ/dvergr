@@ -137,7 +137,7 @@
   ;; return time at the deadline's boundary says it was overdue.
   (let [room (test-room "ack-overdue")
         observed (atom 0)
-        env (definition :test/late {:limits {:timeout-ms 500 :on-timeout :verdict}})
+        env (definition :test/late {:limits {:timeout-ms 500 :on-limit :verdict}})
         real @#'program/remaining-ms
         r (with-redefs [program/remaining-ms (fn [d] (+ 600 (real d)))]
             (evaluate! room (team {:kind :echo :delay-ms 700}) env (evaluator observed) {}))]
@@ -160,7 +160,7 @@
                    :run (fn [_] (swap! entries inc) {:claim 42})})
         env (definition :test/protocol-initialization
               {:world {:settlement :discard :protocol (evaluation/protocol-ref protocol)}
-               :limits {:timeout-ms 800 :on-timeout :verdict}})
+               :limits {:timeout-ms 800 :on-limit :verdict}})
         r (evaluate! room (team {:kind :echo}) env (evaluator observed) {:protocol protocol})]
     (is (realized? initialized))
     (is (some? (:error r)) "the timeout is not a verdict about an unentered candidate")
@@ -171,7 +171,7 @@
 (deftest a-model-failure-after-the-deadline-certifies-nothing
   (let [room (test-room "ack-overdue-model-failure")
         observed (atom 0)
-        env (definition :test/overdue-failure {:limits {:timeout-ms 20000 :on-timeout :verdict}})
+        env (definition :test/overdue-failure {:limits {:timeout-ms 20000 :on-limit :verdict}})
         team (roster/make-agent
               (roster/make-roster)
               {:id :candidate :tools #{}
@@ -200,7 +200,7 @@
         format-messages chat-agent/messages->api-format]
     (doseq [stall-at [:formatting :transport]]
       (let [room (test-room (str "ack-llm-deadline-" (name stall-at)))
-            env (definition :test/llm-timeout {:limits {:timeout-ms 20000 :on-timeout :verdict}})
+            env (definition :test/llm-timeout {:limits {:timeout-ms 20000 :on-limit :verdict}})
             observed (atom 0)
             formatting? (promise)
             dispatches (atom 0)

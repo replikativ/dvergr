@@ -52,10 +52,11 @@
 (defn run-episode!
   "Upstream's rollout in `room`'s world: model steps (`generate`, taking
    `{:system :messages :tools}`) until a reply without tool calls or
-   `max-turns` model steps. Returns `{:termination :calls :transcript
-   :usage :model-steps}`; every call's world is in the Run's world as it
-   happens."
-  [{:keys [room generate max-turns cancelled?] :as episode}]
+   `max-turns` model steps; the candidate's bound `max-model-steps` ends it
+   before a model step past it (`:max-model-steps`). Returns `{:termination
+   :calls :transcript :usage :model-steps}`; every call's world is in the
+   Run's world as it happens."
+  [{:keys [room generate max-turns max-model-steps cancelled?] :as episode}]
   (let [{:keys [system messages tools]} (task-prompt room)
         opening messages
         calls (atom [])
@@ -67,6 +68,7 @@
         (cond
           (and cancelled? (cancelled?)) (done :cancelled turn history usage)
           (>= turn max-turns) (done :max-turns turn history usage)
+          (and max-model-steps (>= turn max-model-steps)) (done :max-model-steps turn history usage)
           :else
           (let [{:keys [content tool-calls] :as response}
                 (generate {:system system :messages history :tools tools})

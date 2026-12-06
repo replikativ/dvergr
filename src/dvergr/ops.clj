@@ -617,12 +617,48 @@
 (def ^:private Room    [:string {:description "room id or slug"}])
 (def ^:private Fork    [:string {:description "fork room id/slug"}])
 
+(defn- positive-dollars?
+  "A budget in USD as an LLM program's `:budget-dollars` must be: a positive,
+   finite number."
+  [v]
+  (and (number? v) (pos? (double v)) (Double/isFinite (double v))))
+
+(defn- budget-dollars
+  "A budget in USD (`positive-dollars?`), refused here rather than when a
+   candidate is hired."
+  [description]
+  [:and {:description description
+         ;; one schema for strict clients, which refuse allOf
+         :json-schema {:type "number" :exclusiveMinimum 0 :description description}}
+   :double [:fn {:error/message "must be positive and finite"} positive-dollars?]])
+
+(def ^:private retired-arguments
+  "Arguments no op takes any longer, each with where its replacement lives:
+   a caller still sending one is told, not silently ignored."
+  {:score-on-timeout "a room workflow's workflow.edn :score-on-limit"
+   :on-timeout "an EnvironmentDef's :limits :on-limit"})
+
+(defn- refuse-invalid-arguments!
+  "Refuse `args` of op `op` that name a retired argument (in either
+   spelling, `score-on-timeout` or `score_on_timeout`) or a budget that is
+   not positive and finite, before the op is authorized or does anything."
+  [op args]
+  (doseq [k (keys args)
+          :let [k* (keyword (str/replace (name k) "_" "-"))]
+          :when (contains? retired-arguments k*)]
+    (op-error! (str "The argument " k* " is retired: use " (retired-arguments k*))
+               ::retired-argument 400 {:op op :argument k*}))
+  (when (and (contains? args :budget-dollars) (not (positive-dollars? (:budget-dollars args))))
+    (op-error! (str "budget-dollars must be a positive, finite number of USD, not "
+                    (pr-str (:budget-dollars args)))
+               ::invalid-budget 400 {:op op :budget-dollars (:budget-dollars args)})))
+
 (def ^:private WorkflowArgs
   [:map [:room Room]
    [:task [:string {:description "what the agent should do"}]]
    [:attempts {:optional true} [:int {:min 1 :max 8 :description "attempts per model (default 1)"}]]
    [:models {:optional true} [:vector {:description "model ids or aliases (default: the configured default)"} :string]]
-   [:budget-dollars {:optional true} [:double {:description "budget per attempt in USD (default 0.50)"}]]
+   [:budget-dollars {:optional true} (budget-dollars "budget per attempt in USD (default 0.50)")]
    [:profile {:optional true} [:enum {:description "developer = may edit files; worker = read-only (default)"} "developer" "worker"]]
    [:timeout-ms {:optional true} [:int {:description "per attempt (default 10 minutes)"}]]
    [:parallelism {:optional true} [:int {:min 1 :max 8 :description "attempts running at once (default 4)"}]]])
@@ -1564,7 +1600,7 @@
              [:room {:optional true} Room]
              [:attempts {:optional true} [:int {:min 1 :max 8 :description "attempts per model (default 1)"}]]
              [:models {:optional true} [:vector {:description "model ids or aliases (default: the configured default)"} :string]]
-             [:budget-dollars {:optional true} [:double {:description "budget per attempt in USD (default 0.50)"}]]
+             [:budget-dollars {:optional true} (budget-dollars "budget per attempt in USD (default a room workflow's workflow.edn :budget-dollars, else 0.50)")]
              [:timeout-ms {:optional true} [:int {:description "per attempt (default 10 minutes)"}]]
              [:parallelism {:optional true} [:int {:min 1 :max 8 :description "attempts running at once (default 4)"}]]]
     :impl (fn [daemon {:keys [workflow room] :as args}]
@@ -1624,9 +1660,9 @@
              [:parallelism {:optional true} [:int {:min 1 :max 16 :description "attempts at a time (default 1)"}]]
              [:params {:optional true} [:map-of {:description "a room workflow's task parameters, over its workflow.edn :params"} :keyword :any]]
              [:prompt {:optional true} [:string {:description "the candidates' system prompt (default the workflow's)"}]]
-             [:budget-dollars {:optional true} [:double {:description "budget per attempt in USD (default 0.50)"}]]
+             [:budget-dollars {:optional true} (budget-dollars "budget per attempt in USD (default a room workflow's workflow.edn :budget-dollars, else 0.50)")]
              [:timeout-ms {:optional true} [:int {:description "per attempt (default 10 minutes)"}]]
-             [:max-model-steps {:optional true} [:int {:min 1 :max 256 :description "model steps per attempt, the candidates' bound (default a room workflow's workflow.edn :max-model-steps, else 32)"}]]]
+             [:max-model-steps {:optional true} [:int {:min 1 :max 256 :description "model steps per attempt, the candidates' bound (default a room workflow's workflow.edn :max-model-steps, else 128)"}]]]
     :impl (fn [daemon {:keys [workflow models repetitions room] :as args}]
             (let [wf (or (get catalog/workflows (keyword workflow))
                          ;; a workflow defined in a room: "<room>/<name>"
@@ -2140,6 +2176,7 @@
                                      ::principal/denied 403 {:op op}))
                         (if-let [{:keys [impl]} (get (operations) op)]
                           (let [args (or args {})]
+                            (refuse-invalid-arguments! op args)
                             (authorize! daemon principal op args)
                             (let [result (binding [*principal* principal] (impl daemon args))
                                   filt (:filter (authz-decl op))]
