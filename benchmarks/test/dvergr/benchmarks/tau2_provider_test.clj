@@ -457,3 +457,14 @@
           (is (= :completed (:attempt/status r)))
           (is (= :max-steps (get-in a [:attempt/evidence :result :termination])))
           (is (not (contains? (:attempt/metrics r) :stopped-by))))))))
+
+(deftest the-experiment-refuses-a-retired-limit
+  ;; the environment's limits are projected from the experiment's: the retired
+  ;; :on-timeout was dropped there, and a timeout certified by the default
+  ;; (no checkout needed: the refusal comes before any task is read)
+  (let [e (try (tx/run! {:domain {:domain "retail"} :task-ids ["0"] :candidates []
+                         :user-fn (constantly {:content "hi"})
+                         :limits {:max-steps 200 :max-errors 10 :on-timeout :verdict}})
+               nil
+               (catch clojure.lang.ExceptionInfo e e))]
+    (is (= :dvergr.agent.environment/retired-limit (:type (ex-data e))) (ex-message e))))

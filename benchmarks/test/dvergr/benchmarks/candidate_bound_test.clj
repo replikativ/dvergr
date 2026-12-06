@@ -241,3 +241,13 @@
                                      (ab/environment-def ab-task caps {:timeout-ms 60000 :max-turns 1})
                                      caps))]
         (is (= 0.5 (get-in a [:attempt/receipt :attempt/reward])))))))
+
+(deftest every-environment-refuses-a-retired-limit
+  ;; each projects the limits it is given: the retired key would be lost
+  (with-fake-service
+    (doseq [[label env] [["BIRD" #(bird/environment-def question (bird/capabilities [question] {}) %)]
+                         ["SpreadsheetBench" #(sheets/environment-def {:id "t"} (sheets/capabilities [] {}) %)]
+                         ["AutomationBench" #(ab/environment-def ab-task (ab/capabilities {}) %)]]]
+      (testing label
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #":on-timeout is retired"
+                              (env {:on-timeout :verdict})))))))

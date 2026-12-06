@@ -166,7 +166,10 @@
    (`evaluation/limit-disposition`)."
   [{:strs [domain id contract]} {:keys [world-setup protocol evaluator]}
    {:keys [toolset max-turns timeout-ms cancel-timeout-ms max-model-steps on-limit]
-    :or {toolset "api" max-turns 50 timeout-ms (* 20 60 1000) cancel-timeout-ms 30000}}]
+    :or {toolset "api" max-turns 50 timeout-ms (* 20 60 1000) cancel-timeout-ms 30000}
+    :as limits}]
+  ;; the limits are projected below: a key they do not name would be lost
+  (environment/refuse-retired-limits! limits)
   (let [ver (evaluation/evaluator-ref evaluator)]
     (environment/make-environment
      {:id (keyword (str "automationbench." domain) (str "task-" id))

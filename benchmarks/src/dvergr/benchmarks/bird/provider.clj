@@ -648,7 +648,10 @@
    `:on-limit` (optional) says what an Attempt stopped by a limit is
    (`evaluation/limit-disposition`)."
   [{:keys [db-id question-id difficulty]} {:keys [protocol evaluator]}
-   {:keys [max-turns timeout-ms max-model-steps on-limit] :or {max-turns 20 timeout-ms (* 10 60 1000)}}]
+   {:keys [max-turns timeout-ms max-model-steps on-limit] :or {max-turns 20 timeout-ms (* 10 60 1000)}
+    :as limits}]
+  ;; the limits are projected below: a key they do not name would be lost
+  (environment/refuse-retired-limits! limits)
   (let [ver (evaluation/evaluator-ref evaluator)]
     (environment/make-environment
      {:id (keyword (str "bird." db-id) (str "q-" question-id))

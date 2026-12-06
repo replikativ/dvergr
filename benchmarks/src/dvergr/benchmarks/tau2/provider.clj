@@ -174,10 +174,14 @@
    `capabilities` fixes the exact world setup, protocol and verifier.
    `:max-steps` and `:max-errors` are tau2's; `:max-model-steps` (optional)
    lowers the candidate's own model-step bound, `:on-limit` (optional) says
-   what an Attempt stopped by a limit is (`evaluation/limit-disposition`)."
+   what an Attempt stopped by a limit is (`evaluation/limit-disposition`).
+   A retired limit (`:on-timeout`) is refused, not dropped."
   [domain task-id {:keys [world-setup protocol evaluator]}
    {:keys [max-steps max-errors timeout-ms cancel-timeout-ms max-model-steps on-limit]
-    :or {max-steps 200 max-errors 10 timeout-ms (* 30 60 1000) cancel-timeout-ms 60000}}]
+    :or {max-steps 200 max-errors 10 timeout-ms (* 30 60 1000) cancel-timeout-ms 60000}
+    :as limits}]
+  ;; the limits are projected below: a key they do not name would be lost
+  (environment/refuse-retired-limits! limits)
   (let [ver (evaluation/evaluator-ref evaluator)]
     (environment/make-environment
      {:id (keyword (str "tau2." (:domain domain)) (str "task-" (id-name task-id)))
