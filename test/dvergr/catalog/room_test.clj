@@ -387,32 +387,31 @@
       (is (= 1.0 (:reward ((:verify ev) (second envs) {:run-status :completed :files {"/out/a.txt" "4"}}))))
       (is (= 0.0 (:reward ((:verify ev) (first envs) {:run-status :completed :files {"/out/a.txt" "4"}})))))))
 
-(deftest a-timed-out-attempt-is-scored-only-when-the-workflow-says-so
+(deftest an-attempt-stopped-by-a-limit-is-scored-only-when-the-workflow-says-so
   (let [answer {:execution/evidence {:files {"/out/competitors.md" "Wato\nPromptQL\nDust\nBuzz"}}}
         verdict (fn [fs observed]
                   (let [ev (room-wf/evaluator (room-wf/bundle "competitors" fs) {})]
                     ((:verify ev) nil ((:observe ev) (merge {:default {}} answer observed)))))
-        timed-out {:result {:run/status :cancelled} :timed-out? true}
         scoring (assoc files "workflow.edn"
-                       (pr-str (assoc (read-string (get files "workflow.edn")) :score-on-timeout true)))]
-    (testing "by default a timed-out attempt scores 0, whatever it wrote"
-      (is (= 0.0 (:reward (verdict files timed-out))))
-      (is (true? (get-in (verdict files timed-out) [:checks :found-all?]))))
-    (testing ":score-on-timeout scores the files it left, and it did not complete"
-      (is (= 1.0 (:reward (verdict scoring timed-out))))
-      (is (false? (get-in (verdict scoring timed-out) [:checks :completed?]))))
-    (testing "only a timeout: a Run cancelled for another reason still scores 0"
-      (is (= 0.0 (:reward (verdict scoring {:result {:run/status :cancelled}})))))
+                       (pr-str (assoc (read-string (get files "workflow.edn")) :score-on-limit true)))]
+    (doseq [[limit status] [[:timeout :cancelled] [:model-steps :failed] [:budget :failed]]
+            :let [stopped {:result {:run/status status} :stopped-by limit}]]
+      (testing (str "stopped by " limit ": by default it scores 0, whatever it wrote")
+        (is (= 0.0 (:reward (verdict files stopped))))
+        (is (true? (get-in (verdict files stopped) [:checks :found-all?]))))
+      (testing (str "stopped by " limit ": :score-on-limit scores the files it left, and it did not complete")
+        (is (= 1.0 (:reward (verdict scoring stopped))))
+        (is (false? (get-in (verdict scoring stopped) [:checks :completed?])))))
+    (testing "only a limit: a Run cancelled or failed for another reason still scores 0"
+      (is (= 0.0 (:reward (verdict scoring {:result {:run/status :cancelled}}))))
+      (is (= 0.0 (:reward (verdict scoring {:result {:run/status :failed}})))))
     (testing "a completed attempt scores as before"
       (is (= 1.0 (:reward (verdict scoring {:result {:run/status :completed}})))))
-    (let [step-limited {:result {:run/status :failed} :step-limited? true}]
-      (testing "a step-limited attempt is a timed-out one: 0 by default"
-        (is (= 0.0 (:reward (verdict files step-limited)))))
-      (testing "and with :score-on-timeout scored on the files it left, not completed"
-        (is (= 1.0 (:reward (verdict scoring step-limited))))
-        (is (false? (get-in (verdict scoring step-limited) [:checks :completed?]))))
-      (testing "another failure still scores 0"
-        (is (= 0.0 (:reward (verdict scoring {:result {:run/status :failed}}))))))))
+    (testing "the old key is refused, not ignored"
+      (is (some #(str/includes? % ":score-on-timeout")
+                (room-wf/check-files (assoc files "workflow.edn"
+                                            (pr-str (assoc (read-string (get files "workflow.edn"))
+                                                           :score-on-timeout true)))))))))
 
 (deftest ordinary-program-validation-keeps-benchmark-validation-strict
   (let [program {"workflow.edn" "{:title \"Task\" :task \"Write /out/result.md\" :capture [\"/out\"]}"}
@@ -482,52 +481,3 @@
       (is (= (:experiment/content-id e200) (:experiment/content-id (experiment 200)))))
     (testing "an explicit limit is not the default one: the AgentDef says which it ran with"
       (is (not= (:experiment/content-id default) (:experiment/content-id e32))))))
-
-(defn- busy-model
-  "Writes `answer` on an attempt's first call, then reads it back on every
-   later one, never ending its turn: it stops at its model-step bound."
-  [answer]
-  (fn [messages _opts]
-    {:content ""
-     :tool-calls [(if (not-any? #(= :tool-result (or (:role %) (:message/role %))) messages)
-                    {:id (str "w" (random-uuid)) :name "write_file"
-                     :input {:path "/out/competitors.md" :content answer}}
-                    {:id (str "r" (random-uuid)) :name "read_file"
-                     :input {:path "/out/competitors.md"}})]
-     :usage {:input-tokens 800 :output-tokens 50}
-     :stop-reason :tool-use}))
-
-(defn- step-limited-receipts
-  "The receipts of a run of `fs` whose candidate writes the answer and then
-   stops at a bound of 3 model steps."
-  [fs]
-  (let [prev (paths/home)
-        dir (str (System/getProperty "java.io.tmpdir") "/dvergr-room-step-limit-" (random-uuid))]
-    (try
-      (with-redefs [providers/ensure-initialized! (constantly nil)
-                    chat-agent/messages->api-format (fn [messages _ _] messages)
-                    model-chat/chat (busy-model "Wato\nPromptQL\nDust\nBuzz\n")]
-        (:receipts (dvergr.agent.experiment.runner/run!
-                    (assoc (room-wf/experiment-plan (room-wf/bundle "competitors" fs)
-                                                    {:models ["claude-haiku-4-5"] :timeout-ms 60000
-                                                     :max-model-steps 3})
-                           :dir dir :repetitions 1 :parallelism 1 :experiment-id :step-limit))))
-      (finally
-        (paths/set-home! prev)
-        (sdb/reset-conn!)))))
-
-(deftest a-step-limited-attempt-is-scored-only-when-the-workflow-says-so
-  (let [scoring (with-definition files assoc :score-on-timeout true)]
-    (doseq [[label fs reward] [["by default it fails with 0" files 0.0]
-                               ["with :score-on-timeout the checker scores what it wrote" scoring 1.0]]]
-      (testing label
-        (let [[r :as rs] (step-limited-receipts fs)]
-          (is (= 1 (count rs)))
-          (is (= :failed (:attempt/status r)))
-          (is (= {:kind :model :cause "model-step bound reached" :limit :max-model-steps}
-                 (select-keys (get-in r [:attempt/metrics :failure]) [:kind :cause :limit]))
-              "the receipt says which limit stopped it")
-          (is (not (get-in r [:attempt/metrics :timed-out?])) "not a wall-clock timeout")
-          (is (= reward (:attempt/reward r)))
-          (is (false? (get-in r [:attempt/checks :completed?])))
-          (is (true? (get-in r [:attempt/checks :found-all?]))))))))

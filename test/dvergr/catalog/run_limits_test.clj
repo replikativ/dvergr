@@ -37,6 +37,9 @@
    "gold.edn" (pr-str {:competitors ["Wato" "PromptQL" "Dust" "Buzz"]})
    "fixtures/docs/market.md" "Simmis competes with Wato, PromptQL, Dust and Buzz."})
 
+(defn- with-definition [fs f & args]
+  (assoc fs "workflow.edn" (pr-str (apply f (read-string (get fs "workflow.edn")) args))))
+
 (defn- tool-results [messages]
   (count (filter #(= :tool-result (or (:role %) (:message/role %))) messages)))
 
@@ -125,3 +128,29 @@
       (is (not= (:attempt/id r12) (:attempt/id r13))))
     (testing "and the Scorecard holds the version 13 Attempt only"
       (is (= [(:attempt/id r13)] (mapv :attempt/id (get-in new [:scorecard :scorecard/entries])))))))
+
+;; ---------------------------------------------------------------------------
+;; One rule for an Attempt stopped by a limit
+
+(def ^:private limits
+  "Three candidates that write the answer and then run until a limit stops
+   them: `[stopped-by status plan-opts model]`."
+  [[:timeout :cancelled {:timeout-ms 4000} (writer-model {:delay-ms 300})]
+   [:model-steps :failed {:max-model-steps 3} (writer-model {})]
+   [:budget :failed {:budget-dollars 0.01} (writer-model {:usage heavy})]])
+
+(deftest an-attempt-stopped-by-any-limit-is-scored-on-its-files-only-under-score-on-limit
+  (doseq [[stopped-by status plan-opts model] limits
+          [label fs reward] [["without :score-on-limit it scores 0" files 0.0]
+                             ["with :score-on-limit the checker scores what it wrote"
+                              (with-definition files assoc :score-on-limit true) 1.0]]]
+    (testing (str (name stopped-by) ": " label)
+      (let [r (only-receipt (run-experiment! fs model plan-opts (home-dir)))
+            m (:attempt/metrics r)]
+        (is (= status (:attempt/status r)))
+        (is (= stopped-by (:stopped-by m)) "the receipt says which limit stopped it")
+        (is (= (= :timeout stopped-by) (boolean (:timed-out? m))))
+        (is (= :model (get-in m [:failure :kind])) "a room workflow counts it against the candidate")
+        (is (= reward (:attempt/reward r)))
+        (is (false? (get-in r [:attempt/checks :completed?])))
+        (is (true? (get-in r [:attempt/checks :found-all?])) "it had written the answer")))))
