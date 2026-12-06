@@ -140,7 +140,7 @@ forks). Docs: `../spindel/docs/` (`concepts.md`, `engine.md`, `forking.md`, `eff
 (require '[org.replikativ.spindel.core :as spindel])
 
 (def w (spindel/world))                       ; a room's world: dvergr.runtime.ctx/world
-(binding [spindel/*world* w]
+(spindel/with-world w
   (def a (spindel/signal 1))
   (def total (spindel/spin (* 2 (spindel/await (spindel/task (+ 1 2))))))  ; reactive computation
   (spindel/value total))                      ; host read, ONLY at the REPL/test/host boundary
@@ -158,7 +158,7 @@ Rules:
    workers of `dvergr.agent.program` (`start-worker!`, private to that namespace). Engine
    threads are never interrupt targets; cancel through the engine (`spindel/cancel-task!`,
    `comb/race`, `comb/timeout`).
-3. **Bind `spindel/*world*`** where host code creates tasks, computations or sources; evaluate a
+3. **Select the world with `spindel/with-world`** where host code creates tasks, computations or sources; evaluate a
    room's work in the room's world (`dvergr.discourse/with-room`).
 4. **Signals for the external world** (UI input, clocks, config); **sync primitives for internal
    coordination**: `spindel/deferred`/`deliver!`, `spindel/mailbox`/`post!`,

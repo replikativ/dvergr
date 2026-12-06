@@ -37,7 +37,7 @@
 
 (resource-world/install!
  {;; the running body's world, else the host's bound one
-  :charging-world (fn [] (or (spindel/current-world) (spindel/current-world)))
+  :charging-world spindel/current-world
   :wallet-state wallet-state
   :world-id spindel/world-id
   :next-debit! next-debit!})

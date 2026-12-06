@@ -27,7 +27,7 @@ AgentDef; an already initialized Dvergr room is the intended entry point.
 ;; REPL top-level convenience. Inside a workflow, await the evaluation task
 ;; and compose evaluations with Spindel's parallel/race/etc. combinators.
 (def attempt
-  (binding [spindel/*world* (:ctx room)]
+  (spindel/with-world (:ctx room)
     (evaluation/evaluate
      room team :coder (permutation/definition) (permutation/evaluator)
      {:world-setup (permutation/world-setup)})))

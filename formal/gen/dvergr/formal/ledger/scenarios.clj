@@ -329,12 +329,12 @@
                  (throw (java.io.IOException. "store unavailable"))
                  (commit!)))
              (fn []
-               (with-bindings {#'org.replikativ.spindel.impl.engine/*world* (:ctx child)
-                               #'resource/*model-scope* {:dispatch-owner owner}
-                               #'dispatch-acct/*dispatch-bound* 5000M
-                               request-fn (constantly {:status 200})}
-                 (attempt #(dispatch-acct/call-with-dispatch-accounting!
-                            (fn [] (request! request) (dispatch-acct/settle-dispatches! 1200M)))))
+               (spindel/with-world (:ctx child)
+                 (with-bindings {#'resource/*model-scope* {:dispatch-owner owner}
+                                 #'dispatch-acct/*dispatch-bound* 5000M
+                                 request-fn (constantly {:status 200})}
+                   (attempt #(dispatch-acct/call-with-dispatch-accounting!
+                              (fn [] (request! request) (dispatch-acct/settle-dispatches! 1200M))))))
                (d/discard child)
                (reset! fail? false)
                (dispatch-acct/reconcile-dispatch-owner! owner room wid)))

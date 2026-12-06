@@ -313,7 +313,7 @@ With `src` and `dev` on the classpath and the chosen provider registered:
          '[org.replikativ.spindel.core :as spindel])
 
 ;; Host REPL: room is caller-owned. evaluate returns the evaluation task.
-(binding [spindel/*world* (:ctx room)]
+(spindel/with-world (:ctx room)
   @(market/evaluate room :codex-subscription "codex-subscription-sol"))
 ```
 
