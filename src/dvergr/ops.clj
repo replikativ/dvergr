@@ -617,12 +617,21 @@
 (def ^:private Room    [:string {:description "room id or slug"}])
 (def ^:private Fork    [:string {:description "fork room id/slug"}])
 
+(defn- budget-dollars
+  "A budget in USD: positive and finite, as an LLM program's `:budget-dollars`
+   must be, refused here rather than when a candidate is hired."
+  [description]
+  [:and {:description description
+         ;; one schema for strict clients, which refuse allOf
+         :json-schema {:type "number" :exclusiveMinimum 0 :description description}}
+   :double [:> 0] [:fn {:error/message "must be finite"} #(Double/isFinite (double %))]])
+
 (def ^:private WorkflowArgs
   [:map [:room Room]
    [:task [:string {:description "what the agent should do"}]]
    [:attempts {:optional true} [:int {:min 1 :max 8 :description "attempts per model (default 1)"}]]
    [:models {:optional true} [:vector {:description "model ids or aliases (default: the configured default)"} :string]]
-   [:budget-dollars {:optional true} [:double {:description "budget per attempt in USD (default 0.50)"}]]
+   [:budget-dollars {:optional true} (budget-dollars "budget per attempt in USD (default 0.50)")]
    [:profile {:optional true} [:enum {:description "developer = may edit files; worker = read-only (default)"} "developer" "worker"]]
    [:timeout-ms {:optional true} [:int {:description "per attempt (default 10 minutes)"}]]
    [:parallelism {:optional true} [:int {:min 1 :max 8 :description "attempts running at once (default 4)"}]]])
@@ -1564,7 +1573,7 @@
              [:room {:optional true} Room]
              [:attempts {:optional true} [:int {:min 1 :max 8 :description "attempts per model (default 1)"}]]
              [:models {:optional true} [:vector {:description "model ids or aliases (default: the configured default)"} :string]]
-             [:budget-dollars {:optional true} [:double {:description "budget per attempt in USD (default a room workflow's workflow.edn :budget-dollars, else 0.50)"}]]
+             [:budget-dollars {:optional true} (budget-dollars "budget per attempt in USD (default a room workflow's workflow.edn :budget-dollars, else 0.50)")]
              [:timeout-ms {:optional true} [:int {:description "per attempt (default 10 minutes)"}]]
              [:parallelism {:optional true} [:int {:min 1 :max 8 :description "attempts running at once (default 4)"}]]]
     :impl (fn [daemon {:keys [workflow room] :as args}]
@@ -1624,7 +1633,7 @@
              [:parallelism {:optional true} [:int {:min 1 :max 16 :description "attempts at a time (default 1)"}]]
              [:params {:optional true} [:map-of {:description "a room workflow's task parameters, over its workflow.edn :params"} :keyword :any]]
              [:prompt {:optional true} [:string {:description "the candidates' system prompt (default the workflow's)"}]]
-             [:budget-dollars {:optional true} [:double {:description "budget per attempt in USD (default a room workflow's workflow.edn :budget-dollars, else 0.50)"}]]
+             [:budget-dollars {:optional true} (budget-dollars "budget per attempt in USD (default a room workflow's workflow.edn :budget-dollars, else 0.50)")]
              [:timeout-ms {:optional true} [:int {:description "per attempt (default 10 minutes)"}]]
              [:max-model-steps {:optional true} [:int {:min 1 :max 256 :description "model steps per attempt, the candidates' bound (default a room workflow's workflow.edn :max-model-steps, else 128)"}]]]
     :impl (fn [daemon {:keys [workflow models repetitions room] :as args}]

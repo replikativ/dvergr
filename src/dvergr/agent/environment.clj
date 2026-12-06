@@ -142,6 +142,10 @@
   (when-not (map? limits)
     (invalid! "Environment :limits must be a map"
               ::invalid-limits {:limits limits}))
+  ;; retired: what an Attempt stopped by any limit is, `:on-limit`
+  (when (contains? limits :on-timeout)
+    (invalid! "Environment :limits :on-timeout is retired: use :on-limit"
+              ::retired-limit {:limit :on-timeout :use :on-limit}))
   (when-not (map? world)
     (invalid! "Environment :world must be a map"
               ::invalid-world {:world world}))

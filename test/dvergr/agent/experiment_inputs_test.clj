@@ -3,7 +3,8 @@
    same inputs: the assembled system prompt, the tools offered, the resolved
    model (`program/run-inputs`)."
   (:refer-clojure :exclude [run!])
-  (:require [clojure.java.shell]
+  (:require [dvergr.test-support :as support]
+            [clojure.java.shell]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [dvergr.agent.environment :as environment-def]
@@ -102,7 +103,7 @@
         alias-before (get @registry/aliases model-alias)]
     (try
       (registry/register-alias! model-alias "inputs-test-model-a")
-      (f room)
+      (support/with-free-models ["inputs-test-model-a"] (f room))
       (finally
         (if alias-before
           (registry/register-alias! model-alias alias-before)

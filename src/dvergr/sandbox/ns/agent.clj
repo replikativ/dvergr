@@ -611,7 +611,8 @@
                                                        (not (contains? opts :parent-run)))
                                                 (assoc opts :parent-run ambient-parent)
                                                 opts)
-                                              (select-keys agent-program-ceiling [:experiment-capabilities :delegation-policy]))]
+                                              (select-keys agent-program-ceiling [:experiment-capabilities :delegation-policy
+                                                                                  :attempt-allowance]))]
                                (if-let [own-child! (:own-child! agent-program-ceiling)]
                                  (own-child! admit-child!)
                                  (admit-child!))))))

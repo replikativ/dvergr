@@ -27,6 +27,7 @@
             [dvergr.chat.accounting :as accounting]
             [dvergr.chat.context :as chat-ctx]
             [dvergr.intake.bash :as bash]
+            [dvergr.model.pricing :as pricing]
             [dvergr.model.providers :as providers]
             [dvergr.resource :as resource]
             [dvergr.sandbox.ns.io :as ns-io]
@@ -2124,28 +2125,48 @@ Note: changes take effect on the next agent restart or reload."
              (if chat-ctx
                (try
                  ;; The chat context's budget, read where it is selected.
-                 (let [{:keys [total used by-type cost-by-type]} (if (:budget-signal chat-ctx)
-                                                                   (chat-ctx/get-budget chat-ctx)
-                                                                   {:total 0 :used 0 :by-type {}})
-                       status (accounting/budget-status total used)]
+                 (let [{:keys [total used by-type cost-by-type basis] :as budget}
+                       (if (:budget-signal chat-ctx)
+                         (chat-ctx/get-budget chat-ctx)
+                         {:total 0 :used 0 :by-type {}})
+                       ;; what the budget counts (`chat-ctx/charged`): under a
+                       ;; notional basis the tokens at list price, not the bill
+                       notional? (= :notional basis)
+                       status (accounting/budget-status total (chat-ctx/charged budget))
+                       basis-line (when notional?
+                                    (format "\n  Counted at list price; billed so far: $%.4f"
+                                            (/ used (double accounting/MICRODOLLARS-PER-DOLLAR))))]
 
                    (case (or operation "check")
                      "check"
                      {:type :success
-                      :content (accounting/format-budget status)
-                      :metadata {:status status}}
+                      :content (str (accounting/format-budget status) basis-line)
+                      :metadata (cond-> {:status status}
+                                  notional? (assoc :basis basis :billed used))}
 
                      "breakdown"
                      {:type :success
-                      ;; dollars from what each resource cost, its count beside
-                      :content (accounting/format-detailed-budget status (or cost-by-type {}) by-type)
-                      :metadata {:status status :by-type by-type :cost-by-type cost-by-type}}
+                      ;; dollars from what each resource cost, its count beside;
+                      ;; under a notional basis those are the bill, said apart
+                      :content (str (accounting/format-budget status) basis-line
+                                    (when (seq cost-by-type)
+                                      (str "\n\n"
+                                           (if notional?
+                                             "Billed cost by resource (the bill, not what the budget counts):"
+                                             "Top Resources:")
+                                           "\n"
+                                           (accounting/format-resource-lines cost-by-type by-type))))
+                      :metadata (cond-> {:status status :by-type by-type :cost-by-type cost-by-type}
+                                  notional? (assoc :basis basis :billed used))}
 
                      "estimate"
                      (if (and model input_tokens)
-                       (let [est (accounting/estimate-chat-cost model
-                                                                input_tokens
-                                                                (or output_tokens 500))]
+                       (let [est (accounting/estimate-chat-cost
+                                  ;; at what the budget counts: a subscription
+                                  ;; model's tokens at its list price
+                                  (if notional? (pricing/list-price-model model) model)
+                                  input_tokens
+                                  (or output_tokens 500))]
                          {:type :success
                           :content (str "Estimated cost for " model ":\n"
                                         "  Input tokens:  " input_tokens "\n"
@@ -2284,7 +2305,8 @@ Note: changes take effect on the next agent restart or reload."
                                                    :settlement settlement}
                                             run-id (assoc :parent-run run-id)
                                             resources (assoc :resources resources))
-                                          (select-keys agent-program-ceiling [:experiment-capabilities :delegation-policy]))]
+                                          (select-keys agent-program-ceiling [:experiment-capabilities :delegation-policy
+                                                                              :attempt-allowance]))]
                            (if-let [own-child! (:own-child! agent-program-ceiling)]
                              (own-child! admit-child!)
                              (admit-child!))))]

@@ -1,5 +1,6 @@
 (ns dvergr.agent.checkpoint-prediction-test
-  (:require [clojure.string :as str]
+  (:require [dvergr.test-support :as support]
+            [clojure.string :as str]
             [clojure.test :refer [deftest is]]
             [datahike.api :as db]
             [dvergr.agent.checkpoint-admission-test :as fixture]
@@ -77,30 +78,31 @@
        (is (empty? (run/runs room)))))))
 
 (deftest a-checkpoint-s-workspace-guide-is-predicted-and-sent
-  (#'fixture/with-room-workspace
-   (fn [room conn]
-     (commit-files! conn "Checkpoint guide marker")
-     (let [preparations (atom 0)
-           capability (setup (checkpoint conn) preparations)
-           {:keys [team definition options]} (fixture-experiment capability)
-           prompts (atom [])
-           execute! #(spindel/value
-                      (experiment/run room team definition
-                                      {(evaluation/evaluator-ref scorer) scorer}
-                                      options))]
-       (commit-files! conn "Current guide marker")
-       (with-redefs [providers/ensure-initialized! (constantly nil)
-                     chat-agent/messages->api-format (fn [messages _ _] messages)
-                     model-chat/chat (fn [messages _]
-                                       (swap! prompts into (map #(or (:message/content %) (:content %)))
-                                              (filter #(= :system (or (:message/role %) (:role %))) messages))
-                                       {:content "answer" :stop-reason :end-turn
-                                        :usage {:input-tokens 10 :output-tokens 5}})]
-         (let [first-run (execute!)
-               resumed (execute!)]
-           (is (some? (get-in first-run [:scorecard :scorecard/content-id]))
-               (pr-str (:scorecard first-run)))
-           (is (true? (get-in resumed [:results 0 :resumed?])))
-           (is (= 1 @preparations (count @prompts)))
-           (is (str/includes? (str (first @prompts)) "Checkpoint guide marker"))
-           (is (not (str/includes? (str (first @prompts)) "Current guide marker")))))))))
+  (support/with-free-models ["checkpoint-inputs-test"]
+    (#'fixture/with-room-workspace
+     (fn [room conn]
+       (commit-files! conn "Checkpoint guide marker")
+       (let [preparations (atom 0)
+             capability (setup (checkpoint conn) preparations)
+             {:keys [team definition options]} (fixture-experiment capability)
+             prompts (atom [])
+             execute! #(spindel/value
+                        (experiment/run room team definition
+                                        {(evaluation/evaluator-ref scorer) scorer}
+                                        options))]
+         (commit-files! conn "Current guide marker")
+         (with-redefs [providers/ensure-initialized! (constantly nil)
+                       chat-agent/messages->api-format (fn [messages _ _] messages)
+                       model-chat/chat (fn [messages _]
+                                         (swap! prompts into (map #(or (:message/content %) (:content %)))
+                                                (filter #(= :system (or (:message/role %) (:role %))) messages))
+                                         {:content "answer" :stop-reason :end-turn
+                                          :usage {:input-tokens 10 :output-tokens 5}})]
+           (let [first-run (execute!)
+                 resumed (execute!)]
+             (is (some? (get-in first-run [:scorecard :scorecard/content-id]))
+                 (pr-str (:scorecard first-run)))
+             (is (true? (get-in resumed [:results 0 :resumed?])))
+             (is (= 1 @preparations (count @prompts)))
+             (is (str/includes? (str (first @prompts)) "Checkpoint guide marker"))
+             (is (not (str/includes? (str (first @prompts)) "Current guide marker"))))))))))

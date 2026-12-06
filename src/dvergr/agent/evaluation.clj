@@ -172,7 +172,7 @@
    facts (`:result :durable :room :world/room :run-id :environment :agent`,
    `:timed-out?` when the Run was cancelled at the environment's deadline,
    `:stopped-by`, the limit that stopped the Run (`stopped-by`: `:timeout`,
-   `:model-steps` or `:budget`), and the setup and execution evidence) and returns portable evidence; a
+   `:program-timeout`, `:model-steps` or `:budget`), and the setup and execution evidence) and returns portable evidence; a
    `:spend` it returns (`dvergr.agent.spend`) is the Attempt's bill on the
    receipt, else the Run's own metrics are. Model calls `observe` makes (a
    judge's, charged with `resource/charge-usage!`) are paid by the wallet the
@@ -296,8 +296,16 @@
 
    `run` is blocking host work, called under the Run's supervisor with
    `{:control-room :room (the isolated work Room) :run/id :agent (AgentDef)
-   :task :limits :cancelled? (fn [])}`. It must leave the work Room quiescent
-   (no participants, no live Runs) and return the Run's portable value.
+   :task :limits :budget :model-scope :cancelled? (fn [])}`. It must leave the
+   work Room quiescent (no participants, no live Runs) and return the Run's
+   portable value. `:budget` (an LLM AgentDef's; nil for another) is what its
+   candidate's model calls may use, resolved as for the AgentDef's own
+   program: `{:max-model-steps :dollars :basis}`, `:basis` `:notional` (the
+   tokens at list price) in an evaluation unless the AgentDef says otherwise.
+   It bounds the candidate's calls, never the driver's. A candidate stopped
+   at one of them is returned as `dvergr.agent.program/candidate-limit`: the
+   Attempt is then stopped by that limit (`:stopped-by`, certified by the
+   environment's `:on-limit`) and its value is the Run's for the evaluator.
    `limit-keys` names the environment limits this protocol interprets, beyond
    the evaluator's own.
 
@@ -325,6 +333,10 @@
   (when-not (and (set? limit-keys) (every? keyword? limit-keys))
     (throw (ex-info "Protocol :limit-keys must be a set of keywords"
                     {:type ::invalid-protocol-limit-keys :limit-keys limit-keys})))
+  ;; retired environment limit (`:on-limit`): no protocol interprets it
+  (when (contains? limit-keys :on-timeout)
+    (throw (ex-info "Protocol :limit-keys cannot declare the retired :on-timeout"
+                    {:type ::retired-limit-key :limit :on-timeout})))
   (when-not (or (nil? inputs) (fn? inputs))
     (throw (ex-info "Protocol :inputs must be a function"
                     {:type ::invalid-protocol-inputs})))
@@ -534,21 +546,25 @@
   "What an Attempt stopped by the limit `stopped` (`stopped-by`) is, given its
    EnvironmentDef's `:on-limit` (`on-limit`): `:fault`, re-run, or
    `:verdict`, counted against the candidate. An explicit `:on-limit` holds
-   for every limit. Unset, the rule is per cause: a timeout is a fault (the
-   deadline may have passed for the host's reasons: a slow provider, a
-   loaded machine), a step-bound or budget stop a verdict (how the candidate
-   used the bounds it was given)."
+   for every limit. Unset, the rule is per cause: the environment's timeout
+   is a fault (the deadline may have passed for the host's reasons: a slow
+   provider, a loaded machine), a step-bound, budget or program-timer stop a
+   verdict (how the candidate used the bounds it was given, a SCI program's
+   own `:timeout-ms` among them)."
   [stopped on-limit]
   (or on-limit (if (= :timeout stopped) :fault :verdict)))
 
 (defn- stopped-by
-  "The limit that stopped the Run (`result`), or nil when none did: the
-   environment's deadline (`timeout?`, `:timeout`), its LLM program's
-   model-step bound (`:model-steps`) or its budget (`:budget`), as the
-   program's failure names it (`:limit`)."
-  [result timeout?]
-  (if timeout?
-    :timeout
+  "The limit that stopped the Run (`result`), or nil when none did: its
+   deadline (`timeout?`), the environment's (`:timeout`) or a SCI program's
+   own shorter timer (`deadline-timer`, `program/run-deadline`:
+   `:program-timeout`), its LLM program's model-step bound (`:model-steps`)
+   or its budget (`:budget`), as the program's failure names it (`:limit`)."
+  [result timeout? deadline-timer]
+  (cond
+    (and timeout? (= :program (:timer deadline-timer))) :program-timeout
+    timeout? :timeout
+    :else
     (case (get-in result [:run/metrics :failure :limit])
       :max-model-steps :model-steps
       :budget-dollars :budget
@@ -584,11 +600,22 @@
 
 (defn- certification-candidate
   [{:keys [room world-room setup-evidence execution-evidence definition evaluator agent run-id
-           result durable started-at started-nanos timeout? extra-metrics effect-receipts]}]
-  (let [;; the observation's model calls (a judge's), in their own charge
+           result durable started-at started-nanos timeout? extra-metrics effect-receipts
+           deadline-timer]}]
+  (let [;; which timer the deadline was: the environment's, or a SCI
+        ;; program's own shorter `:timeout-ms` (`program/run-deadline`), and
+        ;; how long it was
+        deadline (when timeout?
+                   (if (= :program (:timer deadline-timer))
+                     {:timer :program :timeout-ms (:timeout-ms deadline-timer)}
+                     {:timer :environment
+                      :timeout-ms (get-in definition [:environment/limits :timeout-ms])}))
+;; the observation's model calls (a judge's), in their own charge
         ;; scope: observing this Run again does not charge them twice
         judging (resource/spending (observation-payer room durable) [:observe run-id])
-        stopped (stopped-by result timeout?)
+        stopped (stopped-by result timeout? deadline-timer)
+        ;; the environment's deadline, not the program's own timer
+        environment-timeout? (= :timeout stopped)
         disposition (when stopped
                       (limit-disposition stopped (get-in definition [:environment/limits :on-limit])))
         ;; a scope lease on the payer: a payer that is closing refuses the
@@ -605,7 +632,7 @@
                      :result result
                      :durable durable
                      ;; the Run was cancelled at the environment's deadline
-                     :timed-out? (boolean timeout?)
+                     :timed-out? environment-timeout?
                      ;; the limit that stopped it, if one did
                      :stopped-by stopped
                      :default (default-evidence {:result result
@@ -639,8 +666,8 @@
                   :elapsed-ms elapsed-ms
                   ;; Host-supplied metrics (e.g. an experiment's cell
                   ;; identity) never override what the evaluation measured.
-                  :metrics (cond-> (assoc (merge (dissoc extra-metrics :failure) metrics)
-                                          :timed-out? timeout?
+                  :metrics (cond-> (assoc (merge (dissoc extra-metrics :failure :stopped-by) metrics)
+                                          :timed-out? environment-timeout?
                                           :verifier-trust (:tier evaluator)
                                           :spend attempt-spend
                                           :effects (:metrics log))
@@ -651,6 +678,7 @@
                              ;; a limit stopped it: "scored at the limit", not
                              ;; "finished"
                              stopped (assoc :stopped-by stopped)
+                             deadline (assoc :deadline deadline)
                              ;; A limit stop is a fault (no model failure: the
                              ;; cell re-runs) or a verdict (a model failure),
                              ;; as `limit-disposition` rules. A model failure
@@ -664,9 +692,9 @@
                                   (= :verdict disposition)
                                   (contains? #{nil :model} (get-in metrics [:failure :kind])))
                              (assoc :failure {:kind :model
-                                              :cause (str "timed out after "
-                                                          (get-in definition [:environment/limits :timeout-ms])
-                                                          " ms")}))
+                                              :cause (str "timed out after " (:timeout-ms deadline) " ms"
+                                                          (when (= :program (:timer deadline))
+                                                            " (the program's own :timeout-ms)"))}))
                   :checks checks
                   :reward reward}
            (contains? evidence :result) (assoc :result (:result evidence))
@@ -839,7 +867,8 @@
           :effect-receipts @world-sink
           :result result :durable durable
           :started-at started-at :started-nanos started-nanos
-          :timeout? timeout? :extra-metrics metrics})]
+          :timeout? timeout? :extra-metrics metrics
+          :deadline-timer (:deadline-timer (program/execution handle))})]
     {:attempt (attempt/make-attempt definition agent receipt evidence settlement)
      :evidence evidence
      :receipt receipt

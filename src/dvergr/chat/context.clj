@@ -35,7 +35,7 @@
 
      ;; Reactive signals: signal handles of spindel-ctx
             messages-signal   ; vector of messages
-            budget-signal     ; {:total :used :by-type :basis :notional-used}
+            budget-signal     ; {:total :used :by-type :basis :notional-used :by-model}
             status-signal     ; :active :paused :completed etc
 
      ;; Datahike
@@ -157,6 +157,30 @@
 ;; Signal Mutations
 ;; ============================================================================
 
+(defn- accrue-attribution
+  "`budget` with one usage's list-price count (`:notional-used`, under a
+   `:notional` basis) and its attribution to `model` (`:by-model`: whose
+   tokens and cost they are, as a receipt attributes them)."
+  [{:keys [basis] :as budget} resource-type amount model cost notional-cost]
+  (let [notional? (= :notional basis)]
+    (cond-> budget
+      notional? (update :notional-used (fnil + 0) (or notional-cost cost))
+      model (update-in [:by-model model]
+                       (fn [m]
+                         (cond-> (-> (or m {:used 0 :by-type {}})
+                                     (update :used + cost)
+                                     (update-in [:by-type resource-type] (fnil + 0) amount))
+                           notional? (update :notional-used (fnil + 0) (or notional-cost cost))))))))
+
+(defn- accrue
+  "`budget` with one usage accounted: its bill, its natural units, its
+   list-price count and its model (`accrue-attribution`)."
+  [budget resource-type amount model cost notional-cost]
+  (-> budget
+      (accrue-attribution resource-type amount model cost notional-cost)
+      (update :used (fnil + 0) cost)
+      (update-in [:by-type resource-type] (fnil + 0) amount)))
+
 (defn account-usage!
   "Account resource usage in the chat with cost calculation.
 
@@ -188,9 +212,7 @@
         (swap! (selected chat-ctx :budget-signal)
                (fn [{:keys [total used by-type crossed-thresholds basis] :as budget}]
                  (let [new-used (+ used cost)
-                       budget (cond-> budget
-                                (= :notional basis)
-                                (update :notional-used (fnil + 0) (or notional-cost cost)))
+                       budget (accrue-attribution budget resource-type amount model cost notional-cost)
                        pct-used (if (pos? total)
                                   (/ (double (charged (assoc budget :used new-used))) total)
                                   0.0)
@@ -205,6 +227,11 @@
                                   :crossed-thresholds new-crossed
                                   ::just-crossed threshold)
                      unpriced? (assoc :unpriced? true)))))
+        ;; an evaluated attempt's Runs (its candidate and every Run it
+        ;; delegates to) draw from one allowance (`:allowance`): this usage
+        ;; is counted there too
+        _ (when-let [allowance (:allowance chat-ctx)]
+            (swap! allowance accrue resource-type amount model cost notional-cost))
         threshold-info (::just-crossed new-state)
         ;; model spend on the one ledger: a Run with a microdollar wallet pays
         ;; from it, and has no more budget when it is empty
@@ -246,7 +273,10 @@
    those with tokens). Returns `{part result}`."
   [chat-ctx model priced {:keys [usage settled? prompt-tokens parts]}]
   (let [notional (when (= :notional (:basis (get-budget chat-ctx)))
-                   (pricing/notional-usage model usage))]
+                   ;; a model that is its own list price: the price it has
+                   (if (= model (pricing/list-price-model model))
+                     priced
+                     (pricing/notional-usage model usage)))]
     (into {}
           (for [part [:cache-read :cache-write :cache-write-1h :input :output]
                 :let [{:keys [tokens microdollars]} (get-in priced [:components part])]
@@ -353,10 +383,15 @@
 ;; ============================================================================
 
 (defn budget-remaining
-  "Get remaining budget for chat in microdollars (`charged`: by its basis)."
+  "Get remaining budget for chat in microdollars (`charged`: by its basis):
+   its own, or what is left of the allowance it draws from (`:allowance`,
+   shared by an evaluated attempt's Runs) when that is less."
   [chat-ctx]
-  (let [budget (get-budget chat-ctx)]
-    (- (:total budget) (charged budget))))
+  (let [budget (get-budget chat-ctx)
+        own (- (:total budget) (charged budget))]
+    (if-let [shared (some-> (:allowance chat-ctx) deref)]
+      (min own (- (:total shared) (charged shared)))
+      own)))
 
 (defn budget-remaining-dollars
   "Get remaining budget for chat in dollars (for display)."

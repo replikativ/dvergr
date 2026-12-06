@@ -821,7 +821,9 @@
                      (do (reset! errored (turn-outcome/as-error result)) nil)
 
                                ;; LLM finished cleanly (no more tool calls).
-                     (not= result :continue) nil
+                     ;; (`:budget-exhausted`: the turn ended on its budget
+                     ;; before its model call, below)
+                     (not (#{:continue :budget-exhausted} result)) nil
 
                                ;; Budget exhausted → the turn ENDS here. Nothing
                                ;; is held: we say so in the room, mark the
@@ -897,7 +899,9 @@
                   an unknown id fails here. Applies to the contexts llm-agent
                   builds, not to a caller's :chat-ctx/:participant-context.
    :db-conn     — datahike connection for chat persistence (optional)
-   :budget      — {:dollars n} (default {:dollars 1.0}). When it runs out the
+   :budget      — {:dollars n :basis b} (default {:dollars 1.0}, `:basis`
+                  `:billed`; `:notional` counts the tokens at list price,
+                  `dvergr.chat.context/charged`). When it runs out the
                   turn ends and the process is marked :awaiting-decision; a
                   human raises the budget and the next message resumes it.
    :compaction  — {:auto? bool :model str} (default {:auto? true})
@@ -958,6 +962,7 @@
                         :agent-id       id
                         :title          (str "agent " (name id))
                         :budget-dollars (:dollars budget 1.0)
+                        :budget-basis   (:basis budget)
                         :db-conn        db-conn
                         :sandbox-extensions sandbox})]
                 (when-let [sp (:system-prompt spec)]
@@ -991,6 +996,7 @@
                                        (room-context/stage-ctx!
                                         room id {:system-prompt (:system-prompt spec)
                                                  :budget-dollars (:dollars budget 1.0)
+                                                 :budget-basis (:basis budget)
                                                  :sandbox (or sandbox #{})}
                                         lease own-cleanup!))
                                chat-ctx (if stage (get-in stage [:entry :chat-ctx]) @fallback-chat-ctx)]
