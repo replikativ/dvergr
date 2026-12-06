@@ -435,14 +435,17 @@
   "What the Run's model is, resolved now: the alias resolved to its registry
    id, the provider, and the registry entry that shapes every request (API
    type, quirks such as sampling defaults, output limit, context size,
-   capabilities, instruction role, reasoning efforts). Its prices and display
-   names are not in it: they change what a call costs or is called, not what
-   the model is asked. A models.dev refresh that changes a limit changes it."
+   capabilities, instruction role, reasoning efforts), and the rates it bills
+   at (`:pricing`, its `:long-context` band): a Run's budget is counted at
+   them, so a changed rate can change where a budget stops it. Its display
+   name is not in it, nor the list price a subscription model's tokens are
+   worth (`:list-price-of`, reporting only). A models.dev refresh that
+   changes a limit or a rate changes it."
   [{:keys [provider model]}]
   (registry/ensure-models-loaded!)
   (let [id (when model (registry/resolve-alias model))
         definition (when id (registry/get-model id))]
-    (merge (dissoc definition :id :name :pricing :list-price-of)
+    (merge (dissoc definition :id :name :list-price-of)
            {:provider (or provider (:provider definition))
             :model id})))
 

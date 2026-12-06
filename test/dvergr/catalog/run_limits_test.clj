@@ -562,3 +562,16 @@
     (is (= :budget (:stopped-by m)) (pr-str (:failure m)))
     (is (= 1 @candidate-calls) "the summary spent what was left: the candidate was not called again")
     (is (= (+ 4250 7000) (get-in m [:spend :microdollars])) "the candidate's call and the summary, billed once")))
+
+(deftest a-changed-billed-rate-is-a-changed-cell
+  (let [dir (home-dir)
+        model (writer-model {:finish-after 1})
+        first-run (run-experiment! files model {} dir)
+        doubled (-> @registry/registry
+                    (update-in ["claude-haiku-4-5" :pricing] update-vals #(* 2 %)))
+        again (with-redefs [registry/registry (atom doubled)]
+                (run-experiment! files model {} dir))]
+    (is (= 1.0 (:attempt/reward (only-receipt first-run))))
+    (is (= 1 (:stale-cells again)) "the same ExperimentDef: its cell runs again at the new rate")
+    (is (not= (get-in (only-receipt first-run) [:attempt/metrics :inputs-id])
+              (get-in (only-receipt again) [:attempt/metrics :inputs-id])))))
