@@ -352,7 +352,7 @@
            ["metadata" {:m ^{:m 1} {:a 1}} true]
            ["signed zero" {:z -0.0} true]
            ["a vector" {:v [1 2]} true]
-           ["a list, which boring 0.1.28 reads back as a vector" {:l '(1 2)} false]
+           ["a list" {:l '(1 2)} true]
            ["NaN" {:n ##NaN} false]
            ["a deftype" {:o (->Opaque 1)} false]]]
     (with-chat (keyword (str "provenance-exact-" (hash label)))

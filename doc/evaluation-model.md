@@ -689,8 +689,8 @@ argument the tool was called with. `:basis` says how that is known:
   argument (`:tool-call/exact?`): equal, and at every level of the same kind
   (a list is not a vector, a sorted collection not an unsorted one, a Float
   not a Double), with the same metadata and the same floating-point bits (-0.0
-  is not 0.0). A NaN, a record type without a constructor boring knows and,
-  with boring 0.1.28, a list (which it reads back as a vector) are not exact;
+  is not 0.0). A NaN and a record type without a constructor boring knows
+  are not exact;
   a value boring cannot encode, nested deeper or larger is recorded without
   its argument. A record names its assistant message and the call's place in
   it (`:tool-use/position`, numbered 0 to n−1 in the message's order when the

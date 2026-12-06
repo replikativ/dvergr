@@ -218,8 +218,8 @@
   "What a call record keeps of the argument `input` its call is dispatched
    with: `[bytes exact?]`, its boring encoding (the `:archival` profile,
    nesting at most 64 deep, at most `max-argument-bytes`) and whether that decodes to exactly `input`
-   (`exactly=`: a NaN, a record without a registered constructor, and a
-   list, which this boring version reads back as a vector, do not), or `[nil false]`
+   (`exactly=`: a NaN and a record without a registered constructor do
+   not), or `[nil false]`
    when it has none (a type boring does not encode, too deep, too large)."
   [input]
   (try

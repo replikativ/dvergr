@@ -155,7 +155,7 @@
         ;; CBOR: trajectory exports (a CBOR sequence), the exact argument a
         ;; tool call record keeps, and the HTTP API's application/cbor.
         ;; Aligned with the version Datahike resolves.
-        org.replikativ/boring      {:mvn/version "0.1.28"}
+        org.replikativ/boring      {:mvn/version "0.1.42"}
 
         ;; tools.analyzer for code indexing
         org.clojure/tools.analyzer.jvm {:mvn/version "1.3.3"}
