@@ -332,10 +332,12 @@
   (when-not (and (set? limit-keys) (every? keyword? limit-keys))
     (throw (ex-info "Protocol :limit-keys must be a set of keywords"
                     {:type ::invalid-protocol-limit-keys :limit-keys limit-keys})))
-  ;; retired environment limit (`:on-limit`): no protocol interprets it
-  (when (contains? limit-keys :on-timeout)
-    (throw (ex-info "Protocol :limit-keys cannot declare the retired :on-timeout"
-                    {:type ::retired-limit-key :limit :on-timeout})))
+  ;; retired spellings (`:on-limit`, a room workflow's `:score-on-limit`):
+  ;; no protocol interprets them
+  (doseq [[retired use] [[:on-timeout :on-limit] [:score-on-timeout :score-on-limit]]]
+    (when (contains? limit-keys retired)
+      (throw (ex-info (str "Protocol :limit-keys cannot declare the retired " retired ": use " use)
+                      {:type ::retired-limit-key :limit retired :use use}))))
   (when-not (or (nil? inputs) (fn? inputs))
     (throw (ex-info "Protocol :inputs must be a function"
                     {:type ::invalid-protocol-inputs})))

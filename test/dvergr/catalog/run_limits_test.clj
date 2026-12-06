@@ -295,9 +295,30 @@
 (deftest the-retired-on-timeout-is-refused
   (is (thrown-with-msg? Exception #":on-timeout is retired: use :on-limit"
                         (stop-env {:timeout-ms 1000 :on-timeout :verdict})))
-  (is (thrown-with-msg? Exception #"cannot declare the retired :on-timeout"
-                        (evaluation/make-protocol {:id :run-limits/old :run (fn [_] nil)
-                                                   :limit-keys #{:on-timeout}}))))
+  (doseq [[retired use] [[:on-timeout :on-limit] [:score-on-timeout :score-on-limit]]]
+    (is (thrown-with-msg? Exception (re-pattern (str "cannot declare the retired " retired ": use " use))
+                          (evaluation/make-protocol {:id :run-limits/old :run (fn [_] nil)
+                                                     :limit-keys #{retired}})))))
+
+(deftest an-op-refuses-a-retired-argument-or-a-bad-budget-before-it-acts
+  ;; the op is never authorized, let alone run: the arguments are refused first
+  (with-redefs [ops/authorize! (fn [& _] (throw (ex-info "the op was reached" {})))]
+    (doseq [[k use] [[:score-on-timeout #"workflow.edn :score-on-limit"]
+                     [:score_on_timeout #"workflow.edn :score-on-limit"]
+                     [:on-timeout #":limits :on-limit"]]]
+      (let [e (try (ops/invoke {} dvergr.principal/local-principal :catalog/benchmark
+                               {:workflow "x" :models ["m"] k true})
+                   nil
+                   (catch clojure.lang.ExceptionInfo e e))]
+        (is (some? e) (str k))
+        (is (re-find #"is retired: use" (ex-message e)) (ex-message e))
+        (is (re-find use (ex-message e)))))
+    (doseq [bad [0.0 -1.0 ##Inf ##NaN]]
+      (let [e (try (ops/invoke {} dvergr.principal/local-principal :catalog/start
+                               {:workflow "x" :budget-dollars bad})
+                   nil
+                   (catch clojure.lang.ExceptionInfo e e))]
+        (is (re-find #"budget-dollars must be a positive, finite number" (str (ex-message e))) (str bad))))))
 
 (deftest an-op-s-budget-is-positive-and-finite
   (doseq [[op args] [[:catalog/benchmark {:workflow "x" :models ["m"]}]
