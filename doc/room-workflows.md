@@ -146,9 +146,12 @@ here …`, `dvergr.catalog.report/fake-note`), and every Attempt and export line
 **Determinism.** The same bundle, cases and scripts give the same Attempts and
 `attempt_export` lines, except for these volatile fields: an Attempt's `:id`, `:run-id`,
 `:content-id` (it hashes them), `:started-at`, `:elapsed-ms`, `:certified-at`, the effect
-log's id (`[:metrics :effects :log]`) and the Run ids in its trace (`:run/id`,
-`:run/parent`); an export line's `:attempt` and each effect's `:ms`. `dvergr.model.fake-test`
-runs a bundle twice and compares the rest.
+log's id (`[:metrics :effects :log]`), the room's opaque experiment key
+(`[:metrics :experiment-key]`) and the Run ids in its trace (`:run/id`,
+`:run/parent`); a full export line's `attempt`, `run`, `parent-run`, `experiment` (the room's
+opaque key), `started-at`, `elapsed-ms`, `settlement.observed-at`, each message's `id` and
+`created-at`, and each effect receipt's `ms`. `dvergr.model.fake-test` runs a bundle twice and
+compares the rest.
 
 ## Trust
 

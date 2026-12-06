@@ -455,10 +455,11 @@
    and its default one, the instruction role, and for a `model@effort`
    candidate its base model and effort. `:long-context` (the threshold of a
    long-prompt price band) shapes no request; it is kept because the inputs
-   ids of the built-in models that have one were computed with it."
+   ids of the built-in models that have one were computed with it. `:fake?`
+   marks a fake model (`dvergr.model.fake`), whose Run's inputs say so."
   [:provider :api-type :capabilities :context :max-output :quirks
    :reasoning-efforts :default-reasoning-effort :instruction-role
-   :base-model :effort :long-context])
+   :base-model :effort :long-context :fake?])
 
 (defn- model-inputs
   "What the Run's model is, resolved now: the alias resolved to its registry

@@ -53,41 +53,49 @@
             (:environments (room-wf/experiment-plan b {:models ["fake/replay"] :timeout-ms 60000}))))))
 
 (defn- attempts
-  "The room's certified Attempts in full (`attempt_detail`), by case."
+  "The room's certified Attempts in full (`attempt_detail`, view full), by case."
   [b home]
   (let [case-of (cases b home)]
     (runner/with-home home
       (fn [daemon]
         (into (sorted-map)
               (map (fn [{:keys [id environment]}]
-                     [(case-of (:content-id environment)) (op daemon :attempt/detail {:room "fake-memo" :id id})]))
+                     [(case-of (:content-id environment)) (op daemon :attempt/detail {:room "fake-memo" :id id :view "full"})]))
               (op daemon :attempt/list {:room "fake-memo" :limit 100}))))))
 
 (defn- export-lines
-  "The room's `attempt_export` lines (JSON-ready maps), by case."
+  "The room's `attempt_export` lines (JSON-ready maps, view full), by case."
   [b home]
   (let [case-of (cases b home)]
     (runner/with-home home
       (fn [daemon]
         (into (sorted-map) (map (juxt #(case-of (get-in % [:environment :content-id])) identity))
-              (op daemon :attempt/export {:room "fake-memo" :limit 100}))))))
+              (op daemon :attempt/export {:room "fake-memo" :limit 100 :view "full"}))))))
 
 (defn- stable-attempt
   "An Attempt without what differs between two runs of the same bundle, case
    and script (doc/room-workflows.md, \"Fake models\"): its ids (and its
-   content id, which hashes them), its times, its effect log's id, its Run's
-   and parent Run's ids in the trace."
+   content id, which hashes them), its times, its effect log's id, the
+   room's opaque experiment key, its Run's and parent Run's ids in the
+   trace."
   [a]
   (-> a
       (dissoc :id :run-id :content-id :started-at :elapsed-ms :certified-at)
+      (update :metrics dissoc :experiment-key)
       (update-in [:metrics :effects] dissoc :log)
       (update-in [:evidence :trace :runs] (partial mapv #(dissoc % :run/id :run/parent)))))
 
 (defn- stable-line
-  "An export line without its volatile fields: the Attempt id and each
-   effect's duration."
+  "An export line without its volatile fields: the Attempt's, its Run's and
+   parent Run's ids, the room's opaque experiment key, its start, duration
+   and when its settlement was read, each message's id and creation time,
+   and each effect's duration."
   [line]
-  (-> line (dissoc :attempt) (update :effects (partial mapv #(dissoc % :ms)))))
+  (-> line
+      (dissoc :attempt :run :parent-run :experiment :started-at :elapsed-ms)
+      (update :settlement dissoc :observed-at)
+      (update :messages (partial mapv #(dissoc % :id :created-at)))
+      (update-in [:effects :receipts] (partial mapv #(dissoc % :ms)))))
 
 (deftest a-bundle-runs-end-to-end-on-fake-models
   (let [b (room-wf/read-dir bundle-dir)
@@ -127,20 +135,18 @@
       (let [lines (export-lines b home)
             line (get lines "alpha")]
         (is (= #{"alpha" "beta"} (set (keys lines))))
-        (is (= #{:attempt :environment :candidate :model :status :verdict? :reward :checks :verifier-trust
-                 :spend-microdollars :messages :effects-status :effects-totals :effects}
-               (set (keys line))))
+        (is (= {:type "trajectory" :schema 1 :view "full"} (select-keys line [:type :schema :view])))
         (is (true? (:verdict? line)))
-        (is (= "complete" (:effects-status line)) "the effect log is complete")
+        (is (= "complete" (get-in line [:effects :status])) "the effect log is complete")
         (is (= "fake/replay" (:model line)))
-        (is (zero? (:spend-microdollars line)))
+        (is (zero? (get-in line [:spend :microdollars])))
         (is (= [["fake-0-0" "read_file"] ["fake-1-0" "write_file"] ["fake-1-1" "write_file"]]
                (vec (for [m (:messages line) u (:tool-uses m)]
-                      [(:tool-use/id u) (:tool-use/name u)]))))
-        (is (= {:tool-use/id "fake-0-0" :tool-use/name "read_file" :tool-use/input {"path" "/docs/matter.md"}}
+                      [(:id u) (:name u)]))))
+        (is (= {:id "fake-0-0" :name "read_file" :input {"path" "/docs/matter.md"} :input-basis "call"}
                (first (mapcat :tool-uses (:messages line))))
             "a tool call as data: its input as the tool took it, no store entity ids")
-        (is (some #(= "/out/memo.md" (get-in % [:resource :path])) (:effects line)))))
+        (is (some #(= "/out/memo.md" (get-in % [:resource "path"])) (get-in line [:effects :receipts])))))
     (testing "the same bundle, cases and scripts give the same Attempts and export lines"
       (let [home2 (tmp "dvergr-fake-home-")
             run2 (bench! b home2 :repetitions 1)]

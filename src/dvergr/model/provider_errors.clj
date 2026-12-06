@@ -93,7 +93,9 @@
   "Failure `f` as an Attempt's receipt retains it: its typed keys only, and
    a `:cause` only when it is one of `fault-causes` or of `harness-causes`
    (strings, or patterns a cause matches whole: the harness's own fixed
-   diagnostics, `dvergr.chat.outcome/harness-causes`), else `unclassified`.
+   diagnostics, `dvergr.chat.outcome/harness-causes`), or the failure is a
+   `:fake-script` one (its cause the fake model's own diagnostic of its
+   script, `dvergr.model.fake`, no provider's text), else `unclassified`.
    Nil for nil."
   [f harness-causes]
   (when (map? f)
@@ -108,7 +110,8 @@
                                    :harness? (boolean? v))))
                     f)
         (contains? f :cause)
-        (assoc :cause (if (or (contains? fault-causes cause)
+        (assoc :cause (if (or (and (= :fake-script (:kind f)) (string? cause))
+                              (contains? fault-causes cause)
                               (some #(if (instance? java.util.regex.Pattern %)
                                        (and (string? cause) (re-matches % cause))
                                        (= % cause))

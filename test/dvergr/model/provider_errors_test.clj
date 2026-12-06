@@ -50,4 +50,7 @@
         "a pattern matches the whole cause")
     (is (= {:kind :infrastructure :cause "timeout"}
            (retain {:kind :infrastructure :cause "timeout" :exception "not a class name /home/x"}))
-        "a field outside its domain is dropped")))
+        "a field outside its domain is dropped")
+    (is (= {:kind :fake-script :cause "the script has 1 turns; the model was asked for turn 2 (1 tool results seen)"}
+           (retain {:kind :fake-script :cause "the script has 1 turns; the model was asked for turn 2 (1 tool results seen)"}))
+        "a fake model's diagnostic of its script is the harness's own text")))
