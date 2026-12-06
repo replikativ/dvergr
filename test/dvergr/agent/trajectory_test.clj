@@ -443,7 +443,7 @@
     (let [previous (get @tools/registry (:name nested-tool))]
       (tools/register! nested-tool)
       (try
-        (binding [spindel/*world* (:ctx room)]
+        (spindel/with-world (:ctx room)
           (rreg/register! room)
           (spindel/value (experiment/run room team definition {(:ref exact-evaluator) exact-evaluator}))
           (let [[a] (episode/attempts room {:limit 1})
@@ -602,7 +602,7 @@
                  :verifier {:id :trajectory-test/exact :version 1 :basis "trajectory-test:v1"}
                  :world {:isolation :ctx :settlement :discard :effects {:faults {:seed % :rate 0.1}}}})]
       (try
-        (binding [spindel/*world* (:ctx room)]
+        (spindel/with-world (:ctx room)
           (is (nil? (evaluation/validate-evaluation room team :alpha (env 7) exact-evaluator)))
           (doseq [bad ["/home/someone/faults" {:path "x"} 1.5 (inc 9007199254740991) false nil]]
             (is (= ::evaluation/unsupported-world-effects
@@ -619,7 +619,7 @@
         args {:room "trajectory-fault"}
         leak "/home/someone/store/attempts.db"]
     (try
-      (binding [spindel/*world* (:ctx room)]
+      (spindel/with-world (:ctx room)
         (rreg/register! room)
         (with-redefs [episode/attempts (fn [& _] (throw (ex-info (str "cannot read " leak) {:path leak})))]
           (let [e (try (ops/invoke dmn reader :attempt/export args) nil
@@ -862,7 +862,7 @@
         dmn {:execution-ctx (:ctx room) :config {:auth {:authorize (constantly true)}}}
         q dh/q]
     (try
-      (binding [spindel/*world* (:ctx room)]
+      (spindel/with-world (:ctx room)
         (rreg/register! room)
         (run-traces/ensure-connection! room)
         (with-redefs [episode/attempts (fn [& _] [attempt])

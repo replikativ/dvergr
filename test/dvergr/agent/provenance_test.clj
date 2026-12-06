@@ -64,7 +64,7 @@
 
 (defn- with-room [id f]
   (let [room (d/make-room {:id id :ctx (rctx/world) :store (memory/make)})]
-    (try (binding [spindel/*world* (:ctx room)]
+    (try (spindel/with-world (:ctx room)
            (rreg/register! room)
            (f room))
          (finally (d/close-room! room)))))

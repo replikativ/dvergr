@@ -1674,9 +1674,9 @@
                     model-chat/chat (fn [_ _]
                                       (throw (ex-info (str "API error 400: " leak)
                                                       {:status 400 :message leak})))]
-        (let [handle (binding [spindel/*world* (:ctx room)]
+        (let [handle (spindel/with-world (:ctx room)
                        (program/hire! room team :worker {:task "fault" :settlement :discard}))
-              result (binding [spindel/*world* (:ctx room)] (try @handle (catch Throwable t t)))
+              result (spindel/with-world (:ctx room) (try @handle (catch Throwable t t)))
               durable (run/run room (program/run-id handle))
               failure (get-in result [:run/metrics :failure])]
           (is (= :failed (:run/status result)) (pr-str result))
@@ -1695,10 +1695,10 @@
                                  :program {:kind :llm :max-model-steps 1}})
         protocol {:run (fn [_] (throw (ex-info (str "API error 400: " leak) {:status 400})))}]
     (try
-      (let [handle (binding [spindel/*world* (:ctx room)]
+      (let [handle (spindel/with-world (:ctx room)
                      (program/hire-prepared-in! room room team :candidate
                                                 {:task "fault" :settlement :discard} nil protocol))
-            owned (binding [spindel/*world* (:ctx room)] (program/owned-result handle))
+            owned (spindel/with-world (:ctx room) (program/owned-result handle))
             result (try (spindel/value owned 30000 ::timeout) (catch Throwable t t))
             durable (run/run room (program/run-id handle))]
         (is (= :failed (:run/status durable)))
@@ -1715,11 +1715,11 @@
                                  :program {:kind :llm :max-model-steps 1}})
         protocol {:run (fn [_] {:done true})}
         context-id (fn [task]
-                     (let [handle (binding [spindel/*world* (:ctx room)]
+                     (let [handle (spindel/with-world (:ctx room)
                                     (program/hire-prepared-in! room room team :candidate
                                                                {:task task :settlement :discard}
                                                                nil protocol))
-                           owned (binding [spindel/*world* (:ctx room)] (program/owned-result handle))
+                           owned (spindel/with-world (:ctx room) (program/owned-result handle))
                            result (spindel/value owned 30000 ::timeout)]
                        (is (= :completed (:run/status result)) (pr-str result))
                        (get-in result [:run/metrics :context-id])))]
