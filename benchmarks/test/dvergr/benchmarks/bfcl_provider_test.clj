@@ -37,7 +37,7 @@
   (with-redefs-fn {#'model-registry/registry (atom @model-registry/registry)
                    #'model-providers/providers (atom @model-providers/providers)}
     (fn []
-      (model-registry/register-model! {:id scripted-model :provider :bfcl-scripted})
+      (model-registry/register-model! {:id scripted-model :provider :bfcl-scripted :free? true})
       (model-providers/register! :bfcl-scripted (claude-code/create {}))
       (f))))
 
