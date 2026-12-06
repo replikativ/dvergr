@@ -242,7 +242,9 @@
                     {:type ::invalid-public-checks :public-checks public-checks})))
   (->Evaluator (cond-> {:verifier/id id :verifier/version version}
                  (some? basis) (assoc :verifier/basis basis))
-               observe verify capture tier (set public-checks)))
+               ;; a fresh ordinary set: membership is equality, whatever
+               ;; comparator a caller's sorted set brought
+               observe verify capture tier (into #{} public-checks)))
 
 (defn make-world-setup
   "Create a process-local trusted preparer for one exact world setup.
@@ -500,8 +502,7 @@
                     ;; the seed is public (a trajectory's narrow view): an
                     ;; integer every reader reads exactly, a JSON one too
                     (when (and (contains? (:faults fx) :seed)
-                               (not (let [x (get-in fx [:faults :seed])]
-                                      (and (int? x) (<= -9007199254740991 x 9007199254740991)))))
+                               (not (environment/public-seed? (get-in fx [:faults :seed]))))
                       [:seed])
                     (when-let [r (get-in fx [:faults :rate])]
                       (when-not (and (number? r) (<= 0 r 1)) [:rate]))
@@ -591,16 +592,29 @@
   (and (string? id)
        (some? (try (model-registry/get-model id) (catch Exception _ nil)))))
 
+(def ^:private other-label
+  "The label a public spend folds unknown models' parts under."
+  "other")
+
 (defn- public-spend
-  "Spend `s` with its parts of models the registry does not know
-   (`public-label?`) folded into one part, `other`."
-  [s]
+  "Spend `s` (public metric `k`) with its parts of models the registry does
+   not know (`public-label?`) folded into one part, `other-label`, and
+   combined with the part of a registered model of that id, if any:
+   neither replaces the other. `s` is checked first, as certification
+   checks the metric (`environment/public-metric-types`), so folding never
+   makes a malformed spend well-formed (two negative costs summing to a
+   valid one); a token count one part did not report (nil) leaves the
+   folded count unreported (`dvergr.agent.spend/total`)."
+  [k s]
   (when s
-    (let [{known true unknown false} (group-by #(public-label? (key %)) (:by-model s))]
+    (when-not ((get environment/public-metric-types k) s)
+      (throw (ex-info (str "Public metric " k " has the wrong type")
+                      {:type ::environment/invalid-public-metric :metric k})))
+    (let [{known true unknown false} (group-by #(public-label? (key %)) (:by-model s))
+          folded (when (seq unknown) (spend/total (map #(dissoc (val %) :by-model) unknown)))]
       (cond-> (assoc s :by-model (into {} known))
-        (seq unknown)
-        (assoc-in [:by-model "other"]
-                  (dissoc (spend/total (map #(dissoc (val %) :by-model) unknown)) :by-model))))))
+        folded (update-in [:by-model other-label]
+                          #(dissoc (spend/total [(some-> % (dissoc :by-model)) folded]) :by-model))))))
 
 (defn- certification-candidate
   [{:keys [room world-room setup-evidence execution-evidence definition evaluator agent run-id
@@ -660,7 +674,10 @@
                                (get-in definition [:environment/limits :timeout-ms])
                                " ms")}
                   failure)
-        public-checks (vec (sort (filter (:public-checks evaluator) (keys checks))))
+        ;; membership in an ordinary set (`make-evaluator`; again here, for
+        ;; an Evaluator assembled without it): a sorted set's comparator
+        ;; could admit a key it does not hold
+        public-checks (vec (sort (filter (into #{} (:public-checks evaluator)) (keys checks))))
         ;; the certification boundary: each public metric from its owner's
         ;; record (`environment/public-metric-types`)
         measured (merge
@@ -671,9 +688,9 @@
                   {:failure failure
                    :timed-out? (boolean timeout?)
                    :verifier-trust (:tier evaluator)
-                   :spend (public-spend attempt-spend)
+                   :spend (public-spend :spend attempt-spend)
                    ;; absent when the judging recorder saw no call
-                   :judge-spend (public-spend judge-spend)
+                   :judge-spend (public-spend :judge-spend judge-spend)
                    :effects (:metrics log)
                    :public-checks (when (seq public-checks) public-checks)
                    ;; what the verifier measured beside its checks (which
@@ -690,7 +707,7 @@
                   :elapsed-ms elapsed-ms
                   ;; the host's metrics (none public: `preflight`) and what
                   ;; the evaluation knows of the execution beside them
-                  :metrics (merge extra-metrics (apply dissoc metrics public-keys))
+                  :metrics (merge (into {} extra-metrics) (apply dissoc (into {} metrics) public-keys))
                   :checks checks
                   :reward reward}
            (contains? evidence :result) (assoc :result (:result evidence))
@@ -996,8 +1013,9 @@
     (throw (ex-info "Evaluation :metrics must be a portable map"
                     {:type ::invalid-metrics :metrics metrics})))
   ;; the public metrics are their owners' (`environment/public-metric-types`),
-  ;; whatever value the host names
-  (when-let [owned (seq (filter #(contains? metrics %) (keys environment/public-metric-types)))]
+  ;; whatever value the host names; asked of an ordinary map (a sorted
+  ;; map's comparator could hide a key it holds), as certification merges one
+  (when-let [owned (seq (filter #(contains? (into {} metrics) %) (keys environment/public-metric-types)))]
     (throw (ex-info "Evaluation :metrics names metrics only their owners record"
                     {:type ::owned-metrics :metrics (set owned)})))
   (let [world-setup (require-matching-setup! definition world-setup)
@@ -1272,37 +1290,27 @@
       (.put ^java.util.Map settlement-outcomes task settlement-outcome)
       task)))
 
-(def ^:private cell-indexes
-  "Each ExperimentDef's candidates by id and environments by content id,
-   built once per ExperimentDef a runner holds (`evaluate-cell`)."
-  (java.util.Collections/synchronizedMap (java.util.WeakHashMap.)))
-
-(defn- cell-index [experiment]
-  (or (.get ^java.util.Map cell-indexes experiment)
-      (let [index {:candidates (into {} (map (juxt :candidate/id identity)) (:experiment/candidates experiment))
-                   :environments (into {} (map (juxt :environment/content-id identity))
-                                       (get-in experiment [:experiment/dataset :dataset/environments]))}]
-        (.put ^java.util.Map cell-indexes experiment index)
-        index)))
-
 (defn evaluate-cell
   "Internal (the experiment runner's, `dvergr.agent.experiment`): `evaluate`
-   one cell of ExperimentDef `experiment`, `job` naming it
-   (`{:candidate-id :environment-content-id :repetition}`). The cell is
-   admitted first: its candidate and environment are the ExperimentDef's,
-   its repetition an integer below the ExperimentDef's count, and `team`'s
-   AgentDef for the candidate the exact one it names (its content id). What
-   runs is derived from the admitted cell (the candidate's AgentDef, the
-   EnvironmentDef), and the receipt records the cell with its key in `room`
+   one cell of an ExperimentDef, `cells` its cells as the run that validated
+   it indexed them (`experiment/cell-index`: its content id, repetitions,
+   candidates by id and environments by content id, built once per run and
+   held by it alone), `job` naming the cell (`{:candidate-id
+   :environment-content-id :repetition}`). The cell is admitted first: its
+   candidate and environment are the ExperimentDef's, its repetition an
+   integer below the ExperimentDef's count, and `team`'s AgentDef for the
+   candidate the exact one it names (its content id). What runs is derived
+   from the admitted cell (the candidate's AgentDef, the EnvironmentDef),
+   and the receipt records the cell with its key in `room`
    (`environment/public-metric-types`). `evaluator` and `opts` as
    `evaluate`."
   {:no-doc true}
-  [room team experiment {:keys [candidate-id environment-content-id repetition]} evaluator opts]
-  (let [{:keys [candidates environments]} (cell-index experiment)
+  [room team cells {:keys [candidate-id environment-content-id repetition]} evaluator opts]
+  (let [{:keys [content-id repetitions candidates environments]} cells
         candidate (get candidates candidate-id)
         definition (get environments environment-content-id)
-        n (:experiment/repetitions experiment)]
-    (when-not (and candidate definition (uuid? (:experiment/content-id experiment))
+        n repetitions]
+    (when-not (and candidate definition
                    (int? repetition) (int? n) (<= 0 repetition) (< repetition n))
       (throw (ex-info "Experiment cell is not one of its ExperimentDef's"
                       {:type ::unadmitted-cell :candidate-id candidate-id
@@ -1312,6 +1320,6 @@
         (throw (ex-info "Roster AgentDef is not the experiment candidate's"
                         {:type ::unadmitted-cell :candidate-id candidate-id}))))
     (evaluate* room team (:candidate/agent candidate) definition evaluator opts
-               {:experiment-content-id (:experiment/content-id experiment)
+               {:experiment-content-id content-id
                 :experiment-candidate candidate-id
                 :experiment-repetition (long repetition)})))

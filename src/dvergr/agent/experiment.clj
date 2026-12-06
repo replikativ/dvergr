@@ -309,6 +309,22 @@
   [attempt]
   (boolean (get-in attempt [:attempt/receipt :attempt/metrics :inputs-drifted?])))
 
+(defn- cell-index
+  "The cells of ExperimentDef `experiment`, validated
+   (`validate-experiment`): its content id and repetitions, its candidates
+   by id and environments by content id. A run builds it once and gives it
+   to its cells (`evaluation/evaluate-cell`): each cell runs what this
+   run's ExperimentDef holds, never what an equal one another run held (an
+   ExperimentDef equal by `=` may hold a task with its keys in another
+   order, or other metadata)."
+  [experiment]
+  (let [experiment (validate-experiment experiment)]
+    {:content-id (:experiment/content-id experiment)
+     :repetitions (:experiment/repetitions experiment)
+     :candidates (into {} (map (juxt :candidate/id identity)) (:experiment/candidates experiment))
+     :environments (into {} (map (juxt :environment/content-id identity))
+                         (get-in experiment [:experiment/dataset :dataset/environments]))}))
+
 (defn- cell-task
   "One cell, as a task (a child of the caller's run). With `contain?`
    (complete-only experiments) a cell whose evaluation fails to certify
@@ -318,7 +334,7 @@
    `experiment-job` describes it) is asked when the cell is about to start: a
    refused cell does not run and becomes a `:refused` result (a governor's
    decision, e.g. a subscription allowance; resuming runs it later)."
-  [room team evaluators capabilities opts experiment job on-result contain? admit predicted]
+  [room team evaluators capabilities opts experiment cells job on-result contain? admit predicted]
   (let [definition (:environment job)
         candidate (:candidate job)]
     (spindel/task
@@ -327,7 +343,7 @@
        ;; One cell's failure to certify is that cell's, not the experiment's.
        (let [result (try
                       (assoc (spindel/await
-                              (evaluation/evaluate-cell room team experiment
+                              (evaluation/evaluate-cell room team cells
                                                         {:candidate-id (:candidate/id candidate)
                                                          :environment-content-id (:environment/content-id definition)
                                                          :repetition (:repetition job)}
@@ -916,7 +932,9 @@
      (invalid! "Experiment parallelism exceeds the host admission ceiling"
                ::parallelism-exceeds-ceiling
                {:parallelism parallelism :max-parallelism max-parallelism}))
-   (let [attempt-count (* (count (:experiment/candidates experiment))
+   (let [;; this run's cells, indexed once for them alone
+         cells (cell-index experiment)
+         attempt-count (* (count (:experiment/candidates experiment))
                           (count (get-in experiment
                                          [:experiment/dataset
                                           :dataset/environments]))
@@ -968,7 +986,7 @@
             ;; `run-admitted` starts it
                     cell-fns (mapv (fn [job]
                                      #(cell-task room team evaluators capabilities
-                                                 base-evaluation-opts experiment job on-result
+                                                 base-evaluation-opts experiment cells job on-result
                                                  (boolean complete-only?) admit
                                                  (get current [(get-in job [:candidate :candidate/id])
                                                                (get-in job [:environment :environment/content-id])])))

@@ -236,6 +236,13 @@
            (and (map? (:denials e)) (every? nat-int? (vals (:denials e)))))
        (or (nil? (:log e)) (string? (:log e)))))
 
+(defn public-seed?
+  "Whether `x` is a fault seed a trajectory shows (`dvergr.agent.evaluation`
+   admits no other): an integer every reader reads exactly, a JSON one too,
+   within ±(2^53 - 1)."
+  [x]
+  (and (int? x) (<= -9007199254740991 x 9007199254740991)))
+
 (def public-metric-types
   "The public metrics of a receipt, with their types: every metric a
    trajectory reads (`dvergr.agent.trajectory`), directly or through a field
@@ -384,6 +391,9 @@
                 :as opts}
    metrics stamp]
   (validate-environment environment)
+  (doseq [[k v] [[:started-at started-at] [:elapsed-ms elapsed-ms]]]
+    (when (and (integer? v) (not (<= Long/MIN_VALUE v Long/MAX_VALUE)))
+      (invalid! (str "Attempt receipt " k " exceeds a long") ::invalid-attempt-time {k v})))
   (when-let [unknown (seq (remove attempt-option-keys (keys opts)))]
     (invalid! "Attempt receipt contains unknown keys"
               ::unknown-attempt-keys {:unknown (set unknown)}))
@@ -399,8 +409,10 @@
                          :attempt/provider provider
                          :attempt/model model
                          :attempt/status status
-                         :attempt/started-at started-at
-                         :attempt/elapsed-ms elapsed-ms
+                         ;; Longs, whatever integral box they came in
+                         ;; (the receipt schema's integers)
+                         :attempt/started-at (long started-at)
+                         :attempt/elapsed-ms (long elapsed-ms)
                          :attempt/metrics metrics
                          :attempt/checks checks
                          ;; certified as a double (a ratio, BigDecimal or
@@ -437,7 +449,9 @@
    called by `dvergr.agent.evaluation` and `dvergr.agent.conversation`
    only, each from the named owner's record."
   [environment opts measured]
-  (let [metrics (or (:metrics opts) {})
+  (let [;; fresh ordinary maps: a caller's sorted map would keep its
+        ;; comparator through every check and merge below
+        metrics (let [m (:metrics opts)] (if (map? m) (into {} m) (or m {})))
         measured (into {} (remove (comp nil? val)) measured)]
     (when (map? metrics) (public-metrics! metrics))
     (when-let [unknown (seq (remove public-metric-types (keys measured)))]

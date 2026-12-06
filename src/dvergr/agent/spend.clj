@@ -84,9 +84,14 @@
   [spend]
   (get spend :notional-microdollars (:microdollars spend 0)))
 
+(defn- add-count
+  "Two token counts summed; nil (a count not reported) when either is."
+  [a b]
+  (when (and a b) (+ a b)))
+
 (defn- merge-spend [a b]
   (cond-> {:microdollars (+ (:microdollars a 0) (:microdollars b 0))
-           :tokens (merge-with + (:tokens a {}) (:tokens b {}))
+           :tokens (merge-with add-count (:tokens a {}) (:tokens b {}))
            :by-model (merge-with merge-spend (:by-model a {}) (:by-model b {}))
            :priced? (and (:priced? a true) (:priced? b true))}
     ;; Only when one of them carries it: spends recorded before notional
@@ -158,7 +163,8 @@
              (or usages {})))
 
 (defn total
-  "Fold spends."
+  "Fold spends. A token count summed with one not reported (nil) is not
+   reported."
   [spends]
   (reduce merge-spend zero (remove nil? spends)))
 

@@ -9,7 +9,8 @@
    Room itself. The environment additionally posts one non-triggering effect
    row per tool effect (the exact result, which `:_activity` rows deliberately
    omit). Certification reuses the trusted evaluation types unchanged:
-   `environment/make-attempt-receipt` -> `attempt/make-attempt` ->
+   `environment/certify-receipt` (the certification boundary, with no
+   public metric measured: `certify!`) -> `attempt/make-attempt` ->
    `attempt/persist!`, and Scorecards via `experiment/make-scorecard`.
 
    Evidence names only rows of the experiment Room (the store requires
