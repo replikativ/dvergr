@@ -181,7 +181,10 @@
    Datahike invokes this with the serialized transaction snapshot. A concurrent
    retry therefore either creates the message or observes the winner and emits
    no datoms; it can never upsert over an immutable envelope after an unlocked
-   pre-read. The room timestamp belongs to the same decision."
+   pre-read. The room timestamp belongs to the same decision, and so does
+   the message's durable place in its chat (`:message/seq`,
+   `schema/assign-message-seq`): one past the chat's greatest on the writer's
+   basis, which a batch's earlier messages are already part of."
   [db entity room-touch]
   (if (dh/entity db [:message/id (:message/id entity)])
     []
@@ -203,7 +206,7 @@
                              :run-id message-run-id
                              :message-chat chat-id
                              :run-chat (:chat/id (:run/chat run))})))))
-      [entity room-touch])))
+      (conj (schema/assign-message-seq db entity) room-touch))))
 
 (defn- store-attention-if-absent
   "Transaction function preserving immutable attention identity under races."

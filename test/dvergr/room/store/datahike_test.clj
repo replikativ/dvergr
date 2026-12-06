@@ -11,6 +11,7 @@
             [dvergr.agent.experiment :as experiment]
             [dvergr.agent.roster :as roster]
             [dvergr.artifact :as artifact]
+            [dvergr.chat.context :as chat-context]
             [dvergr.chat.schema :as schema]
             [dvergr.room.store :as store]
             [dvergr.room.store.contract :as contract]
@@ -462,6 +463,32 @@
             "only the winning transaction emits message datoms")
         (is (= (:content (first writers)) (:content stored))
             "the losing transaction observes the winner instead of upserting")))))
+
+(deftest a-room-message-takes-its-durable-place-in-the-chat
+  (testing "the room store's writer assigns :message/seq, as a chat context's does"
+    (let [[conn st] (mem-store)
+          room-id :durable-order
+          [a b c d] (repeatedly 4 random-uuid)
+          seq-of (fn [id] (:message/seq (dh/pull @conn [:message/seq] [:message/id id])))
+          _ (store/-store-room! st room-id {:slug (name room-id) :title "T"})
+          chat-id (dh/q '[:find ?id . :in $ ?slug
+                          :where [?e :room/slug ?slug] [?e :chat/id ?id]]
+                        @conn (name room-id))]
+      ;; a later message with an earlier caller timestamp: the place is the
+      ;; write's, not the timestamp's
+      (is (= :inserted (store/-store-message! st room-id {:id a :from :alice :content "a" :ts 5000})))
+      (is (= :inserted (store/-store-message! st room-id {:id b :from :bob :content "b" :ts 1000})))
+      (testing "a batch's messages follow each other in its order"
+        (is (= [:inserted :inserted]
+               (store/store-messages! st room-id [{:id c :from :alice :content "c" :ts 900}
+                                                  {:id d :from :bob :content "d" :ts 800}]))))
+      (is (= [1 2 3 4] (mapv seq-of [a b c d])))
+      (testing "a retry keeps the message's place"
+        (is (= :duplicate (store/-store-message! st room-id {:id a :from :alice :content "a" :ts 5000})))
+        (is (= [:duplicate] (store/store-messages! st room-id [{:id b :from :bob :content "b" :ts 1000}])))
+        (is (= [1 2 3 4] (mapv seq-of [a b c d]))))
+      (testing "the durable chat reader orders room rows by their place"
+        (is (= [a b c d] (mapv :message/id (chat-context/read-messages conn chat-id))))))))
 
 (deftest run-lifecycle-contract
   (let [[_conn st] (mem-store)]

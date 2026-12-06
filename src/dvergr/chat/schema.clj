@@ -1953,7 +1953,7 @@
     tool-use-id (assoc :message/tool-use-id tool-use-id)
     turn-number (assoc :message/turn-number (long turn-number))))
 
-(defn- assign-message-seq
+(defn assign-message-seq
   "Transaction function: `msg` with `:message/seq` one past the greatest of
    its chat's messages in `db` (the writer's basis, so concurrent adds never
    share one). A message already in `db` (a retry of a write whose
