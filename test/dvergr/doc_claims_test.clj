@@ -201,7 +201,18 @@
                    n)]
     (set (concat defs records protocol-methods declared))))
 
-(def ^:private names-of (memoize (fn [ns-name] (some-> (source-of ns-name) defined-names))))
+(defn- exported-names
+  "The names a facade generates from a name table: spindel's
+   `org.replikativ.spindel.core` defines its vars and macros with
+   `(ms/export-api)` from `org.replikativ.spindel.impl.cps/exports`."
+  [src]
+  (when (str/includes? src "(ms/export-api)")
+    (when-let [cps (source-of "org.replikativ.spindel.impl.cps")]
+      (let [form (binding [*read-eval* false] (read-string (subs cps (str/index-of cps "(def exports"))))]
+        (set (for [[_ names] (second (nth form 3)) n names] (str n)))))))
+
+(def ^:private names-of
+  (memoize (fn [ns-name] (some-> (source-of ns-name) (as-> src (into (defined-names src) (exported-names src)))))))
 
 (def ^:private sandbox-names
   "The namespaces the SCI sandbox gives an agent (`sci/add-namespace!` in
