@@ -127,7 +127,7 @@
                 (cond-> {:id (:verifier/id ref) :version (:verifier/version ref)}
                   (:verifier/basis ref) (assoc :basis (:verifier/basis ref))))
     :limits {:timeout-ms (or timeout-ms (* 10 60 1000)) :cancel-timeout-ms 30000
-             :on-timeout :verdict}
+             :on-limit :verdict}
     :world (cond-> {:isolation :ctx :settlement :review}
              ;; the attempt world's effect handlers (dvergr.effects), e.g. a
              ;; search's speculative filter

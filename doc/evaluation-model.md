@@ -101,11 +101,19 @@ world is discarded, and the terminal Run stays in the store for diagnosis.
 | native LLM reached its deadline before handing a candidate request to its provider (`:provider-not-entered`) | no |
 | stopped at the deadline although its candidate had returned in time: the Run's own output missed it (`:late-publication`) | no |
 | completed by the deadline | yes, a verdict |
-| failed through the candidate itself (`:failure {:kind :model}`: no answer after a corrective retry, a step or budget bound) | yes, a verdict |
-| stopped at the deadline while its candidate ran, with `:on-timeout :verdict` | yes, a verdict (a model failure) |
-| stopped at the deadline while its candidate ran, with `:on-timeout :fault` (the default) | yes, a fault |
+| failed through the candidate itself (`:failure {:kind :model}`: no answer after a corrective retry, a step or budget bound without `:on-limit :fault`) | yes, a verdict |
+| stopped at the deadline while its candidate ran, with `:on-limit :verdict` | yes, a verdict (a model failure) |
+| stopped at the deadline while its candidate ran, with `:on-limit :fault` or none (the default) | yes, a fault |
+| stopped at its step or budget bound, with `:on-limit :fault` | yes, a fault |
 | failed on the path to the model (`:failure {:kind :infrastructure}`), or another program error | yes, a fault |
 | cancelled by someone else while its candidate ran | yes, a fault |
+
+An EnvironmentDef's `:on-limit` (`:fault` or `:verdict`) says what an Attempt
+stopped by a limit is, whichever limit stopped it: the deadline, the step bound or
+the budget. Without it a timeout is a fault and a step or budget stop a verdict.
+The receipt names the limit, `:stopped-by` (`:timeout`, `:model-steps`, `:budget`),
+and evaluators are told it (`:stopped-by`), so one may score the files a stopped
+Attempt left (a room workflow's `:score-on-limit`).
 
 A fault Attempt stays certified: it records what happened for diagnosis and
 for resume (a resumed experiment re-runs its cell). It is not a verdict

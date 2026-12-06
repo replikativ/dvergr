@@ -171,9 +171,8 @@
    EnvironmentDef verifier reference. `observe` receives durable execution
    facts (`:result :durable :room :world/room :run-id :environment :agent`,
    `:timed-out?` when the Run was cancelled at the environment's deadline,
-   `:step-limited?` when its LLM program stopped at its model-step bound
-   (the receipt's `:failure` says so: `:limit :max-model-steps`),
-   and the setup and execution evidence) and returns portable evidence; a
+   `:stopped-by`, the limit that stopped the Run (`stopped-by`: `:timeout`,
+   `:model-steps` or `:budget`), and the setup and execution evidence) and returns portable evidence; a
    `:spend` it returns (`dvergr.agent.spend`) is the Attempt's bill on the
    receipt, else the Run's own metrics are. Model calls `observe` makes (a
    judge's, charged with `resource/charge-usage!`) are paid by the wallet the
@@ -453,17 +452,18 @@
   (let [limits (:environment/limits definition)
         world (:environment/world definition)
         model-limits (select-keys limits [:max-model-steps :budget-dollars])]
-    (when-let [unknown (seq (remove (into #{:timeout-ms :cancel-timeout-ms :on-timeout
+    (when-let [unknown (seq (remove (into #{:timeout-ms :cancel-timeout-ms :on-limit
                                             :max-model-steps :budget-dollars :required-outputs}
                                           (:limit-keys protocol))
                                     (keys limits)))]
       (throw (ex-info "Evaluation environment contains unsupported limits"
                       {:type ::unsupported-evaluation-limits
                        :unknown (set unknown)})))
-    ;; :fault (default): a timed-out Attempt is re-run; :verdict: it is scored.
-    (when-not (contains? #{nil :fault :verdict} (:on-timeout limits))
-      (throw (ex-info "Environment :on-timeout must be :fault or :verdict"
-                      {:type ::invalid-on-timeout :on-timeout (:on-timeout limits)})))
+    ;; what an Attempt stopped by a limit is (`stopped-by`): :fault, re-run;
+    ;; :verdict, scored
+    (when-not (contains? #{nil :fault :verdict} (:on-limit limits))
+      (throw (ex-info "Environment :on-limit must be :fault or :verdict"
+                      {:type ::invalid-on-limit :on-limit (:on-limit limits)})))
     (when-let [unknown (seq (remove #{:isolation :settlement :resources :setup
                                       :protocol :effects}
                                     (keys world)))]
@@ -530,6 +530,19 @@
 
 (declare effect-log observation-payer certification-candidate)
 
+(defn- stopped-by
+  "The limit that stopped the Run (`result`), or nil when none did: the
+   environment's deadline (`timeout?`, `:timeout`), its LLM program's
+   model-step bound (`:model-steps`) or its budget (`:budget`), as the
+   program's failure names it (`:limit`)."
+  [result timeout?]
+  (if timeout?
+    :timeout
+    (case (get-in result [:run/metrics :failure :limit])
+      :max-model-steps :model-steps
+      :budget-dollars :budget
+      nil)))
+
 (defn- effect-log
   "What an Attempt's world did, for its metrics: how many effects, the
    denials by who decided them, how many may not be redone (`:once`), and,
@@ -564,6 +577,8 @@
   (let [;; the observation's model calls (a judge's), in their own charge
         ;; scope: observing this Run again does not charge them twice
         judging (resource/spending (observation-payer room durable) [:observe run-id])
+        stopped (stopped-by result timeout?)
+        on-limit (get-in definition [:environment/limits :on-limit])
         ;; a scope lease on the payer: a payer that is closing refuses the
         ;; observation before any provider call
         evidence (resource/with-spend-scope judging
@@ -579,9 +594,8 @@
                      :durable durable
                      ;; the Run was cancelled at the environment's deadline
                      :timed-out? (boolean timeout?)
-                     ;; the Run's program stopped at its model-step bound
-                     :step-limited? (= :max-model-steps
-                                       (get-in result [:run/metrics :failure :limit]))
+                     ;; the limit that stopped it, if one did
+                     :stopped-by stopped
                      :default (default-evidence {:result result
                                                  :durable durable})}))
         _ (when-not (and (map? evidence) (roster/data-value? evidence))
@@ -622,13 +636,20 @@
                              ;; what the verifier measured beside its checks
                              ;; (which cells mismatched, how many compared)
                              (seq verification) (assoc :verification verification)
-                             ;; An environment may count a timeout against the
-                             ;; candidate (a verdict: it did not finish in time)
-                             ;; rather than as a fault to re-run.
+                             ;; a limit stopped it: "scored at the limit", not
+                             ;; "finished"
+                             stopped (assoc :stopped-by stopped)
+                             ;; An environment may count a limit stop against
+                             ;; the candidate (`:on-limit :verdict`) or re-run
+                             ;; it (`:fault`). Unsaid, a timeout is a fault and
+                             ;; a step or budget stop a verdict (the program's
+                             ;; model failure).
                              (and timeout? (= :model (get-in metrics [:failure :kind])))
                              (dissoc :failure)
+                             (and (#{:model-steps :budget} stopped) (= :fault on-limit))
+                             (dissoc :failure)
                              (and timeout?
-                                  (= :verdict (get-in definition [:environment/limits :on-timeout]))
+                                  (= :verdict on-limit)
                                   (contains? #{nil :model} (get-in metrics [:failure :kind])))
                              (assoc :failure {:kind :model
                                               :cause (str "timed out after "
@@ -984,8 +1005,10 @@
    a matching `:world-setup` capability), a `:protocol` reference (with a
    matching `:protocol` capability) and `:effects` (the world's effect
    handlers: faults, record, read-only, admission, host lists, quota).
-   `:limits` may specify `:timeout-ms`, `:on-timeout` (`:fault`, the default,
-   or `:verdict`), for an `:llm` program `:max-model-steps`, `:budget-dollars`
+   `:limits` may specify `:timeout-ms`, `:on-limit` (what an Attempt stopped
+   by its deadline, model-step bound or budget is: `:fault`, re-run, or
+   `:verdict`, scored; unsaid, a timeout is a fault and a step or budget stop
+   a verdict), for an `:llm` program `:max-model-steps`, `:budget-dollars`
    and `:required-outputs` (absolute paths the task is scored on: a turn that
    ends without them is told once and continues), and the limit keys a
    protocol declares. `:cancel-timeout-ms` is accepted and has no effect: a

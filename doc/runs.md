@@ -458,7 +458,7 @@ The deadline's boundary is the candidate's return: the Run records when its task
 had the candidate program's value or failure, on the monotonic clock, against
 the deadline (`program/execution`, `:overdue-ms`). A Run that completed with an
 overdue return (its timer was processed late) fails certification as a host
-fault and discards the uncertified world, even with `:on-timeout :verdict`; so
+fault and discards the uncertified world, even with `:on-limit :verdict`; so
 does a Run stopped at its deadline after its candidate had returned in time
 (its own output was late). Neither rewrites the durable Run or manufactures a
 quality verdict ([evaluation-model.md](evaluation-model.md#what-is-certified)).

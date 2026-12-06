@@ -3,4 +3,4 @@
  :task "Read /inputs/brief.md, then /inputs/terms.edn, /inputs/invoices.csv, /inputs/bank.csv and /inputs/notes.md. Build a model of the company's receivables and cash, decide one action per open invoice, and forecast. Write /out/answer.edn as described in the brief, early and then improved: only the answer present when you stop is scored. Put your model under /out/model/ and your reasoning in /out/rationale.md. Do not browse or contact anyone."
  :capture ["/out"]
  :outputs ["/out/answer.edn"]
- :score-on-timeout true}
+ :score-on-limit true}

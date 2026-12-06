@@ -918,7 +918,9 @@
              ;; extend it, and a waiting Run cannot be certified: running out of
              ;; budget is then its verdict, scored like any failure.
              (if (= :deferred (some-> work-room :meta deref :settlement-policy))
-               (let [f {:kind :model :cause "budget exhausted" :model-step model-step}]
+               (let [f {:kind :model :cause "budget exhausted"
+                        ;; which limit stopped it, as data (`:limit`)
+                        :limit :budget-dollars :model-step model-step}]
                  (update-llm-metrics! rc assoc :failure f)
                  (throw (ex-info "LLM program exhausted its budget"
                                  {:type ::budget-exhausted
@@ -930,7 +932,7 @@
              (do (update-llm-metrics! rc assoc :failure
                                       {:kind :model :cause "model-step bound reached"
                                        ;; which limit stopped it, as data: an
-                                       ;; evaluator may score it (`:step-limited?`)
+                                       ;; evaluator may score it (`:stopped-by`)
                                        :limit :max-model-steps
                                        :model-step model-step})
                  (throw (ex-info "LLM program exceeded its model-step bound"
