@@ -148,7 +148,9 @@ protocol's own ends (tau2's `:max-steps`, the `:max-turns` of BIRD,
 SpreadsheetBench and AutomationBench) are not the candidate's limits: the
 Run completes with them. The multi-turn benchmark protocols (tau2, BIRD,
 SpreadsheetBench, AutomationBench) stop the candidate before a model call
-past its bound; BFCL's single exchange is within any bound. A protocol
+past its bound; a SpreadsheetBench search is one candidate Run, its
+particles taking their calls from one allowance. BFCL's single exchange is
+within any bound. A protocol
 cannot name another limit: whatever its `CandidateLimit` says, the stop is
 the step bound's.
 

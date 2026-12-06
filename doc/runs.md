@@ -81,7 +81,7 @@ failure). The reasons an `:agent-turn` Run ends with (`dvergr.discourse.llm`,
 | `:completed` | `:silent` | The reply opted for silence (`[SKIP]`, `[NO_REPLY]`, blank; `dvergr.discourse.enrichment/with-silence`). |
 | `:completed` | `:withheld` | A wrapper dropped the reply without giving a reason. |
 | `:completed` | another keyword | A wrapper dropped the reply and named its own reason (`withhold-reply!`). |
-| `:waiting` | `:budget-exhausted`, `:attention-suspended` | The turn stopped at a resumable boundary. |
+| `:waiting` | `:budget-exhausted`, `:attention-suspended` | The turn stopped at a resumable boundary, also when it posted a reply. |
 | `:failed` | `:error` | The turn or its handler threw. |
 | `:failed` | `:repeated-tool-call` | The turn repeated identical tool calls and results without progress. No placeholder is posted as an answer. |
 | `:failed` | `:reply-emission-failed` | Posting the reply failed. |
