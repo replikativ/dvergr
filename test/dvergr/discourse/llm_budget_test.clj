@@ -24,6 +24,9 @@
             [dvergr.discourse.llm :as llm]
             [dvergr.agent.process :as proc]
             [dvergr.agent.run :as run]
+            [dvergr.agent.turn :as turn]
+            [dvergr.chat.agent :as chat-agent]
+            [dvergr.model.providers :as providers]
             [dvergr.discourse.attention :as attention]
             [dvergr.room.store.memory :as memory]
             [dvergr.chat.accounting :as acct]
@@ -247,3 +250,74 @@
       (is (= [:racer] exhausted) "the turn ends on its budget, as the room is told")
       (is (= [:waiting :budget-exhausted] [(:run/status run) (:run/reason run)])
           "its reply is posted, and the Run waits on its budget (doc/runs.md)"))))
+
+(deftest a-spent-chat-launches-no-paid-call
+  ;; a new message on a chat whose budget is spent: neither its summary nor
+  ;; its candidate is called, whether it compacts beside the turn or before it
+  (doseq [strategy [:race-with-turn :sync-before-turn]]
+    (testing (name strategy)
+      (let [room (d/make-room {:id (keyword "spent" (str (name strategy) "-" (random-uuid)))
+                               :ctx (ctx/world) :store (memory/make)})
+            calls (atom {})
+            compactable? (atom false)]
+        (try
+          (registry/ensure-models-loaded!)
+          (registry/register-model! summarizer)
+          (with-redefs [providers/ensure-initialized! (constantly nil)
+                        chat-agent/messages->api-format (fn [messages _ _] messages)
+                        compaction/should-compact? (fn [& _] @compactable?)
+                        compaction/maybe-compact!
+                        (fn [_ & {:keys [model on-response]}]
+                          (when @compactable?
+                            (compaction/summarize-messages [] {:model model :provider :anthropic
+                                                               :on-response on-response})))
+                        ;; every call reports 20,000 input tokens: $0.02 at Haiku's
+                        ;; price, past the $0.01 budget
+                        model-chat/chat (fn [_ opts]
+                                          (swap! calls update (:model opts) (fnil inc 0))
+                                          {:content "an answer" :stop-reason :end-turn :tool-calls nil
+                                           :usage {:input-tokens 20000 :output-tokens 0}})]
+            (spindel/with-world (:ctx room)
+              (d/join room (llm/llm-agent
+                            {:id :spent
+                             :spec {:provider :anthropic :model "claude-haiku-4-5" :system-prompt "work"}
+                             :tools #{}
+                             :budget {:dollars 0.01}
+                             :compaction {:auto? true :strategy strategy :model (:id summarizer)}})))
+            (ask-and-wait room :spent 10000)
+            (is (= {"claude-haiku-4-5" 1} @calls) "the first message spends the budget")
+            ;; its history now needs compacting, and its budget is spent
+            (reset! compactable? true)
+            (spindel/with-world (:ctx room)
+              (d/post! room (d/message :human :spent "and now?")))
+            (let [deadline (+ (System/currentTimeMillis) 10000)]
+              (while (and (or (< (count (run/runs room)) 2) (seq (run/active-runs (:id room))))
+                          (< (System/currentTimeMillis) deadline))
+                (Thread/sleep 5)))
+            (is (= {"claude-haiku-4-5" 1} @calls) "neither the summarizer nor the candidate is called")
+            (is (some #(= [:waiting :budget-exhausted] [(:run/status %) (:run/reason %)])
+                      (run/runs room))
+                "the message's Run waits on its budget"))
+          (finally
+            (d/close-room! room)
+            (registry/unregister-model! (:id summarizer))))))))
+
+(deftest a-turn-on-a-spent-chat-launches-no-summary
+  ;; `run-agent-turn!`'s own compaction, for every caller: its summary is a
+  ;; paid call, not launched once the budget is spent
+  (let [w (ctx/world)
+        summaries (atom 0)]
+    (try
+      (spindel/with-world w
+        (let [c (turn/new-working-ctx {:execution-ctx w :title "spent" :budget-dollars 0.01})]
+          (swap! (:budget-signal c) update :used + 20000)
+          (with-redefs [providers/ensure-initialized! (constantly nil)
+                        chat-agent/messages->api-format (fn [messages _ _] messages)
+                        compaction/maybe-compact! (fn [& _] (swap! summaries inc) nil)
+                        model-chat/chat (fn [_ _] {:content "an answer" :stop-reason :end-turn :tool-calls nil
+                                                   :usage {:input-tokens 10 :output-tokens 0}})]
+            (cc/add-message! c {:role :user :content "go"})
+            (chat-agent/run-agent-turn! c {:provider :anthropic :model "claude-haiku-4-5"
+                                           :tools {} :auto-compact? true}))
+          (is (zero? @summaries))))
+      (finally (spindel/release-world! w)))))

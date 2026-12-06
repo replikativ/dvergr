@@ -667,8 +667,11 @@
          (loop [turn 0]
            (do
                              ;; the turn's own compaction: a child task, joined
-                             ;; with the turn
+                             ;; with the turn. Its summary is a paid call: none
+                             ;; is launched once the budget is spent (the
+                             ;; candidate's admission below ends the turn)
              (when (and race-compaction? (nil? @compaction)
+                        (not (host/blocking (cc/budget-exceeded? chat-ctx)))
                         (host/blocking (compaction/should-compact? chat-ctx)))
                (reset! compaction
                        (spindel/task

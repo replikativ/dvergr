@@ -296,7 +296,8 @@
     ;; Check for automatic compaction before turn. Its summary is a model
     ;; call of this turn: accounted in this chat, under its own model
     (let [summarized? (volatile! false)]
-      (when auto-compact?
+      ;; its summary is a paid call: none is launched once the budget is spent
+      (when (and auto-compact? (not (chat-ctx/budget-exceeded? chat-ctx)))
         (let [summarizer (summarizer-model compaction-model)
               account! (summary-accounting chat-ctx summarizer)]
           (compaction/maybe-compact! chat-ctx
