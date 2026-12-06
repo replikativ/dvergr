@@ -6,6 +6,7 @@
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
+            [clojure.tools.cli :as cli]
             [dvergr.agent.experiment.runner :as runner]
             [dvergr.catalog.room :as room-wf]
             [dvergr.catalog.room-run :as room-run]
@@ -15,6 +16,7 @@
             [dvergr.model.chat :as model-chat]
             [dvergr.model.providers :as providers]
             [dvergr.ops :as ops]
+            [dvergr.substrate.log :as log]
             [dvergr.substrate.paths :as paths]
             [dvergr.test-support]))
 
@@ -312,3 +314,35 @@
 
 (deftest the-default-home-is-under-dvergr-home
   (is (str/ends-with? (room-run/default-home "vat-codes") "workflow-runs/vat-codes")))
+
+(deftest the-step-limit-flag-overrides-the-bundle-s
+  (testing "--max-model-steps is bounded like an AgentDef's"
+    (let [parse #(cli/parse-opts ["--max-model-steps" %] @#'room-run/options)]
+      (is (= 200 (:max-model-steps (:options (parse "200")))))
+      (is (seq (:errors (parse "0"))))
+      (is (seq (:errors (parse "257"))))))
+  (testing "the shell hands it to benchmark!"
+    (let [seen (atom nil)]
+      (with-redefs [log/to-file! (constantly nil)
+                    room-run/benchmark! (fn [_ opts] (reset! seen opts) (throw (ex-info "stop here" {})))]
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"stop here"
+                              (room-run/-main (bundle-dir) "--models" "claude-haiku-4-5" "--max-model-steps" "200"
+                                              "--home" (tmp "dvergr-room-run-home-")))))
+      (is (= 200 (:max-model-steps @seen)))))
+  (testing "through catalog_benchmark it is the candidates' bound, over workflow.edn's"
+    (let [fs (assoc room-test/files "workflow.edn"
+                    (pr-str (assoc (read-string (get room-test/files "workflow.edn")) :max-model-steps 200)))
+          b (room-wf/bundle "competitors" fs)
+          {:keys [scorecard failed-cells]} (bench! (writer (atom 0) "Wato\nPromptQL\nDust\nBuzz\n") b
+                                                   (tmp "dvergr-room-run-home-")
+                                                   :repetitions 1 :max-model-steps 7)
+          exp (:scorecard/experiment scorecard)
+          agent-ids (fn [steps]
+                      (map :candidate/agent-content-id
+                           (:experiment/candidates
+                            (runner/experiment-def (assoc (room-wf/experiment-plan b {:models ["claude-haiku-4-5"]
+                                                                                      :max-model-steps steps})
+                                                          :id :any)))))]
+      (is (zero? failed-cells))
+      (is (= (agent-ids 7) (map :candidate/agent-content-id (:experiment/candidates exp))))
+      (is (not= (agent-ids 200) (agent-ids 7))))))

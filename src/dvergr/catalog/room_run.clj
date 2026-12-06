@@ -45,6 +45,8 @@
    [nil "--repetitions N" "Attempts per model" :default 1 :parse-fn #(Integer/parseInt %)]
    [nil "--budget-dollars USD" "Budget per attempt" :parse-fn #(Double/parseDouble %)]
    [nil "--timeout-ms MS" "Per attempt" :parse-fn #(Integer/parseInt %)]
+   [nil "--max-model-steps N" "Model steps per attempt (1-256; over workflow.edn's :max-model-steps, default 32)"
+    :parse-fn #(Integer/parseInt %) :validate [#(<= 1 % 256) "Must be from 1 to 256"]]
    [nil "--cases N" "A dataset's first N cases of a fixed shuffle (default all)" :parse-fn #(Integer/parseInt %)]
    [nil "--home DIR" (str "The dvergr home the experiment is kept in (default $DVERGR_HOME/workflow-runs/<bundle name>, "
                           "or workflow-runs/<bundle name> without DVERGR_HOME)")]
@@ -153,7 +155,7 @@
    Returns `{:home :room :job :experiment :scorecard (the Scorecard) :failed-cells
    :report (Markdown)}`. The failed-cell count is nil if the job ended without
    a cell result or its in-process summary expired. With `:check?`, returns `{:home :room :calibration}`."
-  [{:keys [name files] :as b} {:keys [home models repetitions budget-dollars timeout-ms cases check? fault-retries
+  [{:keys [name files] :as b} {:keys [home models repetitions budget-dollars timeout-ms max-model-steps cases check? fault-retries
                                       parallelism params prompt on-progress fake-models?]
                                :or {fault-retries 1} :as opts}]
   (when-not (re-matches #"[a-z0-9][a-z0-9-]*" (str name))
@@ -184,6 +186,7 @@
                             :repetitions (or repetitions 1)}
                      budget-dollars (assoc :budget-dollars (double budget-dollars))
                      timeout-ms (assoc :timeout-ms timeout-ms)
+                     max-model-steps (assoc :max-model-steps max-model-steps)
                      (number? cases) (assoc :cases cases)
                      (and cases (not (number? cases))) (assoc :case-ids (vec cases))
                      parallelism (assoc :parallelism parallelism)
@@ -265,6 +268,7 @@
                                                                 " (" phase ")")))}
                             (:budget-dollars options) (assoc :budget-dollars (:budget-dollars options))
                             (:timeout-ms options) (assoc :timeout-ms (:timeout-ms options))
+                            (:max-model-steps options) (assoc :max-model-steps (:max-model-steps options))
                             (:cases options) (assoc :cases (:cases options))))]
         (if (:check options)
           (do (prn (select-keys calibration [:ok? :problems]))

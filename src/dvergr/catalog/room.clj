@@ -4,7 +4,7 @@
    own workflows.
 
      workflow.edn   {:title :doc :task \"… {param} …\" :params {…} :profile
-                     :capture [\"/out\"] :timeout-ms}
+                     :capture [\"/out\"] :timeout-ms :max-model-steps}
      checker.clj    a namespace defining (check {:files :fetched :judgements
                     :params :gold}), and optionally (judge-requests {…}) →
                     [{:id :prompt}] for the `:judge` model
@@ -78,6 +78,10 @@
    ;; :frozen: the attempt's web is web.edn (`freeze`), not the internet
    [:web {:optional true} [:enum :live :frozen]]
    [:timeout-ms {:optional true} [:int {:min 1000}]]
+   ;; the candidate's model-step bound (an LLM program's :max-model-steps,
+   ;; same range); absent: the program default. A caller's
+   ;; :max-model-steps overrides it, as :timeout-ms
+   [:max-model-steps {:optional true} [:int {:min 1 :max 256}]]
    ;; a timed-out attempt is scored on the files it left, not given 0: for
    ;; tasks whose answer is a file kept up to date while the attempt works
    [:score-on-timeout {:optional true} :boolean]])
@@ -558,6 +562,7 @@
    :review (get-in b [:definition :review])
    :workflow/writes (get-in b [:definition :workflow/writes])
    :timeout-ms (or (:timeout-ms opts) (get-in b [:definition :timeout-ms]))
+   :max-model-steps (or (:max-model-steps opts) (get-in b [:definition :max-model-steps]))
    :evaluator (evaluator b opts)
    :environment-id (keyword "room-workflow" (:name b))})
 
@@ -586,7 +591,7 @@
 
 (defn experiment-plan
   "What `dvergr.agent.experiment.runner` needs to benchmark `b` on `models`."
-  [b {:keys [models budget-dollars timeout-ms prompt params tier judge-fn cases] :as opts}]
+  [b {:keys [models budget-dollars timeout-ms max-model-steps prompt params tier judge-fn cases] :as opts}]
   (let [setup (world-setup b)
         ;; `:cases`: a number, that many of a dataset's cases (the same
         ;; ones every time), or the case ids
@@ -601,7 +606,10 @@
         ev (evaluator b {:params params :tier tier :judge-fn judge-fn})
         {:keys [team ids]} (workflow/candidates {:models models
                                                  :profile (or (get-in b [:definition :profile]) "developer")
-                                                 :budget-dollars budget-dollars :prompt prompt})]
+                                                 :budget-dollars budget-dollars :prompt prompt
+                                                 ;; the caller's over the bundle's, as :timeout-ms
+                                                 :max-model-steps (or max-model-steps
+                                                                      (get-in b [:definition :max-model-steps]))})]
     {:benchmark :room-workflow
      :capabilities {:world-setup setup :evaluator ev}
      ;; a dataset bundle: one environment per case

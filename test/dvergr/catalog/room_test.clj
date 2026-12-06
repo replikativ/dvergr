@@ -430,3 +430,47 @@
                     (assoc program "fixture-pack.edn" pack "fixtures/docs/a.md" "inline")]]
       (is (seq (room-wf/check-files source :program)))
       (is (thrown? clojure.lang.ExceptionInfo (room-wf/bundle "task" source :program))))))
+
+(defn- with-definition [fs f & args]
+  (assoc fs "workflow.edn" (pr-str (apply f (read-string (get fs "workflow.edn")) args))))
+
+(defn- candidate-programs [plan]
+  (mapv :agent/program (vals (:roster/agents (:team plan)))))
+
+(deftest a-bundle-sets-its-candidates-step-limit
+  (let [stepped (room-wf/bundle "competitors" (with-definition files assoc :max-model-steps 200))
+        plain (room-wf/bundle "competitors" files)
+        opts {:models ["claude-haiku-4-5"]}]
+    (testing "workflow.edn's :max-model-steps is the candidate program's"
+      (is (= [200] (map :max-model-steps (candidate-programs (room-wf/experiment-plan stepped opts)))))
+      (is (= 200 (:max-model-steps (room-wf/plan stepped opts))) "and catalog_start's"))
+    (testing "a caller's :max-model-steps overrides it, as :timeout-ms does"
+      (is (= [64] (map :max-model-steps
+                       (candidate-programs (room-wf/experiment-plan stepped (assoc opts :max-model-steps 64))))))
+      (is (= 64 (:max-model-steps (room-wf/plan stepped (assoc opts :max-model-steps 64))))))
+    (testing "without one the program default applies: the candidate is the AgentDef it was"
+      (is (= [{:kind :llm :budget-dollars 0.5}] (candidate-programs (room-wf/experiment-plan plain opts)))))
+    (testing "the AgentDef's own bounds: 1 to 256"
+      (doseq [bad [0 257 2.5 "200"]]
+        (is (some #(str/includes? % ":max-model-steps")
+                  (room-wf/check-files (with-definition files assoc :max-model-steps bad)))
+            (pr-str bad)))
+      (is (empty? (room-wf/check-files (with-definition files assoc :max-model-steps 256))))
+      (is (empty? (room-wf/check-files (with-definition files assoc :max-model-steps 1)))))))
+
+(deftest a-step-limit-is-part-of-the-experiment-s-identity
+  (let [b (room-wf/bundle "competitors" files)
+        experiment (fn [steps]
+                     (dvergr.agent.experiment.runner/experiment-def
+                      (assoc (room-wf/experiment-plan b (cond-> {:models ["claude-haiku-4-5"]}
+                                                          steps (assoc :max-model-steps steps)))
+                             :id :competitors)))
+        [default e32 e200] (map experiment [nil 32 200])
+        agent-ids #(mapv :candidate/agent-content-id (:experiment/candidates %))]
+    (testing "results at 32 and at 200 steps are never one experiment"
+      (is (not= (agent-ids e32) (agent-ids e200)))
+      (is (not= (:experiment/content-id e32) (:experiment/content-id e200))))
+    (testing "the same limit is the same experiment"
+      (is (= (:experiment/content-id e200) (:experiment/content-id (experiment 200)))))
+    (testing "an explicit limit is not the default one: the AgentDef says which it ran with"
+      (is (not= (:experiment/content-id default) (:experiment/content-id e32))))))

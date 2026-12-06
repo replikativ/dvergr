@@ -25,7 +25,7 @@ A directory in the room's repository, `workflows/<name>/`:
 
 | File | What |
 |---|---|
-| `workflow.edn` | `{:title :doc :params {…defaults} :task "template with {param}" :profile :capture ["/out"] :outputs ["/out/answer.edn"] :timeout-ms :score-on-timeout}` |
+| `workflow.edn` | `{:title :doc :params {…defaults} :task "template with {param}" :profile :capture ["/out"] :outputs ["/out/answer.edn"] :timeout-ms :score-on-timeout :max-model-steps}` |
 | `checker.clj` | a namespace with `(check {:files … :params … :gold …}) → {:checks {k bool} :reward 0..1}`, over the files the Attempt left under the captured directories (receipts later) |
 | `gold.edn`, `fixtures/` | the reference facts and the documents a benchmark world starts from, or |
 | `generator.clj` | `(world seed opts) → {:docs … :gold …}`, for generated benchmark sets with splits |
@@ -39,6 +39,13 @@ An Attempt that runs past `:timeout-ms` scores 0, whatever it wrote. With `:scor
 true` it is scored on the files it left instead, its `:completed?` check false and its
 receipt marked timed out: for tasks whose answer is a file the agent keeps current while it
 works.
+
+`:max-model-steps` (an integer from 1 to 256, the bound an LLM AgentDef's program allows) is
+how many model steps a candidate may take in one Attempt; without it the program default, 32,
+applies. A caller's value overrides the bundle's, as for `:timeout-ms`: `catalog_benchmark`'s
+`max-model-steps` argument, `room-run --max-model-steps N`. The bound is part of the
+candidate's AgentDef, so it is part of the ExperimentDef's content id: results at two bounds
+are two experiments, never pooled.
 
 `:outputs` names the files the answer must be in. An LLM candidate that ends its turn while
 one is missing is told so once and continues, instead of finishing with nothing to score (a
@@ -236,7 +243,9 @@ Everything it keeps is in the home's stores: the bundle in the room's repository
 Attempts and Scorecard in the room's Datahike store. Running it again resumes, keeping cells
 that have a verdict made with the current inputs (the assembled system prompt, the tools, the
 resolved model: doc/running-benchmarks.md); cells that faulted run once more within the run. A
-changed bundle or model list is a new experiment in the same room, so its cells run afresh. `--cases N` takes the
+changed bundle or model list is a new experiment in the same room, so its cells run afresh. `--max-model-steps N` sets the
+candidates' model-step bound over the bundle's `:max-model-steps` (a different bound is a new
+experiment too); `--timeout-ms MS` likewise overrides the bundle's `:timeout-ms`, and `--budget-dollars USD` sets each attempt's budget. `--cases N` takes the
 first N cases of a dataset in a fixed shuffle (seed 20261001), so the same N gives the same
 cases every time. It prints each candidate's reward and two costs, then the report from
 `experiment_report` (to stdout, or to `--report FILE` when given), and exits 1 when cells did

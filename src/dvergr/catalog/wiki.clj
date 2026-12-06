@@ -643,7 +643,7 @@
    held-out split's key (`:test-key`, default the environment variable
    DVERGR_WIKI_TEST_KEY). v4 (`dvergr.catalog.wiki-v4`) runs on v3's worlds
    with its own task and checker and takes the same options."
-  [{:keys [models budget-dollars timeout-ms prompt version] :or {version 1} :as opts}]
+  [{:keys [models budget-dollars max-model-steps timeout-ms prompt version] :or {version 1} :as opts}]
   (cond
     (= 4 version) ((load/resolve! 'dvergr.catalog.wiki-v4/experiment-plan) opts)
     (= 3 version)
@@ -651,7 +651,8 @@
           ev (evaluator-v3 params)
           envs (environments-v3 setup ev (update opts :test-key #(or % (System/getenv "DVERGR_WIKI_TEST_KEY"))))
           {:keys [team ids]} (workflow/candidates {:models models :profile "developer"
-                                                   :budget-dollars budget-dollars :prompt prompt})]
+                                                   :budget-dollars budget-dollars :prompt prompt
+                                                   :max-model-steps max-model-steps})]
       {:benchmark :catalog-wiki
        :capabilities {:world-setup setup :evaluator ev}
        :environments envs
@@ -663,7 +664,7 @@
     :else (experiment-plan-v1-v2 opts)))
 
 (defn- experiment-plan-v1-v2
-  [{:keys [models budget-dollars timeout-ms prompt version] :or {version 1}}]
+  [{:keys [models budget-dollars max-model-steps timeout-ms prompt version] :or {version 1}}]
   (let [v2? (= 2 version)
         files (if v2? (fixtures-v2) (fixtures))
         setup (world-setup files)
@@ -671,7 +672,8 @@
              (evaluator-v2 (assoc params :gold (gold-v2)))
              (evaluator (assoc params :gold (gold))))
         {:keys [team ids]} (workflow/candidates {:models models :profile "developer"
-                                                 :budget-dollars budget-dollars :prompt prompt})]
+                                                 :budget-dollars budget-dollars :prompt prompt
+                                                 :max-model-steps max-model-steps})]
     {:benchmark :catalog-wiki
      :capabilities {:world-setup setup :evaluator ev}
      :environments [(environment setup ev {:timeout-ms timeout-ms :version version})]
