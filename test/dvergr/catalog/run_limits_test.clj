@@ -1,9 +1,9 @@
 (ns dvergr.catalog.run-limits-test
   "The limits that stop a Run, witnessed with fake models (no provider is
-   called: `model.chat/chat` is a function of the conversation): what its
-   budget counts (doc/agent-programs.md), the default model-step bound and
-   the interpreter version that names it, and how an Attempt stopped by a
-   limit is scored (doc/room-workflows.md, doc/evaluation-model.md)."
+   called: `model.chat/chat` is a function of the conversation): the default
+   model-step bound and the interpreter version that names it, and how an
+   Attempt stopped by a limit is scored and certified (doc/room-workflows.md,
+   doc/evaluation-model.md)."
   (:require [dvergr.agent.experiment.runner :as runner]
             [dvergr.agent.environment :as environment]
             [dvergr.agent.evaluation :as evaluation]
@@ -15,6 +15,8 @@
             [dvergr.catalog.room :as room-wf]
             [dvergr.chat.agent :as chat-agent]
             [dvergr.discourse :as d]
+            [dvergr.ops :as ops]
+            [malli.core :as m]
             [dvergr.model.chat :as model-chat]
             [dvergr.model.provider :as model-provider]
             [dvergr.model.providers :as providers]
@@ -47,10 +49,11 @@
   (count (filter #(= :tool-result (or (:role %) (:message/role %))) messages)))
 
 (defn- writer-model
-  "A candidate that writes the answer on its first call and reads it back on
-   every later one, `delay-ms` before each later call, every call reporting
-   `usage`. It ends its turn once the conversation holds `finish-after` tool
-   results; without it, never: a limit stops it."
+  "A candidate that writes the answer on its first call and a note of its
+   own on every later one (each call another: never a repeated call the
+   doom-loop guard stops), `delay-ms` before each later call, every call
+   reporting `usage`. It ends its turn once the conversation holds
+   `finish-after` tool results; without it, never: a limit stops it."
   [{:keys [usage delay-ms finish-after] :or {usage {:input-tokens 800 :output-tokens 50}}}]
   (fn [messages _opts]
     ;; the handoff to the transport, as a provider's send makes it
@@ -63,8 +66,8 @@
          :tool-calls [(if (zero? n)
                         {:id (str "w" (random-uuid)) :name "write_file"
                          :input {:path "/out/competitors.md" :content answer}}
-                        {:id (str "r" (random-uuid)) :name "read_file"
-                         :input {:path "/out/competitors.md"}})]}))))
+                        {:id (str "n" (random-uuid)) :name "write_file"
+                         :input {:path (str "/out/note-" n ".md") :content (str "note " n)}})]}))))
 
 (defn- counting-model
   "A candidate that evaluates `(+ 1 n)` at its n-th call, `delay-ms` before
@@ -107,7 +110,7 @@
     (first rs)))
 
 (def ^:private heavy
-  "4000 input tokens a call: $0.004 at Haiku's list price, so a $0.01 budget
+  "4000 input and 50 output tokens a call: $0.00425 at Haiku's price, so a $0.01 budget
    is spent after three calls."
   {:input-tokens 4000 :output-tokens 50})
 
@@ -179,44 +182,165 @@
     :observe (fn [{:keys [default]}] default)
     :verify (fn [_ _] {:checks {:observed? true} :reward 0.0})}))
 
-(defn- evaluate-stop
-  "The receipt of an evaluation of an LLM candidate with `program` options,
-   played by `model`, in an environment with `limits`."
-  [program limits model]
+(defn- evaluate!
+  "The result of evaluating `:candidate` of `team` in `env` under `evaluator`
+   (evaluate `opts`), its model calls answered by `model`
+   (`model.chat/chat`), in a fresh home and Room that `setup` (optional)
+   prepares; `store` (optional) is the Room's store."
+  [team env evaluator model & [opts setup store]]
   (let [prev (paths/home)]
     (paths/set-home! (home-dir))
     (sdb/reset-conn!)
-    (let [room (d/make-room {:id (keyword "run-limits" (str "stop-" (random-uuid)))
-                             :ctx (rctx/world) :store (memory/make)})
-          team (roster/make-agent (roster/make-roster)
-                                  {:id :candidate :tools #{:clojure-eval}
-                                   :model-policy {:provider :anthropic :model "claude-haiku-4-5"}
-                                   :program (merge {:kind :llm :auto-compact? false} program)})
-          env (environment/make-environment
-               {:id :run-limits/stop :task "count"
-                :verifier {:id :run-limits/stopped :version 1}
-                :limits (merge {:cancel-timeout-ms 2000} limits)
-                :world {:isolation :ctx :settlement :discard}})]
+    (let [id (keyword "run-limits" (str "eval-" (random-uuid)))
+          room (d/make-room {:id id :ctx (rctx/world) :store (if store (store id) (memory/make))})]
       (try
+        (when setup (setup room))
         (with-redefs [providers/ensure-initialized! (constantly nil)
                       chat-agent/messages->api-format (fn [messages _ _] messages)
                       model-chat/chat model]
           (spindel/with-world (:ctx room)
-            (:attempt-receipt (spindel/value (evaluation/evaluate room team :candidate env stop-evaluator)))))
+            (spindel/value (evaluation/evaluate room team :candidate env evaluator (or opts {})))))
         (finally
           (d/close-room! room)
           (sdb/reset-conn!)
           (paths/set-home! prev))))))
 
+(defn- candidate-team
+  "A team of one LLM `:candidate` with `program` options and `policy`
+   (default Haiku 4.5)."
+  [program & [policy tools]]
+  (roster/make-agent (roster/make-roster)
+                     {:id :candidate :tools (or tools #{:clojure-eval})
+                      :model-policy (or policy {:provider :anthropic :model "claude-haiku-4-5"})
+                      :program (merge {:kind :llm :auto-compact? false} program)}))
+
+(defn- stop-env [limits & [world]]
+  (environment/make-environment
+   {:id :run-limits/stop :task "count"
+    :verifier {:id :run-limits/stopped :version 1}
+    :limits (merge {:cancel-timeout-ms 2000} limits)
+    :world (merge {:isolation :ctx :settlement :discard} world)}))
+
+(defn- evaluate-stop
+  "The receipt of an evaluation of an LLM candidate with `program` options,
+   played by `model`, in an environment with `limits`."
+  [program limits model & [opts]]
+  (:attempt-receipt (evaluate! (candidate-team program) (stop-env limits) stop-evaluator model opts)))
+
+(def ^:private looping-program
+  "A SCI program that never returns: its own `:timeout-ms` (5 s; it runs from
+   the Run's start, world setup included) stops it."
+  {:kind :sci :source "(ns example.program)\n(defn main [_] (loop [] (recur)))"
+   :entrypoint 'example.program/main :args [] :timeout-ms 5000})
+
+(defn- evaluate-program-timeout
+  "The receipt of an evaluation of `looping-program` in an environment with
+   `limits` (a timeout longer than the program's own)."
+  [limits]
+  (:attempt-receipt
+   (evaluate! (roster/make-agent (roster/make-roster)
+                                 {:id :candidate :tools #{} :sandbox #{} :program looping-program})
+              (stop-env limits) stop-evaluator (fn [& _] (throw (ex-info "no model call" {}))))))
+
 (deftest without-on-limit-a-timeout-is-a-fault-and-a-step-or-budget-stop-a-verdict
   (doseq [[stopped-by program limits model unset explicit]
           [[:timeout {} {:timeout-ms 3000} (counting-model {:delay-ms 300}) false :verdict]
            [:model-steps {:max-model-steps 3} {:timeout-ms 60000} (counting-model {}) true :fault]
-           [:budget {:budget-dollars 0.01} {:timeout-ms 60000} (counting-model {:usage heavy}) true :fault]]
+           [:budget {:budget-dollars 0.01} {:timeout-ms 60000} (counting-model {:usage heavy}) true :fault]
+           [:program-timeout ::sci {:timeout-ms 60000} nil true :fault]]
           [label limits verdict?] [["unset: per cause" limits unset]
                                    [(str "explicit " explicit) (assoc limits :on-limit explicit) (not unset)]]]
     (testing (str (name stopped-by) ", :on-limit " label)
-      (let [r (evaluate-stop program limits model)]
+      (let [r (if (= ::sci program)
+                (evaluate-program-timeout limits)
+                (evaluate-stop program limits model))]
         (is (= stopped-by (get-in r [:attempt/metrics :stopped-by])) (pr-str (:attempt/metrics r)))
         (is (= verdict? (experiment/verdict? {:attempt/receipt r}))
             (if verdict? "a verdict: counted against the candidate" "a fault: the cell re-runs"))))))
+
+(deftest a-program-s-own-timer-is-a-limit-of-the-candidate
+  (let [r (evaluate-program-timeout {:timeout-ms 60000})
+        m (:attempt/metrics r)]
+    (is (= :program-timeout (:stopped-by m)))
+    (is (false? (:timed-out? m)) "not the environment's deadline")
+    (is (= {:timer :program :timeout-ms 5000} (:deadline m)) "the timer that fired, and how long it was")
+    (is (= {:kind :model :cause "timed out after 5000 ms (the program's own :timeout-ms)"} (:failure m)))
+    (is (experiment/verdict? {:attempt/receipt r}) "a verdict, by default"))
+  (testing "the environment's timeout is still the environment's, a fault by default"
+    (let [r (evaluate-stop {} {:timeout-ms 3000} (counting-model {:delay-ms 300}))
+          m (:attempt/metrics r)]
+      (is (= :timeout (:stopped-by m)))
+      (is (true? (:timed-out? m)))
+      (is (= {:timer :environment :timeout-ms 3000} (:deadline m))))))
+
+;; ---------------------------------------------------------------------------
+;; What the evaluation owns
+
+(deftest a-caller-cannot-say-which-limit-stopped-an-attempt
+  (let [r (evaluate-stop {} {:timeout-ms 60000} (counting-model {:finish-after 1})
+                         {:metrics {:stopped-by :budget :cell :a}})]
+    (is (= :completed (:attempt/status r)))
+    (is (not (contains? (:attempt/metrics r) :stopped-by)))
+    (is (= :a (get-in r [:attempt/metrics :cell])) "the caller's other metrics are kept")))
+
+(deftest the-retired-on-timeout-is-refused
+  (is (thrown-with-msg? Exception #":on-timeout is retired: use :on-limit"
+                        (stop-env {:timeout-ms 1000 :on-timeout :verdict})))
+  (is (thrown-with-msg? Exception #"cannot declare the retired :on-timeout"
+                        (evaluation/make-protocol {:id :run-limits/old :run (fn [_] nil)
+                                                   :limit-keys #{:on-timeout}}))))
+
+(deftest an-op-s-budget-is-positive-and-finite
+  (doseq [[op args] [[:catalog/benchmark {:workflow "x" :models ["m"]}]
+                     [:catalog/start {:workflow "x"}]
+                     [:workflow/attempt {:room "r" :task "t"}]]]
+    (testing (str op)
+      (is (m/validate (ops/malli-schema op) (assoc args :budget-dollars 0.5)))
+      (doseq [bad [0.0 -1.0 ##Inf ##NaN]]
+        (is (not (m/validate (ops/malli-schema op) (assoc args :budget-dollars bad))) (str bad)))
+      (is (map? (ops/input-schema op)) "it still projects to JSON Schema"))))
+
+;; ---------------------------------------------------------------------------
+;; An environment protocol's candidate
+
+(defn- protocol-of
+  "A protocol whose `:run` is `run`."
+  [run]
+  (evaluation/make-protocol {:id :run-limits/protocol :version 1 :run run}))
+
+(defn- protocol-env [protocol limits]
+  (stop-env limits {:protocol (evaluation/protocol-ref protocol)}))
+
+(deftest receipts-of-two-interpreter-versions-are-not-pooled-for-a-protocol-candidate
+  (let [p (protocol-of (fn [_] {:turns 1}))
+        evaluator (evaluation/make-evaluator
+                   {:id :run-limits/stopped :version 1
+                    :observe (fn [{:keys [default]}] default)
+                    :verify (fn [_ _] {:checks {:observed? true} :reward 1.0})})
+        team (candidate-team {})
+        env (protocol-env p {:timeout-ms 60000})
+        exp (experiment/make-experiment
+             {:id :run-limits/protocol-versions
+              :dataset (experiment/make-dataset {:id :run-limits/one :environments [env]})
+              :candidates (roster/agents team)
+              :repetitions 1})
+        prev (paths/home)
+        room (do (paths/set-home! (home-dir)) (sdb/reset-conn!)
+                 (d/make-room {:id :run-limits/protocol-versions :ctx (rctx/world) :store (memory/make)}))
+        run-exp #(with-redefs [providers/ensure-initialized! (constantly nil)]
+                   (spindel/with-world (:ctx room)
+                     @(experiment/run room team exp {(evaluation/evaluator-ref evaluator) evaluator}
+                                      {:protocols {(evaluation/protocol-ref p) p} :resume? true})))]
+    (try
+      (let [v12 (with-redefs [program/interpreter-version 12] (run-exp))
+            v13 (run-exp)
+            again (run-exp)]
+        (is (= 1 (count (:attempts v12))))
+        (is (not-any? :resumed? (:results v13)) "the version 12 cell runs again at version 13")
+        (is (every? :resumed? (:results again)) "and the version 13 one is kept")
+        (is (not= (set (map :attempt/id (:attempts v12))) (set (map :attempt/id (:attempts v13))))))
+      (finally
+        (d/close-room! room)
+        (sdb/reset-conn!)
+        (paths/set-home! prev)))))
+

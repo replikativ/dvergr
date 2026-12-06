@@ -394,7 +394,7 @@
                     ((:verify ev) nil ((:observe ev) (merge {:default {}} answer observed)))))
         scoring (assoc files "workflow.edn"
                        (pr-str (assoc (read-string (get files "workflow.edn")) :score-on-limit true)))]
-    (doseq [[limit status] [[:timeout :cancelled] [:model-steps :failed] [:budget :failed]]
+    (doseq [[limit status] [[:timeout :cancelled] [:program-timeout :cancelled] [:model-steps :failed] [:budget :failed]]
             :let [stopped {:result {:run/status status} :stopped-by limit}]]
       (testing (str "stopped by " limit ": by default it scores 0, whatever it wrote")
         (is (= 0.0 (:reward (verdict files stopped))))

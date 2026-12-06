@@ -36,10 +36,11 @@ A directory in the room's repository, `workflows/<name>/`:
 It is ordinary room content: versioned, forked and merged with the room, reviewable as a diff.
 
 An Attempt stopped by a limit (it runs past `:timeout-ms`, reaches its model-step bound
-`:max-model-steps`, or exhausts its budget) scores 0, whatever it wrote. With `:score-on-limit
+`:max-model-steps`, exhausts its budget, or a SCI program's own timer stops it) scores 0,
+whatever it wrote. With `:score-on-limit
 true` it is scored on the files it left instead, its `:completed?` check false: for tasks whose
 answer is a file the agent keeps current while it works. Either way its receipt says which limit
-stopped it, `:stopped-by` (`:timeout`, `:model-steps` or `:budget`), beside the cause (timed out:
+stopped it, `:stopped-by` (`:timeout`, `:program-timeout`, `:model-steps` or `:budget`), beside the cause (timed out:
 `:timed-out? true`; step bound: `:failure {:cause "model-step bound reached" :limit
 :max-model-steps}`; budget: `:failure {:cause "budget exhausted" :limit :budget-dollars}`), so a
 leaderboard can tell an Attempt that finished from one scored at a limit. Any other failure still

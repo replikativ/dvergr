@@ -551,6 +551,9 @@
      protocol
      (let [agent (pin-model agent)]
        (cond-> {:inputs/kind :protocol
+                ;; the interpreter runs the protocol's candidate: its limits
+                ;; and how a stop is certified are this version's
+                :interpreter-version interpreter-version
                 :protocol (:ref protocol)
                 :model (model-inputs (:agent/model-policy agent))}
          (:inputs protocol)
@@ -1460,15 +1463,18 @@
   (max 0 (long (Math/ceil (/ (- deadline-nanos (System/nanoTime)) 1000000.0)))))
 
 (defn- run-deadline
-  "The Run's one deadline (R8): the host's absolute `:deadline-nanos`, or a
-   SCI program's own `:timeout-ms` when that is earlier."
+  "The Run's one deadline (R8), `[nanos timer]`: the host's absolute
+   `:deadline-nanos` (`{:timer :host}`), or a SCI program's own `:timeout-ms`
+   when that is earlier (`{:timer :program :timeout-ms n}`); nil without
+   either."
   [rc agent]
   (let [sci-ms (when (= :sci (get-in agent [:agent/program :kind]))
                  (get-in agent [:agent/program :timeout-ms]))
-        sci (when sci-ms (+ (System/nanoTime) (* 1000000 (long sci-ms))))]
+        sci (when sci-ms (+ (System/nanoTime) (* 1000000 (long sci-ms))))
+        host (:deadline-nanos rc)]
     (cond
-      (and sci (:deadline-nanos rc)) (min sci (:deadline-nanos rc))
-      :else (or sci (:deadline-nanos rc)))))
+      (and sci (or (nil? host) (< sci host))) [sci {:timer :program :timeout-ms (long sci-ms)}]
+      host [host {:timer :host}])))
 
 (defn- record-outcome!
   "Record `value` as the Run's outcome in `outcome` (its work's end, or
@@ -1482,10 +1488,11 @@
    task (K5): on timeout the pipeline is the loser, cancelled and joined with
    this task; a deadline already expired starts no pipeline. Records the
    outcome in `outcome`; a cancelled Run records none."
-  [{:keys [rc agent outcome phase prepare-world! deadline-at] :as ctx}]
+  [{:keys [rc agent outcome phase prepare-world! deadline-at deadline-timer] :as ctx}]
   (spindel/task
-   (let [deadline (run-deadline rc agent)
+   (let [[deadline timer] (run-deadline rc agent)
          _ (reset! deadline-at deadline)
+         _ (reset! deadline-timer timer)
          ;; a deadline that expired before the Run's task started (a late
          ;; admission: the deadline covers admission too) leaves no time for
          ;; any work; started anyway, the pipeline would race a zero-length
@@ -1521,12 +1528,14 @@
    (with its value or its own failure), by how much that return missed the
    Run's deadline (`:overdue-ms`, monotonic clock, measured when the Run's
    task had the return), whether an LLM candidate reached the transport
-   (`:provider-entered?`), and whether every registered cleanup succeeded
-   (`:cleanup` `:ok` or `:failed`)."
-  [phase returned deadline provider-entry cleanup-error]
+   (`:provider-entered?`), whether every registered cleanup succeeded
+   (`:cleanup` `:ok` or `:failed`), and which timer the Run's deadline was
+   (`:deadline-timer`, `run-deadline`: the host's or the program's own)."
+  [phase returned deadline timer provider-entry cleanup-error]
   (cond-> {:phase phase
            :candidate-returned? (some? returned)
            :cleanup (if cleanup-error :failed :ok)}
+    timer (assoc :deadline-timer timer)
     provider-entry (assoc :provider-entered? @provider-entry)
     (and returned deadline (> (- (long returned) (long deadline)) 0))
     (assoc :overdue-ms (long (Math/ceil (/ (- (long returned) (long deadline)) 1000000.0))))))
@@ -1538,7 +1547,7 @@
    owns, so their wallets close first), the wallet's seal (or its await
    deadline), then the durable end and the result."
   [{:keys [control-room run-world id rc allocation-state completion outcome
-           phase prepare-world! returned deadline-at ended execution world-finish]}]
+           phase prepare-world! returned deadline-at deadline-timer ended execution world-finish]}]
   (try
     (let [cleanup-error
           (try
@@ -1572,7 +1581,8 @@
                  {:reason :cleanup-error :error cleanup-error}]
                 (:result o) [(:result o) (:finish-opts o)]
                 :else [{:run/id id :run/status :cancelled} {:reason stopped-reason}])
-              _ (reset! execution (execution-acknowledgement @phase @returned @deadline-at (:provider-entered? rc) cleanup-error))
+              _ (reset! execution (execution-acknowledgement @phase @returned @deadline-at @deadline-timer
+                                                             (:provider-entered? rc) cleanup-error))
               result (cond-> result metrics (assoc :run/metrics metrics))
               {:keys [result finish-opts]} (settlement-result run-world result)
               closure (await-run-wallet! control-room id allocation-state)
@@ -1805,7 +1815,7 @@
                :prepare-world! prepare-world! :completion completion
                :outcome outcome :phase phase :ended ended :execution execution
                :world-finish world-finish
-               :returned (atom nil) :deadline-at deadline-at}
+               :returned (atom nil) :deadline-at deadline-at :deadline-timer (atom nil)}
           started (try
                     ;; the fork room's runtime owns the Run's work (O1, F9)
                     (d/spawn-run-in! work-room #(run-task-body ctx))
