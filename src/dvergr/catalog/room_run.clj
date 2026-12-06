@@ -45,7 +45,7 @@
    [nil "--repetitions N" "Attempts per model" :default 1 :parse-fn #(Integer/parseInt %)]
    [nil "--budget-dollars USD" "Budget per attempt" :parse-fn #(Double/parseDouble %)]
    [nil "--timeout-ms MS" "Per attempt" :parse-fn #(Integer/parseInt %)]
-   [nil "--max-model-steps N" "Model steps per attempt (1-256; over workflow.edn's :max-model-steps, default 32)"
+   [nil "--max-model-steps N" "Model steps per attempt (1-256; over workflow.edn's :max-model-steps, default 128)"
     :parse-fn #(Integer/parseInt %) :validate [#(<= 1 % 256) "Must be from 1 to 256"]]
    [nil "--cases N" "A dataset's first N cases of a fixed shuffle (default all)" :parse-fn #(Integer/parseInt %)]
    [nil "--home DIR" (str "The dvergr home the experiment is kept in (default $DVERGR_HOME/workflow-runs/<bundle name>, "

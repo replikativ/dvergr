@@ -43,11 +43,13 @@ which limit stopped it (timed out: `:timed-out? true`; step bound: `:failure {:c
 answer is a file the agent keeps current while it works. Any other failure still scores 0.
 
 `:max-model-steps` (an integer from 1 to 256, the bound an LLM AgentDef's program allows) is
-how many model steps a candidate may take in one Attempt; without it the program default, 32,
+how many model steps a candidate may take in one Attempt; without it the program default, 128,
 applies. A caller's value overrides the bundle's, as for `:timeout-ms`: `catalog_benchmark`'s
 `max-model-steps` argument, `room-run --max-model-steps N`. The bound is part of the
 candidate's AgentDef, so it is part of the ExperimentDef's content id: results at two bounds
-are two experiments, never pooled.
+are two experiments, never pooled. The default is not in the AgentDef; a changed default comes
+with a new interpreter version (`dvergr.agent.program/interpreter-version`), which is part of
+every LLM Attempt's inputs id, so a resume runs the cells made under the old default again.
 
 `:outputs` names the files the answer must be in. An LLM candidate that ends its turn while
 one is missing is told so once and continues, instead of finishing with nothing to score (a

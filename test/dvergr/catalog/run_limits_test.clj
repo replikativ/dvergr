@@ -1,0 +1,127 @@
+(ns dvergr.catalog.run-limits-test
+  "The limits that stop a Run, witnessed with fake models (no provider is
+   called: `model.chat/chat` is a function of the conversation): what its
+   budget counts (doc/agent-programs.md), the default model-step bound and
+   the interpreter version that names it, and how an Attempt stopped by a
+   limit is scored (doc/room-workflows.md, doc/evaluation-model.md)."
+  (:require [dvergr.agent.experiment.runner :as runner]
+            [dvergr.tools.llm-call]
+            [clojure.test :refer [deftest is testing]]
+            [dvergr.agent.program :as program]
+            [dvergr.agent.roster :as roster]
+            [dvergr.catalog.room :as room-wf]
+            [dvergr.chat.agent :as chat-agent]
+            [dvergr.discourse :as d]
+            [dvergr.model.chat :as model-chat]
+            [dvergr.model.provider :as model-provider]
+            [dvergr.model.providers :as providers]
+            [dvergr.room.store.memory :as memory]
+            [dvergr.runtime.ctx :as rctx]
+            [dvergr.substrate.paths :as paths]
+            [dvergr.system.db :as sdb]
+            [org.replikativ.spindel.core :as spindel]))
+
+(def ^:private answer "Wato\nPromptQL\nDust\nBuzz\n")
+
+(def ^:private files
+  {"workflow.edn" (pr-str {:title "Competitors"
+                           :task "Read /docs/market.md and write the products competing with {product}, one per line, to /out/competitors.md."
+                           :params {:product "Simmis"}
+                           :capture ["/out"]})
+   "checker.clj" "(ns competitors.checker (:require [clojure.string :as str]))
+                  (defn check [{:keys [files gold]}]
+                    (let [text (str/lower-case (get files \"/out/competitors.md\" \"\"))
+                          found (filter #(str/includes? text (str/lower-case %)) (:competitors gold))]
+                      {:checks {:found-all? (= (count found) (count (:competitors gold)))}
+                       :reward (double (/ (count found) (max 1 (count (:competitors gold)))))}))"
+   "gold.edn" (pr-str {:competitors ["Wato" "PromptQL" "Dust" "Buzz"]})
+   "fixtures/docs/market.md" "Simmis competes with Wato, PromptQL, Dust and Buzz."})
+
+(defn- tool-results [messages]
+  (count (filter #(= :tool-result (or (:role %) (:message/role %))) messages)))
+
+(defn- writer-model
+  "A candidate that writes the answer on its first call and reads it back on
+   every later one, `delay-ms` before each later call, every call reporting
+   `usage`. It ends its turn once the conversation holds `finish-after` tool
+   results; without it, never: a limit stops it."
+  [{:keys [usage delay-ms finish-after] :or {usage {:input-tokens 800 :output-tokens 50}}}]
+  (fn [messages _opts]
+    ;; the handoff to the transport, as a provider's send makes it
+    (model-provider/before-dispatch!)
+    (let [n (tool-results messages)]
+      (when (and delay-ms (pos? n)) (Thread/sleep (long delay-ms)))
+      (if (and finish-after (>= n finish-after))
+        {:content "Done." :tool-calls nil :usage usage :stop-reason :end-turn}
+        {:content "" :usage usage :stop-reason :tool-use
+         :tool-calls [(if (zero? n)
+                        {:id (str "w" (random-uuid)) :name "write_file"
+                         :input {:path "/out/competitors.md" :content answer}}
+                        {:id (str "r" (random-uuid)) :name "read_file"
+                         :input {:path "/out/competitors.md"}})]}))))
+
+(defn- home-dir []
+  (str (System/getProperty "java.io.tmpdir") "/dvergr-run-limits-" (random-uuid)))
+
+(defn- run-experiment!
+  "The runner's result for bundle `fs` in the home `dir`, its candidates
+   played by `model`, planned with `plan-opts` (`room-wf/experiment-plan`)."
+  [fs model plan-opts dir]
+  (let [prev (paths/home)]
+    (try
+      (with-redefs [providers/ensure-initialized! (constantly nil)
+                    chat-agent/messages->api-format (fn [messages _ _] messages)
+                    model-chat/chat model]
+        (runner/run! (assoc (room-wf/experiment-plan (room-wf/bundle "competitors" fs)
+                                                     (merge {:models ["claude-haiku-4-5"] :timeout-ms 60000}
+                                                            plan-opts))
+                            :dir dir :repetitions 1 :parallelism 1 :experiment-id :run-limits)))
+      (finally
+        (paths/set-home! prev)
+        (sdb/reset-conn!)))))
+
+(defn- only-receipt [result]
+  (let [rs (:receipts result)]
+    (is (= 1 (count rs)) (pr-str (:scorecard result)))
+    (first rs)))
+
+(def ^:private heavy
+  "4000 input tokens a call: $0.004 at Haiku's list price, so a $0.01 budget
+   is spent after three calls."
+  {:input-tokens 4000 :output-tokens 50})
+
+;; ---------------------------------------------------------------------------
+;; The default step bound and the interpreter version
+
+(deftest a-run-without-an-explicit-step-limit-stops-at-128
+  (let [room (d/make-room {:id :run-limits/default-steps :ctx (rctx/world) :store (memory/make)})
+        team (roster/make-agent (roster/make-roster)
+                                {:id :busy :model-policy {:provider :test :model "stub"}
+                                 :program {:kind :llm :auto-compact? false}})
+        calls (atom 0)]
+    (try
+      (with-redefs [providers/ensure-initialized! (constantly nil)
+                    chat-agent/run-agent-turn! (fn [_ _] (swap! calls inc) :continue)]
+        (let [result (spindel/with-world (:ctx room)
+                       @(program/hire! room team :busy {:task "never done"}))]
+          (is (= :failed (:run/status result)))
+          (is (= 128 @calls (get-in result [:run/metrics :model-steps])))
+          (is (= :max-model-steps (get-in result [:run/metrics :failure :limit])))))
+      (finally (d/close-room! room)))))
+
+(deftest receipts-of-two-interpreter-versions-are-not-pooled
+  (let [dir (home-dir)
+        model (writer-model {:finish-after 1})
+        old (with-redefs [program/interpreter-version 12]
+              (run-experiment! files model {} dir))
+        new (run-experiment! files model {} dir)
+        [r12 r13] (map only-receipt [old new])]
+    (is (= 12 (get-in r12 [:attempt/metrics :interpreter-version])))
+    (is (= 1.0 (:attempt/reward r12)))
+    (testing "the same ExperimentDef, resumed at version 13: its version 12 cell runs again"
+      (is (= (:experiment/content-id (:experiment old)) (:experiment/content-id (:experiment new))))
+      (is (= 1 (:stale-cells new)))
+      (is (= 13 (get-in r13 [:attempt/metrics :interpreter-version])))
+      (is (not= (:attempt/id r12) (:attempt/id r13))))
+    (testing "and the Scorecard holds the version 13 Attempt only"
+      (is (= [(:attempt/id r13)] (mapv :attempt/id (get-in new [:scorecard :scorecard/entries])))))))

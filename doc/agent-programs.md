@@ -257,7 +257,7 @@ context assembly, compaction, tool dispatch, SCI isolation, cancellation,
 activity messages, and Run settlement; providers—including Codex and Claude
 subscription transports—only supply model responses.
 
-`:max-model-steps` bounds automatic model/effect integration (default 32,
+`:max-model-steps` bounds automatic model/effect integration (default 128,
 maximum 256). A step is one provider exchange, not a conversational turn and
 not Dvergr's scheduling clock. Reactive attention may queue, merge, observe,
 fork, or switch work around these discrete transport boundaries.

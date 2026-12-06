@@ -1626,7 +1626,7 @@
              [:prompt {:optional true} [:string {:description "the candidates' system prompt (default the workflow's)"}]]
              [:budget-dollars {:optional true} [:double {:description "budget per attempt in USD (default 0.50)"}]]
              [:timeout-ms {:optional true} [:int {:description "per attempt (default 10 minutes)"}]]
-             [:max-model-steps {:optional true} [:int {:min 1 :max 256 :description "model steps per attempt, the candidates' bound (default a room workflow's workflow.edn :max-model-steps, else 32)"}]]]
+             [:max-model-steps {:optional true} [:int {:min 1 :max 256 :description "model steps per attempt, the candidates' bound (default a room workflow's workflow.edn :max-model-steps, else 128)"}]]]
     :impl (fn [daemon {:keys [workflow models repetitions room] :as args}]
             (let [wf (or (get catalog/workflows (keyword workflow))
                          ;; a workflow defined in a room: "<room>/<name>"

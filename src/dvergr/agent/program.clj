@@ -61,9 +61,9 @@
    to a Participant is a separate, explicit speech act."
   :_runs)
 
-(def interpreter-version 12)
+(def interpreter-version 13)
 
-(def ^:private default-max-model-steps 32)
+(def ^:private default-max-model-steps 128)
 
 ;; ---------------------------------------------------------------------------
 ;; The Run's execution context (process-local, never durable or forked)
