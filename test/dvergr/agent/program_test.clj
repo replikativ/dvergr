@@ -1748,6 +1748,8 @@
           (is (uuid? (get-in result [:run/metrics :inputs-id])))
           (is (= {:provider :codex-subscription
                   :model "codex-subscription-sol"
+                  ;; an interactive Run counts the bill
+                  :budget-basis :billed
                   :model-steps 2
                   :usage {:used 0 :by-type {}}}
                  (dissoc (:run/metrics result) :prompt-id :inputs-id)))
@@ -2191,6 +2193,7 @@
               (is (= :cancelled (:run/status result)))
               (is (= {:provider :test
                       :model "stub"
+                      :budget-basis :billed
                       :usage {:used 0 :by-type {}
                               :unreported-types #{:input-tokens :output-tokens}}}
                      (dissoc (:run/metrics result)

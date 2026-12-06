@@ -24,8 +24,7 @@
    solved task compares across a subscription, a customer's own key and a
    paid run; the bill (`:microdollars`) stays what was paid."
   (:require [dvergr.agent.measurements :as measurements]
-            [dvergr.model.pricing :as pricing]
-            [dvergr.model.registry :as registry]))
+            [dvergr.model.pricing :as pricing]))
 
 (def ^:private token-keys
   ;; provider usage key -> canonical token key -> accounting resource type
@@ -64,17 +63,11 @@
   [model usage]
   (:microdollars (pricing/priced-usage model usage)))
 
-(defn- list-price-model
-  "The model whose list price `model`'s tokens are worth: its `:list-price-of`
-   (a subscription model), else itself."
-  [model]
-  (or (some-> model registry/get-model :list-price-of) model))
-
 (defn- notional
   "Microdollars `usage` would cost at list price, or nil when `model` has no
    list price model (then the notional cost is the cost)."
   [model usage]
-  (let [reference (list-price-model model)]
+  (let [reference (pricing/list-price-model model)]
     (when (not= reference model)
       (price reference usage))))
 

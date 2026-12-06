@@ -359,7 +359,7 @@
                      (pricing/priced-usage model usage))
           results (chat-ctx/account-priced-usage!
                    chat-ctx model priced
-                   {:settled? settled? :prompt-tokens (:input-tokens usage)
+                   {:usage usage :settled? settled? :prompt-tokens (:input-tokens usage)
                     :parts (cond-> [] (:input-tokens usage) (conj :input) (:output-tokens usage) (conj :output))})
           input-result (:input results)
           output-result (:output results)

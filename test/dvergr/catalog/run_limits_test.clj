@@ -15,6 +15,7 @@
             [dvergr.model.chat :as model-chat]
             [dvergr.model.provider :as model-provider]
             [dvergr.model.providers :as providers]
+            [dvergr.model.registry :as registry]
             [dvergr.room.store.memory :as memory]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.substrate.paths :as paths]
@@ -63,6 +64,19 @@
                         {:id (str "r" (random-uuid)) :name "read_file"
                          :input {:path "/out/competitors.md"}})]}))))
 
+(defn- counting-model
+  "A candidate that evaluates `(+ 1 n)` at its n-th call, every call
+   reporting `usage`, and ends its turn at call `finish-after`."
+  [{:keys [usage finish-after]}]
+  (fn [messages _opts]
+    (model-provider/before-dispatch!)
+    (let [n (tool-results messages)]
+      (if (>= n finish-after)
+        {:content "Done." :tool-calls nil :usage usage :stop-reason :end-turn}
+        {:content "" :usage usage :stop-reason :tool-use
+         :tool-calls [{:id (str "e" (random-uuid)) :name "clojure_eval"
+                       :input {:code (str "(+ 1 " n ")")}}]}))))
+
 (defn- home-dir []
   (str (System/getProperty "java.io.tmpdir") "/dvergr-run-limits-" (random-uuid)))
 
@@ -92,6 +106,68 @@
   "4000 input tokens a call: $0.004 at Haiku's list price, so a $0.01 budget
    is spent after three calls."
   {:input-tokens 4000 :output-tokens 50})
+
+;; ---------------------------------------------------------------------------
+;; The budget basis
+
+(def ^:private subscription
+  "A subscription model: it bills nothing per call, and its tokens are worth
+   Haiku's list price ($1/M input)."
+  {:id "test-subscription" :name "Test subscription" :provider :anthropic
+   :capabilities #{:tools :system-prompt :streaming} :context 200000 :max-output 32000
+   :pricing {:input 0 :output 0} :list-price-of "claude-haiku-4-5"})
+
+(defn- with-subscription [f]
+  (registry/ensure-models-loaded!)
+  (registry/register-model! subscription)
+  (try (f) (finally (registry/unregister-model! (:id subscription)))))
+
+(deftest a-subscription-run-is-bounded-by-its-notional-budget-in-an-evaluation-only
+  (with-subscription
+    (fn []
+      (testing "in an evaluation the budget counts the tokens at list price: it stops"
+        (let [r (only-receipt (run-experiment! files (writer-model {:usage heavy})
+                                               {:models [(:id subscription)] :budget-dollars 0.01}
+                                               (home-dir)))
+              m (:attempt/metrics r)]
+          (is (= :notional (:budget-basis m)) "the receipt records the basis")
+          (is (= {:kind :model :cause "budget exhausted" :limit :budget-dollars}
+                 (select-keys (:failure m) [:kind :cause :limit])))
+          (is (= :budget (:stopped-by m)))
+          (is (= 3 (:model-steps m)))
+          (is (zero? (get-in m [:spend :microdollars])) "the bill stays what was paid")
+          (is (<= 10000 (get-in m [:spend :notional-microdollars])))))
+      (testing "the same model in an interactive Run counts the bill: it is not stopped"
+        (let [room (d/make-room {:id :run-limits/interactive :ctx (rctx/world) :store (memory/make)})
+              team (roster/make-agent (roster/make-roster)
+                                      {:id :subscriber :tools #{:clojure-eval}
+                                       :model-policy {:provider :anthropic :model (:id subscription)}
+                                       :program {:kind :llm :budget-dollars 0.01 :auto-compact? false}})]
+          (try
+            (with-redefs [providers/ensure-initialized! (constantly nil)
+                          chat-agent/messages->api-format (fn [messages _ _] messages)
+                          model-chat/chat (counting-model {:usage heavy :finish-after 5})]
+              (let [result (spindel/with-world (:ctx room)
+                             @(program/hire! room team :subscriber {:task "write the list"}))
+                    m (:run/metrics result)]
+                (is (= :completed (:run/status result)) (pr-str (:failure m)))
+                (is (= :billed (:budget-basis m)))
+                (is (= 6 (:model-steps m)) "past the three steps its notional budget allows")
+                (is (zero? (get-in m [:usage :used])))))
+            (finally (d/close-room! room))))))))
+
+(deftest an-explicit-basis-is-part-of-the-agent-and-validated
+  (let [agent {:id :a :model-policy {:provider :test :model "stub"}}
+        team (fn [program] (roster/make-agent (roster/make-roster) (assoc agent :program program)))]
+    (is (= :notional (get-in (roster/agent (team {:kind :llm :budget-basis :notional}) :a)
+                             [:agent/program :budget-basis]))
+        "in the AgentDef, so in its content id")
+    (let [room (d/make-room {:id :run-limits/invalid-basis :ctx (rctx/world) :store (memory/make)})]
+      (try
+        (is (thrown-with-msg? Exception #":budget-basis"
+                              (spindel/with-world (:ctx room)
+                                (program/hire! room (team {:kind :llm :budget-basis :list}) :a {:task "x"}))))
+        (finally (d/close-room! room))))))
 
 ;; ---------------------------------------------------------------------------
 ;; The default step bound and the interpreter version

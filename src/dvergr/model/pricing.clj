@@ -91,6 +91,19 @@
        :microdollars nil
        :components (update-vals parts (fn [n] {:tokens n}))})))
 
+(defn list-price-model
+  "The model whose list price `model`'s tokens are worth: its `:list-price-of`
+   (a subscription model, which bills nothing per call), else itself."
+  [model]
+  (or (some-> model registry/get-model :list-price-of) model))
+
+(defn notional-usage
+  "The price of `usage` at list price: `priced-usage` under
+   `list-price-model`. For a model without `:list-price-of` it is its
+   own price."
+  [model usage]
+  (priced-usage (list-price-model model) usage))
+
 (def component-resource-types
   "The chat accounting resource type of each billed part."
   {:input :input-tokens

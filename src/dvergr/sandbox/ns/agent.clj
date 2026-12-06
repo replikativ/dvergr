@@ -72,6 +72,7 @@
           [:kind [:= :llm]]
           [:max-model-steps {:optional true} [:int {:min 1 :max 256}]]
           [:budget-dollars {:optional true} [:and 'number? 'pos?]]
+          [:budget-basis {:optional true} [:enum :billed :notional]]
           [:auto-compact? {:optional true} :boolean]
           [:compaction-model {:optional true} :string]]]])
 

@@ -44,7 +44,9 @@ stopped it, `:stopped-by` (`:timeout`, `:model-steps` or `:budget`), beside the 
 :max-model-steps}`; budget: `:failure {:cause "budget exhausted" :limit :budget-dollars}`), so a
 leaderboard can tell an Attempt that finished from one scored at a limit. Any other failure still
 scores 0. A room workflow's Attempts count a limit stop against the candidate (`:on-limit
-:verdict`, [evaluation-model.md](evaluation-model.md#what-is-certified)).
+:verdict`, [evaluation-model.md](evaluation-model.md#what-is-certified)). Their budget counts the
+tokens at list price (`:budget-basis :notional`, [agent-programs.md](agent-programs.md)), so a
+subscription candidate is bounded by `--budget-dollars` too.
 
 `:max-model-steps` (an integer from 1 to 256, the bound an LLM AgentDef's program allows) is
 how many model steps a candidate may take in one Attempt; without it the program default, 128,

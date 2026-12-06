@@ -271,6 +271,18 @@ stop (`:stopped-by :budget`,
 [evaluation-model.md](evaluation-model.md#what-is-certified)). Connecting measured
 provider usage to the Run's conserved wallet is a separate next contract.
 
+`:budget-basis` says what the budget counts: `:billed`, the bill, or `:notional`,
+the same tokens at list price (a subscription model's registry entry names the
+API model its tokens are worth, `:list-price-of`; for a priced model both are the
+same). A subscription model bills nothing per call, so only a notional budget
+bounds it. Without the key a Run under deferred settlement (an evaluation, so
+every experiment and benchmark Attempt) counts `:notional` and is
+resource-bounded and comparable whatever pays for its calls; an interactive Run
+counts `:billed` and is not stopped by money it does not spend. Given in the
+AgentDef, the basis is part of its identity, like the step bound. The Run's
+metrics, and so its Attempt's receipt, record it (`:budget-basis`); the receipt's
+`:spend` keeps the bill as `:microdollars`.
+
 ## Conserved resource delegation
 
 When the Room has a Datahike resource store, `hire!` may atomically split a

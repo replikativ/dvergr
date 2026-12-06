@@ -586,7 +586,7 @@
   (when (some? inputs) (hasch/uuid [:dvergr/run-inputs inputs])))
 
 (defn- new-program-context
-  [control-room work-room run-id agent budget-dollars chat-id rc]
+  [control-room work-room run-id agent budget-dollars budget-basis chat-id rc]
   (let [system-id (room-context/room-system-id work-room)
         ;; Model messages, tool results, authorization receipts, and costs are
         ;; control-plane evidence. Keep that trace in the parent even when the
@@ -604,6 +604,7 @@
                    :agent-id (:agent/id agent)
                    :sandbox-extensions (:agent/sandbox agent)
                    :budget-dollars budget-dollars
+                   :budget-basis budget-basis
                    :db-conn work-db
                    :trace-conn trace-db
                    :kb-conn (when system-id (system-rooms/room-kb-conn (:ctx work-room) system-id))
@@ -667,7 +668,7 @@
 
 (defn- init-llm-runtime!
   "Host work: build an LLM Run's working context, tools and model inputs."
-  [control-room work-room run-id chat-id agent task rc limits budget-dollars]
+  [control-room work-room run-id chat-id agent task rc limits budget-dollars budget-basis]
   (when-let [expected (get-in agent [:agent/program :provider-policy])]
     (when-not (= expected (claude-code/execution-policy))
       (throw (ex-info "Admitted Claude Code policy changed" {:type ::provider-policy-drift}))))
@@ -680,7 +681,7 @@
                        {:id (resource/cli-admission-id run-id)
                         :resources {resource/cli-run-admissions 1M}}))
   (let [chat-ctx
-        (new-program-context control-room work-room run-id agent budget-dollars chat-id rc)
+        (new-program-context control-room work-room run-id agent budget-dollars budget-basis chat-id rc)
         _ (register-cleanup! rc #(chat-context/release-sci-in! chat-ctx (:ctx work-room)))
         {:keys [tool-map tool-ctx]}
         (llm-tool-context control-room work-room chat-ctx agent run-id rc)
@@ -718,6 +719,8 @@
         :inputs-id (inputs-id inputs)
         :provider (:provider model-spec)
         :model (:model model-spec)
+        ;; what the budget counted (`budget-basis`)
+        :budget-basis budget-basis
         :model-steps 0
         :usage {}}
         (seq limits) (assoc :limits {:max-model-steps (:max-model-steps limits)
@@ -761,6 +764,14 @@
         budget-dollars (cond-> budget-dollars
                          spend-wallet
                          (min (/ (double (resource/wallet-microdollars control-room run-id)) 1e6)))
+        ;; A Run under verification (deferred settlement: an evaluation)
+        deferred? (= :deferred (some-> work-room :meta deref :settlement-policy))
+        ;; what the budget counts: the bill, or the tokens at list price,
+        ;; which bounds a subscription model too (it bills nothing per call).
+        ;; An evaluation's Runs default to the list price, so they are
+        ;; resource-bounded and comparable whatever pays for their calls; an
+        ;; interactive Run is not stopped by money it does not spend.
+        budget-basis (get-in agent [:agent/program :budget-basis] (if deferred? :notional :billed))
         ;; files the task is scored on: a turn that ends without them is
         ;; told once and continues
         required-outputs (seq (:required-outputs limits))
@@ -769,7 +780,8 @@
      (let [{:keys [chat-ctx tool-map tool-ctx model-spec model-inputs compaction provider-policy]}
            (try
              (host/blocking
-              (init-llm-runtime! control-room work-room run-id chat-id agent task rc limits budget-dollars))
+              (init-llm-runtime! control-room work-room run-id chat-id agent task rc limits budget-dollars
+                                 budget-basis))
              (catch Throwable t
                (rethrow-cancelled t)
                (throw (ex-info "LLM runtime initialization failed"
@@ -917,7 +929,7 @@
              ;; verification (deferred settlement: an evaluation) has no one to
              ;; extend it, and a waiting Run cannot be certified: running out of
              ;; budget is then its verdict, scored like any failure.
-             (if (= :deferred (some-> work-room :meta deref :settlement-policy))
+             (if deferred?
                (let [f {:kind :model :cause "budget exhausted"
                         ;; which limit stopped it, as data (`:limit`)
                         :limit :budget-dollars :model-step model-step}]
@@ -1064,7 +1076,7 @@
                   ;; Keep the Run cancellation visible to later SCI checkpoints.
                   _ (host-scope/on-cancel! #(vreset! stopped? true))
                   chat-ctx
-                  (new-program-context control-room work-room run-id agent 0.0 chat-id rc)]
+                  (new-program-context control-room work-room run-id agent 0.0 :billed chat-id rc)]
               (register-cleanup!
                rc
                #(chat-context/release-sci-in! chat-ctx (:ctx work-room)))
@@ -1101,13 +1113,13 @@
   #{:task :from :parent-run :settlement :resources :limits :role})
 
 (defn- validate-program!
-  [{:keys [kind delay-ms max-model-steps budget-dollars auto-compact? compaction-model execution-mode single-use? provider-policy]
+  [{:keys [kind delay-ms max-model-steps budget-dollars budget-basis auto-compact? compaction-model execution-mode single-use? provider-policy]
     :as program} agent-ref agent]
   (let [allowed (case kind
                   :scripted #{:kind :delay-ms :reply :result}
                   :echo #{:kind :delay-ms}
                   :sci #{:kind :source :entrypoint :args :timeout-ms}
-                  :llm #{:kind :max-model-steps :budget-dollars
+                  :llm #{:kind :max-model-steps :budget-dollars :budget-basis
                          :auto-compact? :compaction-model :execution-mode :single-use? :provider-policy}
                   nil)]
     (when-not allowed
@@ -1138,6 +1150,10 @@
                          (pos? (double (or budget-dollars 1.0))))))
       (throw (ex-info "LLM program :budget-dollars must be positive"
                       {:type ::invalid-budget :budget-dollars budget-dollars})))
+    (when (and (= :llm kind) (contains? program :budget-basis)
+               (not (contains? #{:billed :notional} budget-basis)))
+      (throw (ex-info "LLM program :budget-basis must be :billed or :notional"
+                      {:type ::invalid-budget-basis :budget-basis budget-basis})))
     (when (and (= :llm kind) (some? auto-compact?) (not (boolean? auto-compact?)))
       (throw (ex-info "LLM program :auto-compact? must be boolean"
                       {:type ::invalid-auto-compact :auto-compact? auto-compact?})))
