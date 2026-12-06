@@ -1,5 +1,6 @@
 (ns dvergr.benchmarks.rss-test
-  (:require [clojure.test :refer [deftest is]]
+  (:require [dvergr.test-support :as support]
+            [clojure.test :refer [deftest is]]
             [clojure.string :as str]
             [dvergr.agent.evaluation :as evaluation]
             [datahike.api :as db]
@@ -56,76 +57,77 @@
        "(:url (first (rss/discover-feeds \"https://example.org/blog/\")))))))\n"))
 
 (deftest rss-repair-through-real-sci-tools-and-disposal
-  (doseq [variant [:unchanged :repaired :failed :scaffold-changed]]
-    (let [room (d/make-room {:id :rss-coding-run :ctx (ctx/world) :store (memory/make)})
-          repo (workspace/open-memory-workspace! room)
-          repo-cfg (:config @repo)
-          source (if (= :unchanged variant) rss/original-source repaired-source)
-          team (roster/make-agent (roster/make-roster)
-                                  {:id :coder :tools #{:clojure_eval}
-                                   :model-policy {:provider :test :model "stub"}
-                                   :program {:kind :llm :max-model-steps 3 :auto-compact? false}})
-          calls (atom 0)
-          tool-result (atom nil)
-          code (str "(spit " (pr-str rss/source-path) " " (pr-str source) ") "
-                    "(spit " (pr-str rss/test-path) " " (pr-str regression-source) ") "
-                    "(require 'dvergr.intake.rss :reload) "
-                    "(load-string (slurp " (pr-str rss/test-path) ")) "
-                    "(let [result (clojure.test/run-tests 'rss-repair-test)] "
-                    (when (= :scaffold-changed variant)
-                      (str "(spit " (pr-str rss/dependency-path) " \"restored upstream dependency\") "))
-                    "result)")]
-      (try
-        (spindel/with-world (:ctx room)
+  (support/with-free-models ["stub"]
+    (doseq [variant [:unchanged :repaired :failed :scaffold-changed]]
+      (let [room (d/make-room {:id :rss-coding-run :ctx (ctx/world) :store (memory/make)})
+            repo (workspace/open-memory-workspace! room)
+            repo-cfg (:config @repo)
+            source (if (= :unchanged variant) rss/original-source repaired-source)
+            team (roster/make-agent (roster/make-roster)
+                                    {:id :coder :tools #{:clojure_eval}
+                                     :model-policy {:provider :test :model "stub"}
+                                     :program {:kind :llm :max-model-steps 3 :auto-compact? false}})
+            calls (atom 0)
+            tool-result (atom nil)
+            code (str "(spit " (pr-str rss/source-path) " " (pr-str source) ") "
+                      "(spit " (pr-str rss/test-path) " " (pr-str regression-source) ") "
+                      "(require 'dvergr.intake.rss :reload) "
+                      "(load-string (slurp " (pr-str rss/test-path) ")) "
+                      "(let [result (clojure.test/run-tests 'rss-repair-test)] "
+                      (when (= :scaffold-changed variant)
+                        (str "(spit " (pr-str rss/dependency-path) " \"restored upstream dependency\") "))
+                      "result)")]
+        (try
+          (spindel/with-world (:ctx room)
           ;; Parent has a different dependency; setup must replace only the fork.
-          (fs/write-string! (g/filesystem (g/current-workspace (:ctx room))) rss/dependency-path "parent sentinel" false)
-          (let [ws (g/current-workspace (:ctx room))]
-            (doseq [argv [["add" "."] ["commit" "-m" "Parent fixture"]]]
-              (is (zero? (:exit (g/execute-git ws argv))))))
-          (with-redefs [providers/ensure-initialized! (constantly nil)
-                        chat-agent/messages->api-format (fn [messages _ _] messages)
-                        model-chat/chat
-                        (fn [messages _]
-                          (if (= 1 (swap! calls inc))
-                            {:content "" :tool-calls [{:id "repair" :name "clojure_eval" :input {:code code}}]
-                             :usage {:input-tokens 0 :output-tokens 0} :stop-reason :tool-use}
-                            (do
-                              (reset! tool-result
-                                      (:message/content
-                                       (last (filter #(= :tool-result (:message/role %)) messages))))
-                              (if (= :failed variant)
-                                (throw (ex-info "Provider failed after RSS repair" {}))
-                                {:content "Saved source and tests." :tool-calls nil
-                                 :usage {:input-tokens 0 :output-tokens 0} :stop-reason :end-turn}))))]
-            (let [computation (evaluation/evaluate room team :coder (rss/definition) (rss/evaluator)
-                                                   {:world-setup (rss/world-setup)})]
-              (let [result (spindel/value computation)
-                    receipt (:attempt-receipt result)
-                    persisted (first (store/-list-attempts (:store room) (:id room) {}))]
-                (is (= (if (= :failed variant) :failed :completed) (:attempt/status receipt)))
-                (is (= (if (= :repaired variant) 1.0 0.0) (:attempt/reward receipt)))
-                (is (str/includes? (str @tool-result) ":test 1") (str @tool-result))
-                (is (str/includes? (str @tool-result) ":error 0") (str @tool-result))
-                (is (str/includes? (str @tool-result) (if (= :unchanged variant) ":fail 1" ":fail 0"))
-                    (str @tool-result))
-                (is (= source (get-in persisted [:attempt/evidence :artifacts :files rss/source-path :source])))
-                (is (= regression-source (get-in persisted [:attempt/evidence :artifacts :files rss/test-path :source])))
-                (is (= (not= :scaffold-changed variant) (:dependency-unchanged? (:attempt/checks receipt))))
-                (is (= (if (= :scaffold-changed variant) "restored upstream dependency" rss/dependency-source)
-                       (get-in persisted [:attempt/evidence :artifacts :files rss/dependency-path :source])))
-                (is (nil? (registry/lookup (get-in result [:run/result :run/world]))))
-                (is (nil? (fs/stat (g/filesystem (g/current-workspace (:ctx room))) rss/source-path)))
-                (is (nil? (fs/stat (g/filesystem (g/current-workspace (:ctx room))) rss/test-path)))
-                (is (= "parent sentinel" (fs/read-file (g/filesystem (g/current-workspace (:ctx room))) rss/dependency-path)))
-                (is (= (pr-str {:code code})
-                       (db/q '[:find ?input . :where [?call :tool-call/tool-use-id "repair"]
-                               [?call :tool-call/input ?input]] @(traces/connection room))))
-                (is (= 2 @calls))))))
-        (finally
-          (try (d/close-room! room)
-               (finally
-                 (try (db/release repo)
-                      (finally (db/delete-database repo-cfg))))))))))
+            (fs/write-string! (g/filesystem (g/current-workspace (:ctx room))) rss/dependency-path "parent sentinel" false)
+            (let [ws (g/current-workspace (:ctx room))]
+              (doseq [argv [["add" "."] ["commit" "-m" "Parent fixture"]]]
+                (is (zero? (:exit (g/execute-git ws argv))))))
+            (with-redefs [providers/ensure-initialized! (constantly nil)
+                          chat-agent/messages->api-format (fn [messages _ _] messages)
+                          model-chat/chat
+                          (fn [messages _]
+                            (if (= 1 (swap! calls inc))
+                              {:content "" :tool-calls [{:id "repair" :name "clojure_eval" :input {:code code}}]
+                               :usage {:input-tokens 0 :output-tokens 0} :stop-reason :tool-use}
+                              (do
+                                (reset! tool-result
+                                        (:message/content
+                                         (last (filter #(= :tool-result (:message/role %)) messages))))
+                                (if (= :failed variant)
+                                  (throw (ex-info "Provider failed after RSS repair" {}))
+                                  {:content "Saved source and tests." :tool-calls nil
+                                   :usage {:input-tokens 0 :output-tokens 0} :stop-reason :end-turn}))))]
+              (let [computation (evaluation/evaluate room team :coder (rss/definition) (rss/evaluator)
+                                                     {:world-setup (rss/world-setup)})]
+                (let [result (spindel/value computation)
+                      receipt (:attempt-receipt result)
+                      persisted (first (store/-list-attempts (:store room) (:id room) {}))]
+                  (is (= (if (= :failed variant) :failed :completed) (:attempt/status receipt)))
+                  (is (= (if (= :repaired variant) 1.0 0.0) (:attempt/reward receipt)))
+                  (is (str/includes? (str @tool-result) ":test 1") (str @tool-result))
+                  (is (str/includes? (str @tool-result) ":error 0") (str @tool-result))
+                  (is (str/includes? (str @tool-result) (if (= :unchanged variant) ":fail 1" ":fail 0"))
+                      (str @tool-result))
+                  (is (= source (get-in persisted [:attempt/evidence :artifacts :files rss/source-path :source])))
+                  (is (= regression-source (get-in persisted [:attempt/evidence :artifacts :files rss/test-path :source])))
+                  (is (= (not= :scaffold-changed variant) (:dependency-unchanged? (:attempt/checks receipt))))
+                  (is (= (if (= :scaffold-changed variant) "restored upstream dependency" rss/dependency-source)
+                         (get-in persisted [:attempt/evidence :artifacts :files rss/dependency-path :source])))
+                  (is (nil? (registry/lookup (get-in result [:run/result :run/world]))))
+                  (is (nil? (fs/stat (g/filesystem (g/current-workspace (:ctx room))) rss/source-path)))
+                  (is (nil? (fs/stat (g/filesystem (g/current-workspace (:ctx room))) rss/test-path)))
+                  (is (= "parent sentinel" (fs/read-file (g/filesystem (g/current-workspace (:ctx room))) rss/dependency-path)))
+                  (is (= (pr-str {:code code})
+                         (db/q '[:find ?input . :where [?call :tool-call/tool-use-id "repair"]
+                                 [?call :tool-call/input ?input]] @(traces/connection room))))
+                  (is (= 2 @calls))))))
+          (finally
+            (try (d/close-room! room)
+                 (finally
+                   (try (db/release repo)
+                        (finally (db/delete-database repo-cfg)))))))))))
 
 (deftest scaffold-capture-fails-closed
   (let [verify (:verify (rss/evaluator))]

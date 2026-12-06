@@ -20,6 +20,7 @@
             [dvergr.benchmarks.tau2.provider :as provider]
             [dvergr.discourse :as d]
             [dvergr.model.chat :as model-chat]
+            [dvergr.model.pricing :as pricing]
             [dvergr.room.registry :as registry]
             [dvergr.room.store.memory :as memory]
             [dvergr.runtime.preparation :as preparation]
@@ -395,3 +396,85 @@
                                       dom)]
         (is (not= (:conversation/system-prompt-sha256 (meta-of team :a))
                   (:conversation/system-prompt-sha256 (meta-of team :b))))))))
+
+;; ---------------------------------------------------------------------------
+;; The candidate's own limits: the Run's budget, a typed stop
+
+(defn- limited-receipt
+  "The receipt and episode evidence of a retail task 0 episode of `spec`
+   (`tx/candidate-roster`), the customer asking once, the reference
+   candidate's turns from `agent-generate` and the Dvergr candidate's from
+   `chat` (`model.chat/chat`)."
+  [spec {:keys [agent-generate chat]}]
+  (let [dom (without-nl (t2/load-domain "retail"))
+        caps (provider/capabilities dom (cond-> {:user-fn (constantly {:content "I need help with an exchange."})}
+                                          agent-generate (assoc :agent-generate (constantly agent-generate))))
+        env (provider/environment-def dom "0" caps {:timeout-ms 120000})
+        team (tx/candidate-roster [(assoc spec :id :limited :model "claude-code-sonnet")] dom)
+        room (d/make-room {:ctx (rctx/world) :id (keyword "tau2" (str "limited-" (random-uuid)))
+                           :store (memory/make)})]
+    (try
+      (with-redefs [model-chat/chat (or chat model-chat/chat)]
+        (spindel/with-world (:ctx room)
+          (let [result @(evaluation/evaluate room team :limited env (:evaluator caps)
+                                             {:world-setup (:world-setup caps)
+                                              :protocol (:protocol caps)})
+                attempt (first (attempts/attempts room {:limit 10}))]
+            (is (empty? (run/active-runs (:id room))))
+            [(:attempt-receipt result) (:attempt/evidence attempt)])))
+      (finally (d/close-room! room)))))
+
+(defn- first-gold-call
+  "The first gold action of retail task 0, as the reference loop calls it."
+  []
+  (let [{:strs [name arguments action_id]}
+        (first (get-in (t2/load-domain "retail") [:tasks "0" "evaluation_criteria" "actions"]))]
+    {:id action_id :name name :arguments arguments}))
+
+(deftest a-candidate-stops-at-its-own-limits-in-either-harness
+  (if-not checkout?
+    (support/skip! "a-candidate-stops-at-its-own-limits-in-either-harness: no ../tau2-bench checkout")
+    (let [call (first-gold-call)
+          heavy {:input-tokens 4000 :output-tokens 0}
+          ;; the reference loop: a tool call every turn, never a reply
+          busy (fn [_] {:content "" :tool-calls [(assoc call :id (str (random-uuid)))] :usage heavy})
+          ;; Dvergr's participant: the same, through the chat
+          busy-chat (fn [_ _] {:content "" :usage heavy
+                               :tool-calls [{:id (str (random-uuid)) :name (:name call) :input (:arguments call)}]})
+          ;; a call's worth at list price: Sonnet's, the tokens of
+          ;; claude-code-sonnet
+          per-call (:microdollars (pricing/notional-usage "claude-code-sonnet" heavy))]
+      (doseq [[harness opts] [[:reference {:agent-generate busy}] [:dvergr {:chat busy-chat}]]]
+        (testing (str harness ": its model-step bound")
+          (let [[r evidence] (limited-receipt {:harness harness :max-model-steps 2 :budget-dollars 5.0} opts)
+                m (:attempt/metrics r)]
+            (is (= :failed (:attempt/status r)) (pr-str (:failure m)))
+            (is (= :model-steps (:stopped-by m)))
+            (is (= :notional (:budget-basis m)))
+            (is (= :max-model-steps (get-in evidence [:result :termination])) "the episode says so too")
+            (is (experiment/verdict? {:attempt/receipt r}))))
+        (testing (str harness ": its budget, at list price: a subscription model bills nothing")
+          (let [[r evidence] (limited-receipt {:harness harness :max-model-steps 50
+                                               :budget-dollars (/ (* 1.5 per-call) 1e6)}
+                                              opts)
+                m (:attempt/metrics r)]
+            (is (= :budget (:stopped-by m)) (pr-str (:failure m)))
+            (is (= :agent-budget (get-in evidence [:result :termination])))
+            (is (= (* 2 per-call) (get-in m [:spend :by-model "claude-code-sonnet" :notional-microdollars]))
+                "two calls: the one that crossed the budget was the last")
+            (is (experiment/verdict? {:attempt/receipt r})))))
+      (testing "tau2's own step bound is the environment's end, not the candidate's"
+        (let [dom (without-nl (t2/load-domain "retail"))
+              caps (provider/capabilities dom {:user-fn (constantly {:content "I need help with an exchange."})
+                                               :agent-generate (constantly busy)})
+              env (provider/environment-def dom "0" caps {:timeout-ms 120000 :max-steps 4})
+              team (tx/candidate-roster [{:id :limited :harness :reference :model "claude-code-sonnet"}] dom)
+              room (d/make-room {:ctx (rctx/world) :id :tau2/own-bound :store (memory/make)})]
+          (try
+            (spindel/with-world (:ctx room)
+              (let [r (:attempt-receipt @(evaluation/evaluate room team :limited env (:evaluator caps)
+                                                              {:world-setup (:world-setup caps)
+                                                               :protocol (:protocol caps)}))]
+                (is (= :completed (:attempt/status r)))
+                (is (not (contains? (:attempt/metrics r) :stopped-by)))))
+            (finally (d/close-room! room))))))))
