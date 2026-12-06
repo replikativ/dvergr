@@ -171,6 +171,8 @@
    EnvironmentDef verifier reference. `observe` receives durable execution
    facts (`:result :durable :room :world/room :run-id :environment :agent`,
    `:timed-out?` when the Run was cancelled at the environment's deadline,
+   `:step-limited?` when its LLM program stopped at its model-step bound
+   (the receipt's `:failure` says so: `:limit :max-model-steps`),
    and the setup and execution evidence) and returns portable evidence; a
    `:spend` it returns (`dvergr.agent.spend`) is the Attempt's bill on the
    receipt, else the Run's own metrics are. Model calls `observe` makes (a
@@ -577,6 +579,9 @@
                      :durable durable
                      ;; the Run was cancelled at the environment's deadline
                      :timed-out? (boolean timeout?)
+                     ;; the Run's program stopped at its model-step bound
+                     :step-limited? (= :max-model-steps
+                                       (get-in result [:run/metrics :failure :limit]))
                      :default (default-evidence {:result result
                                                  :durable durable})}))
         _ (when-not (and (map? evidence) (roster/data-value? evidence))

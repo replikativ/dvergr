@@ -404,7 +404,15 @@
     (testing "only a timeout: a Run cancelled for another reason still scores 0"
       (is (= 0.0 (:reward (verdict scoring {:result {:run/status :cancelled}})))))
     (testing "a completed attempt scores as before"
-      (is (= 1.0 (:reward (verdict scoring {:result {:run/status :completed}})))))))
+      (is (= 1.0 (:reward (verdict scoring {:result {:run/status :completed}})))))
+    (let [step-limited {:result {:run/status :failed} :step-limited? true}]
+      (testing "a step-limited attempt is a timed-out one: 0 by default"
+        (is (= 0.0 (:reward (verdict files step-limited)))))
+      (testing "and with :score-on-timeout scored on the files it left, not completed"
+        (is (= 1.0 (:reward (verdict scoring step-limited))))
+        (is (false? (get-in (verdict scoring step-limited) [:checks :completed?]))))
+      (testing "another failure still scores 0"
+        (is (= 0.0 (:reward (verdict scoring {:result {:run/status :failed}}))))))))
 
 (deftest ordinary-program-validation-keeps-benchmark-validation-strict
   (let [program {"workflow.edn" "{:title \"Task\" :task \"Write /out/result.md\" :capture [\"/out\"]}"}
@@ -430,3 +438,96 @@
                     (assoc program "fixture-pack.edn" pack "fixtures/docs/a.md" "inline")]]
       (is (seq (room-wf/check-files source :program)))
       (is (thrown? clojure.lang.ExceptionInfo (room-wf/bundle "task" source :program))))))
+
+(defn- with-definition [fs f & args]
+  (assoc fs "workflow.edn" (pr-str (apply f (read-string (get fs "workflow.edn")) args))))
+
+(defn- candidate-programs [plan]
+  (mapv :agent/program (vals (:roster/agents (:team plan)))))
+
+(deftest a-bundle-sets-its-candidates-step-limit
+  (let [stepped (room-wf/bundle "competitors" (with-definition files assoc :max-model-steps 200))
+        plain (room-wf/bundle "competitors" files)
+        opts {:models ["claude-haiku-4-5"]}]
+    (testing "workflow.edn's :max-model-steps is the candidate program's"
+      (is (= [200] (map :max-model-steps (candidate-programs (room-wf/experiment-plan stepped opts)))))
+      (is (= 200 (:max-model-steps (room-wf/plan stepped opts))) "and catalog_start's"))
+    (testing "a caller's :max-model-steps overrides it, as :timeout-ms does"
+      (is (= [64] (map :max-model-steps
+                       (candidate-programs (room-wf/experiment-plan stepped (assoc opts :max-model-steps 64))))))
+      (is (= 64 (:max-model-steps (room-wf/plan stepped (assoc opts :max-model-steps 64))))))
+    (testing "without one the program default applies: the candidate is the AgentDef it was"
+      (is (= [{:kind :llm :budget-dollars 0.5}] (candidate-programs (room-wf/experiment-plan plain opts)))))
+    (testing "the AgentDef's own bounds: 1 to 256"
+      (doseq [bad [0 257 2.5 "200"]]
+        (is (some #(str/includes? % ":max-model-steps")
+                  (room-wf/check-files (with-definition files assoc :max-model-steps bad)))
+            (pr-str bad)))
+      (is (empty? (room-wf/check-files (with-definition files assoc :max-model-steps 256))))
+      (is (empty? (room-wf/check-files (with-definition files assoc :max-model-steps 1)))))))
+
+(deftest a-step-limit-is-part-of-the-experiment-s-identity
+  (let [b (room-wf/bundle "competitors" files)
+        experiment (fn [steps]
+                     (dvergr.agent.experiment.runner/experiment-def
+                      (assoc (room-wf/experiment-plan b (cond-> {:models ["claude-haiku-4-5"]}
+                                                          steps (assoc :max-model-steps steps)))
+                             :id :competitors)))
+        [default e32 e200] (map experiment [nil 32 200])
+        agent-ids #(mapv :candidate/agent-content-id (:experiment/candidates %))]
+    (testing "results at 32 and at 200 steps are never one experiment"
+      (is (not= (agent-ids e32) (agent-ids e200)))
+      (is (not= (:experiment/content-id e32) (:experiment/content-id e200))))
+    (testing "the same limit is the same experiment"
+      (is (= (:experiment/content-id e200) (:experiment/content-id (experiment 200)))))
+    (testing "an explicit limit is not the default one: the AgentDef says which it ran with"
+      (is (not= (:experiment/content-id default) (:experiment/content-id e32))))))
+
+(defn- busy-model
+  "Writes `answer` on an attempt's first call, then reads it back on every
+   later one, never ending its turn: it stops at its model-step bound."
+  [answer]
+  (fn [messages _opts]
+    {:content ""
+     :tool-calls [(if (not-any? #(= :tool-result (or (:role %) (:message/role %))) messages)
+                    {:id (str "w" (random-uuid)) :name "write_file"
+                     :input {:path "/out/competitors.md" :content answer}}
+                    {:id (str "r" (random-uuid)) :name "read_file"
+                     :input {:path "/out/competitors.md"}})]
+     :usage {:input-tokens 800 :output-tokens 50}
+     :stop-reason :tool-use}))
+
+(defn- step-limited-receipts
+  "The receipts of a run of `fs` whose candidate writes the answer and then
+   stops at a bound of 3 model steps."
+  [fs]
+  (let [prev (paths/home)
+        dir (str (System/getProperty "java.io.tmpdir") "/dvergr-room-step-limit-" (random-uuid))]
+    (try
+      (with-redefs [providers/ensure-initialized! (constantly nil)
+                    chat-agent/messages->api-format (fn [messages _ _] messages)
+                    model-chat/chat (busy-model "Wato\nPromptQL\nDust\nBuzz\n")]
+        (:receipts (dvergr.agent.experiment.runner/run!
+                    (assoc (room-wf/experiment-plan (room-wf/bundle "competitors" fs)
+                                                    {:models ["claude-haiku-4-5"] :timeout-ms 60000
+                                                     :max-model-steps 3})
+                           :dir dir :repetitions 1 :parallelism 1 :experiment-id :step-limit))))
+      (finally
+        (paths/set-home! prev)
+        (sdb/reset-conn!)))))
+
+(deftest a-step-limited-attempt-is-scored-only-when-the-workflow-says-so
+  (let [scoring (with-definition files assoc :score-on-timeout true)]
+    (doseq [[label fs reward] [["by default it fails with 0" files 0.0]
+                               ["with :score-on-timeout the checker scores what it wrote" scoring 1.0]]]
+      (testing label
+        (let [[r :as rs] (step-limited-receipts fs)]
+          (is (= 1 (count rs)))
+          (is (= :failed (:attempt/status r)))
+          (is (= {:kind :model :cause "model-step bound reached" :limit :max-model-steps}
+                 (select-keys (get-in r [:attempt/metrics :failure]) [:kind :cause :limit]))
+              "the receipt says which limit stopped it")
+          (is (not (get-in r [:attempt/metrics :timed-out?])) "not a wall-clock timeout")
+          (is (= reward (:attempt/reward r)))
+          (is (false? (get-in r [:attempt/checks :completed?])))
+          (is (true? (get-in r [:attempt/checks :found-all?]))))))))

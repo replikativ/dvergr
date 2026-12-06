@@ -1625,7 +1625,8 @@
              [:params {:optional true} [:map-of {:description "a room workflow's task parameters, over its workflow.edn :params"} :keyword :any]]
              [:prompt {:optional true} [:string {:description "the candidates' system prompt (default the workflow's)"}]]
              [:budget-dollars {:optional true} [:double {:description "budget per attempt in USD (default 0.50)"}]]
-             [:timeout-ms {:optional true} [:int {:description "per attempt (default 10 minutes)"}]]]
+             [:timeout-ms {:optional true} [:int {:description "per attempt (default 10 minutes)"}]]
+             [:max-model-steps {:optional true} [:int {:min 1 :max 256 :description "model steps per attempt, the candidates' bound (default a room workflow's workflow.edn :max-model-steps, else 32)"}]]]
     :impl (fn [daemon {:keys [workflow models repetitions room] :as args}]
             (let [wf (or (get catalog/workflows (keyword workflow))
                          ;; a workflow defined in a room: "<room>/<name>"
@@ -1649,7 +1650,8 @@
                   _ (when (and exp-name (not (re-matches #"[a-z0-9][a-z0-9-]{0,63}" exp-name)))
                       (op-error! (str "An experiment name is lowercase letters, digits and dashes: " exp-name)
                                  ::invalid-experiment 400 {:name exp-name}))
-                  plan (plan-fn (cond-> (cond-> (select-keys args [:models :budget-dollars :timeout-ms :cases :params :prompt])
+                  plan (plan-fn (cond-> (cond-> (select-keys args [:models :budget-dollars :timeout-ms :max-model-steps
+                                                                   :cases :params :prompt])
                                           (:case-ids args) (assoc :cases (vec (:case-ids args))))
                                   (:environments args) (assoc :n (:environments args))
                                   (:split args) (assoc :split (keyword (:split args)))

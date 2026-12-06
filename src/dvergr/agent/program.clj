@@ -929,6 +929,9 @@
              (>= (inc model-step) max-model-steps)
              (do (update-llm-metrics! rc assoc :failure
                                       {:kind :model :cause "model-step bound reached"
+                                       ;; which limit stopped it, as data: an
+                                       ;; evaluator may score it (`:step-limited?`)
+                                       :limit :max-model-steps
                                        :model-step model-step})
                  (throw (ex-info "LLM program exceeded its model-step bound"
                                  {:type ::model-step-limit-exceeded

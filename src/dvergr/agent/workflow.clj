@@ -86,8 +86,10 @@
     policy))
 
 (defn candidates
-  "AgentDefs, one per model: `{:team roster :ids [agent-id ...]}`."
-  [{:keys [models budget-dollars profile prompt] :as opts}]
+  "AgentDefs, one per model: `{:team roster :ids [agent-id ...]}`. Without
+   `:max-model-steps` the program's default bound applies and the AgentDef
+   has no such key, so existing AgentDefs keep their identity."
+  [{:keys [models budget-dollars max-model-steps profile prompt] :as opts}]
   (let [policies (if (seq models)
                    (mapv #(admit-model! opts %) models)
                    [(let [p (or (providers/default-spec)
@@ -106,8 +108,9 @@
                                            :prompt (or prompt default-prompt)
                                            :tools tool-set
                                            :model-policy policy
-                                           :program {:kind :llm
-                                                     :budget-dollars (or budget-dollars 0.50)}}))
+                                           :program (cond-> {:kind :llm
+                                                             :budget-dollars (or budget-dollars 0.50)}
+                                                      max-model-steps (assoc :max-model-steps max-model-steps))}))
                      (roster/make-roster {:id :workflow/candidates})
                      (map vector ids policies))]
     {:team team :ids ids}))
