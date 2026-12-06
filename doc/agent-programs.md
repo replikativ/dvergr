@@ -281,7 +281,23 @@ resource-bounded and comparable whatever pays for its calls; an interactive Run
 counts `:billed` and is not stopped by money it does not spend. Given in the
 AgentDef, the basis is part of its identity, like the step bound. The Run's
 metrics, and so its Attempt's receipt, record it (`:budget-basis`); the receipt's
-`:spend` keeps the bill as `:microdollars`.
+`:spend` keeps the bill as `:microdollars` and, as `:notional-microdollars`, the
+amount the budget counted, call by call at each call's own price band.
+
+A notional budget needs a list price: a Run on that basis is refused at
+admission when a model it calls (its own, its compaction model) is not
+registered, bills nothing and names no `:list-price-of`, or names a
+reference that is not registered or has no price. A model free by intent says
+so in its registry entry (`:free? true`, the deterministic fakes). The prices
+the budget counts (the model's own and its reference's, with their bands) are
+part of the Run's inputs id: a changed price is a changed cell.
+
+Everything a Run's model calls cost counts against its budget, the summary its
+automatic compaction asks for too (under the summarizer's model); a summary
+that spends what was left ends the step before the model is called. The
+`budget` tool reports the balance on the budget's basis and labels the bill
+apart. Within an evaluated Attempt, the Runs its candidate delegates to draw
+from the candidate's allowance ([evaluation-model.md](evaluation-model.md#what-is-certified)).
 
 ## Conserved resource delegation
 
