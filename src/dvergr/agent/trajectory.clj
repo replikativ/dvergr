@@ -31,6 +31,7 @@
             [clojure.string :as str]
             [clojure.walk :as walk]
             [datahike.api :as dh]
+            [dvergr.agent.environment :as environment]
             [dvergr.agent.episode :as episode]
             [dvergr.agent.experiment :as experiment]
             [dvergr.agent.grounds :as grounds]
@@ -123,19 +124,43 @@
               {} rows))))
 
 (defn- recorded-input
-  "The call record of tool use `tu`, the `position`th of message `m`: the
-   record of that message and tool-use id (at that position when the
-   message uses the id twice); else a record from before records named
-   their message, only when it is unambiguous (`uses`: how often the Run's
-   messages use that tool-use id and name; one use, one record); else nil."
-  [records uses m position tu]
+  "The call record of tool use `tu` of message `m`: with its index
+   (`:tool-use/position`, the occurrence its record names too), the record
+   of that message, tool-use id and index; without one (a message written
+   before tool uses kept it), the record of that message and tool-use id
+   when the message uses the id once (`in-message`, how often it does) and
+   has one. A record of another place of the message is never taken. With
+   no record of the message and id at all: a record from before records
+   named their message, only when it is unambiguous (`uses`: how often the
+   Run's messages use that tool-use id and name; one use, one record); else
+   nil."
+  [records uses in-message m tu]
   (let [k [(:tool-use/id tu) (:tool-use/name tu)]
         exact (get-in records [:exact [(:message/id m) (:tool-use/id tu)]])
-        legacy (get-in records [:legacy k])]
+        legacy (get-in records [:legacy k])
+        position (:tool-use/position tu)]
     (cond
-      (contains? exact position) (get exact position)
-      (= 1 (count exact)) (val (first exact))
-      (and (empty? exact) (= 1 (get uses k)) (= 1 (count legacy))) (first legacy))))
+      (seq exact) (cond (some? position) (get exact position)
+                        (and (= 1 (get in-message (:tool-use/id tu))) (= 1 (count exact))) (val (first exact)))
+      (and (= 1 (get uses k)) (= 1 (count legacy))) (first legacy))))
+
+(defn- tool-uses-of
+  "The tool uses of message `m` in its order: by `:tool-use/position` when
+   each has one."
+  [m]
+  (let [tus (:message/tool-uses m)]
+    (if (every? :tool-use/position tus) (vec (sort-by :tool-use/position tus)) (vec tus))))
+
+(defn- printed-map
+  "The map EDN text `s` holds, or nil: unreadable, not a map, or holding a
+   symbol. A tool input is read from JSON and holds no symbol; a text
+   printed under a caller's `*print-length*` does (`...`), so it is not
+   taken for the input."
+  [s]
+  (when (string? s)
+    (let [v (try (edn/read-string s) (catch Exception _ nil))]
+      (when (and (map? v) (not-any? symbol? (tree-seq coll? seq v)))
+        v))))
 
 (defn- tool-input
   "The input of tool use `tu` and how it is known (`input-basis`):
@@ -148,17 +173,20 @@
      objects included; values as coerced to their declared types, an array
      of scalars as a set, undeclared parameters dropped;
    - `guessed`: the tool is not registered now: names read from the stored
-     attributes (`-` read as `_`)."
+     attributes (`-` read as `_`);
+   - `unreadable`: its stored EDN does not read back as an input
+     (`printed-map`); the input is null.
+   A call record that does not read back is not taken (`printed-map`)."
   [tu recorded]
   (let [entity (:tool-use/input tu)
         tool-name (:tool-use/name tu)
-        call (when recorded
-               (try (let [v (edn/read-string recorded)] (when (map? v) v))
-                    (catch Exception _ nil)))]
+        call (printed-map recorded)]
     (cond
       call [(walk/keywordize-keys call) "call"]
       (nil? entity) [{} "stored"]
-      (contains? entity :tool-input.raw/content) [(tool-schema/input-entity->args entity) "stored"]
+      (contains? entity :tool-input.raw/content) (if-let [v (printed-map (:tool-input.raw/content entity))]
+                                                   [v "stored"]
+                                                   [nil "unreadable"])
       :else (if-let [params (:parameters (get @tools/registry tool-name))]
               [(tool-schema/stored-args entity tool-name params) "schema"]
               [(walk/keywordize-keys (tool-schema/entity->input entity tool-name [])) "guessed"]))))
@@ -183,22 +211,22 @@
            :role (text (:message/role m))
            :chars (chars-of (:message/content m))
            :tool-calls (mapv #(let [n (text (:tool-use/name %))] (when (contains? offered n) n))
-                             (:message/tool-uses m))
+                             (tool-uses-of m))
            :compacted? (boolean (:message/compacted? m))
            :compacted-message-ids (when-let [ids (seq (:message/compacted-message-ids m))]
                                     (mapv str ids))}
     full? (assoc :content (json/encode (:message/content m))
                  :reasoning (json/encode (:message/reasoning m))
                  :turn (:message/turn-number m)
-                 :tool-uses (into []
-                                  (map-indexed
-                                   (fn [position tu]
-                                     (let [[input basis] (tool-input tu (recorded-input records uses m position tu))]
-                                       {:id (text (:tool-use/id tu))
-                                        :name (text (:tool-use/name tu))
-                                        :input (json/encode input)
-                                        :input-basis basis})))
-                                  (:message/tool-uses m))
+                 :tool-uses (let [tus (tool-uses-of m)
+                                  in-message (frequencies (map :tool-use/id tus))]
+                              (mapv (fn [tu]
+                                      (let [[input basis] (tool-input tu (recorded-input records uses in-message m tu))]
+                                        {:id (text (:tool-use/id tu))
+                                         :name (text (:tool-use/name tu))
+                                         :input (json/encode input)
+                                         :input-basis basis}))
+                                    tus))
                  :tool-use-id (text (:message/tool-use-id m))
                  :output-tokens (:message/tokens m)
                  :created-at (millis (:message/created-at m)))))
@@ -329,11 +357,18 @@
                     ;; strict: a failed read fails the trajectory, never
                     ;; passes for an empty chat
                     (chat-context/read-messages conn (program/run-chat-id run-id)))
-         ;; the tools the Run was offered: the AgentDef's, by name
-         offered (tools/offered-names (get-in attempt [:attempt/agent :agent/tools]))
+         ;; the tools the Run was offered, as it recorded them at its start
+         ;; (`program`'s `:offered-tools`); none recorded (an older Run,
+         ;; a protocol), no name is shown
+         offered (let [names (:offered-tools metrics)]
+                   (if (and (vector? names) (every? string? names)) (set names) #{}))
+         ;; an owned metric (`environment/owned-metric-types`) of its type,
+         ;; else nil: an older receipt's may be anything
+         owned (fn [k] (let [v (get metrics k)] (when ((get environment/owned-metric-types k) v) v)))
          records (if (and full? (seq messages)) (call-records conn run-id) {})
-         uses (frequencies (for [m messages tu (:message/tool-uses m)]
-                             [(:tool-use/id tu) (:tool-use/name tu)]))
+         uses (when full?
+                (frequencies (for [m messages tu (:message/tool-uses m)]
+                               [(:tool-use/id tu) (:tool-use/name tu)])))
          seed (get-in definition [:environment/world :effects :faults :seed])
          failure (:failure metrics)]
      (cond->
@@ -358,9 +393,9 @@
                                                        str)
                                    :task (json/encode (:environment/task definition))))
        ;; its experiment, by its opaque id in the room
-       ;; (`experiment/experiment-key`), and its cell
-       :experiment (some-> (:experiment-key metrics) str)
-       :repetition (:experiment-repetition metrics)
+       ;; (`dvergr.room.store/-experiment-key!`), and its cell
+       :experiment (some-> (owned :experiment-key) str)
+       :repetition (owned :experiment-repetition)
        ;; the seed of the environment's injected faults, when it injects
        ;; any: an integer a JSON reader reads exactly (the evaluation
        ;; refuses another), else null
@@ -370,9 +405,9 @@
        ;; `inputs-id` what the Run resolved at its start
        ;; (`program/run-inputs`); `drift` when a model's registry entry
        ;; changed during the Run
-       :startup {:context-id (some-> (:context-id metrics) str)
-                 :inputs-id (some-> (:inputs-id metrics) str)
-                 :drift (boolean (:inputs-drifted? metrics))}
+       :startup {:context-id (some-> (owned :context-id) str)
+                 :inputs-id (some-> (owned :inputs-id) str)
+                 :drift (true? (:inputs-drifted? metrics))}
        :status (text (:attempt/status receipt*))
        :verdict? (boolean (experiment/verdict? attempt))
        ;; a JSON number: certified as a double (`environment/make-attempt-receipt`)
@@ -384,7 +419,10 @@
        ;; why it did not complete: `model` (the candidate's own failure, a
        ;; verdict) or a fault of the path to the model
        :failure (when failure
-                  (cond-> {:type (text (:kind failure))}
+                  ;; a kind of `failure-kinds`: an older receipt's
+                  ;; other kind is `unclassified`
+                  (cond-> {:type (let [k (:kind failure)]
+                                   (if (contains? provider-errors/failure-kinds k) (name k) "unclassified"))}
                     ;; as the receipt retains it: an older receipt's raw
                     ;; text is `unclassified`
                     full? (assoc :cause (json/encode (:cause (provider-errors/retained-failure
@@ -404,7 +442,7 @@
        full? (assoc :verification (verification (:verification metrics))
                     ;; content ids: digests that confirm a guessed experiment
                     ;; definition (its dataset included) or workflow bundle
-                    :experiment-content-id (some-> (:experiment-content-id metrics) str)
+                    :experiment-content-id (some-> (owned :experiment-content-id) str)
                     :bundle (some-> (get-in definition [:environment/metadata :bundle]) str))))))
 
 ;; ---------------------------------------------------------------------------

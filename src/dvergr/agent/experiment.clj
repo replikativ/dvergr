@@ -9,9 +9,7 @@
    authority."
   (:require [dvergr.agent.attempt :as attempt]
             [dvergr.agent.environment :as environment]
-            [dvergr.chat.schema :as chat-schema]
             [dvergr.discourse :as d]
-            [dvergr.room.run-traces :as run-traces]
             [dvergr.agent.evaluation :as evaluation]
             [dvergr.agent.program :as program]
             [dvergr.agent.roster :as roster]
@@ -267,14 +265,13 @@
       setup (assoc :world-setup setup)
       protocol (assoc :protocol protocol))))
 
-(defn- cell-metrics
+(defn- experiment-cell
   "The cell's identity, recorded in the Attempt's receipt metrics so a later
    run of the same ExperimentDef can find it (resume) before any Scorecard
-   exists, and `key`, the experiment's opaque id in its room
-   (`experiment-key`)."
-  [experiment job key]
+   exists; the evaluation records it with the ExperimentDef's opaque key in
+   the room (`evaluation/evaluate`'s `:experiment-cell`)."
+  [experiment job]
   {:experiment-content-id (:experiment/content-id experiment)
-   :experiment-key key
    :experiment-candidate (get-in job [:candidate :candidate/id])
    :experiment-repetition (:repetition job)})
 
@@ -331,7 +328,7 @@
    `experiment-job` describes it) is asked when the cell is about to start: a
    refused cell does not run and becomes a `:refused` result (a governor's
    decision, e.g. a subscription allowance; resuming runs it later)."
-  [room team evaluators capabilities opts experiment job on-result contain? admit predicted experiment-key]
+  [room team evaluators capabilities opts experiment job on-result contain? admit predicted]
   (let [definition (:environment job)
         candidate (:candidate job)]
     (spindel/task
@@ -343,7 +340,7 @@
                               (evaluation/evaluate room team (:candidate/agent candidate)
                                                    definition (evaluator! evaluators definition)
                                                    (assoc (cell-evaluation-opts capabilities opts definition)
-                                                          :metrics (cell-metrics experiment job experiment-key))))
+                                                          :experiment-cell (experiment-cell experiment job))))
                              :experiment/job (experiment-job job))
                       (catch Throwable t
                         (if contain?
@@ -418,23 +415,6 @@
             [[(:candidate/id candidate) (:environment/content-id definition)]
              (by candidate (protocol! protocols definition) checkpoints)]))))
 
-(defn experiment-key
-  "The opaque id of ExperimentDef `content-id` in `room`, whose Attempts of
-   it are `attempts` (newest first): the one the room records for it
-   (`chat.schema/experiment-key!`, created once in a transaction, so
-   concurrent first runs share it), created from the `:experiment-key` the
-   newest Attempt recorded or else a new random UUID. Unlike its content id,
-   a digest of the definition and its dataset that confirms a guessed
-   definition, it names the experiment without saying anything about it: a
-   trajectory's narrow view groups by it (`dvergr.agent.trajectory`).
-   Attempts certified before it was recorded have none."
-  [room content-id attempts]
-  (let [candidate (or (some #(get-in % [:attempt/receipt :attempt/metrics :experiment-key]) attempts)
-                      (random-uuid))]
-    (if-let [conn (run-traces/connection room)]
-      (chat-schema/experiment-key! conn content-id candidate)
-      candidate)))
-
 (defn- completed-cells
   "What this exact ExperimentDef already has in `room`, for a resume:
    `:done`, `{[candidate-id environment-content-id repetition] Attempt}` of
@@ -444,8 +424,8 @@
    inputs only: they run again. An Attempt certified before inputs ids were
    recorded has none, so it is stale unless its cell's current inputs id is
    nil too (a deterministic program)."
-  [attempts current]
-  (let [verdicts (filter verdict? attempts)
+  [room experiment current]
+  (let [verdicts (filter verdict? (experiment-attempts room (:experiment/content-id experiment)))
         valid? (fn [a] (let [[c e] (attempt-cell a)]
                          (= (get current [c e]) (inputs-id a))))
         ;; newest first: the first Attempt of a cell is its newest
@@ -976,19 +956,17 @@
          ;; that, and so must a new one), and for a resume the cells done
          plan! (fn []
                  (let [current (current-inputs-ids room team experiment protocols world-setups opts)
-                       prior (experiment-attempts room (:experiment/content-id experiment))
-                       {:keys [done stale]} (if resume? (completed-cells prior current) {:done {} :stale #{}})]
+                       {:keys [done stale]} (if resume? (completed-cells room experiment current) {:done {} :stale #{}})]
                    (when (seq stale)
                      (tel/log! {:level :info :id ::inputs-changed
                                 :data {:experiment (:experiment/content-id experiment) :cells (count stale)}}
                                "Cells made with other inputs run again"))
-                   {:current current :done done :stale stale
-                    :experiment-key (experiment-key room (:experiment/content-id experiment) prior)}))]
+                   {:current current :done done :stale stale}))]
      ;; the cells' world-parent's runtime owns it on the host (F9)
      (d/owned-task
       (or (:world-parent opts) room)
       (fn [] (spindel/task
-              (let [{:keys [current done stale] exp-key :experiment-key} (host/blocking (plan!))
+              (let [{:keys [current done stale]} (host/blocking (plan!))
                     resumed (keep (fn [job]
                                     (when-let [a (get done (cell-key job))]
                                       {:attempt a :experiment/job (experiment-job job)
@@ -1001,8 +979,7 @@
                                                  base-evaluation-opts experiment job on-result
                                                  (boolean complete-only?) admit
                                                  (get current [(get-in job [:candidate :candidate/id])
-                                                               (get-in job [:environment :environment/content-id])])
-                                                 exp-key))
+                                                               (get-in job [:environment :environment/content-id])])))
                                    (remove #(contains? done (cell-key %)) all-jobs))
                     results (into (vec resumed)
                           ;; complete-only cells contain their failures, so

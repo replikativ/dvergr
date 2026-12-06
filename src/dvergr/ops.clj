@@ -878,7 +878,9 @@
   "The arguments of `attempt_export` and `attempt_detail`, checked once for
    every binding (`invoke`, before authorization): `view` `narrow` or
    `full`, a string or a keyword, becomes the string; `limit` an integer in
-   [1, 1000]. Anything else is a 400."
+   [1, 1000]; `environment` a string or a keyword, becomes the string: the
+   one value the narrow check below and the lookup both read. Anything else
+   is a 400."
   [{:keys [view limit environment file] :as args}]
   (when-not (or (nil? view)
                 (and (or (string? view) (keyword? view)) (contains? #{"narrow" "full"} (name view))))
@@ -887,12 +889,17 @@
     (op-error! "limit must be an integer from 1 to 1000" ::invalid-args 400 {:arg :limit}))
   (when-not (or (nil? file) (and (string? file) (re-matches export-file-name file)))
     (op-error! "file must be a file name under exports/ ending in .jsonl" ::invalid-args 400 {:arg :file}))
-  (when (and (workflow/task-environment-id? environment)
-             (not= "full" (some-> view name)))
-    ;; the id is a digest of a task: filtering by it would confirm a guess
-    (op-error! "filtering by a workflow task's environment needs view full" ::invalid-args 400
-               {:arg :environment}))
-  (cond-> args (some? view) (assoc :view (name view))))
+  (when-not (or (nil? environment) (string? environment) (keyword? environment))
+    (op-error! "environment must be a string" ::invalid-args 400 {:arg :environment}))
+  (let [environment (if (keyword? environment) (subs (str environment) 1) environment)]
+    (when (and (workflow/task-environment-id? environment)
+               (not= "full" (some-> view name)))
+      ;; the id is a digest of a task: filtering by it would confirm a guess
+      (op-error! "filtering by a workflow task's environment needs view full" ::invalid-args 400
+                 {:arg :environment}))
+    (cond-> args
+      (some? view) (assoc :view (name view))
+      (some? environment) (assoc :environment environment))))
 
 (defn- trajectory-read
   "`(f)`, a trajectory op's work. An op error and a failed export

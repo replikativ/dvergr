@@ -6,6 +6,7 @@
    and silent argument loss."
   (:require [clojure.test :refer [deftest is testing]]
             [datahike.api :as d]
+            [dvergr.artifact :as artifact]
             [dvergr.chat.schema :as sch]
             [dvergr.chat.tool-schema :as ts]
             [dvergr.model.api.anthropic :as anthropic]
@@ -23,7 +24,7 @@
 (deftest reconstruct-tool-args
   (testing "raw-EDN fallback entity round-trips to the original argument map"
     (let [orig {:tags ["a" "b"] :relevance 5}
-          raw  (ts/raw-input->entity "mystery_tool" orig)]
+          raw  (ts/raw-input->entity "mystery_tool" (artifact/canonical-edn orig))]
       (is (= orig (ts/input-entity->args raw)))))
   (testing "a structured entity has its datahike namespace prefixes stripped"
     (is (= {:tags ["a"] :title "x"}
@@ -47,7 +48,7 @@
             reconstructs to the original args for replay (was silently dropped)"
     (let [conn    (fresh-conn)
           orig    {:tags ["founders" "tools"] :relevance 5}
-          raw-ent (ts/raw-input->entity "mystery_tool" orig)
+          raw-ent (ts/raw-input->entity "mystery_tool" (artifact/canonical-edn orig))
           chat-id (random-uuid)
           msg-id  (random-uuid)]
       (d/transact conn [{:chat/id chat-id}])
@@ -71,7 +72,7 @@
             and input is never null — through the ACTUAL MessageFormatter path
             (the guards used to live only in the deleted legacy formatter)"
     (let [orig     {:tags ["a" "b"] :relevance 5}
-          raw-ent  (ts/raw-input->entity "knowledge_add" orig)
+          raw-ent  (ts/raw-input->entity "knowledge_add" (artifact/canonical-edn orig))
           messages [{:message/role :assistant
                      :message/content "calling tools"
                      :message/tool-uses

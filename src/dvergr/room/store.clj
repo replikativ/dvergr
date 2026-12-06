@@ -244,6 +244,18 @@
      :environment-id, :environment-content-id, :provider, :model, and :status;
      :limit is applied after filtering."))
 
+(defprotocol PExperimentKeyStore
+  "The opaque id of each ExperimentDef run in a Room (`:experiment-key` of
+   its Attempts' metrics): random, so unlike the definition's content id it
+   confirms nothing about the definition. A trajectory's narrow view groups
+   by it (`dvergr.agent.trajectory`)."
+  (-experiment-key! [this room-id content-id]
+    "The key of ExperimentDef `content-id` in Room `room-id` (its
+     conversation id, `conversation-id`): the one recorded, else a random
+     UUID recorded now, one decision for concurrent first callers. Another
+     Room's key for the same definition is another UUID. A store that keeps
+     Rooms as rows returns nil for one it does not hold."))
+
 (defprotocol PBoundedAttemptStore
   "Optional exact managed-Attempt reads under byte and relation ceilings.
    This is a read capability, not authorization or artifact retention. Stores

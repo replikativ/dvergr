@@ -160,32 +160,6 @@
       (select-keys @registry name-strs))
     :else tools))
 
-(defn tool-names
-  "The names of the tools a tools spec (as `normalize-tools` takes it)
-   offers, as strings, read from the spec alone: a profile's names, a map's
-   keys, a set's names munged as `normalize-tools` munges them. A name that
-   is not registered is in it too (`normalize-tools` drops it, so it is
-   never offered); every name in it is one the spec's author wrote, never
-   one a model produced."
-  [tools]
-  (cond
-    (and (keyword? tools) (contains? tool-profiles tools))
-    (recur (get tool-profiles tools))
-    (map? tools) (into #{} (map #(if (keyword? %) (name %) (str %))) (keys tools))
-    (or (set? tools) (sequential? tools))
-    (into #{} (map #(if (keyword? %) (str/replace (name %) "-" "_") (str %))) tools)
-    :else #{}))
-
-(defn offered-names
-  "The names of the tools a tools spec offers a Run, as `normalize-tools`
-   resolves it now: those of `tool-names` that are registered (or the
-   spec's own map). Each is a name an author wrote, never one a model
-   produced."
-  [tools]
-  (if (map? tools)
-    (tool-names tools)
-    (into #{} (filter #(contains? @registry %)) (tool-names tools))))
-
 (defn tool-definitions
   "Return tool definitions in the format expected by LLM APIs.
    Returns both :input_schema (Anthropic) and :parameters (OpenAI).

@@ -26,6 +26,7 @@
             [dvergr.agent.spend :as spend]
             [dvergr.resource :as resource]
             [dvergr.room.registry :as registry]
+            [dvergr.room.store :as rstore]
             [dvergr.rooms.forks :as forks]
             [dvergr.substrate.systems :as systems]
             [hasch.core :as hasch]
@@ -947,6 +948,20 @@
                            :cleanup (cleanup! fork :evaluation-certification-failed)}
                           error)))))))
 
+(def ^:private cell-keys
+  "An `:experiment-cell`: which ExperimentDef, candidate and repetition."
+  #{:experiment-content-id :experiment-candidate :experiment-repetition})
+
+(defn- cell-metrics
+  "The receipt metrics of experiment cell `cell` in `room`: the cell, and
+   its ExperimentDef's opaque key in the room, minted by the room's store
+   (`rstore/-experiment-key!`); without a store that keeps keys, none."
+  [room cell]
+  (let [st (:store room)
+        key (when (satisfies? rstore/PExperimentKeyStore st)
+              (rstore/-experiment-key! st (rstore/conversation-id room) (:experiment-content-id cell)))]
+    (cond-> cell key (assoc :experiment-key key))))
+
 (defn- preflight
   "Validate one evaluation before it starts anything; returns what `evaluate`
    uses."
@@ -957,6 +972,15 @@
   (when-not (or (nil? metrics) (and (map? metrics) (roster/data-value? metrics)))
     (throw (ex-info "Evaluation :metrics must be a portable map"
                     {:type ::invalid-metrics :metrics metrics})))
+  ;; an experiment runner's cell and the Run's startup are theirs
+  (when-let [owned (seq (filter (set (keys environment/owned-metric-types)) (keys metrics)))]
+    (throw (ex-info "Evaluation :metrics names metrics an experiment runner or the Run owns"
+                    {:type ::owned-metrics :metrics (set owned)})))
+  (when-let [cell (:experiment-cell opts)]
+    (when-not (and (map? cell) (= cell-keys (set (keys cell)))
+                   (every? (fn [[k v]] ((get environment/owned-metric-types k) v)) cell))
+      (throw (ex-info "Evaluation :experiment-cell must be an ExperimentDef's content id, a candidate id and a repetition"
+                      {:type ::invalid-experiment-cell}))))
   (let [world-setup (require-matching-setup! definition world-setup)
         protocol (require-matching-protocol! definition protocol)
         agent (roster/agent team agent-ref)
@@ -968,7 +992,7 @@
         (:environment/world definition)
         model-limits (when agent (require-supported-policy! definition agent protocol))]
     (when-let [unknown (seq (remove #{:from :parent-run :world-setup
-                                      :protocol :metrics :world-parent
+                                      :protocol :metrics :experiment-cell :world-parent
                                       :hold? :experiment-capabilities :delegation-policy}
                                     (keys opts)))]
       (throw (ex-info "Evaluation contains unknown options"
@@ -1044,17 +1068,24 @@
 
    Options may provide `:from` and structural `:parent-run`. `:world-parent`
    (default `room`) is the Room the attempt's world forks: a world inside
-   another Run's world, while `room` keeps the durable Run and Attempt. The
+   another Run's world, while `room` keeps the durable Run and Attempt.
+   `:metrics` are the host's, recorded on the receipt, none of the metrics
+   another writer owns (`environment/owned-metric-types`). An experiment
+   runner gives its cell as `:experiment-cell` (`:experiment-content-id`,
+   `:experiment-candidate`, `:experiment-repetition`): the receipt records
+   it with the ExperimentDef's opaque key in `room` (`cell-metrics`). The
    task's value contains portable evidence/receipt plus the process-local
    RunHandle; callers settle a retained world through the existing room-fork
    APIs."
   ([room team agent-ref definition evaluator]
    (evaluate room team agent-ref definition evaluator {}))
   ([room team agent-ref definition evaluator
-    {:keys [from parent-run world-setup protocol metrics world-parent hold?]
+    {:keys [from parent-run world-setup protocol metrics experiment-cell world-parent hold?]
      :or {from :environment} :as opts}]
    (let [{:keys [world-setup protocol agent timeout-ms settlement resources model-limits]}
-         (preflight room team agent-ref definition evaluator opts)]
+         (preflight room team agent-ref definition evaluator opts)
+         ;; host metrics, and an experiment runner's cell with its key
+         metrics (cond-> metrics experiment-cell (merge (cell-metrics room experiment-cell)))]
      (let [;; the evaluation's process-local claim record: who holds the Run's
            ;; world (admission, the Run, the scorer, the commit, the custody)
            state (atom {:phase :admitting})

@@ -210,6 +210,35 @@
   (select-keys (validate-environment environment)
                [:environment/id :environment/version :environment/content-id]))
 
+(def owned-metric-types
+  "The metrics of a receipt that one writer owns, with their types (nil
+   allowed): an experiment runner's cell (`:experiment-content-id`,
+   `:experiment-candidate`, `:experiment-repetition`, given to the
+   evaluation as its `:experiment-cell`, and `:experiment-key`, which the
+   Room's store mints, `dvergr.room.store/-experiment-key!`), and what the
+   Run recorded at its start (`:context-id`, `:inputs-id`,
+   `:inputs-drifted?`, `:offered-tools`, `dvergr.agent.program`). An
+   evaluation's host `:metrics` sets none of them; a trajectory's narrow
+   view shows them (`dvergr.agent.trajectory`)."
+  {:experiment-content-id uuid?
+   :experiment-key uuid?
+   :experiment-candidate keyword?
+   :experiment-repetition nat-int?
+   :context-id uuid?
+   :inputs-id uuid?
+   :inputs-drifted? boolean?
+   :offered-tools #(and (vector? %) (every? string? %))})
+
+(defn- owned-metrics!
+  "Refuse `metrics` holding an owned metric (`owned-metric-types`) of
+   another type."
+  [metrics]
+  (doseq [[k ok?] owned-metric-types
+          :let [v (get metrics k)]
+          :when (and (some? v) (not (ok? v)))]
+    (invalid! (str "Attempt receipt metric " k " has the wrong type")
+              ::invalid-owned-metric {:metric k :type (some-> v class .getName)})))
+
 (def ^:private attempt-option-keys
   #{:run-id :provider :model :status :started-at :elapsed-ms :metrics
     :checks :reward :result :trace :resources})
@@ -303,6 +332,7 @@
               ::unknown-attempt-keys {:unknown (set unknown)}))
   (let [environment-ref (environment-ref environment)
         metrics (or metrics {})
+        _ (owned-metrics! metrics)
         _ (attempt-fields! {:run-id run-id :environment environment-ref
                             :provider provider :model model :status status
                             :started-at started-at :elapsed-ms elapsed-ms

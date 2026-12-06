@@ -490,6 +490,20 @@
       (testing "the durable chat reader orders room rows by their place"
         (is (= [a b c d] (mapv :message/id (chat-context/read-messages conn chat-id))))))))
 
+(deftest an-experiment-key-is-one-room-s-and-minted-once
+  (let [[_conn st] (mem-store)
+        cid (random-uuid)]
+    (doseq [r [:key-room-a :key-room-b]]
+      (store/-store-room! st r {:slug (name r) :title "T"}))
+    (let [keys (doall (pmap (fn [_] (store/-experiment-key! st :key-room-a cid)) (range 8)))]
+      (is (= 1 (count (set keys))) "concurrent first callers share one key")
+      (is (uuid? (first keys)))
+      (is (not= cid (first keys)) "independent of the definition")
+      (is (= (first keys) (store/-experiment-key! st :key-room-a cid)))
+      (is (not= (first keys) (store/-experiment-key! st :key-room-b cid))
+          "two rooms on one connection: two keys for one definition"))
+    (is (nil? (store/-experiment-key! st :no-such-room cid)))))
+
 (deftest run-lifecycle-contract
   (let [[_conn st] (mem-store)]
     (contract/assert-run-lifecycle! st :runs-datahike)))

@@ -11,6 +11,7 @@
             [taoensso.telemere :as tel]
             [dvergr.kb.schema :as kb]
             [dvergr.io.acquisition :as acquisition]
+            [dvergr.artifact :as artifact]
             [dvergr.chat.tool-schema :as tool-schema]
             [dvergr.chat.tool-schema.datahike :as tool-schema-store]
             [dvergr.substrate.load :as load]))
@@ -513,7 +514,12 @@
     :db/valueType :db.type/ref
     :db/cardinality :db.cardinality/one
     :db/isComponent true
-    :db/doc "Tool input as structured entity (schema auto-generated from tool definition)"}])
+    :db/doc "Tool input as structured entity (schema auto-generated from tool definition)"}
+
+   {:db/ident :tool-use/position
+    :db/valueType :db.type/long
+    :db/cardinality :db.cardinality/one
+    :db/doc "The tool use's index among its message's tool uses, as its call record's :tool-call/position: the occurrence both name, even when a provider repeats a tool-use id in one message"}])
 
 ;; ============================================================================
 ;; Accounting Schema (for budget tracking)
@@ -1034,33 +1040,26 @@
 ;; ============================================================================
 
 (def experiment-key-schema
-  "The opaque id of each ExperimentDef run in a room (`experiment/experiment-key`):
-   created once, inside a transaction, so concurrent first runs share it."
-  [{:db/ident :experiment-key/content-id
-    :db/valueType :db.type/uuid
+  "The opaque id of each ExperimentDef run in a Room
+   (`dvergr.room.store/-experiment-key!`): created once, inside a
+   transaction, so concurrent first runs share it."
+  [{:db/ident :experiment-key/scope
+    :db/valueType :db.type/string
     :db/unique :db.unique/identity
+    :db/cardinality :db.cardinality/one
+    :db/doc "The Room's chat id and the ExperimentDef's content id: one key per Room and definition"}
+   {:db/ident :experiment-key/chat
+    :db/valueType :db.type/ref
+    :db/cardinality :db.cardinality/one
+    :db/doc "The Room's chat"}
+   {:db/ident :experiment-key/content-id
+    :db/valueType :db.type/uuid
     :db/cardinality :db.cardinality/one
     :db/doc "The ExperimentDef's content id"}
    {:db/ident :experiment-key/key
     :db/valueType :db.type/uuid
     :db/cardinality :db.cardinality/one
-    :db/doc "Its opaque id in this room: random, independent of the definition"}])
-
-(defn- create-experiment-key
-  "Transaction function: an `:experiment-key` entity for `content-id` with
-   `key`, unless one exists in `db` (the writer's basis)."
-  [db content-id key]
-  (if (d/entity db [:experiment-key/content-id content-id])
-    []
-    [{:experiment-key/content-id content-id :experiment-key/key key}]))
-
-(defn experiment-key!
-  "The opaque id in `conn`'s room of the ExperimentDef `content-id`: the one
-   recorded, else `candidate` recorded now (one transaction decides, so two
-   first runs get the same)."
-  [conn content-id candidate]
-  (d/transact conn [[:db.fn/call create-experiment-key content-id candidate]])
-  (:experiment-key/key (d/entity @conn [:experiment-key/content-id content-id])))
+    :db/doc "Its opaque id in this Room: random, independent of the definition"}])
 
 (def scorecard-schema
   "Immutable typed index for one complete certified Experiment scorecard.
@@ -1921,7 +1920,7 @@
                      :data {:tool-name tool-name :available (keys registry)}}
                     (str "tool-use for unregistered tool '" tool-name
                          "' stored with raw-EDN input (likely a model hallucination)")))
-        (assoc tool-use :tool-use/input (tool-schema/raw-input->entity tool-name input)))
+        (assoc tool-use :tool-use/input (tool-schema/raw-input->entity tool-name (artifact/canonical-edn input))))
 
       ;; No input at all — a legitimately arg-less call.
       :else
@@ -1979,9 +1978,14 @@
 
 (defn with-message-seq
   "The transaction data that adds message entity `msg` with its durable
-   place in its chat (`:message/seq`, assigned by the writer)."
+   place in its chat (`:message/seq`, assigned by the writer), and each of
+   its tool uses with its index among them (`:tool-use/position`), the
+   occurrence its call record names (`:tool-call/position`)."
   [msg]
-  [[:db.fn/call assign-message-seq msg]])
+  [[:db.fn/call assign-message-seq
+    (cond-> msg
+      (seq (:message/tool-uses msg))
+      (update :message/tool-uses #(into [] (map-indexed (fn [i tu] (assoc tu :tool-use/position (long i)))) %)))]])
 
 (defn create-message-entity
   "Create a message entity using one coherent snapshot of the tool registry."

@@ -133,28 +133,49 @@
 ;; The replay provider
 ;; ---------------------------------------------------------------------------
 
+(defn diagnostic
+  "What a fake model says when it cannot answer, `reason` with its checked
+   `fields`: fixed text and counts, and the call ids the script itself
+   generates (`call-id`), never what the conversation or a script names (a
+   room, a tool, another call's id). A Run retains it as the failure's
+   cause (`dvergr.chat.outcome/harness-causes` matches each)."
+  [reason {:keys [turns turn results expected answered tools]}]
+  (case reason
+    :exhausted (str "the script has " (long turns) " turns; the model was asked for turn "
+                    (inc (long turn)) " (" (long results) " tool results seen)")
+    :result-count (str "turn " (inc (long turn)) " expects " (count expected)
+                       " tool results before it; the conversation has " (long results))
+    :other-results (str "turn " (inc (long turn)) " expects the results of the calls "
+                        (pr-str (vec expected)) "; the conversation answered "
+                        (count answered) " others")
+    :not-offered (str "turn " (inc (long turn)) " calls " (count tools) " tools that are not offered")
+    :no-script "no script is installed in the room (a bundle ships it as cases/<id>/fake.edn or fake.edn)"
+    :no-room "no work room to read the script from"
+    :not-enabled "fake models are not enabled here"
+    :judge-not-chat "fake/judge answers a bundle's judge requests, not chat"))
+
 (defn- script-failure
   "A turn the script cannot answer: the turn fails as `{:kind :fake-script}`
-   (`dvergr.chat.agent/failure` in the ex-data)."
-  [message data]
-  (ex-info (str "Fake script: " message)
-           (assoc data :type ::script-mismatch
-                  :dvergr.chat.agent/failure {:kind :fake-script :cause message})))
+   (`dvergr.chat.agent/failure` in the ex-data), its cause the `diagnostic`
+   of `reason` and `fields`; `data`, what was observed, stays in the
+   ex-data for the log."
+  [reason fields data]
+  (let [cause (diagnostic reason fields)]
+    (ex-info (str "Fake script: " cause)
+             (assoc data :type ::script-mismatch :reason reason
+                    :dvergr.chat.agent/failure {:kind :fake-script :cause cause}))))
 
 (defn- room-script*
   "The script installed in `room` (`install-script!`) for it, or throws."
   [room]
   (or (let [{owner :room script :script} (get @(:meta room) ::script)]
         (when (= owner (:id room)) script))
-      (throw (script-failure (str "no script is installed in room " (:id room)
-                                  " (a bundle ships it as cases/<id>/fake.edn or fake.edn)")
-                             {:room (:id room)}))))
+      (throw (script-failure :no-script {} {:room (:id room)}))))
 
 (defn- room-script [room-id]
   (let [room (when room-id (or (rreg/lookup (keyword room-id)) (rreg/lookup (str room-id))))]
     (when-not room
-      (throw (script-failure (str "no work room to read the script from (room " (pr-str room-id) ")")
-                             {:room room-id})))
+      (throw (script-failure :no-room {} {:room room-id})))
     (room-script* room)))
 
 (defn- call-id
@@ -181,23 +202,19 @@
         results (count (filter #(= :tool-result (:role %)) messages))
         offered (set (map :name tools))]
     (when (>= played (count turns))
-      (throw (script-failure (str "the script has " (count turns) " turns; the model was asked for turn "
-                                  (inc played) " (" results " tool results seen)")
+      (throw (script-failure :exhausted {:turns (count turns) :turn played :results results}
                              {:turn played :tool-results results})))
     (let [expected (called-ids turns played)
           {:keys [text tool-calls] :as turn} (nth turns played)]
       (when (not= (count expected) results)
-        (throw (script-failure (str "turn " (inc played) " expects " (count expected) " tool results before it; "
-                                    "the conversation has " results)
+        (throw (script-failure :result-count {:turn played :expected expected :results results}
                                {:turn played :tool-results results :expected (count expected)})))
       (when (not= (sort expected) (sort answered))
-        (throw (script-failure (str "turn " (inc played) " expects the results of the calls " expected
-                                    "; the conversation answered " answered)
+        (throw (script-failure :other-results {:turn played :expected expected :answered answered}
                                {:turn played :answered answered :expected expected})))
       (when-let [missing (seq (remove offered (map :name tool-calls)))]
-        (throw (script-failure (str "turn " (inc played) " calls " (vec missing) ", not offered "
-                                    (vec (sort offered)))
-                               {:turn played :tools (vec missing)})))
+        (throw (script-failure :not-offered {:turn played :tools missing}
+                               {:turn played :tools (vec missing) :offered (vec (sort offered))})))
       {:content (or text "")
        :tool-calls (when (seq tool-calls)
                      (vec (map-indexed (fn [j {:keys [name input]}]
@@ -231,10 +248,10 @@
   p/DirectChat
   (direct-chat [_ messages opts]
     (when-not (enabled?)
-      (throw (script-failure "fake models are not enabled here" {})))
+      (throw (script-failure :not-enabled {} {})))
     (if (fake-model? (:model opts))
       (if (= judge-model (:model opts))
-        (throw (script-failure "fake/judge answers a bundle's judge requests, not chat" {}))
+        (throw (script-failure :judge-not-chat {} {}))
         (let [script (room-script (:room-id opts))]
           ;; the script stands for the transport: a Run acknowledges the
           ;; candidate's entry here (`p/before-dispatch!`), as at an HTTP send

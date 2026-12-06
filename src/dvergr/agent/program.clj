@@ -749,6 +749,10 @@
         :context-id (context-id {:system-prompt sent
                                  :tools (:tools inputs)
                                  :task (result-content task)})
+        ;; the names of the tools it was offered, as offered: names the
+        ;; AgentDef's author wrote, never a model's (a trajectory's narrow
+        ;; view names a call only by one of them)
+        :offered-tools (mapv :name (:tools inputs))
         :provider (:provider model-spec)
         :model (:model model-spec)
         :model-steps 0

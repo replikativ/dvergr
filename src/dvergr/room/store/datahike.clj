@@ -2178,6 +2178,28 @@
   (-ledger-id [{:keys [conn]}] (get-in @conn [:config :store :id]))
   (-recover-ledger! [{:keys [conn]} opts] (wallet-seal/recover! conn opts)))
 
+(defn- create-experiment-key-if-absent
+  "Transaction function: ExperimentDef `content-id`'s key in chat `chat-id`
+   (`scope`), `key`, unless the writer's basis `db` records one."
+  [db scope chat-id content-id key]
+  (if (dh/entity db [:experiment-key/scope scope])
+    []
+    [{:experiment-key/scope scope
+      :experiment-key/chat [:chat/id chat-id]
+      :experiment-key/content-id content-id
+      :experiment-key/key key}]))
+
+(extend-protocol store/PExperimentKeyStore
+  DatahikeStore
+  (-experiment-key! [{:keys [conn]} room-id content-id]
+    (when-let [chat-id (:chat/id (room-by-slug conn (store/room-id->slug room-id)))]
+      ;; one Room's key: its chat and the definition
+      (let [scope (str chat-id " " content-id)]
+        (or (:experiment-key/key (dh/entity @conn [:experiment-key/scope scope]))
+            (do (dh/transact conn [[:db.fn/call create-experiment-key-if-absent
+                                    scope chat-id content-id (random-uuid)]])
+                (:experiment-key/key (dh/entity @conn [:experiment-key/scope scope]))))))))
+
 (extend-protocol store/PFactFeed
   DatahikeStore
   (-listen! [this key f]

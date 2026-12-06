@@ -224,9 +224,21 @@
 (defn- malformed! [msg data]
   (throw (ex-info msg (assoc data :type ::malformed))))
 
-(defn- edn-nesting-within?
-  "Whether EDN text `s` opens at most `n` collections deep, read lexically
-   (strings, characters and comments skipped) before any of it is parsed."
+(defn- token-start?
+  "Whether char `i` of `s` starts a token: the first, or after whitespace, a
+   comma, a bracket or a string's closing quote."
+  [^String s i]
+  (or (zero? i)
+      (let [c (.charAt s (dec i))]
+        (or (Character/isWhitespace c) (contains? #{\, \( \) \[ \] \{ \} \"} c)))))
+
+(defn- edn-syntax-within?
+  "Whether EDN text `s` is in the syntax `as-edn` writes and opens at most
+   `n` collections deep, read lexically before any of it is parsed: strings,
+   numbers, keywords, symbols, lists, vectors, maps, sets (`#{`) and the
+   tags `#uuid` and `#inst`. Nothing else the reader would recurse into
+   (another dispatch, `#_` among them, metadata, a character literal, a
+   comment) is in it: `as-edn` prints none of them."
   [^String s n]
   (let [len (.length s)]
     (loop [i 0 depth 0]
@@ -240,8 +252,13 @@
                                (= \" (.charAt s j)) (inc j)
                                :else (recur (inc j))))]
                  (recur j depth))
-            \\ (recur (+ i 2) depth)
-            \; (let [j (.indexOf s "\n" i)] (recur (if (neg? j) len j) depth))
+            (\\ \; \^) false
+            \# (if-not (token-start? s i)
+                 (recur (inc i) depth)
+                 (cond (.startsWith s "{" (inc i)) (if (>= depth n) false (recur (+ i 2) (inc depth)))
+                       (.startsWith s "uuid \"" (inc i)) (recur (+ i 5) depth)
+                       (.startsWith s "inst \"" (inc i)) (recur (+ i 5) depth)
+                       :else false))
             (\( \[ \{) (if (>= depth n) false (recur (inc i) (inc depth)))
             (\) \] \}) (recur (inc i) (max 0 (dec depth)))
             (recur (inc i) depth)))))))
@@ -258,8 +275,9 @@
     (when (or (> (.length ^String s) max-edn-bytes)
               (> (reduce + 0 (map utf8-bytes s)) max-edn-bytes))
       (malformed! "$edn text exceeds its bound" {:max-bytes max-edn-bytes}))
-    (when-not (edn-nesting-within? s budget)
-      (malformed! "Value nests deeper than the domain allows" {:max-depth max-depth}))
+    (when-not (edn-syntax-within? s budget)
+      (malformed! "$edn is outside the written syntax or nests deeper than the domain allows"
+                  {:max-depth max-depth}))
     (let [v (try (read-edn s)
                  (catch clojure.lang.ExceptionInfo e (throw e))
                  (catch Exception e (malformed! "Unreadable $edn" {:error (.getName (class e))})))]

@@ -10,6 +10,7 @@
    is the driver's job — production rooms drive it from
    `dvergr.discourse.llm` (the participant on-message turn loop)."
   (:require [clojure.string :as str]
+            [dvergr.artifact :as artifact]
             [dvergr.chat.context :as chat-ctx]
             [dvergr.chat.compaction :as compaction]
             [dvergr.chat.outcome :as outcome]
@@ -146,15 +147,29 @@
    empty reply fails the turn."
   nil)
 
+(def ^:private named-failure-kinds
+  "The kinds of failure an exception may name itself (`::failure` in its
+   ex-data): a fake model's script that does not fit
+   (`dvergr.model.fake/diagnostic`)."
+  #{:fake-script})
+
 (defn- failure-of-exception
   "Classify a turn exception: one that names its failure
-   (`::failure {:kind :cause}` in its ex-data, e.g. a fake model's script that
-   does not fit, `{:kind :fake-script}`) is that; transport and provider
-   failures are infrastructure; anything else is a harness error, also not a
+   (`::failure {:kind :cause}` in its ex-data) of a kind in
+   `named-failure-kinds`, with a text cause, is that kind and cause (the
+   cause is retained only when it is one of the harness's own,
+   `dvergr.chat.outcome/harness-causes`); transport and provider failures
+   are infrastructure; anything else is a harness error, also not a
    verdict. Typed, never the exception's text
    (`provider-errors/exception-failure`)."
   [^Throwable e]
-  (or (some #(::failure (ex-data %)) (take-while some? (iterate ex-cause e)))
+  (or (some #(let [{:keys [kind cause]} (::failure (ex-data %))]
+               (when (and (contains? named-failure-kinds kind) (string? cause))
+                 {:kind kind
+                  :cause (if (provider-errors/harness-cause? cause outcome/harness-causes)
+                           cause
+                           "unclassified")}))
+            (take-while some? (iterate ex-cause e)))
       (provider-errors/exception-failure e)))
 
 (defn- record-failure! [failure]
@@ -169,7 +184,10 @@
     (try
       (dh/transact conn [(cond-> {:tool-call/id call-id
                                   :tool-call/name name
-                                  :tool-call/input (pr-str input)
+                                  ;; fixed printer settings: the record
+                                  ;; is what the call was made with,
+                                  ;; whatever the thread binds
+                                  :tool-call/input (artifact/canonical-edn input)
                                   :tool-call/tool-use-id tool-use-id
                                   :tool-call/status :running
                                   :tool-call/started-at (java.util.Date. (long started-at))}

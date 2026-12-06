@@ -441,6 +441,13 @@
          (take (or limit 100))
          vec)))
 
+(extend-protocol store/PExperimentKeyStore
+  MemoryStore
+  (-experiment-key! [{:keys [state]} room-id content-id]
+    (let [k [room-id content-id]]
+      (get-in (swap! state update-in [:experiment-keys k] #(or % (random-uuid)))
+              [:experiment-keys k]))))
+
 (extend-protocol store/PFactFeed
   MemoryStore
   (-listen! [this key f]

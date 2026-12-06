@@ -19,6 +19,7 @@
             [dvergr.agent.trajectory.json :as tj]
             [datahike.api :as dh]
             [dvergr.agent.workflow :as workflow]
+            [dvergr.chat.agent :as chat-agent]
             [dvergr.chat.compaction :as compaction]
             [dvergr.chat.context :as chat-context]
             [dvergr.chat.schema :as chat-schema]
@@ -70,7 +71,7 @@
   (into narrow-message-keys
         #{"content" "reasoning" "turn" "tool-uses" "tool-use-id" "output-tokens" "created-at"}))
 
-(def input-bases #{"call" "stored" "schema" "guessed"})
+(def input-bases #{"call" "stored" "schema" "guessed" "unreadable"})
 
 (defn- message? [full?]
   (fn [m]
@@ -257,7 +258,22 @@
   (testing "an $edn text's nesting is bounded before it is parsed"
     (is (thrown-with-msg? clojure.lang.ExceptionInfo #"deeper"
                           (tj/decode {"$edn" (str (apply str (repeat 5000 "[")) (apply str (repeat 5000 "]")))})))
-    (is (= #{"[" "]"} (tj/decode {"$edn" "#{\"[\" \"]\"}"})) "brackets in strings are not nesting"))
+    (is (= #{"[" "]"} (tj/decode {"$edn" "#{\"[\" \"]\"}"})) "brackets in strings are not nesting")
+    (testing "in the syntax the writer prints: nothing else the reader recurses into"
+      ;; each would recurse through the reader once per level, past any
+      ;; post-parse bound, with no exception to catch
+      (doseq [s [(str (apply str (repeat 30000 "#_ ")) "1")
+                 (str (apply str (repeat 20000 "#t ")) "1")
+                 (str ";\r" (apply str (repeat 30000 "[")) (apply str (repeat 30000 "]")))
+                 (str (apply str (repeat 20000 "^:m ")) "[]")
+                 "\\a"]]
+        (is (= ::tj/malformed (try (tj/decode {"$edn" s}) nil
+                                   (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))
+            (subs s 0 (min 8 (count s)))))
+      (is (= {:a #{'x#y} :u #uuid "00000000-0000-0000-0000-000000000001" :t #inst "2020-01-01T00:00:00.000-00:00"}
+             (tj/decode (tj/encode {:a #{'x#y} :u #uuid "00000000-0000-0000-0000-000000000001"
+                                    :t #inst "2020-01-01T00:00:00.000-00:00"})))
+          "what the writer prints reads back: sets, a # inside a symbol, the two tags")))
   (testing "a duplicate member is refused while parsing"
     (is (thrown? Exception (tj/read-line "{\"a\":1,\"a\":2}")))
     (is (thrown? Exception (tj/read-line "{\"v\":{\"$edn\":\":a\",\"$edn\":\":b\"}}")))
@@ -338,6 +354,7 @@
     {:verifier-trust :room
      :inputs-id #uuid "7e0c2a9b-3f4d-4e5a-b6c7-d8e9f0a1b2c3"
      :context-id #uuid "3c4d5e6f-7a8b-4c9d-8e0f-1a2b3c4d5e6f"
+     :offered-tools ["write_file"]
      :experiment-content-id #uuid "11111111-2222-4333-8444-555555555555"
      :experiment-key #uuid "44444444-3333-4222-8111-000000000000"
      :public-checks [:all? :completed?]
@@ -701,8 +718,8 @@
                   (is (= "narrow" (get line "view")))
                   (is (= [] (schema-1-problems line)))
                   (is (= ["system" "user" "assistant" "tool-result"] (mapv #(get % "role") (get line "messages"))))
-                  (is (= ["clojure_edit" "trajectory_nested_probe" nil] (get-in line ["messages" 2 "tool-calls"]))
-                      "offered tools by name; a name the model made up is null")
+                  (is (= [nil nil nil] (get-in line ["messages" 2 "tool-calls"]))
+                      "an echo Run offered a model no tool: none is named, whatever its AgentDef declares")
                   (is (= [{"name" "exact?" "pass" true}] (get line "checks"))
                       "the check the verifier declares public, not the one it derived")
                   (is (= 1.0 (get line "reward")))
@@ -909,9 +926,15 @@
     (is (= (subs (str id) 1) (get-in full ["environment" "id"]))))
   (testing "nor can a reader filter by such an id"
     (let [dmn {:execution-ctx nil :config {:auth {:authorize (constantly true)}}}
-          e (try (ops/invoke dmn reader :attempt/export {:room "r" :environment "workflow/task-0123abcd"}) nil
-                 (catch clojure.lang.ExceptionInfo e e))]
-      (is (= 400 (some-> e ops/error-status))))))
+          status (fn [env]
+                   (some-> (try (ops/invoke dmn reader :attempt/export {:room "r" :environment env}) nil
+                                (catch clojure.lang.ExceptionInfo e e))
+                           ops/error-status))]
+      (is (= 400 (status "workflow/task-0123abcd")))
+      (is (= 400 (status :workflow/task-0123abcd)))
+      (testing "in any representation an in-process caller may pass"
+        (is (= 400 (status 'workflow/task-0123abcd)) "a symbol is not an environment")
+        (is (= 400 (status 42)))))))
 
 (deftest an-ambiguous-call-record-is-not-taken-for-exact
   ;; two messages of one Run reuse a tool-use id and name; only the second
@@ -944,6 +967,96 @@
           (is (= "schema" (get i1 "input-basis")))
           (is (= ["call" {:path "second.txt" :exact true}] [(get i2 "input-basis") (tj/decode (get i2 "input"))]))
           (is (not= (:message/id m1) (:message/id m2)))))
+      (finally (d/close-room! room)))))
+
+(defn- full-tool-uses
+  "The full trajectory's tool uses of `attempt` in `room`, per message."
+  [room]
+  (with-redefs [grounds/effect-log (fn [_ _] nil) run/run (fn [_ _] nil)]
+    (mapv #(get % "tool-uses")
+          (get (j/read-value (j/write-value-as-string (trajectory/trajectory room attempt {:view :full})))
+               "messages"))))
+
+(deftest one-message-repeating-a-tool-use-id-joins-each-use-to-its-own-record
+  ;; a provider repeats a tool-use id within one message; only the second
+  ;; use's call record was written (the first record's write failed)
+  (let [room (d/make-room {:id :trajectory-same-message :ctx (rctx/world) :store (memory/make)})
+        conn (run-traces/ensure-connection! room)
+        chat (chat-context/create-chat-context {:chat-id (program/run-chat-id run-id) :db-conn conn
+                                                :execution-context (:ctx room) :with-sci? false})
+        use {:tool-use/id "dup" :tool-use/name "read_file" :tool-use/input {:path "first.txt"}}]
+    (try
+      (let [m (chat-context/add-message! chat {:role :assistant :content ""
+                                               :tool-uses [use (assoc-in use [:tool-use/input :path] "second.txt")]})]
+        (#'chat-agent/record-tool-call-start! conn {:name "read_file" :input {:path "second.txt"} :tool-use-id "dup"
+                                                    :run-id run-id :started-at 0
+                                                    :message-id (:message/id m) :position 1})
+        (let [[[u1 u2]] (full-tool-uses room)]
+          (is (not= "call" (get u1 "input-basis")) "the first use has no record: no exact claim")
+          (is (= "first.txt" (get (tj/decode (get u1 "input")) :path)))
+          (is (= ["call" {:path "second.txt"}] [(get u2 "input-basis") (tj/decode (get u2 "input"))]))))
+      (finally (d/close-room! room)))))
+
+(deftest a-message-from-before-tool-use-positions-claims-no-ambiguous-record
+  (let [room (d/make-room {:id :trajectory-old-positions :ctx (rctx/world) :store (memory/make)})
+        conn (run-traces/ensure-connection! room)
+        chat-id (program/run-chat-id run-id)
+        _ (chat-context/create-chat-context {:chat-id chat-id :db-conn conn :execution-context (:ctx room)
+                                             :with-sci? false})
+        use {:tool-use/id "dup" :tool-use/name "read_file" :tool-use/input {:path "first.txt"}}
+        entity (chat-schema/create-message-entity!
+                conn {:chat-id chat-id :role :assistant :content ""
+                      :tool-uses [use (assoc-in use [:tool-use/input :path] "second.txt")]})]
+    (try
+      ;; written as before tool uses kept their place
+      (dh/transact conn [[:db.fn/call chat-schema/assign-message-seq entity]])
+      (#'chat-agent/record-tool-call-start! conn {:name "read_file" :input {:path "second.txt"} :tool-use-id "dup"
+                                                  :run-id run-id :started-at 0
+                                                  :message-id (:message/id entity) :position 1})
+      (is (= [["schema" "schema"]] (mapv #(mapv (fn [u] (get u "input-basis")) %) (full-tool-uses room)))
+          "two uses of one id, no persisted occurrence: neither is exact")
+      (finally (d/close-room! room)))))
+
+(deftest a-recorded-input-is-printed-whole-whatever-the-printer-bindings
+  (let [room (d/make-room {:id :trajectory-print-length :ctx (rctx/world) :store (memory/make)})
+        conn (run-traces/ensure-connection! room)
+        chat (chat-context/create-chat-context {:chat-id (program/run-chat-id run-id) :db-conn conn
+                                                :execution-context (:ctx room) :with-sci? false})
+        input {:path "a.txt" :lines [[1 2 3 4 5] [6 7 8 9 10]]}]
+    (try
+      (binding [*print-length* 2 *print-level* 3]
+        (let [m (chat-context/add-message! chat {:role :assistant :content ""
+                                                 :tool-uses [{:tool-use/id "t1" :tool-use/name "no_such_tool"
+                                                              :tool-use/input input}]})]
+          (#'chat-agent/record-tool-call-start! conn {:name "no_such_tool" :input input :tool-use-id "t1"
+                                                      :run-id run-id :started-at 0
+                                                      :message-id (:message/id m) :position 0})))
+      (let [[[u]] (full-tool-uses room)]
+        (is (= ["call" input] [(get u "input-basis") (tj/decode (get u "input"))])))
+      (testing "the stored raw input too"
+        (dh/transact conn [[:db/retractEntity (dh/q '[:find ?c . :where [?c :tool-call/tool-use-id "t1"]] @conn)]])
+        (let [[[u]] (full-tool-uses room)]
+          (is (= ["stored" input] [(get u "input-basis") (tj/decode (get u "input"))]))))
+      (finally (d/close-room! room)))))
+
+(deftest an-unreadable-stored-input-is-not-an-empty-one
+  (let [room (d/make-room {:id :trajectory-unreadable :ctx (rctx/world) :store (memory/make)})
+        conn (run-traces/ensure-connection! room)
+        chat-id (program/run-chat-id run-id)
+        _ (chat-context/create-chat-context {:chat-id chat-id :db-conn conn :execution-context (:ctx room)
+                                             :with-sci? false})
+        message (fn [content]
+                  {:message/id (random-uuid) :message/chat [:chat/id chat-id] :message/role :assistant
+                   :message/content "" :message/created-at (java.util.Date.)
+                   :message/tool-uses [{:tool-use/id "t" :tool-use/name "no_such_tool" :tool-use/position 0
+                                        :tool-use/input {:tool-input.raw/tool-name "no_such_tool"
+                                                         :tool-input.raw/content content}}]})]
+    (try
+      (doseq [content ["{:path" "{:lines [1 2 ...]}"]]
+        (dh/transact conn (chat-schema/with-message-seq (message content))))
+      (is (= [["unreadable" nil] ["unreadable" nil]]
+             (mapv (fn [[u]] [(get u "input-basis") (get u "input")]) (full-tool-uses room)))
+          "unreadable, and a print cut short by *print-length*: neither is {}, nor the input")
       (finally (d/close-room! room)))))
 
 (deftest a-retried-message-write-keeps-its-place
@@ -987,17 +1100,82 @@
             (is (not (str/includes? (str (ex-message e) (ex-data e)) "/home/someone"))))))
       (finally (d/close-room! room)))))
 
-(deftest concurrent-first-runs-share-the-experiment-key
-  (let [room (d/make-room {:id :trajectory-key :ctx (rctx/world) :store (memory/make)})
-        conn (run-traces/ensure-connection! room)
-        cid (random-uuid)]
+(deftest the-experiment-key-is-the-room-s-own
+  ;; minted by the room's store, even in a memory room no Run has touched
+  (let [st (memory/make)
+        room (d/make-room {:id :trajectory-key :ctx (rctx/world) :store st})
+        other (d/make-room {:id :trajectory-key-2 :ctx (rctx/world) :store st})
+        cid (random-uuid)
+        key-of #(:experiment-key (#'evaluation/cell-metrics % {:experiment-content-id cid :experiment-candidate :alpha
+                                                               :experiment-repetition 0}))]
     (try
-      (let [keys (pmap (fn [_] (experiment/experiment-key room cid [])) (range 8))]
-        (is (= 1 (count (set keys))))
+      (is (nil? (run-traces/connection room)) "no trace database yet")
+      (let [keys (doall (pmap (fn [_] (key-of room)) (range 8)))]
+        (is (= 1 (count (set keys))) "concurrent first cells share it")
         (is (uuid? (first keys)))
-        (is (not= cid (first keys))))
-      (is (= (chat-schema/experiment-key! conn cid (random-uuid)) (experiment/experiment-key room cid [])))
-      (finally (d/close-room! room)))))
+        (is (not= cid (first keys)))
+        (is (not= (first keys) (key-of other)) "another room on the same store: another key"))
+      (finally (d/close-room! room) (d/close-room! other)))))
 
-(deftest offered-tools-are-the-registered-ones-the-agent-names
-  (is (= #{"read_file"} (tools/offered-names #{:read-file :not-a-registered-tool}))))
+(deftest offered-tool-names-are-the-run-s-startup-record
+  (let [names (fn [a] (with-redefs [chat-context/read-messages (fn [_ _] messages)
+                                    grounds/effect-log (fn [_ _] nil) run/run (fn [_ _] nil)]
+                        (get-in (trajectory/trajectory {} a {}) [:messages 0 :tool-calls])))]
+    (is (= ["write_file" nil] (names attempt)))
+    (testing "not the AgentDef or the registry at the time of reading"
+      (let [old (update-in attempt [:attempt/receipt :attempt/metrics] dissoc :offered-tools)]
+        (is (= [nil nil] (names old)) "a Run that recorded none: no name is shown")
+        (is (= [nil nil] (names (assoc-in old [:attempt/agent :agent/tools] #{:write-file}))))))
+    (is (= [nil nil] (names (assoc-in attempt [:attempt/receipt :attempt/metrics :offered-tools] "write_file")))
+        "a record of another type names nothing")))
+
+(deftest owned-narrow-fields-are-projected-only-with-their-types
+  ;; an older receipt's host metrics may hold anything under these keys
+  (let [t (with-redefs [chat-context/read-messages (fn [_ _] []) grounds/effect-log (fn [_ _] nil)
+                        run/run (fn [_ _] nil)]
+            (trajectory/trajectory {} (update-in attempt [:attempt/receipt :attempt/metrics] merge
+                                                 {:experiment-key "Acme pricing study, round 2"
+                                                  :experiment-repetition {:customer "acme"}
+                                                  :context-id "the prompt we use for acme"
+                                                  :inputs-id 7 :inputs-drifted? "yes"})
+                                   {}))]
+    (is (= [nil nil] [(:experiment t) (:repetition t)]))
+    (is (= {:context-id nil :inputs-id nil :drift false} (:startup t)))))
+
+(def ^:private owned-env
+  (environment-def/make-environment
+   {:id :trajectory-test/owned :task "t"
+    :verifier {:id :trajectory-test/exact :version 1 :basis "trajectory-test:v1"}
+    :world {:isolation :ctx :settlement :discard}}))
+
+(deftest only-their-owners-set-the-owned-metrics
+  (testing "an evaluation's host metrics set none of them"
+    (let [team (-> (roster/make-roster {:id :trajectory-test/owned-team})
+                   (roster/make-agent {:id :alpha :program {:kind :echo}}))
+          room (d/make-room {:id :trajectory-owned :ctx (rctx/world) :store (memory/make)})
+          refused (fn [opts] (try (evaluation/validate-evaluation room team :alpha owned-env exact-evaluator opts) nil
+                                  (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))]
+      (try
+        (binding [spindel/*world* (:ctx room)]
+          (is (nil? (refused {:metrics {:host-note "fine"}})))
+          (doseq [k [:experiment-key :experiment-repetition :experiment-content-id :experiment-candidate
+                     :context-id :inputs-id :inputs-drifted? :offered-tools]]
+            (is (= ::evaluation/owned-metrics (refused {:metrics {k "a host's label"}})) (str k)))
+          (is (nil? (refused {:experiment-cell {:experiment-content-id (random-uuid) :experiment-candidate :alpha
+                                                :experiment-repetition 0}})))
+          (doseq [cell [{:experiment-content-id (random-uuid) :experiment-candidate :alpha :experiment-repetition {:a 1}}
+                        {:experiment-content-id "id" :experiment-candidate :alpha :experiment-repetition 0}
+                        {:experiment-content-id (random-uuid) :experiment-candidate :alpha :experiment-repetition 0
+                         :experiment-key (random-uuid)}]]
+            (is (= ::evaluation/invalid-experiment-cell (refused {:experiment-cell cell})) (pr-str cell))))
+        (finally (d/close-room! room)))))
+  (testing "a receipt refuses an owned metric of another type"
+    (let [receipt #(environment-def/make-attempt-receipt
+                    owned-env {:run-id (random-uuid) :provider :dvergr :model "echo" :status :completed
+                               :started-at 1 :elapsed-ms 1 :metrics % :checks {:ok? true} :reward 1.0})]
+      (is (some? (receipt {:experiment-key (random-uuid) :experiment-repetition 3})))
+      (doseq [m [{:experiment-key "descriptive"} {:experiment-repetition {:a 1}} {:context-id "x"}
+                 {:offered-tools #{"a"}}]]
+        (is (= ::environment-def/invalid-owned-metric
+               (try (receipt m) nil (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))
+            (pr-str m))))))

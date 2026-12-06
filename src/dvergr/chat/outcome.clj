@@ -16,7 +16,16 @@
     "budget exhausted"
     "model-step bound reached"
     ;; an environment that counts its timeout as a verdict
-    #"timed out after \d+ ms"})
+    #"timed out after \d+ ms"
+    ;; a fake model's script that does not fit (`dvergr.model.fake/diagnostic`)
+    #"the script has \d+ turns; the model was asked for turn \d+ \(\d+ tool results seen\)"
+    #"turn \d+ expects \d+ tool results before it; the conversation has \d+"
+    #"turn \d+ expects the results of the calls \[(\"fake-\d+-\d+\"( \"fake-\d+-\d+\")*)?\]; the conversation answered \d+ others"
+    #"turn \d+ calls \d+ tools that are not offered"
+    "no script is installed in the room (a bundle ships it as cases/<id>/fake.edn or fake.edn)"
+    "no work room to read the script from"
+    "fake models are not enabled here"
+    "fake/judge answers a bundle's judge requests, not chat"})
 
 (defn stopped? [result]
   (= repeated-tool-call result))

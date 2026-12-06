@@ -89,13 +89,28 @@
 (def ^:private retained-keys
   #{:kind :cause :status :exception :harness? :model-step :reason :source})
 
+(defn harness-cause?
+  "Whether `cause` is one of `harness-causes`: a string equal to one, or
+   matching a pattern of them whole."
+  [cause harness-causes]
+  (boolean (some #(if (instance? java.util.regex.Pattern %)
+                    (and (string? cause) (re-matches % cause))
+                    (= % cause))
+                 harness-causes)))
+
+(def failure-kinds
+  "The kinds of failure a Run records: `:model` (the candidate's own, a
+   verdict), `:infrastructure` (the path to the model, or the harness) and
+   `:fake-script` (a fake model's script that does not fit,
+   `dvergr.model.fake`)."
+  #{:model :infrastructure :fake-script})
+
 (defn retained-failure
   "Failure `f` as an Attempt's receipt retains it: its typed keys only, and
    a `:cause` only when it is one of `fault-causes` or of `harness-causes`
    (strings, or patterns a cause matches whole: the harness's own fixed
-   diagnostics, `dvergr.chat.outcome/harness-causes`), or the failure is a
-   `:fake-script` one (its cause the fake model's own diagnostic of its
-   script, `dvergr.model.fake`, no provider's text), else `unclassified`.
+   diagnostics, `dvergr.chat.outcome/harness-causes`), else `unclassified`;
+   a `:kind` only when it is one of `failure-kinds`, else `:unclassified`.
    Nil for nil."
   [f harness-causes]
   (when (map? f)
@@ -109,12 +124,10 @@
                                    :exception (and (string? v) (re-matches #"[A-Za-z0-9_.$]{1,200}" v))
                                    :harness? (boolean? v))))
                     f)
+        (contains? f :kind)
+        (update :kind #(if (contains? failure-kinds %) % :unclassified))
+
         (contains? f :cause)
-        (assoc :cause (if (or (and (= :fake-script (:kind f)) (string? cause))
-                              (contains? fault-causes cause)
-                              (some #(if (instance? java.util.regex.Pattern %)
-                                       (and (string? cause) (re-matches % cause))
-                                       (= % cause))
-                                    harness-causes))
+        (assoc :cause (if (or (contains? fault-causes cause) (harness-cause? cause harness-causes))
                         cause
                         "unclassified"))))))

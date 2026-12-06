@@ -454,13 +454,22 @@
 
    Args:
      tool-name - Name of the tool
-     input     - Input map (will be serialized to EDN)
+     content   - The input map's EDN, printed by the caller with fixed
+                 printer settings (`dvergr.artifact/canonical-edn`: never
+                 truncated by a caller's `*print-length*`)
 
    Returns:
      Map suitable for Datahike transact."
-  [tool-name input]
+  [tool-name content]
   {:tool-input.raw/tool-name tool-name
-   :tool-input.raw/content (pr-str input)})
+   :tool-input.raw/content content})
+
+(defn read-raw-input
+  "The argument map raw-EDN `content` (`raw-input->entity`) holds, or nil
+   when it does not read as one."
+  [content]
+  (try (let [v (edn/read-string content)] (when (map? v) v))
+       (catch Exception _ nil)))
 
 (defn- strip-ns-keys
   "Strip namespace prefixes from map keys (datahike stores tool-input params
@@ -481,8 +490,7 @@
   [input]
   (or (when (map? input)
         (if-let [raw (get input :tool-input.raw/content)]
-          (try (let [v (edn/read-string raw)] (when (map? v) v))
-               (catch Exception _ nil))
+          (read-raw-input raw)
           (-> input (dissoc :db/id) strip-ns-keys)))
       {}))
 

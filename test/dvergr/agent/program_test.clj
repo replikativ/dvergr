@@ -1822,11 +1822,13 @@
           (is (uuid? (get-in result [:run/metrics :inputs-id])))
           (is (uuid? (get-in result [:run/metrics :context-id]))
               "what the model started with, by content id only")
+          (is (= ["clojure_eval"] (get-in result [:run/metrics :offered-tools]))
+              "the names of the tools offered, recorded at the start")
           (is (= {:provider :codex-subscription
                   :model "codex-subscription-sol"
                   :model-steps 2
                   :usage {:used 0 :by-type {}}}
-                 (dissoc (:run/metrics result) :prompt-id :inputs-id :context-id)))
+                 (dissoc (:run/metrics result) :prompt-id :inputs-id :context-id :offered-tools)))
           (is (= :completed (:run/status durable)))
           (is (uuid? (:run/chat-id durable)))
           (is (= 2 (count @calls)))
@@ -2270,7 +2272,7 @@
                       :usage {:used 0 :by-type {}
                               :unreported-types #{:input-tokens :output-tokens}}}
                      (dissoc (:run/metrics result)
-                             :prompt-id :inputs-id :context-id :model-steps)))
+                             :prompt-id :inputs-id :context-id :offered-tools :model-steps)))
               (is (<= 1 (get-in result [:run/metrics :model-steps]) 2)
                   "cancellation may win before or after the worker acknowledges step two")
               (is (uuid? (get-in result [:run/metrics :prompt-id])))))))

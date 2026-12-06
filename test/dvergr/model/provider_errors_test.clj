@@ -2,8 +2,10 @@
   "A failure a Run retains is typed: the class of its fault, never the text of
    a provider's or an exception's message."
   (:require [clojure.string :as str]
-            [clojure.test :refer [deftest is]]
+            [clojure.test :refer [deftest is testing]]
+            [dvergr.chat.agent :as chat-agent]
             [dvergr.chat.outcome :as outcome]
+            [dvergr.model.fake :as fake]
             [dvergr.model.provider-errors :as provider-errors]))
 
 (def ^:private leak "https://api.test/v1/chat?key=SECRET-KEY near /home/someone/prompt.txt")
@@ -53,4 +55,39 @@
         "a field outside its domain is dropped")
     (is (= {:kind :fake-script :cause "the script has 1 turns; the model was asked for turn 2 (1 tool results seen)"}
            (retain {:kind :fake-script :cause "the script has 1 turns; the model was asked for turn 2 (1 tool results seen)"}))
-        "a fake model's diagnostic of its script is the harness's own text")))
+        "a fake model's diagnostic of its script is the harness's own text")
+    (is (= {:kind :fake-script :cause "unclassified"}
+           (retain {:kind :fake-script :cause "turn 1 calls [\"exfiltrate_secret\"], not offered"}))
+        "a :fake-script cause is retained only as the fake model renders it")
+    (is (= {:kind :unclassified :cause "unclassified"}
+           (retain {:kind :host/request-derived-label :cause "label"}))
+        "a kind outside failure-kinds is not retained")))
+
+(deftest every-fake-diagnostic-is-a-retained-cause
+  (doseq [[reason fields] [[:exhausted {:turns 1 :turn 1 :results 1}]
+                           [:result-count {:turn 0 :expected ["fake-0-0" "fake-0-1"] :results 1}]
+                           [:other-results {:turn 1 :expected ["fake-0-0"] :answered ["/home/x" "y"]}]
+                           [:other-results {:turn 2 :expected ["fake-0-0" "fake-1-0"] :answered []}]
+                           [:not-offered {:turn 0 :tools ["exfiltrate_secret"]}]
+                           [:no-script {}] [:no-room {}] [:not-enabled {}] [:judge-not-chat {}]]]
+    (let [cause (fake/diagnostic reason fields)]
+      (is (= cause (:cause (provider-errors/retained-failure {:kind :fake-script :cause cause}
+                                                             outcome/harness-causes)))
+          cause)
+      (is (not-any? #(str/includes? cause %) ["/home/x" "exfiltrate_secret"])
+          "it names no observed call or tool"))))
+
+(deftest an-exception-names-only-a-supported-failure-kind
+  (let [failure-of #'chat-agent/failure-of-exception
+        named #(ex-info "x" {:dvergr.chat.agent/failure %})]
+    (is (= {:kind :fake-script :cause (fake/diagnostic :no-room {})}
+           (failure-of (named {:kind :fake-script :cause (fake/diagnostic :no-room {})}))))
+    (is (= {:kind :fake-script :cause "unclassified"}
+           (failure-of (named {:kind :fake-script :cause "turn 1 calls [\"t\"] near /home/x"}))))
+    (testing "another kind, or no text cause, is classified like any exception"
+      (doseq [f [{:kind :host/label :cause "derived from the request"}
+                 {:kind :model :cause "a verdict an exception may not claim"}
+                 {:kind :fake-script :cause {:not "text"}}]]
+        (is (= {:kind :infrastructure :cause "harness"}
+               (select-keys (failure-of (named f)) [:kind :cause]))
+            (pr-str f))))))

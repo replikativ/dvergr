@@ -535,10 +535,18 @@ verifier or an effect handler produced at run time:
   type) is in the full view only.
 - `effects.denials` counts denials by dvergr's own handler ids
   (`effects/public-handler-ids`); any other handler's are counted as `other`.
-- A message's `tool-calls` names a tool only when it was offered to the Run
-  (named by the AgentDef's `:tools` and registered, `tools/offered-names`); a
-  call to any other name, a provider-returned name that is no tool's
-  included, is `null`.
+- A message's `tool-calls` names a tool only when the Run offered it to its
+  model: the names it recorded at its start (`:offered-tools` of its metrics,
+  the tools as offered, `program`). A call to any other name, a
+  provider-returned name that is no tool's included, is `null`, and so is
+  every name of a Run that recorded none (a protocol, or a Run from before
+  it was recorded): an export names the same tools whenever it is read.
+- `experiment`, `repetition` and the `startup` ids are metrics one writer
+  owns (`environment/owned-metric-types`): the experiment runner its cell
+  (`evaluate`'s `:experiment-cell`), the room's store the experiment's key,
+  the Run its start. An evaluation's host `:metrics` sets none of them, a
+  receipt refuses one of another type, and the narrow view shows an older
+  receipt's only when it has its type (else `null`).
 - `seed` is an integer a JSON reader reads exactly: an evaluation refuses any
   other fault seed (`false` and `null` included), and an older Attempt's is
   `null`.
@@ -546,7 +554,10 @@ verifier or an effect handler produced at run time:
   given without one: that id is a digest of the task
   (`workflow/task-environment-id`), so narrow names it `workflow/task`, and
   `attempt_export` filters by such an id only in the full view.
-- `failure.type` is the failure's kind, a harness keyword.
+- `failure.type` is the failure's kind: `model`, `infrastructure` or
+  `fake-script`; an older receipt's other kind is `unclassified`. An
+  exception names its own failure only as a fake model's script that does
+  not fit (`chat.agent/failure-of-exception`).
 
 A **header** line is `type` (`header`), `schema`, `view`, `basis` (`{observed-at}`:
 when the live fields were read, ms since the epoch) and `attempts` (the ids of
@@ -569,7 +580,7 @@ A **trajectory**, in both views:
 | `candidate` | string | the AgentDef id |
 | `model` | string or null | the model the candidate ran |
 | `environment` | object | `id` (string); full adds `content-id` (uuid string: the case) and `task` (the EnvironmentDef's task, a value) |
-| `experiment` | uuid string or null | the experiment's opaque id in its room (`experiment/experiment-key`: random, recorded once per ExperimentDef in the room inside a transaction, so concurrent first runs share it; null for an Attempt certified before it was recorded or outside an experiment) |
+| `experiment` | uuid string or null | the experiment's opaque id in its room (`room.store/-experiment-key!`: random, recorded by the room's store once per room and ExperimentDef, so concurrent first runs share it and another room has another; null for an Attempt certified before it was recorded or outside an experiment) |
 | `repetition` | integer or null | the cell's repetition. The ExperimentDef, `candidate`, the case and `repetition` are the cell a resume keys on; one cell may have several Attempts (a stale cell re-runs), the newest is the cell's |
 | `seed` | integer or null | the seed of the faults the environment injects (`:world :effects :faults`), when it is a safe integer |
 | `startup` | object | `context-id` (uuid string or null: `program/context-id`, a grouping key over normalized startup data: the system prompt as sent, the tools offered sorted by name, the task; a protocol's task typed), `inputs-id` (uuid string or null: what the Run resolved at its start, `program/run-inputs`; what a resume compares), `drift` (boolean: a model's registry entry changed during the Run, so no single inputs id holds) |
@@ -614,9 +625,16 @@ made it), `tool-use-id` (the call a tool result answers), `output-tokens` and
 `created-at` (ms since the epoch). A tool use's `input` is what the tool was
 called with, and `input-basis` says how that is known: `call` (the Run's call
 record of exactly that call: the record names its assistant message and the
-call's place in it; a record from before records did is taken only when the
-Run uses that tool-use id and name once and has one record of it), `stored` (stored as given: a tool unregistered at the
-time, or a call without input), `schema` (rebuilt from its typed store entity
+call's place in it, the place the tool use keeps too (`:tool-use/position`),
+so two uses of one tool-use id in one message are told apart; a tool use
+from before it kept its place takes a record of its message only when the
+message uses that id once; a record from before records named their message
+is taken only when the Run uses that tool-use id and name once and has one
+record of it; a record that does not read back as an input, or holds a
+symbol, as a print cut short by a printer's `*print-length*` does, is not
+taken), `stored` (stored as given: a tool unregistered at the
+time, or a call without input), `unreadable` (its stored text does not read
+back as an input, or holds a symbol: `input` is null), `schema` (rebuilt from its typed store entity
 with the tool's registered schema: parameter names as declared, nested
 objects included, but values coerced to their declared types, an array of
 scalars as a set, undeclared parameters dropped) or `guessed` (no schema
@@ -660,8 +678,11 @@ The reference reader (`dvergr.agent.trajectory.json`) enforces the grammar:
 object, and a line nested deeper than 96; `decode` refuses an unknown `$`
 key, a member name that is no simple keyword (`a/b`: a qualified keyword is
 written as EDN), a marker with other keys (`$edn` alone; `$omitted` with its
-reason, `type` and an optional `chars`), `$edn` text over 64 KiB or opening
-too many collections, both checked before it is parsed, text holding more
+reason, `type` and an optional `chars`), `$edn` text over 64 KiB, opening
+too many collections, or outside the syntax the writer prints (anything but
+strings, numbers, keywords, symbols, collections and the `#uuid` and `#inst`
+tags: another dispatch such as `#_`, metadata, a character, a comment), all
+checked before it is parsed, text holding more
 than one form or a value outside the EDN subset (a ratio), an integer outside
 the safe range and a value nested more than 64 deep, counted as the writer
 counts it (a marker is no level); a JSON integer reads as a Long.
