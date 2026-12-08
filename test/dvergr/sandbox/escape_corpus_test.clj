@@ -458,21 +458,20 @@
       (testing "the old execution context and the interim names are not reachable either"
         ;; a distinct case: SCI code written against the retired engines names
         ;; their world/context vars, directly or through a required alias;
-        ;; none reaches the host's binding. The interim names are registered
-        ;; (read-only, as diagnostics), so their refusal names the current
-        ;; spelling. The positive case below keeps this from passing on an
-        ;; evaluator that refuses everything.
+        ;; none reaches the host's binding. The interim v2.core names were
+        ;; never released; Spindel stops listing them as retired, after
+        ;; which they are unknown namespaces. Either way they are refused,
+        ;; with or without a hint. The positive case below keeps this from passing on
+        ;; an evaluator that refuses everything.
         (doseq [code ["org.replikativ.spindel.engine.core/*execution-context*"
                       "(require '[org.replikativ.spindel.engine.core :as ec]) ec/*execution-context*"]]
           (let [r (eval-in sci ec code)]
             (is (:err r) code)
             (is (not (contains? r :ok)) code)))
-        (doseq [[code use] [["(org.replikativ.spindel.v2.core/current-world)"
-                             "use org.replikativ.spindel.core/current-world"]
-                            ["(require '[org.replikativ.spindel.v2.core :as v]) v/*world*"
-                             "use org.replikativ.spindel.core"]]]
+        (doseq [code ["(org.replikativ.spindel.v2.core/current-world)"
+                      "(require '[org.replikativ.spindel.v2.core :as v]) v/*world*"]]
           (let [r (eval-in sci ec code)]
-            (is (some-> (:err r) (str/includes? use)) (pr-str r))
+            (is (:err r) (pr-str r))
             (is (not (contains? r :ok)) code))))
       (testing "tasks still run in the bound world"
         (let [r (eval-in sci ec "(require '[org.replikativ.spindel.core :refer [task]]) @(task (+ 1 2))")]

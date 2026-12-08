@@ -5,8 +5,8 @@
    workspace `:load-fn`, not through `org.replikativ.spindel.sci/eval-string`,
    so every entry point that evaluates submitted or stored source calls
    `check!` first. It rejects Spindel's retired spellings
-   (`org.replikativ.spindel.sci/check-retired!`: the old one-shot `spin`, the
-   old `await` and the interim body namespace) and Dvergr's own:
+   (`org.replikativ.spindel.sci/check-retired!`: the old one-shot `spin` and
+   the old `await`) and Dvergr's own:
    `spindel.comb/sleep`, now `spindel.comb/timer`. The error names the
    current spelling; nothing of the program has run. Stored source with a
    retired spelling fails on its next load, and its author supplies a new
