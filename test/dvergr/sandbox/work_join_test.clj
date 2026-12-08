@@ -8,7 +8,6 @@
             [dvergr.runtime.ctx :as rctx]
             [dvergr.runtime.host :as host]
             [dvergr.sandbox.work :as work]
-            [org.replikativ.spindel.combinators :as comb]
             [org.replikativ.spindel.core :as spindel]))
 
 (deftest a-latest-item-starts-after-the-superseded-one-has-exited
@@ -42,7 +41,7 @@
         called? (atom false)
         work-fn (fn [value]
                   (if (= value :computation)
-                    (comb/blocking #(reset! called? true))
+                    (spindel/blocking #(reset! called? true))
                     value))]
     (try
       (let [c (work/create! (:id room) (:incarnation room) (:ctx room) {} :latest {} work-fn)]

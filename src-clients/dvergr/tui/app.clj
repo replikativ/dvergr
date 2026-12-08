@@ -1427,14 +1427,14 @@
     (try
       (spindel/send-world! world #(when @accepting? (f)))
       (catch clojure.lang.ExceptionInfo e
-        (when (or @accepting? (not (:spindel/released (ex-data e))))
+        (when (or @accepting? (not (= ::spindel/released (:type (ex-data e)))))
           (throw e))))))
 
 (defn- start-spinner-driver! [{:keys [world signals]} own!]
   (let [{:keys [status spinner]} signals]
     (spindel/with-world world
       (own-task! own!
-                 (spindel/task-with {:fork-local true}
+                 (spindel/task-with {:fork-local? true}
                                     (loop []
                                       (spindel/sleep 80)
                                       (when (= :running (spindel/await status))
@@ -1470,7 +1470,7 @@
                                                       (when-not error?
                                                         (show! token rid (vec messages))))))
                           (catch clojure.lang.ExceptionInfo error
-                            (when-not (:spindel/released (ex-data error))
+                            (when-not (= ::spindel/released (:type (ex-data error)))
                               (throw error))
                             (show! token rid [])))
                         (show! token rid []))))]
@@ -1492,7 +1492,7 @@
     (own! #(turn/unwatch-room-turns! watch-key))
     (spindel/with-world world
       (own-task! own!
-                 (spindel/task-with {:fork-local true}
+                 (spindel/task-with {:fork-local? true}
                                     (loop []
                                       (let [target (spindel/take! retargets)]
                                         (spindel/offload #(retarget! target)))
@@ -1590,7 +1590,7 @@
                                     (reset! latest [(Object.) value])
                                     (wake!))))))
       (own-task! own!
-                 (spindel/task-with {:fork-local true}
+                 (spindel/task-with {:fork-local? true}
                                     (loop []
                                       (spindel/offload #(do
                                                           (.poll wake 2500 TimeUnit/MILLISECONDS)
@@ -1602,7 +1602,7 @@
     (own! #(spindel/release! jobs))
     (spindel/with-world world
       (own-task! own!
-                 (spindel/task-with {:fork-local true}
+                 (spindel/task-with {:fork-local? true}
                                     (loop []
                                       (let [job (spindel/take! jobs)]
                                         (spindel/release!

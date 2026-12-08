@@ -51,7 +51,7 @@
    (when peer
      (try (bus/post! peer msg)
           (catch clojure.lang.ExceptionInfo error
-            (when-not (:spindel/released (ex-data error))
+            (when-not (= :org.replikativ.spindel.core/released (:type (ex-data error)))
               (throw error)))))
    nil))
 

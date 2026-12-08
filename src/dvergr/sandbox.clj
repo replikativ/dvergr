@@ -747,7 +747,7 @@
               (release-watcher! world (fn [] (expire! :released)) own-watcher!)
               (catch InterruptedException e (observe! e))
               (catch clojure.lang.ExceptionInfo e
-                (if (:spindel/released (ex-data e))
+                (if (= ::spindel/released (:type (ex-data e)))
                   (expire! :released)
                   (throw e)))))
           (let [entered? (nil? @reason)
@@ -1410,7 +1410,7 @@
   [ctx capability-id]
   (try (runtime-ctx/sandbox-binding ctx capability-id)
        (catch clojure.lang.ExceptionInfo e
-         (when-not (:spindel/released (ex-data e)) (throw e)))))
+         (when-not (= ::spindel/released (:type (ex-data e))) (throw e)))))
 
 (defn release-agent-resources!
   "Release disposable resources for the exact selected capability world.

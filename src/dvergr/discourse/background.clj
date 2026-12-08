@@ -28,8 +28,7 @@
   (:require [dvergr.discourse :as d]
             [dvergr.runtime.host :as host]
             [dvergr.runtime.room-scope :as room-scope]
-            [org.replikativ.spindel.core :as spindel]
-            [org.replikativ.spindel.combinators :as comb]))
+            [org.replikativ.spindel.core :as spindel]))
 
 ;; ===========================================================================
 ;; Notification envelopes
@@ -126,7 +125,7 @@
                                       (update :metadata (fnil merge {})
                                               {:notification/task task-id
                                                :from from})))
-                           (comb/timer timeout-ms ::timeout)])
+                           (spindel/timer timeout-ms ::timeout)])
                    elapsed (- (System/currentTimeMillis) start-ts)
                    timed-out? (= reply ::timeout)]
                (d/post room

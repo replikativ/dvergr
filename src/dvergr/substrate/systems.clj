@@ -181,7 +181,7 @@
   (when-not (complete? w)
     (try (.put retained-states w (project-state (spindel/world-state w) @retained-paths))
          (catch clojure.lang.ExceptionInfo e
-           (when-not (:spindel/released (ex-data e)) (throw e)))))
+           (when-not (= ::spindel/released (:type (ex-data e))) (throw e)))))
   nil)
 
 (defn forget-world-state!
@@ -205,7 +205,7 @@
     (retained-at state path)
     (try (spindel/get-in-world w path)
          (catch clojure.lang.ExceptionInfo e
-           (if (:spindel/released (ex-data e))
+           (if (= ::spindel/released (:type (ex-data e)))
              (some-> (.get retained-states w) (retained-at path))
              (throw e))))))
 

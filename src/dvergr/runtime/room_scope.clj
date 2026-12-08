@@ -37,7 +37,7 @@
             [dvergr.runtime.host :as host]
             [taoensso.telemere :as tel]))
 
-(defrecord Owner [world task control])
+(defrecord Owner [world task control joined])
 
 (defmethod print-method Owner [_ ^java.io.Writer w]
   (.write w "#Owner{}"))
@@ -53,7 +53,7 @@
         pos (spindel/position control)
         task (spindel/with-world w
                (spindel/task-with
-                {:fork-local true}
+                {:fork-local? true}
                 (loop [p pos]
                   (when-let [[{:keys [f reply claim]} nx] (spindel/await p)]
                     ;; `f` creates its task here: a child of this run's scope
@@ -63,8 +63,14 @@
                         ;; its caller stopped waiting (interrupted): nobody
                         ;; holds the task, so it does not run (no unowned work)
                         (when-let [h (first r)] (spindel/cancel-task! h))))
-                    (recur nx)))))]
-    (->Owner w task control)))
+                    (recur nx)))))
+        ;; delivered once the owner has joined; registered once here, so a
+        ;; close whose deadline has run out still reads a join that happened
+        ;; (0.2 decides a join in a queued item: a 0 ms `await-joined` on a
+        ;; live world answers false)
+        joined (promise)]
+    (spindel/on-joined task #(deliver joined true))
+    (->Owner w task control joined)))
 
 (defn- owner-spawn!
   "Hand `f` to `owner`'s body and wait for the handle it creates. A request
@@ -112,19 +118,20 @@
   "Cancel `owner` and wait up to `timeout-ms` until it and everything it ran
    are joined. Returns true when joined in time, else false (the owner stays
    cancelled; a later close joins it again)."
-  [{:keys [task]} timeout-ms]
+  [{:keys [task joined]} timeout-ms]
   (try (spindel/cancel-task! task)
        (catch Throwable t
          (tel/log! {:level :debug :id ::cancel-refused :data {:error (ex-message t)}})))
-  (true? (spindel/await-joined task timeout-ms false)))
+  (true? (deref joined timeout-ms false)))
 
 (defn joined?
-  "Whether `owner` and everything it ran are joined (a snapshot, for tests
-   and diagnostics). On a thread in `spindel/without-inline-turns` it can answer
-   false for a joined owner (its join registration is queued); lifecycle code
-   uses `close!`'s bounded result instead."
-  [{:keys [task]}]
-  (true? (spindel/await-joined task 0 false)))
+  "Whether `owner` and everything it ran are joined, waiting at most
+   `timeout-ms` (default 0) for it (for tests and diagnostics). Reads the
+   join acknowledgement `start!` registered, so a join that happened is
+   seen at once. Lifecycle code uses `close!`'s bounded result instead."
+  ([owner] (joined? owner 0))
+  ([{:keys [joined]} timeout-ms]
+   (true? (deref joined timeout-ms false))))
 
 (defn on-end!
   "Call `(f)` once when the room's scope has ended: world `w` is complete (no

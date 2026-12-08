@@ -16,8 +16,8 @@
         fork (d/fork-room parent {:isolation :ctx})]
     (try
       (is (thrown-with-msg? clojure.lang.ExceptionInfo #"refused for the test"
-                            (spindel/no-inline
-                             (d/merge-room parent fork {:precheck #(throw (ex-info "refused for the test" {}))}))))
+                            (spindel/without-inline-turns (fn []
+                                                            (d/merge-room parent fork {:precheck #(throw (ex-info "refused for the test" {}))})))))
       (finally
         (when-not (d/room-closed? fork) (d/discard fork))
         (d/close-room! parent)))))
@@ -26,7 +26,7 @@
   (let [parent (d/room (keyword (str "no-inline-close-" (random-uuid))) (rctx/world))
         fork (d/fork-room parent {:isolation :none})]
     (try
-      (is (nil? (spindel/no-inline (d/close-room! fork))) "joined, not stuck")
+      (is (nil? (spindel/without-inline-turns (fn [] (d/close-room! fork)))) "joined, not stuck")
       (finally (d/close-room! parent)))))
 
 (deftest an-interrupted-spawn-request-leaves-no-unowned-task
@@ -38,10 +38,10 @@
     (try
       (.interrupt (Thread/currentThread))
       (is (thrown? InterruptedException
-                   (spindel/no-inline
-                    (d/spawn-in! room #(let [t (spindel/task (spindel/sleep 60000) :ran)]
-                                         (deliver created t)
-                                         t)))))
+                   (spindel/without-inline-turns (fn []
+                                                   (d/spawn-in! room #(let [t (spindel/task (spindel/sleep 60000) :ran)]
+                                                                        (deliver created t)
+                                                                        t))))))
       (Thread/interrupted)
       (let [t (deref created 5000 nil)]
         (is (some? t) "the owner ran the request")

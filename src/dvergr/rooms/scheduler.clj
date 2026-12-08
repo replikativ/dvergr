@@ -27,7 +27,6 @@
             [dvergr.sandbox :as sandbox]
             [dvergr.scheduler.cron :as cron]
             [org.replikativ.spindel.core :as spindel]
-            [org.replikativ.spindel.combinators :as comb]
             [dvergr.runtime.room-scope :as room-scope]
             [dvergr.runtime.host :as host]
             [hasch.core :as hasch]
@@ -96,7 +95,7 @@
   [room aid s]
   (spindel/task
    (let [outcome (spindel/await-any [(spindel/task (host/blocking (code-outcome room aid s)))
-                                     (comb/timer code-task-ms ::timeout)])]
+                                     (spindel/timer code-task-ms ::timeout)])]
      (disc/post room (disc/message :scheduler :_activity
                                    (if (= ::timeout outcome)
                                      (str "⏱ " (or (:schedule/description s) "code task")

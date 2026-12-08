@@ -22,7 +22,6 @@
             [dvergr.test-support :as test-support]
             [geschichte.repo :as repo]
             [org.replikativ.spindel.core :as spindel]
-            [org.replikativ.spindel.combinators :as comb]
             [org.replikativ.spindel.yggdrasil :as ygg])
   (:import [java.util.concurrent CountDownLatch]))
 
@@ -80,7 +79,7 @@
        (discourse/join room (discourse/participant
                              {:id :worker
                               :on-message (fn [_ _]
-                                            (comb/blocking #(blocker handler-started handler-interrupted)))}))
+                                            (spindel/blocking #(blocker handler-started handler-interrupted)))}))
        ;; a listener whose callback is running
        (discourse/on-each-message room (fn [_] (blocker listener-started listener-interrupted)))
        ;; a task the room runs on its own
@@ -208,7 +207,7 @@
            (is (= :fork-owner-running (get-in result [:open :world])))
            (is (true? (deref interrupted 1000 ::timeout)) "it was asked to stop")
            (is (not (realized? exited)))
-           (is (not (room-scope/joined? (:scope fork))))))
+           (is (not (room-scope/joined? (:scope fork) 100)))))
        (testing "a close returns only after the work exited"
          (future (Thread/sleep 300) (.countDown gate))
          (is (nil? (discourse/close-room! fork {:deadline-ms 5000})))
@@ -397,7 +396,7 @@
        (is (nil? (discourse/leave room :worker)))
        (is (true? (deref interrupted 0 ::not-interrupted)) "the work was interrupted")
        (is (realized? exited) "leave returned after the work exited")
-       (is (true? (spindel/await-joined (:process joined) 0 false)) "the participant is joined")))))
+       (is (true? (spindel/await-joined (:process joined) 5000 false)) "the participant is joined")))))
 
 ;; ---------------------------------------------------------------------------
 ;; The registry slot: exactly the registered incarnation

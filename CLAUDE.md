@@ -132,9 +132,8 @@ Claude Code experiment waits while a window is at least `:usage-pause-threshold`
 
 ## Spindel (the FRP runtime)
 
-Namespaces: `org.replikativ.spindel.core :as spindel` (worlds, tasks, computations, effects),
-`org.replikativ.spindel.combinators :as comb`, `org.replikativ.spindel.yggdrasil :as ygg` (managed
-forks). Docs: `../spindel/docs/` (`concepts.md`, `engine.md`, `forking.md`, `effects.md`).
+Namespaces: `org.replikativ.spindel.core :as spindel` (worlds, tasks, computations, effects,
+combinators), `org.replikativ.spindel.yggdrasil :as ygg` (managed forks). Docs: `../spindel/docs/` (`concepts.md`, `engine.md`, `forking.md`, `effects.md`).
 
 ```clojure
 (require '[org.replikativ.spindel.core :as spindel])
@@ -153,11 +152,11 @@ Rules:
    and deref are for the REPL/test/host boundary.
 2. **Never block inside a body.** Bodies run on their world's gate, so blocking I/O there stalls
    the world. Run blocking work as the enclosing task's `offload` (`dvergr.runtime.host/blocking`,
-   `spindel/await-op` for cancellable host work) or as a demanded `comb/blocking` computation, as
+   `spindel/await-op` for cancellable host work) or as a demanded `spindel/blocking` computation, as
    dvergr's evaluation and Run code does. A Run's own native work goes through the supervised
    workers of `dvergr.agent.program` (`start-worker!`, private to that namespace). Engine
    threads are never interrupt targets; cancel through the engine (`spindel/cancel-task!`,
-   `comb/race`, `comb/timeout`).
+   `spindel/race`, `spindel/timeout`).
 3. **Select the world with `spindel/with-world`** where host code creates tasks, computations or sources; evaluate a
    room's work in the room's world (`dvergr.discourse/with-room`).
 4. **Signals for the external world** (UI input, clocks, config); **sync primitives for internal
@@ -166,8 +165,8 @@ Rules:
    `dvergr.sandbox.work`.
 5. **Fork for isolation**: `spindel/fork!` is O(1) copy-on-write; an attempt's world is a fork,
    certified then discarded or settled (`ygg/fork!`, `ygg/merge!`, `ygg/discard!`).
-6. **Combinators**: `comb/parallel`, `comb/race`, `comb/timeout`, `comb/timer` (a computation
-   that settles after ms; `spindel/sleep` suspends a body), `comb/debounce`, …
+6. **Combinators**: `spindel/parallel`, `spindel/race`, `spindel/timeout`, `spindel/timer` (a
+   computation that settles after ms; `spindel/sleep` suspends a body), …
 
 An agent is a long-lived reactive process (inbox mailbox, outbox, control deferred), not a
 function call; multi-agent patterns (pipeline, fan-out, race, debate, manager–worker,

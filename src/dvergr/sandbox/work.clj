@@ -343,7 +343,11 @@
   [controller]
   (let [^Native n (native-controller controller)]
     (swap! (.-state n) assoc ::closing true)
-    (spindel/post! (.-ingress n) [:cancel])
+    ;; a released ingress (the room's world is being released, which cancels
+    ;; the controller's work itself) refuses the post: the join decides
+    (try (spindel/post! (.-ingress n) [:cancel])
+         (catch clojure.lang.ExceptionInfo e
+           (when-not (= ::spindel/released (:type (ex-data e))) (throw e))))
     nil))
 
 (defn acting!

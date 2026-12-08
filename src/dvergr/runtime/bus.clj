@@ -629,7 +629,7 @@
         (loop [p pos acc (transient entries)]
           (let [r (try (when (spindel/ready? p) (spindel/value p))
                        (catch clojure.lang.ExceptionInfo e
-                         (if (:spindel/released (ex-data e)) nil (throw e))))]
+                         (if (= ::spindel/released (:type (ex-data e))) nil (throw e))))]
             (if r
               (recur (nth r 1) (conj! acc (nth r 0)))
               (let [entries (persistent! acc)]
