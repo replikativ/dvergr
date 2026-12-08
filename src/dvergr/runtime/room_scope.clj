@@ -53,7 +53,7 @@
         pos (spindel/position control)
         task (spindel/with-world w
                (spindel/task-with
-                {:fork-local true}
+                {:fork-local? true}
                 (loop [p pos]
                   (when-let [[{:keys [f reply claim]} nx] (spindel/await p)]
                     ;; `f` creates its task here: a child of this run's scope
@@ -119,12 +119,14 @@
   (true? (spindel/await-joined task timeout-ms false)))
 
 (defn joined?
-  "Whether `owner` and everything it ran are joined (a snapshot, for tests
-   and diagnostics). On a thread in `spindel/without-inline-turns` it can answer
-   false for a joined owner (its join registration is queued); lifecycle code
-   uses `close!`'s bounded result instead."
-  [{:keys [task]}]
-  (true? (spindel/await-joined task 0 false)))
+  "Whether `owner` and everything it ran are joined, waiting at most
+   `timeout-ms` (default 1000) for the answer (for tests and diagnostics):
+   in a live world the join is decided by an item of that world, so an
+   immediate read answers false for a joined owner. Lifecycle code uses
+   `close!`'s bounded result instead."
+  ([owner] (joined? owner 1000))
+  ([{:keys [task]} timeout-ms]
+   (true? (spindel/await-joined task timeout-ms false))))
 
 (defn on-end!
   "Call `(f)` once when the room's scope has ended: world `w` is complete (no

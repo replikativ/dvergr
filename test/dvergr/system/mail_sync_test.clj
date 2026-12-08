@@ -52,7 +52,7 @@
         (let [h (mail/start-sync! :test-account 20)]
           (is (wait-until #(pos? @calls) 5000))
           (is (true? (mail/stop-sync! 5000)) "joined")
-          (is (true? (spindel/await-joined h 0 false)))
+          (is (true? (spindel/await-joined h 5000 false)))
           (is (zero? @interrupted) "not interrupted")
           (is (= @calls @finished) "the sync in flight finished first")
           (is (true? (mail/stop-sync! 1000)) "stopping again does nothing")))

@@ -16,7 +16,10 @@
   [room]
   (d/spawn-in! room #(spindel/task (spindel/sleep 600000))))
 
-(defn- live? [h] (not (true? (spindel/await-joined h 0 false))))
+(defn- live?
+  "Not joined within a second: a live world decides a join in an item."
+  [h]
+  (not (true? (spindel/await-joined h 1000 false))))
 
 (deftest an-ended-fork-leaves-no-armed-timer
   (doseq [[how end!] [["discarded" (fn [_ fork] (d/discard fork))]

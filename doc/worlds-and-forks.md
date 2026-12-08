@@ -143,7 +143,7 @@ their workspace. Cleanup keeps per-phase and per-store acknowledgements; an
 incomplete affine operation stays retained for native recovery rather than being
 blindly replayed. Cloning is a synchronous HOST operation: reactive callers use
 an owned worker, the enclosing task's `offload` (`dvergr.runtime.host/blocking`)
-or a demanded `org.replikativ.spindel.combinators/blocking` computation. Run worlds with
+or a demanded `org.replikativ.spindel.core/blocking` computation. Run worlds with
 `:clone-participants? false` keep their existing construction path; its broader
 rollback integration remains separate.
 

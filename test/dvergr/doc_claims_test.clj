@@ -208,7 +208,7 @@
   [src]
   (when (str/includes? src "(ms/export-api)")
     (when-let [cps (source-of "org.replikativ.spindel.impl.cps")]
-      (let [form (binding [*read-eval* false] (read-string (subs cps (str/index-of cps "(def exports"))))]
+      (let [form (binding [*read-eval* false] (read-string (subs cps (.start (doto (re-matcher #"\(def (\^:no-doc )?exports" cps) .find)))))]
         (set (for [[_ names] (second (nth form 3)) n names] (str n)))))))
 
 (def ^:private names-of

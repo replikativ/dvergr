@@ -69,8 +69,10 @@
         ;; ead3734a: validate sandbox item work against its owning task scope.
         ;; #418: join managed fork cleanup before a room releases its stores.
         ;; feat/sp-facade: the `sp` facade (with-world, current-world, Clojure sequence names).
+        ;; 5cf3670b: the 0.2 API (combinators through the facade, commands
+        ;; return a status, conditions classified by :type).
         org.replikativ/spindel     {:git/url "https://github.com/replikativ/spindel"
-                                    :git/sha "8ec4f007cd6f714d734ac4847a740949d604add1"
+                                    :git/sha "5cf3670b8dfeefb9a5c2940039cb078d508b000f"
                                     :exclusions [org.replikativ/yggdrasil]}
         ;; probabilistic inference in forkable worlds, split out of spindel:
         ;; the sandbox's infer/ and dist/ namespaces (foerster.core, .dist).
@@ -85,8 +87,9 @@
         ;; 5e8b04bb (#120): cancellation at a chain's start.
         ;; d3bd13cc (#121): on Spindel 6d1210d3; a parked inference's cancel.
         ;; deps/sp-facade: on spindel feat/sp-facade (with-world).
+        ;; foerster#126: on spindel's 0.2 API (5cf3670b).
         org.replikativ/foerster    {:git/url "https://github.com/replikativ/foerster"
-                                    :git/sha "f3891b1ecbb51fa65cb13c464d1aa905374da8c0"
+                                    :git/sha "064181fb13c606e33c74f4eab2798917f64afaf2"
                                     :exclusions [org.replikativ/spindel]}
 
         ;; muschel — bash → AST → safely runnable shell.
@@ -188,7 +191,7 @@
         org.replikativ/katzen      {:mvn/version "0.1.11"}}
 
  :aliases
- ;; spindel-tui is pinned to its engine-v2 on Spindel's final namespaces.
+ ;; spindel-tui is pinned to spindel-tui#8 (its engine-v2 on spindel 0.2, 5cf3670b).
  ;; :dev, :test, :benchmarks, :repl and :cli cap the heap, so those JVMs
  ;; cannot grow to the JVM's default (a quarter of RAM) beside other JVMs on a
  ;; shared machine. Other aliases and plain invocations are not capped. An
@@ -203,7 +206,7 @@
                        io.forward/clojure-mail {:mvn/version "1.0.8"} ; mail intake
                        org.replikativ/briefkasten {:mvn/version "0.1.2"} ; briefkasten (mail)
                        org.replikativ/spindel-tui {:git/url "https://github.com/replikativ/spindel-tui"
-                                                   :git/sha "b21ee37e6e1db0222069ea3067c3281a7b7994b3"}
+                                                   :git/sha "bf916c2f664248cfcbb2aea9b16d5792913cdb2d"}
                        org.replikativ/pg-datahike {:mvn/version "0.1.319"}
                        org.xerial/sqlite-jdbc {:mvn/version "3.50.3.0"}
                        org.replikativ/rechentafel {:mvn/version "0.1.11"} ; SpreadsheetBench
@@ -221,7 +224,7 @@
                        io.forward/clojure-mail {:mvn/version "1.0.8"} ; mail intake
                        org.replikativ/briefkasten {:mvn/version "0.1.2"} ; briefkasten (mail)
                        org.replikativ/spindel-tui {:git/url "https://github.com/replikativ/spindel-tui"
-                                                   :git/sha "b21ee37e6e1db0222069ea3067c3281a7b7994b3"}
+                                                   :git/sha "bf916c2f664248cfcbb2aea9b16d5792913cdb2d"}
                        org.replikativ/pg-datahike {:mvn/version "0.1.319"}
                        org.xerial/sqlite-jdbc {:mvn/version "3.50.3.0"}
                        org.replikativ/rechentafel {:mvn/version "0.1.11"} ; SpreadsheetBench
@@ -285,7 +288,7 @@
                        org.replikativ/scriptum    {:local/root "../scriptum"}
                        org.replikativ/yggdrasil   {:local/root "../yggdrasil" :exclusions [is.simm/partial-cps]}
                        org.replikativ/spindel-tui {:git/url "https://github.com/replikativ/spindel-tui"
-                                                   :git/sha "b21ee37e6e1db0222069ea3067c3281a7b7994b3"}
+                                                   :git/sha "bf916c2f664248cfcbb2aea9b16d5792913cdb2d"}
                        org.replikativ/muschel     {:local/root "../muschel"}}}
 
   ;; CLI: the user-facing entry. Starts daemon + nREPL + TUI.
@@ -295,7 +298,7 @@
   ;; because spindel-tui is on the classpath via this alias.
   :cli {:extra-paths ["src-clients"]
         :extra-deps  {org.replikativ/spindel-tui {:git/url "https://github.com/replikativ/spindel-tui"
-                                                  :git/sha "b21ee37e6e1db0222069ea3067c3281a7b7994b3"}
+                                                  :git/sha "bf916c2f664248cfcbb2aea9b16d5792913cdb2d"}
                       metosin/reitit-ring {:mvn/version "0.7.2"} metosin/reitit-malli {:mvn/version "0.7.2"} metosin/reitit-middleware {:mvn/version "0.7.2"} metosin/reitit-swagger {:mvn/version "0.7.2"} io.github.nextjournal/markdown {:mvn/version "0.7.222"} ; web (reitit, sans swagger-ui — add reitit-swagger-ui for the /docs page)
                       io.forward/clojure-mail    {:mvn/version "1.0.8"}    ; mail intake
                       org.replikativ/briefkasten {:mvn/version "0.1.2"} ; briefkasten (mail)

@@ -10,7 +10,6 @@
             [dvergr.sandbox.work :as sandbox-work]
             [dvergr.runtime.host :as host]
             [org.replikativ.spindel.core :as spindel]
-            [org.replikativ.spindel.combinators :as comb]
             [org.replikativ.spindel.incremental.interval :as iv]
             [org.replikativ.spindel.sci :as spindel-sci]
             [org.replikativ.foerster.core :as foerster]
@@ -89,18 +88,12 @@
   "Agent fns a host combinator would call outside the spindel.sci adapter (no
    slice budget, no interpreter selection or SCI boundary, Z#80), compiled
    in the interpreter instead: a `spindel.work` item (calls the work fn in an
-   SCI task), `absolve` and `throttle` (call an agent fn in an SCI spin)."
+   SCI task) and `absolve` (calls an agent fn in an SCI spin)."
   "[(fn [work-task? f v]
       (org.replikativ.spindel.core/task
         (let [x (f v)] (if (work-task? x) (org.replikativ.spindel.core/await x) x))))
     (fn [h]
-      (org.replikativ.spindel.core/spin ((org.replikativ.spindel.core/await h))))
-    (fn [handle? source ms merge-fn]
-      (if (handle? source)
-        (org.replikativ.spindel.core/spin (org.replikativ.spindel.core/sleep ms)
-                                          (merge-fn nil (org.replikativ.spindel.core/await source)))
-        (org.replikativ.spindel.core/spin (org.replikativ.spindel.core/sleep ms)
-                                          (merge-fn nil source))))]")
+      (org.replikativ.spindel.core/spin ((org.replikativ.spindel.core/await h))))]")
 
 (defn add-spindel-extras-ns!
   "Expose Spindel coordination primitives to SCI:
@@ -108,8 +101,8 @@
    - `sync`         — deferred, deliver!, mailbox, post!, semaphore, release!,
                       permits, stream, append!, close! (`await`, `take!` and
                       `acquire!` act on them in a body)
-   - `spindel.comb` — org.replikativ.spindel.combinators: parallel, race,
-                      timeout, timer, attempt, absolve, debounce, throttle
+   - `spindel.comb` — Spindel's combinators: parallel, race, timeout,
+                      timer, attempt, absolve
                       (`spindel.comb/sleep` is retired:
                       `dvergr.sandbox.retired`)
    - `spindel.sig`  — signal, value, write!, swap! (in a body
@@ -126,8 +119,8 @@
          task-var (try (allocation/call-with-scope
                         #(sci/eval-string* sci-ctx "(var org.replikativ.spindel.core/task)"))
                        (catch clojure.lang.ExceptionInfo _ nil))
-         [run-item absolve* throttle*] (when task-var
-                                         (allocation/call-with-scope #(sci/eval-string* sci-ctx sci-helpers)))
+         [run-item absolve*] (when task-var
+                               (allocation/call-with-scope #(sci/eval-string* sci-ctx sci-helpers)))
          ;; the work fn runs in an SCI task (budget, boundary), not in the
          ;; controller's host item task
          in-sci (fn [work-fn] (if run-item (fn [v] (run-item sandbox-work/work-task? work-fn v)) work-fn))
@@ -150,50 +143,44 @@
                             'mailbox   (in-current spindel/mailbox)
                             'post!     spindel/post!
                             'semaphore (fn [n] (spindel/semaphore (spindel/current-world) n))
-                            'release!  spindel/sem-release!
+                            'release!  spindel/release-permit!
                             'permits   spindel/permits
                             'stream    (in-current spindel/stream)
                             'append!   spindel/append!
                             'close!    spindel/close!}
                            '{deferred  [([]) "A deferred, delivered once with deliver!; await it in a body, or deref it at the top level."]
-                             deliver!  [([d v]) "Deliver a deferred once; a second delivery throws."]
+                             deliver!  [([d v]) "Deliver a deferred once. Returns true when delivered, false when refused (a second delivery changes nothing), nil when decided later."]
                              mailbox   [([]) "A FIFO mailbox: post! adds, take! (in a body) removes the oldest."]
-                             post!     [([mb v]) "Add v to a mailbox (or hand it to the first waiting take!)."]
+                             post!     [([mb v]) "Add v to a mailbox (or hand it to the first waiting take!). Returns true when posted, false when refused, nil when decided later."]
                              semaphore [([n]) "A counting semaphore with n permits: acquire! (in a body) takes one, release! returns it."]
-                             release!  [([sem]) "Return a permit; releasing above the maximum throws."]
+                             release!  [([sem]) "Return a permit. Returns true when returned, false when refused (above the maximum: nothing changes), nil when decided later."]
                              permits   [([sem]) "The semaphore's available permits."]
                              stream    [([]) "A push stream: append! adds elements, close! ends it; read it with an aseq or await on positions."]
-                             append!   [([s v]) "Append v to a stream."]
-                             close!    [([s]) "End a stream."]}))
+                             append!   [([s v]) "Append v to a stream. Returns true when appended, false when refused (a closed stream), nil when decided later."]
+                             close!    [([s]) "End a stream. Returns true when closed, false when refused, nil when decided later."]}))
      (sci/add-namespace! sci-ctx 'spindel.comb
                          (doc/with-docs
-                           {'parallel comb/parallel
-                            'race     comb/race
-                            'timeout  comb/timeout
-                            'timer    comb/timer
-                            'attempt  comb/attempt
-                            'absolve  (if absolve* (fn [h] (absolve* h)) comb/absolve)
-                            'debounce comb/debounce
-                            'throttle (if throttle*
-                                        (fn [source max-hz merge-fn] (throttle* spindel/handle? source (/ 1000 max-hz) merge-fn))
-                                        comb/throttle)}
+                           {'parallel spindel/parallel
+                            'race     spindel/race
+                            'timeout  spindel/timeout
+                            'timer    spindel/timer
+                            'attempt  spindel/attempt
+                            'absolve  (if absolve* (fn [h] (absolve* h)) spindel/absolve)}
                            '{parallel [([& hs]) "A computation of the vector of the values of hs, failing on the first error."]
                              race     [([& hs]) "A task of the first completion of hs (errors included). It never cancels a task passed in; a losing computation only loses demand. To race hired Runs with cancellation use dvergr.agent/race-runs."]
                              timeout  [([h ms fallback]) "A task of h's value, or fallback after ms. Like race, it does not cancel a task passed in."]
                              timer    [([ms] [ms value]) "A computation that settles with value (nil) after ms; await it in a body; org.replikativ.spindel.core/sleep suspends the body itself."]
                              attempt  [([h]) "A computation that always succeeds, with a 0-argument fn that returns h's value or throws its error."]
-                             absolve  [([h]) "The inverse of attempt: a computation of calling the fn h delivers."]
-                             debounce [([source ms]) "A computation that waits ms, then delivers source's value."]
-                             throttle [([source max-hz merge-fn]) "A computation that waits 1000/max-hz ms, then delivers (merge-fn nil value)."]}))
+                             absolve  [([h]) "The inverse of attempt: a computation of calling the fn h delivers."]}))
      (sci/add-namespace! sci-ctx 'spindel.sig
                          (doc/with-docs
                            {'signal (in-current spindel/signal)
                             'value  iv/get-new
                             'write! spindel/write!
-                            'swap!  spindel/swap-changed?}
+                            'swap!  spindel/swap-changed!}
                            '{signal [([v]) "A signal with initial value v: in a body (track s) returns an Interval, (spindel.sig/value (track s)) its current value; write it with write!/swap!."]
                              value  [([interval]) "The current value of the Interval track returns."]
-                             write! [([s v]) "Set the signal's value."]
+                             write! [([s v]) "Set the signal's value. Returns true when written, false when refused, nil when decided later."]
                              swap!  [([s f & args]) "Apply f to the signal's value; returns whether it changed."]}))
      (sci/add-namespace! sci-ctx 'spindel.work
                          (doc/with-docs

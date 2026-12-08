@@ -84,7 +84,7 @@
   "True when task `h` ended cancelled (or its world was released)."
   [h]
   (let [e (try (spindel/value h 2000 ::timeout) nil (catch Throwable t t))]
-    (boolean (or (spindel/cancelled? e) (:spindel/released (ex-data e))))))
+    (boolean (or (spindel/cancelled? e) (= ::spindel/released (:type (ex-data e)))))))
 
 (defn- error? [m] (re-find #"^\[ERROR" (:content m)))
 

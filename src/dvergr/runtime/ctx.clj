@@ -135,7 +135,7 @@
     (identical? w (spindel/processing-world)) (spindel/world-state w)
     (nil? (spindel/processing-world)) (try (spindel/world-state w)
                                            (catch clojure.lang.ExceptionInfo e
-                                             (if (:spindel/released (ex-data e)) ::unknown (throw e))))
+                                             (if (= ::spindel/released (:type (ex-data e))) ::unknown (throw e))))
     :else ::unknown))
 
 (defn- lineage

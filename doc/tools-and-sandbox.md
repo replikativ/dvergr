@@ -115,7 +115,7 @@ cancellable.
 
     | Namespace | Exports |
     |---|---|
-    | `spindel.comb` | `parallel`, `race`, `timeout`, `timer`, `attempt`, `absolve`, `debounce`, `throttle` |
+    | `spindel.comb` | `parallel`, `race`, `timeout`, `timer`, `attempt`, `absolve` |
     | `spindel.sig` | `signal`, `value`, `write!`, `swap!` |
     | `spindel.work` | `latest`, `serial`, `busy`, `parallel`, `controller`, `task`, `submit!`, `snapshot`, `completion`, `close!`, `cancel!` |
     | `sync` | `deferred`, `deliver!`, `mailbox`, `post!`, `semaphore`, `release!`, `permits`, `stream`, `append!`, `close!` |

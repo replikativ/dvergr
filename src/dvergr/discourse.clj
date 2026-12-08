@@ -32,7 +32,6 @@
   (:require [clojure.set :as set]
             [clojure.string :as str]
             [org.replikativ.spindel.core :as spindel]
-            [org.replikativ.spindel.combinators :as comb]
             [org.replikativ.spindel.yggdrasil :as ygg]
             [dvergr.runtime.bus :as bus]
             [dvergr.runtime.ctx :as rctx]
@@ -640,7 +639,7 @@
   (loop [error t]
     (when error
       (or (spindel/cancelled? error)
-          (:spindel/released (ex-data error))
+          (= ::spindel/released (:type (ex-data error)))
           (recur (ex-cause error))))))
 
 (defn- emit-reply!
@@ -863,14 +862,14 @@
                       (when-let [[msg nx] (spindel/await pos)]
                         (host/blocking (run-listener-callback! room lifecycle f msg))
                         (recur nx)))))
-        _ (comb/demand! listener
-                        {:on-error
-                         (fn [error]
-                           (when-not (spin-cancellation? error)
-                             (tel/log! {:level :error :id ::room-listener-error
-                                        :data {:room (:id room)
-                                               :error (ex-message error)}}
-                                       "Room listener process failed")))})
+        _ (spindel/demand! listener
+                           {:on-error
+                            (fn [error]
+                              (when-not (spin-cancellation? error)
+                                (tel/log! {:level :error :id ::room-listener-error
+                                           :data {:room (:id room)
+                                                  :error (ex-message error)}}
+                                          "Room listener process failed")))})
         owned (or (:dvergr/owned-listeners @(:meta room)) (atom #{}))
         entry {:subscription sub :task listener :lifecycle lifecycle :callback f}]
     (swap! owned conj entry)
@@ -1142,14 +1141,14 @@
                     ;; against the FORK, not the parent it was built for.
                     :room room)
           proc (spawn-in! room #(participant-task p' room))]
-      (comb/demand! proc
-                    {:on-error
-                     (fn [error]
-                       (when-not (spin-cancellation? error)
-                         (tel/log! {:level :error :id ::participant-process-error
-                                    :data {:participant (:id p')
-                                           :error (ex-message error)}}
-                                   "participant process failed")))})
+      (spindel/demand! proc
+                       {:on-error
+                        (fn [error]
+                          (when-not (spin-cancellation? error)
+                            (tel/log! {:level :error :id ::participant-process-error
+                                       :data {:participant (:id p')
+                                              :error (ex-message error)}}
+                                      "participant process failed")))})
       (let [p'' (assoc p' :process proc)]
         (swap! (:participants room) assoc (:id p) p'')
         p''))))

@@ -400,7 +400,7 @@
   ;; T21, read under the parent's gate, which this item holds
   (when (spindel/released? parent)
     (throw (ex-info "The parent world was released before the fork's copy"
-                    {:type ::parent-released :spindel/released true})))
+                    {:type ::spindel/released})))
   (let [lease-id (random-uuid)
         copies (volatile! [])]
     (try
