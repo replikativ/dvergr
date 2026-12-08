@@ -87,9 +87,9 @@
         ;; 5e8b04bb (#120): cancellation at a chain's start.
         ;; d3bd13cc (#121): on Spindel 6d1210d3; a parked inference's cancel.
         ;; deps/sp-facade: on spindel feat/sp-facade (with-world).
-        ;; foerster#126: on spindel's 0.2 API (5cf3670b).
+        ;; foerster engine-v2 with #126 merged: on spindel's 0.2 API (5cf3670b).
         org.replikativ/foerster    {:git/url "https://github.com/replikativ/foerster"
-                                    :git/sha "5ba3bcbcb09d9f146813bfb4203f8a6771ea455e"
+                                    :git/sha "7bd6cc7622fb5f3aa246bc7897c7c0dae924fd97"
                                     :exclusions [org.replikativ/spindel]}
 
         ;; muschel — bash → AST → safely runnable shell.
