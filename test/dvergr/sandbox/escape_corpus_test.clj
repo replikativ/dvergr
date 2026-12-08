@@ -459,8 +459,9 @@
         ;; a distinct case: SCI code written against the retired engines names
         ;; their world/context vars, directly or through a required alias;
         ;; none reaches the host's binding. The interim v2.core names were
-        ;; never released and are now unknown namespaces: refused, with or
-        ;; without a hint. The positive case below keeps this from passing on
+        ;; never released; Spindel stops listing them as retired, after
+        ;; which they are unknown namespaces. Either way they are refused,
+        ;; with or without a hint. The positive case below keeps this from passing on
         ;; an evaluator that refuses everything.
         (doseq [code ["org.replikativ.spindel.engine.core/*execution-context*"
                       "(require '[org.replikativ.spindel.engine.core :as ec]) ec/*execution-context*"]]
