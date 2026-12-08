@@ -713,7 +713,9 @@
           ;; the window, not merely something held: the engine's start of an
           ;; operation (the commit's, whose first act is the claim) waits in
           ;; the executor, so the claim has not been made when the cancel comes
-          (is (wait-until #(some (fn [r] (re-find #"spindel\.impl\.engine\$await_op_effect_BANG_.*\$start__"
+          ;; spindel submits an operation's start bare or through
+          ;; execute-or!'s once-only claim (its `run`), by timing
+          (is (wait-until #(some (fn [r] (re-find #"spindel\.impl\.engine\$await_op_effect_BANG_.*\$start__|spindel\.impl\.host\$execute_or_BANG_\$run__"
                                                   (.getName (class r))))
                                  (seq held))
                           10000)
