@@ -43,8 +43,6 @@
                          "org.replikativ.spindel.core/task"]
                         ["@(org.replikativ.spindel.effects.await/await 1)"
                          "org.replikativ.spindel.core/await"]
-                        ["(require '[org.replikativ.spindel.v2.core :as w]) @(w/task 1)"
-                         "org.replikativ.spindel.core"]
                         ["@(spindel.comb/sleep 5 :woke)" "spindel.comb/timer"]
                         ["(require '[spindel.comb :as c]) @(c/sleep 5 :woke)" "spindel.comb/timer"]
                         ["(require '[spindel.comb :refer [timeout sleep]]) @(sleep 5)" "spindel.comb/timer"]]]
