@@ -149,15 +149,15 @@
                             'append!   spindel/append!
                             'close!    spindel/close!}
                            '{deferred  [([]) "A deferred, delivered once with deliver!; await it in a body, or deref it at the top level."]
-                             deliver!  [([d v]) "Deliver a deferred once. Returns true when delivered, false when refused (a second delivery changes nothing), nil when decided later."]
+                             deliver!  [([d v]) "Deliver a deferred once. Returns true when delivered, false when refused (a second delivery changes nothing), nil when submitted without an observed decision (it may still apply: do not retry). Admission errors throw."]
                              mailbox   [([]) "A FIFO mailbox: post! adds, take! (in a body) removes the oldest."]
-                             post!     [([mb v]) "Add v to a mailbox (or hand it to the first waiting take!). Returns true when posted, false when refused, nil when decided later."]
+                             post!     [([mb v]) "Add v to a mailbox (or hand it to the first waiting take!). Returns true when posted, false when refused, nil when submitted without an observed decision (it may still apply: do not retry). Admission errors throw."]
                              semaphore [([n]) "A counting semaphore with n permits: acquire! (in a body) takes one, release! returns it."]
-                             release!  [([sem]) "Return a permit. Returns true when returned, false when refused (above the maximum: nothing changes), nil when decided later."]
+                             release!  [([sem]) "Return a permit. Returns true when returned, false when refused (above the maximum: nothing changes), nil when submitted without an observed decision (it may still apply: do not retry). Admission errors throw."]
                              permits   [([sem]) "The semaphore's available permits."]
                              stream    [([]) "A push stream: append! adds elements, close! ends it; read it with an aseq or await on positions."]
-                             append!   [([s v]) "Append v to a stream. Returns true when appended, false when refused (a closed stream), nil when decided later."]
-                             close!    [([s]) "End a stream. Returns true when closed, false when refused, nil when decided later."]}))
+                             append!   [([s v]) "Append v to a stream. Returns true when appended, false when refused (a closed stream), nil when submitted without an observed decision (it may still apply: do not retry). Admission errors throw."]
+                             close!    [([s]) "End a stream. Returns true when closed, false when refused, nil when submitted without an observed decision (it may still apply: do not retry). Admission errors throw."]}))
      (sci/add-namespace! sci-ctx 'spindel.comb
                          (doc/with-docs
                            {'parallel spindel/parallel
@@ -180,7 +180,7 @@
                             'swap!  spindel/swap-changed!}
                            '{signal [([v]) "A signal with initial value v: in a body (track s) returns an Interval, (spindel.sig/value (track s)) its current value; write it with write!/swap!."]
                              value  [([interval]) "The current value of the Interval track returns."]
-                             write! [([s v]) "Set the signal's value. Returns true when written, false when refused, nil when decided later."]
+                             write! [([s v]) "Set the signal's value. Returns true when written, false when refused, nil when submitted without an observed decision (it may still apply: do not retry). Admission errors throw."]
                              swap!  [([s f & args]) "Apply f to the signal's value; returns whether it changed."]}))
      (sci/add-namespace! sci-ctx 'spindel.work
                          (doc/with-docs
