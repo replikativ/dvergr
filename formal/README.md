@@ -2,12 +2,21 @@
 
 A machine-checked model of the resource ledger dvergr keeps through Kontor 0.1.40 (one governed
 Datahike store per Room), written in [ansatz](https://github.com/replikativ/ansatz) (Lean 4's
-kernel and tactics in Clojure syntax). Loading a namespace checks its proofs in the kernel; there
-is no `sorry`, `admit` or axiom, and only Lean's `Init` is used. This directory is a separate
-Clojure project; dvergr's own build and tests do not see it. The design is
-`.internal/research/formal-model-design-final.md` (Stage 0). Stage 0a (below) is the ledger;
-Stage 0b (its own section, plan in `notes/stage0b-plan.md`) is dispatch accounting and returns
-above it.
+kernel and tactics in Clojure syntax). Loading a namespace checks its proofs in the kernel.
+The model has no project-local axioms or admitted proofs. It inherits `Classical.choice`,
+`Quot.sound` and `propext` from Lean's `Init`.
+
+The guarantees are safety properties of the model under the premises below. Reachable
+ledgers conserve each commodity, and a wallet sealed under the target's preconditions
+stays empty. The separate Clojure project checks those proofs and replays recorded fixtures.
+
+### Not covered
+
+- Authority to choose a payer or perform an effect.
+- Exactly-once accounting for a provider dispatch, including charges above the reservation.
+- Completion of the full boot recovery plan or eventual sealing of closing wallets.
+- Oracle blind spots, including store identity, unrecorded writes and missing receipt or
+  lifecycle evidence.
 
 ## What is modelled
 
@@ -53,7 +62,7 @@ headline statements (`dvergr.formal.ledger.theorems`):
 | `led-conserved` | Per commodity, the wallets plus the sink hold exactly what was minted (`led-conserved-wallets`; `led-conserved` sums every account, and `led-source-empty`: the source holds nothing). |
 | `led-guarded` | A committed transfer from a wallet had, on every coordinate `(k, a)` of its vector, at least `a` of `k`, and leaves exactly `a` less. |
 | `led-atomic` | Any outcome other than committed leaves the ledger as it was. `led-frame-acct`, `led-frame-com`: a committed transfer changes balances only at its source and destination, and only in its vector's commodities. |
-| `led-receipt-once` | Each transfer id has at most one receipt. `led-dup` / `led-conflict-id` (transfer commands only; an allocation's replay first re-opens its wallet): a transfer whose receipt exists is a duplicate if it is the same command and a conflict otherwise, and writes nothing. `led-replay-dup`: on the ledger right after a commit, the transfer that commit carried, replayed with any clock, is a duplicate. "Any clock" is Kontor's own clock for the dates a request omits: a caller that stamps a fresh explicit date on each attempt (`forks/grant!`, `forks/return!`) sends another command, and its re-run is a conflict. `led-alloc-replay-dup`: on the ledger right after a committed allocation, the same allocation (`allocate-run!`'s retry) is a duplicate. |
+| `led-receipt-once` | Each transfer id has at most one receipt. `led-dup` / `led-conflict-id` (transfer commands only; an allocation's replay first re-opens its wallet): a transfer whose receipt exists is a duplicate if it is the same command and a conflict otherwise, and writes nothing. `led-replay-dup`: on the ledger right after a commit, the transfer that commit carried, replayed with any clock, is a duplicate. "Any clock" is Kontor's own clock for the dates a request omits: changing an explicit date on a retry sends another command and yields a conflict. `led-alloc-replay-dup`: on the ledger right after a committed allocation, the same allocation (`allocate-run!`'s retry) is a duplicate. |
 | `led-replay-bal` | Every balance is what the receipts credited minus what they debited (for the source: its debits are what it minted). It is a sum, so the receipts' order does not matter. |
 | `led-accounts` | `led-open-dup` / `led-open-conflict`: re-opening with the same purpose (and owner, if one is named) is a duplicate; another purpose or another named owner is a conflict. `led-open-new`: a committed opening adds exactly the new wallet. `led-alloc-together`: a committed Run allocation's grant has a new receipt id, carries its effective date and adds its receipt; its wallet is added with it, or already existed exactly as the allocation asserts it (and may then already hold funds from plain grants), and then no account changes. `led-alloc-live`: the allocation's grant goes into the wallet of its owner, a Run that is not terminal. It constrains the allocation command only: a plain grant or return into a terminal Run's wallet is a transfer (late credits are Stage 0b). |
 
@@ -62,13 +71,13 @@ vector changes each balance by exactly what it credits and debits there.
 
 Every reachable ledger also satisfies `led-inv2` (`led-reach-inv2`): an account is a wallet exactly
 when it is neither the source nor the sink, which turns the sum over all accounts into wallets plus
-sink. The replay identity covers the source too, which the design note's sketch leaves out.
+sink. The replay identity also covers the source.
 
 ## What is assumed (the trust boundary)
 
 - **One ledger per route.** Every modelled write goes to one unbranched Datahike store. This is an
-  assumption: the oracle checks only that each fixture's store is on the main branch (`:db`); a
-  route that wrote two unbranched stores would give two fixtures and pass.
+  premise of the model. The pre-fix fixture test checks the main-branch tag (`:db`).
+  Replay follows individual store traces and does not check route or store identity.
 - **Kontor and Datahike internals** are not modelled: the gate's transaction functions, lookup-ref
   resolution and the writer are summarized by the order of checks in `step.clj`, which the fixtures
   confirm except where `step.clj` says a branch is read from the code only. Requests the model cannot express (a double amount, a non-UUID id, an explicit nil date)
@@ -92,10 +101,11 @@ sink. The replay identity covers the source too, which the design note's sketch 
   commits them too.
 - **Encoding**: a request's non-positive amount is encoded 0, which every check treats as Kontor
   treats any non-positive amount (a shape refusal when fresh, a conflict on replay).
-- **The fork route's replays are hand-built.** The `fork-route` scenario sends `grant!`'s and
-  `return!`'s calls with fixed dates through `forks/ledger-store`; the real functions stamp a fresh
-  `(java.util.Date.)` per call, so re-running one is a conflict (the scenario records that too).
-- **Stage 0b premises** (`notes/stage0b-plan.md` §5): B1 payer authority (stage 2,
+- **The fork route's replays are hand-built.** The `fork-route` scenario sends grant and return
+  payloads with two explicit dates through `forks/ledger-store` to exercise duplicates and
+  conflicts. Fresh dates reflect the historical implementation. Current `grant!` deliberately
+  omits the date, and current `return!` requests a wallet close.
+- **Stage 0b premises** include B1 payer authority (stage 2,
   resource.clj:303-331); the creation fence after a final return (`sys-fenced`, stage 2/3, B2);
   progress: the store eventually acknowledges and the reconcilers' retry loops keep running
   (resource.clj:506-535, 834-839), fair scheduling; fresh UUIDs for dispatch, reservation and
@@ -110,7 +120,7 @@ sink. The replay identity covers the source too, which the design note's sketch 
   two return functions) are test-only, as the store wrapper is.
 - **Return-all is one step in the model.** The code samples the wallet, then transfers; two
   overlapping returns of one wallet (both sample before either writes) are not representable,
-  and are not recorded (the plan's w2). The second would conflict on its fresh date.
+  and are absent from the fixtures. The second would conflict on its fresh date.
 
 ## Stage 0b: dispatch accounting, returns, attenuation (baseline)
 
@@ -151,8 +161,8 @@ after its owner was sealed. No theorem depends on it; the model under-approximat
 ## Stage 0b target: the fix (design v4)
 
 `dvergr.formal.ledger.target` models the fix for the two findings beside the baseline (which is
-unchanged, findings included; theorems in `target_theorems`, `target_invariants`, `target_seal`), following `.internal/research/ledger-hold-return-fix-v4.md`; the
-source cites its sections, simplifications (S1, S3–S5) and decision items. A `Tgt` is a `Sys` plus
+unchanged, findings included). The theorems are in `target_theorems`, `target_invariants` and
+`target_seal`. A `Tgt` is a `Sys` plus
 the process-local lease table and wallet phases (open, closing, sealing) and, in the ledger, the
 seals and the refund edges (`refund-to`; a reservation's is its payer).
 
@@ -216,12 +226,11 @@ other command takes).
 Known limits (review G4–G8 and others), with no proof:
 - I6 "paid once" and S1's capped excess debit (`[:dvergr/settle-excess id]`) are not modelled: a
   target charge can still charge usage a settlement paid.
-- The boot barrier is not modelled: `recover` needs no crash, fresh steps may interleave with it,
-  an empty Room root can be recovered and sealed (v4 never seals a root), and its sweep covers
-  the sealed wallet's reservations only, not every reservation.
-- Recovery and sealing are shown per wallet: that recovery seals every wallet, leaves first, and
-  that a closing wallet whose leases all end reaches a committing seal (I1, closing to sealed)
-  are not proved.
+- The target enables `recover` only in `:recovering`. It blocks custody requests in that
+  phase and allows some other steps, including plain ledger writes. Recovery is per wallet and
+  sweeps that wallet's reservations. The model also allows sealing an empty Room root.
+- The recovery theorem assumes a successful eligible seal. Full recovery before admission
+  and eventual sealing after the last lease ends are outside its guarantee.
 - A record's dispatch lease is on its money payer only; v4 leases each distinct payer wallet of
   the record (an admission paid elsewhere).
 - G7 (no target oracle) is covered: the 33 post-fix recordings replay through the target (the
@@ -302,24 +311,25 @@ recovery's batched seals) and the test support's `restart!`, each with the lease
 after it, all under one lock; a seal is logged before its waiters wake. Dispatch accounting is
 hooked in `dvergr.resource.dispatch`. The store wrapper delegates the fix's markers (`-mark!`).
 
-`oracle_test` replays each fixture through
-the compiled `led-step` and compares, per event, the outcome class, that Kontor's status agreed
-with what the writer committed, and that a store call which committed nothing left every resource
-fact of the store as it was. A dispatch-accounting event is replayed as one caller-layer step at
-its last store call; each store call inside it gets the same per-call checks (status, unchanged
-store unless another commit landed while it ran, `read-view`, and the receipt against the model's
-receipt of that id: kind, source, destination, vector, actor and dates, except a charge's draw,
-whose clock reading the model shares with its debit), and the balances after its last commit are
-compared. After each commit it compares every account's balance in every
-commodity, the account set, the wallet row the commit wrote (kind, purpose, owner, name), the
-receipt it wrote (kind, source, destination, vector, actor and dates; see the trust boundary for
-the clock), a unit's definition as the commit left it, and that dvergr's `read-view` agreed with
-Kontor's balance on the same database value. After every event it also runs the invariant's
-conservation and replay parts on the model's ledger: a consistency check of the compiled
-definitions, which cannot fail while `led-reach-inv` is proved. Every outcome class occurs in some
-fixture; `review-cases-recorded` names the cases the fixtures must contain, `checks-bite` shows
-the date, status, receipt, wallet, unit and unchanged-store checks fail on a perturbed fixture,
-and `outcome_test` checks how the recorder classifies a call and computes its status flag.
+`oracle_test` replays the recorded ledger commands and compares their outcome classes. For
+transfers and allocations it also checks whether the reported Kontor status agrees with the
+observed commit. For a wrapped call that commits nothing, it checks the recorded before and
+after resource snapshot unless a recorded commit overlaps the call.
+
+For recognized ordinary commits it compares the recorded account set and balances by commodity,
+the read-view check, unit definitions for installs, and any supplied wallet row and refund edge
+when applicable. When a receipt is present, replay compares kind, source, destination, vector,
+actor and dates subject to the clock premise above. Dispatch events take effect at the last
+nested store call. Replay checks the committed receipt count, the applicable per-call status,
+unchanged-store, read-view and receipt checks, and the balance snapshot at the final nested
+transfer or allocation commit. The model shares the draw's clock with its debit, so the draw's
+dates are excluded from that receipt comparison.
+
+Target replay also checks enabledness, supplied custody-scoped lease and phase snapshots,
+recorded seal legs by kind, endpoints and vector, supplied refund destinations, and zero
+markers for modeled capped charges. Replay checks conservation and receipt-derived balances
+on the resulting model ledger. `review-cases-recorded` specifies required fixture cases and
+`checks-bite` exercises differences in perturbed evidence.
 
 The recorder (`gen/dvergr/formal/ledger/record.clj`) runs on dvergr's test classpath and changes
 no production code. A Datahike listener gives the commit order and each commit's balances from its
@@ -351,12 +361,11 @@ fork wallet's grant and return, each replayed exactly and with another payload),
 cases hold-strand, late-release, zero-remainder and refused-reserve (Kontor refuses a reservation
 for insufficient balance; the recorder takes that refusal as an acknowledged answer).
 
-Not recorded, from the Stage 0b plan: `reservation_test.clj:291`, `:472`, `:553`, `:637` and
+Cases absent from the historical recordings include `reservation_test.clj:291`, `:472`, `:553`, `:637` and
 `authority_test.clj:140`. So no charge failure is recorded (every `:charge` has `:gaveup false`;
 `:637`'s first case, a failed draw before the store, has no outcome in the model's charge and
 would need `has = 0, gaveup = true`), and no fixture goes through `model/chat.clj` (`:553`): the
-streaming path's double settlement is representable but untested. The plan's conditional-progress
-measure was not built either.
+streaming path's double settlement is representable but untested. Conditional progress is outside the model.
 
 From the dvergr root:
 

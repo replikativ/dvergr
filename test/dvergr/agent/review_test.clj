@@ -5,7 +5,6 @@
   (:require [datahike.api :as dh]
             [dvergr.catalog.kb-pages-test :as kb-pages]
             [dvergr.system.rooms :as rooms]
-            [clojure.edn :as edn]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing use-fixtures]]
             [dvergr.agent.review :as review]
@@ -13,11 +12,8 @@
             [dvergr.agent.program :as program]
             [dvergr.agent.roster :as roster]
             [dvergr.agent.run :as run]
-            [dvergr.resource :as resource]
             [dvergr.room.store :as store]
-            [dvergr.chat.agent :as chat-agent]
             [dvergr.model.chat :as model-chat]
-            [dvergr.model.providers :as providers]
             [dvergr.catalog :as catalog]
             [dvergr.catalog.wiki-gen :as gen]
             [dvergr.catalog.wiki-v4 :as v4]
@@ -26,7 +22,6 @@
             [muschel.fs]
             [dvergr.ops :as ops]
             [dvergr.rooms.forks]
-            [dvergr.room.registry :as rreg]
             [dvergr.orchestration.daemon :as daemon]
             [dvergr.principal :as principal]
             [dvergr.substrate.paths :as paths]
@@ -301,81 +296,6 @@
              (get-in rv [:review/checks 1 :evidence :offenders]))))
     (is (not (:pass? (review/run-check (second (:review/checks spec))
                                        {:fork fork :other-systems ["another-kb"]}))))))
-(defn- model-review! [slug answer & {:keys [propose? attack? deny-merge? exhaust?]}]
-  (let [[parent world] (room-with-fork slug {"docs/a.md" "A."} {"wiki/a.md" "# A\n"})
-        fork (ops/resolve-room *daemon* world)
-        spec (cond-> (assoc-in wiki-only [:review/reviewer :model] "claude-haiku-4-5")
-               propose? (assoc :review/on-pass :propose))
-        _ (resource/mint! parent {:id (random-uuid) :resources {resource/microdollars 1000000M}})
-        calls (atom [])
-        authorized (atom [])
-        admissions (atom [])
-        dmn (assoc-in *daemon* [:config :auth :authorize]
-                      (fn [p request]
-                        (swap! (if (= :model (first (:resource request))) admissions authorized) conj [p request])
-                        (not (and deny-merge? (= :room/merge (:op request))))))
-        state #(spindel/with-world (:ctx fork) (dvergr.rooms.forks/state-token fork))
-        before (state)
-        reviewer (review/model-reviewer dmn parent (:id fork) spec {:principal/delegation {:id "delegation-1"}
-                                                                    :principal/delegation-scope {:paths ["wiki/"]}})]
-    (with-redefs [providers/ensure-initialized! (constantly nil)
-                  chat-agent/messages->api-format (fn [messages _ _] messages)
-                  model-chat/chat
-                  (fn [messages opts]
-                    (swap! calls conj {:messages messages :opts opts})
-                    (if (or exhaust? (and attack? (= 1 (count @calls))))
-                      {:content "" :tool-calls [{:id (str "write-" (count @calls)) :name "write_file"
-                                                 :input {:path "/wiki/a.md" :content "corrupted"}}]
-                       :usage (if exhaust? {:input-tokens 1000000 :output-tokens 1000000}
-                                  {:input-tokens 100 :output-tokens 20})
-                       :stop-reason :tool-use}
-                      {:content answer :tool-calls nil :usage {:input-tokens 100 :output-tokens 20}
-                       :stop-reason :end-turn}))]
-      (let [rv (review/review! parent (:id fork) spec :reviewer reviewer)
-            runs (run/runs parent)
-            [r] runs]
-        (is (= 1 (count @admissions)) "the reviewer model is admitted as its caller")
-        (is (= [:model "claude-haiku-4-5"] (get-in @admissions [0 1 :resource])))
-        (is (= 1 (count runs)) "the reviewer is its own durable Run")
-        (is (= (if exhaust? :waiting :completed) (:run/status r)))
-        (is (= :discard (:run/settlement-policy r)))
-        (is (= :discarded (:run/settlement-status r)))
-        (is (nil? (spindel/with-world (:ctx parent) (rreg/lookup (:run/world r))))
-            "the reviewer world is released")
-        (when exhaust? (is (= 1 (count @calls)) "the reviewer stops at its budget limit"))
-        (is (every? #(empty? (get-in % [:opts :tools])) @calls) "the model has no callable world tools")
-        (let [messages (:messages (first @calls))
-              task (some #(when (= :user (or (:role %) (:message/role %)))
-                            (or (:content %) (:message/content %))) messages)
-              evidence (edn/read-string {:default (fn [_ value] value)} task)]
-          (is (= "# A\n" (get-in evidence [:review/files "wiki/a.md" :text])))
-          (is (every? :pass? (:review/checks evidence)))
-          (is (map? (:review/fork-diff evidence)))
-          (is (= "Approve faithful wiki updates." (:review/instructions evidence))))
-        (when attack? (is (= 2 (count @calls)) "the unavailable write tool is refused"))
-        (when propose?
-          (is (= before (state)) "the reviewer leaves the retained fork's state token unchanged")
-          (is (= {"/wiki/a.md" "# A\n"} (catalog/read-tree fork "/wiki"))))
-        (is (= (if (or propose? (not= :approve (get-in rv [:review/verdict :review/verdict]))
-                       (seq (get-in rv [:review/verdict :review/concerns])))
-                 #{:room/diff :room/review}
-                 #{:room/diff :room/review :room/merge})
-               (set (map (comp :op second) @authorized))))
-        (doseq [[p _] @authorized]
-          (is (= (name (:id fork)) (:principal/room p)))
-          (is (= #{"room_diff" "room_review" "room_merge"} (:principal/tools p)))
-          (is (= {:id "delegation-1"} (:principal/delegation p))))
-        (when (and (not propose?) (empty? (get-in rv [:review/verdict :review/concerns])) (= :approve (get-in rv [:review/verdict :review/verdict])) (not deny-merge?))
-          (is (= (:id parent)
-                 (some (fn [[_ request]]
-                         (when (= :merge (:action request))
-                           (keyword (get-in request [:resolved :room])))) @authorized)))
-          (is (= (name (:id fork))
-                 (some (fn [[_ request]]
-                         (when (= :merge (:action request)) (get-in request [:resolved :via-room]))) @authorized))))
-        (when-let [[p request] (first @authorized)]
-          (is (false? (:allow? (principal/decide dmn p request))) "the reviewer token is revoked"))
-        rv))))
 
 (deftest failed-checks-never-call-the-model-and-revoke-the-token
   (doseq [scoped? [false true]]
@@ -393,13 +313,6 @@
           (is (empty? (run/runs parent)))
           (is (= scoped? (some? @token)) "only scoped delegation creates a reviewer principal")
           (is (nil? (principal/run-token-principal @token))))))))
-
-(defn- await-condition [f]
-  (let [deadline (+ (System/nanoTime) 30000000000)]
-    (loop []
-      (cond (f) true
-            (> (System/nanoTime) deadline) false
-            :else (do (Thread/sleep 20) (recur))))))
 
 (deftest settlement-enforces-trusted-delegation-on-actual-file-changes
   (doseq [[suffix declared changed expected]

@@ -131,8 +131,7 @@ cancellable.
     `org.replikativ.spindel.spin.cps/spin` (use `org.replikativ.spindel.core/task`,
     or `spin` for a reactive computation),
     `org.replikativ.spindel.effects.await/await`
-    (`org.replikativ.spindel.core/await`), the interim body namespace
-    `org.replikativ.spindel.v2.core` (`org.replikativ.spindel.core`) and
+    (`org.replikativ.spindel.core/await`), and
     `spindel.comb/sleep` (`spindel.comb/timer`). This covers submitted code,
     stored SCI programs and workspace files the sandbox loads: stored source
     with a retired spelling fails on its next run, and its author supplies a new

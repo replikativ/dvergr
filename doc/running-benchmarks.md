@@ -252,7 +252,7 @@ retirement. `:heap-used-after-bytes` is whole-JVM used heap sampled after
 retirement and includes garbage awaiting collection. For comparisons, repeat
 in fresh JVMs and record the SCI version, hardware, and JVM options.
 
-CircleCI schedules five repetitions on `engine-v2` each Monday at 06:17 UTC
+CircleCI schedules five repetitions on `main` each Monday at 06:17 UTC
 and stores the raw EDN results as an artifact. Ordinary PR tests check isolation,
 verdicts and retirement without a wall-clock performance threshold.
 

@@ -440,8 +440,7 @@ buffers, subscriptions, forks), `doc/worlds-and-forks.md`, `doc/architecture.md`
     after `:stuck`, replies are refused.
 12. **Daemon** — one per process by spec; registries and slots are process-wide.
 
-Step 5 (user, 2026-11-18, after a second review of the options,
-`.internal/port-step-5-options.md`):
+Step 5 decisions from the 2026-11-18 review.
 
 13. **Inherited work in forks** — fork-local runtime owner (F9, ★ engine item); not a per-fork flag,
     which leaves forks dvergr does not make exposed.
