@@ -71,8 +71,7 @@
         ;; feat/sp-facade: the `sp` facade (with-world, current-world, Clojure sequence names).
         ;; 5cf3670b: the 0.2 API (combinators through the facade, commands
         ;; return a status, conditions classified by :type).
-        org.replikativ/spindel     {:git/url "https://github.com/replikativ/spindel"
-                                    :git/sha "5cf3670b8dfeefb9a5c2940039cb078d508b000f"
+        org.replikativ/spindel     {:mvn/version "0.2.204"
                                     :exclusions [org.replikativ/yggdrasil]}
         ;; probabilistic inference in forkable worlds, split out of spindel:
         ;; the sandbox's infer/ and dist/ namespaces (foerster.core, .dist).
@@ -88,8 +87,7 @@
         ;; d3bd13cc (#121): on Spindel 6d1210d3; a parked inference's cancel.
         ;; deps/sp-facade: on spindel feat/sp-facade (with-world).
         ;; foerster engine-v2 with #126 merged: on spindel's 0.2 API (5cf3670b).
-        org.replikativ/foerster    {:git/url "https://github.com/replikativ/foerster"
-                                    :git/sha "7bd6cc7622fb5f3aa246bc7897c7c0dae924fd97"
+        org.replikativ/foerster    {:mvn/version "0.2.142"
                                     :exclusions [org.replikativ/spindel]}
 
         ;; muschel — bash → AST → safely runnable shell.
@@ -137,8 +135,7 @@
         ;; engine-v2 3664bf9 (#37): the GC coordinator awaits adapter completion,
         ;; keeps registry entries on rejection and coordinates snapshot retention
         ;; with registry admission (the storage soak's abrupt-restart probe).
-        org.replikativ/yggdrasil   {:git/url "https://github.com/replikativ/yggdrasil"
-                                    :git/sha "3664bf967e81a58bf25090ae235e76d98c85a451"
+        org.replikativ/yggdrasil   {:mvn/version "0.4.64"
                                     :exclusions  [org.babashka/sci]}
 
         ;; Scriptum — CoW Lucene indices for fulltext search
