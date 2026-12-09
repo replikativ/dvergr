@@ -60,9 +60,6 @@
        (filter #(= tag (:type %)))
        vec))
 
-(defn- pending-5c-3 [what]
-  (test-support/skip! (str what ": fork transfer/partition, port step 5c-3")))
-
 (defn- room-with-repo
   "A room whose world holds a repository (`room-repo-<id>`)."
   [id]

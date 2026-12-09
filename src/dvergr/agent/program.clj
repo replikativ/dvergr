@@ -1650,17 +1650,6 @@
                  :data {:run/id id :error (ex-message t)}}
                 "A Run's host finish failed; its live entry stays for recovery"))))
 
-(defn- settle-unadmitted!
-  "Settle the world of a Run that failed before it executed, as failed; a
-   settlement error is logged, not raised over the admission error."
-  [run-world]
-  (try (world/settle! run-world :failed)
-       (catch Throwable t
-         (tel/log! {:level :warn :id ::unadmitted-world-not-settled
-                    :data {:world (:id run-world) :error (ex-message t)}}
-                   "The world of a Run that was not admitted could not be settled")
-         nil)))
-
 (defn- failed-world-construction
   "Drive the original failed constructor's disposal on its HOST caller.
    Only structured native refusals carry the internal admission ACK protocol;

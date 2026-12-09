@@ -724,14 +724,6 @@
     (swap! (:arbitration p) assoc id data))
   nil)
 
-(defn release-mark!
-  "Clear the mark of `msg` (a reader that handles a deferred message itself
-   consumes or re-defers it instead)."
-  [p msg]
-  (when-let [id (:id msg)]
-    (swap! (:arbitration p) dissoc id))
-  nil)
-
 (defn- take-mark!
   "Remove and return the mark of `msg`."
   [p msg]
@@ -2943,11 +2935,6 @@
   `(let [r# ~room]
      (spindel/with-world (or (:ctx r#) r#)
        ~@body)))
-
-(defmacro with-fork-ctx
-  "`with-room` for a fork room: `body` with the fork's world bound."
-  [fork & body]
-  `(with-room ~fork ~@body))
 
 ;; ---------------------------------------------------------------------------
 ;; Settlement

@@ -135,9 +135,7 @@ Run status each becomes.
 
 An LLM Run checkpoints itself between model steps; a stopped Run that holds a checkpoint can
 be continued as a new Run, its successor (`program/resume!`, the `run_resume` op). The
-checkpoint is dvergr's own record (`dvergr.agent.checkpoint`); spindel savepoints are not
-used (port step 7). The earlier savepoint-based design is history
-([design/run-resume.md](design/run-resume.md)).
+checkpoint is dvergr's own record (`dvergr.agent.checkpoint`).
 
 - **The record.** After each model step that continues, the Run's task writes, as host work,
   one EDN record onto its own row (`:run/checkpoint`): the step, the AgentDef the loop runs,
@@ -243,6 +241,22 @@ used (port step 7). The earlier savepoint-based design is history
   then the room's history also keeps a superseded or released record's conversation and
   texts reachable: the roots decide what the current rows hold, and the bytes become
   collectable once history is cut.
+
+### Test conversation capture across a restart
+
+Run the capture probe from the repository root. Use a fresh file store and the same
+config and Run UUID for both commands. Let the write JVM exit before running the read
+command, which verifies the restored messages and checkpoint after garbage collection.
+
+```sh
+probe_dir=$(mktemp -d)
+store_id=$(uuidgen)
+run_id=$(uuidgen)
+config="{:store {:backend :file :path \"$probe_dir/db\" :id #uuid \"$store_id\"} :schema-flexibility :write :keep-history? false}"
+probe_alias='{:aliases {:capture-probe {:main-opts ["-m" "dvergr.agent.conversation-capture-restart-probe"]}}}'
+clojure -Sdeps "$probe_alias" -M:test:capture-probe write "$config" "$run_id"
+clojure -Sdeps "$probe_alias" -M:test:capture-probe read "$config" "$run_id"
+```
 
 ## Processes: checkpoints and directives
 

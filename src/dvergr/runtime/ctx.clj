@@ -70,13 +70,6 @@
   ([w] (fork-world! w nil))
   ([w opts] (stamp! (spindel/fork! w opts))))
 
-(defn stamp-fork!
-  "Give `w`, a fork another layer made of a dvergr world (Spindel's yggdrasil
-   layer's `fork!`, for a `:ctx` fork room), a token of its own, as
-   `fork-world!` does. Returns `w`."
-  [w]
-  (stamp! w))
-
 (def ^:private birth-path [:dvergr/birth])
 
 (defn birth-init

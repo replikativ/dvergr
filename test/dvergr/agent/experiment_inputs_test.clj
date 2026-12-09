@@ -3,8 +3,7 @@
    same inputs: the assembled system prompt, the tools offered, the resolved
    model (`program/run-inputs`)."
   (:refer-clojure :exclude [run!])
-  (:require [clojure.java.shell]
-            [clojure.string :as str]
+  (:require [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [dvergr.agent.environment :as environment-def]
             [dvergr.agent.evaluation :as evaluation]
@@ -109,11 +108,6 @@
           (swap! registry/aliases dissoc model-alias))
         (d/close-room! room)))))
 
-(defn- inputs-ids [attempts candidate]
-  (into #{} (comp (filter #(= candidate (get-in % [:attempt/receipt :attempt/metrics :experiment-candidate])))
-                  (map experiment/inputs-id))
-        attempts))
-
 (deftest a-run-with-a-workspace-guide-matches-its-predicted-inputs
   (with-room :workspace-guide-inputs
     (fn [world-parent]
@@ -189,20 +183,6 @@
         (swap! registry/defaults assoc :compaction-model "inputs-test-compactor-b")
         (is (not= a (id)) "another default compaction model is other inputs"))
       (finally (swap! registry/defaults assoc :compaction-model before)))))
-
-(defn- seed-repo
-  "A local git repository to seed workspaces from, its AGENTS.md saying
-   `marker`."
-  [marker]
-  (let [dir (str (System/getProperty "java.io.tmpdir") "/dvergr-inputs-seed-" (random-uuid))
-        sh (fn [& args] (let [r (apply clojure.java.shell/sh (concat args [:dir dir]))]
-                          (when-not (zero? (:exit r)) (throw (ex-info "git failed" r)))))]
-    (.mkdirs (java.io.File. dir))
-    (spit (str dir "/AGENTS.md") (str "# Workspace\n\n" marker "\n"))
-    (sh "git" "init" "-q" "-b" "main")
-    (sh "git" "add" "-A")
-    (sh "git" "-c" "user.email=t@dvergr" "-c" "user.name=t" "commit" "-q" "-m" "seed")
-    dir))
 
 (deftest a-tool-a-sandbox-registers-resolves-before-any-sandbox
   ;; The model-call, mail and native await tools register when their namespaces

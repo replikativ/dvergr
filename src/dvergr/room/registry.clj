@@ -19,16 +19,8 @@
 (defonce ^:private registry (atom {:rooms {} :fork-topology {}}))
 (defonce ^:private lifecycle-lock (Object.))
 (defonce ^:private transitions (atom {}))
-(defonce ^:private shutdown-receipt (atom {}))
 
 (defn- rooms [] (:rooms @registry))
-
-(defn shutdown-context-receipt!
-  "Process-local cleanup receipt, like the registry's native Room handles—not
-   persisted agent/fork semantics. Survives a failed host shutdown after some
-   Rooms were already unregistered."
-  []
-  shutdown-receipt)
 
 (defn- transition-key [room-id] room-id)
 
@@ -302,30 +294,6 @@
   "Rooms whose :parent-id matches the given id. Order undefined."
   [parent-id]
   (list-rooms :where #(= parent-id (:parent-id %))))
-
-(defn track-fork!
-  "Record structural ownership of an isolated child world independently of
-   transient Room/UI registration. The link survives authority transfer and is
-   removed only after the child world has actually settled."
-  [child-id parent-id ygg-fork-id]
-  (swap! registry update :fork-topology assoc child-id
-         {:fork/id child-id
-          :fork/parent-id parent-id
-          :fork/ygg-id ygg-fork-id
-          :fork/state :local})
-  nil)
-
-(defn mark-fork-transferred!
-  "Mark a tracked child as externally owned without releasing its parent link."
-  [child-id owner]
-  (swap! registry update :fork-topology
-         (fn [topology]
-           (update topology child-id
-                   (fn [entry]
-                     (assoc (or entry {:fork/id child-id})
-                            :fork/state :transferred
-                            :fork/owner owner)))))
-  nil)
 
 (defn untrack-fork!
   "Release a structural child link only when its Yggdrasil fork identity

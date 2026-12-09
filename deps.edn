@@ -267,9 +267,8 @@
                      io.github.nextjournal/markdown {:mvn/version "0.7.222"}}}
 
   ;; Drop back to sibling repos when opening upstream PRs.
-  ;; spindel is not here: it is pinned to a git sha that foerster shares; a
-  ;; local checkout must be at that commit, so override it explicitly with
-  ;; -Sdeps when needed.
+  ;; Use -Sdeps to override Spindel explicitly with a checkout compatible
+  ;; with the released Spindel and Foerster versions above.
   ;; Also includes muschel — `:deps` pins the published version, but
   ;; if you need to develop muschel-side fixes in parallel, activate
   ;; this alias to override.

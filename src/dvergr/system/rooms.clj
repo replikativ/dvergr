@@ -1404,15 +1404,6 @@
                       {:type ::fork-grant-cleanup-pending :scope scope}))))
   nil)
 
-(defn drop-fork-grants!
-  "Discard a rejected fork's PENDING data-DB grants: delete the on-disk stores the
-   fork created (they were never granted, so nothing references them) and drop the
-   pending list. Called from the `:on-discard` callback (P2) so a discarded fork's
-   scratch DBs don't linger / resurrect."
-  [pending-grants]
-  (doseq [grant pending-grants]
-    (try (drop-fork-grant! grant) (catch Throwable _))))
-
 (defn delete-room-db!
   "Remove an agent-created data DB `db-name` from the room: detach + retract the
    grant + drop it from world `w` (the room's) + delete the store. KB/msgs are

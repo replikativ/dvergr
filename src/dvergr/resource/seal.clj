@@ -221,8 +221,6 @@
 ;; ---------------------------------------------------------------------------
 ;; Cold-start recovery (design v4 §7): what a crash or an earlier process left
 
-(defn- positive [v] (into {} (filter (comp pos? val)) v))
-
 (defn- vector-of
   "`account`'s positive balance by commodity symbol, or {} (also absent)."
   [db id]
