@@ -1,7 +1,8 @@
 (ns dvergr.agent.conversation-capture-test
-  (:require [clojure.test :refer [deftest is]]
+  (:require [clojure.test :refer [deftest is testing]]
             [datahike.api :as d]
             [datahike.gc :as gc]
+            [dvergr.agent.checkpoint :as checkpoint]
             [dvergr.agent.conversation-capture :as capture]
             [dvergr.artifact :as artifact]
             [dvergr.chat.compaction :as compaction]
@@ -9,8 +10,8 @@
             [dvergr.room.store :as store]
             [dvergr.room.store.datahike :as native-store]
             [dvergr.discourse :as discourse]
-            [konserve.core :as k]
-            [org.replikativ.spindel.engine.hash :as h]))
+            [dvergr.runtime.ctx :as rctx]
+            [konserve.core :as k]))
 
 (defn- message [role content]
   {:message/id (random-uuid) :message/role role :message/content content
@@ -24,7 +25,7 @@
    (let [conn (d/connect cfg)]
      (schema/ensure-full-schema! conn)
      (let [s (native-store/make conn)
-           room (discourse/make-room {:id (keyword (str "capture-" (random-uuid))) :store s})]
+           room (discourse/make-room {:id (keyword (str "capture-" (random-uuid))) :ctx (rctx/world) :store s})]
        (try (f {:room room :conn conn :store s :artifacts (:artifacts s)})
             (finally
               (discourse/close-room! room)
@@ -42,19 +43,20 @@
     (store/-store-run! store (:id room) run)
     run))
 
-(defn- descriptor [run step prepared]
-  (let [body {:savepoint/site :conversation/turn :savepoint/seq step
-              :savepoint/payload {:run (:run/id run) :step step :task "fixture"
-                                  :control-room (:run/room run)
-                                  :conversation (capture/manifest prepared)}
-              :savepoint/resume {:fn 'dvergr.agent.program/continue-llm-run :args [(:run/id run) step]}
-              :world/state {} :world/systems {} :world/pinned {} :world/seed 1}]
-    (assoc body :savepoint/id (h/content-hash body) :savepoint/address [:fixture step])))
+(defn- record [run step prepared]
+  (checkpoint/make-record {:run (:run/id run) :control-room (:run/room run) :step step
+                           :agent {:agent/id :worker} :task "fixture"
+                           :conversation (capture/manifest prepared) :bases {}}))
 
-(defn- publish! [{:keys [room store]} run expected step prepared]
-  (store/-record-run-savepoint! store (:id room) (:run/id run)
-                                {:world (:run/world run) :chat (:run/chat-id run)}
-                                expected (descriptor run step prepared) prepared))
+(defn- publish!
+  "Record the checkpoint of `step` on `run` over `expected` (the current
+   record's id, nil for the first)."
+  [{:keys [room store]} run expected step prepared]
+  (store/-record-run-checkpoint! store (:id room) (:run/id run)
+                                 expected (record run step prepared) prepared))
+
+(defn- held-id [{:keys [room store]} run]
+  (:checkpoint/id (checkpoint/run-record (store/-load-run store (:id room) (:run/id run)))))
 
 (deftest actual-typed-tool-conversation-and-compaction-round-trip
   (let [definition {:name "capture_nested"
@@ -163,44 +165,91 @@
                       (assoc (message :assistant "original result") :message/chat [:chat/id (:run/chat-id run)])]
             prepared (capture/prepare messages)
             _ (d/transact conn messages)
-            facts (publish! fixture run nil 0 prepared)]
+            facts (publish! fixture run nil 0 prepared)
+            first-id (:checkpoint/id (checkpoint/decode (:run/checkpoint facts)))]
         (d/transact conn [{:db/id [:message/id (:message/id (first messages))] :message/content "changed"}
                           [:db/retractEntity [:message/id (:message/id (second messages))]]])
-        (is (= messages (:messages (store/-load-run-conversation store (:id room) (:run/id run)
-                                                                 (:run/savepoint facts)))))
+        (is (= messages (:messages (store/-load-run-checkpoint store (:id room) (:run/id run)))))
         (is (= (:ref prepared) (:run/conversation-ref facts)))
         (let [next-prepared (capture/prepare [(message :user "new checkpoint")])
-              next-facts (publish! fixture run (:run/savepoint facts) 1 next-prepared)]
+              next-facts (publish! fixture run first-id 1 next-prepared)]
+          ;; a lifecycle writer that read the row before never changes the record
           (store/-store-run! store (:id room) (merge run facts {:run/reason :stale-lifecycle}))
           (is (= next-facts (select-keys (store/-load-run store (:id room) (:run/id run))
-                                         [:run/savepoint :run/conversation-ref])))
-          (is (thrown? Exception (publish! fixture run (:run/savepoint facts) 2 prepared)))
+                                         [:run/checkpoint :run/conversation-ref])))
+          (is (thrown? Exception (publish! fixture run first-id 2 prepared)) "a stale expected id")
           (store/-store-run! store (:id room) (assoc run :run/status :failed :run/ended-at (java.util.Date.)))
-          (is (thrown? Exception (publish! fixture run (:run/savepoint next-facts) 2 prepared))))))))
+          (is (thrown? Exception (publish! fixture run (held-id fixture run) 2 prepared))
+              "never after the Run stopped"))))))
+
+(deftest the-record-write-is-a-compare-and-set-with-a-strictly-increasing-step
+  (with-store
+    (fn [{:keys [room store] :as fixture}]
+      (let [run (running! fixture)
+            p0 (capture/prepare [(message :user "step 0")])
+            p1 (capture/prepare [(message :user "step 1")])
+            refused (fn [f] (try (f) nil (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))]
+        (testing "the first write expects no record"
+          (is (= ::native-store/checkpoint-refused
+                 (refused #(publish! fixture run (random-uuid) 0 p0))))
+          (is (nil? (held-id fixture run)))
+          (publish! fixture run nil 0 p0)
+          (is (= (:checkpoint/id (record run 0 p0)) (held-id fixture run))))
+        (testing "a replay of the same gap is refused and changes nothing"
+          (is (= ::native-store/checkpoint-refused (refused #(publish! fixture run nil 0 p0))))
+          (is (= ::native-store/checkpoint-refused
+                 (refused #(publish! fixture run (held-id fixture run) 0 p0))))
+          (is (= (:checkpoint/id (record run 0 p0)) (held-id fixture run))))
+        (testing "the step strictly increases"
+          (is (= ::native-store/checkpoint-refused
+                 (refused #(publish! fixture run (held-id fixture run) 0 p1))))
+          (publish! fixture run (held-id fixture run) 1 p1)
+          (is (= 1 (:checkpoint/step (checkpoint/run-record (store/-load-run store (:id room) (:run/id run)))))))
+        (testing "only the producer records, for its own Room"
+          (let [other (running! fixture)]
+            (is (thrown? Exception
+                         (store/-record-run-checkpoint! store (:id room) (:run/id other) nil
+                                                        (record run 0 p0) p0)))
+            (is (thrown? Exception
+                         (store/-record-run-checkpoint! store (:id room) (:run/id other) nil
+                                                        (record (assoc other :run/room :elsewhere) 0 p0) p0)))
+            (is (nil? (held-id fixture other)))))
+        (testing "the record's conversation is the published one"
+          (is (thrown? Exception
+                       (store/-record-run-checkpoint! store (:id room) (:run/id run) (held-id fixture run)
+                                                      (record run 2 p0) p1))))))))
 
 (deftest original-checkpoint-ack-is-required-even-when-the-write-committed
   (doseq [fault [:missing :stale :lost]]
     (with-store
-      (fn [{:keys [room conn store] :as fixture}]
+      (fn [{:keys [room store] :as fixture}]
         (let [run (running! fixture)
               prepared (capture/prepare [(message :user "captured")])
               transact d/transact
-              calls (atom 0)]
-          (is (thrown? Exception
-                       (with-redefs [d/transact
-                                     (fn [& args]
-                                       (swap! calls inc)
-                                       (let [report (apply transact args)]
-                                         (case fault
-                                           :missing nil
-                                           :stale (assoc report :db-after (:db-before report))
-                                           :lost (throw (ex-info "lost checkpoint ACK" {})))))]
-                         (publish! fixture run nil 0 prepared))))
+              calls (atom 0)
+              error (try (with-redefs [d/transact
+                                       (fn [& args]
+                                         (swap! calls inc)
+                                         (let [report (apply transact args)]
+                                           (case fault
+                                             :missing nil
+                                             :stale (assoc report :db-after (:db-before report))
+                                             :lost (throw (ex-info "lost checkpoint ACK" {})))))]
+                           (publish! fixture run nil 0 prepared))
+                         nil
+                         (catch clojure.lang.ExceptionInfo e e))]
+          (is (= ::native-store/checkpoint-unacknowledged (:type (ex-data error))) (pr-str fault))
           (is (= 1 @calls))
-          ;; This separate durable read reports state, not publisher ownership.
+          ;; This separate durable read reports state, not publisher ownership:
+          ;; the write committed although it was not acknowledged.
           (let [stored (store/-load-run store (:id room) (:run/id run))]
-            (is (= (pr-str (descriptor run 0 prepared)) (:run/savepoint stored)))
-            (is (= (:ref prepared) (:run/conversation-ref stored)))))))))
+            (is (= (record run 0 prepared) (checkpoint/run-record stored)))
+            (is (= (:ref prepared) (:run/conversation-ref stored))))
+          (testing "the next gap's compare-and-set reads the row"
+            (let [next-prepared (capture/prepare [(message :user "next")])]
+              (is (thrown? Exception (publish! fixture run nil 1 next-prepared)))
+              (publish! fixture run (held-id fixture run) 1 next-prepared)
+              (is (= 1 (:checkpoint/step (checkpoint/run-record (store/-load-run store (:id room) (:run/id run)))))))))))))
 
 (deftest bounded-read-hash-codec-and-semantic-validation-refuse-corruption
   (with-store
@@ -244,9 +293,9 @@
     (fn [{:keys [room conn store artifacts] :as fixture}]
       (let [run (running! fixture)
             old (capture/prepare [(message :user "old capture")])
-            old-facts (publish! fixture run nil 0 old)
+            _ (publish! fixture run nil 0 old)
             current (capture/prepare [(message :user "current capture")])
-            facts (publish! fixture run (:run/savepoint old-facts) 1 current)]
+            _ (publish! fixture run (held-id fixture run) 1 current)]
         ;; Exact fresh store, no concurrent writer, keep-history? false. This
         ;; explicitly prunes ancestry so an old ref isn't retained by history.
         (let [remove-before (java.util.Date. (inc (System/currentTimeMillis)))
@@ -261,7 +310,6 @@
           (is (contains? swept (:ref old)))
           (is (not (contains? swept (:ref current))))
           (is (= (get-in current [:value :messages])
-                 (:messages (store/-load-run-conversation store (:id room) (:run/id run)
-                                                          (:run/savepoint facts)))))
+                 (:messages (store/-load-run-checkpoint store (:id room) (:run/id run)))))
           (is (nil? (artifact/get-bounded-value artifacts (:ref old) capture/max-bytes)))
           (is (= (:ref current) (:run/conversation-ref (store/-load-run store (:id room) (:run/id run))))))))))

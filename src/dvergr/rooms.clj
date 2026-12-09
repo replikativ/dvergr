@@ -9,7 +9,7 @@
    with that per-room store, registering it for the TUI tree + sandbox + the rest.
 
    Usage:
-     (hydrate-registry! ctx)             ; one-shot at daemon startup
+     (hydrate-registry!)                 ; one-shot at daemon startup
      (create-room! {:title \"General\" :slug \"general\" :type :internal})
      ;; then post through the Room: (dvergr.discourse/post! room msg)"
   (:require [datahike.api :as dh]
@@ -24,11 +24,11 @@
             [dvergr.room.store.datahike :as datahike-store]
             [dvergr.room.registry :as rreg]
             [dvergr.runtime.ctx :as rctx]
-            [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.engine.impl.simple :as simple]
+            [org.replikativ.spindel.core :as spindel]
             [dvergr.agent.run :as agent-run]
             [dvergr.chat.schema :as chat-schema]
-            [taoensso.telemere :as tel]))
+            [taoensso.telemere :as tel]
+            [dvergr.resource.recovery :as recovery]))
 
 ;; create-room! / join-agent! both call into discourse-join!, defined
 ;; further down. Declare it here so create-room! can resolve it at
@@ -37,11 +37,11 @@
 
 (defn room-store
   "A DatahikeStore for `slug`'s OWN per-room messages store — wrapping the
-   `room-msgs-*` yggdrasil conn (fork-aware via `ygg/system`), so the room's
+   `room-msgs-*` yggdrasil conn of world `w` (fork-aware), so the room's
    conversation forks/merges with it (RF5). nil if the room isn't provisioned
-   with a `:msgs` system. Requires a bound execution context."
-  [slug]
-  (some-> (srooms/msgs-conn-for-slug slug) (datahike-store/make)))
+   with a `:msgs` system."
+  [w slug]
+  (some-> (srooms/msgs-conn-for-slug w slug) (datahike-store/make)))
 
 ;; ============================================================================
 ;; Room CRUD
@@ -49,20 +49,19 @@
 
 (defn- register-live-room!
   [{:keys [title slug type telegram-chat-id agent-ids parent-id]} room-ctx]
-  (let [store (when room-ctx (binding [ec/*execution-context* room-ctx] (room-store slug)))]
+  (let [store (when room-ctx (room-store room-ctx slug))]
     (when-not store
       (throw (ex-info (str "Room " slug " has no "
                            (if room-ctx "messages store" "execution context") " after provisioning")
                       {:slug slug :room-ctx? (some? room-ctx)})))
     (tel/log! {:id :rooms/created :data {:slug slug}} "Room created")
-    (let [room (binding [ec/*execution-context* room-ctx]
-                 (d/make-room {:id (rstore/slug->room-id slug) :slug slug :title (or title slug)
-                               :parent-id parent-id :ctx room-ctx :store store
-                               :meta (cond-> {:type (or type :internal) :chat-id (srooms/msgs-chat-id slug)
-                                              :agent-ids (set agent-ids)}
-                                       telegram-chat-id (assoc :telegram-chat-id telegram-chat-id))}))]
+    (let [room (d/make-room {:id (rstore/slug->room-id slug) :slug slug :title (or title slug)
+                             :parent-id parent-id :ctx room-ctx :store store
+                             :meta (cond-> {:type (or type :internal) :chat-id (srooms/msgs-chat-id slug)
+                                            :agent-ids (set agent-ids)}
+                                     telegram-chat-id (assoc :telegram-chat-id telegram-chat-id))})]
       (doseq [aid (seq agent-ids)]
-        (binding [ec/*execution-context* room-ctx] (discourse-join! room aid)))
+        (discourse-join! room aid))
       room)))
 
 ;; Process-native constructor coordination, never forkable application state.
@@ -75,9 +74,8 @@
    only literal true admits. Ordinary legacy and ready/v1 semantics are retained.
    Caller excludes root teardown/hydration. No authored-file parse is required."
   [control room-id {:keys [repository-profiles]}]
-  (when (or (simple/on-drain-thread?) (not (ec/execution-context-bound?))
-            (not (identical? (ec/current-execution-context) (rctx/current-root))))
-    (throw (ex-info "Room readiness requires a bound host root" {:type ::requires-host-root})))
+  (when (spindel/in-run?)
+    (throw (ex-info "Room readiness is read on a host thread" {:type ::requires-host})))
   (let [row (when (uuid? room-id)
               (dh/pull control '[:room/id :room/slug :room/archived-at
                                  :room/provisioning-state :room/provisioning-version
@@ -93,8 +91,7 @@
                        (when (get-in repository-profiles [profile :legacy-room-ready?])
                          (let [hooks (repository-profile/resolve! repository-profiles profile)
                                ctx (srooms/room-ctx-for room-id)
-                               _ (when-not (and ctx (not (identical? ctx (rctx/current-root)))
-                                                (identical? (rctx/current-root) (rctx/root-ctx ctx)))
+                               _ (when-not (and ctx (rctx/world-token ctx))
                                    (throw (ex-info "Canonical prepared Room context required"
                                                    {:type ::not-prepared :room/id room-id})))
                                workspace (srooms/default-workspace control room-id)
@@ -125,9 +122,8 @@
   ([room-id options]
    (when-not (and (map? options) (every? #{:repository-profiles} (keys options)))
      (throw (ex-info "Invalid host registration options" {:type ::invalid-registration-options})))
-   (when (or (simple/on-drain-thread?) (not (ec/execution-context-bound?))
-             (not (identical? (ec/current-execution-context) (rctx/current-root))))
-     (throw (ex-info "Prepared Room registration requires a bound host root" {:type ::requires-host-root})))
+   (when (spindel/in-run?)
+     (throw (ex-info "Prepared Room registration runs on a host thread" {:type ::requires-host})))
    (when-not (uuid? room-id) (throw (ex-info "Persistent Room UUID required" {:type ::invalid-room-id})))
    (locking prepared-registration-lock
      (let [control @(sdb/get-conn)
@@ -145,10 +141,9 @@
            _ (when-not (registration-ready? control room-id options)
                (throw (ex-info "Persistent Room is not ready for registration" {:type ::not-ready :room/id room-id})))
            ctx (srooms/room-ctx-for room-id)
-           _ (when-not (and ctx (not (identical? ctx (rctx/current-root)))
-                            (identical? (rctx/current-root) (rctx/root-ctx ctx)))
+           _ (when-not (and ctx (rctx/world-token ctx))
                (throw (ex-info "Canonical prepared Room context required" {:type ::not-prepared :room/id room-id})))
-           conn (binding [ec/*execution-context* ctx] (srooms/room-msgs-conn room-id))
+           conn (srooms/room-msgs-conn ctx room-id)
           ;; Independently verify seeded durable identity: make-room's store
           ;; metadata writer currently logs/swallow failures, not an ACK proof.
            snapshot (when conn @conn)
@@ -196,10 +191,8 @@
                           nesting. Defaults to the global room (boardroom)
                           unless the room being created IS the global room.
                           Pass false to opt out.
-     :ctx              - Execution context the room is provisioned in
-                          (default: current bound ctx); the discourse Room
-                          itself runs on the room's own ctx from
-                          provisioning, never on this one
+     :ctx              - ignored: the room gets a world of its own at
+                          provisioning (rooms are independent worlds)
      :repo-source      - Local checkout or Git URL the room's repository is
                           cloned from (default: the sandbox stdlib);
                           :repo-branch picks a local checkout's branch
@@ -207,14 +200,14 @@
    Returns the room-id (slug keyword) of the created room. Callers who need the
    discourse Room can look it up via `(dvergr.room.registry/lookup room-id)`.
 
-   Throws when there is no execution context (none given, none bound), when
-   provisioning fails (e.g. the repository cannot be cloned), or when the
+   Throws when provisioning fails (e.g. the repository cannot be cloned), or when the
    provisioned room has no execution context or messages store: a room that
    cannot be provisioned is never returned half made."
-  [{:keys [title slug type telegram-chat-id agent-ids parent-id ctx repo-source repo-branch]
+  [{:keys [title slug type telegram-chat-id agent-ids parent-id repo-source repo-branch]
     :or   {parent-id :default}}]
-  (let [ctx (or ctx (try (ec/current-execution-context) (catch Throwable _ nil)))
-        global-slug (or (:global-room-slug (config/config)) "boardroom")
+  (when (spindel/in-run?)
+    (throw (ex-info "create-room! provisions on a host thread" {:type ::requires-host :slug slug})))
+  (let [global-slug (or (:global-room-slug (config/config)) "boardroom")
         ;; Resolve parent-id:
         ;;   :default → global room (unless THIS room is the global room)
         ;;   false     → no parent (opt-out)
@@ -236,18 +229,14 @@
     ;; A room that cannot be provisioned fails loudly: returning its id with
     ;; nothing (or half of it) provisioned leaves the caller a room that
     ;; looks created, but does not register, persist or run.
-    (when-not ctx
-      (throw (ex-info "create-room!: no execution context to provision the room in"
-                      {:slug slug})))
-    (let [prov     (try (binding [ec/*execution-context* ctx]
-                          (srooms/provision-room!
-                           (cond-> {:slug slug :name (or title slug)
-                                    :type (or type :internal)}
-                             telegram-chat-id (assoc :telegram-chat-id telegram-chat-id)
-                             (seq agent-ids)  (assoc :agent-ids (set agent-ids))
-                             parent-slug      (assoc :parent-slug parent-slug)
-                             repo-source      (assoc :repo-source repo-source)
-                             repo-branch      (assoc :repo-branch repo-branch))))
+    (let [prov     (try (srooms/provision-room!
+                         (cond-> {:slug slug :name (or title slug)
+                                  :type (or type :internal)}
+                           telegram-chat-id (assoc :telegram-chat-id telegram-chat-id)
+                           (seq agent-ids)  (assoc :agent-ids (set agent-ids))
+                           parent-slug      (assoc :parent-slug parent-slug)
+                           repo-source      (assoc :repo-source repo-source)
+                           repo-branch      (assoc :repo-branch repo-branch)))
                         (catch Throwable t
                           (tel/log! {:level :error :id :rooms/provisioning-failed
                                      :data {:slug slug :error (ex-message t)}}
@@ -259,32 +248,102 @@
                             :telegram-chat-id telegram-chat-id :agent-ids agent-ids} room-ctx))
     (rstore/slug->room-id slug)))
 
+(defn- discard-forks!
+  "Discard every unsettled `:ctx` fork of `room` (F11). Returns nil, or the
+   refusal of the first one that did not discard."
+  [room]
+  (some (fn [fork]
+          (let [{:keys [outcome] :as r} (d/discard-outcome fork)]
+            (when-not (= :discarded outcome)
+              {:ok? false :error (str "Fork " (name (:id fork)) " of " (:slug room) " did not discard: "
+                                      (or (some-> r :settlement :op name) (name outcome)))
+               :forks [(:id fork)]})))
+        (d/unsettled-forks room)))
+
 (defn archive-room!
   "Retire `room`: close its live runtime and mark it archived in the registry, so
    it is not hydrated again at the next boot. Its conversation, records, ledger
    and stores are kept: history is kept, not deleted. What deleting a room does
    (the TUI's `d`, the web's delete, `room_delete`, the sandbox's `delete!`);
    `unarchive-room!` brings it back and `purge-room!` removes it for good.
+
+   A room with unsettled `:ctx` forks (closed ones included: they stay
+   reviewable, F11) is refused unless `:discard-forks?` asks to discard them
+   first: `{:ok? false :error … :forks [fork-id …]}` (D3).
    Returns {:ok? true} or {:ok? false :error …}."
-  [room]
-  (try
-    (when room
-      (d/close-room! room)
-      (when-let [row (sdb/room-by-slug (:slug room))]
-        (sdb/archive-room! (:room/id row))))
-    {:ok? true}
-    (catch Throwable t {:ok? false :error (.getMessage t)})))
+  ([room] (archive-room! room {}))
+  ([room {:keys [discard-forks?]}]
+   (try
+     (let [forks (when room (d/unsettled-forks room))]
+       (cond
+         (and (seq forks) (not discard-forks?))
+         {:ok? false
+          :error (str "Room " (:slug room) " has " (count forks) " unsettled fork(s); merge or discard "
+                      "them, or delete it with its forks discarded")
+          :forks (mapv :id forks)}
+
+         :else
+         (or (when (seq forks) (discard-forks! room))
+             (if-let [stuck (when room (d/close-room! room))]
+               ;; the room's close missed its deadline: it stays live and unarchived
+               {:ok? false :error (str "Room " (:slug room) " did not stop in time; retry")
+                :open (:open stuck)}
+               (do (locking prepared-registration-lock
+                     (when-let [row (some->> room :slug sdb/room-by-slug)]
+                       (when (rreg/lookup (:id room))
+                         (throw (ex-info "Room was replaced during archive" {:slug (:slug room)})))
+                       (sdb/archive-room! (:room/id row))
+                       (srooms/release-archived-room! (:room/id row) room d/default-close-deadline-ms)))
+                   {:ok? true})))))
+     (catch Throwable t {:ok? false :error (.getMessage t)}))))
+
+(defn recover-ledgers!
+  "Boot, after `srooms/hydrate-rooms!` and before `hydrate-registry!`: the
+   cold-start recovery barrier (`dvergr.resource.recovery/ensure-ledger-recovered!`)
+   of every hydrated Room's ledger, so every one completes before any Room
+   admits work again. A Room whose recovery fails is not admitted; its
+   construction in `hydrate-registry!` tries again and, failing, leaves it
+   unloaded. Returns the boot report, also logged: `:recovered` and
+   `:failed` slugs, and the `:archived` ones, whose ledgers recover when they
+   are admitted again."
+  []
+  (let [report (reduce
+                (fn [report {:room/keys [slug]}]
+                  (if-let [store (some-> (sdb/room-by-slug slug) :room/id srooms/room-ctx-for (room-store slug))]
+                    (try (recovery/ensure-ledger-recovered!
+                          {:id (rstore/slug->room-id slug) :store store})
+                         (update report :recovered conj slug)
+                         (catch Throwable _ (update report :failed conj slug)))
+                    report))
+                {:recovered [] :failed []
+                 :archived (into {} (map (fn [slug] [slug :recovers-on-re-admission])) (sdb/archived-room-slugs))}
+                (sdb/all-rooms))]
+    (tel/log! {:level (if (seq (:failed report)) :warn :info) :id :rooms/ledgers-recovered :data report}
+              "Boot: the hydrated Rooms' ledgers recovered before any admits work")
+    report))
+
+(defn released-ledgers
+  "The ledgers of the Room stores `srooms/release-room-stores!` releases:
+   each held Room context's own messages store. What a shutdown drains
+   (`dvergr.orchestration.daemon/release-rooms!`)."
+  []
+  (into #{}
+        (keep (fn [[id ctx]] (some-> (srooms/room-msgs-conn ctx id) datahike-store/make rstore/-ledger-id)))
+        (srooms/room-contexts)))
 
 (defn hydrate-registry!
   "For each room in the system-db registry (RF5 S4), build a discourse.Room
    backed by its OWN per-room messages store and register it. Idempotent —
    re-running just refreshes registry entries. Call once at daemon startup,
-   AFTER `srooms/hydrate-rooms!` has rebuilt each room's ctx + systems."
-  ([ctx] (hydrate-registry! ctx {}))
-  ([ctx options]
+   AFTER `srooms/hydrate-rooms!` has rebuilt each room's world + systems.
+   Host only."
+  ([] (hydrate-registry! {}))
+  ([options]
    (when-not (and (map? options) (every? #{:repository-profiles} (keys options)))
      (throw (ex-info "Invalid host registration options" {:type ::invalid-registration-options})))
-   (binding [ec/*execution-context* ctx]
+   (when (spindel/in-run?)
+     (throw (ex-info "Room hydration runs on a host thread" {:type ::requires-host})))
+   (do
      (let [rooms (sdb/all-rooms)]
        (doseq [{:room/keys [slug name type telegram-chat-id agent-ids parent-slug]} rooms]
          (let [id (rstore/slug->room-id slug)]
@@ -300,8 +359,7 @@
                                         prepared-ctx (:room-ctx prepared)
                                         canonical (srooms/room-ctx-for room-id)]
                                     (when-not (and prepared-ctx (identical? prepared-ctx canonical)
-                                                   (not (identical? prepared-ctx (rctx/current-root)))
-                                                   (identical? (rctx/current-root) (rctx/root-ctx prepared-ctx)))
+                                                   (rctx/world-token prepared-ctx))
                                       (throw (ex-info "Canonical prepared Room context required"
                                                       {:type ::not-prepared :room/id room-id})))
                                     (when-not (registration-ready? @(sdb/get-conn) room-id options)
@@ -311,41 +369,47 @@
                                   (catch Throwable t [nil t]))
                    room-ctx (:room-ctx prov)
                    store    (when room-ctx
-                              (binding [ec/*execution-context* room-ctx] (room-store slug)))]
+                              (room-store room-ctx slug))]
                (if-not store
                  (tel/log! {:level :error :id :rooms/not-loaded
                             :data {:slug slug :error (some-> error ex-message)
                                    :room-ctx? (some? room-ctx)}}
                            "Room not loaded: its context or messages store is unavailable")
-                 (binding [ec/*execution-context* room-ctx]
-                   (let [room (d/make-room {:id        id
-                                            :slug      slug
-                                            :title     (or name slug)
-                                            :parent-id (some-> parent-slug rstore/slug->room-id)
-                                            :ctx       room-ctx
-                                            :store     store
-                                            :meta      (cond-> {:chat-id (srooms/msgs-chat-id slug)}
-                                                         type             (assoc :type type)
-                                                         (seq agent-ids)  (assoc :agent-ids (set agent-ids))
-                                                         telegram-chat-id (assoc :telegram-chat-id telegram-chat-id))})
-                      ;; A Run the previous daemon left running has no owner
-                      ;; now; mark it before the room admits new work.
-                         _ (try (some-> (srooms/msgs-conn-for-slug slug)
-                                        (chat-schema/close-orphaned-tool-calls!))
-                                (catch Throwable t
-                                  (tel/log! {:level :warn :id :rooms/reconcile-tool-calls-failed
-                                             :data {:slug slug :error (ex-message t)}}
-                                            "Could not close orphaned tool calls")))
-                         orphans (try (agent-run/reconcile-orphaned-runs! room)
-                                      (catch Throwable t
-                                        (tel/log! {:level :warn :id :rooms/reconcile-failed
-                                                   :data {:slug slug :error (ex-message t)}}
-                                                  "Could not reconcile orphaned Runs")
-                                        []))]
-                     (when (seq orphans)
-                       (tel/log! {:level :info :id :rooms/orphaned-runs
-                                  :data {:slug slug :runs (count orphans)}}
-                                 "Failed Runs the previous process left running")))))))))
+                 ;; what the previous daemon left running has no owner now:
+                 ;; mark it before the Room is built and admits new work
+                 (let [_ (try (some-> (srooms/msgs-conn-for-slug room-ctx slug)
+                                      (chat-schema/close-orphaned-tool-calls!))
+                              (catch Throwable t
+                                (tel/log! {:level :warn :id :rooms/reconcile-tool-calls-failed
+                                           :data {:slug slug :error (ex-message t)}}
+                                          "Could not close orphaned tool calls")))
+                       orphans (try (agent-run/reconcile-orphaned-runs! {:id id :store store})
+                                    (catch Throwable t
+                                      (tel/log! {:level :warn :id :rooms/reconcile-failed
+                                                 :data {:slug slug :error (ex-message t)}}
+                                                "Could not reconcile orphaned Runs")
+                                      []))]
+                   (when (seq orphans)
+                     (tel/log! {:level :info :id :rooms/orphaned-runs
+                                :data {:slug slug :runs (count orphans)}}
+                               "Failed Runs the previous process left running"))
+                   (try
+                     (d/make-room {:id        id
+                                   :slug      slug
+                                   :title     (or name slug)
+                                   :parent-id (some-> parent-slug rstore/slug->room-id)
+                                   :ctx       room-ctx
+                                   :store     store
+                                   :meta      (cond-> {:chat-id (srooms/msgs-chat-id slug)}
+                                                type             (assoc :type type)
+                                                (seq agent-ids)  (assoc :agent-ids (set agent-ids))
+                                                telegram-chat-id (assoc :telegram-chat-id telegram-chat-id))})
+                     (catch Throwable t
+                                   ;; its ledger did not recover: not admitted
+                       (tel/log! {:level :error :id :rooms/not-loaded
+                                  :data {:slug slug :error (ex-message t)}}
+                                 "Room not loaded: its ledger did not recover")))
+                   nil))))))
        (tel/log! {:id :rooms/registry-hydrated :data {:count (count rooms)}}
                  "Hydrated room registry")))))
 
@@ -371,16 +435,16 @@
 
 (defn post-to-slug!
   "Post a message directly into room `slug`'s OWN messages store (RF5 S4) — the
-   per-room conn + conversation chat-id are resolved here; requires a bound
-   execution context. No-op (nil) if the room isn't provisioned.
+   per-room conn (in world `w`) + conversation chat-id are resolved here.
+   No-op (nil) if the room isn't provisioned.
 
    New code should prefer `(dvergr.discourse/post! room …)` (bus-routed: it
    appends durably AND agents react). This direct path writes only the room
    log, and nothing in dvergr calls it.
 
    Opts: :content :role(:user) :source-user :source-username :source-user-id."
-  [slug {:keys [content role source-user source-username source-user-id]}]
-  (when-let [conn (srooms/msgs-conn-for-slug slug)]
+  [w slug {:keys [content role source-user source-username source-user-id]}]
+  (when-let [conn (srooms/msgs-conn-for-slug w slug)]
     (let [cid (srooms/msgs-chat-id slug)
           msg (cond-> (schema/create-message-entity
                        {:chat-id cid :role (or role :user) :content content})
@@ -425,9 +489,8 @@
         true
 
         :else
-        (binding [ec/*execution-context* (:ctx room)]
-          (d/join room (fac (:ctx room)))
-          true)))))
+        (do (d/join room (fac (:ctx room)))
+            true)))))
 
 (defn- ->slug
   "Coerce a room ref (Room / room-id keyword / slug string) to its slug string."
@@ -485,17 +548,30 @@
     (when (and c p) (sdb/set-room-parent! c p))))
 
 (defn unarchive-room!
-  "Bring the archived room `slug` back: clear its archive mark and hydrate it
-   on `ctx` (the daemon's), with its conversation, records and stores as they
-   were. Returns {:ok? true} or {:ok? false :error …}."
-  [ctx slug]
-  (try
-    (if-let [row (sdb/room-by-slug slug)]
-      (do (sdb/unarchive-room! (:room/id row))
-          (hydrate-registry! ctx)
-          {:ok? true})
-      {:ok? false :error (str "No room " slug)})
-    (catch Throwable t {:ok? false :error (.getMessage t)})))
+  "Hydrate `slug` on its own world and readmit it with its durable history.
+   Host options supply repository profiles as for boot hydration."
+  ([slug] (unarchive-room! slug {}))
+  ([slug options]
+   (try
+     (when (spindel/in-run?)
+       (throw (ex-info "Room hydration runs on a host thread" {:type ::requires-host})))
+     (locking prepared-registration-lock
+       (if-let [{:room/keys [id archived-at] :as row} (sdb/room-by-slug slug)]
+         (do (when (or archived-at (nil? (rreg/lookup (rstore/slug->room-id slug))))
+               (when archived-at
+                 (srooms/release-archived-room! id nil d/default-close-deadline-ms))
+               (let [ctx (srooms/hydrate-room! row options)]
+                 (when (spindel/complete? ctx)
+                   (throw (ex-info "Room hydration still holds a closed world" {:type ::not-prepared :room/id id})))
+                 (sdb/unarchive-room! id)
+                 (try
+                   (register-prepared-room! id options)
+                   (catch Throwable error
+                     (when archived-at (sdb/archive-room! id))
+                     (throw error)))))
+             {:ok? true})
+         {:ok? false :error (str "No room " slug)}))
+     (catch Throwable t {:ok? false :error (ex-message t)}))))
 
 (defn purge-room!
   "Remove the archived room `slug` for good: its registry entry, its grants and
@@ -512,11 +588,21 @@
       {:ok? false :error (str "Room " slug " is not archived: archive it first (room_delete)")}
       :else
       (try
-        ;; An archived room is closed; if something revived it, participant
-        ;; Runs and SCI work acknowledge cancellation before its stores go.
-        (when-let [live (rreg/lookup (rstore/slug->room-id slug))]
-          (d/close-room! live)
-          (rreg/unregister! (:id live)))
-        (let [{:keys [owned-systems-removed]} (srooms/delete-room! (:room/id row))]
-          {:ok? true :owned-systems-removed owned-systems-removed})
+        (let [id (rstore/slug->room-id slug)
+              live (rreg/lookup id)]
+          ;; If the archived row still has a live room, join it first.
+          (when live
+            (when-let [refused (discard-forks! live)]
+              (throw (ex-info (:error refused) refused)))
+            (when-let [stuck (d/close-room! live)]
+              (throw (ex-info (str "Room " slug " did not stop in time; retry") stuck))))
+          (locking prepared-registration-lock
+            (let [current (sdb/room-by-slug slug)]
+              (when-not (and (= (:room/id row) (:room/id current))
+                             (= (:room/archived-at row) (:room/archived-at current))
+                             (nil? (rreg/lookup id)))
+                (throw (ex-info "Room changed during purge; retry" {:slug slug})))
+              (srooms/release-archived-room! (:room/id current) live d/default-close-deadline-ms)
+              (let [{:keys [owned-systems-removed]} (srooms/delete-room! (:room/id current))]
+                {:ok? true :owned-systems-removed owned-systems-removed}))))
         (catch Throwable t {:ok? false :error (.getMessage t)})))))

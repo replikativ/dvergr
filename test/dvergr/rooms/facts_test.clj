@@ -12,12 +12,7 @@
             [dvergr.room.store.memory :as memory]
             [dvergr.rooms.facts :as facts]
             [dvergr.runtime.ctx :as rctx]
-            [org.replikativ.spindel.core :as sp]
-            [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.incremental.interval :as iv]
-            [org.replikativ.spindel.spin.cps :refer [spin]]
-            [org.replikativ.spindel.effects.track :refer [track]]
-            [org.replikativ.spindel.effects.await :refer [await]]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (defn- wait-until [pred ms]
   (let [deadline (+ (System/currentTimeMillis) ms)]
@@ -26,17 +21,14 @@
                    :else false))))
 
 (defmacro ^:private with-room [[sym id] & body]
-  `(let [~sym (d/make-room {:id ~id :store (memory/make)})]
+  `(let [~sym (d/make-room {:id ~id :ctx (rctx/world) :store (memory/make)})]
      (try
-       (binding [ec/*execution-context* (:ctx ~sym)]
-         (rreg/register! ~sym)
-         ~@body)
+       ~@body
        (finally
          (d/close-room! ~sym)))))
 
 (defn- version [room]
-  (binding [ec/*execution-context* (rctx/root-ctx (:ctx room))]
-    (:version @(facts/facts-signal room))))
+  (:version (spindel/value (facts/facts-signal room) 1000 nil)))
 
 (deftest every-durable-change-bumps-the-feed
   (with-room [room :facts-bump]
@@ -52,8 +44,8 @@
     (let [seen (atom [])
           count-runs #(count (run/runs %))
           v (facts/view room count-runs)]
-      (binding [ec/*execution-context* (rctx/root-ctx (:ctx room))]
-        (sp/spawn! (spin (swap! seen conj (await v)))))
+      ;; a frontend reads the view with a host observer
+      (spindel/observe! v (fn [x err?] (when-not err? (swap! seen conj x))))
       (is (wait-until #(= [0] @seen) 2000) (pr-str @seen))
       (run/finish! (:run/id (run/start! room :worker (random-uuid) nil)) :completed)
       (is (wait-until #(= 1 (last @seen)) 2000)

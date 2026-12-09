@@ -1,14 +1,15 @@
 (ns dvergr.sandbox.ns.dev
   "SCI injectors — the agent dev kit: clojure.repl, clojure.repl.deps (gated
-   add-libs via dvergr.sandbox.deps, inline-required), and hiccup HTML. Split out
+   add-libs via dvergr.sandbox.deps), and hiccup HTML. Split out
    of dvergr.sandbox (Phase 4 decomposition)."
-  (:require [dvergr.substrate.load :as load]
+  (:require [dvergr.runtime.host :as host]
             [dvergr.effects :as effects]
             [clojure.string :as str]
             [sci.core :as sci]
             [hiccup.compiler :as hc]
             [hiccup.util :as hu]
-            [hiccup2.core :as hiccup]))
+            [hiccup2.core :as hiccup]
+            [dvergr.sandbox.deps :as deps]))
 
 ;; ---------------------------------------------------------------------------
 ;; clojure.repl — discovery / introspection surface
@@ -325,10 +326,9 @@
    sandbox's boundary: resolving from Maven reaches the network and changes
    the host JVM's classpath."
   [sci-ctx & [effects]]
-  (load/require! 'dvergr.sandbox.deps)
-  (let [add-libs!     @(ns-resolve 'dvergr.sandbox.deps 'add-libs!)
-        sync-deps!    @(ns-resolve 'dvergr.sandbox.deps 'sync-deps!)
-        make-load-fn* @(ns-resolve 'dvergr.sandbox.deps 'make-load-fn)]
+  (let [add-libs!     deps/add-libs!
+        sync-deps!    deps/sync-deps!
+        make-load-fn* deps/make-load-fn]
     ;; Install :load-fn so SCI's `(require ...)` falls through to host
     ;; resolution + lazy namespace mirroring (gated by the denylist).
     ;; Without this, even after add-libs/sync-deps loads JARs onto the
@@ -337,14 +337,18 @@
     (sci/merge-opts sci-ctx {:load-fn (make-load-fn* sci-ctx)})
     (sci/add-namespace! sci-ctx 'clojure.repl.deps
                         {'add-libs  (fn [libs]
+                                      ;; Maven fetch + classpath change: host only (Q-6c-6)
+                                      (host/refuse-in-body! "clojure.repl.deps/add-libs" {})
                                       (effects/perform! effects {:effect :deps/add
                                                                  :resource {:libs (mapv str (keys libs))}}
                                                         #(add-libs! sci-ctx libs)))
                          'sync-deps (fn
-                                      ([] (effects/perform! effects {:effect :deps/add
+                                      ([] (host/refuse-in-body! "clojure.repl.deps/sync-deps" {})
+                                          (effects/perform! effects {:effect :deps/add
                                                                      :resource {:libs ["deps.edn"]}}
                                                             #(sync-deps! sci-ctx)))
-                                      ([_kvs] (effects/perform! effects {:effect :deps/add
+                                      ([_kvs] (host/refuse-in-body! "clojure.repl.deps/sync-deps" {})
+                                              (effects/perform! effects {:effect :deps/add
                                                                          :resource {:libs ["deps.edn"]}}
                                                                 #(sync-deps! sci-ctx))))})))
 

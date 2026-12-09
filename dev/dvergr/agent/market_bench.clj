@@ -20,8 +20,8 @@
               :max-model-steps 2}}))
 
 (defn evaluate
-  "Return an ordinary lazy evaluation Spin. Bind the caller's Spindel context
-   when running it. No execution or provider spending occurs at construction."
+  "Return the evaluation task (`dvergr.agent.evaluation/evaluate`), made in
+   the caller's world (`spindel/current-world`)."
   [room provider model]
   (evaluation/evaluate room (candidate provider model) :analyst
                        (evidence/definition) (evidence/evaluator)))

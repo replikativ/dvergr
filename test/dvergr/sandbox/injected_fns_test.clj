@@ -3,6 +3,7 @@
    sandbox: room fork/merge/discard/participants, git/log, codec entity
    decoding, env/keys, skills authoring/promotion/find, scheduler/create."
   (:require [clojure.java.io :as jio]
+            [dvergr.runtime.ctx :as runtime]
             [clojure.java.shell :as shell]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
@@ -15,11 +16,7 @@
             [dvergr.sandbox.ns.kb :as kb-ns]
             [dvergr.sandbox.workspace :as workspace]
             [muschel.fs.geschichte :as gfs]
-            [org.replikativ.spindel.effects.await :refer [await]]
-            [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.engine.impl.simple :as simple]
-            [org.replikativ.spindel.spin.combinators :as comb]
-            [org.replikativ.spindel.spin.cps :refer [spin]]
+            [org.replikativ.spindel.core :as spindel]
             [sci.core :as sci]))
 
 (defn- temp-dir [prefix]
@@ -36,7 +33,7 @@
 ;; ---------------------------------------------------------------------------
 
 (deftest room-fork-defaults-to-isolated-and-ops-take-refs
-  (let [parent (d/make-room {:id :sci-injected-fork-parent
+  (let [parent (d/make-room {:ctx (runtime/world) :id :sci-injected-fork-parent
                              :store (memory/make)})
         ops    (kb-ns/room-ops-map (:ctx parent) nil
                                    (select-keys parent [:id :incarnation]))
@@ -45,40 +42,37 @@
     (try
       (testing "fork! with no opts is ISOLATED: its own ctx, writes stay in it"
         (let [view (fork! parent)
-              fork (binding [ec/*execution-context* (:ctx parent)] (rreg/lookup (:id view)))]
+              fork (spindel/with-world (:ctx parent) (rreg/lookup (:id view)))]
           (swap! forks conj fork)
           (is (= {:id (:id fork) :fork? true} (select-keys view [:id :fork?]))
               "a fork comes back as data")
           (is (some? fork))
           (is (not (identical? (:ctx fork) (:ctx parent))))
-          (binding [ec/*execution-context* (:ctx fork)]
-            (ec/swap-state! [::probe] (constantly :fork-only)))
-          (is (= :fork-only (binding [ec/*execution-context* (:ctx fork)]
-                              (ec/get-state [::probe]))))
-          (is (nil? (binding [ec/*execution-context* (:ctx parent)]
-                      (ec/get-state [::probe])))
+          (spindel/assoc-in-world! (:ctx fork) [::probe] :fork-only)
+          (is (= :fork-only (spindel/get-in-world (:ctx fork) [::probe])))
+          (is (nil? (spindel/get-in-world (:ctx parent) [::probe]))
               "a write in the fork's state is invisible in the parent")
           (testing "participants and discard! accept a slug"
             (is (vector? (('participants ops) (:slug fork))))
             (is (= (:id fork) (:id (('discard! ops) (:slug fork)))))
             (is (:error (('discard! ops) view)) "a settled fork is gone: not found")
             (is (:error (('merge! ops) (:slug parent) view)) "a discarded fork does not merge")
-            (is (nil? (binding [ec/*execution-context* (:ctx parent)]
+            (is (nil? (spindel/with-world (:ctx parent)
                         (rreg/lookup (:id fork))))
                 "discarded fork left the registry"))))
       (testing "explicit opts still win"
-        (let [shared (binding [ec/*execution-context* (:ctx parent)]
+        (let [shared (spindel/with-world (:ctx parent)
                        (rreg/lookup (:id (fork! parent {:isolation :none}))))]
           (swap! forks conj shared)
           (is (identical? (:ctx shared) (:ctx parent)))))
       (testing "merge! accepts refs"
-        (let [fork (binding [ec/*execution-context* (:ctx parent)]
+        (let [fork (spindel/with-world (:ctx parent)
                      (rreg/lookup (:id (fork! parent))))]
           (swap! forks conj fork)
           (is (= (:id parent)
                  (:id (('merge! ops) (:slug parent) (:slug fork))))
               "merge! returns the parent")
-          (is (nil? (binding [ec/*execution-context* (:ctx parent)]
+          (is (nil? (spindel/with-world (:ctx parent)
                       (rreg/lookup (:id fork))))
               "merged fork left the registry")))
       (testing "unknown refs are reported, not NPEs"
@@ -92,7 +86,7 @@
 (deftest room-teardown-ops-are-refused-on-the-drain
   ;; a continuation after an await runs on the engine's drain, which the
   ;; teardown they wait for needs
-  (let [parent (d/make-room {:id :sci-injected-drain-parent
+  (let [parent (d/make-room {:ctx (runtime/world) :id :sci-injected-drain-parent
                              :store (memory/make)})
         effects (atom [])
         ops    (kb-ns/room-ops-map (:ctx parent) nil
@@ -100,14 +94,17 @@
                                    {:effects (constantly {:handlers [(fn [e next]
                                                                        (swap! effects conj (:effect e))
                                                                        (next e))]})})
-        fork!  #(binding [ec/*execution-context* (:ctx parent)]
+        fork!  #(spindel/with-world (:ctx parent)
                   (let [view (('fork! ops) parent)]
                     [view (rreg/lookup (:id view))]))
-        registered? #(some? (binding [ec/*execution-context* (:ctx parent)] (rreg/lookup (:id %))))
+        registered? #(some? (spindel/with-world (:ctx parent) (rreg/lookup (:id %))))
         refusal #(try (%) nil (catch clojure.lang.ExceptionInfo e (ex-data e)))
-        in-spin (fn [f]
-                  (binding [ec/*execution-context* (:ctx parent)]
-                    @(future @(spin (await (comb/sleep 1)) (f)))))
+        in-task (fn [f]
+                  (let [ready (spindel/deferred (:ctx parent))
+                        task (spindel/with-world (:ctx parent)
+                               (spindel/task (spindel/await ready) (f)))]
+                    (spindel/deliver! ready true)
+                    (spindel/value task 5000 ::timeout)))
         [view fork] (fork!)
         settled (atom [fork])]
     (try
@@ -116,19 +113,20 @@
         (doseq [[op call] [['merge! #(('merge! ops) (:slug parent) (:id view))]
                            ['discard! #(('discard! ops) (:id view))]
                            ['delete! #(('delete! ops) (:id view))]]]
-          (is (= {:type ::kb-ns/settle-in-drain :op op} (in-spin #(refusal call))) (str op)))
+          (is (= {:type ::kb-ns/settle-in-drain :op op} (in-task #(refusal call))) (str op)))
         (is (= [] @effects) "refused before the effect boundary")
         (is (registered? view) "the fork is untouched")
         (is (nil? (d/settlement-claim fork)) "and unclaimed"))
       (testing "a bound-fn that captured the off-drain binding, run on the drain"
-        (let [call (binding [simple/*in-drain?* false]
+        (let [call (spindel/with-world nil
                      (bound-fn [] (refusal #(('discard! ops) (:id view)))))]
-          (is (= {:type ::kb-ns/settle-in-drain :op 'discard!} (in-spin call)))
+          (is (= {:type ::kb-ns/settle-in-drain :op 'discard!} (in-task call)))
           (is (registered? view))))
       (testing "a future a continuation starts is off the drain"
         (let [[view' fork'] (fork!)]
           (swap! settled conj fork')
-          (is (= (:id view') (:id (in-spin #(deref (future (('discard! ops) (:id view'))))))))
+          (let [result (in-task #(future (('discard! ops) (:id view'))))]
+            (is (= (:id view') (:id (deref result 5000 ::timeout)))))
           (is (not (registered? view')))))
       (is (= (:id parent) (:id (('merge! ops) (:slug parent) (:id view))))
           "outside the spin it merges")
@@ -215,7 +213,7 @@
 ;; ---------------------------------------------------------------------------
 
 (defn- skills-ctx []
-  (doto (sci/init {}) (agent-ns/add-skills-ns! nil)))
+  (doto (sci/init {}) (agent-ns/add-skills-ns! nil nil)))
 
 (deftest skills-author-find-and-promote-on-disk
   (let [dir (temp-dir "dvergr-skills")

@@ -2,15 +2,19 @@
   "Process-local, physically joined participant and HOST operation leases.
    These are runtime resources, never copied into a child Room's metadata."
   (:require [dvergr.room.registry :as registry]
-            [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.engine.impl.simple :as simple]))
+            [org.replikativ.spindel.core :as spindel]
+            [org.replikativ.spindel.yggdrasil :as ygg]))
 
 (def leases-key ::leases)
 (def ^:private max-room-preparations 64)
 
 (defn- admitted? [room]
-  (binding [ec/*execution-context* (:ctx room)]
-    (registry/admitted-incarnation? room)))
+  (and (registry/admitted-incarnation? room)
+       (not-any? (fn [ancestor]
+                   (when-let [fork (:fork-handle ancestor)]
+                     (let [{:keys [operation status]} (ygg/status fork)]
+                       (and (= :discard operation) (#{:settling :discarded :incomplete} status)))))
+                 (take-while some? (iterate #(some-> % :parent-id registry/lookup) room)))))
 
 (defn- prune! [room]
   (swap! (:meta room) update leases-key
@@ -49,13 +53,64 @@
                    (identical? thread (Thread/currentThread))
                    (identical? lease (get-in @(:meta room) [leases-key id]))
                    (= :pending @state)
-                   (binding [ec/*execution-context* (:ctx room)]
-                     (identical? room (registry/lookup (:id room))))
+                   (identical? room (registry/lookup (:id room)))
                    (admitted? room)
                    (nil? (:dvergr/fork-transfer-state @(:meta room))))
       (throw (ex-info "HOST operation is no longer current"
                       {:type ::stale-host-operation :room-id (:id room)})))
     (f)))
+
+(defn- call-with-host-operation! [room {:keys [exclusive-key] :as options} purpose f]
+  (when (spindel/in-run?)
+    (throw (ex-info "HOST operations require a worker thread"
+                    {:type ::blocking-host-operation :room-id (:id room)})))
+  (when-not (fn? f)
+    (throw (ex-info "HOST operation requires a function" {})))
+  (when-not (and (map? options) (every? #{:exclusive-key} (keys options))
+                 (or (not (contains? options :exclusive-key)) (some? exclusive-key)))
+    (throw (ex-info "Invalid HOST operation options" {:type ::invalid-options})))
+  (let [thread (Thread/currentThread)
+        active (atom true)
+        completion (promise)
+        lease (cond-> {:id (random-uuid) :kind :host-operation :room room :thread thread
+                       :state (atom :pending)
+                       :cancel! #(locking active (when @active (.interrupt thread)))
+                       :finished? #(realized? completion)
+                       :join! (fn [timeout-ms]
+                                (when-not (true? (deref completion timeout-ms nil))
+                                  (throw (ex-info "HOST operation has not physically exited"
+                                                  {:type ::unconfirmed-drain}))))}
+                (= :fork-construction purpose) (assoc :fork-construction? true)
+                (= :settlement-record purpose) (assoc :settlement-record (second exclusive-key))
+                (contains? options :exclusive-key) (assoc :exclusive-key exclusive-key))]
+    (locking (:meta room)
+      (prune! room)
+      (when-not (and (identical? room (registry/lookup (:id room)))
+                     ;; The constructor checks ancestor discard as soon as
+                     ;; its lease is visible, with its own structured refusal.
+                     (if (= :fork-construction purpose)
+                       (registry/admitted-incarnation? room)
+                       (admitted? room))
+                     (nil? (:dvergr/fork-transfer-state @(:meta room))))
+        (throw (ex-info "HOST operation admission is closed"
+                        {:type ::admission-closed :room-id (:id room)})))
+      (when (or (>= (count (get @(:meta room) leases-key)) max-room-preparations)
+                (and (contains? options :exclusive-key)
+                     (some #(= exclusive-key (:exclusive-key %))
+                           (vals (get @(:meta room) leases-key)))))
+        (throw (ex-info "HOST operation capacity exhausted"
+                        {:type ::capacity-exhausted :room-id (:id room)})))
+      (swap! (:meta room) assoc-in [leases-key (:id lease)] lease))
+    (try
+      (f lease)
+      (finally
+        (locking active (reset! active false))
+        (try
+          (locking (:meta room)
+            (when (identical? lease (get-in @(:meta room) [leases-key (:id lease)]))
+              (swap! (:meta room) update leases-key dissoc (:id lease))))
+         ;; No Room/native access follows this final acknowledgement.
+          (finally (deliver completion true)))))))
 
 (defn with-host-operation!
   "Own synchronous HOST resource access before dispatch, through physical exit.
@@ -69,52 +124,21 @@
    Optional :exclusive-key refuses another retained native owner of that key;
    it supplies neither permission nor a reentrant bypass."
   ([room f] (with-host-operation! room {} f))
-  ([room {:keys [exclusive-key] :as options} f]
-   (when (simple/on-drain-thread?)
-     (throw (ex-info "HOST operations require a worker thread"
-                     {:type ::blocking-host-operation :room-id (:id room)})))
-   (when-not (fn? f)
-     (throw (ex-info "HOST operation requires a function" {})))
-   (when-not (and (map? options) (every? #{:exclusive-key} (keys options))
-                  (or (not (contains? options :exclusive-key)) (some? exclusive-key)))
-     (throw (ex-info "Invalid HOST operation options" {:type ::invalid-options})))
-   (let [thread (Thread/currentThread)
-         active (atom true)
-         completion (promise)
-         lease (cond-> {:id (random-uuid) :kind :host-operation :room room :thread thread
-                        :state (atom :pending)
-                        :cancel! #(locking active (when @active (.interrupt thread)))
-                        :finished? #(realized? completion)
-                        :join! (fn [timeout-ms]
-                                 (when-not (true? (deref completion timeout-ms nil))
-                                   (throw (ex-info "HOST operation has not physically exited"
-                                                   {:type ::unconfirmed-drain}))))}
-                 (contains? options :exclusive-key) (assoc :exclusive-key exclusive-key))]
-     (locking (:meta room)
-       (prune! room)
-       (when-not (and (binding [ec/*execution-context* (:ctx room)]
-                        (identical? room (registry/lookup (:id room))))
-                      (admitted? room)
-                      (nil? (:dvergr/fork-transfer-state @(:meta room))))
-         (throw (ex-info "HOST operation admission is closed"
-                         {:type ::admission-closed :room-id (:id room)})))
-       (when (or (>= (count (get @(:meta room) leases-key)) max-room-preparations)
-                 (and (contains? options :exclusive-key)
-                      (some #(= exclusive-key (:exclusive-key %))
-                            (vals (get @(:meta room) leases-key)))))
-         (throw (ex-info "HOST operation capacity exhausted"
-                         {:type ::capacity-exhausted :room-id (:id room)})))
-       (swap! (:meta room) assoc-in [leases-key (:id lease)] lease))
-     (try
-       (f lease)
-       (finally
-         (locking active (reset! active false))
-         (try
-           (locking (:meta room)
-             (when (identical? lease (get-in @(:meta room) [leases-key (:id lease)]))
-               (swap! (:meta room) update leases-key dissoc (:id lease))))
-          ;; No Room/native access follows this final acknowledgement.
-           (finally (deliver completion true))))))))
+  ([room options f] (call-with-host-operation! room options nil f)))
+
+(defn with-fork-construction!
+  "Own construction of an isolated child. Concurrent constructors read the
+   parent and allocate in separate children. Its world must remain alive
+   through any unpublished child's rollback."
+  [room f]
+  (call-with-host-operation! room {} :fork-construction f))
+
+(defn ^:no-doc with-settlement-record!
+  "Keep the Run record Room alive while settling another world. Reads and
+   writes of the record store can overlap a sibling's fork snapshot."
+  [room fork-incarnation f]
+  (call-with-host-operation! room {:exclusive-key [::settlement-record fork-incarnation]}
+                             :settlement-record f))
 
 (defn admit!
   "Retain a lease BEFORE dispatch. `cancel!` must not block; `join!` must join
@@ -133,6 +157,13 @@
                      (live-participant? lease))
         (throw (ex-info "Participant preparation admission is closed"
                         {:type ::admission-closed :room-id (:id room)})))
+      ;; Rejoining under the same agent id still selects its cached context.
+      ;; Keep its failed retirement visible to requests until close recovers it.
+      (when-let [error (some (fn [held]
+                               (when (= (:agent-id held) (:id participant))
+                                 (when-let [cleanup-error (:cleanup-error held)] (cleanup-error))))
+                             (vals leases))]
+        (throw error))
       (when (or (>= (count leases) max-room-preparations)
                 (some #(and (identical? (:active participant)
                                         (:active (:participant %)))
@@ -176,7 +207,7 @@
 
 (defn- drain! [room leases]
   (assert-not-self-drain! room leases)
-  (when (and (simple/on-drain-thread?) (seq leases))
+  (when (and (spindel/in-run?) (seq leases))
     (throw (ex-info "Cannot join participant preparation on the engine"
                     {:type ::blocking-drain :room-id (:id room)})))
   (let [deadline (+ (System/nanoTime) 5000000000)
@@ -206,6 +237,35 @@
           (when (seq remaining) (recur remaining))))))
   nil)
 
+(defn open-leases
+  "The leases of `room` that have not physically exited (a snapshot)."
+  [room]
+  (locking (:meta room)
+    (prune! room)
+    (vec (vals (get @(:meta room) leases-key)))))
+
+(defn cancel-room!
+  "Fence and request cancellation of every lease of `room`, without waiting
+   (a HOST operation's thread is interrupted). Room close joins them with
+   `join-room!` against its one deadline."
+  [room]
+  (doseq [lease (open-leases room)]
+    (try (cancel! lease) (catch Throwable _ nil)))
+  nil)
+
+(defn join-room!
+  "Wait until every lease of `room` physically exited or `timeout-ms` passed.
+   Returns the leases still open (empty when all exited)."
+  [room timeout-ms]
+  (let [deadline (+ (System/nanoTime) (* 1000000 (long timeout-ms)))]
+    (doseq [lease (open-leases room)]
+      (try ((:join! lease) (max 0 (quot (- deadline (System/nanoTime)) 1000000)))
+           (catch Throwable _ nil)))
+    (open-leases room)))
+
+(defn drain-fork-constructions! [room]
+  (drain! room (filterv :fork-construction? (open-leases room))))
+
 (defn drain-room! [room]
   (drain! room (locking (:meta room)
                  (vec (vals (get @(:meta room) leases-key))))))
@@ -225,13 +285,17 @@
 
 (defn assert-quiescent!
   "Refuse a snapshot while a worker can still modify this execution world."
-  [room]
-  (locking (:meta room)
-    (prune! room)
-    (when (seq (get @(:meta room) leases-key))
-      (throw (ex-info "Room has live participant preparation"
-                      {:type ::not-quiescent :room-id (:id room)}))))
-  nil)
+  ([room] (assert-quiescent! room false))
+  ([room for-ctx-fork?]
+   (locking (:meta room)
+     (prune! room)
+     (when (some #(not (and for-ctx-fork?
+                            (= :host-operation (:kind %))
+                            (or (:fork-construction? %) (:settlement-record %))))
+                 (vals (get @(:meta room) leases-key)))
+       (throw (ex-info "Room has live participant preparation"
+                       {:type ::not-quiescent :room-id (:id room)}))))
+   nil))
 
 (defn assert-agent-quiescent! [room agent-id]
   (locking (:meta room)
@@ -247,7 +311,7 @@
    Distinct from participant admission: leaving must never interrupt cleanup.
    Caller holds the Room monitor across retention and cache detachment."
   [room agent-id resource]
-  (when (simple/on-drain-thread?)
+  (when (spindel/in-run?)
     (throw (ex-info "Context retirement requires a host worker"
                     {:type ::blocking-cleanup :room-id (:id room)})))
   (locking (:meta room)
@@ -318,6 +382,7 @@
                             (throw (ex-info "Room context cleanup is incomplete"
                                             {:type ::cleanup-unconfirmed :room-id (:id room)
                                              :remaining (count @remaining)} error))))))}
+      (:fork-construction? previous) (assoc :fork-construction? true)
       previous (assoc :thread (:thread previous) :origin-finished? origin-finished?)
       (contains? previous :exclusive-key) (assoc :exclusive-key (:exclusive-key previous)))))
 
@@ -329,13 +394,12 @@
   ([room entries release!]
    (retain-room-cleanup! room entries release! nil))
   ([room entries release! agent-id]
-   (when (simple/on-drain-thread?)
+   (when (spindel/in-run?)
      (throw (ex-info "Room cleanup requires a host thread"
                      {:type ::blocking-cleanup :room-id (:id room)})))
    (locking (:meta room)
      (prune! room)
-     (when-not (binding [ec/*execution-context* (:ctx room)]
-                 (identical? room (registry/lookup (:id room))))
+     (when-not (identical? room (registry/lookup (:id room)))
        (throw (ex-info "Room cleanup no longer owns the registered incarnation"
                        {:type ::admission-closed :room-id (:id room)})))
      (when (and (seq entries)
@@ -374,7 +438,7 @@
    access to transferred entries. Release waits for its physical exit before
    invoking cleanup, and failed entries retain ownership until a later drain."
   [{:keys [room id thread] :as previous} entries release!]
-  (when (simple/on-drain-thread?)
+  (when (spindel/in-run?)
     (throw (ex-info "HOST cleanup requires a worker thread"
                     {:type ::blocking-cleanup :room-id (:id room)})))
   (when-not (and (map? entries) (seq entries) (fn? release!))
@@ -383,8 +447,7 @@
     (when-not (and (= :host-operation (:kind previous))
                    (identical? thread (Thread/currentThread))
                    (identical? previous (get-in @(:meta room) [leases-key id]))
-                   (binding [ec/*execution-context* (:ctx room)]
-                     (identical? room (registry/lookup (:id room)))))
+                   (identical? room (registry/lookup (:id room))))
       (throw (ex-info "HOST cleanup no longer owns its exact operation"
                       {:type ::stale-host-operation :room-id (:id room)})))
     (let [lease (room-cleanup-lease room entries release! previous)]

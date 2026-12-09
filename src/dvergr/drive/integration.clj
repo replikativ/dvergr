@@ -8,7 +8,6 @@
             [dvergr.drive.blobs :as blobs]
             [dvergr.intake.bash :as bash]
             [dvergr.system.db :as sdb]
-            [org.replikativ.spindel.engine.core :as ec]
             [taoensso.telemere :as tel]))
 
 (defn store-upload!
@@ -16,32 +15,33 @@
    {:note \"/drive/<subdir>/<name>\" :attachment {:node-id … :blob-id … :mime …}} (the shape
    channel handlers expect), or nil. Channel-agnostic — Telegram, the web upload
    route, mail, etc. all call this; only resolving the target Room is
-   channel-specific. `room` is a discourse Room. Binds the room's ctx."
+   channel-specific. `room` is a discourse Room; the drive is resolved in its
+   world."
   [room subdir {:keys [bytes file-name mime photo? source]}]
   (when (and room (seq bytes))
     (when-let [rid (some-> (sdb/room-by-slug (or (some-> room :meta deref :origin-slug) (:slug room))) :room/id)]
-      (binding [ec/*execution-context* (:ctx room)]
-        (let [name (or file-name
-                       (str (if photo? "photo-" "file-") (subs (blobs/sha256-hex bytes) 0 8)))
-              node (drive/store-in-room! rid [subdir] name bytes
-                                         :mime mime
-                                         :source (or source (if photo? :photo :upload)))]
-          {:note (str "/drive/" subdir "/" (:fs.node/name node))
-           :attachment {:node-id (str (:fs.node/id node))
-                        ;; CAS id — hosts serve playback/download by blob hash
-                        :blob-id (:fs.node/blob node)
-                        :mime mime}})))))
+      (let [name (or file-name
+                     (str (if photo? "photo-" "file-") (subs (blobs/sha256-hex bytes) 0 8)))
+            node (drive/store-in-room! (:ctx room) rid [subdir] name bytes
+                                       :mime mime
+                                       :source (or source (if photo? :photo :upload)))]
+        {:note (str "/drive/" subdir "/" (:fs.node/name node))
+         :attachment {:node-id (str (:fs.node/id node))
+                      ;; CAS id — hosts serve playback/download by blob hash
+                      :blob-id (:fs.node/blob node)
+                      :mime mime}}))))
 
 (defn install-mounts!
   "Install the bash mounts-fn so every room's shell sees its drive at /drive
    (plain ls/cat/grep + the media fns). The drive is provisioned lazily on the
-   room's first shell use (idempotent). Errors degrade to no mount, never break
-   the shell."
+   room's first shell use (idempotent), in the chat's owning world. Errors
+   degrade to no mount, never break the shell."
   []
   (bash/set-mounts-fn!
    (fn [chat-ctx]
      (when-let [rid (:room-id chat-ctx)]
-       (try {"/drive" (dfs/make (drive/ensure-room-drive! rid))}
+       ;; step 6 decides the shell session's world; the chat's owner for now
+       (try {"/drive" (dfs/make (drive/ensure-room-drive! (:spindel-ctx chat-ctx) rid))}
             (catch Throwable t
               (tel/log! {:level :warn :id ::drive-mount-failed
                          :data {:room-id rid :error (.getMessage t)}})

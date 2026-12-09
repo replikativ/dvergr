@@ -81,7 +81,7 @@ failure). The reasons an `:agent-turn` Run ends with (`dvergr.discourse.llm`,
 | `:completed` | `:silent` | The reply opted for silence (`[SKIP]`, `[NO_REPLY]`, blank; `dvergr.discourse.enrichment/with-silence`). |
 | `:completed` | `:withheld` | A wrapper dropped the reply without giving a reason. |
 | `:completed` | another keyword | A wrapper dropped the reply and named its own reason (`withhold-reply!`). |
-| `:waiting` | `:budget-exhausted`, `:attention-suspended` | The turn stopped at a resumable boundary. |
+| `:waiting` | `:budget-exhausted`, `:attention-suspended` | The turn stopped at a resumable boundary, also when it posted a reply. |
 | `:failed` | `:error` | The turn or its handler threw. |
 | `:failed` | `:repeated-tool-call` | The turn repeated identical tool calls and results without progress. No placeholder is posted as an answer. |
 | `:failed` | `:reply-emission-failed` | Posting the reply failed. |
@@ -107,9 +107,10 @@ the actor's reusable ChatContext, so a later Run by the same actor can proceed.
 
 `:waiting` currently means this execution stopped at a resumable product
 boundary; it is no longer live and therefore does not appear in `active-runs`.
-A later message starts a new Run. A stopped Run with a savepoint can be resumed
-on request (`program/resume!`, the `run_resume` op): the resume is a new Run
-whose cause is the old one ([Resuming a Run](#resuming-a-run)).
+A later message starts a new Run. A `:waiting` Run holds no checkpoint; a
+`:failed` or `:cancelled` LLM Run that holds one can be resumed on request
+(`program/resume!`, the `run_resume` op): the resume is a new Run whose cause
+is the old one ([Resuming a Run](#resuming-a-run)).
 
 ## How a turn ends
 
@@ -132,56 +133,130 @@ Run status each becomes.
 
 ## Resuming a Run
 
-A Run that was running when its process stopped is failed on the next start
-(`run/reconcile-orphaned-runs!`, reason `:orphaned`). Its conversation is persisted (the
-Run's chat in the control room store, `program/run-chat-id`), its world is a fork of the
-room and its effects are receipted. `program/resume!` (and the `run_resume` op) continues
-it, or any other stopped Run with a savepoint, as a new Run. It builds on spindel
-savepoints (`effects.savepoint`, `savepoint.portable`; deps.edn has the spindel version
-dvergr pins) and on the effect logs with idempotency classes ([effects.md](effects.md)).
-The proposal and the decisions it was built from are in
-[design/run-resume.md](design/run-resume.md).
+An LLM Run checkpoints itself between model steps; a stopped Run that holds a checkpoint can
+be continued as a new Run, its successor (`program/resume!`, the `run_resume` op). The
+checkpoint is dvergr's own record (`dvergr.agent.checkpoint`).
 
-- **Savepoints.** After every completed model step the LLM loop publishes
-  `(savepoint :conversation/turn {:run :step :task :agent :control-room} {:resume
-  `continue-llm-run :args [run-id step]})` in the Run's work world (`turn-savepoint!`). The
-  work world has a savepoint session (`install-turn-savepoints!`; a nested Run's world
-  inherits its parent's and only installs the handler), closed with the Run. The handler
-  persists the portable form (`savepoint.portable/persist`) onto the Run
-  (`run/record-savepoint!`, `:run/savepoint` as EDN) and continues at once; a savepoint that
-  cannot be persisted costs resumability, never progress. Only LLM Runs whose control room
-  has a store get the handler.
-- **Resume.** `program/resume!` (MCP `run_resume {room run}`, admin toolset) takes a stopped
-  Run (terminal) with a savepoint and hires a new Run: its world forked at the savepoint's
-  snapshot ids (`world/open!` `:snapshots`), its chat seeded with the old Run's persisted
-  messages, its step count on from the savepoint, the old Run as its cause (`:run/caused-by`,
-  recorded with its admission). The resume is atomic for the caller: `run/reserve-resume!`
-  excludes a concurrent resume in the process without writing anything; the new Run's grant
-  comes straight from the old Run's wallet; and only then, before it executes, the new Run
-  claims the old one once (`run/claim-resume!`, `:run/resumed-by`). A resume that fails
-  leaves the old Run with its wallet, resumable again; a successor that failed before it
-  executed (admission, allocation or spawn) does not count as a resume. `run_detail` shows
-  `resumable-from-step` and `resumed-by`.
-- **Inputs.** The resumed Run continues the stopped Run's conversation, system prompt
-  included, and records that prompt, the one it is sent, in its inputs id
-  (`program/run-inputs`: prompt id, offered tools, resolved model), not the prompt a fresh
-  Run would assemble now. An experiment resume compares this id with the one its candidate
-  would get now (doc/benchmarks.md, "Resume and inputs ids").
-- **Through spindel.** The world is a Run world of the room forked at the recorded
-  snapshots (so registry, settlement and review are as for any Run), and
-  `savepoint.portable/hydrate-into!` makes it the savepoint's continuation before the first
-  step: `continue-llm-run` runs there and resolves with the resumed Run's result
-  ([worlds-and-forks.md](worlds-and-forks.md)). The budget moves with dvergr's resource
-  wallets (the old Run's remainder granted from its wallet to the new Run's, which returns
-  what it leaves to the parent); spindel's escrow is for a planned handoff, and turn
-  savepoints do not escrow.
-- **Open.** Receipts of a running Run are not yet durable per step, so the step a Run stopped
-  in is redone without checking its `:once` effects; `run_resume`'s doc says so. Automatic
-  resume on start comes after on-request resume has been exercised. Protocol Runs (tau2) are
-  not resumable yet.
-- **Not proposed.** Replaying the effect log to reconstruct a live Run: a replay of external
-  effects is not the same world. Replay stays what it is for: reproducing an Attempt and
-  freezing a benchmark.
+- **The record.** After each model step that continues, the Run's task writes, as host work,
+  one EDN record onto its own row (`:run/checkpoint`): the step, the AgentDef the loop runs,
+  the task, the limits its hire set (`:checkpoint/limits`), the captured conversation (a
+  GC-tracked artifact, `:run/conversation-ref`) and one base per store. Its id is the content
+  hash of the record. `:checkpoint/run` names the Run that produced it and never changes.
+  Only LLM Runs whose control store is Datahike write one. A gap is skipped while the Run's
+  family holds a child admission, when a store has no exact base, when the conversation is
+  over the capture's bounds (`:too-large`) or when the host byte pool has no room for it
+  (`:memory-budget`); the row then keeps its previous record. A failed write is logged and
+  costs resumability, never progress.
+- **The captured conversation.** An EDN envelope (`dvergr.agent.conversation-capture`,
+  version 2) with the messages, the definitions of the tools they call, and `:texts`. A
+  `:message/content` or `:message/reasoning` string may be replaced by a typed reference
+  `{:text/ref id :text/bytes n}` to its own blob, the string's exact UTF-8 bytes; `:texts`
+  lists exactly the references used, once each, sorted. Every such string of at least
+  4096 UTF-8 bytes is externalized; if what stays inline is still over the envelope's
+  budget (6 bytes per character, 2 MiB), the remaining ones of at least 256 bytes follow,
+  largest first, ties in message order. The choice depends only on the conversation, so an
+  unchanged text keeps its id; a per-Run identity cache (holding only the last gap's texts)
+  saves hashing it again. Tool inputs stay inline, and a conversation over the inline
+  budget is skipped. Bounds, checked before anything is encoded: 64 MiB of unique text
+  bytes and per text, 8192 references, 128 MiB of text once every reference is
+  substituted. A gap reserves its bytes from the host pool (`dvergr.runtime.byte-pool`,
+  256 MiB) first.
+- **Text roots.** The row roots the texts its envelope references under
+  `:run/conversation-text-refs`, beside `:run/conversation-ref`. The checkpoint transaction
+  makes that set exactly the new envelope's texts (adding the new, retracting the gone)
+  under the same compare-and-set on the current record, so a text a later gap pruned is
+  collectable. A text the row already roots is not written again: the transaction refuses
+  unless it is still rooted then, and the write is published again in full. The claim moves
+  the whole set to the successor, a release and the `:completed`/`:waiting` write retract
+  it, and a plain Run write cannot name it. The writes are published under one GC guard
+  that lasts until the transaction commits.
+- **Restoring it.** The loader reads the envelope with its bound, checks the text list
+  against the bounds and the row's roots, reserves 3 bytes per text byte from the host pool
+  (waiting at most 30 s), reads each text at its declared length (verifying its hash,
+  exact length and UTF-8), substitutes them, and checks the messages' shape, fields and
+  tool boundaries. Records written before version 2 (every string inline) are read as they
+  were; every new gap writes version 2.
+- **Bases.** A store the Run world branched: a Datahike store's physical commit, a
+  Geschichte workspace's checkpoint origin (worktree and index included, uncommitted files
+  too), a Git worktree's head only when clean (porcelain with `--ignore-submodules=none`, no
+  assume-unchanged or skip-worktree entry, no submodule off its gitlink, uninitialized or in
+  conflict). A store it did not branch keeps the base the fork recorded. A Datahike store
+  without its commit graph has no exact base. The bases of one record are each exact; they
+  are not a consistent cut across stores.
+- **Pins.** Before the record is written, each base the control Room may write is pinned on
+  the durable Room's store: a branch `dvergr-checkpoint.<room>.<producer>.<id>` (Datahike at
+  the commit, Geschichte at the origin) or a ref `refs/dvergr-checkpoint/…` (Git). Pinning is
+  idempotent by comparing heads. A committed write deletes the superseded record's pins.
+  Boot's orphan-branch cleanup keeps pins.
+- **Who holds it.** One row holds a record. `:completed` and `:waiting` Runs release theirs
+  at that write; `:failed` and `:cancelled` Runs keep it. The loader accepts a record held by
+  its producer or by a `:run/resumes` descendant whose links the predecessors confirm.
+- **Resume.** `resume!` follows `:run/resumed-by` to the chain's last Run and checks, writing
+  nothing: not live (`::run-live`), `:failed` or `:cancelled` (`::run-not-stopped`, also for
+  completed and waiting Runs), holds a record (`::no-checkpoint`, also legacy rows), an LLM
+  agent-task Run that is not single-use (`::resume-denied`). Then it loads and validates the
+  record, works out the funding, and preflights every base read-only on the durable store
+  (`::checkpoint-systems-changed` when the world parent no longer holds a system,
+  `::checkpoint-unavailable` when a base no longer loads). The hire path then admits the
+  successor by the claim: one transaction admits it (`:run/resumes`, caused by the
+  predecessor) and moves the record onto it, setting the predecessor's `:run/resumed-by`
+  once. A concurrent second claim is refused (`::already-resumed`). The successor keeps the
+  predecessor's parent, settlement policy, role and hire limits (the step bound counts the
+  chain's steps); its world forks the world parent at the record's bases; its conversation is
+  the captured one, system prompt included (its inputs id names that prompt); its steps
+  count on from the record's. A child Run resumes only while its parent admits children.
+- **After the claim.** A successor that fails (trigger post, allocation, spawn, a base lost
+  after the preflight, a crash) holds the record and is resumed in turn. A lost claim
+  acknowledgement leaves a `:running` successor that the Room's next opening fails
+  (`:orphaned`).
+- **Funding.** The predecessor's wallet sealed at its end (or at the ledger's recovery) and
+  returned its remainder to its grant source. The successor is an ordinary allocation from
+  that source (the parent Run's wallet or the Room root), by default asking for what the
+  seal of the nearest allocated Run of the chain returned: `::wallet-not-sealed` while that
+  close is pending, `::nothing-left` for a seal without a return. `:resources` replace the
+  default. The request is not a reservation; a refused allocation fails the successor, which
+  then holds the record. The chat budget is `min(configured, wallet)` as for any Run.
+- **Merge-back.** A resumed `:automatic` world merges like any Run world. Every `:ctx` merge,
+  forced ones too, first checks that each Datahike store the fork branched still has a merge
+  base with the parent (`discourse/merge-room`'s layer precheck); otherwise it is refused
+  (`:dvergr.substrate.systems/merge-base-lost`, nothing written) and an automatic settlement
+  keeps the world for review with that reason.
+- **Sweep and expiry.** `checkpoint/sweep-pins!` deletes pins no record names: at boot after
+  the fork-row cleanup and at the start of each storage-GC sweep (not on a dry run). It
+  releases first, when given a cutoff, the records of `:failed`/`:cancelled` Runs that ended
+  before it (boot and GC pass the `:gc :retention-days` cutoff, also with storage collection
+  off), lists the pins of the durable Rooms' writable stores, snapshots the live Runs, reads
+  each control Room's inventory from one database value (held id, holder, status, ended-at),
+  and deletes a pin only when its Room has an inventory without its id and its producer is
+  not live. A Room whose inventory cannot be read keeps its pins.
+- **Host only.** Resume and the checkpoint operations (`write!`, `pin!`, `unpin!`,
+  `preflight!`, `sweep-pins!`, `room-inventory`, `exact-bases`) refuse inside a body.
+- **Not restored.** The engine continuation (the step a Run stopped in is redone; its
+  `:once` effects are the caller's to reconcile, `run_resume`'s doc says so), the SCI heap,
+  systems registered after the checkpoint (they start at the parent's state), protocol Runs
+  (not resumable).
+- **Open.** A storage collection that cuts room history (D15) would remove merge bases;
+  clamping such a cut to the oldest base a held record or an open fork needs comes with
+  that change. Room stores are collected at epoch today, so the check never fires. Until
+  then the room's history also keeps a superseded or released record's conversation and
+  texts reachable: the roots decide what the current rows hold, and the bytes become
+  collectable once history is cut.
+
+### Test conversation capture across a restart
+
+Run the capture probe from the repository root. Use a fresh file store and the same
+config and Run UUID for both commands. Let the write JVM exit before running the read
+command, which verifies the restored messages and checkpoint after garbage collection.
+
+```sh
+probe_dir=$(mktemp -d)
+store_id=$(uuidgen)
+run_id=$(uuidgen)
+config="{:store {:backend :file :path \"$probe_dir/db\" :id #uuid \"$store_id\"} :schema-flexibility :write :keep-history? false}"
+probe_alias='{:aliases {:capture-probe {:main-opts ["-m" "dvergr.agent.conversation-capture-restart-probe"]}}}'
+clojure -Sdeps "$probe_alias" -M:test:capture-probe write "$config" "$run_id"
+clojure -Sdeps "$probe_alias" -M:test:capture-probe read "$config" "$run_id"
+```
 
 ## Processes: checkpoints and directives
 
@@ -343,7 +418,7 @@ from timestamps or assume the final reply is the completion record.
 
 Some neighbouring pieces exist beside the Run row rather than in it: each Run
 has its own conserved wallet (`dvergr.resource/run-wallet-id`), a stopped Run can
-be resumed from its savepoint ([Resuming a Run](#resuming-a-run)), and the sandbox
+be resumed from its checkpoint ([Resuming a Run](#resuming-a-run)), and the sandbox
 effect boundary keeps receipts and can answer effects from a recording
 ([effects.md](effects.md)). An ordinary Run's receipts are held in memory; an
 evaluated Attempt stores its world's receipts as an effect-log artifact linked
@@ -393,10 +468,14 @@ physical entry, candidate execution checks again after allocation, and model/too
 cancellation predicates include expiry. Cleanup workers are exempt: their work
 must still finish, with the existing cancellation grace period. Verification and
 certification follow quiescence and are outside the execution timeout.
-If a timeout races with a completed Run, observation timing alone cannot tell
-late execution from a late observer. Certification fails as a host fault and
-discards the uncertified world, even with `:on-timeout :verdict`; it never
-rewrites the durable Run or manufactures a quality verdict from that race.
+The deadline's boundary is the candidate's return: the Run records when its task
+had the candidate program's value or failure, on the monotonic clock, against
+the deadline (`program/execution`, `:overdue-ms`). A Run that completed with an
+overdue return (its timer was processed late) fails certification as a host
+fault and discards the uncertified world, even with `:on-limit :verdict`; so
+does a Run stopped at its deadline after its candidate had returned in time
+(its own output was late). Neither rewrites the durable Run or manufactures a
+quality verdict ([evaluation-model.md](evaluation-model.md#what-is-certified)).
 
 For diagnostics, enable debug events `:dvergr.agent.program/worker-stage` and
 `:claude-code/lifecycle`. Worker events distinguish entry, publication,

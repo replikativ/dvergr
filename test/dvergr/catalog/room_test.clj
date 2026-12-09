@@ -10,9 +10,9 @@
             [dvergr.agent.evaluation :as evaluation]
             [dvergr.catalog.room :as room-wf]
             [dvergr.catalog.workspace :as ws]
-            [dvergr.discourse :as d]
+            [dvergr.test-support :as test-support]
             [dvergr.effects :as effects]
-            [dvergr.room.store.memory :as memory]
+            [org.replikativ.spindel.yggdrasil :as ygg]
             [dvergr.chat.agent :as chat-agent]
             [dvergr.model.chat :as model-chat]
             [dvergr.model.providers :as providers]
@@ -154,9 +154,13 @@
             (is (false? (:promoted? (room-wf/promote! (room-wf/bundle "competitors" files) "marketing")))))
           (finally (paths/set-home! prev)))))))
 
-(deftest a-bundle-travels-as-files-and-a-manifest
-  (let [room (d/make-room {:id :room-workflow-export :store (memory/make)})
-        other (d/make-room {:id :room-workflow-import :store (memory/make)})
+(defmacro ^:private deftest-with-workspaces [test-name [parent] & body]
+  `(deftest ~test-name
+     (test-support/with-room-world [~parent] ~@body)))
+
+(deftest-with-workspaces a-bundle-travels-as-files-and-a-manifest [parent]
+  (let [room {:id :room-workflow-export :ctx (:world (ygg/fork! parent {}))}
+        other {:id :room-workflow-import :ctx (:world (ygg/fork! parent {}))}
         fs (assoc files "calibration.edn" (pr-str calibration))]
     (ws/ensure-workspace! room)
     (ws/seed! room (into {} (map (fn [[p t]] [(str "/workflows/competitors/" p) t])) fs))
@@ -181,7 +185,7 @@
           (is (= (:bundle manifest) (str (:id (room-wf/read-dir dir)))))
           (doseq [f (reverse (file-seq (.getParentFile dir)))] (.delete f)))))))
 
-(deftest a-checker-can-be-given-the-pages-the-attempt-fetched
+(deftest-with-workspaces a-checker-can-be-given-the-pages-the-attempt-fetched [parent]
   (let [fs {"workflow.edn" (pr-str {:title "Quotes" :task "Quote a page." :capture ["/out"] :fetched true})
             "checker.clj" "(ns q (:require [clojure.string :as str]))
                            (defn check [{:keys [files fetched]}]
@@ -190,7 +194,7 @@
                                {:checks {:quote-fetched? ok} :reward (if ok 1.0 0.0)}))"
             "fixtures/README.md" "Quote a page."}
         b (room-wf/bundle "quotes" fs)
-        room (d/make-room {:id :room-workflow-fetched :store (memory/make)})]
+        room {:id :room-workflow-fetched :ctx (:world (ygg/fork! parent {}))}]
     (testing "the environment records the attempt's effects"
       (let [plan (room-wf/experiment-plan b {:models ["claude-haiku-4-5"]})]
         (is (= {:record true} (get-in plan [:environments 0 :environment/world :effects])))))
@@ -317,7 +321,10 @@
                        ((:observe ev) {:default {} :result {:run/status :completed}
                                        :execution/evidence {:files {}}}))]
         (is (= {"a" "Yes."} (:judgements evidence)))
-        (is (= [{:model "claude-haiku-4-5" :usage {:input-tokens 30 :output-tokens 2}}] @(:calls spending)))))))
+        (let [calls @(:calls spending)]
+          (is (= [{:model "claude-haiku-4-5" :usage {:input-tokens 30 :output-tokens 2}}]
+                 (mapv #(select-keys % [:model :usage]) calls)))
+          (is (true? (get-in calls [0 :priced :priced?]))))))))
 
 (deftest a-task-s-answer-sources-stay-out-of-reach
   (let [b (room-wf/bundle "blocked" (assoc files "workflow.edn"
@@ -333,10 +340,10 @@
                     (get "web.edn") clojure.edn/read-string)]
         (is (= ["https://dust.tt/"] (keys web)))))))
 
-(deftest an-attempt-that-reached-for-the-answer-is-marked
+(deftest-with-workspaces an-attempt-that-reached-for-the-answer-is-marked [parent]
   (let [b (room-wf/bundle "blocked2" (assoc files "workflow.edn"
                                             (pr-str {:title "C" :task "t" :capture ["/out"] :blocked-sources ["simm.is"]})))
-        room (d/make-room {:id :room-workflow-denials :store (memory/make)})
+        room {:id :room-workflow-denials :ctx (:world (ygg/fork! parent {}))}
         sink (effects/make-sink)]
     (ws/ensure-workspace! room)
     (ws/seed! room {"/out/competitors.md" "Wato"})
@@ -345,14 +352,17 @@
                                                        :world-sink #(effects/world-sink (:ctx room))})]
       (try (effects/perform! boundary {:effect :http/request :resource {:method :get :url "https://simm.is/blog"}}
                              (constantly nil))
-           (catch Exception _)))
+           (catch Exception _))
+      (dotimes [_ 2000]
+        (effects/perform! boundary {:effect :fs/stat} (constantly nil))))
+    (is (empty? (effects/denials @sink)) "the denied request fell out of the window")
     (let [ev (room-wf/evaluator b {})
           captured ((:capture ev) {:world/room room})
           evidence ((:observe ev) {:default {} :result {:run/status :completed} :execution/evidence captured})]
       (is (= {:blocked 1} (:denials captured)))
       (is (false? (get-in ((:verify ev) nil evidence) [:checks :no-blocked-fetch?]))))))
 
-(deftest a-bundle-with-cases-is-a-dataset
+(deftest-with-workspaces a-bundle-with-cases-is-a-dataset [parent]
   (let [fs {"workflow.edn" (pr-str {:title "Cases" :task "Answer /docs/q.txt in /out/a.txt." :capture ["/out"]})
             "checker.clj" "(ns c) (defn check [{:keys [files gold]}]
                              (let [ok (= (:answer gold) (get files \"/out/a.txt\"))]
@@ -369,7 +379,7 @@
       (is (= ["one" "two"] (mapv #(get-in % [:environment/metadata :case]) envs)))
       (is (= 2 (count (distinct (map :environment/content-id envs))))))
     (testing "each world starts with its case's fixtures"
-      (let [room (d/make-room {:id :room-workflow-cases :store (memory/make)})
+      (let [room {:id :room-workflow-cases :ctx (:world (ygg/fork! parent {}))}
             setup (get-in plan [:capabilities :world-setup])]
         ((:prepare setup) {:room room :environment (second envs)})
         (is (= "2+2" (get (ws/read-tree room "/docs") "/docs/q.txt")))))
@@ -377,24 +387,31 @@
       (is (= 1.0 (:reward ((:verify ev) (second envs) {:run-status :completed :files {"/out/a.txt" "4"}}))))
       (is (= 0.0 (:reward ((:verify ev) (first envs) {:run-status :completed :files {"/out/a.txt" "4"}})))))))
 
-(deftest a-timed-out-attempt-is-scored-only-when-the-workflow-says-so
+(deftest an-attempt-stopped-by-a-limit-is-scored-only-when-the-workflow-says-so
   (let [answer {:execution/evidence {:files {"/out/competitors.md" "Wato\nPromptQL\nDust\nBuzz"}}}
         verdict (fn [fs observed]
                   (let [ev (room-wf/evaluator (room-wf/bundle "competitors" fs) {})]
                     ((:verify ev) nil ((:observe ev) (merge {:default {}} answer observed)))))
-        timed-out {:result {:run/status :cancelled} :timed-out? true}
         scoring (assoc files "workflow.edn"
-                       (pr-str (assoc (read-string (get files "workflow.edn")) :score-on-timeout true)))]
-    (testing "by default a timed-out attempt scores 0, whatever it wrote"
-      (is (= 0.0 (:reward (verdict files timed-out))))
-      (is (true? (get-in (verdict files timed-out) [:checks :found-all?]))))
-    (testing ":score-on-timeout scores the files it left, and it did not complete"
-      (is (= 1.0 (:reward (verdict scoring timed-out))))
-      (is (false? (get-in (verdict scoring timed-out) [:checks :completed?]))))
-    (testing "only a timeout: a Run cancelled for another reason still scores 0"
-      (is (= 0.0 (:reward (verdict scoring {:result {:run/status :cancelled}})))))
+                       (pr-str (assoc (read-string (get files "workflow.edn")) :score-on-limit true)))]
+    (doseq [[limit status] [[:timeout :cancelled] [:program-timeout :cancelled] [:model-steps :failed] [:budget :failed]]
+            :let [stopped {:result {:run/status status} :stopped-by limit}]]
+      (testing (str "stopped by " limit ": by default it scores 0, whatever it wrote")
+        (is (= 0.0 (:reward (verdict files stopped))))
+        (is (true? (get-in (verdict files stopped) [:checks :found-all?]))))
+      (testing (str "stopped by " limit ": :score-on-limit scores the files it left, and it did not complete")
+        (is (= 1.0 (:reward (verdict scoring stopped))))
+        (is (false? (get-in (verdict scoring stopped) [:checks :completed?])))))
+    (testing "only a limit: a Run cancelled or failed for another reason still scores 0"
+      (is (= 0.0 (:reward (verdict scoring {:result {:run/status :cancelled}}))))
+      (is (= 0.0 (:reward (verdict scoring {:result {:run/status :failed}})))))
     (testing "a completed attempt scores as before"
-      (is (= 1.0 (:reward (verdict scoring {:result {:run/status :completed}})))))))
+      (is (= 1.0 (:reward (verdict scoring {:result {:run/status :completed}})))))
+    (testing "the old key is refused, not ignored"
+      (is (some #(str/includes? % ":score-on-timeout")
+                (room-wf/check-files (assoc files "workflow.edn"
+                                            (pr-str (assoc (read-string (get files "workflow.edn"))
+                                                           :score-on-timeout true)))))))))
 
 (deftest ordinary-program-validation-keeps-benchmark-validation-strict
   (let [program {"workflow.edn" "{:title \"Task\" :task \"Write /out/result.md\" :capture [\"/out\"]}"}
@@ -420,3 +437,86 @@
                     (assoc program "fixture-pack.edn" pack "fixtures/docs/a.md" "inline")]]
       (is (seq (room-wf/check-files source :program)))
       (is (thrown? clojure.lang.ExceptionInfo (room-wf/bundle "task" source :program))))))
+
+(defn- with-definition [fs f & args]
+  (assoc fs "workflow.edn" (pr-str (apply f (read-string (get fs "workflow.edn")) args))))
+
+(defn- candidate-programs [plan]
+  (mapv :agent/program (vals (:roster/agents (:team plan)))))
+
+(deftest a-bundle-sets-its-candidates-step-limit
+  (let [stepped (room-wf/bundle "competitors" (with-definition files assoc :max-model-steps 200))
+        plain (room-wf/bundle "competitors" files)
+        opts {:models ["claude-haiku-4-5"]}]
+    (testing "workflow.edn's :max-model-steps is the candidate program's"
+      (is (= [200] (map :max-model-steps (candidate-programs (room-wf/experiment-plan stepped opts)))))
+      (is (= 200 (:max-model-steps (room-wf/plan stepped opts))) "and catalog_start's"))
+    (testing "a caller's :max-model-steps overrides it, as :timeout-ms does"
+      (is (= [64] (map :max-model-steps
+                       (candidate-programs (room-wf/experiment-plan stepped (assoc opts :max-model-steps 64))))))
+      (is (= 64 (:max-model-steps (room-wf/plan stepped (assoc opts :max-model-steps 64))))))
+    (testing "without one the program default applies: the candidate is the AgentDef it was"
+      (is (= [{:kind :llm :budget-dollars 0.5}] (candidate-programs (room-wf/experiment-plan plain opts)))))
+    (testing "the AgentDef's own bounds: 1 to 256"
+      (doseq [bad [0 257 2.5 "200"]]
+        (is (some #(str/includes? % ":max-model-steps")
+                  (room-wf/check-files (with-definition files assoc :max-model-steps bad)))
+            (pr-str bad)))
+      (is (empty? (room-wf/check-files (with-definition files assoc :max-model-steps 256))))
+      (is (empty? (room-wf/check-files (with-definition files assoc :max-model-steps 1)))))))
+
+(deftest a-step-limit-is-part-of-the-experiment-s-identity
+  (let [b (room-wf/bundle "competitors" files)
+        experiment (fn [steps]
+                     (dvergr.agent.experiment.runner/experiment-def
+                      (assoc (room-wf/experiment-plan b (cond-> {:models ["claude-haiku-4-5"]}
+                                                          steps (assoc :max-model-steps steps)))
+                             :id :competitors)))
+        [default e32 e200] (map experiment [nil 32 200])
+        agent-ids #(mapv :candidate/agent-content-id (:experiment/candidates %))]
+    (testing "results at 32 and at 200 steps are never one experiment"
+      (is (not= (agent-ids e32) (agent-ids e200)))
+      (is (not= (:experiment/content-id e32) (:experiment/content-id e200))))
+    (testing "the same limit is the same experiment"
+      (is (= (:experiment/content-id e200) (:experiment/content-id (experiment 200)))))
+    (testing "an explicit limit is not the default one: the AgentDef says which it ran with"
+      (is (not= (:experiment/content-id default) (:experiment/content-id e32))))))
+
+(deftest a-bundle-sets-its-candidates-budget
+  (let [funded (room-wf/bundle "competitors" (with-definition files assoc :budget-dollars 2.0))
+        plain (room-wf/bundle "competitors" files)
+        opts {:models ["claude-haiku-4-5"]}]
+    (testing "workflow.edn's :budget-dollars is the candidate program's"
+      (is (= [2.0] (map :budget-dollars (candidate-programs (room-wf/experiment-plan funded opts)))))
+      (is (= 2.0 (:budget-dollars (room-wf/plan funded opts))) "and catalog_start's"))
+    (testing "a caller's :budget-dollars overrides it, as :max-model-steps does"
+      (is (= [0.25] (map :budget-dollars
+                         (candidate-programs (room-wf/experiment-plan funded (assoc opts :budget-dollars 0.25))))))
+      (is (= 0.25 (:budget-dollars (room-wf/plan funded (assoc opts :budget-dollars 0.25))))))
+    (testing "without one the default applies: $0.50"
+      (is (= [{:kind :llm :budget-dollars 0.5}] (candidate-programs (room-wf/experiment-plan plain opts)))))
+    (testing "a positive, finite number"
+      (doseq [bad [0 -1 0.0 "2" ##Inf ##NaN]]
+        (is (some #(str/includes? % ":budget-dollars")
+                  (room-wf/check-files (with-definition files assoc :budget-dollars bad)))
+            (pr-str bad)))
+      (doseq [ok [1 0.01 2.5]]
+        (is (empty? (room-wf/check-files (with-definition files assoc :budget-dollars ok))) (pr-str ok))))))
+
+(deftest a-budget-is-part-of-the-experiment-s-identity
+  (let [experiment (fn [fs opts]
+                     (dvergr.agent.experiment.runner/experiment-def
+                      (assoc (room-wf/experiment-plan (room-wf/bundle "competitors" fs)
+                                                      (merge {:models ["claude-haiku-4-5"]} opts))
+                             :id :competitors)))
+        agent-ids #(mapv :candidate/agent-content-id (:experiment/candidates %))
+        cheap (experiment files {:budget-dollars 0.5})
+        rich (experiment files {:budget-dollars 2.0})]
+    (testing "results at $0.50 and at $2 are never one experiment"
+      (is (not= (agent-ids cheap) (agent-ids rich)))
+      (is (not= (:experiment/content-id cheap) (:experiment/content-id rich))))
+    (testing "the same budget is the same experiment"
+      (is (= (:experiment/content-id rich) (:experiment/content-id (experiment files {:budget-dollars 2.0})))))
+    (testing "a bundle's budget makes the candidate the one a caller's does"
+      (is (= (agent-ids rich)
+             (agent-ids (experiment (with-definition files assoc :budget-dollars 2.0) {})))))))

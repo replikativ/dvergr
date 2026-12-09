@@ -10,8 +10,9 @@
    Algebra (combinators returning Spins):
      ask, fan-out, race, quorum, pipeline
 
-   Fork (canonical Spindel authority, optionally partitioned into a tree):
-     fork-room, merge-room, discard, transfer-fork!, partition-transferred-fork!
+   Fork (`:none` probes in the parent's world; `:ctx` forks settled through
+   Spindel's yggdrasil layer's record):
+     fork-room, merge-room, discard (transfer/partition: port step 5c-3)
 
    Patterns (decomposing to the algebra):
      iterative-refinement, debate, moderate, align-on
@@ -30,29 +31,29 @@
    inference primitive is needed."
   (:require [clojure.set :as set]
             [clojure.string :as str]
-            [org.replikativ.spindel.core :as sp]
-            [org.replikativ.spindel.blocking :as blocking]
-            [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.engine.context :as ctx]
-            [org.replikativ.spindel.engine.impl.delayed :as delayed]
-            [org.replikativ.spindel.spin.core :as spin-core]
-            [org.replikativ.spindel.spin.sync :as sync]
-            [org.replikativ.spindel.spin.combinators :as comb]
+            [org.replikativ.spindel.core :as spindel]
             [org.replikativ.spindel.yggdrasil :as ygg]
-            [org.replikativ.spindel.yggdrasil.construction :as construction]
-            [is.simm.partial-cps.sequence :refer [anext]]
             [dvergr.runtime.bus :as bus]
+            [dvergr.runtime.ctx :as rctx]
+            [dvergr.sandbox.interpreters :as interpreters]
+            [dvergr.runtime.host :as host]
+            [dvergr.runtime.host-scope :as host-scope]
             [dvergr.substrate.geschichte :as geschichte]
             [dvergr.runtime.peer-bus :as peer-bus]
-            [dvergr.runtime.ctx :as runtime-ctx]
             [dvergr.runtime.preparation :as preparation]
+            [dvergr.runtime.room-scope :as room-scope]
             [dvergr.agent.run :as agent-run]
             [dvergr.sandbox.work :as sandbox-work]
             [dvergr.room.store :as rstore]
             [dvergr.room.store.datahike :as store-dh]
             [dvergr.room.registry :as rreg]
+            [dvergr.substrate.systems :as systems]
+            [dvergr.system.db :as sdb]
+            [dvergr.system.forks :as forks]
             [dvergr.system.rooms :as srooms]
-            [taoensso.telemere :as tel]))
+            [taoensso.telemere :as tel]
+            [dvergr.resource.recovery :as recovery]
+            [dvergr.substrate.load :as load]))
 
 ;; ============================================================================
 ;; Records
@@ -66,27 +67,33 @@
            [id from to content ts in-reply-to thread-root-id metadata])
 
 (defrecord Participant
-  ;; on-message :: (fn [participant envelope] -> Spin[ReplySpec | nil])
-  ;;   envelope is a Message (from the :to inbox subscription). Periodic /
-  ;;   scheduled work is delivered the same way — as a Message posted by
-  ;;   `dvergr.scheduler` (the engine has no special wake/driver concept).
-  ;; inbox-sub  :: dvergr.runtime.bus.Subscription on [:to id] (the default channel)
-  ;; inbox-mbx  :: the merge mailbox the participant-spin awaits (all subs
-  ;;               pump into it)
-  ;; deferred-inbox :: atom of PersistentQueue — messages consumed by an active
-  ;;                   handler but deferred to later executions. It has priority
-  ;;                   over inbox-mbx so hand-back cannot reorder older work
-  ;;                   behind a concurrently arriving message.
-  ;; subs       :: atom of {topic → Subscription} for dynamic extra channels
-  ;; pumps      :: atom of {lifecycle-key → Spin}; live subscription drains
-  ;;               owned by this participant and cancelled with its process
-  ;; active     :: atom of nil | Spin | ::participant-closed; the handler Spin
-  ;;               currently awaited by the participant process
+  ;; on-message :: (fn [participant envelope] -> handle of ReplySpec | nil)
+  ;;   a computation (`spindel/spin`) or task (`spindel/task`), awaited by the
+  ;;   participant's task. envelope is a Message from the participant's inbox.
+  ;;   Periodic / scheduled work is delivered the same way — as a Message
+  ;;   posted by `dvergr.scheduler` (the engine has no special wake/driver
+  ;;   concept).
+  ;; inbox      :: the head position of the participant's inbox: one view of the
+  ;;               room log filtered by the union of `topics`, so a message that
+  ;;               matches several topics is in it once (set at join)
+  ;; topics     :: atom of #{topic}: [:to id], [:to nil] and the topics added
+  ;;               with `subscribe!` ([:type tag] ...)
+  ;; cursor     :: atom of the inbox position after the message the running
+  ;;               handler was started for: where an active handler reads ahead
+  ;;               from (`inbox-cursor`)
+  ;; arbitration :: atom of {message-id → ::consumed | {k v}}: what an active
+  ;;               handler decided about messages it read ahead of the
+  ;;               participant (`consume!`, `defer!`). An unconsumed message
+  ;;               stays at its position; the participant applies the mark
+  ;;               when it reaches the message.
+  ;; active     :: atom of nil | handle | ::participant-closed; the handler
+  ;;               currently awaited by the participant task
   ;; obligations :: atom of {:pending {token → callbacks} :closed? bool}; reply
   ;;               obligations of the running handler, settled exactly once
   ;;               (see `reply-obligation!`); closed while the participant has
   ;;               left
-           [id inbox-sub inbox-mbx deferred-inbox subs pumps active obligations on-message
+  ;; process    :: the participant's task in the room's world
+           [id inbox topics cursor arbitration active obligations on-message
             factory process])
 
 (defrecord Room
@@ -97,7 +104,7 @@
   ;; parent-id     : keyword/nil — parent Room's :id (nesting + forks).
   ;; participants  : atom of {id → Participant}
   ;; bus           : dvergr.runtime.bus.Bus — the routing substrate
-  ;; ctx           : spindel ExecutionContext (== bus's ctx)
+  ;; ctx           : the room's world (dvergr.runtime.ctx/world)
   ;; forked-at-len : index into bus's log at fork time (nil/0 for root rooms)
   ;; store         : nil or PRoomStore for durability. When non-nil, the
   ;;                 bus persists every message-shaped event inside
@@ -105,12 +112,21 @@
   ;;                 :durable-append! hook, wired in make-room).
   ;; meta          : atom of arbitrary metadata (:telegram-chat-id,
   ;;                 :type :internal | :telegram-mirror, etc.)
-  ;; fork-handle   : nil or atom containing the process-local canonical
-  ;;                 spindel.yggdrasil/ForkHandle for an isolated fork. Durable
-  ;;                 identity is exposed through fork-descriptor; the live
-  ;;                 settlement capability is deliberately never persisted.
+  ;; fork-handle   : nil, or the `:ctx` fork's settlement record: the layer's
+  ;;                 `Fork` (`org.replikativ.spindel.yggdrasil`), whose
+  ;;                 world is `ctx`. Durable identity is exposed through
+  ;;                 `fork-descriptor`; the live settlement capability is
+  ;;                 deliberately never persisted.
+  ;; scope         : who closes the room (`dvergr.runtime.room-scope`): nil —
+  ;;                 the room owns its world (a top-level room, a `:ctx` fork
+  ;;                 room) and its close releases it; an Owner — a `:none`
+  ;;                 fork's owner in its parent's world
+  ;; runtime       : atom of the room's runtime owner (F9): the fork-local
+  ;;                 owner task every task of the room runs under (the
+  ;;                 `scope` Owner of a `:none` fork). A `:ctx` fork whose
+  ;;                 merge was refused gets a new one (F5 restart).
            [id slug title parent-id participants bus ctx forked-at-len store meta fork-handle
-            incarnation])
+            incarnation scope runtime run-traces])
 
 ;; A Room's bus + participants reference back to the Room, so the default record
 ;; printer recurses forever and StackOverflows at the REPL (e.g. when `(d/room …)`
@@ -123,13 +139,11 @@
                  (when (:store r) ", :store true")
                  "}")))
 
-;; Spin implements IDeref, so the default record printer would dereference the
-;; participant process and pumps outside their execution context. Besides being
-;; noisy, that makes merely inspecting `(join room agent)` fail at the REPL.
+;; A handle implements IDeref, so the default record printer would wait on
+;; the participant process. Print a compact summary instead.
 (defmethod print-method Participant [^Participant p ^java.io.Writer w]
   (.write w (str "#Participant{:id " (pr-str (:id p))
-                 ", :subscriptions " (+ (if (:inbox-sub p) 1 0)
-                                        (count (some-> p :subs deref)))
+                 ", :subscriptions " (count (some-> p :topics deref))
                  (when (:process p) ", :process true")
                  "}")))
 
@@ -189,8 +203,8 @@
 (declare conversation-id)
 
 (defn- route-and-log!
-  "Post msg to the room's bus. The bus's mult fans the message out to
-   every matching :to / :type subscription; its log captures history.
+  "Admit msg to the room's bus (group commit). Once committed it is on the
+   room's log, where every matching :to / :type view reads it.
 
    `Message` records carry no :type — they default to :user/message so
    capability subscriptions on `[:type :user/message]` route them. Plain
@@ -224,7 +238,7 @@
     ;; `bus/await-post!` outside the Room's lock (group commit)
     [msg' (bus/enqueue! (:bus room) msg')]))
 
-(declare ensure-room-work-admitted!)
+(declare ensure-room-work-admitted! ensure-reply-admitted!)
 
 (defmacro with-room-lock
   "Hold `room`'s lock with no post in flight: the posts admitted before are
@@ -249,11 +263,22 @@
    the Room's lock first waits for the admitted posts (`with-room-lock`), so
    it still sees no post in flight."
   [room msg]
+  (when (spindel/in-run?)
+    (throw (ex-info "post! blocks: inside a body use dvergr.discourse/post"
+                    {:type ::post-in-body :room (:id room)})))
   (let [[msg' done] (locking (:meta room)
                       (ensure-room-work-admitted! room :post msg)
                       (route-and-log! room msg))]
     (bus/await-post! (:bus room) done)
     msg'))
+
+(defmacro post
+  "`post!` from a body (a task or computation): the post blocks (the Room's
+   lock, the store write, group commit), so it runs off the world through
+   `spindel/blocking`. Must be lexical inside the body. Returns the posted
+   message."
+  [room msg]
+  `(host/blocking (post! ~room ~msg)))
 
 (defn room-target
   "The canonical addressing target for user input into `room`, derived from
@@ -273,19 +298,29 @@
     (when (= 1 (count agents)) (first agents))))
 
 (defn post-batch!
-  "Route msgs into the room in order."
+  "Route msgs into the room in order, through the room's admission as
+   `post!` (M10): the fence, the thread root, the `:type` stamp, durability
+   and the append. Admitted together under the Room's lock, so they share a
+   group commit. Returns the posted messages."
   [room msgs]
-  (let [dones (locking (:meta room)
-                (ensure-room-work-admitted! room :post-batch)
-                (bus/enqueue-all! (:bus room) msgs))
+  (when (spindel/in-run?)
+    (throw (ex-info "post-batch! blocks: inside a body use dvergr.discourse/post"
+                    {:type ::post-in-body :room (:id room)})))
+  (let [routed (locking (:meta room)
+                 (ensure-room-work-admitted! room :post-batch)
+                 ;; one by one: a message replying to an earlier one of the
+                 ;; batch finds it admitted and takes its thread root
+                 (mapv #(route-and-log! room %) msgs))
         ;; every message is seen through before the first error is thrown,
         ;; so none is left admitted with no one to commit it
-        errors (vec (keep #(try (bus/await-post! (:bus room) %) nil (catch Throwable t t)) dones))]
+        errors (vec (keep (fn [[_ done]] (try (bus/await-post! (:bus room) done) nil (catch Throwable t t)))
+                          routed))]
     (when-let [e (first errors)] (throw e))
-    msgs))
+    (mapv first routed)))
 
 (defn log
-  "Return the room's full message log (vector). Mirrors `bus/log`."
+  "Return the room's full message log (vector). Mirrors `bus/log`. Host
+   only."
   [room]
   (bus/log (:bus room)))
 
@@ -293,42 +328,61 @@
 ;; Construction
 ;; ============================================================================
 
+(defn runtime-owner
+  "The room's runtime owner (`dvergr.runtime.room-scope`, F9): the
+   fork-local task every task the room runs is a child of."
+  [room]
+  (some-> (:runtime room) deref))
+
+(defn spawn-in!
+  "Run `f` — a function that creates a task (`spindel/task`) and returns its
+   handle — in `room`'s runtime (`dvergr.runtime.room-scope`): everything a
+   room runs is started through here, a fork-local child of the room's
+   runtime owner, so a fork of the room's world never runs it (F9) and
+   closing the room joins it. Host only."
+  [room f]
+  (room-scope/spawn! (:ctx room) (runtime-owner room) f))
+
+(defn owned-task
+  "Run `f` — a function that creates a task and returns its handle — as a
+   child of the caller's run inside a body, or in `room`'s runtime on the
+   host (`spawn-in!`). Work dvergr starts is never a root task of a room's
+   world: every fork of that world (a Run world, a `:ctx` fork) would
+   inherit it and run it again (F9)."
+  [room f]
+  (if (spindel/in-run?) (f) (spawn-in! room f)))
+
 (defn- bus-with-peer-relay
   "Build a bus that mirrors every message to the daemon-wide peer-bus
-   (when one is registered in the current ctx). Falls back to a plain
-   bus if not — keeps tests / library use happy without daemon
-   bootstrap."
-  [ctx room-id scope & [{:keys [durable-append! durable-append-batch!]}]]
-  (let [peer (binding [ec/*execution-context* ctx] (peer-bus/current))]
+   (when one is registered). Falls back to a plain bus if not — keeps
+   tests / library use happy without daemon bootstrap. `:history` is the
+   log a `:none` fork starts with (its parent's, at the fork point).
+   `owner` is the room's scope (nil: the world's root scope)."
+  [ctx room-id scope owner & [{:keys [durable-append! durable-append-batch! history]}]]
+  (let [peer (peer-bus/current)]
     (bus/create-bus
-     (cond-> {:ctx ctx}
+     (cond-> {:ctx ctx :spawn #(room-scope/spawn! ctx owner %)}
        durable-append! (assoc :durable-append! durable-append!)
        durable-append-batch! (assoc :durable-append-batch! durable-append-batch!)
+       (seq history) (assoc :history history)
        peer (assoc :relay-to  peer
                    :relay-tag {:dvergr/origin room-id
                                :dvergr/scope  scope})))))
 
-(defn make-room
-  "Create a Room from an opts map. The unified Room constructor.
+;; The registry of rooms is keyed by id. World ownership must also cover
+;; construction, before a room is published, and outlive raw unregistration.
+;; World arrays compare by identity; the ids held here never retain a world.
+(defonce ^:private ^java.util.WeakHashMap world-owners (java.util.WeakHashMap.))
 
-   Opts:
-     :id        — keyword identity (required)
-     :slug      — string slug (default: (name id))
-     :title     — display title (default: slug)
-     :parent-id — parent room id keyword (default: nil)
-     :ctx       — spindel ExecutionContext (default: create fresh)
-     :store     — optional PRoomStore for durability. When provided,
-                  every Message posted on the room's bus is appended
-                  to the store inside `post!`; consumers reading via
-                  `room/messages` get the persisted log instead of
-                  the in-memory bus log.
-     :meta      — arbitrary metadata map (telegram-chat-id, room
-                  type, etc.). Stored on the Room and persisted to
-                  the store on creation."
-  [{:keys [id slug title parent-id ctx store meta]}]
-  (assert id ":id is required")
-  (let [ctx   (or ctx (sp/create-execution-context))
-        slug  (or slug (name id))
+(defn- claim-room-world! [world room-id]
+  (locking world-owners
+    (when-let [owner (.get world-owners world)]
+      (throw (ex-info "A Room already owns this world"
+                      {:type ::world-already-owned :owner owner :room-id room-id})))
+    (.put world-owners world room-id)))
+
+(defn- build-room! [{:keys [id slug title parent-id ctx store meta]} owner]
+  (let [slug  (or slug (name id))
         title (or title slug)
         ;; Durability-first (durable-cursor bus): the bus persists each
         ;; message-shaped event into the store INSIDE post!, before the
@@ -357,12 +411,14 @@
                                                        [(conj out s) more]
                                                        [(conj out nil) ss]))
                                                    [[] statuses] msgs)))))
-        b     (bus-with-peer-relay ctx id :room
+        ;; the room's runtime (F9): fork-local, so a fork of this world never
+        ;; runs it; the bus's relay is its first task
+        b     (bus-with-peer-relay ctx id :room owner
                                    (when durable-append!
                                      {:durable-append! durable-append!
                                       :durable-append-batch! durable-append-batch!}))
         room  (->Room id slug title parent-id (atom {}) b ctx 0 store
-                      (atom (or meta {})) nil (random-uuid))]
+                      (atom (or meta {})) nil (random-uuid) nil (atom owner) (atom nil))]
     (agent-run/open-room-admission! id ctx)
     ;; Persist metadata on creation so the store has it for re-hydration.
     (when store
@@ -370,36 +426,72 @@
                                       parent-id (assoc :parent-id parent-id)
                                       (seq meta) (assoc :meta meta))))
     ;; Auto-register so every Room is discoverable via the registry.
-    (binding [ec/*execution-context* ctx]
-      (rreg/register! room))
+    (rreg/register! room)
     room))
+
+(defn make-room
+  "Create a Room from an opts map. The unified Room constructor.
+
+   Opts:
+     :id        — keyword identity (required)
+     :slug      — string slug (default: (name id))
+     :title     — display title (default: slug)
+     :parent-id — parent room id keyword (default: nil)
+     :ctx       — the room's world (required): a world from
+                  `dvergr.runtime.ctx/world`, or a fork of one. Exactly one
+                  Room owns it. Use a :none fork for a child sharing its world.
+     :store     — optional PRoomStore for durability. When provided,
+                  every Message posted on the room's bus is appended
+                  to the store inside `post!`; consumers reading via
+                  `room/messages` get the persisted log instead of
+                  the in-memory bus log.
+     :meta      — arbitrary metadata map (telegram-chat-id, room
+                  type, etc.). Stored on the Room and persisted to
+                  the store on creation."
+  [{:keys [id ctx store] :as opts}]
+  (assert id ":id is required")
+  (assert ctx ":ctx (the room's world) is required")
+  (let [owner (volatile! nil)]
+    (claim-room-world! ctx id)
+    (try
+      (when store
+        (recovery/ensure-ledger-recovered! {:id id :store store}))
+      (vreset! owner (room-scope/start! ctx))
+      (build-room! opts @owner)
+      (catch Throwable error
+        (try
+          (when-let [task (:task @owner)]
+            (spindel/cancel-task! task)
+            (spindel/await-joined task))
+          (locking world-owners (.remove world-owners ctx))
+          (catch Throwable cleanup-error (.addSuppressed error cleanup-error)))
+        (throw error)))))
 
 (defn room
   "Backwards-compatible Room constructor. Prefer `make-room` for new
-   callers.
-
-   With one arg, allocates a fresh ExecutionContext; with two, uses
-   the provided ctx (useful for nested rooms / forks). The room has
-   no store, no parent-id, and an empty meta — purely ephemeral."
-  ([id] (room id (sp/create-execution-context)))
-  ([id ctx] (make-room {:id id :ctx ctx})))
+   callers. `w` is the room's world. The room has no store, no parent-id,
+   and an empty meta — purely ephemeral."
+  [id w]
+  (make-room {:id id :ctx w}))
 
 (defn participant
   "Construct a Participant.
 
    :id          — keyword identifier (unique per room)
-   :on-message  — (fn [p envelope] -> Spin[ReplySpec | nil]) where envelope is
-                  a Message; ReplySpec is {:to id :content str} or nil for no
-                  reply. Scheduled work arrives as a Message too (posted by
-                  `dvergr.scheduler`) — there is no special driver envelope.
+   :on-message  — (fn [p envelope] -> handle of ReplySpec | nil): a
+                  `spindel/spin` or `spindel/task` whose value is the reply.
+                  envelope is a Message; ReplySpec is {:to id :content str} or
+                  nil for no reply. Scheduled work arrives as a Message too
+                  (posted by `dvergr.scheduler`) — there is no special driver
+                  envelope. The handler runs in the room's world, inside the
+                  participant's task; a blocking call in it goes through
+                  `spindel/blocking` (a post through `post`).
    :factory     — (fn [new-ctx] -> Participant); enables fork-room cloning
-   :ctx         — execution context (default: *execution-context*).
-                  The Participant's `:inbox-sub` is created at `join` time
-                  when the room's bus is in scope; until then it is nil."
-  [{:keys [id on-message factory ctx]}]
-  (let [_ctx (or ctx ec/*execution-context*)]
-    (->Participant id nil nil (atom clojure.lang.PersistentQueue/EMPTY)
-                   (atom {}) (atom {}) (atom nil) (atom {:pending {}}) on-message factory nil)))
+   :ctx         — ignored (the participant runs in the world of the room it
+                  joins). The inbox is created at `join`."
+  [{:keys [id on-message factory]}]
+  (->Participant id nil (atom #{}) (atom nil) (atom {}) (atom nil) (atom {:pending {}})
+                 on-message factory nil))
 
 ;; ============================================================================
 ;; Built-in participant helpers
@@ -409,13 +501,13 @@
   "Reply-to-sender scripted participant. `contents` is a vector of strings;
    each incoming message gets the next content as reply, addressed back to
    whoever sent it. When exhausted, emits nothing."
-  ([id contents] (scripted id contents ec/*execution-context*))
+  ([id contents] (scripted id contents nil))
   ([id contents ctx]
    (let [remaining (atom (vec contents))]
      (participant
       {:id id :ctx ctx
        :on-message (fn [_p msg]
-                     (sp/spin
+                     (spindel/task
                       (when-let [next-content (first @remaining)]
                         (swap! remaining subvec 1)
                         {:to (:from msg) :content next-content})))
@@ -423,12 +515,12 @@
 
 (defn echo
   "Participant that replies to sender with 'echo: <content>'."
-  ([id] (echo id ec/*execution-context*))
+  ([id] (echo id nil))
   ([id ctx]
    (participant
     {:id id :ctx ctx
      :on-message (fn [_p msg]
-                   (sp/spin
+                   (spindel/task
                     {:to (:from msg) :content (str "echo: " (:content msg))}))
      :factory (fn [new-ctx] (echo id new-ctx))})))
 
@@ -448,6 +540,22 @@
 (defn- drop-obligation! [p callbacks reason error]
   (when-let [on-dropped (:on-dropped callbacks)]
     (run-callback! p ::reply-dropped-callback-error on-dropped reason error)))
+
+(defn- register-obligation!
+  "Register obligation `token` with `callbacks` on `p`, in one swap:
+   `{:accepted? true :token t}` when it is pending now, `{:accepted? false
+   :token t}` when the participant has left (closed registration: the caller
+   settles it at once). A participant without obligations accepts nothing
+   and settles nothing: `{:accepted? true :token t}`."
+  [p token callbacks]
+  (if-let [obligations (:obligations p)]
+    (let [[before _] (swap-vals! obligations
+                                 (fn [state]
+                                   (if (:closed? state)
+                                     state
+                                     (assoc-in state [:pending token] callbacks))))]
+      {:accepted? (not (:closed? before)) :token token})
+    {:accepted? true :token token}))
 
 (defn reply-obligation!
   "Register a reply obligation for the handler `p` is running and return its
@@ -469,16 +577,10 @@
    reply passes through wrappers it does not know."
   [p callbacks]
   (let [token (Object.)]
-    (when-let [obligations (:obligations p)]
-      (let [[before _] (swap-vals! obligations
-                                   (fn [state]
-                                     (if (:closed? state)
-                                       state
-                                       (assoc-in state [:pending token] callbacks))))]
-        ;; Registered after the participant left: nothing will settle it
-        ;; later, so it is settled now.
-        (when (:closed? before)
-          (drop-obligation! p callbacks :abandoned nil))))
+    (when-not (:accepted? (register-obligation! p token callbacks))
+      ;; Registered after the participant left: nothing will settle it
+      ;; later, so it is settled now.
+      (drop-obligation! p callbacks :abandoned nil))
     token))
 
 (defn carry-obligation
@@ -488,32 +590,36 @@
   (assoc reply-spec obligation-key token))
 
 (defn- claim-obligation!
-  "Remove obligation `token` from `p` and return its callbacks, or nil when it
-   was settled before."
+  "Remove obligation `token` from `p`, in one swap: `{:accepted? true :token t
+   :callbacks cs}` when this call settles it, `{:accepted? false :token t}`
+   when it was settled before."
   [p token]
-  (when-let [obligations (when token (:obligations p))]
-    (let [[before _] (swap-vals! obligations update :pending dissoc token)]
-      (get-in before [:pending token]))))
+  (let [callbacks (when-let [obligations (when token (:obligations p))]
+                    (let [[before _] (swap-vals! obligations update :pending dissoc token)]
+                      (get-in before [:pending token])))]
+    (cond-> {:accepted? (some? callbacks) :token token}
+      callbacks (assoc :callbacks callbacks))))
 
 (defn release-obligation!
   "Take obligation `token` back from `p`: true when the caller now settles the
    lifecycle itself, false when the participant settled it already (it left)."
   [p token]
-  (boolean (claim-obligation! p token)))
+  (:accepted? (claim-obligation! p token)))
 
 (defn withhold-reply!
   "Settle the obligation `reply-spec` carries as dropped for `reason`. A wrapper
    that decides not to emit a reply calls this, so its reason reaches the
    lifecycle owner; a wrapper that omits it is still settled, as `:withheld`."
   [p reply-spec reason]
-  (when-let [callbacks (claim-obligation! p (get reply-spec obligation-key))]
+  (when-let [callbacks (:callbacks (claim-obligation! p (get reply-spec obligation-key)))]
     (drop-obligation! p callbacks reason nil))
   nil)
 
 (defn- settle-obligations!
-  "Settle every obligation `p` still holds as dropped for `reason`. With
-   `close?` (the participant leaves) obligations registered later are settled
-   as `:abandoned` when they are registered."
+  "Settle every obligation `p` still holds as dropped for `reason`, claimed in
+   one swap. With `close?` (the participant leaves) obligations registered
+   later are settled as `:abandoned` when they are registered. Returns the
+   tokens it settled."
   ([p reason error] (settle-obligations! p reason error false))
   ([p reason error close?]
    (when-let [obligations (:obligations p)]
@@ -522,192 +628,178 @@
                                     (cond-> (assoc state :pending {})
                                       close? (assoc :closed? true))))]
        (doseq [callbacks (vals (:pending before))]
-         (drop-obligation! p callbacks reason error))))
-   nil))
+         (drop-obligation! p callbacks reason error))
+       (vec (keys (:pending before)))))))
 
 (defn spin-cancellation?
-  "True when `t` is (or is caused by) Spindel cancelling a Spin: a handler
-   cancelled from outside, e.g. because its participant left."
+  "True when `t` is (or is caused by) the engine stopping a run: a task
+   cancelled by its owner (K1: a participant that left, a cancelled Run, a
+   closing room) or work refused because its world was released."
   [t]
   (loop [error t]
     (when error
-      (or (= spin-core/spin-cancelled (:type (ex-data error)))
-          (contains? #{"Spin cancelled" "Spin cancelled by user"} (ex-message error))
+      (or (spindel/cancelled? error)
+          (= ::spindel/released (:type (ex-data error)))
           (recur (ex-cause error))))))
 
 (defn- emit-reply!
   "Route a reply-spec from `p` into `room`, preserving the triggering Message's
    immediate-parent and thread-root identities. Non-message events start a new
-   thread if they produce conversational output."
+   thread if they produce conversational output.
+
+   A reply carrying an obligation whose obligation was settled before it
+   (the participant left: `settle-obligations!`) is not posted: claiming the
+   obligation is the one serialization point, so either the reply or the
+   abandonment holds it, never both."
   [room p reply-spec parent-message]
   (when reply-spec
-    (let [callbacks (claim-obligation! p (get reply-spec obligation-key))
-          emitted
-          (try
-            (let [[emitted done]
-                  ;; admitted under the Room's lock, so a holder that waited
-                  ;; for the posts in flight sees none appear (replies are not
-                  ;; fence-checked, as before)
-                  (locking (:meta room)
-                    (route-and-log!
-                     room
-                     (if parent-message
-                       (reply (:id p) (:to reply-spec) (:content reply-spec)
-                              parent-message (:metadata reply-spec))
-                       (message (:id p) (:to reply-spec) (:content reply-spec)
-                                nil (:metadata reply-spec)))))]
-              (bus/await-post! (:bus room) done)
-              emitted)
-            (catch Throwable t
-              (when-let [on-failed (:on-failed callbacks)]
-                (run-callback! p ::reply-failure-callback-error on-failed t))
-              (throw t)))]
-      (when-let [on-emitted (:on-emitted callbacks)]
-        ;; The reply is already durable. A failing callback is not an emission
-        ;; failure; the lifecycle owner retained its retryable active
-        ;; projection when its terminal write failed.
-        (run-callback! p ::reply-emitted-callback-error on-emitted emitted))
-      emitted)))
+    (let [token (get reply-spec obligation-key)
+          {:keys [accepted? callbacks]} (claim-obligation! p token)]
+      (if (and token (:obligations p) (not accepted?))
+        (tel/log! {:level :debug :id ::reply-after-settled-obligation
+                   :data {:participant (:id p)}}
+                  "A reply whose obligation was already settled is not posted")
+        (let [emitted
+              (try
+                (let [[emitted done]
+                      ;; admitted under the Room's lock, so a holder that waited
+                      ;; for the posts in flight sees none appear
+                      (locking (:meta room)
+                        (ensure-reply-admitted! room)
+                        (route-and-log!
+                         room
+                         (if parent-message
+                           (reply (:id p) (:to reply-spec) (:content reply-spec)
+                                  parent-message (:metadata reply-spec))
+                           (message (:id p) (:to reply-spec) (:content reply-spec)
+                                    nil (:metadata reply-spec)))))]
+                  (bus/await-post! (:bus room) done)
+                  emitted)
+                (catch Throwable t
+                  (when-let [on-failed (:on-failed callbacks)]
+                    (run-callback! p ::reply-failure-callback-error on-failed t))
+                  (throw t)))]
+          (when-let [on-emitted (:on-emitted callbacks)]
+            ;; The reply is already durable. A failing callback is not an emission
+            ;; failure; the lifecycle owner retained its retryable active
+            ;; projection when its terminal write failed.
+            (run-callback! p ::reply-emitted-callback-error on-emitted emitted))
+          emitted)))))
 
-(defn- drain-into!
-  "Spawn a spin that drains `(:aseq sub)` and posts each item into `mbx`.
-   Returns the Spin so its participant owner can cancel it deterministically."
-  [sub mbx]
-  (let [pump (sp/spin
-              (loop [s (:aseq sub)]
-                (when-let [r (sp/await (anext s))]
-                  (let [[m rest-s] r]
-                    (sync/post! mbx m)
-                    (recur rest-s)))))]
-    (sp/spawn! pump
-               {:on-error
-                (fn [error]
-                  (when-not (= spin-core/spin-cancelled (:type (ex-data error)))
-                    (tel/log! {:level :error :id ::subscription-pump-error
-                               :data {:topic (:topic sub)
-                                      :error (.getMessage ^Throwable error)}}
-                              "participant subscription pump failed")))})
-    pump))
+;; ----------------------------------------------------------------------------
+;; Reading ahead of the participant (an active handler, e.g. the LLM arbiter)
+;;
+;; A handler that must see what arrives while it runs reads the participant's
+;; inbox from `inbox-cursor` with its own position. What it handles itself it
+;; marks `consume!`d; what belongs to a later execution it leaves where it is
+;; (optionally `defer!`ring it with data for that execution). The participant
+;; resumes after the handler at the cursor, so the unconsumed messages keep
+;; their order relative to everything else, and skips the consumed ones.
 
-(defn- cleanup-owned-spin!
-  "Cancel `spin` when live and detach its continuations and dependencies.
+(defn inbox-cursor
+  "The inbox position after the message the running handler of `p` was
+   started for."
+  [p]
+  @(:cursor p))
 
-   Spindel cancellation marks a Spin terminal, while graph cleanup releases the
-   engine-side await registrations immediately instead of waiting for GC."
-  [room spin]
-  (when spin
-    (binding [ec/*execution-context* (:ctx room)]
-      (let [spin-id (spin-core/spin-id spin)]
-        (when-not (ec/spin-current-result spin-id)
-          (spin-core/cancel-spin! spin))
-        (ec/graph-clear-deps! spin-id))))
+(defn inbox-mark
+  "What an earlier reader decided about inbox message `msg`: `::consumed`, a
+   map (data for its execution, see `defer!`) or nil."
+  [p msg]
+  (get @(:arbitration p) (:id msg)))
+
+(defn consume!
+  "Mark inbox message `msg`, read ahead by `p`'s active handler, as handled:
+   the participant skips it."
+  [p msg]
+  (when-let [id (:id msg)]
+    (swap! (:arbitration p) assoc id ::consumed))
   nil)
 
-(defn defer-inbox!
-  "Append `msg` to a participant's deferred FIFO.
-
-   Active handlers use this when they must consume the live mailbox to arbitrate
-   control messages but discover ordinary work that belongs to a later
-   execution. The participant loop always drains this FIFO before awaiting the
-   live mailbox, preserving global arrival order across the hand-back boundary."
-  [participant msg]
-  (swap! (:deferred-inbox participant) conj msg)
+(defn defer!
+  "Leave inbox message `msg` to a later execution of `p`, which receives it
+   with `data` merged in."
+  [p msg data]
+  (when-let [id (:id msg)]
+    (swap! (:arbitration p) assoc id data))
   nil)
 
-(defn take-deferred-inbox!
-  "Atomically remove and return the oldest deferred message, or nil."
-  [participant]
-  (let [queue-atom (:deferred-inbox participant)]
-    (loop []
-      (let [queue @queue-atom]
-        (when (seq queue)
-          (let [msg (peek queue)]
-            (if (compare-and-set! queue-atom queue (pop queue))
-              msg
-              (recur))))))))
+(defn- take-mark!
+  "Remove and return the mark of `msg`."
+  [p msg]
+  (when-let [id (:id msg)]
+    (let [[before _] (swap-vals! (:arbitration p) dissoc id)]
+      (get before id))))
 
-(defn- participant-spin
-  "Continuous-time loop: drain inbox events → run on-message → emit reply.
+(defn- cancel-task!
+  "Cancel task `h` (a no-op when it has ended)."
+  [h]
+  (when h
+    (try (spindel/cancel-task! h)
+         (catch Throwable t
+           (tel/log! {:level :warn :id ::cancel-failed :data {:error (ex-message t)}}))))
+  nil)
 
-   The inbox is a mailbox merging the participant's `[:to id]` +
-   `[:to nil]` subscriptions plus any extra subs in `(:subs p)`. Each
-   subscription has its own pump that forwards events into this single
-   mailbox; the spin awaits the mailbox uniformly.
+(defn- participant-task
+  "The participant's task in the room's world: read the inbox, run on-message,
+   emit the reply.
 
-   DELIVER-ONCE: a participant's subscriptions form a UNION filter. A message
-   that matches SEVERAL of them — e.g. a broadcast (`[:to nil]`) that also
-   carries a `:type` the participant subscribed to, so it matches both
-   `[:to nil]` and `[:type …]` — is pumped into the mailbox once per matching
-   subscription. This loop dedups by message `:id` (stamped by `bus/post!`) over
-   a bounded recent window, so `on-message` runs EXACTLY ONCE per message. The
-   duplicates arrive in the same publish wave, so a modest window suffices; on
-   eviction the worst case is a rare double, never a dropped distinct message
-   (ids are random-uuids and don't collide).
+   The inbox is one view of the room log filtered by the union of the
+   participant's topics, so every message is delivered to it at most once,
+   in log order. A handler that read ahead (`consume!`, `defer!`) leaves
+   marks that apply here.
 
    Exceptions inside on-message are caught and logged so a single bad
-   turn doesn't kill the participant — without this, an LLM error or
-   tool-call exception in one message handler permanently stopped the
-   agent from receiving further messages in the room."
-  [p room mbx]
-  (sp/spin
-   (loop [seen  #{}
-          order clojure.lang.PersistentQueue/EMPTY]
-     (let [env (if-let [deferred (take-deferred-inbox! p)]
-                 deferred
-                 (sp/await mbx))
-           id  (:id env)]
-       (if (and id (contains? seen id))
-         ;; already handled via another matching subscription — skip the duplicate
-         (recur seen order)
-         (let [parent-message (when (instance? Message env) env)
-               ;; Await the on-message spin DIRECTLY, with the error isolation
-               ;; inline in THIS body. The previous shape awaited an anonymous
-               ;; wrapper spin that awaited the handler — the documented
-               ;; nested-spin-await anti-pattern ("hangs with non-trivial
-               ;; closures"), and one more GC-reapable suspended awaiter in the
-               ;; chain (see spindel fix/gc-reap-suspended-awaiter). partial-cps
-               ;; supports try/catch around await in-body, so the wrapper bought
-               ;; nothing but risk.
-               handler ((:on-message p) p env)
-               ;; `leave` swaps this atom to ::participant-closed before
-               ;; teardown. CAS prevents a concurrently entering handler from
-               ;; escaping the participant's lifecycle boundary.
-               handler-owned? (compare-and-set! (:active p) nil handler)
-               handler-error (atom nil)
-               reply-spec
-               (when handler-owned?
-                 (try
-                   (sp/await handler)
-                   (catch Throwable t
-                     (reset! handler-error t)
-                     (tel/log! {:level :error :id ::on-message-error
-                                :data {:participant (:id p) :error (.getMessage t)}}
-                               "participant on-message error — turn dropped, participant continues")
-                     nil)
-                   (finally
-                     (compare-and-set! (:active p) handler nil))))]
-           (try (emit-reply! room p reply-spec parent-message)
-                (catch Throwable t
-                  (tel/log! {:level :error :id ::emit-reply-error
-                             :data {:participant (:id p) :error (.getMessage t)}}
-                            "participant emit-reply error")))
-           ;; Every way this handler ended settles what it still owes: a reply
-           ;; that a wrapper dropped, or a handler that threw before handing
-           ;; its reply over.
-           (let [error @handler-error]
-             (settle-obligations! p
-                                  (cond
-                                    (nil? error) :withheld
-                                    (spin-cancellation? error) :abandoned
-                                    :else :handler-failed)
-                                  error))
-           (if id
-             (let [order' (conj order id)
-                   seen'  (conj seen id)]
-               (if (> (count order') 512)
-                 (recur (disj seen' (peek order')) (pop order'))
-                 (recur seen' order')))
-             (recur seen order))))))))
+   turn doesn't kill the participant."
+  [p room]
+  (spindel/task
+   (loop [pos (:inbox p)]
+     (when-let [[env nx] (spindel/await pos)]
+       (let [mark (take-mark! p env)]
+         (if (= ::consumed mark)
+           (recur nx)
+           (let [env (if (map? mark) (merge env mark) env)
+                 parent-message (when (instance? Message env) env)
+                 _ (reset! (:cursor p) nx)
+                 handler ((:on-message p) p env)
+                 ;; `leave` swaps this atom to ::participant-closed before
+                 ;; teardown. CAS prevents a concurrently entering handler from
+                 ;; escaping the participant's lifecycle boundary.
+                 handler-owned? (and handler (compare-and-set! (:active p) nil handler))
+                 outcome
+                 (if handler-owned?
+                   (try
+                     {:reply (spindel/await handler)}
+                     (catch Throwable t
+                       (tel/log! {:level (if (spin-cancellation? t) :debug :error) :id ::on-message-error
+                                  :data {:participant (:id p) :error (.getMessage t)}}
+                                 "participant on-message error — turn dropped, participant continues")
+                       {:error t})
+                     (finally
+                       (compare-and-set! (:active p) handler nil)))
+                   {})
+                 reply-spec (:reply outcome)
+                 error (:error outcome)]
+             (when (= ::preparation/cleanup-failed (:type (ex-data error)))
+               (let [asker (get @(:participants room) (:from env))]
+                 (when (and (:failure asker) (= (:request-id asker) (:id env)) (= (:id p) (:to env)))
+                   (spindel/deliver! (:failure asker) error))))
+             (when reply-spec
+               (try (host/blocking (emit-reply! room p reply-spec parent-message))
+                    (catch Throwable t
+                      (tel/log! {:level :error :id ::emit-reply-error
+                                 :data {:participant (:id p) :error (.getMessage t)}}
+                                "participant emit-reply error"))))
+             ;; Every way this handler ended settles what it still owes: a reply
+             ;; that a wrapper dropped, or a handler that threw before handing
+             ;; its reply over. The callbacks are host work (durable Run writes).
+             (let [reason (cond
+                            (nil? error) :withheld
+                            (spin-cancellation? error) :abandoned
+                            :else :handler-failed)]
+               (when (seq (:pending @(:obligations p)))
+                 (host/blocking (settle-obligations! p reason error))))
+             (recur nx))))))))
 
 (defn conversation-id
   "The id of the CONVERSATION this room persists into. For a normal room that's
@@ -721,52 +813,60 @@
 
 (def ^:private fork-transfer-state-key :dvergr/fork-transfer-state)
 
+(defn- run-listener-callback!
+  "Run listener callback `f` on `msg` unless the listener is closing; host
+   side (a blocking worker). Returns once the callback has physically exited."
+  [room lifecycle f msg]
+  (let [done (promise)
+        claimed?
+        (loop []
+          (let [state @lifecycle]
+            (if (= :open (:status state))
+              (if (compare-and-set! lifecycle state {:status :active :done done})
+                true
+                (recur))
+              false)))]
+    (when claimed?
+      (try
+        (when (map? msg) (f msg))
+        (catch Throwable t
+          (tel/log! {:level :error :id :room/listener-failed
+                     :data {:room (:id room) :error (.getMessage t)}}))
+        (finally
+          (swap! lifecycle
+                 (fn [state]
+                   {:status (if (= :closing (:status state))
+                              :closed
+                              :open)}))
+          (deliver done true))))
+    nil))
+
 (defn- install-room-listener!
   [room f]
-  (binding [ec/*execution-context* (:ctx room)]
-    (let [sub (bus/subscribe! (:bus room) [:type :user/message])
-          lifecycle (atom {:status :open})
-          listener (sp/spin
-                    (loop [s (:aseq sub)]
-                      (when-let [r (sp/await (anext s))]
-                        (let [[msg rest-s] r
-                              done (promise)
-                              claimed?
-                              (loop []
-                                (let [state @lifecycle]
-                                  (if (= :open (:status state))
-                                    (if (compare-and-set! lifecycle state
-                                                          {:status :active :done done})
-                                      true
-                                      (recur))
-                                    false)))]
-                          (when claimed?
-                            (try
-                              (when (map? msg) (f msg))
-                              (catch Throwable t
-                                (tel/log! {:level :error :id :room/listener-failed
-                                           :data {:room (:id room) :error (.getMessage t)}}))
-                              (finally
-                                (swap! lifecycle
-                                       (fn [state]
-                                         {:status (if (= :closing (:status state))
-                                                    :closed
-                                                    :open)}))
-                                (deliver done true))))
-                          (recur rest-s)))))
-          _ (sp/spawn! listener
-                       {:on-error
-                        (fn [error]
-                          (when-not (= spin-core/spin-cancelled (:type (ex-data error)))
-                            (tel/log! {:level :error :id ::room-listener-error
-                                       :data {:room (:id room)
-                                              :error (ex-message error)}}
-                                      "Room listener process failed")))})
-          owned (or (:dvergr/owned-listeners @(:meta room)) (atom #{}))
-          entry {:subscription sub :spin listener :lifecycle lifecycle :callback f}]
-      (swap! owned conj entry)
-      (swap! (:meta room) assoc :dvergr/owned-listeners owned)
-      listener)))
+  (let [sub (bus/subscribe! (:bus room) [:type :user/message])
+        lifecycle (atom {:status :open})
+        ;; a task in the room's world reads the room log; each callback runs
+        ;; off the world (it may block: a channel egress, a store write)
+        listener (spawn-in!
+                  room
+                  #(spindel/task
+                    (loop [pos (:position sub)]
+                      (when-let [[msg nx] (spindel/await pos)]
+                        (host/blocking (run-listener-callback! room lifecycle f msg))
+                        (recur nx)))))
+        _ (spindel/demand! listener
+                           {:on-error
+                            (fn [error]
+                              (when-not (spin-cancellation? error)
+                                (tel/log! {:level :error :id ::room-listener-error
+                                           :data {:room (:id room)
+                                                  :error (ex-message error)}}
+                                          "Room listener process failed")))})
+        owned (or (:dvergr/owned-listeners @(:meta room)) (atom #{}))
+        entry {:subscription sub :task listener :lifecycle lifecycle :callback f}]
+    (swap! owned conj entry)
+    (swap! (:meta room) assoc :dvergr/owned-listeners owned)
+    listener))
 
 (defn on-each-message
   "Spawn a listener that calls `(f msg)` for EVERY conversational message posted
@@ -775,24 +875,12 @@
    reflect the entire room (a channel egress that shows what a rich UI shows).
    Errors in `f` are logged, never swallowed, and don't stop the listener."
   [room f]
+  (host/refuse-in-body! "on-each-message" {:room-id (:id room)})
   (with-room-lock room
     (ensure-room-work-admitted! room :on-each-message)
     (install-room-listener! room f)))
 
-(declare fork-handle)
-
-(defn- ended-terminal-settlement? [room metadata]
-  (let [state (get metadata fork-transfer-state-key)
-        held (::settlement-claim metadata)
-        handle (fork-handle room)
-        authority (when handle @(:authority handle))
-        status (:status authority)]
-    (and (= :recovery-required (:state state))
-         (contains? #{:merge :discard} (:operation state))
-         held (false? (:active? held))
-         (= (:token handle) (:token authority))
-         (contains? #{:merged :discarded} status)
-         (= status (get-in held [:settlement :op])))))
+(declare fork-handle fork-status)
 
 (defn- begin-room-quiescence!
   [room operation]
@@ -805,14 +893,10 @@
                 (fn [metadata]
                   (if-let [state (get metadata fork-transfer-state-key)]
                     (if (and (= :close operation)
-                             (or (and (= :close (:operation state))
-                                      (= :recovery-required (:state state)))
-                                 (ended-terminal-settlement? room metadata)))
-                      ;; Preserve the original lifecycle token. A terminal
-                      ;; substrate plus an ended settlement attempt permits
-                      ;; explicit host cleanup, NOT another merge/discard.
-                      ;; claim-settlement! checks this same atom's :close fence,
-                      ;; so its retry and this takeover cannot both win.
+                             (= :close (:operation state))
+                             (= :recovery-required (:state state)))
+                      ;; Preserve the original lifecycle token: a failed
+                      ;; close is resumed, not fenced again.
                       (update metadata fork-transfer-state-key assoc
                               :state :tearing-down :operation :close)
                       (throw (ex-info "Room is already fenced for lifecycle work"
@@ -837,15 +921,14 @@
      (on-fenced! (get-in @(:meta room) [fork-transfer-state-key :token])))
    (if-let [owned (:dvergr/owned-listeners @(:meta room))]
      (let [entries (vec @owned)]
-       (doseq [{:keys [subscription spin lifecycle]} entries]
-         (bus/unsubscribe! subscription)
+       (doseq [{:keys [task lifecycle]} entries]
          (let [state (swap! lifecycle
                             (fn [state]
                               (case (:status state)
                                 :open {:status :closed}
                                 :active (assoc state :status :closing)
                                 state)))]
-           (cleanup-owned-spin! room spin)
+           (cancel-task! task)
            (when-let [done (:done state)]
              (when (= ::timeout (deref done 5000 ::timeout))
                (swap! (:meta room) update fork-transfer-state-key
@@ -881,7 +964,7 @@
   [room callbacks work-fence error]
   (let [handle (fork-handle room)
         token (get-in @(:meta room) [fork-transfer-state-key :token])]
-    (if (or (nil? handle) (ygg/open-fork? handle))
+    (if (or (nil? handle) (= :open (fork-status room)))
       (let [restore-error (try
                             (restore-room-listeners! room callbacks)
                             nil
@@ -998,188 +1081,150 @@
                          :operation operation
                          :fork/transfer-state state}))))))
 
-(defn join
-  "Register participant in room, subscribe its inbox + drivers on the bus,
-   and start its spin. Returns the participant with :inbox-sub, :inbox-mbx
-   and :process set.
+(defn- ensure-reply-admitted!
+  "A participant's reply to a message it was handed (spec Q11): admitted
+   while the room is open or tearing down for a close or a transfer (the
+   handler was admitted before the fence), refused once the room's close is
+   stuck or done, or the room is settling or awaiting recovery."
+  [room]
+  (when-let [state (get @(:meta room) fork-transfer-state-key)]
+    (when-not (and (= :tearing-down (:state state)) (not (:replies-refused? state)))
+      (throw (ex-info "Room no longer admits replies"
+                      {:type ::reply-refused
+                       :room-id (:id room)
+                       :state (:state state)})))))
 
-   Each participant subscribes to TWO topics:
-     [:to (:id p)] — directly-addressed messages
+(defn join
+  "Register participant in room, open its inbox on the room log and start its
+   task. Returns the participant with :inbox and :process set.
+
+   The inbox holds two topics from the start:
+     [:to (:id p)] — directly-addressed messages (and multicasts naming it)
      [:to nil]     — broadcast messages (no specific recipient)
    An explicit `with-recipients` selection routes only to those direct
-   inboxes, not the broadcast inbox. No message reaches a participant twice.
-   The chat-room semantic — \"every
-   participant sees every broadcast post; targeted posts only the
-   addressed one\" — falls out naturally."
+   inboxes, not the broadcast inbox. No message reaches a participant twice:
+   the inbox is one view filtered by the union of its topics. The chat-room
+   semantic — \"every participant sees every broadcast post; targeted posts
+   only the addressed one\" — falls out naturally."
   [room p]
+  ;; host only: from a body the participant would be the caller's child (H2)
+  (host/refuse-in-body! "join" {:room-id (:id room) :participant (:id p)})
   (with-room-lock room
     (ensure-room-work-admitted! room :join)
-    (binding [ec/*execution-context* (:ctx room)]
-      (let [;; Every join owns fresh lifecycle handles, even when callers reuse
-            ;; the exact Participant value. A delayed leave must never close a
-            ;; replacement incarnation's handler, pumps, or obligations.
-            p (assoc p :active (atom nil)
-                     :obligations (atom {:pending {}})
-                     :pumps (atom {}) :subs (atom {})
-                     :deferred-inbox (atom clojure.lang.PersistentQueue/EMPTY))
-            inbox-sub     (bus/subscribe! (:bus room) [:to (:id p)])
-            broadcast-sub (bus/subscribe! (:bus room) [:to nil])
-          ;; Merge all subscriptions into one mailbox so the spin awaits
-          ;; a single source. Each sub gets a small pump.
-            merge-mbx (sync/create-mailbox (:ctx room))
-            inbox-pump (drain-into! inbox-sub merge-mbx)
-            broadcast-pump (drain-into! broadcast-sub merge-mbx)
-            p' (-> p
-                   (assoc :inbox-sub inbox-sub
-                          :inbox-mbx merge-mbx
-                          :participant/incarnation (random-uuid)
-                        ;; The participant carries the room it is JOINED to, so a
-                        ;; handler operates on its actual room — not one baked
-                        ;; into a closure. Critical for fork clones: the same
-                        ;; on-message, joined to a fork, must rehydrate/account
-                        ;; against the FORK, not the parent it was built for.
-                          :room room)
-                   (update :subs (fn [s] (swap! s assoc [:to nil] broadcast-sub) s)))
-            proc (participant-spin p' room merge-mbx)]
-        (swap! (:pumps p') assoc ::direct inbox-pump [:to nil] broadcast-pump)
-        (sp/spawn! proc
-                   {:on-error
-                    (fn [error]
-                      (when-not (= spin-core/spin-cancelled (:type (ex-data error)))
-                        (tel/log! {:level :error :id ::participant-process-error
-                                   :data {:participant (:id p')
-                                          :error (.getMessage ^Throwable error)}}
-                                  "participant process failed")))})
-        (let [p'' (assoc p' :process proc)]
-          (swap! (:participants room) assoc (:id p) p'')
-          p'')))))
+    (let [;; Every join owns fresh lifecycle handles, even when callers reuse
+          ;; the exact Participant value. A delayed leave must never close a
+          ;; replacement incarnation's handler, inbox, or obligations.
+          topics (atom #{[:to (:id p)] [:to nil]})
+          b (:bus room)
+          inbox (bus/filtered b (bus/tail-position b)
+                              (fn [m] (some #(bus/topic-matches? % m) @topics)))
+          p' (assoc p
+                    :active (atom nil)
+                    :obligations (atom {:pending {}})
+                    :topics topics
+                    :cursor (atom nil)
+                    :arbitration (atom {})
+                    :inbox inbox
+                    :participant/incarnation (random-uuid)
+                    ;; The participant carries the room it is JOINED to, so a
+                    ;; handler operates on its actual room — not one baked
+                    ;; into a closure. Critical for fork clones: the same
+                    ;; on-message, joined to a fork, must rehydrate/account
+                    ;; against the FORK, not the parent it was built for.
+                    :room room)
+          proc (spawn-in! room #(participant-task p' room))]
+      (spindel/demand! proc
+                       {:on-error
+                        (fn [error]
+                          (when-not (spin-cancellation? error)
+                            (tel/log! {:level :error :id ::participant-process-error
+                                       :data {:participant (:id p')
+                                              :error (ex-message error)}}
+                                      "participant process failed")))})
+      (let [p'' (assoc p' :process proc)]
+        (swap! (:participants room) assoc (:id p) p'')
+        p''))))
 
 ;; ============================================================================
 ;; Dynamic subscriptions — let participants listen to extra tagged channels
 ;; ============================================================================
 
 (defn subscribe!
-  "Add an extra bus subscription on `topic` that pumps into `p`'s inbox
-   mailbox. Use inside on-message bodies (or after join) when a participant
-   needs to receive messages NOT addressed by `:to`, e.g. an auditor
-   watching `[:type :escalation/budget]` regardless of recipient.
+  "Add `topic` to joined participant `p`'s inbox, e.g. an auditor watching
+   `[:type :escalation/budget]` regardless of recipient. The inbox applies it
+   to the messages it has not read yet. Returns the topic. Idempotent.
 
-   Returns the Subscription. Idempotent on (already-subscribed topic).
-
-   Buffer defaults to dvergr.runtime.bus's policy table; pass an explicit buffer
-   via the 4-arg form."
+   A message matching several of the participant's topics is still delivered
+   once. Reader policies (latest-only topics) do not apply to an inbox: a
+   participant handles every message it receives."
   ([room p topic]
    (subscribe! room p topic nil))
-  ([room p topic buffer]
+  ([room p topic _opts]
    (with-room-lock room
      (ensure-room-work-admitted! room :subscribe)
-     (or (get @(:subs p) topic)
-         (let [sub (binding [ec/*execution-context* (:ctx room)]
-                     (if buffer
-                       (bus/subscribe! (:bus room) topic buffer)
-                       (bus/subscribe! (:bus room) topic)))
-               pump (binding [ec/*execution-context* (:ctx room)]
-                      (drain-into! sub (:inbox-mbx p)))]
-           (swap! (:subs p) assoc topic sub)
-           (swap! (:pumps p) assoc topic pump)
-           sub)))))
+     (bus/topic-matches? topic {})        ; validates the topic
+     (swap! (:topics p) conj topic)
+     topic)))
 
 (defn unsubscribe!
-  "Remove a previously added subscription on `topic` for `p`. The drain
-   pump exits the next time the bus closes the subscription's aseq."
-  [room p topic]
-  (when-let [sub (get @(:subs p) topic)]
-    (bus/unsubscribe! sub)
-    (when-let [pump (get @(:pumps p) topic)]
-      (cleanup-owned-spin! room pump)
-      (swap! (:pumps p) dissoc topic))
-    (swap! (:subs p) dissoc topic))
+  "Remove `topic` from participant `p`'s inbox."
+  [_room p topic]
+  (swap! (:topics p) disj topic)
   nil)
 
-(defn leave
-  "Remove participant from room's routing table and unsubscribe ALL of
-   its bus feeds: the direct inbox, the broadcast sub, and every dynamic
-   `:subs` entry (e.g. the llm-agent's [:type :user/message]). Leaving
-   only the inbox — the previous behavior — left the broadcast/type
-   subscriptions alive feeding the still-running participant spin: a
-   leave/re-join cycle then had TWO live agents answering every message
-   (observed live: duplicate replies 5s apart; one zombie accumulated
-   PER cycle).
-
-   Teardown is deterministic: the participant process, active handler, and
-   every subscription pump are cancelled and detached from the engine; their
-   bus subscriptions are closed. Calling leave repeatedly is safe."
-  ([room participant-id] (leave room participant-id nil))
-  ([room participant-id expected-incarnation]
-   (when-let [p (locking (:meta room)
-                  (let [current (get @(:participants room) participant-id)]
-                    (when (or (nil? expected-incarnation)
-                              (= expected-incarnation (:participant/incarnation current)))
-                      current)))]
+(defn- cancel-participant!
+  "Remove participant `participant-id` from the room's routing table, cancel
+   its task and close its inbox, without waiting. Returns the participant
+   (nil when it is not joined, or is another incarnation)."
+  [room participant-id expected-incarnation]
+  (when-let [p (locking (:meta room)
+                 (let [current (get @(:participants room) participant-id)]
+                   (when (or (nil? expected-incarnation)
+                             (= expected-incarnation (:participant/incarnation current)))
+                     current)))]
     ;; Close the handler slot first. A concurrent participant slice can install
     ;; a handler only via CAS from nil, so no new handler escapes this boundary.
-     (let [active-spin (locking (:meta room)
-                         (when-let [active (:active p)]
-                           (let [[before _after]
-                                 (swap-vals! active (constantly ::participant-closed))]
-                             (when-not (= ::participant-closed before) before))))]
-       (preparation/cancel-participant! room p)
-       (cleanup-owned-spin! room (:process p))
-       (cleanup-owned-spin! room active-spin)
-      ;; The cancelled handler cannot settle what it owes; the participant does.
-       (settle-obligations! p :abandoned nil true))
-    ;; Closing subscriptions releases their sequence waits; engine cleanup below
-    ;; removes any pump continuation that has not observed closure yet.
-     (when-let [sub (:inbox-sub p)]
-       (bus/unsubscribe! sub))
-     (when-let [subs (:subs p)]
-       (doseq [[topic sub] @subs]
-         (bus/unsubscribe! sub)
-         (swap! subs dissoc topic)))
-     (when-let [pumps (:pumps p)]
-       (doseq [pump (vals @pumps)]
-         (cleanup-owned-spin! room pump))
-       (reset! pumps {}))
-     (when-let [deferred-inbox (:deferred-inbox p)]
-       (reset! deferred-inbox clojure.lang.PersistentQueue/EMPTY))
-     (swap! (:participants room)
-            #(if (and (= (:participant/incarnation p)
-                         (:participant/incarnation (get % participant-id)))
-                      (identical? (:active p) (:active (get % participant-id))))
-               (dissoc % participant-id) %)))
+    (locking (:meta room)
+      (when-let [active (:active p)]
+        (reset! active ::participant-closed)))
+    (preparation/cancel-participant! room p)
+    ;; The cancelled handler cannot settle what it owes; the participant does,
+    ;; before it cancels the handler: the work of a Run the handler owns ends
+    ;; the Run once it has joined, and without the obligation's outcome
+    ;; recorded by then the Run would read as `:abandoned`.
+    (settle-obligations! p :abandoned nil true)
+    (cancel-task! (:process p))
+    (some-> (:topics p) (reset! #{}))
+    (some-> (:arbitration p) (reset! {}))
+    (swap! (:participants room)
+           #(if (and (= (:participant/incarnation p)
+                        (:participant/incarnation (get % participant-id)))
+                     (identical? (:active p) (:active (get % participant-id))))
+              (dissoc % participant-id) %))
+    p))
+
+(defn leave
+  "Remove participant from room's routing table, cancel its task and close
+   its inbox, then join the task: leave returns once the participant, its
+   handler and the host work they ran (`blocking`) have exited (K3). The
+   task's cancellation cancels the handler it awaits (a task it owns, or a
+   computation only it demands); a completion racing in after leave runs
+   nothing after its await point. Calling leave repeatedly is safe. Host
+   only."
+  ([room participant-id] (leave room participant-id nil))
+  ([room participant-id expected-incarnation]
+   (host/refuse-in-body! "leave" {:room-id (:id room) :participant participant-id})
+   (when-let [proc (:process (cancel-participant! room participant-id expected-incarnation))]
+     (spindel/await-joined proc))
    nil))
 
 (defn- leave-all!
-  "Cancel and remove every participant currently registered in `room`."
+  "Cancel and remove every participant currently registered in `room`,
+   without waiting: the room's close joins them with its world (or owner)."
   [room]
   (doseq [participant-id (keys @(:participants room))]
-    (leave room participant-id))
+    (cancel-participant! room participant-id nil))
   nil)
-
-(defn- fork-room?
-  "True for rooms produced by `fork-room`; nested non-fork rooms do not count."
-  [room]
-  (boolean (some-> room :meta deref :forked-from)))
-
-(defn- release-fork-timers!
-  "Cancel the timers a fork scheduled in its own execution context.
-
-   A fork room's context is never closed (it shares its root's executor and
-   running flag), so nothing else cancels them: a pending timeout or sleep
-   would keep the whole fork context, and everything it holds, reachable from
-   the timer queue until it fired. Only a room created as an isolated fork owns
-   its context (`:fork-handle` is its ForkHandle's atom, kept after settlement);
-   a forked context starts with no timer handles, so they are the fork's own. A
-   `:none` fork, nested or not, shares another room's context and is left alone."
-  [room]
-  (when-let [c (:ctx room)]
-    (when (and (fork-room? room) (:fork-handle room))
-      (delayed/cancel-all-timers! c))))
-
-(defn- room-home-ctx
-  "Context holding `room`'s registry entry. Isolated forks register in parent."
-  [room]
-  (or (some-> room :ctx :parent-ctx) (:ctx room)))
 
 (defn- drain-room-runs!
   "Request cancellation of every live Run owned by `room` and wait up to five
@@ -1212,164 +1257,448 @@
       (finally
         (agent-run/unwatch-runs! watch-key)))))
 
-(defn- assert-context-unshared! [room]
-  (let [execution-context (:ctx room)
-        root (runtime-ctx/root-ctx execution-context)
-        root? (identical? execution-context root)
-        others (binding [ec/*execution-context* execution-context]
-                 (filterv #(and (not (identical? room %))
-                                (or (identical? execution-context (:ctx %))
-                                    ;; Spindel closes the running flag/executor
-                                    ;; only for a root; its :ctx forks still
-                                    ;; depend on those shared resources.
-                                    (and root?
-                                         (= (:fork-id root)
-                                            (:fork-id (runtime-ctx/root-ctx (:ctx %)))))))
-                          (rreg/list-rooms)))]
-    (when (seq others)
-      (throw (ex-info "Execution context is still owned by other registered Rooms"
-                      {:type ::context-still-owned :room-id (:id room)
-                       :other-room-ids (mapv :id others)})))))
+(def default-close-deadline-ms
+  "How long `close-room!` waits for everything a room ran to be joined."
+  30000)
+
+(defn- close-owner!
+  "Close a `:none` fork's owner: cancel it and join everything it ran. Throws
+   when that is not joined in time (fork construction and settlement)."
+  [owner]
+  (when-not (room-scope/close! owner default-close-deadline-ms)
+    (throw (ex-info "A fork's work was not joined in time"
+                    {:type ::fork-owner-not-joined}))))
+
+(defn- world-owner?
+  "Whether `room` owns its world: not a `:none` fork (it runs under an owner
+   in its parent's world). A `:ctx` fork room owns its world, the layer
+   fork's: its close releases and joins it like any room's."
+  [room]
+  (nil? (:scope room)))
 
 (defn room-closed?
-  "Whether this native Room acknowledged runtime close. Store-acquisition
-   retirement is a separate owner-layer obligation."
+  "Whether this Room's runtime close completed: everything it ran was
+   joined. A closed room has left the registry, except a `:ctx` fork that
+   is not settled (F11): it stays registered, reviewable, until its
+   settlement (merge, discard) removes it, which is the later frontier."
   [room]
   (= :closed (get-in @(:meta room) [fork-transfer-state-key :state])))
 
-(defn- finish-room-context-close! [room required?]
-  (when required?
-    (assert-context-unshared! room)
-    (when-let [room-ctx (:ctx room)] (ctx/close-context! room-ctx)))
+(defn- mark-closed! [room]
   (swap! (:meta room) assoc fork-transfer-state-key {:state :closed :operation :close})
   nil)
 
-(defn- resume-removed-room-close! [room]
-  ;; The empty registry slot is reserved by the caller. This is ONLY the
-  ;; already-owned local context phase, never another Room-id teardown.
-  (let [plan (locking (:meta room)
-               (let [state (get @(:meta room) fork-transfer-state-key)]
-                 (when-not (and (= :close (:operation state)) (:registry-removed? state)
-                                (= :recovery-required (:state state)))
-                   (throw (ex-info "Room context cleanup is already active or unavailable"
-                                   {:type ::room-lifecycle-in-progress :room-id (:id room)})))
-                 (swap! (:meta room) assoc-in [fork-transfer-state-key :state] :tearing-down)
-                 state))]
-    (try
-      (finish-room-context-close! room (:context-close-required? plan))
-      (catch Throwable error
-        (mark-room-recovery-if-owned! room (:token plan) :close error)
+(defn- begin-room-close!
+  "Fence `room` for close and return its lifecycle state (with the Runs
+   admitted before the fence). A close that was stuck or failed resumes on
+   its original fence: admission stays closed and is not fenced again (the
+   room's world may already be released)."
+  [room]
+  (let [state (get @(:meta room) fork-transfer-state-key)]
+    (if (and (= :close (:operation state)) (#{:stuck :recovery-required} (:state state)))
+      (do (swap! (:meta room) update fork-transfer-state-key assoc :state :tearing-down)
+          state)
+      (do (begin-room-quiescence! room :close)
+          (get @(:meta room) fork-transfer-state-key)))))
+
+(defn- forks-in-world
+  "The registered `:none` forks below `room` (forks of it and of its forks):
+   they run in `room`'s world, so they close with it."
+  [room]
+  (let [below? (fn below? [r seen]
+                 (when-let [pid (:parent-id r)]
+                   (or (= pid (:id room))
+                       (when-not (contains? seen pid)
+                         (some-> (rreg/lookup pid) (below? (conj seen pid)))))))]
+    (filterv #(and (:scope %) (identical? (:ctx %) (:ctx room)) (below? % #{}))
+             (rreg/list-rooms))))
+
+(declare ctx-forks-of fork-handle fork-status unsettled-fork? fork-settled! resume-settlement-closes!
+         resume-settlement-close! pending-closes settlement-report track-settlement-close!
+         close-fork-world!)
+
+(defn- cancel-room!
+  "Request cancellation before joining the Room's host and runtime work."
+  [room admitted-runs]
+  ;; the admitted Runs first: a turn the close stops reads :cancel-requested,
+  ;; not :participant-left from its agent's leave below
+  (doseq [run-id admitted-runs]
+    (try (agent-run/cancel-room-run! (:id room) run-id)
+         (catch Throwable t
+           (tel/log! {:level :warn :id ::run-cancel-failed
+                      :data {:room (:id room) :run run-id :error (ex-message t)}}))))
+  (leave-all! room)
+  (preparation/cancel-room! room)
+  nil)
+
+(defn- cancel-room-scope! [room]
+  (cond
+    (:scope room) (cancel-task! (:task (:scope room)))
+    ;; what a closed fork is reviewed by (its workspace selection) stays
+    ;; readable after the release (F11)
+    (world-owner? room) (do (systems/retain-world-state! (:ctx room))
+                            ;; and its message log (a store-less room's history)
+                            (try (bus/log (:bus room)) (catch Throwable _ nil))
+                            (interpreters/release-room-world! (:ctx room))))
+  nil)
+
+(defn- open-obligations
+  "What `room` still runs: its world or owner when not joined (`scope-joined?`,
+   the result of the owner's bounded close; a zero-timeout join snapshot races
+   its own registration on a no-inline thread), host operations that have not
+   exited, admitted Runs still live. Empty when everything is joined."
+  [room admitted-runs scope-joined?]
+  (let [scope-open? (cond (:scope room) (not scope-joined?)
+                          (world-owner? room) (not (spindel/complete? (:ctx room)))
+                          :else false)
+        leases (preparation/open-leases room)
+        live (into #{} (map :run/id) (agent-run/active-runs (:id room)))
+        runs (set/intersection (set admitted-runs) live)]
+    (cond-> {}
+      (some :fork-construction? leases) (assoc :unpublished-fork true)
+      scope-open? (assoc :world (if (:scope room) :fork-owner-running :running))
+      (seq leases) (assoc :host-operations
+                          (mapv #(select-keys % [:id :kind :agent-id]) leases))
+      (seq runs) (assoc :runs runs))))
+
+(defn- join-room-runs!
+  "Wait for these exact admitted Runs to release their execution leases."
+  [room admitted remaining]
+  (if (empty? admitted)
+    true
+    (let [ended (promise)
+          key (Object.)]
+      (agent-run/watch-runs!
+       key (fn [_] (when-not (some #(contains? admitted (:run/id %))
+                                   (agent-run/active-runs (:id room)))
+                     (deliver ended true))))
+      (try (deref ended (remaining) false)
+           (finally (agent-run/unwatch-runs! key))))))
+
+(defn- join-room!
+  "Wait until everything `room` ran is joined, or `deadline-ns` (System/
+   nanoTime) passes. The world (or the fork's owner) is joined by the engine:
+   every run retired, offloaded host work physically exited. Host operations
+   and Runs are joined against the same deadline. Returns nil when all is
+   joined, else what is still open."
+  [room admitted-runs deadline-ns]
+  (let [remaining #(max 0 (quot (- deadline-ns (System/nanoTime)) 1000000))
+        admitted (set admitted-runs)
+        ;; Releasing the parent world cascades discard through every layer
+        ;; fork, including unpublished children with unacknowledged cleanup.
+        constructions #(filter :fork-construction? (preparation/open-leases room))
+        _ (doseq [lease (constructions)]
+            (try ((:join! lease) (remaining)) (catch Exception _ nil)))
+        ;; Isolated Runs own settlement of their work forks. Let that finish
+        ;; before releasing the parent can start the layer's own discard.
+        isolated (when (world-owner? room)
+                   (into #{} (keep (fn [run]
+                                     (when (and (= :ctx (:run/isolation run))
+                                                (contains? admitted (:run/id run)))
+                                       (:run/id run))))
+                         (agent-run/active-runs (:id room))))
+        blocked? (or (seq (constructions))
+                     (not (join-room-runs! room isolated remaining)))
+        _ (when-not blocked? (cancel-room-scope! room))
+        scope-joined? (cond
+                        blocked? false
+                        (:scope room) (room-scope/close! (:scope room) (remaining))
+                        (world-owner? room) (spindel/await-complete (:ctx room) (remaining) false))]
+    (when-not blocked? (preparation/join-room! room (remaining)))
+    (join-room-runs! room admitted remaining)
+    (not-empty (open-obligations room admitted scope-joined?))))
+
+(defn- run-world?
+  "Whether `room` is the world of a Run (`dvergr.agent.world/open!`)."
+  [room]
+  (boolean (:run-world? @(:meta room))))
+
+(defn- join-run-world-finish! [room remaining]
+  (if-let [id (:run-id @(:meta room))]
+    (agent-run/join-world-finish! id (:id room) (remaining))
+    true))
+
+(defn- join-run-world-runs!
+  "Ask the Runs whose worlds are `forks` to stop and wait, until `(remaining)`
+   ms have passed, for each to end: a Run settles its world itself, after its
+   cleanups, so its world is closed by it, not under it. Returns
+   `{fork-id run-id}` of those still live."
+  [forks remaining]
+  (let [run-of (into {} (keep (fn [fork] (when-let [id (:run-id @(:meta fork))] [(:id fork) id]))) forks)
+        ids (set (vals run-of))
+        live #(let [l (into #{} (comp (map :run/id) (filter ids)) (agent-run/active-runs))]
+                (into {} (filter (fn [[_ id]] (contains? l id))) run-of))]
+    (doseq [id ids]
+      (try (agent-run/cancel-run! id) (catch Throwable _ nil)))
+    (if (empty? (live))
+      {}
+      (let [ended (promise)
+            key (Object.)]
+        (agent-run/watch-runs! key (fn [_] (when (empty? (live)) (deliver ended true))))
+        (try (deref ended (remaining) false)
+             (finally (agent-run/unwatch-runs! key)))
+        (live)))))
+
+(declare fork-world-ancestry)
+
+(def ^:dynamic ^:private *run-world-users* [])
+
+(defn ^:no-doc with-run-world-use!
+  "Record the host thread that must return before a Run can hand off its world."
+  [control-room work-room f]
+  (binding [*run-world-users*
+            (conj *run-world-users* [control-room work-room (Thread/currentThread)])]
+    (f)))
+
+(defn- assert-not-run-world-user! [room]
+  (doseq [[control-room work-room thread] *run-world-users*
+          :when (and (identical? thread (Thread/currentThread))
+                     (or (identical? room control-room)
+                         (and (world-owner? room)
+                              (some #(identical? % (:ctx room)) (fork-world-ancestry work-room)))))]
+    (throw (ex-info "A Run cannot drain its own world while using it"
+                    {:type ::run-world-self-drain
+                     :room-id (:id room)
+                     :run-id (:run-id @(:meta work-room))}))))
+
+(defn ^:no-doc with-settlement-record-use!
+  "Keep the exact Run record Room alive through a synchronous settlement and
+   its compensation. A terminal retry stays owned by the pending close."
+  [record-room fork f]
+  (if (:store record-room)
+    (preparation/with-settlement-record! record-room (:incarnation fork) (fn [_] (f)))
+    (f)))
+
+(defn- join-settlement-record-users! [room remaining]
+  (let [users #(filterv :settlement-record (preparation/open-leases room))]
+    (doseq [lease (users)]
+      (try ((:join! lease) (remaining)) (catch Throwable _ nil)))
+    (mapv :settlement-record (users))))
+
+(defn- open-child-settlements [room remaining]
+  (when (and (world-owner? room) (nil? (fork-handle room)) (spindel/complete? (:ctx room)))
+    ;; Engine completion starts the parent-ended cascade. A child hook may
+    ;; still use the root's stores. Return a portable, per-child close report.
+    (into {}
+          (map (fn [[id {:keys [meta last-error hook-error] :as status}]]
+                 [(get meta :room-id id)
+                  (cond-> (select-keys status [:fork/id :status :cleanup :hook-status :pending-children])
+                    (or hook-error last-error) (assoc :error (ex-message (or hook-error last-error))))]))
+          (ygg/await-child-settlements! (:ctx room) (remaining)))))
+
+(declare close-room!)
+
+(defn- close-for-shutdown! [room deadline-ms]
+  (try
+    (close-room! room {:deadline-ms deadline-ms})
+    (catch clojure.lang.ExceptionInfo error
+      (if (#{::room-lifecycle-in-progress ::rreg/lifecycle-in-progress} (:type (ex-data error)))
+        {:status :stuck :room-id (:id room) :open {:settling true}}
         (throw error)))))
 
 (defn close-room!
-  "Tear down a room: leave every participant, unregister the Room, and close
-   its execution context. Any in-flight drain completes before this returns.
+  "Close `room`: everything it ran stops and is joined, then it leaves the
+   registry.
 
-   Use this when a room's lifecycle is bounded — tests, the daemon's
-   shutdown path, an MCP session ending — so the room doesn't depend on
-   GC running before the JVM reclaims its resources. Closing a fork leaves its
-   participants and unregisters it, but never closes the root context: `:none`
-   forks share the exact parent context and `:ctx` forks share its executor.
+   Close fences the room (no post, join or Run is admitted), cancels what it
+   runs — participants leave, host operations are interrupted, admitted Runs
+   are cancelled, and its scope closes: a top-level room releases its world,
+   a `:none` fork cancels its owner (`dvergr.runtime.room-scope`) — and joins
+   all of it against one deadline (`:deadline-ms`, default
+   `default-close-deadline-ms`). The `:none` forks running in the room's
+   world close with it, and so do the runtimes of its `:ctx` forks (L2/F11:
+   they stay unsettled and reviewable; the end of the room's world discards
+   them); a fork whose close is stuck is closed again after the room's join,
+   and when still stuck it is reported under `:open :forks` and keeps the
+   room open. Nothing the room ran outlives the close.
 
-   A host shutting down several Rooms sharing an executor may pass
-   {:close-context? false}; it then owns closing their exact contexts AFTER
-   every Room has quiesced. This is not fork settlement/discard authority.
+   A Run's world (a `:ctx` fork made by `dvergr.agent.world/open!`) is its
+   Run's to end: the Run settles it after its cleanups, which may read it (an
+   Evaluator's capture). So the close does not close it first: once the room
+   has stopped its own work it stops the Runs whose worlds fork the room and
+   joins them, and only then closes the Run worlds they left open (a refused
+   merge reopens one for review) and ends the room's world. A Run still live
+   at the deadline keeps its world open and the room stuck (`:open
+   :run-worlds {fork-id run-id}`), and a later close resumes.
 
-   A failed merge/discard whose canonical substrate already settled and whose
-   attempt ended may be explicitly closed to finish physical teardown. Its
-   original settlement claim/outcome is preserved; transferred or partitioned
-   handles and active settlement attempts cannot be reclaimed this way.
+   Closing a `:ctx` fork room ends its runtime only (F11): its world is
+   released and joined, its settlement stays open and it stays registered
+   (D3), reviewable and addressable by merge and discard, which unregister
+   it.
 
-   Reserves the exact registered incarnation BEFORE any cancellation or drain.
-   A stale handle cannot fence work belonging to its replacement. If registry
-   removal committed but context close failed, retry reserves an empty slot and
-   finishes only that recorded context phase; it never repeats Room-id teardown
-   or adopts a replacement. No-op on already-closed rooms."
+   Returns nil when the room closed. When the deadline passes first (host
+   work that ignores interruption), returns `{:status :stuck :room-id …
+   :open …}` with what is still open; the room stays registered and fenced,
+   its world reachable, and a later `close-room!` resumes the join.
+
+   Reserves the exact registered incarnation first: a stale handle cannot
+   fence its replacement. If the registry removal committed but its
+   acknowledgement was lost, a retry reserves the empty slot and only records
+   the close. No-op on a closed room."
   ([room] (close-room! room {}))
-  ([room {:keys [close-context?] :or {close-context? true}}]
-   (when (and room (not= :closed (get-in @(:meta room)
-                                         [fork-transfer-state-key :state])))
+  ([room {:keys [deadline-ms] :or {deadline-ms default-close-deadline-ms}}]
+   (when (and room (or (contains? @pending-closes (:incarnation room)) (not (room-closed? room))))
+     (assert-not-run-world-user! room)
      (preparation/assert-not-host-owner! room)
-     (let [removed? (true? (get-in @(:meta room) [fork-transfer-state-key :registry-removed?]))
-           caller-context ec/*execution-context*]
-       (binding [ec/*execution-context* (room-home-ctx room)]
+     (when (spindel/in-run?)
+       (throw (ex-info "close-room! joins: call it from the host"
+                       {:type ::close-in-body :room-id (:id room)})))
+     (if (identical? room (:fork (get @pending-closes (:incarnation room))))
+       ;; settled, its settlement's close left work open: closing it is
+       ;; resuming that close
+       (when-let [open (resume-settlement-close! (:incarnation room) deadline-ms)]
+         {:status :stuck :room-id (:id room) :open open})
+       (let [removed? (true? (get-in @(:meta room) [fork-transfer-state-key :registry-removed?]))]
          (rreg/with-close-reservation!
            room (if removed? :removed :registered)
            (fn [{unregister! :unregister! removal-committed? :removed?}]
-            ;; Preserve the caller's execution bindings for existing teardown
-            ;; bodies; registry capability calls use their original root.
-             (binding [ec/*execution-context* caller-context]
-               (if removed?
-                 (resume-removed-room-close! room)
-                 (let [fence-token* (volatile! nil)
-                       context-required? (and close-context? (not (fork-room? room)))]
-                   (try
-                     (drain-room-listeners! room :close #(vreset! fence-token* %))
-                     (preparation/drain-room! room)
-                     (sandbox-work/close-room-work! room)
-                     (drain-room-runs! room)
-                     (seal-room-quiescence! room :close)
-                     (when context-required? (assert-context-unshared! room))
-                     (leave-all! room)
-                     (release-fork-timers! room)
-                     (binding [ec/*execution-context* (room-home-ctx room)]
-                       (try (unregister!)
-                            (finally
-                              (when (removal-committed?)
-                                (swap! (:meta room) update fork-transfer-state-key assoc
-                                       :registry-removed? true :context-close-required? context-required?)))))
-                    ;; A branchless fork shares its parent's context. The
-                    ;; recorded original obligation controls any later retry.
-                     (finish-room-context-close! room context-required?)
-                     (catch Throwable error
-                       (mark-room-recovery-if-owned! room @fence-token* :close error)
-                       (throw error)))))))))))
-   nil))
+             (if removed?
+             ;; everything was joined before the removal
+               (mark-closed! room)
+               (let [deadline (+ (System/nanoTime) (* 1000000 (long deadline-ms)))
+                     token* (volatile! nil)]
+                 (try
+                   (let [{:keys [token admitted-run-ids]} (begin-room-close! room)
+                         _ (vreset! token* token)
+                       ;; the admitted Runs are asked to stop first: a Run
+                       ;; whose world is one of the `:ctx` forks closed below
+                       ;; reads :cancel-requested, not :abandoned (step 4)
+                         _ (doseq [run-id admitted-run-ids]
+                             (try (agent-run/cancel-room-run! (:id room) run-id)
+                                  (catch Throwable _ nil)))
+                         remaining #(max 0 (quot (- deadline (System/nanoTime)) 1000000))
+                       ;; the forks in the room's world close first; a stuck
+                       ;; one is closed again once the room's world joined
+                         stuck-forks (into [] (filter #(= :stuck (:status (close-room! % {:deadline-ms (remaining)}))))
+                                           (forks-in-world room))
+                       ;; L2/F11: the runtimes of its `:ctx` forks end too;
+                       ;; they stay unsettled and reviewable, and the end of
+                       ;; this room's world discards them (the layer's
+                       ;; parent-ended rule)
+                       ;; one settling right now is reported like a stuck one
+                         stuck-forks (into stuck-forks
+                                           (filter #(= :stuck (:status (close-for-shutdown! % (remaining)))))
+                                         ;; a Run world is its Run's to end (below)
+                                           (remove run-world? (ctx-forks-of room)))
+                       ;; Ending an ancestor world would cascade through the
+                       ;; still-live substrate of an unpublished descendant.
+                         held (into {} (keep (fn [fork]
+                                               (let [open (get-in @(:meta fork) [fork-transfer-state-key :open])]
+                                                 (when (:unpublished-fork open) [(:id fork) open]))))
+                                    stuck-forks)
+                         _ (doseq [lease (preparation/open-leases room)]
+                             (when-let [retry! (:retry-cleanup! lease)] (retry!)))
+                         _ (cancel-room! room admitted-run-ids)
+                       ;; A Run world settles itself: its Run ends it after
+                       ;; its cleanups (an Evaluator's capture reads it
+                       ;; there). Its Run is stopped and joined (once the room
+                       ;; has stopped what it might wait on) before the end of
+                       ;; this room's world would discard it; a Run world
+                       ;; whose Run is still live keeps the room open
+                         live-run-worlds (join-run-world-runs! (filterv run-world? (ctx-forks-of room)) remaining)
+                       ;; a Run world its ended Run left open (a refused
+                       ;; merge reopens it for review) closes like any fork
+                         stuck-forks (into stuck-forks
+                                           (filter #(= :stuck (:status (close-for-shutdown! % (remaining)))))
+                                           (remove #(contains? live-run-worlds (:id %))
+                                                   (filterv run-world? (ctx-forks-of room))))
+                         held (into held (map (fn [[fork-id run-id]] [fork-id {:run run-id}])) live-run-worlds)
+                       ;; forks settled before whose close left work open:
+                       ;; their worlds are released only once it exited, so
+                       ;; this room's world is not ended under them
+                         record-users (join-settlement-record-users! room remaining)
+                         settling (resume-settlement-closes! room (remaining))
+                         open (cond (seq live-run-worlds) {:run-worlds live-run-worlds}
+                                    (seq held) {:unpublished-fork true}
+                                    (seq settling) {:settlement-closes settling}
+                                    (seq record-users) {:settlement-record-users record-users}
+                                    (not (join-run-world-finish! room remaining))
+                                    {:owning-run (:run-id @(:meta room))}
+                                    :else (join-room! room admitted-run-ids deadline))
+                       ;; still stuck: reported, and they stay registered
+                         open-forks (into held (keep (fn [fork]
+                                                       (let [r (close-for-shutdown! fork (remaining))]
+                                                         (when (= :stuck (:status r)) [(:id fork) (:open r)]))))
+                                          (remove #(contains? held (:id %)) stuck-forks))
+                         children (open-child-settlements room remaining)
+                         open (cond-> open
+                                (seq open-forks) (assoc :forks open-forks)
+                                (seq children) (update :settlement-closes merge children))]
+                     (cond
+                       open
+                       (do (swap! (:meta room) update fork-transfer-state-key assoc
+                                  :state :stuck :open open
+                                ;; sticky: a resumed close admits no reply (Q11)
+                                  :replies-refused? true)
+                           (tel/log! {:level :warn :id ::close-stuck
+                                      :data {:room (:id room) :open open}}
+                                     "Room close missed its deadline; the room stays reachable")
+                           {:status :stuck :room-id (:id room) :open open})
+
+                     ;; F11/D3: a closed `:ctx` fork that is not settled
+                     ;; stays registered and addressable (review, merge,
+                     ;; discard); its settlement unregisters it
+                       (unsettled-fork? room)
+                       (do (interpreters/finish-room-cleanup! room)
+                           (mark-closed! room))
+
+                       :else
+                       (do (when (world-owner? room)
+                             (interpreters/finish-room-cleanup! room))
+                           (try (unregister!)
+                                (finally
+                                  (when (removal-committed?)
+                                    (swap! (:meta room) update fork-transfer-state-key assoc
+                                           :registry-removed? true))))
+                           (mark-closed! room))))
+                   (catch Throwable error
+                     (mark-room-recovery-if-owned! room @token* :close error)
+                     (throw error))))))))))))
 
 (defn close-registered-rooms!
-  "Host shutdown boundary: close/drain this root registry's Rooms without
-   prematurely closing a shared executor. Return a process-local cleanup plan
-   for close-shutdown-contexts! AFTER stores are released. Refuse release when
-   work registered an unexpected Room during shutdown; callers may retry.
-   Ingress must already be stopped. No close/drain error is swallowed."
-  [execution-context]
-  (binding [ec/*execution-context* execution-context]
-    (let [rooms (vec (rreg/list-rooms))
-          root (runtime-ctx/root-ctx execution-context)
-          receipt (rreg/shutdown-context-receipt!)]
-      ;; Record BEFORE unregister. The host may retry after partial Room drain;
-      ;; otherwise contexts belonging to earlier unregistered Rooms are lost.
-      (swap! receipt
-             (fn [retained]
-               (reduce (fn [m context]
-                         (let [id (:fork-id context)]
-                           (when-let [previous (get m id)]
-                             (when-not (identical? previous context)
-                               (throw (ex-info "Shutdown context identity changed"
-                                               {:type ::shutdown-context-changed :fork-id id}))))
-                           (assoc m id context)))
-                       retained (concat [root execution-context] (map :ctx rooms)))))
-      (doseq [room rooms]
-        (close-room! room {:close-context? false}))
-      (when-let [remaining (seq (rreg/list-rooms))]
-        (throw (ex-info "Rooms were registered while shutdown was draining"
-                        {:type ::shutdown-not-quiescent
-                         :room-ids (mapv :id remaining)})))
-      {:receipt receipt
-       :contexts (conj (vec (remove #(identical? root %) (vals @receipt))) root)})))
-
-(defn close-shutdown-contexts!
-  "Finish an owned host shutdown plan after stores are released. Children go
-   first, owning root executor last; acknowledge only successful physical close.
-   The receipt is a host atom captured before closure, so root acknowledgement
-   needs no access to an already closed ExecutionContext."
-  [{:keys [contexts receipt]}]
-  (doseq [execution-context contexts]
-    (ctx/close-context! execution-context)
-    (swap! receipt
-           #(if (identical? execution-context (get % (:fork-id execution-context)))
-              (dissoc % (:fork-id execution-context)) %)))
-  nil)
+  "Host shutdown: close every registered Room against one deadline
+   (`:deadline-ms`, default `default-close-deadline-ms`). Every room is first
+   asked to stop (a close with no wait), then each one not yet closed is joined
+   with the time left. Ingress must already be stopped. Returns
+   `{:closed [room-id …] :stuck {room-id open}}`; a stuck room stays
+   registered and reachable for a later close."
+  ([] (close-registered-rooms! {}))
+  ([{:keys [deadline-ms] :or {deadline-ms default-close-deadline-ms}}]
+   (let [deadline (+ (System/nanoTime) (* 1000000 (long deadline-ms)))
+         ;; Run worlds last: the close of the room each forks stops and
+         ;; joins its Run, which settles it after its cleanups (an
+         ;; Evaluator's capture reads it there); one closed first would be
+         ;; released under them
+         rooms (let [all (rreg/list-rooms)]
+                 (into (vec (remove run-world? all)) (filter run-world?) all))]
+     (doseq [room rooms
+             :when (not (run-world? room))]
+       (when-not (room-closed? room)
+         (close-for-shutdown! room 0)))
+     (let [result
+           (reduce (fn [acc room]
+                     (let [live-run (when (and (run-world? room) (not (room-closed? room)))
+                                      (let [id (:run-id @(:meta room))]
+                                        (when (some #(= id (:run/id %)) (agent-run/active-runs)) id)))
+                           result (cond
+                                    ;; its Run outlived its parent's close: not closed under it
+                                    live-run {:status :stuck :open {:run live-run}}
+                                    (room-closed? room) nil
+                                    :else (close-for-shutdown! room (max 0 (quot (- deadline (System/nanoTime)) 1000000))))]
+                       (if (= :stuck (:status result))
+                         (assoc-in acc [:stuck (:id room)] (:open result))
+                         (update acc :closed conj (:id room)))))
+                   {:closed [] :stuck {}}
+                   rooms)
+           ;; Ingress has stopped, but admitted work may have registered another
+           ;; room while joining, including a replacement with the same id.
+           late (into #{} (comp (remove room-closed?) (map :id)
+                                (remove #(contains? (:stuck result) %)))
+                      (rreg/list-rooms))]
+       (if (seq late)
+         {:closed (filterv #(not (contains? late %)) (:closed result))
+          :stuck (merge (:stuck result) (zipmap late (repeat {:registered-during-shutdown true})))}
+         result)))))
 
 ;; ============================================================================
 ;; Drivers — §5.5 (multi-channel event sources alongside the inbox)
@@ -1390,294 +1719,1078 @@
 ;; ============================================================================
 ;; Combinators — the asymmetric algebra
 ;;
-;; ask uses a stub asker {:id :inbox} (not a full Participant) — no spin is
-;; spawned, so there is no per-ask leak. The asker is registered just long
+;; ask uses a stub asker {:id :inbox-sub} (not a full Participant) — no task
+;; is started, so there is no per-ask leak. The asker is registered just long
 ;; enough for the reply to be routed, then dissoc'd.
 ;; ============================================================================
 
+(defn- register-asker!
+  "Host side of `ask`: a position on [:to asker-id] at the log's tail, and the
+   stub registered under the Room's lock (transfer either sees it or fences
+   the ask first)."
+  [room request failure]
+  (with-room-lock room
+    (ensure-room-work-admitted! room :ask)
+    (let [asker-id (:from request)
+          sub (bus/subscribe! (:bus room) [:to asker-id])]
+      (swap! (:participants room) assoc asker-id
+             {:id asker-id :inbox-sub sub :request-id (:id request) :failure failure})
+      sub)))
+
 (defn ask
-  "Send a message to target-id and await their reply. Returns Spin[Message].
-   The asker is a transient bus subscription on [:to asker-id] — no spin
-   spawned beyond the await.
+  "Send a message to target-id and await their reply. Returns a computation
+   (`spindel/spin`) of the reply Message. The asker reads a position on
+   [:to asker-id] taken before the message is posted, so the reply cannot be
+   missed. A native preparation cleanup failure in the target fails the ask
+   with :dvergr.runtime.preparation/cleanup-failed before model execution.
 
    `msg-spec` is `{:content str & opts}` where `:metadata` (optional) is
    attached to the dispatched Message — used by agent handlers that pull
    per-session state (chat-ctx, source provenance) from the envelope."
   [room target-id msg-spec]
-  (sp/spin
+  (spindel/spin
    (let [asker-id (keyword (str "ask-" (random-uuid)))
-         asker-sub (with-room-lock room
-                     (ensure-room-work-admitted! room :ask)
-                     (let [sub (binding [ec/*execution-context* (:ctx room)]
-                                 (bus/subscribe! (:bus room) [:to asker-id]))]
-                        ;; Register the stub under the same lifecycle lock, so
-                        ;; transfer either sees it or fences the ask first.
-                       (swap! (:participants room) assoc asker-id
-                              {:id asker-id :inbox-sub sub})
-                       sub))]
-      ;; try/finally so the transient subscription + stub are reclaimed on BOTH
-      ;; a normal reply AND cancellation. spindel's cancel-spin! unwinds a spin
-      ;; suspended at this `await` through the finally — and reaches here even
-      ;; when the ask is wrapped in comb/timeout/race — so a cancelled ask never
-      ;; leaks its bus subscription.
+         request (message asker-id target-id (:content msg-spec) nil (:metadata msg-spec))
+         failure (spindel/deferred (spindel/current-world))
+         asker-sub (host/blocking (register-asker! room request failure))]
+     ;; try/finally so the stub is reclaimed on BOTH a normal reply AND
+     ;; cancellation (a race loser, a timeout): cancellation unwinds the run
+     ;; suspended at the await through the finally.
      (try
-       (post! room (message asker-id target-id (:content msg-spec) nil
-                            (:metadata msg-spec)))
-        ;; Take exactly one message off the asker's subscription.
-       (let [[reply _rest] (sp/await (anext (:aseq asker-sub)))]
-         reply)
+       (post room request)
+       (let [result (spindel/await-any [(:position asker-sub) failure])]
+         (if (instance? Throwable result) (throw result) (first result)))
        (finally
-         (bus/unsubscribe! asker-sub)
          (swap! (:participants room) dissoc asker-id))))))
 
 (defn fan-out
-  "Parallel ask to all targets; await all replies. Returns Spin[Vector[Message]]."
+  "Parallel ask to all targets; await all replies. Returns a computation of
+   the vector of replies."
   [room targets msg-spec]
-  (sp/spin
-   (sp/await (apply comb/parallel (mapv #(ask room % msg-spec) targets)))))
+  (spindel/spin
+   (spindel/await-all (mapv #(ask room % msg-spec) targets))))
 
 (defn race
-  "Send to all targets; return the first reply. Losers cancelled."
+  "Send to all targets; return the first reply. The losers lose the race's
+   demand, so their asks are cancelled."
   [room targets msg-spec]
-  (sp/spin
-   (sp/await (apply comb/race (mapv #(ask room % msg-spec) targets)))))
+  (spindel/spin
+   (spindel/await-any (mapv #(ask room % msg-spec) targets))))
 
 (defn quorum
-  "Send to all targets; return the first n replies."
+  "Send to all targets; return the first n replies (in arrival order). The
+   asks still pending then are cancelled."
   [room targets msg-spec n]
-  (sp/spin
-   (let [d         (sync/create-deferred (:ctx room))
-         collected (atom [])]
-     (doseq [target targets]
-       (sp/spawn!
-        (sp/spin
-         (let [reply   (sp/await (ask room target msg-spec))
-               current (swap! collected conj reply)]
-           (when (= n (count current))
-             (sync/deliver! d current))))))
-     (sp/await d))))
+  (spindel/spin
+   (loop [pending (into {} (map (fn [target]
+                                  [target (spindel/spin [target (spindel/await (ask room target msg-spec))])]))
+                        targets)
+          replies []]
+     (if (or (>= (count replies) n) (empty? pending))
+       replies
+       (let [[target reply] (spindel/await-any (vec (vals pending)))]
+         (recur (dissoc pending target) (conj replies reply)))))))
 
 (defn pipeline
   "Chain ask through targets: each reply becomes the next's content."
   [room targets msg-spec]
-  (sp/spin
+  (spindel/spin
    (loop [remaining       targets
           current-content (:content msg-spec)
           last-reply      nil]
      (if (empty? remaining)
        last-reply
-       (let [reply (sp/await (ask room (first remaining)
-                                  {:content current-content}))]
+       (let [reply (spindel/await (ask room (first remaining)
+                                       {:content current-content}))]
          (recur (rest remaining) (:content reply) reply))))))
 
 ;; ============================================================================
 ;; Forking — the substrate primitive enabling speculation
 ;; ============================================================================
+;;
+;; Two kinds (spec F1):
+;;
+;; `:none` — a message-only probe in its parent's world under an owner task
+;; of its own there (D1); merge appends its log to the parent's, discard
+;; drops it. Its settlement claim is a host record in its meta.
+;;
+;; `:ctx` — a host fork of the parent's world, owned by the parent's root
+;; scope, made by Spindel's yggdrasil layer (`org.replikativ.spindel.yggdrasil`):
+;; the layer records each store's base at the fork and branches a store the
+;; first time the fork resolves it. The fork room owns its world and runs a
+;; runtime owner of its own (F9: the parent's, fork-local, is retired in the
+;; fork). The layer's settlement record is the one claim (F3): merge (stop,
+;; precheck, merge, close: F5), discard, and the layer's own discard when the
+;; parent's world ends (F11).
+
+;; the layer's lifecycle work (cleanup, the parent-ended discard) runs on the
+;; host executor, off the worlds' processing threads (§2.5)
+(defonce ^:private layer-executor (do (ygg/set-executor! host-scope/settle!) true))
+
+;; F6a: the durable fork rows, wallets and store grants of `:ctx` forks are
+;; `dvergr.system.forks`.
+
+(defn ^:no-doc fork-row
+  "The durable row of fork `fork-id` (F6a), or nil."
+  [fork-id]
+  (sdb/fork-row fork-id))
+
+;; ---------------------------------------------------------------------------
+;; The settlement record
+
+(def ^:private none-claim-key
+  "A `:none` fork's settlement claim in its meta: {:op :merged|:discarded
+   :parent id :status :settling|:settled}."
+  ::none-settlement)
+
+(defn fork-handle
+  "The layer `Fork` of a `:ctx` fork room (its settlement record and world),
+   or nil. Process-local: it holds settlement authority and is never stored
+   durably."
+  [room]
+  (:fork-handle room))
+
+(defn fork-status
+  "The layer settlement status of a `:ctx` fork room (`:open`, `:settling`,
+   `:incomplete`, `:merged`, `:discarded`, `:transferred`, `:partitioned`),
+   or nil for a room that is not one."
+  [room]
+  (some-> (fork-handle room) ygg/status :status))
+
+(defn- unsettled-fork?
+  "Whether `room` is a `:ctx` fork whose settlement is not terminal."
+  [room]
+  (contains? #{:open :settling :incomplete :transferred :partitioned} (fork-status room)))
+
+(defn settlement-descriptor
+  "The plain-data descriptor of a layer settlement record `f` (a `:ctx`
+   fork's `Fork`, or a leaf of its partition), pinned (D1; simmis persists
+   it as EDN):
+
+   - `:fork/id`, `:fork/settlement-id` — the record's id (a leaf's is
+     deterministic: `org.replikativ.spindel.yggdrasil/leaf-id` of its root
+     and its leaf key); the same uuid twice, the second the name simmis keys
+     components by
+   - `:fork/root-id` — a leaf's partitioned root, else nil
+   - `:fork/leaf` — a leaf's caller-chosen key, else nil
+   - `:fork/systems` — `{sid meta}` of the systems the record settles
+   - `:fork/status` — `:open` `:settling` `:incomplete` `:merged`
+     `:discarded` `:transferred` `:partitioned`
+   - `:fork/owner` — the owner a transfer named, else nil
+   - `:fork/room-id`, `:fork/parent-id` — the fork room and its parent room
+   - `:fork/hook-status` — `:pending` `:failed` `:completed`, or nil
+   - `:fork/locators` — per system its base and, once materialized,
+     `:branch` or Geschichte's physical `:workspace-id` (F6a)"
+  [f]
+  (let [d (ygg/describe f)
+        metas (systems/metas (:world f))
+        scope (or (:systems d) (keys metas))]
+    {:fork/id (:fork/id d)
+     :fork/settlement-id (:fork/id d)
+     :fork/root-id (:partition-of d)
+     :fork/leaf (:leaf d)
+     :fork/systems (select-keys metas scope)
+     :fork/status (:status d)
+     :fork/owner (:owner d)
+     :fork/room-id (get-in d [:meta :room-id])
+     :fork/parent-id (get-in d [:meta :parent-id])
+     :fork/hook-status (:hook-status d)
+     :fork/locators (:locators d)}))
+
+(defn fork-descriptor
+  "The pinned plain-data descriptor (`settlement-descriptor`) of a `:ctx`
+   fork room's settlement record, or nil for a room that is not one."
+  [room]
+  (some-> (fork-handle room) settlement-descriptor))
+
+(defn- settlement-of
+  "The settlement an operation names: {:op :merged :parent id} or {:op
+   :discarded}."
+  [fork operation]
+  (case operation
+    (:merge :merged) {:op :merged :parent (:parent-id fork)}
+    (:discard :discarded) {:op :discarded}
+    nil))
+
+(defn settlement
+  "How `fork` was settled: {:op :merged :parent id} or {:op :discarded}, or
+   nil while it is not. A `:ctx` fork's is its layer record's terminal
+   status."
+  [fork]
+  (if-let [f (fork-handle fork)]
+    (settlement-of fork (:status (ygg/status f)))
+    (let [c (get @(:meta fork) none-claim-key)]
+      (when (= :settled (:status c)) (dissoc c :status)))))
+
+(defn settlement-claim
+  "The settlement an attempt holds on `fork` (in progress, left
+   `:incomplete`, or completed), or nil."
+  [fork]
+  (if-let [f (fork-handle fork)]
+    (let [{:keys [status operation]} (ygg/status f)]
+      (case status
+        (:settling :incomplete) (settlement-of fork operation)
+        (:merged :discarded) (settlement-of fork status)
+        nil))
+    (some-> (get @(:meta fork) none-claim-key) (dissoc :status))))
+
+(defn- claim-none!
+  "Claim a `:none` fork's settlement as `settlement`. Returns nil when this
+   attempt holds it, else the claim that does."
+  [fork settlement]
+  (let [[old _] (swap-vals! (:meta fork)
+                            #(if (get % none-claim-key)
+                               %
+                               (assoc % none-claim-key (assoc settlement :status :settling))))]
+    (some-> (get old none-claim-key) (dissoc :status))))
+
+(defn- end-none!
+  "End the `:none` fork's claim: settled, or given back after a failure."
+  [fork completed?]
+  (swap! (:meta fork) #(if completed?
+                         (assoc-in % [none-claim-key :status] :settled)
+                         (dissoc % none-claim-key)))
+  nil)
+
+(defn- ctx-forks-of
+  "The registered `:ctx` forks of `room` whose runtime has not been closed."
+  [room]
+  (filterv #(and (fork-handle %) (= (:id room) (:parent-id %)) (not (room-closed? %)))
+           (rreg/list-rooms)))
+
+(defn unsettled-forks
+  "The registered `:ctx` forks of `room` whose settlement is not terminal,
+   closed ones included (F11: they stay reviewable until settled)."
+  [room]
+  (filterv #(and (= (:id room) (:parent-id %)) (unsettled-fork? %)) (rreg/list-rooms)))
+
+(defn stop-forks!
+  "Daemon stop (F11): every registered `:ctx` fork that is not settled has
+   its settlement record abandoned to boot cleanup
+   (`dvergr.substrate.systems/abandon!`; its branches and stores stay, its
+   durable row stays non-terminal, F6a), then its runtime closed and its
+   wallet's remainder returned (B2). The records are abandoned first, the
+   outermost fork of each tree only (the layer takes its forks with it):
+   closing a fork's world is the end of its own forks' parent, which would
+   start discarding them. Returns `{:abandoned [id …] :not-abandoned [id …]
+   :stuck {id open} :held {id run-id}}`; `:not-abandoned` names forks whose
+   record was not open, transferred or incomplete when the stop came, or
+   that a settlement took before the layer could abandon them.
+
+   A Run's world is its Run's to end (`close-room!`): the Runs of the Run
+   worlds are stopped and joined first, so each settles its world after its
+   cleanups. A fork tree holding a Run world whose Run is still live is left
+   untouched, its forks neither abandoned nor closed, and reported under
+   `:held` (`{fork-id run-id}`): the stop is not done, a later one resumes.
+   One deadline (`:deadline-ms`) covers the joins and every fork's close."
+  ([] (stop-forks! {}))
+  ([{:keys [deadline-ms] :or {deadline-ms default-close-deadline-ms}}]
+   (let [deadline (+ (System/nanoTime) (* 1000000 (long deadline-ms)))
+         ;; A Run world is its Run's to end (close-room!): its Run is stopped
+         ;; and joined first, so it settles its world after its cleanups
+         ;; (an Evaluator's capture), before the world's record is abandoned
+         ;; or its runtime closed. A tree holding a Run world whose Run is
+         ;; still live is left as it is (stuck), for a later stop.
+         live (join-run-world-runs! (filterv #(and (run-world? %) (not (room-closed? %))) (rreg/list-rooms))
+                                    #(max 0 (quot (- deadline (System/nanoTime)) 1000000)))
+         unsettled (filterv unsettled-fork? (rreg/list-rooms))
+         by-id (into {} (map (juxt :id identity)) unsettled)
+         root-of (fn root-of [f] (if-let [p (get by-id (:parent-id f))] (root-of p) f))
+         held-roots (into #{} (keep #(some-> (get by-id %) root-of :id)) (keys live))
+         forks (filterv #(not (contains? held-roots (:id (root-of %)))) unsettled)
+         abandoned (into {}
+                         (keep (fn [f]
+                                 (when (identical? f (root-of f))
+                                   [(:id f) (and (contains? #{:open :transferred :incomplete} (fork-status f))
+                                                 (systems/abandon! (fork-handle f)))])))
+                         forks)]
+     (reduce
+      (fn [acc fork]
+        (let [r (close-for-shutdown! fork (max 0 (quot (- deadline (System/nanoTime)) 1000000)))
+              acc (if (get abandoned (:id (root-of fork)))
+                    (update acc :abandoned conj (:id fork))
+                    (update acc :not-abandoned conj (:id fork)))]
+          (if (= :stuck (:status r))
+            (assoc-in acc [:stuck (:id fork)] (:open r))
+            (do
+                  ;; its wallet's close is only asked for here: the daemon's
+                  ;; drain (`dvergr.resource.lifecycle/drain!`) waits for all
+                  ;; of them at once
+              (try (forks/return! (:id (fork-handle fork)))
+                   (catch Throwable t
+                     (tel/log! {:level :warn :id ::fork-wallet-not-returned
+                                :data {:room (:id fork) :error (ex-message t)}}
+                               "A fork's wallet could not be closed at stop; boot recovery seals it")))
+                  ;; its record left the process (boot cleanup owns it now):
+                  ;; the closed fork room leaves the registry with its daemon
+              (when (get abandoned (:id (root-of fork)))
+                (rreg/unregister! (:id fork)))
+              acc))))
+      {:abandoned [] :not-abandoned [] :stuck {} :held live}
+          ;; children before their parents
+      (sort-by #(- (count (str (:slug %)))) forks)))))
+
+(defn- post-event! [room event]
+  ;; A settlement callback can finish after its daemon's plane has stopped.
+  (try (peer-bus/post! (bus/relay-target (:bus room)) event)
+       (catch Throwable t
+         (tel/log! {:level :error :id ::fork-event-failed :error t
+                    :data {:type (:type event) :room (:dvergr/origin event)}}))))
+
+(defn- fork-settled!
+  "A `:ctx` fork's settlement completed: it leaves the registry and the fork
+   topology, is recorded closed, and `event` is posted."
+  [fork event]
+  (try (rreg/untrack-fork! (:id fork) (:id (fork-handle fork)))
+       (catch Throwable t
+         (tel/log! {:level :warn :id ::untrack-fork-failed :data {:room (:id fork) :error (ex-message t)}})))
+  (when (identical? fork (rreg/lookup (:id fork)))
+    (rreg/unregister! (:id fork)))
+  ;; settled: nothing reviews its closed state any more
+  (systems/forget-world-state! (:ctx fork))
+  (mark-closed! fork)
+  (post-event! fork event))
+
+(defn- assert-settlement-close-joined! [fork]
+  (let [open (:open (get @pending-closes (:incarnation fork)))
+        cleanup (:cleanup (ygg/status (fork-handle fork)))]
+    (when (or open (#{:pending :failed} cleanup))
+      (throw (ex-info "Fork settlement close requires recovery"
+                      {:type ::settlement-close-pending :fork/id (:id fork)
+                       :open open :cleanup cleanup})))))
+
+(defn- project-parent-ended-run! [fork reason]
+  (when-let [{:keys [id room-id incarnation]} (:dvergr/recorded-run @(:meta fork))]
+    (let [record (rreg/lookup room-id)
+          project! #(agent-run/update-durable-settlement! record id :discarded reason)]
+      (when-not (and record (= incarnation (:incarnation record)))
+        (throw (ex-info "The Run's original record room is unavailable"
+                        {:type ::settlement-record-unavailable :run/id id :room-id room-id
+                         :incarnation incarnation})))
+      (if (or (and (world-owner? record)
+                   (some #(identical? (:ctx record) %) (rest (fork-world-ancestry fork))))
+              (identical? record (:record-room (get @pending-closes (:incarnation fork)))))
+        ;; The ancestor obligation or a previously admitted receipt retains it.
+        (project!)
+        (with-settlement-record-use!
+          record fork
+          (fn []
+            ;; A failed write hands custody from this lease to the recovery
+            ;; receipt before the lease exits and the record room can close.
+            (track-settlement-close! fork :discard record)
+            (project!)))))))
+
+(defn- settlement-hooks!
+  "What a settled fork owes beyond the layer (`dvergr.system.forks/settled!`):
+   on a merge into a durable room the grants of the adopted child-only
+   stores are committed (F8); the wallet's remainder returns (B2). The
+   discarded child-only stores were deleted by their `:cleanup` (the layer
+   runs it before this hook). A fork the layer discarded by itself (its
+   parent's world ended, its parent's discard cascaded) records its Run's
+   status here; an explicit merge or discard records it with its caller's
+   reason (`dvergr.rooms.forks`). The fork row's terminal status is the
+   layer's journal."
+  [operation fork payload]
+  (let [into-fork? (when-let [parent (rreg/lookup (:parent-id fork))]
+                     (some? (fork-handle parent)))]
+    (forks/settled! operation (:id (fork-handle fork)) payload into-fork?))
+  (when (and (= :discard operation) (#{:parent-ended :parent-discarded} (:reason payload)))
+    (project-parent-ended-run! fork (:reason payload))))
+
+(defn- fork-discarded!
+  "The layer's `:on-discard` of a `:ctx` fork room."
+  ([fork published? payload]
+   (fork-discarded! fork published? payload nil))
+  ([fork published? payload {:keys [record-room mark-pending! after-discard!]}]
+   (try
+     (when record-room (track-settlement-close! fork :discard record-room))
+     (when mark-pending! (mark-pending!))
+     (assert-settlement-close-joined! fork)
+     (settlement-hooks! :discard fork payload)
+     (when (and published?
+                (or (identical? fork (rreg/lookup (:id fork)))
+                    (not (room-closed? fork))))
+       (fork-settled! fork {:type :dvergr/fork-discarded
+                            :dvergr/origin (:id fork)
+                            :reason (:reason payload)}))
+     (when after-discard! (after-discard!))
+     (swap! pending-closes dissoc (:incarnation fork))
+     (catch Throwable t
+       (when published? (track-settlement-close! fork :discard))
+       (throw t)))))
+
+;; ---------------------------------------------------------------------------
+;; Runtime of a `:ctx` fork room: stop (F5) and restart
+
+;; incarnation -> {key (fn [room])}: how each part of a room's runtime that
+;; was started in it (a message projection, a facts watcher, …) is started
+;; again after the runtime was stopped and its merge refused
+(defonce ^:private runtime-restarts (atom {}))
+
+(defn add-runtime-restart!
+  "Register `(f room)` as how the runtime part `key` of `room` starts again
+   when the room's runtime is rebuilt (F5's restart after a refused merge):
+   every part a room's runtime runs, beyond its participants, listeners and
+   bus relay, registers itself when it starts. Dropped with the room's
+   incarnation. Host only."
+  [room key f]
+  (let [inc-id (:incarnation room)
+        [old _] (swap-vals! runtime-restarts assoc-in [inc-id key] f)]
+    (when-not (contains? old inc-id)
+      (room-scope/on-end! (:ctx room) (:scope room) #(swap! runtime-restarts dissoc inc-id))))
+  nil)
+
+(defn remove-runtime-restart!
+  "Withdraw the runtime part `key` of `room` (it was stopped on purpose)."
+  [room key]
+  (swap! runtime-restarts update (:incarnation room) dissoc key)
+  nil)
+
+(defn- stop-fork-runtime!
+  "F5's stop: fence admission, cancel the fork's listeners, participants,
+   host operations and admitted Runs, cancel its runtime owner and join all
+   of it against one deadline. The world is not released (its state and
+   chat context survive). Records what `restart-fork-runtime!` restores; a
+   repeated stop (after a stuck one) cancels and joins again. Returns nil,
+   or {:status :stuck :open …}."
+  [fork operation deadline-ms]
+  (let [deadline (+ (System/nanoTime) (* 1000000 (long deadline-ms)))
+        remaining #(max 0 (quot (- deadline (System/nanoTime)) 1000000))]
+    (when-not (::stopped @(:meta fork))
+      (let [participants (vec (keep (fn [[id p]] (when-let [fac (:factory p)] [id fac]))
+                                    @(:participants fork)))
+            listeners (drain-room-listeners! fork operation)
+            work-fence (try (sandbox-work/close-room-work! fork)
+                            (catch Throwable error
+                              (swap! (:meta fork) assoc ::stopped
+                                     {:participants participants :listeners listeners
+                                      :work-fence (:fence (ex-data error))})
+                              (throw error)))]
+        (swap! (:meta fork) assoc ::stopped
+               {:participants participants :listeners listeners :work-fence work-fence})))
+    (let [admitted (get-in @(:meta fork) [fork-transfer-state-key :admitted-run-ids])
+          owner (runtime-owner fork)]
+      (doseq [run-id admitted]
+        (try (agent-run/cancel-room-run! (:id fork) run-id)
+             (catch Throwable t
+               (tel/log! {:level :warn :id ::run-cancel-failed
+                          :data {:room (:id fork) :run run-id :error (ex-message t)}}))))
+      (leave-all! fork)
+      (preparation/cancel-room! fork)
+      (let [;; the bounded close's own result: a zero-timeout join snapshot
+            ;; races its registration on a no-inline thread
+            owner-joined? (if owner (room-scope/close! owner (remaining)) true)
+            _ (preparation/join-room! fork (remaining))
+            live (into #{} (map :run/id) (agent-run/active-runs (:id fork)))
+            runs (set/intersection (set admitted) live)
+            open (cond-> {}
+                   (not owner-joined?) (assoc :world :runtime-running)
+                   (seq (preparation/open-leases fork))
+                   (assoc :host-operations (mapv #(select-keys % [:id :kind :agent-id])
+                                                 (preparation/open-leases fork)))
+                   (seq runs) (assoc :runs runs))]
+        (if (seq open)
+          {:status :stuck :open open}
+          (do (seal-room-quiescence! fork operation) nil))))))
+
+(defn- restart-fork-runtime!
+  "F5's restart after a refused merge (the world was unsealed): the runtime
+   is rebuilt as construction builds it: a new runtime owner, the bus's
+   relay resumed, admission reopened, the listeners reinstalled, the
+   participants rejoined from their factories, and every other part
+   started in the fork (projections, facts watchers, …:
+   `add-runtime-restart!`) started again. One-shot work it ran (admitted
+   Runs, background asks) was cancelled by the stop and stays ended."
+  [fork]
+  (let [{:keys [participants listeners work-fence]} (::stopped @(:meta fork))
+        w (:ctx fork)
+        owner (room-scope/start! w)
+        token (get-in @(:meta fork) [fork-transfer-state-key :token])]
+    (reset! (:runtime fork) owner)
+    (bus/restart-relay! (:bus fork) #(room-scope/spawn! w owner %))
+    (when-not (agent-run/recover-room-admission!
+               fork
+               (fn []
+                 (with-room-lock fork
+                   (when (and (= token (get-in @(:meta fork) [fork-transfer-state-key :token]))
+                              (or (nil? work-fence) (sandbox-work/recover-room-work! fork work-fence)))
+                     (swap! (:meta fork) #(dissoc % fork-transfer-state-key ::stopped))
+                     true))))
+      (throw (ex-info "The fork's lifecycle changed while it was restarted"
+                      {:type ::fork-restart-failed :fork/id (:id fork)})))
+    (restore-room-listeners! fork listeners)
+    (doseq [[_ fac] participants]
+      (join fork (fac w)))
+    ;; every other part of the runtime started in the fork (its projections,
+    ;; facts watchers, …) starts again as it registered
+    (doseq [[k f] (get @runtime-restarts (:incarnation fork))]
+      (try (f fork)
+           (catch Throwable t
+             (tel/log! {:level :error :id ::runtime-part-not-restarted
+                        :data {:room (:id fork) :part k :error (ex-message t)}}
+                       "A part of a fork's runtime could not be started again"))))
+    nil))
+
+;; fork id -> the `:ctx` fork whose settlement's close left work open: its
+;; host operations or admitted Runs had not exited, so its world was not
+;; released (its stores are not cleaned under them). The settlement's
+;; decision stands; this is the close's recovery owner
+;; (`resume-settlement-closes!`): a later close of the fork's parent, the
+;; daemon's stop.
+(defonce ^:private pending-closes (atom {}))
+
+(defn- track-settlement-close!
+  ([fork operation] (track-settlement-close! fork operation nil))
+  ([fork operation record-room]
+   (swap! pending-closes update (:incarnation fork)
+          #(cond-> (or % {:fork fork :operation operation :lock (Object.)})
+             record-room (assoc :record-room record-room)))))
+
+(defn- close-fork-world!
+  "Close a `:ctx` fork room's runtime as its settlement's close: fence it
+   unless a stop already did, cancel what it runs, join its host operations
+   and admitted Runs, and only then release its world and join it, all
+   against `deadline-ms`. A host operation or Run still running at the
+   deadline keeps the world unreleased: the layer then defers the stores'
+   cleanup to the world's completion, which comes only once this close is
+   resumed (`resume-settlement-closes!`), so nothing is cleaned under live
+   work. It stays registered: its settlement unregisters it. Returns nil, or
+   what is still open."
+  [fork operation deadline-ms]
+  (let [deadline (+ (System/nanoTime) (* 1000000 (long deadline-ms)))
+        remaining #(max 0 (quot (- deadline (System/nanoTime)) 1000000))]
+    (let [open
+          (try
+            (when-not (get @(:meta fork) fork-transfer-state-key)
+              (begin-room-quiescence! fork operation))
+            (let [admitted (set (get-in @(:meta fork) [fork-transfer-state-key :admitted-run-ids]))
+                  _ (cancel-room! fork admitted)
+                  leases (preparation/join-room! fork (remaining))
+                  runs-joined? (join-room-runs! fork admitted remaining)
+                  owner-joined? (join-run-world-finish! fork remaining)]
+              (or (when (or (seq leases) (not runs-joined?) (not owner-joined?))
+                    (cond-> (open-obligations fork admitted false)
+                      (not owner-joined?) (assoc :owning-run (:run-id @(:meta fork)))))
+                  (join-room! fork admitted deadline)))
+            (catch Throwable t
+              {:close-error (ex-message t)}))]
+      (if open
+        (swap! pending-closes update (:incarnation fork)
+               #(assoc (or % {:fork fork :operation operation :lock (Object.)}) :open open))
+        (swap! pending-closes
+               #(if (contains? % (:incarnation fork)) (assoc-in % [(:incarnation fork) :open] nil) %)))
+      open)))
+
+(defn- before-fork-store-cleanup! [fork operation]
+  ;; The adapter invokes this for explicit and parent-ended settlements,
+  ;; including one whose world completed before settlement started.
+  (when-not (or (room-closed? fork) (::settlement-runtime-closed? @(:meta fork)))
+    (when-let [open (close-fork-world! fork operation default-close-deadline-ms)]
+      (throw (ex-info "Fork runtime is still closing" {:open open})))
+    (try
+      (interpreters/finish-room-cleanup! fork)
+      (swap! (:meta fork) assoc ::settlement-runtime-closed? true)
+      (catch Throwable t
+        (track-settlement-close! fork operation)
+        (throw (ex-info "Fork interpreter cleanup is incomplete"
+                        {::runtime-open {:interpreter-cleanup (ex-message t)}} t)))))
+  nil)
+
+(defn- resume-settlement-close!
+  "Retry the outstanding runtime close and layer cleanup of a fork incarnation."
+  [incarnation deadline-ms]
+  (when-let [{:keys [fork operation lock]} (get @pending-closes incarnation)]
+    (locking lock
+      (when-let [{:keys [open]} (get @pending-closes incarnation)]
+        (let [f (fork-handle fork)
+              deadline (+ (System/nanoTime) (* 1000000 (long deadline-ms)))]
+          (if (= :settling (:status (ygg/status f)))
+            {:settling true}
+            (or (when open (close-fork-world! fork operation deadline-ms))
+                (let [remaining (max 0 (quot (- deadline (System/nanoTime)) 1000000))
+                      error (try (ygg/await-settlement! f remaining) nil
+                                 (catch Exception e (ex-message e)))
+                      report (settlement-report fork)]
+                  (if (:complete? report)
+                    (do (swap! pending-closes dissoc incarnation) nil)
+                    {:settlement report :error error})))))))))
+
+(defn resume-settlement-closes!
+  "HOST: resume the closes that settlements left open
+   (`close-fork-world!`): of forks owned by the parent or Run record Room.
+   Pass a Room for its exact incarnation, its id, or nil for every fork,
+   each against `deadline-ms`. A close that completes releases the
+   fork's world, and the layer then runs the cleanup it deferred. Returns
+   `{fork-id open}` of those still open (empty when none)."
+  [owner deadline-ms]
+  (into {}
+        (keep (fn [[incarnation {:keys [fork record-room]}]]
+                (when (cond
+                        (nil? owner) true
+                        (map? owner) (or (identical? owner record-room)
+                                         (identical? (:ctx owner) (systems/parent-world (:ctx fork))))
+                        :else (or (= owner (:parent-id fork)) (= owner (:id record-room))))
+                  (when-let [open (resume-settlement-close! incarnation deadline-ms)]
+                    [(:id fork) open]))))
+        @pending-closes))
+
+(defn settlement-report
+  "What the settlement of `:ctx` fork `fork` acknowledged, from its layer
+   record: `:decision` (the record's status: `:open`, `:merged`,
+   `:discarded`, `:incomplete`, ...), `:runtime` (`:closed`, or what its
+   close left open: `{:open ...}`), `:cleanup` of its stores (`:done`,
+   `:pending` until its world completes, `:failed`) and `:hook` (the
+   settlement hook: `:completed`, `:failed`, `:pending`). `:complete?` when
+   the layer acknowledged settlement and runtime close finished. Outstanding
+   direct child obligations appear under `:pending-children`. Nil for a fork
+   without a layer record."
+  [fork]
+  (when-let [f (fork-handle fork)]
+    (let [{:keys [status cleanup hook-status close-report last-error hook-error pending-children acknowledged?]} (ygg/status f)
+          pending (get @pending-closes (:incarnation fork))
+          runtime (cond
+                    (:open pending) {:open (:open pending)}
+                    (and (= :failed cleanup) (::runtime-open (ex-data last-error)))
+                    {:open (::runtime-open (ex-data last-error))}
+                    (and close-report (nil? pending) (not (spindel/complete? (:ctx fork))))
+                    {:open close-report}
+                    (not (spindel/complete? (:ctx fork))) {:open {:world :running}}
+                    (and (#{:settling :merged :discarded} status)
+                         (not (room-closed? fork))
+                         (not (::settlement-runtime-closed? @(:meta fork))))
+                    {:open {:interpreter-cleanup :pending}}
+                    :else :closed)]
+      (cond-> {:decision status
+               :runtime runtime
+               :cleanup cleanup
+               :hook hook-status
+               :complete? (and (true? acknowledged?) (= :closed runtime))}
+        (seq pending-children) (assoc :pending-children pending-children)
+        (= ::settlement-record-unavailable (:type (ex-data hook-error)))
+        (assoc :hook-error (ex-data hook-error))))))
+
+(defn- fork-new-entries
+  "What a fork's bus logged after the fork point (host data, read before
+   its world is released)."
+  [fork]
+  (let [forked-at (or (:forked-at-len fork) 0)
+        fork-log (log fork)]
+    (when (> (count fork-log) forked-at) (subvec fork-log forked-at))))
+
+;; ---------------------------------------------------------------------------
+;; Construction
+
+(defn- clone-participants!
+  "Join `child` with a clone of each of `parent`'s participants that has a
+   factory. In a `:ctx` fork (`sci?`) a participant with an SCI working
+   context gets its working context projected into the child first
+   (`room-context/fork-ctx!`), onto the interpreter forked for it at the
+   fork's birth (`ctx-fork-room!`)."
+  [parent child sci?]
+  (let [working? (when sci? (load/resolve! 'dvergr.agent.room-context/working-context?))
+        fork-ctx! (when sci? (load/resolve! 'dvergr.agent.room-context/fork-ctx!))]
+    (doseq [[id p] @(:participants parent)]
+      (when-let [fac (:factory p)]
+        (when (and working? (working? parent id))
+          (fork-ctx! parent child id))
+        (join child (fac (:ctx child)))))))
+
+(def ^:dynamic *after-fork-copies*
+  "Test seam (port step 6d slice 1): called with the parent room between the
+   fork's copy item and its world fork, to pin the interim window."
+  nil)
+
+(defn- host-call-uninterruptibly
+  "`(f)` in a host item of world `w`, waiting for it without giving it up: an
+   interrupt during the wait is re-asserted after the item's outcome (the
+   item may already be running; its result must not lose its owner). A
+   submission that throws otherwise leaves the item unstarted or marks it
+   abandoned, so it does nothing."
+  [w f]
+  (let [p (promise)
+        state (java.util.concurrent.atomic.AtomicReference. :pending)
+        g (fn []
+            (when (.compareAndSet state :pending :running)
+              (deliver p (try [:ok (f)] (catch Throwable t [:error t])))))
+        interrupted? (volatile! false)]
+    (try (spindel/host-call! w g)
+         (catch InterruptedException _ (vreset! interrupted? true))
+         (catch Throwable t
+           (when (.compareAndSet state :pending :abandoned) (throw t))))
+    (let [r (loop []
+              (let [r (try (deref p) (catch InterruptedException _ (vreset! interrupted? true) ::again))]
+                (if (= ::again r) (recur) r)))]
+      (when @interrupted? (.interrupt (Thread/currentThread)))
+      (if (= :ok (first r)) (second r) (throw (second r))))))
 
 (defn- rollback-fork-construction!
-  [{:keys [parent child handle recovery state published?]}]
+  [{:keys [parent child state published? owner]}]
   (when-not @published?
-    (let [child @child handle @handle
+    (let [child @child
           phase! (fn [phase f]
                    (when-not (contains? (:done @state) phase)
                      (f)
                      (swap! state update :done conj phase)))]
-      (phase! :partial-construction
-              #(when-let [owner @recovery] (construction/dispose! owner {:sync? true})))
       (phase! :runs #(when child (drain-room-runs! child)))
       (phase! :participants #(when child (leave-all! child)))
       (phase! :preparation #(when child (preparation/drain-room! child)))
-      (phase! :timers #(when child (release-fork-timers! child)))
+      (phase! :owner #(when-let [owner (some-> owner deref)]
+                        (close-owner! owner)))
       (phase! :projections
               #(when child
-                 ((requiring-resolve 'dvergr.agent.room-context/drop-unpublished-room!) parent child)))
+                 ((load/resolve! 'dvergr.agent.room-context/drop-unpublished-room!) parent child)))
       (phase! :registry
               #(when child
-                 (binding [ec/*execution-context* (:ctx parent)]
-                   (when (rreg/lookup (:id child))
-                     (throw (ex-info "Constructor rollback refuses a published Room"
-                                     {:type ::published-construction :room-id (:id child)}))))))
-      ;; Capture before any native disposal, and retain across ambiguous ACKs.
-      (phase! :pending-grants
-              #(swap! state assoc :pending-grants
-                      (when handle
-                        (binding [ec/*execution-context* (:child-ctx handle)]
-                          (ec/get-state [:dvergr/pending-grants])))))
-      (phase! :discard
-              #(when handle
-                 (let [disposition (ygg/fork-disposition handle)]
-                   (case (:status disposition)
-                     :open (ygg/discard-fork! handle)
-                     :discarded nil
-                     (throw (ex-info "Constructor rollback needs native settlement recovery"
-                                     {:type ::construction-settlement-pending
-                                      :fork/descriptor (ygg/fork-descriptor handle)}))))))
-      (phase! :grants
-              #(doseq [{:keys [scope] :as grant} (:pending-grants @state)
-                       :when (not (contains? (:dropped-grants @state) scope))]
-                 (srooms/drop-fork-grant! grant)
-                 (swap! state update :dropped-grants (fnil conj #{}) scope)))))
+                 (when (rreg/lookup (:id child))
+                   (throw (ex-info "Constructor rollback refuses a published Room"
+                                   {:type ::published-construction :room-id (:id child)})))))))
   nil)
 
+(defn- discard-unpublished-fork! [fork]
+  (let [{:keys [status operation cleanup hook-status] :as current} (ygg/status fork)
+        result (cond
+                 (= :open status) (ygg/discard! fork {})
+                 (and (= :incomplete status) (= :discard operation)) (ygg/recover! fork)
+                 (and (= :discarded status) (or (= :failed cleanup) (= :failed hook-status)))
+                 (ygg/recover! fork)
+                 :else current)]
+    (when-not (and (= :discarded (:status result)) (= :done (:cleanup result))
+                   (not (#{:failed :pending} (:hook-status result))))
+      (throw (ex-info "Unpublished fork discard is unconfirmed"
+                      {:fork/id (:id fork) :settlement result})))))
+
+(defn- fork-world-ancestry [room]
+  (take-while some? (iterate systems/parent-world (:ctx room))))
+
+(defn- assert-no-ancestor-discard! [room]
+  ;; Our construction lease is already visible. Either the claim's drain
+  ;; sees it, or this check sees the claim before any resource is acquired.
+  (doseq [world (fork-world-ancestry room)
+          :let [owner (locking world-owners (.get world-owners world))
+                f (some-> owner rreg/lookup fork-handle)]
+          :when f]
+    (let [{:keys [operation status]} (ygg/status f)]
+      (when (and (= :discard operation) (#{:settling :discarded :incomplete} status))
+        (throw (ex-info "Ancestor discard holds world admission"
+                        {:type ::ancestor-discard :room-id (:id room)
+                         :ancestor-id owner}))))))
+
+(defn ^:no-doc spawn-run-in!
+  "Start the Run's task after its world-finish witness is visible. A
+   concurrent discard either sees that witness or prevents the task from
+   entering a world it is about to tear down."
+  [room f]
+  (assert-no-ancestor-discard! room)
+  (spawn-in! room f))
+
+(defonce ^:private deferred-store-users (atom {}))
+
+(defn ^:no-doc with-deferred-store-use!
+  "Keep an evaluation's fork stores available until its scorer exits.
+   Deferred stores can be read after the Run's runtime has closed. Publish
+   the same exit witness that evaluation custody waits on before checking
+   for a discard claim, so a concurrent discard either sees the witness or
+   prevents the scorer from entering."
+  [fork exited f]
+  (let [incarnation (:incarnation fork)]
+    (try
+      (when fork
+        (with-room-lock fork
+          (let [{:keys [settlement-policy settlement-released? settlement-claim]} @(:meta fork)]
+            (when-not (and (identical? fork (rreg/lookup (:id fork)))
+                           (= :deferred settlement-policy)
+                           (not settlement-released?)
+                           (nil? settlement-claim)
+                           (nil? (get @deferred-store-users incarnation)))
+              (throw (ex-info "Deferred fork stores are no longer available to the scorer"
+                              {:type ::deferred-store-use-refused :fork/id (:id fork)})))
+            (swap! deferred-store-users assoc incarnation exited)))
+        (assert-no-ancestor-discard! fork)
+        (when-not (= :open (fork-status fork))
+          (throw (ex-info "Deferred fork is already settling"
+                          {:type ::deferred-store-use-refused :fork/id (:id fork)}))))
+      (f)
+      (finally
+        (deliver exited true)
+        (when fork
+          (swap! deferred-store-users
+                 #(if (identical? exited (get % incarnation)) (dissoc % incarnation) %)))))))
+
+(def ^:dynamic ^:private *discard-claim* nil)
+
+(defn- journal-room-fork! [descriptor]
+  ;; :claimed is after the layer checks authority and before its first
+  ;; descendant discard. Throwing here returns the claim for a later retry.
+  (when (and (= :claimed (:event descriptor)) (= :merge (:operation descriptor)))
+    (let [owner (rreg/lookup (get-in descriptor [:meta :room-id]))
+          finish (::run-world-finish owner)]
+      (when (and finish (= (:fork/id descriptor) (:id (fork-handle owner))) (not (realized? finish)))
+        (throw (ex-info "Run still owns the fork workspace; retry after cleanup"
+                        {:type ::run-world-busy :fork/id (:id owner) :landed? false})))))
+  (when (and (= :claimed (:event descriptor)) (= :discard (:operation descriptor)))
+    (when-let [owner (rreg/lookup (get-in descriptor [:meta :room-id]))]
+      (when (= (:fork/id descriptor) (:id (fork-handle owner)))
+        (assert-not-run-world-user! owner)
+        (let [deadline (+ (System/nanoTime) (* 1000000 (long default-close-deadline-ms)))
+              remaining #(max 0 (quot (- deadline (System/nanoTime)) 1000000))]
+          (doseq [room (rreg/list-rooms)
+                  :when (some #(identical? % (:ctx owner)) (fork-world-ancestry room))]
+            (preparation/drain-fork-constructions! room)
+            ;; The layer's own close cannot join Dvergr HOST leases. During
+            ;; this claim new leases refuse under the same Room monitor that
+            ;; join-room! uses to inspect the admitted ones.
+            (when-not (identical? room owner)
+              (preparation/assert-not-host-owner! room)
+              (when-let [leases (seq (preparation/join-room! room (remaining)))]
+                (throw (ex-info "Discard timed out waiting for descendant HOST access"
+                                {:type ::descendant-host-access
+                                 :room-id (:id room)
+                                 :host-operations (mapv :id leases)}))))
+            ;; The layer's default descendant close cannot see Dvergr's
+            ;; host finish. Check every owner before any cascading close
+            ;; and leave the claim retryable if a Run still needs its stores.
+            (when-not (join-run-world-finish! room remaining)
+              (throw (ex-info "Discard timed out waiting for a Run to finish using its world"
+                              {:type ::run-drain-timeout
+                               :room-id (:id room)
+                               :run-ids #{(:run-id @(:meta room))}})))
+            (when-let [exited (get @deferred-store-users (:incarnation room))]
+              (when-not (deref exited (remaining) false)
+                (throw (ex-info "Discard timed out waiting for a scorer to exit"
+                                {:type ::scorer-drain-timeout :room-id (:id room)})))))))))
+  (forks/journal! descriptor)
+  (when (and *discard-claim*
+             (= :claimed (:event descriptor))
+             (= :discard (:operation descriptor))
+             (= (:fork/id descriptor) (:fork-id *discard-claim*)))
+    ((:claim! *discard-claim*))))
+
+(defn- construct-ctx-fork!
+  "A `:ctx` fork of `room` (spec F1, note §3.1):
+   1. admission under the parent's lock, released before the child's
+      participants start;
+   2. the layer fork of the parent's world (`:bases` from `fork-opts`),
+      owned by the parent's root scope, journaled (F6a: 5c-2 makes the row
+      durable);
+   3. nothing for F9: the parent's runtime is fork-local and retired in the
+      child at its first gate entry;
+   4–6. the fork Room on the child world: a bus of its own whose log starts
+      with the parent's, durable to the messages store resolved in the child
+      (which branches it);
+   7. its own runtime owner, participants cloned from their factories (not
+      SCI ones: step 6);
+   8. registered with its topology edge, then `:dvergr/fork-created`.
+   A failure before publication discards the fork."
+  [room {:keys [clone-participants? fork-opts plan birth dvergr/run-world-finish] :or {clone-participants? true}}
+   lease {:keys [token forked child owner published?]}]
+  (let [short-uuid (subs (str (random-uuid)) 0 8)
+        new-slug (str (:slug room) "/fork-" short-uuid)
+        new-id (rstore/slug->room-id new-slug)
+        ;; port step 6d slice 1. The child's token, minted now: its SCI batch
+        ;; (heap copies, share pointers) is registered under it in a host item
+        ;; of the parent BEFORE the world fork, and the fork's `:init-state`
+        ;; gives the child that token and its boundary from its first slice,
+        ;; so inherited code never runs on the parent's heap. Interim until
+        ;; the layer's affine plan (slice 2) puts both cuts in one item: parent
+        ;; slices between the copy item and the world fork are in the child's
+        ;; world state but not in its heap (the heap is behind the world).
+        sci-plan (with-room-lock room
+                   (ensure-room-work-admitted! room :fork-room)
+                   (preparation/assert-quiescent! room true)
+                   ((load/resolve! 'dvergr.agent.room-context/fork-plan)
+                    room (cond (= :empty plan) :empty clone-participants? :copy :else :share-only)))
+        _ (host-call-uninterruptibly (:ctx room) #(interpreters/fork-batch! (:ctx room) sci-plan token))
+        _ (when *after-fork-copies* (*after-fork-copies* room))
+        ;; until the child is stamped and attached, any failure drops the
+        ;; batch and, once the world fork exists, discards it: the world fork
+        ;; and the parent's log under the room lock, then the stamp (it reads
+        ;; the child's state in a host item of the child and throws when the
+        ;; child was released meanwhile) and the attach
+        [fork parent-log]
+        (with-room-lock room
+          (ensure-room-work-admitted! room :fork-room)
+          (preparation/assert-quiescent! room true)
+          (let [fork (systems/fork! (:ctx room)
+                                    (cond-> {:meta {:room-id new-id :parent-id (:id room)
+                                                    :origin-slug (or (:origin-slug @(:meta room)) (:slug room))}
+                                             :journal journal-room-fork!
+                                             :before-cleanup (fn [{:keys [operation]}]
+                                                               (when @published?
+                                                                 (before-fork-store-cleanup! @child operation)))
+                                             :on-discard (fn [payload]
+                                                           (when-let [r @child] (fork-discarded! r @published? payload)))
+                                             :init-state (rctx/birth-init token birth)}
+                                      (:bases fork-opts) (assoc :bases (:bases fork-opts))))]
+            (vreset! forked fork)
+            [fork (log room)]))
+        child-world (rctx/stamp-born! (:world fork))]
+    (interpreters/attach-batch! token child-world)
+    (let [conv-id (conversation-id room)
+          origin-slug (or (:origin-slug @(:meta room)) (:slug room))
+          ;; the fork's messages persist under the conversation of the fork
+          ;; chain's root, on the messages store branched in the child
+          fork-store (some-> (srooms/msgs-conn-for-slug child-world origin-slug) store-dh/make)
+          _ (claim-room-world! child-world new-id)
+          runtime-owner (room-scope/start! child-world)
+          _ (vreset! owner runtime-owner)
+          child-bus (bus-with-peer-relay child-world new-id :fork runtime-owner
+                                         (cond-> {:history parent-log}
+                                           fork-store
+                                           (assoc :durable-append!
+                                                  (fn [msg]
+                                                    (when (rstore/message-shape? msg)
+                                                      (rstore/-store-message! fork-store conv-id msg))))))
+          new-room (->Room new-id new-slug
+                           (str (:title room) " · fork " short-uuid)
+                           (:id room)
+                           (atom {})
+                           child-bus
+                           child-world
+                           (count parent-log)
+                           fork-store
+                           (atom (assoc (dissoc @(:meta room) :dvergr/owned-listeners
+                                                preparation/leases-key fork-transfer-state-key
+                                                none-claim-key ::stopped :dvergr/recorded-run)
+                                        :forked-from (:id room)
+                                        ;; the durable room whose grants govern
+                                        ;; every fork below it
+                                        :origin-slug origin-slug
+                                        :conversation-id conv-id))
+                           fork
+                           (random-uuid)
+                           nil
+                           (atom runtime-owner) (atom nil))
+          ;; Process-local and unique to this child. Publish the handoff with
+          ;; the Room, including the interval before its Run is admitted.
+          new-room (cond-> new-room run-world-finish (assoc ::run-world-finish run-world-finish))]
+      (vreset! child new-room)
+      ;; B2: a granted fork's wallet is funded before anything runs in it;
+      ;; a refused grant discards the fresh fork (below)
+      (when-let [resources (not-empty (:grant fork-opts))]
+        (forks/grant! (or (rreg/lookup (rstore/slug->room-id origin-slug))
+                          (throw (ex-info "A fork's grant needs its durable room's ledger"
+                                          {:type ::no-ledger :origin-slug origin-slug})))
+                      (:id fork) (:ctx room) child-world resources))
+      (agent-run/initialize-unpublished-room-admission! new-id child-world)
+      (when clone-participants?
+        (clone-participants! room new-room true))
+      (preparation/with-host-current!
+        lease #(with-room-lock new-room
+                 (interpreters/claim-room-cleanup! child-world)
+                 (rreg/register-fork! new-room (:id room) (:id fork))
+                 (vreset! published? true)))
+      (post-event! new-room
+                   {:type :dvergr/fork-created
+                    :dvergr/origin new-id
+                    :dvergr/parent (:id room)
+                    :isolation :ctx
+                    :fork/id (:id fork)})
+      new-room)))
+
+(defn- ctx-fork-room! [room opts]
+  (host/refuse-in-body! "fork-room" {:room-id (:id room)})
+  (when (spindel/processing-world)
+    (throw (ex-info "A Room fork is constructed off every world's gate" {:type ::gate-held})))
+  (preparation/with-fork-construction!
+    room
+    (fn [lease]
+      (assert-no-ancestor-discard! room)
+      (let [token (random-uuid)
+            acquisition {:parent room :child (volatile! nil) :owner (volatile! nil)
+                         :published? (volatile! false) :state (atom {:done #{}})
+                         :token token :forked (volatile! nil)}
+            rollback! (fn [a]
+                        (rollback-fork-construction! a)
+                        (when-let [fork @(:forked a)]
+                          (discard-unpublished-fork! fork)
+                          ;; Publication may have claimed the completion
+                          ;; watcher before registration was refused.
+                          (interpreters/release-world-entries! (:world fork)))
+                        (interpreters/drop-batch! token))]
+        (try (construct-ctx-fork! room opts lease acquisition)
+             (catch Throwable error
+               (when-not @(:published? acquisition)
+                 (try (rollback! acquisition)
+                      (catch Throwable cleanup-error
+                        (preparation/retain-host-cleanup! lease {token acquisition} rollback!)
+                        (.addSuppressed error cleanup-error))))
+               (throw error)))))))
+
 (defn- fork-room-locked
-  "Create a sibling room with cloned participants.
-
-   Two isolation modes:
-
-   `:none` (default) — share the parent's execution context. Participants
-   are re-created via their `:factory` and joined into the fork's own
-   `:participants` map, but they share the parent's spindel ec — so
-   mailboxes, deferreds, and signal subscriptions remain coherent
-   across the fork boundary. This is what makes `simulate-reply` and
-   `imagine-conversation` compose with the rest of the algebra: the
-   parent's spin can `await` the fork's `ask` because both speak the
-   same ctx.
-
-   `:ctx` — create the canonical `spindel.yggdrasil/ForkHandle`, which forks
-   the execution context and automatically branches all registered yggdrasil
-   systems (in a dvergr room: its Datahike stores and its Geschichte
-   workspace; yggdrasil also has git, btrfs and ZFS adapters). The fork
-   becomes substrate-isolated: an agent's writes to its chat-ctx
-   datahike, KB writes, file edits, etc. happen on branched copies
-   and are only visible inside the fork until `merge-room` merges them back via
-   that handle (or `discard` deletes the branches).
-
-   Use `:ctx` when the fork must hold real side effects in isolation
-   (proposals, speculative coding-agent work). Use `:none` (default)
-   for message-only ToM probes where nothing in the fork commits.
-
-   `:clone-participants?` defaults true for conversational forks. Internal Run
-   worlds pass false: they need an isolated substrate, while any nested agent
-   participation must be an explicit hire rather than an accidental clone of
-   every participant in the parent Room.
-
-   `:ctx` requires that subsequent operations on the fork (e.g.
-   `(ask fork :agent …)` from outside the fork's body) bind
-   `*execution-context*` to the fork's ctx — see `with-fork-ctx`."
+  "A `:none` fork of `room`: it shares the parent's world. Participants are
+   re-created via their `:factory` and joined into the fork's own
+   `:participants` map, running under an owner task of the fork's in the
+   parent's world (fork-local, like every room runtime) — so mailboxes,
+   deferreds and signals remain coherent across the fork boundary. This is
+   what makes `simulate-reply` and `imagine-conversation` compose with the
+   rest of the algebra: the parent's work can await the fork's `ask`."
   ([room opts] (fork-room-locked room opts nil))
-  ([room {:keys [isolation clone-participants? fork-opts]
-          :or {isolation :none clone-participants? true}} acquisition]
+  ([room {:keys [clone-participants?] :or {clone-participants? true}} acquisition]
    (with-room-lock room
      (ensure-room-work-admitted! room :fork-room)
      (preparation/assert-quiescent! room)
      (let [short-uuid (subs (str (random-uuid)) 0 8)
            new-slug   (str (:slug room) "/fork-" short-uuid)
-         ;; Use the canonical slug→id encoding so id ↔ slug stay in
-         ;; lock-step across the entire system (registry, store,
-         ;; peer-bus events).
+           ;; Use the canonical slug→id encoding so id ↔ slug stay in
+           ;; lock-step across the entire system (registry, store,
+           ;; peer-bus events).
            new-id     (rstore/slug->room-id new-slug)
            parent-log (log room)
-           room*       (volatile! nil)
+           room*      (volatile! nil)
+           owner*     (volatile! nil)
            _ (when acquisition
                (vreset! (:key acquisition) new-id)
                (when-not (:external-owner? acquisition)
                  (vreset! (:lease acquisition)
                           (preparation/retain-room-cleanup!
-                           room {new-id acquisition} rollback-fork-construction!))))
-           fork-handle (when (= :ctx isolation)
-                         (binding [ec/*execution-context* (:ctx room)]
-                           (when-let [entered? (:native-entered? acquisition)] (reset! entered? true))
-                           (let [handle (ygg/fork! (merge {:purpose :workroom
-                                                           :owner new-id}
-                                                          fork-opts))]
-                             (when acquisition (vreset! (:handle acquisition) handle))
-                             handle)))]
+                           room {new-id acquisition} rollback-fork-construction!))))]
        (try
-         (let [child-ctx  (case isolation
-                            :none (:ctx room)
-                            :ctx  (:child-ctx fork-handle))
-         ;; Mark a `:ctx` fork TRANSIENT so create-room-db! defers the GLOBAL
-         ;; system-db grant (reconciled on merge / dropped on discard) — a fork's
-         ;; agent-created DB must not resurrect on restart (P2).
-               _          (when (= :ctx isolation)
-                            (binding [ec/*execution-context* child-ctx]
-                              (ec/swap-state! [:dvergr/transient-fork?] (constantly true))))
-         ;; `:isolation :ctx` forks BRANCH the parent's conversation. The fork
-         ;; gets its OWN store wrapping the fork ctx's BRANCHED chat-db conn
-         ;; (NOT the parent's fixed-conn store), and persists under the parent's
-         ;; CONVERSATION id (root of the fork chain) — so a fork's messages are
-         ;; the same logical conversation on a datahike branch, and
-         ;; merge-fork! collapses them natively (no append-log!). It writes
-         ;; no separate :chat entity.
-               conv-id    (conversation-id room)
-         ;; RF5: the fork's store wraps the PARENT room's OWN messages conn under
-         ;; the fork ctx (branched), so fork messages ride the per-room store's
-         ;; branch and merge-fork! collapses them natively. (RF5 S4.3: no
-         ;; chat-db fallback — every room is provisioned with its own :msgs system.)
-               fork-store (when (= :ctx isolation)
-                            (some-> (binding [ec/*execution-context* child-ctx]
-                                      (srooms/msgs-conn-for-slug (:slug room)))
-                                    store-dh/make))
-         ;; Durability-first for the fork too: fork-local messages persist
-         ;; onto the BRANCH (under the root conversation id) inside post!,
-         ;; before visibility — replacing the fork's persistence listener.
-               child-bus  (bus-with-peer-relay child-ctx new-id :fork
-                                               (when fork-store
-                                                 {:durable-append!
-                                                  (fn [msg]
-                                                    (when (rstore/message-shape? msg)
-                                                      (rstore/-store-message! fork-store conv-id msg)))}))
-         ;; Seed the fork's bus log with parent history so log-based
-         ;; consumers see a continuous record (the cursor starts past it —
-         ;; history is never re-delivered). Forks have their OWN bus so
-         ;; live messages do not leak between parent and fork.
-               _          (bus/seed-log! child-bus parent-log)
-               new-room   (->Room new-id new-slug
-                                  (str (:title room) " · fork " short-uuid)
-                                  (:id room)
-                                  (atom {})
-                                  child-bus
-                                  child-ctx
-                                  (count parent-log)
-                                  fork-store
-                                  ;; a fork's own settlement is not its child's
-                                  (atom (assoc (dissoc @(:meta room) :dvergr/owned-listeners
-                                                       preparation/leases-key
-                                                       ::settlement-claim ::settled)
-                                               :forked-from (:id room)
-                                               ;; the durable room whose grants
-                                               ;; govern every fork below it
-                                               :origin-slug (or (:origin-slug @(:meta room))
-                                                                (:slug room))
-                                               :conversation-id conv-id))
-                                  (when fork-handle (atom fork-handle))
-                                  (random-uuid))
-           ;; The child is not registered or otherwise visible yet. Initializing its
-       ;; admission without the global lifecycle lock avoids parent-meta ->
-       ;; lifecycle lock inversion during concurrent parent teardown.
+         (let [child-ctx (:ctx room)
+               ;; the fork's owner in its parent's world (D1): closing it
+               ;; joins exactly its work
+               owner     (room-scope/start! child-ctx)
+               _         (vreset! owner* owner)
+               _         (when acquisition (vreset! (:owner acquisition) owner))
+               ;; The fork's log starts with the parent's (on record, never
+               ;; delivered): log-based consumers see a continuous record.
+               ;; Forks have their OWN log, so live messages do not leak
+               ;; between parent and fork.
+               child-bus (bus-with-peer-relay child-ctx new-id :fork owner {:history parent-log})
+               new-room  (->Room new-id new-slug
+                                 (str (:title room) " · fork " short-uuid)
+                                 (:id room)
+                                 (atom {})
+                                 child-bus
+                                 child-ctx
+                                 (count parent-log)
+                                 nil
+                                 ;; a fork's own settlement is not its child's
+                                 (atom (assoc (dissoc @(:meta room) :dvergr/owned-listeners
+                                                      preparation/leases-key fork-transfer-state-key
+                                                      none-claim-key ::stopped)
+                                              :forked-from (:id room)
+                                              ;; the durable room whose grants
+                                              ;; govern every fork below it
+                                              :origin-slug (or (:origin-slug @(:meta room))
+                                                               (:slug room))
+                                              :conversation-id (conversation-id room)))
+                                 nil
+                                 (random-uuid)
+                                 owner
+                                 (atom owner) (atom nil))
+               ;; The child is not registered or otherwise visible yet.
                _ (vreset! room* new-room)
                _ (when acquisition (vreset! (:child acquisition) new-room))
                _ (agent-run/initialize-unpublished-room-admission! new-id child-ctx)]
-     ;; (Fork-local persistence rides the bus's durable-append! hook now —
-     ;; wired at child-bus construction above.)
-     ;; Initialize participant/cache projections before publishing the Room.
-     ;; Otherwise an external registry reader could send work into a partially
-     ;; constructed child and win the inherited-context installation race.
+           ;; Initialize participants before publishing the Room: an external
+           ;; registry reader cannot send work into a partially constructed
+           ;; child.
            (when clone-participants?
-             (doseq [[_id p] @(:participants room)]
-               (when-let [fac (:factory p)]
-             ;; Yggdrasil already forked every registered world component. If
-             ;; this participant has a live room working context, install its
-             ;; child projection before the factory runs so the clone selects
-             ;; that inherited SCI heap instead of constructing a second one.
-             ;; `requiring-resolve` avoids discourse <-> room-context cycles.
-                 (when (= :ctx isolation)
-                   (when-let [fork-working-ctx!
-                              (requiring-resolve 'dvergr.agent.room-context/fork-ctx!)]
-                     (fork-working-ctx! room new-room (:id p))))
-                 (binding [ec/*execution-context* child-ctx]
-                   (join new-room (fac child-ctx))))))
-     ;; Register the fully initialized fork in the PARENT ctx — where the daemon
-     ;; UI reads the registry. A `:ctx` fork's own child-ctx is invisible to the
-     ;; parent (CoW), so registering there would hide the fork from the tree.
+             (clone-participants! room new-room false))
            ;; Publication and its control event share the child's lifecycle
-           ;; monitor. A reader may discover the complete Room+topology pair,
-           ;; but cannot begin settlement until the creation event is posted.
+           ;; monitor.
            (with-room-lock new-room
-             (binding [ec/*execution-context* (:ctx room)]
-               (if (= :ctx isolation)
-                 (rreg/register-fork! new-room (:id room) (:fork-id fork-handle))
-                 (rreg/register! new-room)))
+             (rreg/register! new-room)
              (when acquisition
                ;; The complete receiver now owns the child. Even if the receipt
                ;; transfer reports an error, rollback must not destroy it.
@@ -1685,25 +2798,12 @@
                (when-not (:external-owner? acquisition)
                  (preparation/transfer-room-cleanup-entry!
                   @(:lease acquisition) new-id acquisition)))
-     ;; Control-plane: announce the fork on the peer-bus so dashboards,
-     ;; audit logs, and oversight agents see it without subscribing to
-     ;; the fork's bus directly.
-             (binding [ec/*execution-context* child-ctx]
-               ;; Publication above is the authoritative commit point.  This
-               ;; observability event must therefore never turn successful
-               ;; construction into rollback after another thread has admitted
-               ;; settlement of the published affine handle.
-               (try
-                 (peer-bus/post! {:type            :dvergr/fork-created
-                                  :dvergr/origin   new-id
-                                  :dvergr/parent   (:id room)
-                                  :isolation       isolation
-                                  :workspace-id    (when (= :ctx isolation)
-                                                     (:id (geschichte/current-workspace)))})
-                 (catch Throwable event-error
-                   (tel/log! {:level :error :id ::fork-created-event-failed
-                              :error event-error
-                              :data {:room new-id :parent (:id room)}})))))
+             ;; observability only: never turns construction into rollback
+             (post-event! new-room
+                          {:type          :dvergr/fork-created
+                           :dvergr/origin new-id
+                           :dvergr/parent (:id room)
+                           :isolation     :none}))
            new-room)
          (catch Throwable error
            (if acquisition
@@ -1711,62 +2811,46 @@
              ;; joining this exact retained rollback chain.
              (throw error)
              (do
-           ;; Construction owns the affine handle until successful return. Any
-           ;; failure before then must settle it and retract every process-local
-           ;; projection; otherwise the caller has no capability with which to
-           ;; recover the unreachable branch.
-               (binding [ec/*execution-context* (:ctx room)]
-                 (when-let [constructed @room*]
-                   (try (leave-all! constructed)
-                        (catch Throwable cleanup-error
-                          (.addSuppressed error cleanup-error)))
-                   (try
-                     (when-let [drop-room!
-                                (requiring-resolve 'dvergr.agent.room-context/drop-room!)]
-                       (drop-room! new-id))
-                     (catch Throwable cleanup-error
-                       (.addSuppressed error cleanup-error)))
-                   (when (rreg/lookup new-id)
-                     (try
-                       (when fork-handle
-                         (rreg/untrack-fork! new-id (:fork-id fork-handle)))
-                       (catch Throwable cleanup-error
-                         (.addSuppressed error cleanup-error)))
-                     (rreg/unregister! new-id))))
-               (when fork-handle
-                 (let [pending (try
-                                 (binding [ec/*execution-context*
-                                           (or (some-> @room* :ctx)
-                                               (:child-ctx fork-handle))]
-                                   (ec/get-state [:dvergr/pending-grants]))
-                                 (catch Throwable cleanup-error
-                                   (.addSuppressed error cleanup-error)
-                                   nil))]
-                   (try
-                     (ygg/discard-fork! fork-handle)
-                     (srooms/drop-fork-grants! pending)
-                     (catch Throwable cleanup-error
-                       (.addSuppressed error cleanup-error)))))
+               (when-let [constructed @room*]
+                 (try (leave-all! constructed)
+                      (catch Throwable cleanup-error
+                        (.addSuppressed error cleanup-error)))
+                 (try
+                   (when-let [drop-room!
+                              (load/resolve! 'dvergr.agent.room-context/drop-room!)]
+                     (drop-room! new-id))
+                   (catch Throwable cleanup-error
+                     (.addSuppressed error cleanup-error)))
+                 (when (rreg/lookup new-id)
+                   (rreg/unregister! new-id)))
+               (when-let [owner @owner*]
+                 (try (close-owner! owner)
+                      (catch Throwable cleanup-error
+                        (.addSuppressed error cleanup-error))))
                (throw error)))))))))
 
 (defn fork-room
-  "Fork a Room. Participant cloning requires a HOST thread; reactive callers
-   use `org.replikativ.spindel.blocking/blocking` or an owned native worker.
-   Failed cloning retains the exact rollback chain in the parent Room until
-   child cleanup and native disposal acknowledge success. Run worlds with
-   `:clone-participants? false` retain their existing synchronous path."
+  "Fork a Room (host only). `:isolation` `:none` (default) or `:ctx` (see
+   above); `:clone-participants?` (default true) clones the participants
+   that have a factory; `:fork-opts {:bases …}` passes recorded store bases
+   to a `:ctx` fork. A failed construction is rolled back: a `:none` fork's
+   through the exact cleanup chain it retained in the parent Room, a `:ctx`
+   fork's by discarding it."
   ([room] (fork-room room {}))
   ([room opts]
-   (if-not (get opts :clone-participants? true)
+   (cond
+     (= :ctx (:isolation opts))
+     (ctx-fork-room! room opts)
+
+     (not (get opts :clone-participants? true))
      (fork-room-locked room opts)
-     (let [acquisition {:parent room :child (volatile! nil) :handle (volatile! nil)
-                        :recovery (volatile! nil) :key (volatile! nil) :lease (volatile! nil)
+
+     :else
+     (let [acquisition {:parent room :child (volatile! nil) :owner (volatile! nil)
+                        :key (volatile! nil) :lease (volatile! nil)
                         :published? (atom false) :state (atom {:done #{}})}
            outcome (try {:value (fork-room-locked room opts acquisition)}
-                        (catch Throwable error
-                          (when-let [owner (:construction/owner (ex-data error))]
-                            (vreset! (:recovery acquisition) owner))
-                          {:error error}))
+                        (catch Throwable error {:error error}))
            cleanup-error (when-let [lease @(:lease acquisition)]
                            (try ((:join! lease) 5000) nil
                                 (catch Throwable error error)))]
@@ -1776,63 +2860,34 @@
              (throw error))
          (:value outcome))))))
 
-(declare discard-outcome discard-deferred settlement)
+(declare discard-outcome discard-deferred)
 
 (defn ^:no-doc fork-room-owned!
-  "Synchronous Run construction with cleanup retained by the caller BEFORE
-   native entry. retain! receives the original idempotent HOST disposal closure;
-   it must retain it through constructor failure. No HOST join runs on a drain."
+  "Run-world construction (port step 5d) with its cleanup retained by the
+   caller: `retain!` receives an idempotent HOST disposal that discards the
+   fork once it was published (a failed construction discards itself)."
   [room opts retain!]
-  (let [acquisition {:parent room :child (volatile! nil) :handle (volatile! nil)
-                     :recovery (volatile! nil) :key (volatile! nil) :lease (volatile! nil)
-                     :published? (atom false) :state (atom {:done #{}})
-                     :native-entered? (atom false) :external-owner? true}
+  (let [child* (volatile! nil)
         dispose! (fn []
-                   (if @(:published? acquisition)
-                     (let [child @(:child acquisition)]
-                       (when-not child (throw (ex-info "Published construction has no original Room" {})))
-                       (when-not (= :discarded (:op (settlement child)))
-                         (if (= :deferred (:settlement-policy @(:meta child)))
-                           (discard-deferred child)
-                           (let [result (discard-outcome child)]
-                             (when-not (= :discarded (:outcome result))
-                               (throw (ex-info "Construction disposal has no discard acknowledgement" {:outcome result}))))))
-                       (when-not (and (= :discarded (:op (settlement child)))
-                                      (= :discarded (:status (ygg/fork-disposition @(:handle acquisition)))))
-                         (throw (ex-info "Construction disposal is not acknowledged" {}))))
-                     (do
-                       (when (and @(:native-entered? acquisition)
-                                  (nil? @(:handle acquisition)) (nil? @(:recovery acquisition)))
-                         (throw (ex-info "Original native constructor has no cleanup acknowledgement"
-                                         {:type ::construction-owner-unavailable})))
-                       (rollback-fork-construction! acquisition))))]
+                   (when-let [child @child*]
+                     (when-not (= :discarded (:op (settlement child)))
+                       (let [result (if (= :deferred (:settlement-policy @(:meta child)))
+                                      (do (discard-deferred child) {:outcome :discarded})
+                                      (discard-outcome child))]
+                         (when-not (= :discarded (:outcome result))
+                           (throw (ex-info "Construction disposal has no discard acknowledgement"
+                                           {:outcome result})))))))]
     (retain! dispose!)
-    (try (fork-room-locked room opts acquisition)
-         (catch Throwable error
-           (when-let [owner (:construction/owner (ex-data error))]
-             (vreset! (:recovery acquisition) owner))
-           (throw error)))))
-
-(defn fork-handle
-  "Return an isolated Room fork's process-local canonical ForkHandle, or nil.
-   The handle owns settlement authority and must never be stored durably."
-  [room]
-  (some-> room :fork-handle deref))
-
-(defn fork-descriptor
-  "Return the portable world descriptor for an isolated Room fork, or nil."
-  [room]
-  (some-> (fork-handle room) ygg/fork-descriptor))
-
-(declare fork-home-ctx)
+    (let [child (fork-room room opts)]
+      (vreset! child* child)
+      child)))
 
 (def ^:dynamic ^:private *deferred-settlement-authority* nil)
 
 (defn- assert-settlement-released! [fork operation]
   (with-room-lock fork
     (let [meta @(:meta fork)
-          live (binding [ec/*execution-context* (fork-home-ctx fork)]
-                 (rreg/lookup (:id fork)))]
+          live (rreg/lookup (:id fork))]
       (when (and (= :deferred (:settlement-policy meta))
                  (= fork live)
                  (not (:settlement-released? meta))
@@ -1843,746 +2898,196 @@
                          :fork/id (:id fork)
                          :run/id (:run-id meta)}))))))
 
-(defn- fork-transfer-children [home fork-id]
-  (binding [ec/*execution-context* home]
-    (rreg/structural-children fork-id)))
+;; ---------------------------------------------------------------------------
+;; Transfer and partition (F3; simmis proposals): the adoption API is
+;; `dvergr.rooms.forks` (D1) over the layer's `transfer!`/`partition!`.
 
-(defn- assert-fork-quiescent! [fork home]
-  (when-let [run-id (some-> fork :meta deref :run-id)]
-    (when (some #(= run-id (:run/id %)) (agent-run/active-runs))
-      (throw (ex-info "A Run world cannot transfer while its executor is live"
-                      {:type ::fork-not-quiescent :fork/id (:id fork) :run/id run-id}))))
-  (when (seq @(:participants fork))
-    (throw (ex-info "Fork must be quiescent before authority transfer"
-                    {:type ::fork-not-quiescent
-                     :fork/id (:id fork)
-                     :participants (vec (keys @(:participants fork)))})))
-  (when-let [children (seq (fork-transfer-children home (:id fork)))]
-    (throw (ex-info "Settle transferred child worlds before their parent"
-                    {:type ::fork-has-open-children
-                     :fork/id (:id fork)
-                     :children (mapv :fork/id children)}))))
+(defn ^:no-doc adoption-settled!
+  "What a settled leaf or transferred record of `fork` owes beyond the layer
+   (`dvergr.system.forks/settled!`: grants, wallet), for the adoption API."
+  [fork operation payload root-id]
+  (let [into-fork? (when-let [parent (rreg/lookup (:parent-id fork))]
+                     (some? (fork-handle parent)))]
+    (forks/settled! operation root-id payload into-fork?)))
 
-(defn- detach-transferred-room! [fork home owner]
-  (swap! (:meta fork) assoc fork-transfer-state-key
-         {:state :transferred :owner owner})
-  (binding [ec/*execution-context* home]
-    (rreg/mark-fork-transferred! (:id fork) owner)
-    (rreg/unregister! (:id fork))))
+(defn ^:no-doc release-fork-room!
+  "An adopted fork whose every record settled leaves the registry and the
+   fork topology (`dvergr.rooms.forks/release-adoption!`)."
+  [fork]
+  (fork-settled! fork {:type :dvergr/fork-released :dvergr/origin (:id fork)}))
 
-(defn transfer-fork!
-  "Transfer an isolated Room fork's settlement authority to a durable owner.
-
-   `prepare!` is the durability boundary. It is called with the prospective
-   portable descriptor (already naming `new-owner`) *before* live authority is
-   transferred. It must durably record the owner/descriptor as a retained GC
-   root, or throw. A preparation failure leaves the Room registered and its
-   original ForkHandle open.
-
-   On success the executor is quiesced, the original handle becomes stale, and
-   the transient Room disappears from the registry so its Merge/Discard UI
-   cannot compete with the adopter. The returned `:fork/handle` is the sole
-   process-local settlement capability; callers must never persist it. The
-   returned `:fork/descriptor` is data and is the canonical durable identity.
-
-  `abort!` is required and is called with the preparation receipt if the live
-   affine transfer fails. A failed compensation leaves the Room fenced in a
-   visible recovery-required state. Once transfer succeeds the durable owner is
-   authoritative; later projection/event failures never roll it back."
-  [fork new-owner prepare-or-opts]
-  (assert-settlement-released! fork :transfer)
-  (let [{:keys [prepare! abort!]}
-        (if (fn? prepare-or-opts)
-          {:prepare! prepare-or-opts}
-          prepare-or-opts)]
-    (when-not (fn? prepare!)
-      (throw (ex-info "Fork transfer requires a durable prepare! callback"
-                      {:type ::durable-prepare-required
-                       :fork/id (:id fork)})))
-    (when-not (fn? abort!)
-      (throw (ex-info "Fork transfer requires a durable abort! callback"
-                      {:type ::durable-abort-required
-                       :fork/id (:id fork)})))
-    (when (nil? new-owner)
-      (throw (ex-info "Fork transfer owner cannot be nil"
-                      {:type ::invalid-fork-owner
-                       :fork/id (:id fork)})))
-    (let [home (fork-home-ctx fork)]
-      (when-not (binding [ec/*execution-context* home]
-                  (rreg/lookup (:id fork)))
-        (throw (ex-info "Fork is not live in its parent registry"
-                        {:type ::fork-not-live
-                         :fork/id (:id fork)})))
-      (let [handle (or (fork-handle fork)
-                       (throw (ex-info "Only an isolated context fork can transfer"
-                                       {:type ::fork-not-isolated
-                                        :fork/id (:id fork)})))]
-        (when-not (ygg/open-fork? handle)
-          (throw (ex-info "Fork no longer owns open settlement authority"
-                          {:type ::fork-not-open
-                           :fork/id (:id fork)
-                           :fork/descriptor (ygg/fork-descriptor handle)})))
-        (let [prepared? (volatile! false)
-              receipt* (volatile! nil)
-              listeners* (volatile! [])
-              fence-token* (volatile! nil)
-              work-fence-token* (volatile! nil)
-              {:keys [adopted receipt descriptor]}
-              (try
-                ;; No worker may retain a capability into a substrate once
-                ;; ownership moves. Listener drain atomically installs the Room
-                ;; fence and closes Run admission at one lifecycle frontier.
-                (vreset! listeners* (drain-room-listeners! fork :transfer #(vreset! fence-token* %)))
-                (preparation/drain-room! fork)
-                (try
-                  (vreset! work-fence-token* (sandbox-work/close-room-work! fork))
-                  (catch Throwable error
-                    (vreset! work-fence-token* (:fence (ex-data error)))
-                    (throw error)))
-                (drain-room-runs! fork)
-                ;; Once every admitted Run has physically stopped, retire its
-                ;; causal-post allowance before durable preparation or authority
-                ;; transfer can observe/move the branch.
-                (seal-room-quiescence! fork :transfer)
-                (assert-fork-quiescent! fork home)
-                (let [parent (binding [ec/*execution-context* home]
-                               (rreg/lookup (:parent-id fork)))
-                      parent-fork-id (some-> parent fork-handle ygg/fork-descriptor :fork/id)
-                      portable-ancestry {:dvergr/room-id (:id fork)
-                                         :dvergr/parent-room-id (:parent-id fork)
-                                         :dvergr/parent-fork-id parent-fork-id}
-                      prospective (merge (ygg/fork-descriptor handle)
-                                         portable-ancestry
-                                         {:fork/owner new-owner
-                                          :fork/status :open})
-                      receipt (prepare! prospective)]
-                  (vreset! prepared? true)
-                  (vreset! receipt* receipt)
-                  ;; Defense in depth against code bypassing public APIs and
-                  ;; mutating participant/topology state during preparation.
-                  (assert-fork-quiescent! fork home)
-                  (let [adopted (ygg/transfer-fork! handle new-owner)]
-                    {:adopted adopted
-                     :receipt receipt
-                     :descriptor (merge (ygg/fork-descriptor adopted)
-                                        portable-ancestry)}))
-                (catch Throwable error
-                  (let [abort-error (when @prepared?
-                                      (try
-                                        (abort! @receipt*)
-                                        nil
-                                        (catch Throwable compensation-error
-                                          compensation-error)))]
-                    (cond
-                      (= ::listener-drain-timeout (:type (ex-data error)))
-                      (do
-                        (swap! (:meta fork) update fork-transfer-state-key
-                               assoc
-                               :state :recovery-required
-                               :owner new-owner
-                               :error (ex-message error))
-                        (throw error))
-
-                      abort-error
-                      (do
-                        (swap! (:meta fork) update fork-transfer-state-key
-                               assoc
-                               :state :recovery-required
-                               :owner new-owner
-                               :error (ex-message abort-error))
-                        (throw (ex-info "Fork transfer compensation failed; recovery is required"
-                                        {:type ::fork-transfer-recovery-required
-                                         :fork/id (:id fork)
-                                         :fork/owner new-owner
-                                         :transfer-error (ex-message error)
-                                         :abort-error (ex-message abort-error)}
-                                        abort-error)))
-
-                      (ygg/open-fork? handle)
-                      (let [restore-error (try
-                                            (restore-room-listeners! fork @listeners*)
-                                            nil
-                                            (catch Throwable listener-error
-                                              listener-error))]
-                        (if restore-error
-                          (do
-                            (swap! (:meta fork) update fork-transfer-state-key
-                                   assoc
-                                   :state :recovery-required
-                                   :owner new-owner
-                                   :error (ex-message restore-error))
-                            (throw (ex-info "Fork listener restoration failed; recovery is required"
-                                            {:type ::fork-transfer-recovery-required
-                                             :fork/id (:id fork)
-                                             :fork/owner new-owner
-                                             :transfer-error (ex-message error)
-                                             :restore-error (ex-message restore-error)}
-                                            restore-error)))
-                          (let [recovered?
-                                (agent-run/recover-room-admission!
-                                 fork
-                                 (fn []
-                                   (with-room-lock fork
-                                     (when (and (= @fence-token*
-                                                   (get-in @(:meta fork)
-                                                           [fork-transfer-state-key :token]))
-                                                (or (nil? @work-fence-token*)
-                                                    (sandbox-work/recover-room-work!
-                                                     fork @work-fence-token*)))
-                                       (swap! (:meta fork) dissoc fork-transfer-state-key)
-                                       true))))]
-                            (if recovered?
-                              (throw error)
-                              (throw (ex-info "Fork lifecycle changed during transfer recovery"
-                                              {:type ::fork-transfer-recovery-required
-                                               :fork/id (:id fork)
-                                               :fork/owner new-owner
-                                               :transfer-error (ex-message error)}
-                                              error))))))
-
-                      :else
-                      (do
-                        ;; Another claimant owns the affine capability. Keep
-                        ;; the stale Room inert and detach it from execution.
-                        (detach-transferred-room! fork home :external-claimant)
-                        (throw error))))))]
-         ;; Keep the stale original handle on the detached Room object. Any
-         ;; leaked reference fails affine authority checks instead of silently
-         ;; becoming a store-less conversational fork.
-          (detach-transferred-room! fork home new-owner)
-          (swap! (:meta fork) assoc :fork-transferred-to new-owner)
-          (binding [ec/*execution-context* home]
-            (try
-              (peer-bus/post! {:type :dvergr/fork-transferred
-                               :dvergr/origin (:id fork)
-                               :dvergr/parent (:parent-id fork)
-                               :fork/id (:fork/id descriptor)
-                               :fork/owner new-owner})
-              (catch Throwable error
-                (tel/log! {:level :warn
-                           :id ::fork-transfer-event-failed
-                           :data {:fork (:id fork)
-                                  :owner new-owner
-                                  :error (ex-message error)}}
-                          "Fork authority transferred but its peer event failed"))))
-          {:fork/handle adopted
-           :fork/descriptor descriptor
-           :fork/receipt receipt
-           :fork/room-id (:id fork)
-           :fork/parent-id (:parent-id fork)})))))
-
-(defn- assert-transferred-node-identity!
-  [{:fork/keys [handle descriptor room-id]}]
-  (when-not (and (ygg/fork-handle? handle)
-                 (= (:fork/id descriptor) (:fork-id handle)))
-    (throw (ex-info "Transferred fork handle does not match its descriptor"
-                    {:type ::transferred-fork-identity-mismatch
-                     :fork/id room-id
-                     :fork/descriptor-id (:fork/id descriptor)
-                     :fork/handle-id (some-> handle :fork-id)})))
-  (when-not (= room-id (:dvergr/room-id descriptor))
-    (throw (ex-info "Transferred fork Room identity does not match its descriptor"
-                    {:type ::transferred-fork-identity-mismatch
-                     :fork/id room-id
-                     :fork/descriptor-room-id (:dvergr/room-id descriptor)})))
-  (let [authoritative (ygg/fork-descriptor handle)
-        identity-keys [:fork/id :fork/settlement-id :fork/partition-of
-                       :fork/world-systems :fork/systems]]
-    (when-not (= (select-keys authoritative identity-keys)
-                 (select-keys descriptor identity-keys))
-      (throw (ex-info "Transferred fork descriptor does not name this settlement capability"
-                      {:type ::transferred-fork-capability-mismatch
-                       :fork/id room-id
-                       :fork/descriptor (select-keys descriptor identity-keys)
-                       :fork/authoritative (select-keys authoritative identity-keys)})))))
-
-(defn partition-transferred-fork!
-  "Consume a transferred world's aggregate authority into disjoint scopes.
-
-   `transfer` is the value returned by `transfer-fork!` (or a partition node
-   returned here). `partitions` has Spindel's exhaustive shape:
-
-     [{:systems #{system-id ...} :owner owner-id :purpose optional-tag} ...]
-
-   The optional lifecycle callbacks make the destructive authority transition
-   honest at a durable boundary:
-
-   - `prepare!` durably records the intended partition plan before Spindel
-     consumes the aggregate handle and returns a receipt.
-   - `abort!` compensates that preparation if partition validation/CAS fails.
-   - `commit!` records the exact child descriptors after their settlement IDs
-     exist. A commit failure cannot undo partitioning, so it is retained under
-     `:fork/partition-commit` alongside every live child capability and receipt.
-
-   With no callbacks, partitioning is intentionally ephemeral. If `prepare!`
-   is supplied, `abort!` and `commit!` are required. The result is a persistent
-   capability tree; callers may recursively partition a child node and replace
-   that node in the tree. Never persist any `:fork/handle`."
-  ([transfer partitions]
-   (partition-transferred-fork! transfer partitions {}))
-  ([{:fork/keys [handle descriptor room-id] :as transfer}
-    partitions
-    {:keys [prepare! abort! commit!]}]
-   (assert-transferred-node-identity! transfer)
-   (when (and (or abort! commit!) (not prepare!))
-     (throw (ex-info "Partition lifecycle callbacks require prepare!"
-                     {:type ::invalid-partition-lifecycle
-                      :fork/id room-id})))
-   (when (and prepare! (not (and (fn? prepare!) (fn? abort!) (fn? commit!))))
-     (throw (ex-info "Durable partitioning requires prepare!, abort!, and commit! callbacks"
-                     {:type ::invalid-partition-lifecycle
-                      :fork/id room-id})))
-   (locking (:authority handle)
-     (let [plan {:fork/descriptor descriptor
-                 :fork/partitions (vec partitions)}
-           prepared? (volatile! false)
-           receipt* (volatile! nil)
-           handles
-           (try
-             (when prepare!
-               (vreset! receipt* (prepare! plan))
-               (vreset! prepared? true))
-             (ygg/partition-fork! handle partitions)
-             (catch Throwable error
-               (when @prepared?
-                 (try
-                   (abort! @receipt*)
-                   (catch Throwable abort-error
-                     (throw (ex-info "Fork partition compensation failed; recovery is required"
-                                     {:type ::fork-partition-recovery-required
-                                      :fork/id room-id
-                                      :fork/receipt @receipt*
-                                      :partition-error (ex-message error)
-                                      :abort-error (ex-message abort-error)}
-                                     abort-error)))))
-               (throw error)))
-           ancestry (select-keys descriptor [:dvergr/room-id
-                                             :dvergr/parent-room-id
-                                             :dvergr/parent-fork-id])
-           nodes (mapv (fn [part-handle]
-                         {:fork/handle part-handle
-                          :fork/descriptor (merge (ygg/fork-descriptor part-handle)
-                                                  ancestry)
-                          :fork/room-id room-id
-                          :fork/parent-id (:fork/parent-id transfer)})
-                       handles)
-           result (assoc transfer
-                         :fork/descriptor (merge (ygg/fork-descriptor handle) ancestry)
-                         :fork/partitions nodes)
-           commit-error (when commit!
-                          (try
-                            (commit! @receipt* (mapv :fork/descriptor nodes))
-                            nil
-                            (catch Throwable error error)))]
-       (cond-> result
-         commit!
-         (assoc :fork/partition-commit
-                (cond-> {:status (if commit-error :failed :committed)
-                         :receipt @receipt*}
-                  commit-error (assoc :error commit-error))))))))
-
-(defn retry-partition-commit!
-  "Retry the durable exact-descriptor commit after partitioning succeeded.
-
-   Returns the same capability tree with a committed durability marker. No
-   substrate authority changes during this operation."
-  [{:fork/keys [partitions partition-commit] :as transfer} commit!]
-  (when-not (= :failed (:status partition-commit))
-    (throw (ex-info "Fork partition has no failed durable commit to retry"
-                    {:type ::partition-commit-not-retryable
-                     :fork/status (:status partition-commit)})))
-  (commit! (:receipt partition-commit) (mapv :fork/descriptor partitions))
-  (assoc transfer :fork/partition-commit
-         {:status :committed :receipt (:receipt partition-commit)}))
-
-(defn settle-transferred-fork!
-  "Settle one transferred leaf through an optional durable governance boundary.
-
-   `operation` is `:merge` or `:discard`. With lifecycle callbacks, `prepare!`
-   durably claims the decision before substrate mutation, `commit!` runs as
-   Spindel's exactly-once post-commit callback, and `abort!` compensates only a
-   failed preflight that left the capability open. A post-mutation or durable
-   commit failure is returned with the live terminal/incomplete capability and
-   receipt; it is never disguised as an open review world.
-
-   `retry-settlement-commit!` re-drives only the durable commit. The returned
-   node must replace its predecessor in the capability tree before release."
-  ([transfer operation]
-   (settle-transferred-fork! transfer operation {}))
-  ([{:fork/keys [handle descriptor room-id] :as transfer}
-    operation
-    {:keys [prepare! abort! commit!] :as lifecycle}]
-   (assert-transferred-node-identity! transfer)
-   (when-not (contains? #{:merge :discard} operation)
-     (throw (ex-info "Unknown transferred fork settlement operation"
-                     {:type ::invalid-transferred-settlement
-                      :operation operation})))
-   (when (seq (:fork/partitions transfer))
-     (throw (ex-info "Settle partition leaves, not their aggregate handle"
-                     {:type ::partition-aggregate-cannot-settle
-                      :fork/id room-id})))
-   (when (and (seq lifecycle)
-              (not (and (fn? prepare!) (fn? abort!) (fn? commit!))))
-     (throw (ex-info "Durable settlement requires prepare!, abort!, and commit! callbacks"
-                     {:type ::invalid-settlement-lifecycle
-                      :fork/id room-id})))
-   ;; Durable intent and the Spindel CAS form one Dvergr-owned frontier. Raw
-   ;; handle calls remain trusted-host internals and must not bypass this API.
-   (locking (:authority handle)
-     (when-not (ygg/open-fork? handle)
-       (throw (ex-info "Transferred fork leaf is not open"
-                       {:type ::transferred-fork-not-open
-                        :fork/id room-id
-                        :fork/status (:status (ygg/fork-disposition handle))})))
-     (let [ancestry (select-keys descriptor [:dvergr/room-id
-                                             :dvergr/parent-room-id
-                                             :dvergr/parent-fork-id])
-           plan {:fork/operation operation
-                 :fork/descriptor (merge (ygg/fork-descriptor handle) ancestry)}
-           receipt (when prepare! (prepare! plan))
-           commit-value* (atom nil)
-           commit-callback
-           (when commit!
-             (fn [_payload]
-               (let [value {:fork/operation operation
-                            :fork/descriptor (merge (ygg/fork-descriptor handle) ancestry)}]
-                 (reset! commit-value* value)
-                 (commit! receipt value))))]
-       (try
-         (let [result (case operation
-                        :merge (ygg/merge-fork! handle {:on-merge commit-callback})
-                        :discard (ygg/discard-fork! handle {:on-discard commit-callback}))]
-           (cond-> (assoc transfer
-                          :fork/descriptor (merge (ygg/fork-descriptor handle) ancestry)
-                          :fork/result result)
-             commit! (assoc :fork/settlement
-                            {:status :committed
-                             :operation operation
-                             :receipt receipt
-                             :commit-value @commit-value*})))
-         (catch Throwable error
-           (let [{:keys [status]} (ygg/fork-disposition handle)]
-             (if (= :open status)
-               (if abort!
-                 (if-let [abort-error (try
-                                        (abort! receipt)
-                                        nil
-                                        (catch Throwable abort-error abort-error))]
-                   (assoc transfer
-                          :fork/descriptor (merge (ygg/fork-descriptor handle) ancestry)
-                          :fork/settlement
-                          {:status :abort-failed
-                           :operation operation
-                           :receipt receipt
-                           :error error
-                           :abort-error abort-error})
-                   (throw error))
-                 (throw error))
-               (assoc transfer
-                      :fork/descriptor (merge (ygg/fork-descriptor handle) ancestry)
-                      :fork/settlement
-                      {:status (if (contains? #{:merged :discarded} status)
-                                 :commit-failed
-                                 :incomplete)
-                       :operation operation
-                       :receipt receipt
-                       :commit-value @commit-value*
-                       :error error})))))))))
-
-(defn retry-settlement-commit!
-  "Retry only the durable commit of a terminal transferred leaf."
-  [{:fork/keys [settlement] :as transfer} commit!]
-  (when-not (= :commit-failed (:status settlement))
-    (throw (ex-info "Fork settlement has no failed durable commit to retry"
-                    {:type ::settlement-commit-not-retryable
-                     :fork/status (:status settlement)})))
-  (commit! (:receipt settlement) (:commit-value settlement))
-  (assoc transfer :fork/settlement
-         (-> settlement
-             (assoc :status :committed)
-             (dissoc :error))))
-
-(defn retry-settlement-abort!
-  "Retry compensation after a preflight failure left authority open.
-
-   A successful retry removes the failed intent marker and returns the original
-   open capability, which may then receive a fresh governed decision."
-  [{:fork/keys [settlement] :as transfer} abort!]
-  (when-not (= :abort-failed (:status settlement))
-    (throw (ex-info "Fork settlement has no failed compensation to retry"
-                    {:type ::settlement-abort-not-retryable
-                     :fork/status (:status settlement)})))
-  (abort! (:receipt settlement))
-  (dissoc transfer :fork/settlement))
-
-(defn- assert-transferred-node-settled!
-  [{:fork/keys [handle room-id partitions partition-commit settlement] :as node}
-   seen
-   durable-required?]
-  (assert-transferred-node-identity! node)
-  (when (contains? seen (:token handle))
-    (throw (ex-info "Transferred fork capability occurs more than once in its tree"
-                    {:type ::duplicate-transferred-fork-capability
-                     :fork/id room-id
-                     :fork/settlement-id (get-in node [:fork/descriptor
-                                                       :fork/settlement-id])})))
-  (when (and partition-commit (not= :committed (:status partition-commit)))
-    (throw (ex-info "Transferred fork partition descriptors are not durably committed"
-                    {:type ::partition-commit-incomplete
-                     :fork/id room-id
-                     :fork/status (:status partition-commit)})))
-  (let [seen (conj seen (:token handle))
-        {:keys [status token] :as disposition} @(:authority handle)
-        current? (= token (:token handle))
-        durable-children? (or durable-required? (some? partition-commit))]
-    (cond
-      (and current? (contains? #{:merged :discarded} status))
-      (if (and (or durable-required? (some? settlement))
-               (not= :committed (:status settlement)))
-        (throw (ex-info "Transferred fork leaf settlement is not durably committed"
-                        {:type ::settlement-commit-incomplete
-                         :fork/id room-id
-                         :fork/status (:status settlement)}))
-        seen)
-
-      (and current? (= :partitioned status))
-      (let [_ (when (and durable-required? (nil? partition-commit))
-                (throw (ex-info "Nested fork partition descriptors are not durably committed"
-                                {:type ::partition-commit-incomplete
-                                 :fork/id room-id
-                                 :fork/status :missing})))
-            expected (set (:partitions disposition))
-            actual (set (map #(get-in % [:fork/descriptor :fork/settlement-id])
-                             partitions))]
-        (when-not (= expected actual)
-          (throw (ex-info "Transferred fork partition tree is incomplete"
-                          {:type ::transferred-fork-partitions-incomplete
-                           :fork/id room-id
-                           :expected expected
-                           :actual actual})))
-        (reduce (fn [seen part]
-                  (assert-transferred-node-settled! part seen durable-children?))
-                seen
-                partitions))
-
-      :else
-      (throw (ex-info "Transferred fork has not settled with this authority"
-                      {:type ::transferred-fork-not-settled
-                       :fork/id room-id
-                       :fork/status status
-                       :fork/current-authority? current?})))))
-
-(defn release-transferred-fork!
-  "Release a transferred child's structural parent claim after settlement.
-
-   Accepts the capability tree returned by `transfer-fork!` and optionally
-   `partition-transferred-fork!`. Every leaf must have settled with its exact
-   affine authority and every partition node must list all children before the
-   structural ancestry claim is released."
-  [{:fork/keys [handle room-id] :as transfer}]
-  ;; Only the aggregate tree settles the whole world: a partition node's
-  ;; siblings may still be open, and they share this node's context.
-  (when (contains? (ygg/fork-descriptor handle) :fork/partition-of)
-    (throw (ex-info "Release the transferred fork's aggregate tree, not a partition of it"
-                    {:type ::partition-cannot-release
-                     :fork/id room-id})))
-  (assert-transferred-node-settled! transfer #{} false)
-  (binding [ec/*execution-context* (:parent-ctx handle)]
-    (rreg/untrack-fork! room-id (:fork-id handle)))
-  ;; Every leaf of the whole tree has settled (partition leaves share this
-  ;; context): its timers are released here, once, as `release-fork-timers!`
-  ;; does for a fork settled in place.
-  (delayed/cancel-all-timers! (:child-ctx handle))
-  nil)
-
-(defmacro with-fork-ctx
-  "Execute `body` with the fork's execution context bound. Required for
-   operations like `(ask fork :agent …)` initiated from OUTSIDE the
-   fork's participant spins when the fork was created with
-   `:isolation :ctx` — without this binding, the asker's mailbox would
-   be created in the wrong ctx and the await would silently miss the
-   reply. For `:isolation :none` (default), no-op-ish (the binding is
-   the same ctx anyway)."
-  [fork & body]
-  `(binding [ec/*execution-context* (:ctx ~fork)]
-     ~@body))
+;; ---------------------------------------------------------------------------
+;; Binding a room's world
 
 (defmacro with-room
-  "Evaluate `body` with the room's execution context bound. Every room
-   operation — `join`, `post!`, `subscribe!`, `ask`, `fork-room`, … — runs
-   inside the room's spindel execution context (its `:ctx`); bind it once per
-   top-level block instead of sprinkling `binding` on each call. `room` may be a
-   Room (its `:ctx` is used) or a raw execution context.
+  "Evaluate `body` under `spindel/with-world` of the room's world (D2): the
+   entry-point binding for host code that creates tasks or positions in it.
+   `room` may be a Room (its `:ctx`, its world, is used) or a world.
 
        (with-room room
          (join room agent)
          (post! room (message :you :agent \"hi\")))
 
-   (`dvergr.clients.client` binds the room's ctx for you — code on that surface
-   doesn't need this; `with-fork-ctx` is the fork-specific sibling.)"
+   Room operations take the room explicitly and need no binding; this is for
+   blocks that create tasks, computations or positions in the room's
+   world."
   [room & body]
   `(let [r# ~room]
-     (binding [ec/*execution-context* (or (:ctx r#) r#)]
+     (spindel/with-world (or (:ctx r#) r#)
        ~@body)))
 
-(defn- fork-home-ctx
-  "The ctx where a fork's registry entry + control-plane events live — its
-   PARENT ctx, matching `fork-room`'s registration (a `:ctx` fork's own
-   child-ctx is invisible to the parent under CoW, so registry ops must run in
-   the parent). For `:none` forks (no distinct parent ctx) this is the fork's
-   own ctx."
+;; ---------------------------------------------------------------------------
+;; Settlement
+
+(defn- refusal-message [fork settlement in-progress?]
+  (str "Fork " (:id fork) (if in-progress? " is being " " was already ") (name (:op settlement))))
+
+(defn- already-settled-ex [fork settlement in-progress?]
+  (ex-info (refusal-message fork settlement in-progress?)
+           {:type ::already-settled :fork/id (:id fork)
+            :settlement settlement :in-progress? in-progress?}))
+
+(defn- layer-type [e] (:type (ex-data e)))
+
+(defn- held-by
+  "The settlement holding or having settled the `:ctx` fork, for a layer
+   claim refusal: [settlement in-progress?], or nil."
+  [fork e]
+  (case (layer-type e)
+    ::ygg/settling [(or (settlement-claim fork) {:op :settling}) true]
+    ::ygg/settled [(settlement fork) false]
+    nil))
+
+(defn- merge-failure
+  "A dvergr exception for a layer merge failure `e` of `fork` (P4: callers
+   never match the layer's types): a lost claim is `::already-settled`; a
+   refusal before any store changed rethrows its cause (the precheck's,
+   a guard's, the store's), or `::merge-refused`; a failure after some
+   stores landed is `::merge-incomplete`."
+  [fork e]
+  (if-let [[s in-progress?] (held-by fork e)]
+    (already-settled-ex fork s in-progress?)
+    (case (layer-type e)
+      (::already-settled ::run-world-busy ::merge-recovery-required) e
+      (::ygg/not-owner ::ygg/partitioned)
+      (ex-info (str "Fork " (:id fork) " was adopted: its owner settles it")
+               {:type ::adopted :fork/id (:id fork) :reason (layer-type e)} e)
+      ::ygg/refused
+      (let [cause (ex-cause e)]
+        (if (and cause (not (contains? #{::ygg/conflicts ::ygg/guard-refused ::ygg/precheck-refused}
+                                       (layer-type cause))))
+          cause
+          (ex-info (str "Merge of fork " (:id fork) " refused: " (name (:reason (ex-data e)))
+                        (when-let [cs (seq (:conflicts (ex-data e)))]
+                          (str " (" (count cs) " conflict(s))")))
+                   {:type ::merge-refused :fork/id (:id fork) :landed? false
+                    :reason (:reason (ex-data e)) :conflicts (:conflicts (ex-data e))}
+                   e)))
+      ::ygg/incomplete
+      (ex-info (str "Merge of fork " (:id fork) " is incomplete: some stores landed; recover it")
+               {:type ::merge-incomplete :fork/id (:id fork) :landed? true :done (:done (ex-data e))}
+               e)
+      (ex-info (str "Merge of fork " (:id fork) " refused: " (ex-message e))
+               {:type ::merge-refused :fork/id (:id fork) :landed? false :reason (layer-type e)}
+               e))))
+
+(defn- discard-none!
+  "Discard a `:none` fork: drain and close its owner, then it leaves the
+   registry."
   [fork]
-  (room-home-ctx fork))
+  (if-let [held (claim-none! fork {:op :discarded})]
+    {:outcome :lost :settlement held :in-progress? (nil? (settlement fork))}
+    (try
+      (let [callbacks (drain-room-listeners! fork :discard)
+            work-fence-token* (volatile! nil)]
+        (try
+          (preparation/drain-room! fork)
+          (try
+            (vreset! work-fence-token* (sandbox-work/close-room-work! fork))
+            (catch Throwable error
+              (vreset! work-fence-token* (:fence (ex-data error)))
+              (throw error)))
+          (drain-room-runs! fork)
+          (seal-room-quiescence! fork :discard)
+          (leave-all! fork)
+          (some-> (:scope fork) close-owner!)
+          (rreg/unregister! (:id fork))
+          (post-event! fork {:type :dvergr/fork-discarded :dvergr/origin (:id fork)})
+          (catch Throwable error
+            (recover-room-quiescence! fork callbacks @work-fence-token* error))))
+      (end-none! fork true)
+      {:outcome :discarded}
+      (catch Throwable error
+        (end-none! fork false)
+        (throw error)))))
 
-(defn- claim-settlement!
-  "Claim the settlement of `fork` as `settlement` ({:op :merged :parent id} or
-   {:op :discarded}) for one attempt. Returns the attempt's token when it
-   holds the claim, else the claim that holds it. One attempt at a time, in
-   both isolation modes: a claim is held until its attempt completes, or ends
-   (failed after its own recovery ran). An ended attempt whose substrate did
-   not settle gives the claim back; one whose substrate settled leaves it
-   for a retry of the same settlement to take over."
-  [fork settlement]
-  (let [token (Object.)
-        free? (fn [m]
-                (let [held (::settlement-claim m)]
-                  (and (not= :close (get-in m [fork-transfer-state-key :operation]))
-                       (or (nil? held)
-                           (and (= settlement (:settlement held)) (not (:active? held))
-                                (not (::settled m)))))))
-        [old _] (swap-vals! (:meta fork)
-                            #(if (free? %)
-                               (assoc % ::settlement-claim {:settlement settlement :token token :active? true})
-                               %))]
-    (if (free? old)
-      token
-      (or (::settlement-claim old)
-          (throw (ex-info "Room is fenced for physical close"
-                          {:type ::room-lifecycle-in-progress
-                           :fork/id (:id fork) :operation :settlement
-                           :fork/transfer-state (get old fork-transfer-state-key)}))))))
-
-(defn- end-settlement!
-  "End the attempt holding `token`: completed, or failed — then its claim is
-   given back when the substrate did not settle (the handle is open, or there
-   is none), else kept for a retry of the same settlement."
-  [fork token completed?]
-  (let [handle (fork-handle fork)
-        unsettled? (or (nil? handle) (ygg/open-fork? handle))]
-    (swap! (:meta fork)
-           (fn [m]
-             (let [held (::settlement-claim m)]
-               (cond
-                 (not (identical? token (:token held))) m
-                 completed? (-> m
-                                (assoc ::settled (:settlement held))
-                                (assoc-in [::settlement-claim :active?] false))
-                 unsettled? (dissoc m ::settlement-claim)
-                 :else (assoc-in m [::settlement-claim :active?] false)))))))
-
-(defn settlement
-  "How `fork` was settled: {:op :merged :parent id} or {:op :discarded}, or
-   nil while it is not. Recorded only once the merge or discard completed."
-  [fork]
-  (::settled @(:meta fork)))
-
-(defn settlement-claim
-  "The settlement an attempt holds on `fork` (in progress, or ended with its
-   substrate settled), or nil."
-  [fork]
-  (:settlement (::settlement-claim @(:meta fork))))
-
-(defn- with-settlement-claim
-  "Run `settle` (which drains the fork's listeners and settles it) as the
-   attempt holding `token`: completed when it returns; ended when it throws,
-   after its own recovery ran."
-  [fork token settle]
-  (try
-    (let [result (settle)]
-      (end-settlement! fork token true)
-      result)
-    (catch Throwable error
-      (end-settlement! fork token false)
-      (throw error))))
-
-(defn- lost-to
-  "The outcome of an attempt that found the claim `held` on `fork`."
-  [fork held]
-  (let [done (settlement fork)]
-    {:outcome :lost
-     :settlement (or done (:settlement held))
-     :in-progress? (nil? done)}))
-
-(declare discard-outcome)
+(defn- discard-ctx!
+  "Discard a `:ctx` fork through the layer: its forks first, then the close
+   of its runtime (unless closed), the cleanup of its branches, and its
+   `:on-discard` (it leaves the registry)."
+  [fork {:keys [claim!] :as opts}]
+  (let [f (fork-handle fork)]
+    (try
+      (binding [*discard-claim* (when claim! {:fork-id (:id f) :claim! claim!})]
+        (ygg/discard! f {:close #(close-fork-world! fork :discard default-close-deadline-ms)
+                         :deadline-ms default-close-deadline-ms
+                         :on-discard #(fork-discarded! fork true % opts)}))
+      (let [report (settlement-report fork)]
+        (if (:complete? report)
+          (swap! pending-closes dissoc (:incarnation fork))
+          (do
+            (track-settlement-close! fork :discard (:record-room opts))
+            (tel/log! {:level :warn :id ::discard-teardown-incomplete
+                       :data {:fork (:id fork) :report (dissoc report :complete?)}}
+                      "A fork was discarded, but its teardown is not finished")))
+        {:outcome :discarded :settlement report})
+      (catch clojure.lang.ExceptionInfo e
+        (when (= :incomplete (fork-status fork))
+          (track-settlement-close! fork :discard (:record-room opts)))
+        (if-let [[s in-progress?] (held-by fork e)]
+          {:outcome :lost :settlement s :in-progress? in-progress?}
+          (if (#{::ygg/not-owner ::ygg/partitioned} (layer-type e))
+            (throw (ex-info (str "Fork " (:id fork) " was adopted: its owner settles it")
+                            {:type ::adopted :fork/id (:id fork)} e))
+            (throw e)))))))
 
 (defn discard
-  "Discard a fork: deregister its participants, drop it from the
-   registry, and if the fork's ctx was forked (`:isolation :ctx`), settle its
-   canonical ForkHandle by discarding every branched Yggdrasil system.
-   Participant processes and subscription pumps are cancelled in both
-   isolation modes.
-
-   Emits `:dvergr/fork-discarded` on the peer-bus. Idempotent — a second
-   discard of the same fork is a no-op (the branched systems are deleted only
-   once)."
+  "Discard a fork: a `:ctx` fork through its layer settlement (its forks,
+   its runtime's close, its branched stores deleted), a `:none` fork by
+   closing its owner. Either leaves the registry and emits
+   `:dvergr/fork-discarded`. Idempotent."
   [fork]
   (discard-outcome fork)
   fork)
 
+(defn- discard-outcome* [fork opts]
+  (assert-not-run-world-user! fork)
+  (assert-settlement-released! fork :discard)
+  (cond
+    (fork-handle fork) (discard-ctx! fork opts)
+
+    (rreg/lookup (:id fork)) (discard-none! fork)
+
+    :else
+    (let [done (settlement fork)
+          held (settlement-claim fork)]
+      (cond (= {:op :discarded} done) {:outcome :discarded}
+            (or done held) {:outcome :lost :settlement (or done held) :in-progress? (nil? done)}
+            :else {:outcome :gone}))))
+
 (defn discard-outcome
   "`discard` `fork`, returning what happened, decided when the attempt
-   claimed the fork: {:outcome :discarded} (this call or an earlier discard
-   settled it), {:outcome :lost :settlement s :in-progress? b} (a merge holds
-   or settled it; this call did nothing), or {:outcome :gone} (it left the
-   registry without a recorded settlement)."
-  [fork]
-  (assert-settlement-released! fork :discard)
-  ;; Idempotence: once unregistered, the fork is a zombie — re-discarding would
-  ;; double-delete the yggdrasil branch (which errors). Guard on registry.
-  (if-not (binding [ec/*execution-context* (fork-home-ctx fork)] (rreg/lookup (:id fork)))
-    ;; a settlement unregisters the fork before it records its completion:
-    ;; its claim says which one, even in between
-    (let [done (settlement fork)
-          held (::settlement-claim @(:meta fork))]
-      (cond (= {:op :discarded} done) {:outcome :discarded}
-            (or done held) (lost-to fork held)
-            :else {:outcome :gone}))
-    (let [claim (claim-settlement! fork {:op :discarded})]
-      (if (map? claim)
-        (lost-to fork claim)
-        (do
-          (with-settlement-claim
-            fork claim
-            (fn []
-              (let [callbacks (drain-room-listeners! fork :discard)
-                    work-fence-token* (volatile! nil)]
-                (try
-                  (preparation/drain-room! fork)
-                  (try
-                    (vreset! work-fence-token* (sandbox-work/close-room-work! fork))
-                    (catch Throwable error
-                      (vreset! work-fence-token* (:fence (ex-data error)))
-                      (throw error)))
-                  (drain-room-runs! fork)                ; stop work before removing its substrate
-                  (seal-room-quiescence! fork :discard)
-                  (when-let [handle (fork-handle fork)]
-          ;; P2: settle the substrate first, then drop deferred grants explicitly.
-          ;; If grant cleanup fails, retrying `discard` replays the cached settlement
-          ;; and retries only this idempotent integration step.
-                    (let [pending (binding [ec/*execution-context* (:ctx fork)]
-                                    (ec/get-state [:dvergr/pending-grants]))]
-                      (ygg/discard-fork! handle)
-                      (srooms/drop-fork-grants! pending)))
-                  (leave-all! fork)
-                  (release-fork-timers! fork)
-                  (binding [ec/*execution-context* (fork-home-ctx fork)]
-                    (rreg/untrack-fork! (:id fork) (some-> fork fork-handle :fork-id))
-                    (rreg/unregister! (:id fork))
-                    (peer-bus/post! {:type :dvergr/fork-discarded
-                                     :dvergr/origin (:id fork)}))
-                  (catch Throwable error
-                    (recover-room-quiescence! fork callbacks @work-fence-token* error))))))
-          {:outcome :discarded})))))
+   claimed the fork: {:outcome :discarded :settlement report} (this call or
+   an earlier discard settled it; for a `:ctx` fork `report` is
+   `settlement-report`: whether its runtime closed, its stores were cleaned
+   and its hook ran, `:complete?` when all did), {:outcome :lost :settlement s :in-progress? b} (a merge holds
+   or settled it; this call did nothing), or {:outcome :gone} (a `:none`
+   fork that left the registry without a recorded settlement).
+   For a `:ctx` fork `:claim!` runs only when the layer wins the discard
+   claim, before any cleanup. `:after-discard!` runs in the settlement
+   hook, including any retry."
+  ([fork] (discard-outcome* fork nil))
+  ([fork opts] (discard-outcome* fork opts)))
 
 (defn discard-deferred
   "Consume the host-owned discard side of a deferred Run world.
@@ -2594,30 +3099,38 @@
   ([fork claim!]
    (discard-deferred fork claim! (constantly nil)))
   ([fork claim! abort!]
-   (with-room-lock fork
-     (let [meta @(:meta fork)
-           live (binding [ec/*execution-context* (fork-home-ctx fork)]
-                  (rreg/lookup (:id fork)))]
-       (when-not (and (= fork live)
-                      (= :deferred (:settlement-policy meta))
-                      (not (:settlement-released? meta))
-                      (nil? (:settlement-claim meta)))
-         (throw (ex-info "Deferred discard authority is no longer current"
-                         {:type ::stale-deferred-settlement
-                          :fork/id (:id fork)
-                          :run/id (:run-id meta)})))
-       (when-not (claim!)
-         (throw (ex-info "Deferred discard lost its settlement race"
-                         {:type ::deferred-settlement-aborted
-                          :fork/id (:id fork)})))
-       (swap! (:meta fork) assoc :settlement-claim :discard)
-       (try
-         (binding [*deferred-settlement-authority* (:id fork)]
-           (discard fork))
-         (catch Throwable error
-           ;; Abort while the same affine lock is still held. If its durable
-           ;; compensation fails, retain a closed recovery claim rather than
-           ;; opening a race or holding this lock through an unbounded retry.
+   (discard-deferred fork claim! abort! nil))
+  ([fork claim! abort! opts]
+   (assert-not-run-world-user! fork)
+   (let [claimed? (volatile! false)]
+     (try
+       (with-room-lock fork
+         (let [meta @(:meta fork)
+               live (rreg/lookup (:id fork))]
+           (when-not (and (identical? fork live)
+                          (= :deferred (:settlement-policy meta))
+                          (not (:settlement-released? meta))
+                          (nil? (:settlement-claim meta)))
+             (throw (ex-info "Deferred discard authority is no longer current"
+                             {:type ::stale-deferred-settlement
+                              :fork/id (:id fork)
+                              :run/id (:run-id meta)})))
+           ;; Keep the live fork fenced if the durable preparation commits
+           ;; but its caller receives an exception rather than its acknowledgment.
+           (swap! (:meta fork) assoc :settlement-claim :discard)
+           (vreset! claimed? true)
+           (when-not (claim!)
+             (throw (ex-info "Deferred discard lost its settlement race"
+                             {:type ::deferred-settlement-aborted
+                              :fork/id (:id fork)})))))
+       (binding [*deferred-settlement-authority* (:id fork)]
+         (let [result (discard-outcome fork opts)]
+           (when-not (= :discarded (:outcome result))
+             (throw (ex-info "Deferred discard did not claim the fork"
+                             {:type ::deferred-settlement-aborted :fork/id (:id fork)})))))
+       (catch Throwable error
+         (if (or (not @claimed?) (#{:incomplete :discarded} (fork-status fork)))
+           (throw error)
            (let [abort-error (try (abort!) nil
                                   (catch Throwable abort-error abort-error))]
              (if abort-error
@@ -2629,131 +3142,176 @@
                                 :fork/id (:id fork)
                                 :abort-error (ex-message abort-error)}
                                error)
-                      error)))))))
-   fork))
+                      error))))))
+     fork)))
+
+(defn- merge-none!
+  "Merge a `:none` fork: its log after the fork point is appended to the
+   parent's (merge-as-history), then its owner closes and it leaves the
+   registry."
+  [parent fork]
+  (when-let [held (claim-none! fork {:op :merged :parent (:id parent)})]
+    (throw (already-settled-ex fork held (nil? (settlement fork)))))
+  (try
+    (let [callbacks (drain-room-listeners! fork :merge)
+          work-fence-token* (volatile! nil)]
+      (try
+        (preparation/drain-room! fork)
+        (try
+          (vreset! work-fence-token* (sandbox-work/close-room-work! fork))
+          (catch Throwable error
+            (vreset! work-fence-token* (:fence (ex-data error)))
+            (throw error)))
+        (drain-room-runs! fork)
+        (seal-room-quiescence! fork :merge)
+        (when-let [entries (seq (fork-new-entries fork))]
+          (bus/append-log! (:bus parent) (vec entries)))
+        (try ((load/resolve! 'dvergr.rooms.messages/refresh!) parent)
+             (catch Throwable _ nil))
+        (leave-all! fork)
+        (some-> (:scope fork) close-owner!)
+        (rreg/unregister! (:id fork))
+        (post-event! fork {:type :dvergr/fork-merged :dvergr/origin (:id fork) :dvergr/parent (:id parent)})
+        (catch Throwable error
+          (recover-room-quiescence! fork callbacks @work-fence-token* error))))
+    (end-none! fork true)
+    parent
+    (catch Throwable error
+      (end-none! fork false)
+      (throw error))))
+
+(defn- fork-merged!
+  "Acknowledge a committed merge, retaining any failed hook for retry."
+  [parent fork payload entries {:keys [record-room mark-pending! after-merge!]}]
+  (try
+    (when record-room (track-settlement-close! fork :merge record-room))
+    (when mark-pending! (mark-pending!))
+    (assert-settlement-close-joined! fork)
+    (when (and (nil? (:store fork)) (seq entries) (not (::merge-log-joined? @(:meta fork))))
+      ;; Preserve a partial append if an attempt threw before finishing.
+      (let [on-log (into #{} (keep :id) (log parent))]
+        (bus/append-log! (:bus parent) (remove #(contains? on-log (:id %)) entries))
+        (swap! (:meta fork) assoc ::merge-log-joined? true)))
+    (try ((load/resolve! 'dvergr.rooms.messages/refresh!) parent)
+         (catch Throwable _ nil))
+    (settlement-hooks! :merge fork payload)
+    (when (or (identical? fork (rreg/lookup (:id fork))) (not (room-closed? fork)))
+      (fork-settled! fork {:type :dvergr/fork-merged
+                           :dvergr/origin (:id fork)
+                           :dvergr/parent (:id parent)}))
+    (when after-merge! (after-merge!))
+    (catch Throwable t
+      (track-settlement-close! fork :merge)
+      (throw t))))
+
+(defn- merge-ctx!
+  [parent fork {:keys [force? precheck guard workspace-lock deadline-ms] :as opts}]
+  (let [f (fork-handle fork)
+        d (or deadline-ms default-close-deadline-ms)
+        origin-slug (or (:origin-slug @(:meta fork)) (:slug parent))
+        entries (volatile! nil)
+        run (fn []
+              (ygg/merge!
+               f
+               {:stop #(stop-fork-runtime! fork :merge d)
+                :restart #(restart-fork-runtime! fork)
+                ;; on the stopped fork: the caller's (the workspace commit, a
+                ;; pinned review state), then the grants of the durable room
+                ;; the fork descends from against the fork's changes
+                :precheck (fn [_]
+                            ;; first, read-only: every branched Datahike store
+                            ;; still has its merge base (D-7m M1)
+                            (systems/assert-merge-bases! (:ctx parent) (:ctx fork))
+                            (when precheck (precheck))
+                            (geschichte/assert-publication-basis! f :head)
+                            (srooms/assert-merge-permitted! origin-slug f))
+                ;; F8: rechecked at the substrate frontier, before each
+                ;; store's durable merge
+                :guard (fn [sid meta]
+                         (when guard (guard sid meta))
+                         (srooms/assert-system-merge-permitted! origin-slug f sid)
+                         (geschichte/assert-publication-basis! f sid :head)
+                         true)
+                :force? (boolean force?)
+                :deadline-ms d
+                :close (fn []
+                         (vreset! entries (fork-new-entries fork))
+                         (close-fork-world! fork :merge d))
+                :on-merge #(fork-merged! parent fork % @entries opts)}))]
+    (try
+      (let [report (settlement-report fork)]
+        (cond
+          (and (= :merged (:decision report)) (not (:complete? report)))
+          (do (track-settlement-close! fork :merge)
+              (resume-settlement-close! (:incarnation fork) d))
+
+          (= :merged (:decision report))
+          (throw (already-settled-ex fork (settlement fork) false))
+
+          workspace-lock (locking workspace-lock (run))
+          :else (run)))
+      (let [report (settlement-report fork)]
+        (when-not (:complete? report)
+          (track-settlement-close! fork :merge)
+          (throw (ex-info "Merge committed; teardown requires recovery"
+                          {:type ::merge-recovery-required :fork/id (:id fork)
+                           :landed? true :settlement report}))))
+      (swap! pending-closes dissoc (:incarnation fork))
+      parent
+      (catch clojure.lang.ExceptionInfo e
+        (when (= ::ygg/incomplete (layer-type e))
+          (track-settlement-close! fork :merge))
+        (let [ex (merge-failure fork e)]
+          (when-not (#{::already-settled ::run-world-busy} (:type (ex-data ex)))
+            (tel/log! {:level :error :id :dvergr/merge-failed
+                       :data {:fork (:id fork) :parent (:id parent) :error (ex-message ex)}}
+                      "merge-room: the fork's settlement failed")
+            (post-event! fork
+                         {:type :dvergr/merge-failed :dvergr/origin (:id fork)
+                          :dvergr/parent (:id parent) :error (ex-message ex)}))
+          (throw ex))))))
 
 (defn merge-room
-  "Merge fork into parent.
+  "Merge `fork` into `parent`, its immediate parent (F4). Returns `parent`.
 
-   1. Append the fork's new log entries (those added after the fork
-      point) to the parent's log.
-   2. If the fork's ctx was forked (`:isolation :ctx`), settle its canonical
-      ForkHandle by merging all branched Yggdrasil systems into the parent —
-      each system by its own merge semantics (datahike branches collapse;
-      the Geschichte workspace merges through its yggdrasil adapter).
-   3. Deregister the fork's participants.
+   A `:none` fork's log after the fork point is appended to the parent's.
 
-   Concurrent sibling forks UNION (identity-keyed datahike merge); a genuine
-   field clash (same entity+attr changed differently on both sides) is a 3-way
-   CONFLICT that `merge-fork!` refuses by default. Pass `{:merge-opts
-   {:force true}}` (the agent reconciler does, after resolving) to force past it.
-   (See `dvergr.rooms.forks/reconcile-merge!`.)
+   A `:ctx` fork settles through its layer record (F5): the fork is
+   stopped without releasing it (admission fenced, its runtime owner, host
+   operations and admitted Runs cancelled and joined), the precheck runs on
+   the stopped fork (first every branched Datahike store's merge base,
+   `systems/assert-merge-bases!`, also for a forced merge; then `:precheck`,
+   a thunk: e.g. the workspace commit and a pinned review state; then the
+   grants of the durable room it descends from), each branched or child-only store merges in plan order (repo,
+   book, datahike stores) after its guard (`:guard`, `(fn [sid meta])`,
+   then the current grants: F8's recheck at the substrate frontier), and
+   the fork's world is closed. A refusal before any store changed restarts
+   the fork's runtime (it stays open and live); one after a store landed
+   leaves it `:incomplete` (`::merge-incomplete`). A committed merge whose
+   teardown still needs work throws `::merge-recovery-required` with a
+   settlement report; retrying it resumes the same teardown. `:force?` merges past
+   conflicts (the reconciler). `:workspace-lock` is held through the whole
+   settlement (the parent workspace's). A conflict refuses
+   (`::merge-refused`, with `:conflicts`).
 
-   `:guard`, a function of the substrate merge (a thunk), runs it inside the
-   merge, once the fork's work is closed and drained: a check that must hold
-   at the moment of merging (`forks/merge!`'s `:expect-state`) throws there,
-   and the fork is left as it was."
+   A Run still using its fork refuses an external merge with `::run-world-busy`
+   before sealing or publishing, including for a forced merge. Retry after cleanup.
+
+   Two settlements of one fork: the one that claims it settles it; the other
+   is refused (`::already-settled`, `:in-progress?`)."
   ([parent fork] (merge-room parent fork {}))
-  ([parent fork {:keys [merge-opts guard]}]
+  ([parent fork {:keys [merge-opts] :as opts}]
    (assert-settlement-released! fork :merge)
-   ;; the substrate merge lands in the context the fork was forked from,
-   ;; whatever `parent` names: a fork merges into its own parent only
+   ;; a fork merges into its own parent only
    (when-let [origin (some-> fork :meta deref :forked-from)]
      (when (not= origin (:id parent))
        (throw (ex-info (str "Fork " (:id fork) " was forked from " origin
                             ", not " (:id parent) "; it merges into its own parent only")
                        {:type ::not-the-parent :fork/id (:id fork)
                         :forked-from origin :parent (:id parent)}))))
-   ;; a merge writes the parent's systems: only those the grants of the
-   ;; durable room the fork descends from (recorded on the fork when it was
-   ;; made, not taken from the caller) permit it to write, checked now (a
-   ;; grant may have been downgraded or detached since the fork wrote),
-   ;; before the fork is claimed
-   (when (fork-handle fork)
-     (srooms/assert-merge-permitted! (or (some-> fork :meta deref :origin-slug) (:slug parent))
-                                     (:ctx fork)))
-   (let [claim (claim-settlement! fork {:op :merged :parent (:id parent)})]
-     (when (map? claim)
-       (let [{:keys [settlement in-progress?]} (lost-to fork claim)]
-         (throw (ex-info (str "Fork " (:id fork) (if in-progress? " is being " " was already ")
-                              (name (:op settlement)))
-                         {:type ::already-settled :fork/id (:id fork)
-                          :settlement settlement :in-progress? in-progress?}))))
-     (with-settlement-claim
-       fork claim
-       (fn []
-         (let [callbacks (drain-room-listeners! fork :merge)
-               work-fence-token* (volatile! nil)]
-           (try
-             (preparation/drain-room! fork)
-             (try
-               (vreset! work-fence-token* (sandbox-work/close-room-work! fork))
-               (catch Throwable error
-                 (vreset! work-fence-token* (:fence (ex-data error)))
-                 (throw error)))
-             (drain-room-runs! fork)                 ; stop work before merging its substrate
-             (seal-room-quiescence! fork :merge)
-   ;; (1) SUBSTRATE merge — branched yggdrasil systems (CRDTs, datahike, git) fold
-   ;; back whenever the ctx was forked (`:isolation :ctx`), INDEPENDENT of any
-   ;; conversation store. These are orthogonal: a room can carry shared CRDTs with
-   ;; no message store (a subagent whose deliverable is CRDT edits + a summary), or
-   ;; a message store with no extra systems. A `:store` fork's datahike *message*
-   ;; branch also collapses here (bringing its messages into the parent's
-   ;; conversation under the shared :chat/id); its deferred data-DB grants commit on
-   ;; accept via :on-merge (store forks only).
-             ((or guard (fn [substrate!] (substrate!)))
-              (fn []
-                (when-let [handle (fork-handle fork)]
-                  ;; Early preflight precedes quiescence. A worker or guard
-                  ;; may have changed the world or its grants since then;
-                  ;; inspect again at the actual substrate write frontier.
-                  (srooms/assert-merge-permitted!
-                   (or (some-> fork :meta deref :origin-slug) (:slug parent))
-                   (:ctx fork))
-                  (try
-                    (let [pending (when (:store fork)
-                                    (binding [ec/*execution-context* (:ctx fork)]
-                                      (ec/get-state [:dvergr/pending-grants])))]
-                      (ygg/merge-fork! handle (or merge-opts {}))
-         ;; Grant integration is deliberately outside substrate settlement. A
-         ;; failure leaves the handle truthfully :merged and a retry replays the
-         ;; cached merge before retrying this idempotent commit.
-                      (when (:store fork)
-                        (srooms/commit-fork-grants! pending)))
-                    (catch Throwable e
-                      (tel/log! {:level :error :id :dvergr/merge-failed
-                                 :data {:fork (:id fork) :parent (:id parent) :error (str e)}}
-                                "merge-room: affine yggdrasil settlement failed")
-                      (binding [ec/*execution-context* (fork-home-ctx fork)]
-                        (peer-bus/post! {:type :dvergr/merge-failed :dvergr/origin (:id fork)
-                                         :dvergr/parent (:id parent) :error (str e)}))
-                      (throw e))))))
-   ;; (2) CONVERSATION merge — for STORE-LESS forks (`:isolation :none`, or a `:ctx`
-   ;; fork without a message store), absorb the fork's post-fork bus entries into the
-   ;; parent's log (merge-as-history; no re-firing of live handlers, separate buses).
-   ;; A `:store` fork's messages already arrived via the datahike collapse in (1).
-             (when-not (:store fork)
-               (let [forked-at   (or (:forked-at-len fork) 0)
-                     fork-log    (log fork)
-                     new-entries (when (> (count fork-log) forked-at) (subvec fork-log forked-at))]
-                 (when (seq new-entries)
-                   (bus/append-log! (:bus parent) new-entries))))
-  ;; Surface the merged conversation: re-seed the parent's shared message signal
-  ;; (no-op if the parent has no signal) so every frontend re-renders — the merge
-  ;; is a datahike collapse / log append, not a bus post.
-             (try ((requiring-resolve 'dvergr.rooms.messages/refresh!) parent)
-                  (catch Throwable _ nil))
-             (leave-all! fork)
-             (release-fork-timers! fork)
-             (binding [ec/*execution-context* (fork-home-ctx fork)]
-               (rreg/untrack-fork! (:id fork) (some-> fork fork-handle :fork-id))
-               (rreg/unregister! (:id fork))
-               (peer-bus/post! {:type            :dvergr/fork-merged
-                                :dvergr/origin   (:id fork)
-                                :dvergr/parent   (:id parent)}))
-             parent
-             (catch Throwable error
-               (recover-room-quiescence! fork callbacks @work-fence-token* error)))))))))
+   (if (fork-handle fork)
+     (merge-ctx! parent fork (cond-> opts (:force merge-opts) (assoc :force? true)))
+     (merge-none! parent fork))))
 
 ;; ============================================================================
 ;; PR-style merge review
@@ -2789,11 +3347,11 @@
                    :body            (str "Ready for review."
                                          (when (seq note) (str " " note)))
                    :dvergr/proposal proposal}]
-    (bus/post! (:bus fork) msg)
-    (binding [ec/*execution-context* (:ctx fork)]
-      (peer-bus/post! {:type            :dvergr/merge-proposed
-                       :dvergr/origin   (:id fork)
-                       :proposal        proposal}))
+    (post! fork msg)
+    (peer-bus/post! (bus/relay-target (:bus fork))
+                    {:type          :dvergr/merge-proposed
+                     :dvergr/origin (:id fork)
+                     :proposal      proposal})
     proposal))
 
 (defn pending-proposals
@@ -2821,14 +3379,14 @@
      {:result ::max-iter    :iterations n :last m}"
   [room producer-id critic-id initial-msg
    {:keys [accept? max-iter] :or {max-iter 5}}]
-  (sp/spin
+  (spindel/spin
    (loop [i 0
           current initial-msg]
      (if (>= i max-iter)
        {:result ::max-iter :iterations i :last current}
-       (let [draft  (sp/await (ask room producer-id current))
-             review (sp/await (ask room critic-id
-                                   {:content (:content draft)}))]
+       (let [draft  (spindel/await (ask room producer-id current))
+             review (spindel/await (ask room critic-id
+                                        {:content (:content draft)}))]
          (if (accept? review)
            {:result :accepted :iterations i :draft draft :review review}
            (recur (inc i)
@@ -2841,13 +3399,13 @@
    vector of round-vectors of replies."
   [room targets
    {:keys [rounds initial-content] :or {rounds 2 initial-content ""}}]
-  (sp/spin
+  (spindel/spin
    (loop [round   0
           content initial-content
           history []]
      (if (>= round rounds)
        history
-       (let [replies (sp/await (fan-out room targets {:content content}))
+       (let [replies (spindel/await (fan-out room targets {:content content}))
              next-content (str/join " | " (map :content replies))]
          (recur (inc round) next-content (conj history replies)))))))
 
@@ -2857,14 +3415,14 @@
    in history. Returns Spin yielding history."
   [room initial-msg
    {:keys [pick-fn max-rounds] :or {max-rounds 10}}]
-  (sp/spin
+  (spindel/spin
    (loop [round 0
           history [initial-msg]]
      (if (>= round max-rounds)
        history
        (if-let [next-id (pick-fn history)]
-         (let [reply (sp/await (ask room next-id
-                                    {:content (:content (peek history))}))]
+         (let [reply (spindel/await (ask room next-id
+                                         {:content (:content (peek history))}))]
            (recur (inc round) (conj history reply)))
          history)))))
 
@@ -2879,13 +3437,13 @@
      {:result ::max-rounds :draft str :rounds n}"
   [room mediator-id participants topic
    {:keys [accept? max-rounds] :or {max-rounds 5}}]
-  (sp/spin
+  (spindel/spin
    (loop [round 0
           draft topic]
      (if (>= round max-rounds)
        {:result ::max-rounds :draft draft :rounds round}
-       (let [critiques   (sp/await (fan-out room participants
-                                            {:content draft}))
+       (let [critiques   (spindel/await (fan-out room participants
+                                                 {:content draft}))
              all-accept? (every? accept? critiques)]
          (if all-accept?
            {:result :converged :draft draft :rounds round
@@ -2894,7 +3452,7 @@
                                     (map #(str "- " (name (:from %))
                                                ": " (:content %))
                                          critiques))
-                 refined  (sp/await
+                 refined  (spindel/await
                            (ask room mediator-id
                                 {:content (str "Draft: " draft
                                                "\nCritiques:\n" feedback)}))]
@@ -2905,22 +3463,20 @@
 ;; ============================================================================
 
 (defn- speculative-extent [room f]
-  (binding [ec/*execution-context* (:ctx room)]
-    ;; Preserve the ordinary public Spin shape: concurrent awaits join the
-    ;; current clean evaluation. Each actual evaluation owns its native extent,
-    ;; including any successor evaluation after reactive invalidation.
-    (sp/spin
-     (sp/await
-      (blocking/blocking
-       (fn []
-       ;; Resolve only on the native bridge: program depends on discourse, and
-       ;; a cold facade load must never compile on the reactive engine.
-         ((requiring-resolve 'dvergr.agent.program/on-worker!)
-          room nil
-          (fn []
-            (let [fork (fork-room room)]
-              (try (f fork)
-                   (finally (discard fork))))))))))))
+  ;; A computation of `(f fork)`: the fork's construction (participant
+  ;; cloning) and `f`'s host waits block, so they are host work of the
+  ;; computation's run (the offload effect, K4). Cancelling it (a lost race,
+  ;; withdrawn demand) interrupts the work, whose `finally` discards the fork.
+  (spindel/spin
+   (host/blocking
+    (let [fork (fork-room room)]
+      (try (spindel/with-world (:ctx fork) (f fork))
+           (finally
+             (let [result (discard-outcome fork)]
+               (when-not (= :discarded (:outcome result))
+                 (throw (ex-info "Speculative fork discard was not acknowledged"
+                                 {:type ::speculative-discard-unconfirmed
+                                  :room-id (:id fork) :settlement result}))))))))))
 
 (defn simulate-reply
   "Fork the room, ask `other-id` a hypothetical message, capture their reply,
@@ -2929,25 +3485,24 @@
 
    Cheap: O(1) fork + one LLM call. Composes with every other combinator —
    e.g. inside an iterative-refinement step a participant can simulate the
-   critic's response before committing."
+   critic's response before committing. Callers can share the computation.
+   A failed discard keeps the child registered for explicit retry. Use an
+   experiment to record a durable evaluation."
   [room other-id hypothetical-msg]
   (speculative-extent
    room
    (fn [fork]
-     (let [task (ask fork other-id hypothetical-msg)]
-       ;; Deref is a native host boundary here, never inside a Spin. Explicit
-       ;; cancellation also unwinds ask's transient subscription on interruption.
-       (try @task
-            (finally (cleanup-owned-spin! fork task)))))))
+     ;; A host wait on a host worker, never inside a body. Interrupting the
+     ;; worker withdraws the wait, which cancels the ask.
+     (spindel/value (ask fork other-id hypothetical-msg)))))
 
 (defn imagine-conversation
-  "Fork, run a workflow function (Room → Spin) in the fork, capture the
-   imagined log, discard. Returns Spin yielding
-     {:outcome any :imagined-log [Message]}."
+  "Fork, run a workflow function (Room → handle) in the fork, capture the
+   imagined log, discard. Returns a shared computation of
+   {:outcome any :imagined-log [Message]}. A failed discard keeps the child
+   registered for explicit retry."
   [room workflow-fn]
   (speculative-extent
    room
    (fn [fork]
-     (let [task (workflow-fn fork)]
-       (try {:outcome @task :imagined-log (log fork)}
-            (finally (cleanup-owned-spin! fork task)))))))
+     {:outcome (spindel/value (workflow-fn fork)) :imagined-log (log fork)})))

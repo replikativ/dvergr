@@ -1,118 +1,93 @@
 (ns dvergr.fork-retention-test
   "What an ended fork or a finished future must not keep alive: a fork's own
-   timers (the timer queue held the whole fork context until they fired), and
-   the bindings a future conveyed to its pool thread."
-  (:require [clojure.java.io :as io]
-            [clojure.test :refer [deftest is testing]]
+   timers (an armed timer held the whole fork until it fired; on Spindel a timer
+   is a task's, so an ended fork's world completes with none left), and the
+   bindings a future conveyed to its pool thread."
+  (:require [clojure.test :refer [deftest is testing]]
             [dvergr.discourse :as d]
-            [dvergr.orchestration.daemon :as daemon]
+            [dvergr.rooms.forks :as forks]
+            [dvergr.runtime.ctx :as rctx]
             [dvergr.runtime.threads :as threads]
-            [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.yggdrasil :as ygg]
-            [dvergr.substrate.geschichte :as geschichte]
-            [org.replikativ.spindel.engine.impl.delayed :as delayed]))
+            [dvergr.test-support :as test-support]
+            [org.replikativ.spindel.core :as spindel]))
 
-(defn- arm! [ctx]
-  (delayed/set-time-mode! ctx :real)
-  (delayed/schedule-delayed! ctx 600000 (fn [] nil))
-  (binding [ec/*execution-context* ctx]
-    (first (vals (ec/get-state [:engine/timer-handles])))))
+(defn- arm!
+  "A task of `room`'s runtime asleep for ten minutes: an armed timer."
+  [room]
+  (d/spawn-in! room #(spindel/task (spindel/sleep 600000))))
 
-(defn- handles [ctx]
-  (binding [ec/*execution-context* ctx] (ec/get-state [:engine/timer-handles])))
-
-(defn- cancelled? [^java.util.concurrent.Future f] (.isCancelled f))
+(defn- live?
+  "Not joined within a second: a live world decides a join in an item."
+  [h]
+  (not (true? (spindel/await-joined h 1000 false))))
 
 (deftest an-ended-fork-leaves-no-armed-timer
   (doseq [[how end!] [["discarded" (fn [_ fork] (d/discard fork))]
                       ["merged" (fn [parent fork] (d/merge-room parent fork))]
                       ["closed" (fn [_ fork] (d/close-room! fork))]]]
     (testing how
-      (let [parent (d/room (keyword (str "fork-timers-" how)))
-            ;; armed BEFORE the fork: a fork must not inherit (and cancel) it
-            parent-timer (arm! (:ctx parent))
+      (let [parent (d/room (keyword (str "fork-timers-" how)) (rctx/world))
+            ;; armed BEFORE the fork: the fork must neither run nor end it
+            parent-timer (arm! parent)
             fork (d/fork-room parent {:isolation :ctx})
-            fork-timer (arm! (:ctx fork))]
+            fork-timer (arm! fork)]
         (try
-          (is (= 1 (count (handles (:ctx fork)))) "the fork starts with only its own timer")
           (end! parent fork)
-          (is (empty? (handles (:ctx fork))) "the fork's timers are released")
-          (is (cancelled? fork-timer))
-          (is (not (cancelled? parent-timer)) "the parent's are not")
-          (finally
-            (delayed/cancel-all-timers! (:ctx parent))
-            (d/close-room! parent)))))))
+          (is (spindel/complete? (:ctx fork)) "the fork's world completed: no timer of it is armed")
+          (is (not (live? fork-timer)))
+          (is (live? parent-timer) "the parent's is not touched")
+          (finally (d/close-room! parent)))))))
 
 (deftest a-shared-context-fork-leaves-its-owners-timers
-  ;; A :none fork inside an isolated fork shares that fork's context: ending it
-  ;; must not cancel the isolated fork's timers.
-  (let [root (d/room :fork-timers-nested)
+  ;; A :none fork inside an isolated fork shares that fork's world: ending it
+  ;; must not end the isolated fork's timers.
+  (let [root (d/room :fork-timers-nested (rctx/world))
         fork (d/fork-room root {:isolation :ctx})
-        fork-timer (arm! (:ctx fork))
+        fork-timer (arm! fork)
         nested (d/fork-room fork {:isolation :none})]
     (try
       (is (identical? (:ctx fork) (:ctx nested)))
       (d/discard nested)
-      (is (not (cancelled? fork-timer)) "discarding the :none fork keeps them")
+      (is (live? fork-timer) "discarding the :none fork keeps them")
       (d/discard fork)
-      (is (cancelled? fork-timer) "discarding their owner releases them")
-      (finally
-        (delayed/cancel-all-timers! (:ctx root))
-        (d/close-room! root)))))
+      (is (not (live? fork-timer)) "discarding their owner ends them")
+      (finally (d/close-room! root)))))
 
 (deftest a-transferred-fork-releases-its-timers-once-settled
+  ;; an adoption acts on a fork whose runtime ended (F3): nothing of it stays
+  ;; armed while its owner decides; settling and releasing it unregisters it
   (doseq [operation [:merge :discard]]
     (testing (name operation)
-      (let [parent (d/room (keyword (str "fork-timers-transfer-" (name operation))))
+      (let [parent (d/room (keyword (str "fork-timers-transfer-" (name operation))) (rctx/world))
             fork (d/fork-room parent {:isolation :ctx})
-            fork-timer (arm! (:ctx fork))
-            transfer (d/transfer-fork! fork :owner {:prepare! (constantly :receipt) :abort! (fn [_])})]
+            fork-timer (arm! fork)
+            transfer (forks/adopt! fork :owner {:prepare! (constantly :receipt)})]
         (try
-          (is (not (cancelled? fork-timer)) "a transfer keeps the fork's timers")
-          (let [settled (d/settle-transferred-fork! transfer operation)]
-            (is (not (cancelled? fork-timer)) "settling a leaf alone keeps them")
-            (d/release-transferred-fork! settled))
-          (is (cancelled? fork-timer) "releasing the settled transfer cancels them")
-          (finally
-            (delayed/cancel-all-timers! (:ctx fork))
-            (d/close-room! parent)))))))
+          (is (:ok? transfer))
+          (is (not (live? fork-timer)) "the adoption ended the fork's runtime")
+          (is (spindel/complete? (:ctx fork)))
+          (forks/release-adoption! (forks/settle-adoption! transfer operation))
+          (is (nil? (dvergr.room.registry/lookup (:id fork))))
+          (finally (d/close-room! parent)))))))
 
 (deftest a-partition-of-a-transfer-cannot-release-it
-  (let [dir (str (System/getProperty "java.io.tmpdir") "/dvergr-fork-timers-" (System/nanoTime))
-        ;; a world with systems to partition: a git workspace beside the room
-        base (daemon/create-shared-context :repo-path (str dir "/repository")
-                                           :with-git? true :with-datahike? false)
-        ;; and a second repository, so the world has two settlement scopes
-        _ (binding [ec/*execution-context* base]
-            (ygg/register! (geschichte/create-system :scope (str dir "/second-repository")
-                                                     :system-name :second-repository)))
-        parent (d/room :fork-timers-partition base)
+  (let [parent (d/room :fork-timers-partition (rctx/world))
+        _ (test-support/register-datahike! (:ctx parent) "room-kb-first")
+        _ (test-support/register-datahike! (:ctx parent) "room-kb-second")
         fork (d/fork-room parent {:isolation :ctx})
-        fork-timer (arm! (:ctx fork))
-        transfer (d/transfer-fork! fork :owner {:prepare! (constantly :receipt) :abort! (fn [_])})
-        systems (vec (keys (get-in transfer [:fork/descriptor :fork/systems])))
-        lifecycle {:prepare! (fn [plan] (:fork/operation plan)) :abort! (fn [_]) :commit! (fn [_ _])}]
+        transfer (forks/adopt! fork :owner {:prepare! (constantly :receipt)})]
     (try
-      (is (<= 2 (count systems)) "the world has systems to partition")
-      (when (<= 2 (count systems))
-        (let [tree (d/partition-transferred-fork!
-                    transfer
-                    [{:systems #{(first systems)} :owner :a :purpose :component}
-                     {:systems (set (rest systems)) :owner :b :purpose :component}]
-                    {:prepare! (constantly :partition-receipt) :abort! (fn [_]) :commit! (fn [_ _])})
-              [a b] (:fork/partitions tree)
-              a (d/settle-transferred-fork! a :discard lifecycle)]
-          (is (= ::d/partition-cannot-release
-                 (:type (ex-data (try (d/release-transferred-fork! a)
-                                      (catch clojure.lang.ExceptionInfo e e))))))
-          (is (not (cancelled? fork-timer)) "the open sibling's timers survive")
-          (let [b (d/settle-transferred-fork! b :discard lifecycle)]
-            (d/release-transferred-fork! (assoc tree :fork/partitions [a b])))
-          (is (cancelled? fork-timer) "releasing the whole tree cancels them")))
-      (finally
-        (delayed/cancel-all-timers! (:ctx fork))
-        (d/close-room! parent)
-        (run! io/delete-file (reverse (file-seq (io/file dir))))))))
+      (let [tree (forks/partition-adoption! transfer {:a #{"room-kb-first"} :b #{"room-kb-second"}})
+            [a b] (:fork/partitions tree)
+            a (forks/settle-adoption! a :discard)]
+        (is (= ::forks/partition-cannot-release
+               (:type (ex-data (try (forks/release-adoption! a)
+                                    (catch clojure.lang.ExceptionInfo e e))))))
+        (is (some? (dvergr.room.registry/lookup (:id fork))) "the open sibling keeps the fork")
+        (let [b (forks/settle-adoption! b :discard)]
+          (forks/release-adoption! (assoc tree :fork/partitions [a b])))
+        (is (nil? (dvergr.room.registry/lookup (:id fork))) "releasing the whole tree ends it"))
+      (finally (d/close-room! parent)))))
 
 (def ^:dynamic *held* nil)
 

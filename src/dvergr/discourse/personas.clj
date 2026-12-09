@@ -17,8 +17,7 @@
               '[dvergr.discourse.personas   :as personas])
 
      ;; Drop a researcher into an existing room
-     (binding [ec/*execution-context* (:ctx room)]
-       (d/join room (personas/researcher)))
+     (d/join room (personas/researcher))
 
      ;; One-shot work is composed through dvergr.agent/hire!; personas remain
      ;; convenient long-lived Participant factories.

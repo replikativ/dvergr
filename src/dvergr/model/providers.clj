@@ -7,6 +7,7 @@
             [dvergr.model.api.openai :as openai]
             [dvergr.model.api.claude-code :as claude-code]
             [dvergr.model.api.codex-subscription :as codex-subscription]
+            [dvergr.model.fake :as fake]
             [taoensso.telemere :as tel]))
 
 ;; ============================================================================
@@ -31,10 +32,17 @@
   [provider-key]
   (swap! providers dissoc provider-key))
 
+(def ^:private built-in
+  "Providers that need no credentials, so they are there whatever was
+   registered, and that registration cannot replace: the deterministic fakes
+   (`dvergr.model.fake`), which refuse to run unless enabled. Not candidates
+   for `default-spec`."
+  {:fake fake/provider})
+
 (defn get-provider
   "Get a provider instance by key. Returns nil if not found."
   [provider-key]
-  (get @providers provider-key))
+  (or (get built-in provider-key) (get @providers provider-key)))
 
 (defn get-provider!
   "Get a provider instance by key. Throws if not found."
@@ -50,9 +58,9 @@
   (keys @providers))
 
 (defn registered?
-  "Check if a provider is registered."
+  "Check if a provider is registered (a built-in one always is)."
   [provider-key]
-  (contains? @providers provider-key))
+  (some? (get-provider provider-key)))
 
 ;; ============================================================================
 ;; Provider Resolution

@@ -2,7 +2,8 @@
   "AutomationBench on the generic evaluation path, with scripted candidates
    (no model), over upstream's code in the sidecar. Skipped without the
    checkout (see `dvergr.benchmarks.automationbench.sidecar`)."
-  (:require [clojure.set]
+  (:require [dvergr.runtime.ctx :as rctx]
+            [clojure.set]
             [clojure.test :refer [deftest is testing]]
             [dvergr.agent.evaluation :as evaluation]
             [dvergr.agent.run :as run]
@@ -14,7 +15,7 @@
             [dvergr.model.chat :as model-chat]
             [dvergr.room.store.memory :as memory]
             [dvergr.test-support :as support]
-            [org.replikativ.spindel.engine.core :as ec]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (def ^:private opportunity
   "https://yourinstance.salesforce.com/services/data/v61.0/sobjects/Opportunity/006001")
@@ -44,7 +45,7 @@
                    (sc/tasks (sc/shared!) ["simple"]))
         env (provider/environment-def task caps {:timeout-ms 60000})
         team (provider/candidate-roster [spec])]
-    (binding [ec/*execution-context* (:ctx room)]
+    (spindel/with-world (:ctx room)
       @(evaluation/evaluate room team (:id spec) env (:evaluator caps)
                             {:world-setup (:world-setup caps) :protocol (:protocol caps)}))))
 
@@ -98,7 +99,7 @@
 (deftest a-task-through-evaluate
   (if-not (sc/available?)
     (support/skip! "a-task-through-evaluate: no AutomationBench checkout")
-    (let [room (d/make-room {:id :automationbench/provider-test :store (memory/make)})
+    (let [room (d/make-room {:ctx (rctx/world) :id :automationbench/provider-test :store (memory/make)})
           seen (atom [])]
       (try
         (testing "a candidate that does the task passes, and its world replays"
@@ -156,7 +157,7 @@
                             {:content "Marked it Closed Won." :usage usage :tool-calls []}]}]
       (doseq [action-space [:tools :repl]]
         (testing (str action-space)
-          (let [room (d/make-room {:id (keyword "automationbench" (str "dv-" (name action-space)))
+          (let [room (d/make-room {:ctx (rctx/world) :id (keyword "automationbench" (str "dv-" (name action-space)))
                                    :store (memory/make)})
                 left (atom (get responses action-space))
                 requests (atom [])]
@@ -203,7 +204,7 @@
   ;; the reference candidates' cells fault and are run again
   (if-not (sc/available?)
     (support/skip! "a-provider-failure-is-a-fault-not-the-model-s: no AutomationBench checkout")
-    (let [room (d/make-room {:id :automationbench/dv-provider-down :store (memory/make)})]
+    (let [room (d/make-room {:ctx (rctx/world) :id :automationbench/dv-provider-down :store (memory/make)})]
       (try
         (with-redefs [model-chat/chat (fn [_ _] (throw (ex-info "Max retries exceeded" {:status 503})))]
           (let [receipt (:attempt-receipt

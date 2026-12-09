@@ -12,10 +12,10 @@
             [dvergr.system.rooms :as rooms]
             [dvergr.system.profiled-room-creation-test :as native]
             [geschichte.bytes :as bytes]
+            [dvergr.runtime.ctx :as rctx]
+            [dvergr.substrate.systems :as systems]
             [geschichte.repo :as repo]
-            [org.replikativ.spindel.engine.context :as context]
-            [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.yggdrasil :as ygg]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (defn- with-profile [f]
   (let [directory (.toFile (java.nio.file.Files/createTempDirectory
@@ -23,7 +23,7 @@
         joined? (atom false)]
     (try
       (@#'native/with-fixture
-       (fn [{:keys [root configs] :as fixture}]
+       (fn [{:keys [configs] :as fixture}]
          (with-redefs [paths/systems-dir (constantly (str directory))
                        workspace/repository-config
                        (fn [scope]
@@ -51,8 +51,8 @@
 
 (deftest retirement-releases-only-owned-leases-and-preserves-pinned-history
   (with-profile
-    (fn [{:keys [root id room]}]
-      (let [conn (:conn (binding [ec/*execution-context* (:ctx room)] (rooms/default-workspace id)))
+    (fn [{:keys [id room]}]
+      (let [conn (:conn (rooms/default-workspace id))
             _ (repo/write! conn "evidence.md" (bytes/utf8 "retained evidence"))
             snapshot @conn commit (d/commit-id snapshot) pin (random-uuid)
             config (:config snapshot)
@@ -73,7 +73,7 @@
           (is (nil? (rooms/room-ctx-for id)))
           (is (.exists (io/file (get-in config [:store :path]))) "retirement preserves repository files")
           (is (nil? (registry/lookup (:id room))))
-          (is (empty? (binding [ec/*execution-context* (:ctx room)] (ygg/registered-systems))))
+          (is (empty? (systems/metas (:ctx room))))
           (is (= "newer evidence" (bytes/decode-utf8 (repo/read outsider "evidence.md"))))
           (is (contains? (roots/roots (:store @outsider) {:sync? true}) pin))
           (release outsider)
@@ -90,8 +90,8 @@
 
 (deftest retirement-refuses-live-unarchived-and-foreign-native-identities
   (with-profile
-    (fn [{:keys [root id room]}]
-      (let [calls (atom 0) other-root (context/create-execution-context)]
+    (fn [{:keys [id room]}]
+      (let [calls (atom 0) foreign-world (rctx/world)]
         (try
           (with-redefs [d/release (fn [& _] (swap! calls inc) (throw (AssertionError. "No release before exact retirement")))]
             (is (thrown? clojure.lang.ExceptionInfo (rooms/retire-room-runtime! id room)))
@@ -100,21 +100,19 @@
             (db/archive-room! id)
             (doseq [[foreign-id foreign-room] [[(random-uuid) room]
                                                [id (assoc room :incarnation (random-uuid))]
-                                               [id (assoc room :ctx (context/fork-context root))]]]
+                                               [id (assoc room :ctx foreign-world)]]]
               (is (thrown? clojure.lang.ExceptionInfo (rooms/retire-room-runtime! foreign-id foreign-room))))
-            (binding [ec/*execution-context* other-root]
-              (is (thrown? clojure.lang.ExceptionInfo (rooms/retire-room-runtime! id room))))
             (is (zero? @calls)))
           (is (identical? (:ctx room) (rooms/room-ctx-for id)))
           (is (true? (rooms/retire-room-runtime! id room)))
-          (finally (context/close-context! other-root)))))))
+          (finally (spindel/release-world! foreign-world)))))))
 
 (deftest replacement-room-is-never-released-or-evicted-by-an-old-receipt
   (with-profile
-    (fn [{:keys [id room root]}]
+    (fn [{:keys [id room]}]
       (discourse/close-room! room)
       (db/archive-room! id)
-      (let [replacement (discourse/make-room {:id (:id room) :ctx (context/fork-context root)})]
+      (let [replacement (discourse/make-room {:id (:id room) :ctx (rctx/world)})]
         (try
           (is (thrown? clojure.lang.ExceptionInfo (rooms/retire-room-runtime! id room)))
           (is (identical? replacement (registry/lookup (:id room))))
@@ -136,8 +134,8 @@
 
 (deftest shutdown-consumes-the-journal-without-archiving-or-forcing-an-outsider
   (with-profile
-    (fn [{:keys [id room root]}]
-      (let [conn (:conn (binding [ec/*execution-context* (:ctx room)] (rooms/default-workspace id)))
+    (fn [{:keys [id room]}]
+      (let [conn (:conn (rooms/default-workspace id))
             config (:config @conn) outsider (d/connect config)
             release d/release releases (atom 0)]
         (try

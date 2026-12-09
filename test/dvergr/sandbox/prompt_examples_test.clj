@@ -40,8 +40,8 @@
             [dvergr.sandbox.ns.malli :as ns-malli]
             [dvergr.test-support :as support]
             [malli.core :as m]
-            [org.replikativ.spindel.engine.context :as ctx]
-            [org.replikativ.spindel.engine.core :as rtc]
+            [dvergr.runtime.ctx :as rctx]
+            [org.replikativ.spindel.core :as spindel]
             [sci.core :as sci]))
 
 ;; ---------------------------------------------------------------------------
@@ -185,13 +185,13 @@
 ;; ---------------------------------------------------------------------------
 
 (defn- with-agent-sandbox [f]
-  (let [ec (ctx/create-execution-context)]
+  (let [ec (rctx/world)]
     (try
       (let [cctx (turn/new-working-ctx {:execution-ctx ec :title "prompt-examples"
                                         :durable? false})]
-        (binding [rtc/*execution-context* ec]
+        (spindel/with-world ec
           (f (chat-context/sci-context-in cctx ec))))
-      (finally (ctx/stop-context! ec)))))
+      (finally (spindel/release-world! ec)))))
 
 (def ^:private stdlib-prefixes ["dvergr.intake." "dvergr.mail."])
 
@@ -490,14 +490,14 @@
 
 (deftest the-guides-run-examples-run-in-a-room
   (testing "the `dvergr.agent` race and the `spindel.work` example evaluate as shown"
-    (let [room (discourse/make-room {:id :prompt-examples-guide :store (memory/make)})
+    (let [room (discourse/make-room {:id :prompt-examples-guide :ctx (rctx/world) :store (memory/make)})
           sci-ctx (sandbox/fork-for-session (:ctx room))]
       (try
         (agent-ns/add-programming-ns! sci-ctx (:id room) (:ctx room) nil)
         (data-ns/add-spindel-extras-ns! sci-ctx (:ctx room)
                                         {:room-id (:id room)
                                          :room-incarnation (:incarnation room)})
-        (binding [rtc/*execution-context* (:ctx room)]
+        (spindel/with-world (:ctx room)
           (let [run (fn [n]
                       (let [example (second (get @#'sandbox/ns-guide n))]
                         ;; from the code on: the agent example opens with prose
@@ -507,7 +507,7 @@
             (let [r (run "spindel.work")]
               (is (:success r) (pr-str (:error r)))
               (is (:terminal? (:value r))))))
-        (finally (ctx/stop-context! (:ctx room)))))))
+        (finally (discourse/close-room! room))))))
 
 (defn- skill-files []
   (->> (file-seq (io/file "resources/skills"))

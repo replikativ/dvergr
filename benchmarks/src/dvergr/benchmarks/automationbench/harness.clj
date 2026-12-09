@@ -26,7 +26,7 @@
             [dvergr.resource :as resource]
             [dvergr.sandbox :as sandbox]
             [dvergr.sandbox.ns.doc :as ns-doc]
-            [org.replikativ.spindel.engine.core :as ec]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (defn- json-tools
   "Upstream's tool schemas as Dvergr tools calling through the service."
@@ -120,7 +120,7 @@
   "Dvergr's agent loop on the task in `room`'s world. `spec` is `{:provider
    :model :action-space :budget-dollars}`. Returns what
    `episode/run-episode!` returns, `:usage` being the chat budget."
-  [{:keys [room max-turns cancelled? model-scope] :as episode}
+  [{:keys [room max-turns max-model-steps cancelled? model-scope] :as episode}
    {:keys [provider model action-space budget-dollars guidance]
     :or {action-space :tools budget-dollars 2.0 guidance :compute}}]
   (let [{:keys [system messages tools]} (ep/task-prompt room)
@@ -162,16 +162,17 @@
               (cond
                 (and cancelled? (cancelled?)) [:cancelled turn]
                 (>= turn max-turns) [:max-turns turn]
+                ;; the candidate's bound: no model step past it
+                (and max-model-steps (>= turn max-model-steps)) [:max-model-steps turn]
                 :else
                 (let [failure (volatile! nil)
-                      outcome (binding [ec/*execution-context* (:ctx room)
-                                        resource/*model-scope* model-scope
-                                        chat-agent/*turn-failure* failure]
-                                (chat-agent/run-agent-turn!
-                                 chat-ctx {:provider provider :model model :tools tool-map
-                                           :tool-ctx {:principal dvergr.principal/local-principal ; the harness, in process
-                                                      :chat-ctx chat-ctx :tools tool-map :sci-ctx sci-ctx}
-                                           :auto-compact? false :turn-number turn}))]
+                      outcome (spindel/with-world (:ctx room)
+                                (binding [resource/*model-scope* model-scope chat-agent/*turn-failure* failure]
+                                  (chat-agent/run-agent-turn!
+                                   chat-ctx {:provider provider :model model :tools tool-map
+                                             :tool-ctx {:principal dvergr.principal/local-principal ; the harness, in process
+                                                        :chat-ctx chat-ctx :tools tool-map :sci-ctx sci-ctx}
+                                             :auto-compact? false :turn-number turn})))]
                   ;; a failure of the path to the model (transport, provider
                   ;; limits) is not the model's: the cell faults and is run
                   ;; again, as for the reference candidates. A model that

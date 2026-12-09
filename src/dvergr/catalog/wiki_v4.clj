@@ -838,7 +838,7 @@
 (defn experiment-plan
   "v3's plan (`wiki/experiment-plan` with `:version 3`: its worlds, splits and
    knobs) with v4's task and checker."
-  [{:keys [models budget-dollars prompt] :as opts}]
+  [{:keys [models budget-dollars max-model-steps prompt] :as opts}]
   (let [setup (wiki/world-setup-v3)
         ev (evaluator params)
         ref (evaluation/evaluator-ref ev)
@@ -853,7 +853,8 @@
                        :metadata (:environment/metadata e)}))
                    v3-envs)
         {:keys [team ids]} (workflow/candidates {:models models :profile "developer"
-                                                 :budget-dollars budget-dollars :prompt prompt})]
+                                                 :budget-dollars budget-dollars :prompt prompt
+                                                 :max-model-steps max-model-steps})]
     {:benchmark :catalog-wiki
      :capabilities {:world-setup setup :evaluator ev}
      :environments envs

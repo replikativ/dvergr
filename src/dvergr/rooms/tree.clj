@@ -1,64 +1,38 @@
 (ns dvergr.rooms.tree
-  "Signal-backed view of the room registry.
+  "Signal-backed view of the room registry: the rooms tree of the running
+   daemon, a signal in the daemon's control world
+   (`dvergr.runtime.control`).
 
-   With Option E in place, `dvergr.room.registry` is the single source
-   of truth for which Rooms exist (persistent + forks). This namespace
-   exposes that as a Spindel signal so the TUI render-spin and the web
-   dashboard can subscribe.
+   `dvergr.room.registry` is the single source of truth for which Rooms
+   exist (persistent + forks). This namespace projects it into the tree
+   signal so the TUI and the web dashboard read one value (host `observe!` /
+   `value`).
 
-   Two refresh paths feed the signal:
-
-   1. Peer-bus subscription on fork lifecycle events
-      (`:dvergr/fork-created`, `:fork-merged`, `:fork-discarded`).
-      The fork-room/merge-room/discard fns already update the
-      registry themselves; this subscription just bumps the signal
-      so UI subscribers see the change immediately.
-
-   2. A low-frequency poll (default 1000 ms) catches registry
-      mutations that don't emit peer-bus events (room creates,
-      agent joins/leaves).
-
-   `start!` returns a controller {:stop! ...}; the signal is exposed
-   via `(tree-signal)` so callers can `track` it from inside a
-   render-spin."
-  (:refer-clojure :exclude [await])
-  (:require [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.signal :as sig]
-            [org.replikativ.spindel.spin.cps :refer [spin]]
-            [org.replikativ.spindel.effects.await :refer [await]]
-            [org.replikativ.spindel.spin.sync :as sync]
-            [is.simm.partial-cps.sequence :as aseq]
-            [dvergr.runtime.peer-bus :as peer-bus]
+   The tree is fed by room observers: when a room registers, watches on its
+   participants and metadata hand a recompute to the control world with
+   `send-world!`; registering and unregistering a room do the same. Changes
+   are coalesced: one recompute is queued at a time. No poller, no peer-bus
+   subscription."
+  (:require [dvergr.runtime.control :as control]
             [dvergr.actors :as actors]
             [dvergr.room.registry :as rreg]
+            [org.replikativ.spindel.core :as spindel]
             [taoensso.telemere :as tel]))
 
 ;; =============================================================================
-;; Signal slot
+;; The signal
 ;; =============================================================================
 
-(def ^:private tree-signal-path
-  [:dvergr/rooms-tree-signal])
-
-(defn ^:no-doc reset-signal-slot!
-  "Test helper — clear the cached tree signal so the next start! builds
-   a fresh one. Don't call from production code."
-  []
-  (when-let [ctx (try (ec/current-execution-context) (catch Exception _ nil))]
-    (binding [ec/*execution-context* ctx]
-      (ec/swap-state! tree-signal-path (constantly nil)))))
-
 (defn tree-signal
-  "Return the rooms-tree SignalRef on the current execution context.
-   nil if start! hasn't been called yet."
+  "The rooms-tree signal (a handle in the daemon's control world), or nil
+   when no daemon runs."
   []
-  (ec/get-state tree-signal-path))
+  (some-> (control/current) :tree))
 
 (defn current-tree
-  "Convenience: deref the tree signal (requires ctx bound). nil if no
-   tree has been built yet."
+  "The current tree value (host read), or nil when no daemon runs."
   []
-  (when-let [s (tree-signal)] @s))
+  (when-let [s (tree-signal)] (spindel/value s 5000 nil)))
 
 ;; =============================================================================
 ;; Tree projection from the registry
@@ -98,12 +72,12 @@
   "Read the room registry + agent registry, return a fresh tree value.
    Pure — no signal write.
 
-   The internal discourse ROOT room (stashed at [:dvergr/discourse-root]) is
+   The internal discourse ROOT room (`rreg/discourse-root`) is
    system plumbing — it holds the :_system reply-drain and is the base every
    agent joins for dispatch, not a place you'd chat. Filter it out so the tree
    shows real rooms (Boardroom, DMs, project rooms, forks), never the root."
   []
-  (let [root-id (some-> (ec/get-state [:dvergr/discourse-root]) :id)
+  (let [root-id (some-> (rreg/discourse-root) :id)
         nodes  (into []
                      (comp (remove #(= root-id (:id %)))
                            (map normalize-room))
@@ -114,107 +88,72 @@
      :agents   agents
      :built-at (java.util.Date.)}))
 
-(defn- refresh!
-  "Recompute the tree and swap into the signal. Suppresses no-op
-   writes (= against current snapshot) so subscribers don't see
-   redundant ticks."
-  [signal]
-  (let [next-value (compute-tree)
-        prev       (try @signal (catch Throwable _ nil))]
-    (when (not= (dissoc next-value :built-at)
-                (dissoc prev :built-at))
-      (reset! signal next-value))))
+;; the value last written into a plane's signal (an item cannot block on a
+;; host read of its own world)
+(defonce ^:private last-written (atom {}))
+
+(defn- refresh-in!
+  "Recompute the tree into `control`'s signal: an item of its world. Skips
+   no-op writes (= against the current value) so readers see no redundant
+   changes."
+  [control]
+  (let [signal (:tree control)
+        next-value (compute-tree)
+        prev (get @last-written control)]
+    (when (not= (dissoc next-value :built-at) (dissoc prev :built-at))
+      (reset! signal next-value)
+      (reset! last-written {control next-value}))))
+
+;; a recompute is queued for the control world (coalescing)
+(defonce ^:private queued? (atom false))
+
+(defn refresh!
+  "Queue a recompute of the tree in the running daemon's control world (one at
+   a time: changes while one is queued are covered by it). No-op without a
+   daemon. Never blocks; usable from any thread."
+  []
+  (when-let [c (control/current)]
+    (when (compare-and-set! queued? false true)
+      (try
+        (spindel/send-world! (:world c)
+                             (fn []
+                               (reset! queued? false)
+                               (try (refresh-in! c)
+                                    (catch Throwable t
+                                      (tel/log! {:level :warn :id :rooms-tree/refresh-failed
+                                                 :data {:error (ex-message t)}})))))
+        (catch Throwable t
+          (reset! queued? false)
+          (tel/log! {:level :debug :id :rooms-tree/refresh-refused
+                     :data {:error (ex-message t)}})))))
+  nil)
 
 ;; =============================================================================
-;; Peer-bus subscription
+;; Room observers
 ;; =============================================================================
 
-(defn- fork-event?
-  [msg]
-  (contains? #{:dvergr/fork-created
-               :dvergr/fork-merged
-               :dvergr/fork-discarded}
-             (:type msg)))
+;; room-id -> the atoms of the registered Room that the tree watches
+(defonce ^:private watched (atom {}))
 
-(defn- spawn-bus-consumer!
-  "Drain peer-bus fork events and bump the signal on each. Registry
-   updates happen inside fork-room/merge-room/discard themselves —
-   here we just react."
-  [ctx signal]
-  (binding [ec/*execution-context* ctx]
-    (let [drain (fn [{:keys [aseq]}]
-                  (sync/spawn!
-                   (spin
-                    (loop [s aseq]
-                      (when-let [r (await (aseq/anext s))]
-                        (let [[msg rest-s] r]
-                          (when (fork-event? msg)
-                            (refresh! signal))
-                          (recur rest-s)))))))]
-      (doseq [t [:dvergr/fork-created :dvergr/fork-merged :dvergr/fork-discarded]]
-        (drain (peer-bus/subscribe! [:type t]))))))
+(defn- unwatch! [atoms]
+  (doseq [a atoms] (remove-watch a ::tree)))
 
-;; =============================================================================
-;; Periodic refresh
-;; =============================================================================
+(defn- observe-room!
+  "Watch `room`'s participants and metadata: a change refreshes the tree."
+  [room]
+  (let [atoms (filterv some? [(:participants room) (:meta room)])
+        [old _] (swap-vals! watched assoc (:id room) atoms)]
+    ;; a replaced incarnation's atoms (unless the replacement shares them)
+    (unwatch! (remove (set atoms) (get old (:id room))))
+    (doseq [a atoms]
+      (add-watch a ::tree (fn [_ _ old new] (when-not (= old new) (refresh!))))))
+  (refresh!))
 
-(defn- start-poller!
-  "Side thread that re-runs refresh! every poll-ms. Catches non-fork
-   registry mutations (room creates, agent joins) that don't emit
-   peer-bus events."
-  [ctx signal running-atom poll-ms]
-  (doto (Thread.
-         ^Runnable
-         (fn []
-           (binding [ec/*execution-context* ctx]
-             (try
-               (while @running-atom
-                 (try
-                   (refresh! signal)
-                   (catch Throwable t
-                     (tel/log! {:id    :rooms-tree/poll-failed
-                                :data  {:error (.getMessage t)}
-                                :level :warn})))
-                 (Thread/sleep (long poll-ms)))
-               (catch InterruptedException _ nil))))
-         "dvergr-rooms-tree-poller")
-    (.setDaemon true)
-    (.start)))
+(defn- unobserve-room! [room-id]
+  (let [[old _] (swap-vals! watched dissoc room-id)]
+    (unwatch! (get old room-id)))
+  (refresh!)
+  room-id)
 
-;; =============================================================================
-;; Public API
-;; =============================================================================
-
-(defn start!
-  "Boot the rooms-tree signal on `ctx`. Idempotent — re-running
-   returns a controller wrapping the existing signal without
-   re-spawning subscriptions.
-
-   Optional :poll-ms — registry polling cadence (default 1000)."
-  [{:keys [ctx poll-ms] :or {poll-ms 1000}}]
-  (binding [ec/*execution-context* ctx]
-    (if-let [existing (tree-signal)]
-      {:running     (atom true)
-       :stop!       (fn [] nil)
-       :tree-signal existing
-       :already?    true}
-      (let [signal  (sig/->SignalRef ::tree {:roots [] :agents []
-                                             :built-at (java.util.Date.)})
-            _       (sig/ensure-signal-initialized! signal)
-            _       (ec/swap-state! tree-signal-path (constantly signal))
-            running (atom true)]
-        (refresh! signal)
-        (spawn-bus-consumer! ctx signal)
-        (start-poller! ctx signal running poll-ms)
-        {:running     running
-         :stop!       (fn []
-                        (reset! running false)
-                        (binding [ec/*execution-context* ctx]
-                          (ec/swap-state! tree-signal-path (constantly nil))))
-         :tree-signal signal}))))
-
-(defn force-refresh!
-  "Force a synchronous refresh from the registry. Useful at the REPL
-   after manual operations that don't emit peer-bus events."
-  [{:keys [tree-signal] :as _controller}]
-  (refresh! tree-signal))
+(rreg/add-register-hook! ::tree observe-room!)
+(rreg/add-unregister-hook! ::tree unobserve-room!)

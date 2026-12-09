@@ -26,6 +26,7 @@
    closure kept in a shared place) carries no authority of its own, and one
    called outside an evaluation (a Spin's later step, another thread) is
    refused. An agent's own sandbox in a room gets none of this."
+  (:refer-clojure :exclude [ns-map])
   (:require [clojure.string :as str]
             [dvergr.mcp.surface :as surface]
             [dvergr.ops :as ops]

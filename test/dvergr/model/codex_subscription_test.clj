@@ -1,5 +1,6 @@
 (ns dvergr.model.codex-subscription-test
-  (:require [clojure.test :refer [deftest is testing]]
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]
             [dvergr.model.api.codex-subscription :as codex]
             [dvergr.model.provider :as provider]
             [dvergr.model.providers :as providers]
@@ -66,6 +67,16 @@
     (is (re-find #"Dvergr owns the conversation" (get-in @captured [:prompt])))
     (is (re-find #"Be precise" (get-in @captured [:prompt])))
     (is (re-find #"lookup" (get-in @captured [:prompt])))))
+
+(deftest cli-tool-example-matches-the-turn
+  (let [render (fn [names] (#'codex/build-prompt [] {:tools (mapv #(hash-map :name %) names)}))
+        example (last (str/split-lines (render ["clojure_eval"])))
+        parsed (json/read-value (subs example (count "Example response: ")) json/keyword-keys-object-mapper)
+        call (first (:tool_calls parsed))]
+    (is (= "clojure_eval" (:name call)))
+    (is (= {"code" "(+ 1 2)"} (json/read-value (:input call))))
+    (is (not (str/includes? (render ["lookup"]) "clojure_eval")))
+    (is (str/includes? (render []) "empty tool_calls array"))))
 
 (deftest generic-subscription-model-follows-cli-default
   (let [command (atom nil)
@@ -259,6 +270,8 @@
     (is (= "gpt-6-luna" (model-of "codex-subscription-luna-6")))
     (is (= "gpt-6.1-sol" (model-of "codex-subscription-sol-6.1")))
     (is (= "gpt-6-astra" (model-of "codex-subscription-astra-6")))
+    (is (= "gpt-6.2-sol" (model-of "codex-subscription-sol-6.2")))
+    (is (= "gpt-6.2-astra" (model-of "codex-subscription-astra-6.2")))
     (is (= "gpt-5.6-luna" (model-of "codex-subscription-luna")) "the 5.6 id keeps its model")))
 
 (deftest another-model-served-is-a-fault

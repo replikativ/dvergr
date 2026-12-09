@@ -6,6 +6,8 @@ model spend is debited from Run wallets and a sandbox can run an experiment
 against the verifiers its host offers; the rest of steps 2-4 is not built.
 Every claim about existing code names its namespace.
 
+For an agent stepping through a coding task, [sampling a trajectory](trajectory-semantics.md) relates a Run, a search population, a verifier, and a benchmark.
+
 ## Why
 
 Dvergr is a recursively self-programmable harness: an agent can hire agents
@@ -54,36 +56,146 @@ any mutation of Attempts and Scorecards.
 
 So `evaluate` is most of `attempt!`.
 
-Hosts that own a job or close a room join its physical cleanup off the engine
-drain. `dvergr.agent.evaluation/cleanup-group` identifies one operation;
-pass it as `:cleanup-group` to `evaluate`, settle or cancel the owning
-evaluation, then join
-`dvergr.agent.evaluation/await-cleanups-for!` before returning the parent
-wallet or tearing down its resources. The group covers queued admission,
-late-admitted Runs and their physical completion, as well as detached
-certification. Cancelling the evaluation Spin does not close this boundary:
-admission finishes without interruption, its arriving Run is cancelled, and
-the barrier remains until Run cleanup and resource return complete. A completed
-Run is not yet a settlement handoff: admission keeps responsibility for its
-uncertified deferred world until a registered certification worker accepts it.
-Cancellation before that transfer joins the Run and discards that exact world;
-after transfer, the certification worker alone owns compensation or settlement.
-Both paths remain registered until physical cleanup is acknowledged. A timeout
-or cleanup error throws; it is not evidence that resources are safe to release.
-An ordinary structured refusal during world construction is different from a
-failed cleanup. The original HOST constructor first invokes its retained,
-idempotent disposer and acknowledges the family obligation. Only after both
-acknowledgments may the admission monitor complete its cleanup gate normally
-while returning the original refusal to the evaluation. A busy source therefore
-fails without leaving a phantom child or requiring manual resource recovery.
-Failed disposal, failed family acknowledgment, engine-thread cleanup attempts,
-and errors after a Run handle exists keep their original recovery obligations.
-The room quiescence guard is unchanged; this never retries admission or inference.
-Experiments also register their admission controller before submitting cells.
-The barrier joins its actual completion, not merely its posted cancellation
-request, then includes any evaluation cleanup tasks the controller started late.
-The group identifies an operation, not a permanently closed scope: do not
-start another evaluation in that group concurrently with its final join.
+Each evaluation returns a task owned by its caller or by the host-selected
+room. An experiment admits at most `:parallelism` cells at once. Each cell is
+a child of the experiment task. A host that cancels the experiment can observe
+the task's join before releasing its resources. A bounded room close reports
+any work still outstanding so the host can resume the close.
+
+An evaluation certifies at one point: the claim that starts its commit, after
+scoring. A cancel before it leaves no Attempt and discards the world; a cancel
+after it waits until the Attempt is persisted. So a cancelled evaluation (or
+experiment) can still leave committed Attempts: experiment runners and RL
+loops reconcile through the store (`attempt_list`, `experiment_report`, a
+resumed run), not through the task's outcome.
+
+The evaluation holds its Run through a custody, a child of its task: when the
+evaluation is cancelled, or its body ends without a certification (an
+admission that lost the deadline race, a scoring failure), the custody cancels
+the Run if the evaluation never received its result, waits for the Run's end
+(the host's witness, `program/await-ended`, which does not depend on the
+hiring world) and discards the Run's world if it is still held uncertified.
+The evaluation task joins after its custody finishes the settlement attempt.
+A host can call `evaluation/await-settlement` to join and read the outcome.
+If discard committed and a cleanup hook failed, the report has
+`:status :recovery-required`. Its `:settlement` identifies the decision and
+the outstanding cleanup. An Attempt persisted before that failure remains
+available. The durable Run records `:discard-recovery-required` until the
+original process successfully retries the teardown. A fresh process can read
+that marker even after the original native callback has gone.
+
+### What is certified
+
+Scoring needs a positive acknowledgement from the Run's finish
+(`program/execution`) and complete evidence. Without them the evaluation fails
+as a host fault: no Attempt, nothing is observed or verified, the uncertified
+world is discarded, and the terminal Run stays in the store for diagnosis.
+
+| The Run | Certified? |
+|---|---|
+| ended before its candidate's program was entered: world setup failed or ran out of time, resource allocation failed, its deadline passed before entry (`:candidate-not-entered`) | no |
+| a registered cleanup failed after the candidate (`:cleanup-error`, `:cleanup-failed`): what was captured may be partial | no |
+| the evaluator's capture failed | no |
+| its effect log could not be written with the Attempt | no |
+| completed or returned a model failure after its deadline (`:overdue-completion` or `:overdue-model-failure`) | no |
+| native LLM reached its deadline before handing a candidate request to its provider (`:provider-not-entered`) | no |
+| stopped at the deadline although its candidate had returned in time: the Run's own output missed it (`:late-publication`) | no |
+| completed by the deadline | yes, a verdict |
+| failed through the candidate itself (`:failure {:kind :model}`: no answer after a corrective retry, a step or budget bound or a SCI program's own timer without `:on-limit :fault`) | yes, a verdict |
+| stopped at the environment's deadline while its candidate ran, with `:on-limit :verdict` | yes, a verdict (a model failure) |
+| stopped at the environment's deadline while its candidate ran, with `:on-limit :fault` or none (the default) | yes, a fault |
+| stopped at its step or budget bound or its program's own timer, with `:on-limit :fault` | yes, a fault |
+| failed on the path to the model (`:failure {:kind :infrastructure}`), or another program error | yes, a fault |
+| cancelled by someone else while its candidate ran | yes, a fault |
+
+An EnvironmentDef's `:on-limit` (`:fault` or `:verdict`) says what an Attempt
+stopped by a limit is, whichever limit stopped it: the environment's deadline,
+a SCI program's own timer, the step bound or the budget. Without it the rule is
+per cause:
+
+| Stopped by | `:on-limit` unset | `:on-limit :fault` | `:on-limit :verdict` |
+|---|---|---|---|
+| the deadline (`:timeout`) | a fault: the deadline may have passed for the host's reasons (a slow provider, a loaded machine), so the cell re-runs | a fault | a verdict |
+| the model-step bound (`:model-steps`) | a verdict: how the candidate used the steps it was given | a fault | a verdict |
+| the budget (`:budget`) | a verdict: how the candidate used the budget it was given | a fault | a verdict |
+| a SCI program's own `:timeout-ms`, shorter than the environment's (`:program-timeout`) | a verdict: the candidate's own bound | a fault | a verdict |
+
+The receipt names the limit, `:stopped-by` (`:timeout`, `:program-timeout`,
+`:model-steps`, `:budget`), and evaluators are told it (`:stopped-by`), so one
+may score the files a stopped Attempt left (a room workflow's
+`:score-on-limit`). A deadline's receipt also says which timer it was and how
+long (`:deadline {:timer :environment|:program :timeout-ms n}`); only the
+environment's sets `:timed-out?`. `:stopped-by` is the evaluation's: a caller's
+`:metrics` cannot set it, nor `:deadline`. A deadline the environment
+does not name is its default (120000 ms), and the receipt says so.
+
+The retired `:on-timeout` is refused for new work: in an EnvironmentDef
+made today, at an evaluation's admission, in a protocol's `:limit-keys`
+(with `:score-on-timeout`), and as an op's argument (an MCP or REPL call
+naming `score-on-timeout` or `on-timeout` is told where the replacement
+lives, before the op does anything; so is a `budget-dollars` that is not a
+positive, finite number). An Attempt persisted with it is read as it was
+written: its EnvironmentDef keeps its data and content ID.
+
+An environment protocol's candidate has the step bound too. The Run gives
+the protocol its LLM AgentDef's `:max-model-steps`, the environment's
+override applied; the protocol applies it to the candidate's model calls,
+never its driver's, and returns `dvergr.agent.program/candidate-limit` when
+the bound stops the candidate. The Run then fails as an LLM program does at
+that bound (`:stopped-by :model-steps`, certified by `:on-limit`; a fault's
+cell runs again on resume) and its value stays the evaluator's. A
+protocol's own ends (tau2's `:max-steps`, the `:max-turns` of BIRD,
+SpreadsheetBench and AutomationBench) are not the candidate's limits: the
+Run completes with them. The multi-turn benchmark protocols (tau2, BIRD,
+SpreadsheetBench, AutomationBench) stop the candidate before a model call
+past its bound; a SpreadsheetBench search is one candidate Run, its
+particles taking their calls from one allowance. BFCL's single exchange is
+within any bound. A protocol
+cannot name another limit: whatever its `CandidateLimit` says, the stop is
+the step bound's.
+
+A fault Attempt stays certified: it records what happened for diagnosis and
+for resume (a resumed experiment re-runs its cell). It is not a verdict
+(`experiment/verdict?`), and its reward says nothing about the candidate.
+Scorecards built from complete experiments (`:complete-only?`) and the
+report's paired comparisons count verdicts only. Both `attempt_export` and
+`attempt_list` return fault Attempts too. For training on rewards, filter
+`verdict?` being true. A verdict has `status` `completed`, or `failed`
+or `cancelled` with `failure.kind` `model` in its metrics.
+
+The deadline's boundary is the candidate's return: the moment the Run's task
+has the candidate program's value (or its own failure), on the monotonic
+clock. The Run records that return against its deadline (`:overdue-ms` in its
+acknowledgement), so an overdue completion is told apart from a late timer,
+whichever the engine processed first. The comparison is made when the Run's
+task has the return, so a busy world can only make a return look later, never
+earlier.
+
+For native LLM timeouts, formatting, credential lookup and admission run
+before the provider handoff. Dvergr records entry immediately before invoking
+the HTTP transport or a built-in provider runner. Each retry checks the
+deadline again. A custom DirectChat adapter supplies the same acknowledgement
+with `provider/before-dispatch!`. The witness establishes local dispatch.
+Remote execution would require an acknowledgement from the provider.
+
+An Attempt's retained effect receipts are written with the Attempt, under
+its commit claim, and referenced by its GC-tracked `:attempt/artifact-refs`.
+The log retains the latest 2,000 receipts. New Attempts record totals for
+every receipt, including `count`, `denials` by handler, and `once` for receipts
+with that idempotency class. `retained` records how many receipts fit in the
+window. Workflow verification uses the cumulative denial counts. A capped
+log can accompany a certified verdict when verification has its complete
+evidence independently of the dropped receipts.
+
+A trajectory reports `effects-status` as `complete`, `truncated`, `unknown`
+or `unavailable`. A truncated log includes the retained receipts. An
+unavailable log has `effects: null`. An empty array denotes a known empty
+log. Older Attempts with a log at the 2,000-receipt cap have unknown
+completeness and their reported counts are lower bounds
+(`effects-totals.exact?` is false). Older Attempts without effect metrics
+have unknown completeness and null receipts and totals. Workflow grounds
+and source-overlap comparisons only use complete logs, and each workflow
+row reports its `grounds-status`.
 
 ### Two planes
 
@@ -187,6 +299,11 @@ program kind, `:fn`, whose portable identity is its source (content-addressed,
 like every other definition), interpreted in the child world's sandbox. It
 needs no model call, which makes a test the cheapest attempt and lets an
 agent iterate on its own code before it spends tokens.
+
+An LLM candidate can be a fake too: `fake/replay` plays a script the bundle ships, and
+`fake/judge` answers a bundle's judge requests from recorded judgements. Both are free,
+deterministic and refused unless the config or the home enables them; reports label them.
+[room-workflows.md](room-workflows.md#fake-models) says how a bundle ships them.
 
 ### Verifiers and trust
 

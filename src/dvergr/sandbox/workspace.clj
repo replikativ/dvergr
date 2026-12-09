@@ -1,67 +1,47 @@
 (ns dvergr.sandbox.workspace
-  "The agent's code workspace — the SCI sandbox's load root.
-
-   The sandbox loads `.clj` files from a single directory (a fork's git worktree
-   of `.dvergr/workspace`), so an agent can write code with the file tools and
-   `(require '[sources.hn] :reload)` it like a normal Clojure REPL. This is the
-   `:load-fn` seam that resolves a namespace symbol → a workspace source file,
-   **path-clamped** so it can never read outside the workspace root. The class
-   allowlist (`dvergr.sandbox/base-classes`) remains the JVM-escape barrier —
-   loading source here does not widen it."
+  "SCI source loading from the current world's workspace and host-authorized
+   roots. Files are path-clamped to their source root."
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
-            [muschel.fs :as mfs]))
+            [muschel.fs :as mfs]
+            [dvergr.substrate.geschichte :as geschichte]
+            [dvergr.sandbox.retired :as retired]
+            [org.replikativ.spindel.core :as spindel]))
 
 (def ^:dynamic *workspace-dir*
-  "Explicit override for the directory the sandbox loads code from (mainly for
-   tests). When nil, the workspace is resolved from the bound execution context's
-   git worktree — so it's automatically the current room/fork's branch of
-   `.dvergr/workspace`."
+  "Explicit host directory for a world without a selected workspace."
   nil)
 
-(defn- current-virtual-workspace
-  "Virtual Geschichte workspace registered in the bound execution context."
-  []
-  ((requiring-resolve 'dvergr.substrate.geschichte/optional-workspace)))
-
-(defn room-workspace-root
-  "The workspace root of the bound ROOM (or fork), or nil when none is in scope:
-  the explicit `*workspace-dir*` override, else the Geschichte workspace
-  registered in the bound execution context (a virtual root descriptor). Unlike
-  `workspace-root` it never falls back to the shared `.dvergr/workspace`, so
-  callers that must write into the room's own versioned repo can tell."
-  []
-  (or (some-> *workspace-dir* io/file)
-      (when-let [workspace (current-virtual-workspace)]
-        {:id (:id workspace)
-         :root "/"
-         :fs ((requiring-resolve 'dvergr.substrate.geschichte/filesystem)
-              workspace)})))
-
 (defn workspace-root
-  "The primary workspace root. Geschichte workspaces return a virtual root
-  descriptor; explicit test overrides and the transitional fallback remain
-  physical paths. Never nil — see `room-workspace-root` for the room-only view.
-
-  The fallback is the shared `.dvergr/workspace`, seeded first
-  (`dvergr.substrate.git/safe-workspace-root`, a no-op once it is): what it
-  holds (AGENTS.md, skills) must not depend on whether a sandbox happened to
-  seed it before. An Attempt's system prompt reads it, and so does the
-  prediction of that prompt made before the Attempt's sandbox exists."
+  "The primary root, or nil. An explicitly selected Geschichte workspace
+   must resolve in the current world. Otherwise use an explicit host
+   directory or the world's legacy registered workspace."
   []
-  (or (room-workspace-root)
-      (io/file ((requiring-resolve 'dvergr.substrate.git/safe-workspace-root)))))
+  (let [world (spindel/current-world)
+        host-root (some-> *workspace-dir* io/file)
+        workspace (when (and world (or (nil? host-root) (geschichte/workspace-selected? world)))
+                    (geschichte/optional-workspace world))]
+    (if workspace
+      {:id (:id workspace)
+       :world world
+       :root "/"
+       :fs (geschichte/filesystem workspace)}
+      host-root)))
 
 (def ^:dynamic *workspace-roots*
-  "Ordered override list of roots the load-fn searches — a room's own repo first,
-   then its attached (read-only) repos, resolved from the system-DB registry.
-   When nil, falls back to the single `workspace-root`."
+  "Additional load roots authorized by the host for this eval, such as
+   room attachments. Mounted room descriptors name the world they belong to.
+   Roots are searched after the primary root."
   nil)
 
 (defn workspace-roots
   "Ordered roots the sandbox resolves `require` against for the current eval."
   []
-  (or (seq *workspace-roots*) [(workspace-root)]))
+  (let [world (spindel/current-world)
+        primary (workspace-root)
+        roots (filter #(or (not (:world %)) (identical? world (:world %))) *workspace-roots*)]
+    (cond->> roots
+      primary (cons primary))))
 
 (defn under-root?
   "True iff canonical `f` is inside canonical `root` — blocks `..`/symlink escape."
@@ -114,12 +94,13 @@
   "Resolve `lib` under `root`, trying each source-subdir (root, root/src)."
   [root lib]
   (some (fn [sub]
-          (resolve-source
-           (cond
-             (str/blank? sub) root
-             (virtual-root? root) (update root :root #(str % "/" sub))
-             :else (io/file root sub))
-           lib))
+          (when-let [source-root
+                     (cond
+                       (str/blank? sub) root
+                       (virtual-root? root) (update root :root #(str % "/" sub))
+                       :else (let [source-root (io/file root sub)]
+                               (when (under-root? (io/file root) source-root) source-root)))]
+            (resolve-source source-root lib)))
         source-subdirs))
 
 (defn workspace-guide
@@ -133,17 +114,18 @@
   ([] (workspace-guide (workspace-root) 8192))
   ([root] (workspace-guide root 8192))
   ([root max-chars]
-   (try
-     (let [s (if (virtual-root? root)
-               (mfs/read-file (:fs root)
-                              (str (str/replace (:root root) #"/$" "")
-                                   "/AGENTS.md"))
-               (let [root (io/file root)
-                     f (io/file root "AGENTS.md")]
-                 (when (and (.isFile f) (under-root? root f))
-                   (slurp f))))]
-       (when s (if (> (count s) max-chars) (subs s 0 max-chars) s)))
-     (catch Throwable _ nil))))
+   (when root
+     (try
+       (let [s (if (virtual-root? root)
+                 (mfs/read-file (:fs root)
+                                (str (str/replace (:root root) #"/$" "")
+                                     "/AGENTS.md"))
+                 (let [root (io/file root)
+                       f (io/file root "AGENTS.md")]
+                   (when (and (.isFile f) (under-root? root f))
+                     (slurp f))))]
+         (when s (if (> (count s) max-chars) (subs s 0 max-chars) s)))
+       (catch Throwable _ nil)))))
 
 (defn load-fn
   "An SCI `:load-fn`. SCI calls this for `(require …)`/`(load …)`; we return the
@@ -151,8 +133,6 @@
    Re-reads on every call, so `:reload` works for free. Each workspace root is
    searched both at its top level and under `src/` (see `source-subdirs`)."
   [{:keys [namespace]}]
-  ;; Try the room's own + attached repos first (when bound), then always fall
-  ;; back to the base workspace (current worktree / shared `.dvergr/workspace`),
-  ;; so a room's agents see their own code but shared library code still resolves.
-  (or (some #(resolve-in-root % namespace) *workspace-roots*)
-      (resolve-in-root (workspace-root) namespace)))
+  (when-let [found (some #(resolve-in-root % namespace) (workspace-roots))]
+    (retired/check! (:source found))
+    found))

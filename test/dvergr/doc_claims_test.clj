@@ -158,8 +158,9 @@
 
 (def ^:private allowed-non-vars
   "Backticked qualified names the docs use on purpose without a var behind
-   them."
-  #{})
+   them: the retired interpreter spellings doc/tools-and-sandbox.md names,
+   each with its replacement (`dvergr.sandbox.retired`)."
+  #{"org.replikativ.spindel.spin.cps/spin" "org.replikativ.spindel.effects.await/await"})
 
 (def ^:private checked-ns?
   "The namespaces whose vars the docs are held to."
@@ -200,7 +201,18 @@
                    n)]
     (set (concat defs records protocol-methods declared))))
 
-(def ^:private names-of (memoize (fn [ns-name] (some-> (source-of ns-name) defined-names))))
+(defn- exported-names
+  "The names a facade generates from a name table: spindel's
+   `org.replikativ.spindel.core` defines its vars and macros with
+   `(ms/export-api)` from `org.replikativ.spindel.impl.cps/exports`."
+  [src]
+  (when (str/includes? src "(ms/export-api)")
+    (when-let [cps (source-of "org.replikativ.spindel.impl.cps")]
+      (let [form (binding [*read-eval* false] (read-string (subs cps (.start (doto (re-matcher #"\(def (\^:no-doc )?exports" cps) .find)))))]
+        (set (for [[_ names] (second (nth form 3)) n names] (str n)))))))
+
+(def ^:private names-of
+  (memoize (fn [ns-name] (some-> (source-of ns-name) (as-> src (into (defined-names src) (exported-names src)))))))
 
 (def ^:private sandbox-names
   "The namespaces the SCI sandbox gives an agent (`sci/add-namespace!` in

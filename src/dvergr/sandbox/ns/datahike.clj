@@ -22,6 +22,7 @@
 
    (Discovery + by-name access to the room's MANAGED databases — KB, messages,
    created data DBs — is dvergr-specific and lives in `dvergr.room`, not here.)"
+  (:refer-clojure :exclude [sorted?])
   (:require [clojure.edn :as edn]
             [datahike.api :as d]
             [datahike.datom]
@@ -33,8 +34,8 @@
             [dvergr.effects :as effects]
             [dvergr.system.rooms :as srooms]
             [dvergr.runtime.ctx :as runtime-ctx]
+            [org.replikativ.spindel.core :as spindel]
             [clojure.string :as str]
-            [org.replikativ.spindel.engine.core :as ec]
             [sci.fork :as sci-fork]
             [sci.core :as sci]))
 
@@ -283,8 +284,7 @@
    room's grant on the database permits `:write` and it is not the room's
    messages store; otherwise it reads and refuses every write."
   [room-id-fn ctx-fn nm]
-  (let [lookup #(binding [ec/*execution-context* (ctx-fn)]
-                  (srooms/room-database-by-name (room-id-fn) nm))]
+  (let [lookup #(srooms/room-database-by-name (ctx-fn) (room-id-fn) nm)]
     (world-connection
      #(or (:conn (lookup))
           (throw (ex-info (str "No database named " (pr-str (name nm)) " in this room")
@@ -678,7 +678,9 @@
           (fn [name expected f]
             (binding-swap!
              (fn [binding]
-               (when-not (identical? expected (get-in binding [:ephemeral-databases name]))
+               ;; by value: world state read in a fork is a copy (never
+               ;; identical? to what an earlier read returned)
+               (when-not (= expected (get-in binding [:ephemeral-databases name]))
                  (throw (ex-info "Scratch cleanup no longer owns its exact database"
                                  {:type ::stale-cleanup :name name})))
                (update binding :ephemeral-databases f))))]
@@ -782,12 +784,12 @@
                                       (fn [m]
                                         (apply f (or m {}) args))))
                             (apply swap! ephemeral f args)))
-        selected-ctx #(runtime-ctx/selected-context ctx)
+        selected-ctx #(runtime-ctx/selected-world ctx)
         current-room-id #(or (when binding-resolver
                                (:room-id (binding-resolver)))
                              room-id)
         in-ctx    (fn [f]
-                    (binding [ec/*execution-context* (selected-ctx)] (f)))
+                    (spindel/with-world (selected-ctx) (f)))
         managed-connection #(room-database current-room-id selected-ctx %)
         no-room   (fn [op] (throw (ex-info (str op " needs a room — this sandbox isn't attached to one "
                                                 "(only :mem databases are available here).") {})))
@@ -815,7 +817,7 @@
                                             (assert-no-code-attrs! @conn itx)
                                             (untrusted #(d/transact conn itx)))))
                                       cfg))
-                       room-id    (do (srooms/create-room-db! room-id nm
+                       room-id    (do (srooms/create-room-db! (selected-ctx) room-id nm
                                                              ;; honour datahike's own default (:write) — don't
                                                              ;; silently downgrade to :read. Explicit :read in cfg
                                                              ;; still wins (schema-free append-only scratch).
@@ -841,7 +843,7 @@
             (fn [] (let [nm (cfg-name cfg)]
                      (boolean (or (get (ephemeral-map) nm)
                                   (when-let [room-id (current-room-id)]
-                                    (srooms/room-conn-by-name room-id nm))))))))
+                                    (srooms/room-conn-by-name (selected-ctx) room-id nm))))))))
          'delete-database
          (fn [cfg]
            (in-ctx
@@ -856,7 +858,7 @@
                          (swap-ephemeral! dissoc nm)
                          true)
                        (boolean (when-let [room-id (current-room-id)]
-                                  (srooms/delete-room-db! room-id nm))))))))}
+                                  (srooms/delete-room-db! (selected-ctx) room-id nm))))))))}
         ;; writes and lifecycle are effects (dvergr.effects); queries read an
         ;; immutable value of a database and are not
         ;; a transaction's size, what a quota counts: its printed form

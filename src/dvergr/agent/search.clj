@@ -38,6 +38,7 @@
    settled. Settling a world after a restart is not possible: its live handle
    is process-local (doc/design/runs-as-worlds.md, Decisions 6)."
   (:require [clojure.set :as set]
+            [clojure.walk :as walk]
             [dvergr.agent.run :as run]
             [dvergr.agent.workflow :as workflow]
             [dvergr.discourse :as d]
@@ -45,8 +46,7 @@
             [dvergr.room.registry :as rreg]
             [dvergr.room.store :as store]
             [dvergr.rooms.forks :as forks]
-            [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.yggdrasil :as ygg]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (def policies #{:automatic :review :keep-all})
 
@@ -160,7 +160,9 @@
 
 (defonce ^:private merged-worlds
   ;; worlds whose substrate this process saw merged into their parent: the
-  ;; evidence a retry reconciles from when the writes after the merge failed
+  ;; evidence a retry reconciles from when the writes after the merge failed.
+  ;; Once a member's record says `:merged` the record is the evidence and the
+  ;; world leaves (`select!`): only merges whose record failed stay
   (atom #{}))
 
 (defn- confirmed-merged?
@@ -170,33 +172,68 @@
    Message-only forks have no substrate handle and use completed settlement."
   [fork]
   (boolean
-   (if-let [handle (d/fork-handle fork)]
-     (= :merged (:status (ygg/fork-disposition handle)))
+   (if (d/fork-handle fork)
+     (= :merged (d/fork-status fork))
      (= :merged (:op (d/settlement fork))))))
 
 (defn- incomplete? [fork]
-  (= :incomplete (some-> fork d/fork-handle ygg/fork-disposition :status)))
+  (= :incomplete (d/fork-status fork)))
 
 (defn- reviewable? [fork]
-  (if-let [handle (d/fork-handle fork)]
-    (ygg/open-fork? handle)
+  (if (d/fork-handle fork)
+    (= :open (d/fork-status fork))
     (nil? (d/settlement fork))))
+
+(defn- teardown-recovery-reason [durable]
+  (let [reason (:run/settlement-reason durable)]
+    (when (contains? #{:discard-recovery-required :merge-recovery-required} reason)
+      reason)))
 
 (defn- project-merged!
   "Record durably that `member`'s world merged, when its substrate merged but
    the Run's settlement was not written: true once its Run reads `:merged`."
   [room member]
   (let [run-id (run-id-of member)]
-    (try (when-not (= :merged (:run/settlement-status (durable-run room run-id)))
-           (run/update-durable-settlement! room run-id :merged :search-selected))
+    (try (run/update-durable-settlement! room run-id :merged :search-selected
+                                         #(and (not (contains? #{:merged :discarded} (:run/settlement-status %)))
+                                               (not (teardown-recovery-reason %))))
          (catch Throwable _ nil))
-    (= :merged (:run/settlement-status (durable-run room run-id)))))
+    (let [row (durable-run room run-id)]
+      (and (= :merged (:run/settlement-status row))
+           (not (teardown-recovery-reason row))))))
 
-(defn- recovery-result! [room member error]
-  (run/update-durable-settlement! room (run-id-of member)
-                                  :recovery-required :settlement-incomplete)
-  (cond-> {:outcome :recovery-required :status :incomplete}
-    error (assoc :error error)))
+(defn- recovery-result! [room member fork error]
+  (let [row (run/update-durable-settlement! room (run-id-of member)
+                                            :recovery-required :settlement-incomplete
+                                            ;; An exact live substrate still reporting partial mutation
+                                            ;; overrides an older mistaken terminal projection.
+                                            #(and (identical? fork (rreg/lookup (:world member)))
+                                                  (incomplete? fork)
+                                                  (not (teardown-recovery-reason %))))
+        recovery (teardown-recovery-reason row)]
+    (cond-> {:outcome :recovery-required :status :incomplete}
+      error (assoc :error error)
+      recovery (assoc :recovery-reason recovery))))
+
+(defn- pending-teardown
+  "A terminal layer decision and its outstanding teardown are separate.
+   Durable recovery reasons remain authoritative after losing the live fork."
+  [durable report prior]
+  (let [status (:run/settlement-status durable)
+        reason (teardown-recovery-reason durable)
+        decision (:decision report)
+        prior-report (:search/settlement prior)]
+    (when (or reason
+              (and (contains? #{:discarded :merged} decision) (false? (:complete? report)))
+              (and (nil? report)
+                   (false? (:complete? prior-report))
+                   (not= status (:decision prior-report))))
+      (cond-> {:status :incomplete
+               :outcome (or (when (contains? #{:discarded :merged} decision) decision)
+                            (when (contains? #{:discarded :merged} status) status)
+                            :recovery-required)}
+        (or report prior-report) (assoc :settlement (or report prior-report))
+        reason (assoc :recovery-reason reason)))))
 
 (defn- settle!
   "Settle a held member's world by `decision`. Returns `{:outcome :merged |
@@ -206,12 +243,15 @@
    failed is `:merged` and `:incomplete` (the parent has its changes)."
   [room member decision]
   (let [fork (rreg/lookup (:world member))
-        attempt (fn [f] (try (f) (catch Throwable t {:ok? false :error (.getMessage t)})))]
+        attempt (fn [f] (try (f) (catch Throwable t {:ok? false :error (.getMessage t)})))
+        durable #(try (durable-run room (run-id-of member)) (catch Throwable _ nil))]
     (case decision
       :discard (let [r (attempt #(forks/discard-deferred! fork :search-unselected))]
                  (if (:ok? r)
                    {:outcome :discarded :status :settled}
-                   {:status :failed :error (:error r)}))
+                   (if-let [pending (pending-teardown (durable) (:settlement r) nil)]
+                     (assoc pending :error (:error r))
+                     {:status :failed :error (:error r)})))
       :review (let [r (attempt #(forks/release-deferred! fork :search-retained))]
                 (if (:ok? r)
                   {:outcome :review :status :settled}
@@ -222,30 +262,33 @@
                  (let [merged (attempt #(forks/merge! fork :expect-state (get-in member [:review :state])))
                        ;; the evidence first, before any store access can fail
                        substrate-merged? (confirmed-merged? fork)
-                       _ (when substrate-merged? (swap! merged-worlds conj (:world member)))
-                       durable (try (:run/settlement-status (durable-run room (run-id-of member)))
-                                    (catch Throwable _ nil))]
+                       report (or (:settlement merged) (d/settlement-report fork))
+                       joined? (and substrate-merged?
+                                    (or (not (d/fork-handle fork)) (:complete? report)))
+                       _ (when joined? (swap! merged-worlds conj (:world member)))
+                       run (durable)
+                       pending (pending-teardown run report nil)]
                    (cond
+                     pending
+                     (assoc pending :error (:error merged))
                      (incomplete? fork)
-                     (recovery-result! room member (:error merged))
-                     (and (:ok? merged) (= :merged durable) (nil? (rreg/lookup (:world member))))
+                     (assoc (recovery-result! room member fork (:error merged)) :settlement report)
+                     (and joined? (:ok? merged) (= :merged (:run/settlement-status run))
+                          (nil? (rreg/lookup (:world member))))
                      {:outcome :merged :status :settled}
                      ;; the substrate merged, its cleanup or projection did
                      ;; not: project the settlement again, never merge again
                      substrate-merged?
-                     (do (swap! merged-worlds conj (:world member))
-                         (if (and (project-merged! room member) (nil? (rreg/lookup (:world member))))
-                           {:outcome :merged :status :settled :error (:error merged)}
-                           ;; its cleanup did not finish (the world is still
-                           ;; registered): kept incomplete for the host
-                           {:outcome :merged :status :incomplete :error (:error merged)}))
+                     (if (and joined? (project-merged! room member) (nil? (rreg/lookup (:world member))))
+                       {:outcome :merged :status :settled :error (:error merged)}
+                       {:outcome :merged :status :incomplete :error (:error merged) :settlement report})
                      ;; another caller discarded it between release and merge
                      (= :discarded (:op (d/settlement fork)))
                      {:outcome :discarded :status :settled :error (:error merged)}
                      ;; refused before merging, still there and unclaimed: it
                      ;; waits in review for a person
                      (and (rreg/lookup (:world member)) (reviewable? fork)
-                          (not (:active? (:dvergr.discourse/settlement-claim @(:meta fork)))))
+                          (nil? (d/settlement-claim fork)))
                      {:outcome :review :status :settled :error (:error merged)}
                      ;; another settlement is in progress: reconciled on retry
                      :else {:status :pending :error (:error merged)})))))))
@@ -257,32 +300,69 @@
    outcome is the evidence that its substrate merged) has its settlement
    projected again. Canonical partial mutation returns a structured recovery
    result so retries repair both durable projections before ordinary preflight.
-   nil while the member is still held or its cleanup is unfinished."
+   nil while the member is still held."
   [room member prior]
-  (let [status (:run/settlement-status (durable-run room (run-id-of member)))
-        fork (rreg/lookup (:world member))]
+  (let [run (durable-run room (run-id-of member))
+        status (:run/settlement-status run)
+        fork (rreg/lookup (:world member))
+        report (d/settlement-report fork)
+        pending (pending-teardown run report prior)]
     (cond
-      (incomplete? fork) (recovery-result! room member nil)
+      pending (assoc pending :error (:search/error prior))
+      (incomplete? fork) (assoc (recovery-result! room member fork nil) :settlement report)
       (and (= :merged status) (nil? fork)) :merged
       ;; its substrate merged (recorded, or seen by this process), and its
       ;; settlement and cleanup have finished since
-      (or (and (= :merged (:search/outcome prior)) (= :incomplete (:search/status prior)))
+      (or (and (= :merged (:search/outcome prior))
+               (true? (:complete? (:search/settlement prior))))
           (contains? @merged-worlds (:world member)))
       (when (and (project-merged! room member) (nil? fork)) :merged)
       (= :discarded status) :discarded
+      (and (= :recovery-required (:search/outcome prior))
+           (:search/recovery-reason prior)
+           (= :deferred status) fork (reviewable? fork) (forks/deferred? fork))
+      {:status :pending}
       (and (= :review status) fork (reviewable? fork) (not (forks/deferred? fork))) :review
       :else nil)))
 
-(defonce ^:private search-locks (atom {}))
+(defonce ^:private search-locks
+  ;; search id -> {:lock monitor :holders n}: present while a `select!` of
+  ;; the search holds or waits for it
+  (atom {}))
 
 (defonce ^:private search-members
   ;; search id -> the Runs of its members, in this process: a search id names
-  ;; one set of members, so another set under it is refused
+  ;; one set of members, so another set under it is refused, also once the
+  ;; search is over: a disjoint set leaves no member record to compare with.
+  ;; Kept for the process's life (ids only); bounding it needs a durable
+  ;; index of search ids
   (atom {}))
 
-(defn- search-lock [search-id]
-  (or (get @search-locks search-id)
-      (get (swap! search-locks #(if (contains? % search-id) % (assoc % search-id (Object.)))) search-id)))
+(defn- call-with-search-lock
+  "Call `f` holding the lock of `search-id`: selection is serialized per
+   search, and the lock leaves with its last holder."
+  [search-id f]
+  (let [lock (get-in (swap! search-locks update search-id
+                            #(if % (update % :holders inc) {:lock (Object.) :holders 1}))
+                     [search-id :lock])]
+    (try
+      (locking lock (f))
+      (finally
+        (swap! search-locks (fn [m]
+                              (if (= 1 (get-in m [search-id :holders]))
+                                (dissoc m search-id)
+                                (update-in m [search-id :holders] dec))))))))
+
+(defmacro ^:private with-search-lock [search-id & body]
+  `(call-with-search-lock ~search-id (fn [] ~@body)))
+
+(defn- search-outcome [{:keys [status outcome error settlement recovery-reason]}]
+  (cond-> {:search/status status}
+    outcome (assoc :search/outcome outcome)
+    error (assoc :search/error error)
+    settlement (assoc :search/settlement
+                      (walk/postwalk #(if (instance? Throwable %) (ex-message %) %) settlement))
+    recovery-reason (assoc :search/recovery-reason recovery-reason)))
 
 (defn select!
   "Join the `members` of one search (the rows of `workflow/attempt!` with
@@ -303,12 +383,13 @@
    weight, default `reward-weight`), `:retain` (default 0), `:search-id`.
    Returns `{:search/id :search/policy :search/selected run-id-or-nil
    :search/members [{:run/id :world :search/weight :search/decision
-   :search/outcome :search/status :search/error}]}`."
+   :search/outcome :search/status :search/error}]}`. Incomplete members may
+   also carry `:search/settlement` and `:search/recovery-reason`."
   [room members {:keys [policy weigh search-id] :or {policy :automatic} :as opts}]
   (validate-options! opts)
   (let [search-id (or search-id (random-uuid))]
-    (locking (search-lock search-id)
-      (binding [ec/*execution-context* (:ctx room)]
+    (with-search-lock search-id
+      (spindel/with-world (:ctx room)
         (let [run-ids (mapv run-id-of members)
               _ (let [known (get (swap! search-members update search-id #(or % (set run-ids))) search-id)]
                   (when (not= known (set run-ids))
@@ -344,19 +425,22 @@
                               :search/weight (nth weights i) :search/decision (nth decisions i)})
               record! (fn [i outcome]
                         (run/record-search! room (nth run-ids i)
-                                            (merge (intent i) (select-keys outcome [:search/outcome :search/status :search/error]))))]
+                                            (merge (intent i) (select-keys outcome [:search/outcome :search/status :search/error
+                                                                                    :search/settlement :search/recovery-reason])))
+                        ;; the record is the evidence of its merge now
+                        (when (= :merged (:search/outcome outcome))
+                          (swap! merged-worlds disj (:world (nth members i)))))]
           ;; members settled but not recorded, or incomplete merges completed since
           (doseq [i (range (count members))
                   :let [p (nth prior i)]
                   :when (or (and (= search-id (:search/id p))
-                                 (or (#{:pending :incomplete} (:search/status p))
+                                 (or (#{:pending :incomplete :failed} (:search/status p))
                                      (incomplete? (rreg/lookup (:world (nth members i))))))
                             (and (nil? p) (contains? @merged-worlds (:world (nth members i)))))
                   :let [outcome (reconciled room (nth members i) p)]
                   :when outcome]
             (record! i (if (map? outcome)
-                         (cond-> {:search/status (:status outcome)}
-                           (:outcome outcome) (assoc :search/outcome (:outcome outcome)))
+                         (search-outcome outcome)
                          {:search/outcome outcome :search/status :settled})))
           (let [now (records)
                 _ (doseq [[i r] (map-indexed vector now)
@@ -372,10 +456,7 @@
             (run/claim-search! room (into {} (map (fn [i] [(nth run-ids i) (assoc (intent i) :search/status :pending)])) todo))
             ;; 2. settle, the merge first; 3. record each outcome
             (doseq [i (sort-by #(if (= :merge (nth decisions %)) 0 1) todo)]
-              (let [{:keys [outcome status error]} (settle! room (nth members i) (nth decisions i))]
-                (record! i (cond-> {:search/status status}
-                             outcome (assoc :search/outcome outcome)
-                             error (assoc :search/error error))))))
+              (record! i (search-outcome (settle! room (nth members i) (nth decisions i))))))
           (let [rows (mapv (fn [member]
                              (-> (run/search-record (durable-run room (run-id-of member)))
                                  (dissoc :search/manifest)

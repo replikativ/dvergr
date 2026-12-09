@@ -18,8 +18,7 @@
             [dvergr.system.db :as sdb]
             [dvergr.system.rooms :as srooms]
             [hiccup.util :as hu]
-            [muschel.fs :as mfs]
-            [org.replikativ.spindel.engine.core :as ec]))
+            [muschel.fs :as mfs]))
 
 (def ^:private content-types
   {"html" "text/html; charset=utf-8"
@@ -49,13 +48,12 @@
        "application/octet-stream"))
 
 (defn app-root
-  "The room's virtual `app/` directory, resolved fork-aware under the room's
-  own execution context. nil when the room has no Geschichte workspace."
+  "The room's virtual `app/` directory, resolved fork-aware in the room's
+  own world. nil when the room has no Geschichte workspace."
   [room-id]
   (when-let [room-ctx (srooms/room-ctx-for room-id)]
-    (binding [ec/*execution-context* room-ctx]
-      (when-let [workspace (geschichte/current-workspace)]
-        {:fs (geschichte/filesystem workspace) :root "/app"}))))
+    (when-let [workspace (geschichte/current-workspace room-ctx)]
+      {:fs (geschichte/filesystem workspace) :root "/app"})))
 
 (defn app-exists?
   "True when the room has an app/index.html to serve (used by the room page

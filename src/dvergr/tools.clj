@@ -1,7 +1,6 @@
 (ns dvergr.tools
   "Tool registry and execution for the agent harness."
-  (:require [dvergr.runtime.threads :as threads]
-            [babashka.fs :as fs]
+  (:require [babashka.fs :as fs]
             [clojure.string :as str]
             [clojure.java.io :as io]
             [clojure.edn :as edn]
@@ -22,7 +21,20 @@
             [geschichte.content]
             [geschichte.repo]
             [muschel.fs :as mfs]
-            [org.replikativ.spindel.engine.core :as rtc])
+            [org.replikativ.spindel.core :as spindel]
+            [dvergr.agent.persona :as persona]
+            [dvergr.agent.roster :as roster]
+            [dvergr.chat.accounting :as accounting]
+            [dvergr.chat.context :as chat-ctx]
+            [dvergr.intake.bash :as bash]
+            [dvergr.model.providers :as providers]
+            [dvergr.resource :as resource]
+            [dvergr.sandbox.ns.io :as ns-io]
+            [dvergr.search.secondary :as secondary]
+            [dvergr.substrate.geschichte :as geschichte]
+            [dvergr.substrate.git :as git]
+            [dvergr.intake :as intake]
+            [dvergr.substrate.load :as load])
   (:import [java.util.concurrent TimeUnit]))
 
 ;; ---------------------------------------------------------------------------
@@ -110,20 +122,20 @@
    :knowledge-worker minimal-readonly-tools   ; read + shell + clojure_eval (inspect + program, no mutation)
    :readonly         minimal-readonly-tools})
 
-(def ^:private self-registering-namespaces
+(def ^:private self-registering-lib-groups
   "Namespaces that register tools when they load and that an agent's sandbox
    loads as it is built (`dvergr.sandbox.ns.kb` loads `llm_call`, the intake
    namespace loads the mail tools). Resolving tool names loads them first, so
    what a name resolves to never depends on whether a sandbox happened to be
    built before: an LLM Run resolves its tools after building its sandbox,
    the prediction of its inputs before."
-  '[dvergr.tools.llm-call dvergr.intake.mail dvergr.tools.await-child])
+  ['[dvergr.tools.llm-call] intake/mail-libs '[dvergr.tools.await-child]])
 
 (defn- ensure-self-registered! []
-  (doseq [n self-registering-namespaces]
+  (doseq [libs self-registering-lib-groups]
     ;; optional, as where the sandbox loads them: one that cannot load
     ;; registers nothing either way
-    (try ((requiring-resolve 'dvergr.substrate.load/require!) n)
+    (try (apply load/require! libs)
          (catch Throwable _ nil))))
 
 (defn normalize-tools
@@ -172,41 +184,25 @@
 ;; role lattice. A "role" is therefore just a reusable tool-set you name in agent
 ;; config (plain data), should you want one.
 
-(defn- resolve-default-workspace []
-  (when-let [workspace ((requiring-resolve
-                         'dvergr.substrate.geschichte/optional-workspace))]
-    {:workspace workspace
-     :filesystem ((requiring-resolve 'dvergr.substrate.geschichte/filesystem)
-                  workspace)}))
-
-(defn- resolve-default-cwd
-  "Working directory for tool calls when none is supplied. Priority:
-
-     1. \"/\" of the room's Geschichte workspace (`geschichte/current-workspace`
-        in the bound execution context; in a fork, the fork's branch), so
-        per-fork tool calls are anchored to it.
-     2. a registered native git system's working path, if any.
-     3. the isolated `.dvergr/workspace` clone (`git/safe-workspace-root`),
-        never the host JVM cwd.
-
-   Failures (no ctx bound, no workspace) fall through silently."
-  []
-  (or (when (resolve-default-workspace) "/")
-      (try
-        ((requiring-resolve 'dvergr.substrate.git/current-worktree-path))
-        (catch Throwable _ nil))
-      ;; no git system in scope → the isolated .dvergr/workspace clone, NEVER the
-      ;; host cwd (the dvergr source tree). See safe-workspace-root / security audit.
-      ((requiring-resolve 'dvergr.substrate.git/safe-workspace-root))))
+(defn- options-world
+  "The world tool calls of `options` act in: their `:execution-ctx`, else
+   their `:room`'s, as `runtime-ctx/selected-world` refines it; nil without
+   either (no workspace is resolved then)."
+  [{:keys [execution-ctx room]}]
+  (some-> (or execution-ctx (:ctx room)) runtime-ctx/selected-world))
 
 (defn make-context
   "Create an execution context for tool calls.
 
    Options:
-   - :cwd           - Working directory. If omitted: \"/\" of the given
-                      :filesystem, or of the bound context's Geschichte
-                      workspace (a fork's branch in a fork), else
-                      `resolve-default-cwd`.
+   - :cwd           - Working directory. If omitted, \"/\" of the virtual
+                      filesystem or the path of a registered native Git
+                      worktree. Without any workspace, file tools refuse.
+   - :workspace     - Explicit registered Geschichte workspace descriptor
+                      supplied by the host. Otherwise resolve it in the world
+                      of `:execution-ctx` or `:room` if no filesystem is supplied.
+   - :filesystem    - Explicit Muschel filesystem, or one built from the
+                      resolved Geschichte workspace.
    - :sci-ctx       - SCI context for sandboxed eval
    - :db-conn       - Datahike connection for queries
    - :chat-ctx      - ChatContext for budget tracking
@@ -222,12 +218,15 @@
    - :agent-program-ceiling - attenuated child-program/effect authority"
   [{:keys [cwd workspace filesystem sci-ctx db-conn chat-ctx tools isolation
            eval-ns execution-ctx] :as options}]
-  (let [virtual (when-not (or workspace filesystem)
-                  (resolve-default-workspace))]
+  (let [w (options-world options)
+        workspace (cond
+                    (some? workspace) (geschichte/assert-workspace-current! workspace)
+                    (nil? filesystem) (geschichte/optional-workspace w))
+        filesystem (or filesystem (when workspace (geschichte/filesystem workspace)))]
     (merge options
-           {:cwd (or cwd (when (or filesystem virtual) "/") (resolve-default-cwd))
-            :workspace (or workspace (:workspace virtual))
-            :filesystem (or filesystem (:filesystem virtual))
+           {:cwd (or cwd (if filesystem "/" (when w (git/current-worktree-path w))))
+            :workspace workspace
+            :filesystem filesystem
             :sci-ctx sci-ctx
             :db-conn db-conn
             :chat-ctx chat-ctx
@@ -237,25 +236,29 @@
             :execution-ctx execution-ctx
             :abort (or (:abort options) (atom false))})))
 
+(defn- require-host-cwd [cwd]
+  (or cwd
+      (throw (ex-info "This file tool requires a workspace" {:type ::workspace-required}))))
+
 (defn- physical-path
   "`path` on the host disk, clamped to `cwd` like the sandbox's own file
    access: canonical (symlinks and `..` resolved), under `cwd`, and not a
    sensitive path. An absolute path is kept when it lies under `cwd`."
   [cwd path]
-  (let [base (.getCanonicalFile (java.io.File. (str (or cwd "."))))
+  (let [base (.getCanonicalFile (java.io.File. (str (require-host-cwd cwd))))
         file (.getCanonicalFile (if (fs/absolute? path) (java.io.File. (str path)) (java.io.File. base (str path))))]
     (when-not (.startsWith (.toPath file) (.toPath base))
       (throw (ex-info (str "Path outside the workspace: " path) {:path (str path) :workspace (str base)})))
     ;; as written and as resolved
-    ((requiring-resolve 'dvergr.sandbox.ns.io/sensitive-path-policy) (str path))
-    ((requiring-resolve 'dvergr.sandbox.ns.io/sensitive-path-policy) (str file))
+    (ns-io/sensitive-path-policy (str path))
+    (ns-io/sensitive-path-policy (str file))
     (str file)))
 
 (defn- tool-path [{:keys [filesystem cwd]} path]
   (if filesystem
     ;; The same sensitive-path policy as the physical side and the SCI file
     ;; functions, on the path as given and as resolved.
-    (let [policy (requiring-resolve 'dvergr.sandbox.ns.io/sensitive-path-policy)
+    (let [policy ns-io/sensitive-path-policy
           _ (policy (str path))
           resolved (or (mfs/resolve filesystem
                                     (if (str/starts-with? (str path) "/")
@@ -452,7 +455,8 @@
        (effects/perform! (effect-boundary ctx)
                          {:effect :fs/write :resource {:path (str path)
                                                        :system-id (or (:system-id ctx)
-                                                                      (srooms/connection-system-id (get-in ctx [:workspace :conn])))}
+                                                                      (srooms/connection-system-id (get-in ctx [:workspace :world])
+                                                                                                   (get-in ctx [:workspace :conn])))}
                         ;; bytes are digested as they are (a byte array prints by identity)
                           :result-of (constantly (if (bytes? content)
                                                    (String. ^bytes content "ISO-8859-1")
@@ -523,7 +527,8 @@
    (effects/perform! (effect-boundary ctx)
                      {:effect :fs/delete :resource {:path (str path)
                                                     :system-id (or (:system-id ctx)
-                                                                   (srooms/connection-system-id (get-in ctx [:workspace :conn])))}}
+                                                                   (srooms/connection-system-id (get-in ctx [:workspace :world])
+                                                                                                (get-in ctx [:workspace :conn])))}}
                      #(let [resolved (tool-path ctx path)]
                         (cond
                           (contains? opts :expect)
@@ -546,11 +551,13 @@
                             (fs/delete resolved)
                             resolved))))))
 
+(declare tool-world)
+
 (defn- transact!
   "Transact `tx-data` into `conn` for a tool, through the effect boundary (a
    `:db/transact`, as a sandbox `datahike.api/transact` is)."
   [ctx conn tx-data]
-  (let [system-id (srooms/connection-system-id conn)
+  (let [system-id (srooms/connection-system-id (tool-world ctx) conn)
         effect (cond-> (effects/transact-effect tx-data)
                  system-id (assoc-in [:resource :system-id] system-id))]
     (effects/perform! (effect-boundary ctx) effect #(d/transact conn tx-data))))
@@ -574,7 +581,7 @@
            (map #(if (str/starts-with? % prefix) (subs % (count prefix)) %))
            (filter #(.matches matcher (java.nio.file.Paths/get % (make-array String 0))))
            vec))
-    (fs/glob cwd pattern)))
+    (fs/glob (require-host-cwd cwd) pattern)))
 
 (def ^:private tool-effects
   "How each registry tool passes the effect boundary (`dvergr.effects`), so a
@@ -639,13 +646,23 @@
   (when-let [cctx (:chat-ctx ctx)]
     (let [ec (or (:execution-ctx ctx) (:spindel-ctx cctx))
           cap (:capability-id cctx)
-          world #(runtime-ctx/selected-context ec)
+          world #(runtime-ctx/selected-world ec)
           binding (when (and ec cap)
                     (let [resolve (runtime-ctx/sandbox-binding-resolver ec cap)]
                       #(try (resolve) (catch clojure.lang.ExceptionInfo _ nil))))]
       (effects/boundary-resolver binding (:receipts cctx)
                                  (when ec {:world #(effects/world-handlers (world))
                                            :world-sink #(effects/world-sink (world))})))))
+
+(defn- tool-room [ctx] (or (:room ctx) (:control-room ctx) (:authz-room ctx)))
+
+(defn- tool-world
+  "The world the tool context `ctx` acts in (its room's, else its
+   `:execution-ctx`, else its chat's owner), as `runtime-ctx/selected-world`
+   refines it; nil without one."
+  [ctx]
+  (some-> (or (:ctx (tool-room ctx)) (:execution-ctx ctx) (get-in ctx [:chat-ctx :spindel-ctx]))
+          runtime-ctx/selected-world))
 
 (defn effect-boundary
   "The boundary for effects performed on behalf of the tool context `ctx`:
@@ -654,16 +671,14 @@
   (let [boundary (or (:effect-boundary ctx) (tool-boundary ctx))]
     (fn []
       (let [b (when boundary (boundary))
-            room (or (:room ctx) (:control-room ctx) (:authz-room ctx))
-            world (or (:ctx room) (:execution-ctx ctx) (get-in ctx [:chat-ctx :spindel-ctx]))]
+            room (tool-room ctx)]
         (update b :handlers (fnil conj [])
                 (fn [effect next]
-                  (let [reason (when world
-                                 (binding [rtc/*execution-context* (runtime-ctx/selected-context world)]
-                                   (if room
-                                     (srooms/room-effect-write-refusal room effect)
-                                     (srooms/effect-write-refusal
-                                      (or (:room-id ctx) (get-in ctx [:chat-ctx :room-id])) effect))))]
+                  (let [reason (when-let [w (tool-world ctx)]
+                                 (if room
+                                   (srooms/room-effect-write-refusal w room effect)
+                                   (srooms/effect-write-refusal
+                                    w (or (:room-id ctx) (get-in ctx [:chat-ctx :room-id])) effect)))]
                     (if reason
                       (effects/deny! effect :trunk-write-policy reason)
                       (next effect)))))))))
@@ -728,6 +743,14 @@
         {:decision :denied :sources #{:principal-authorizer} :reason reason}))
     {:decision :denied :sources #{:principal-authorizer}
      :reason (str "Tool call " tool-name " runs for nobody: its context names no :principal or :actor")}))
+
+(defn- preserving-interrupt
+  "`(f)` with this thread's interrupt status cleared, so host reads in it do
+   not consume it, and restored afterwards."
+  [f]
+  (let [interrupted? (Thread/interrupted)]
+    (try (f)
+         (finally (when interrupted? (.interrupt (Thread/currentThread)))))))
 
 (defn execute
   "Execute a tool by name with given input and context.
@@ -801,6 +824,9 @@
                                  (throw e))))]
                 (assoc (compaction/truncate-tool-result result)
                        :authorization decision)))
+            ;; the caller's task was cancelled (its host work interrupted):
+            ;; that is not a tool result
+            (catch InterruptedException e (throw e))
             (catch Exception e
               {:type :error
                :error (.getMessage e)
@@ -818,18 +844,6 @@
       :else
       {:type :error
        :error (str "Unknown tool: " tool-name)})))
-
-(defn execute-parallel
-  "Execute multiple tool calls in parallel."
-  [tool-calls ctx]
-  (let [futures (mapv (fn [{:keys [id name input]}]
-                        {:id id
-                         :future (threads/future (execute name input (assoc ctx :tool-use-id id)))})
-                      tool-calls)]
-    (mapv (fn [{:keys [id future]}]
-            {:id id
-             :result (deref future 60000 {:type :error :error "Timeout"})})
-          futures)))
 
 ;; ---------------------------------------------------------------------------
 ;; Code Indexing Hooks
@@ -1004,7 +1018,7 @@
                (let [flags (if -i java.util.regex.Pattern/CASE_INSENSITIVE 0)
                      re (java.util.regex.Pattern/compile pattern flags)
                      paths (workspace-glob ctx (or glob "**"))
-                     sensitive? #(try ((requiring-resolve 'dvergr.sandbox.ns.io/sensitive-path-policy) (str %))
+                     sensitive? #(try (ns-io/sensitive-path-policy (str %))
                                       false
                                       (catch clojure.lang.ExceptionInfo _ true))
                      lines (for [path paths
@@ -1030,12 +1044,12 @@
                            glob (conj (str "--include=" glob))
                            true (into ["-e" pattern "--" "."]))
                      pb (doto (ProcessBuilder. ^java.util.List cmd)
-                          (.directory (io/file cwd))
+                          (.directory (io/file (require-host-cwd cwd)))
                           (.redirectError java.lang.ProcessBuilder$Redirect/DISCARD))
                      proc (.start pb)
                      stdout (slurp (.getInputStream proc))
                      _ (.waitFor proc)
-                     sensitive? #(try ((requiring-resolve 'dvergr.sandbox.ns.io/sensitive-path-policy) %)
+                     sensitive? #(try (ns-io/sensitive-path-policy %)
                                       false
                                       (catch clojure.lang.ExceptionInfo _ true))
                      ;; Each match is `<path> NUL <n>:<line> LF`. A file name may
@@ -1148,49 +1162,43 @@
                (= :native isolation)
                (native-eval code eval-ns)
 
-                ;; SCI + chat-ctx: register the eval as a deliberable
-                ;; process. The agent / user can issue
+                ;; SCI + chat-ctx: the eval is a tracked process. The agent /
+                ;; user can issue
                 ;;   (directive! cctx pid {:type :abort})
-                ;; and the existing sandbox cancel-poller catches it.
-                ;; (`:grace-ms` only bounds `proc/checkpoint!`, which this
-                ;; body does not call.)
+                ;; and the evaluation polls it. It runs inline: the host work
+                ;; of the turn's task (K4).
                (and sci-ctx chat-ctx)
-               (let [result-p (promise)
-                     desc     (str "clojure_eval: "
+               (let [desc     (str "clojure_eval: "
                                    (let [c (clojure.string/trim code)]
                                      (if (> (count c) 50)
                                        (str (subs c 0 50) "…")
-                                       c)))]
-                 (proc/->process chat-ctx
-                                 {:description desc
-                                  :grace-ms 30000
-                                  :on-complete #(deliver result-p {:ok %})
-                                  :on-abort    #(deliver result-p {:aborted %})}
-                                 (fn []
-                                   (let [p proc/*current-process*
-                                         proc-aborted?
-                                         (fn []
-                                           (or (and cancel? (cancel?))
-                                               (try
-                                                 (binding [rtc/*execution-context*
-                                                           (:spindel-ctx chat-ctx)]
-                                                   (= :aborted @(:status-signal p)))
-                                                 (catch Throwable _ false))))]
-                                     (sandbox/eval-code sci-ctx code
-                                                        :timeout-ms @eval-timeout-ms
-                                                        :cancel? proc-aborted?
-                                                        :execution-context execution-ctx))))
-                  ;; Block on process completion / abort.
-                 (let [{:keys [ok aborted]} @result-p]
+                                       c)))
+                     ;; the process's whole lifecycle runs no inline turns
+                     ;; (spec H2, Z#79) and never waits unboundedly on the
+                     ;; world: registration and completion are queued writes,
+                     ;; status reads are bounded
+                     [p ok] (spindel/without-inline-turns (fn []
+                                                            (let [p (proc/register! chat-ctx {:description desc :grace-ms 30000})
+                                                                  proc-aborted? (fn []
+                                                                                  (or (and cancel? (cancel?))
+                                                                                      (try (preserving-interrupt #(proc/aborted? p 50))
+                                                                                           (catch Throwable _ false))))]
+                                                              [p (try (sandbox/eval-code sci-ctx code
+                                                                                         :timeout-ms @eval-timeout-ms
+                                                                                         :cancel? proc-aborted?
+                                                                                         :caller-cancelled? cancel?
+                                                                                         :execution-context execution-ctx)
+                                                                      (finally
+                                         ;; the evaluation may end with its caller's
+                                         ;; interruption set: it must reach the caller
+                                                                        (preserving-interrupt
+                                                                         #(try (when-not (proc/aborted? p 50) (proc/complete! p))
+                                                                               (catch Throwable _ nil)))))])))]
+                 (do
                    ;; the eval's CPU and wall time: a recorded resource
                    (when-let [meter (:meter ok)]
                      (effects/note! (constantly {:sink (:receipts chat-ctx)}) :eval/run meter))
                    (cond
-                     aborted
-                     {:type :error :error "cancelled"
-                      :content (str "Evaluation cancelled: " aborted)
-                      :metadata {:cancelled? true}}
-
                      (:success ok)
                      {:type :success
                       :content (str "=> " (pr-str (:value ok))
@@ -1289,7 +1297,7 @@
              (if-not chat-ctx
                {:type :error
                 :error "shell tool requires a chat-ctx in the tool-ctx."}
-               (let [r ((requiring-resolve 'dvergr.intake.bash/run)
+               (let [r (bash/run
                         chat-ctx command :max-out 30000)]
                  (if (:error r)
                    {:type :error
@@ -1700,7 +1708,7 @@
                                    "search"
                                    (when query
                                      (let [db   @db-conn
-                                           ft   (requiring-resolve 'dvergr.search.secondary/search-eids)
+                                           ft   secondary/search-eids
                                            ;; ranked by BM25 relevance (title/summary/contexts)
                                            eids (try (ft db :room/kb-fulltext query {:limit limit})
                                                      (catch Throwable _ nil))]
@@ -1905,7 +1913,7 @@ Note: changes take effect on the next agent restart or reload."
                   ;; The prompt is managed state — stored on the actor row
                   ;; (:actor/system-prompt), not a file. Resolution is DB-first
                   ;; with the built-in resource as fallback (dvergr.agent.persona).
-                 (if ((requiring-resolve 'dvergr.agent.persona/write-prompt!)
+                 (if (persona/write-prompt!
                       (keyword agent-name) content)
                    {:type :success
                     :content (str "Updated system prompt for agent '" agent-name
@@ -1919,17 +1927,13 @@ Note: changes take effect on the next agent restart or reload."
 ;; Code Linting Tools
 ;; ---------------------------------------------------------------------------
 
-;; Lazy require clj-kondo
-(defn- clj-kondo-ns []
-  (require 'clj-kondo.core)
-  (find-ns 'clj-kondo.core))
-
 (register!
  {:name "clj_kondo"
   :description "Run clj-kondo static analysis on Clojure code.
 
    clj-kondo is a linter for Clojure that catches errors, warnings, and style issues.
    Use this to check code quality before committing or to find issues in existing code.
+   Requires a host filesystem workspace.
 
    Options:
    - lint: Paths to lint (files or directories, required)
@@ -1952,12 +1956,14 @@ Note: changes take effect on the next agent restart or reload."
                             :config {:type "object"
                                      :description "Optional clj-kondo config map"}}
                :required ["lint"]}
-  :execute (fn [{:keys [lint config]} {:keys [cwd]}]
+  :execute (fn [{:keys [lint config]} {:keys [cwd filesystem]}]
              (try
-               (let [kondo-ns (clj-kondo-ns)
-                     run! (ns-resolve kondo-ns 'run!)
-                      ;; Paths under cwd only, like the file tools
+               (when filesystem
+                 (throw (ex-info "clj-kondo requires a host filesystem workspace"
+                                 {:type ::host-workspace-required})))
+               (let [cwd (require-host-cwd cwd)
                      paths (mapv #(physical-path cwd %) lint)
+                     run! (load/resolve! 'clj-kondo.core/run!)
                      ;; no cache: linting reads, and the cache would write
                      ;; `.clj-kondo/.cache` past the boundary
                      opts (cond-> {:lint paths :cache false}
@@ -2079,11 +2085,6 @@ Note: changes take effect on the next agent restart or reload."
 ;; Budget Tool
 ;; ---------------------------------------------------------------------------
 
-;; Lazy require accounting
-(defn- accounting-ns []
-  (require 'dvergr.chat.accounting)
-  (find-ns 'dvergr.chat.accounting))
-
 (register!
  {:name "budget"
   :description "Check your remaining budget and usage breakdown.
@@ -2122,43 +2123,29 @@ Note: changes take effect on the next agent restart or reload."
                 {:keys [chat-ctx]}]
              (if chat-ctx
                (try
-                 (let [acc-ns (accounting-ns)
-                       budget-status (ns-resolve acc-ns 'budget-status)
-                       format-budget (ns-resolve acc-ns 'format-budget)
-                       format-detailed-budget (ns-resolve acc-ns 'format-detailed-budget)
-                       estimate-chat-cost (ns-resolve acc-ns 'estimate-chat-cost)
-                       MICRODOLLARS-PER-DOLLAR (ns-resolve acc-ns 'MICRODOLLARS-PER-DOLLAR)
-
-                        ;; Lazy require runtime for context binding
-                       _ (require 'org.replikativ.spindel.engine.core)
-                       rtc-ns (find-ns 'org.replikativ.spindel.engine.core)
-                       exec-ctx-var (ns-resolve rtc-ns '*execution-context*)
-
-                        ;; Get budget from chat context - need spindel context for signal read
-                       budget-signal (:budget-signal chat-ctx)
-                       spindel-ctx (:spindel-ctx chat-ctx)
-                       {:keys [total used by-type]} (if (and budget-signal spindel-ctx)
-                                                      (with-bindings {exec-ctx-var spindel-ctx}
-                                                        @budget-signal)
-                                                      {:total 0 :used 0 :by-type {}})
-                       status (budget-status total used)]
+                 ;; The chat context's budget, read where it is selected.
+                 (let [{:keys [total used by-type cost-by-type]} (if (:budget-signal chat-ctx)
+                                                                   (chat-ctx/get-budget chat-ctx)
+                                                                   {:total 0 :used 0 :by-type {}})
+                       status (accounting/budget-status total used)]
 
                    (case (or operation "check")
                      "check"
                      {:type :success
-                      :content (format-budget status)
+                      :content (accounting/format-budget status)
                       :metadata {:status status}}
 
                      "breakdown"
                      {:type :success
-                      :content (format-detailed-budget status by-type)
-                      :metadata {:status status :by-type by-type}}
+                      ;; dollars from what each resource cost, its count beside
+                      :content (accounting/format-detailed-budget status (or cost-by-type {}) by-type)
+                      :metadata {:status status :by-type by-type :cost-by-type cost-by-type}}
 
                      "estimate"
                      (if (and model input_tokens)
-                       (let [est (estimate-chat-cost model
-                                                     input_tokens
-                                                     (or output_tokens 500))]
+                       (let [est (accounting/estimate-chat-cost model
+                                                                input_tokens
+                                                                (or output_tokens 500))]
                          {:type :success
                           :content (str "Estimated cost for " model ":\n"
                                         "  Input tokens:  " input_tokens "\n"
@@ -2166,7 +2153,7 @@ Note: changes take effect on the next agent restart or reload."
                                         "  Total cost:    $"
                                         (format "%.6f"
                                                 (/ (:estimated-microdollars est)
-                                                   (double @MICRODOLLARS-PER-DOLLAR)))
+                                                   (double accounting/MICRODOLLARS-PER-DOLLAR)))
                                         "\n\n"
                                         (if (> (:remaining status) (:estimated-microdollars est))
                                           "✓ Within budget"
@@ -2199,13 +2186,13 @@ Note: changes take effect on the next agent restart or reload."
 ;; ---------------------------------------------------------------------------
 
 (defn- current-daemon []
-  (some-> (requiring-resolve 'dvergr.orchestration.daemon/current-daemon) deref deref))
+  (some-> (load/resolve! 'dvergr.orchestration.daemon/current-daemon) deref deref))
 
 (defn- load-agent-profile
   "Persona markdown for `profile-name` — project-local `.dvergr/agents/<name>.md`
    first, else built-in `resources/agents/<name>.md` (dvergr.agent.persona)."
   [profile-name]
-  ((requiring-resolve 'dvergr.agent.persona/resolve-prompt) profile-name))
+  (persona/resolve-prompt profile-name))
 
 (defn- delegation-tools [profile-name]
   (if (= "developer" profile-name)
@@ -2218,7 +2205,7 @@ Note: changes take effect on the next agent restart or reload."
    (`:funded-program-kinds`, `resource/funded-grant?`)."
   [ceiling program-kind resources]
   (let [funded? (and (contains? (:funded-program-kinds ceiling) program-kind)
-                     ((requiring-resolve 'dvergr.resource/funded-grant?) resources))]
+                     (resource/funded-grant? resources))]
     (when-let [allowed (:program-kinds ceiling)]
       (when-not (or (contains? allowed program-kind) funded?)
         (throw (ex-info "Child program exceeds this execution's delegation authority"
@@ -2256,9 +2243,9 @@ Note: changes take effect on the next agent restart or reload."
         ;; inside a paid Run the child is funded from its wallet: its budget
         ;; and admissions for its model steps (`child-program-authority`)
         resources    (when (:funded-program-kinds agent-program-ceiling)
-                       {@(requiring-resolve 'dvergr.resource/microdollars)
+                       {resource/microdollars
                         (bigdec (Math/round (* 1e6 (double (or budget 0.50)))))
-                        @(requiring-resolve 'dvergr.resource/model-dispatches)
+                        resource/model-dispatches
                         (bigdec (* delegate-dispatches-per-step default-delegate-model-steps))})]
     (when-not (and room control-room)
       (throw (ex-info "Agent delegation requires a current discourse Room"
@@ -2268,16 +2255,16 @@ Note: changes take effect on the next agent restart or reload."
                       {:type ::no-delegation-context})))
     (enforce-delegation-authority! agent-program-ceiling program-kind resources)
     (let [model-policy (or model-policy
-                           ((requiring-resolve 'dvergr.model.providers/default-spec))
+                           (providers/default-spec)
                            (throw (ex-info "No LLM provider is available for delegated work"
                                            {:type ::no-delegation-provider})))
           agent-id     (keyword "delegate"
                                 (str (str/replace profile-name #"[^A-Za-z0-9_.-]" "-")
                                      "-" (random-uuid)))
-          make-roster  (requiring-resolve 'dvergr.agent.roster/make-roster)
-          make-agent   (requiring-resolve 'dvergr.agent.roster/make-agent)
-          hire-in!     (requiring-resolve 'dvergr.agent.program/hire-in!)
-          cancel!      (requiring-resolve 'dvergr.agent.program/cancel!)
+          make-roster  roster/make-roster
+          make-agent   roster/make-agent
+          hire-in!     (load/resolve! 'dvergr.agent.program/hire-in!)
+          cancel!      (load/resolve! 'dvergr.agent.program/cancel!)
           roster       (make-agent
                         (make-roster {:id :tool-delegation})
                         {:id agent-id
@@ -2289,7 +2276,7 @@ Note: changes take effect on the next agent restart or reload."
                          :program {:kind :llm
                                    :budget-dollars (or budget 0.50)
                                    :max-model-steps default-delegate-model-steps}})
-          handle       (binding [rtc/*execution-context* ctx]
+          handle       (spindel/with-world ctx
                          (let [admit-child!
                                #(hire-in! control-room room roster agent-id
                                           (cond-> {:task task
@@ -2302,7 +2289,7 @@ Note: changes take effect on the next agent restart or reload."
                              (own-child! admit-child!)
                              (admit-child!))))]
       (try
-        (let [result (binding [rtc/*execution-context* ctx] @handle)]
+        (let [result (spindel/with-world ctx @handle)]
           {:type :success
            :content (if (= :completed (:run/status result))
                       (str "Sub-agent (" profile-name ") result:\n\n"
@@ -2315,7 +2302,7 @@ Note: changes take effect on the next agent restart or reload."
                       :world (:run/world result)
                       :settlement (:run/settlement-status result)}})
         (catch InterruptedException e
-          (binding [rtc/*execution-context* ctx]
+          (spindel/with-world ctx
             (cancel! control-room handle))
           (.interrupt (Thread/currentThread))
           (throw e))))))

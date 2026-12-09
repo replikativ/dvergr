@@ -21,6 +21,7 @@
   (:require [clojure.string :as str]
             [dvergr.agent.environment :as environment]
             [dvergr.agent.evaluation :as evaluation]
+            [dvergr.agent.program :as program]
             [dvergr.agent.spend :as spend]
             [dvergr.benchmarks.tau2.core :as t2]
             [dvergr.benchmarks.tau2.episode :as episode]
@@ -74,7 +75,7 @@
        ;; the system prompt the candidate runs with: a resume re-runs cells
        ;; made with another
        :inputs (fn [agent] {:system-prompt (episode/agent-system-prompt domain agent)})
-       :run (fn [{:keys [room agent environment cancelled? model-scope]}]
+       :run (fn [{:keys [room agent environment cancelled? model-scope max-model-steps]}]
               (let [task (task-of domain environment)
                     limits (merge {:max-steps 200 :max-errors 10}
                                   (select-keys (:environment/limits environment)
@@ -89,6 +90,8 @@
                               :user (live/scoped (if user-generate (user-generate task) user-gen)
                                                  model-scope)
                               :limits limits :cancelled? cancelled?
+                              ;; the candidate's own bound, resolved by the Run
+                              :max-model-steps max-model-steps
                               ;; The evaluation's own timeout cancels the Run.
                               :timeout-ms nil})]
                 (when-let [failure (:failure outcome)]
@@ -96,12 +99,22 @@
                   (throw (ex-info (str "tau2 conversation failed (" (name (:source failure)) "): "
                                        (:message failure))
                                   {:type ::infrastructure-fault :failure failure})))
-                outcome))})
+                ;; the candidate stopped at its own bound, not at one of tau2's
+                (if-let [limit (episode/candidate-limits (:termination outcome))]
+                  (program/candidate-limit limit outcome)
+                  outcome)))})
 
      :evaluator
      (evaluation/make-evaluator
       {:id :tau2/grader :version version :basis (basis domain judge) :tier :trusted
-       :observe (fn [{:keys [environment result durable agent] room :world/room}]
+       ;; Settlement may release the world before the observer runs.
+       :capture (fn [{:keys [environment] room :world/room}]
+                  (let [{:keys [log world]} (episode/episode-snapshot room)]
+                    (cond-> {:trajectory (vec log)}
+                      world (assoc :world {:final-hash ((:world-hash domain) world)}
+                                   :facts (t2/world-facts domain (task-of domain environment)
+                                                          {:world world})))))
+       :observe (fn [{:keys [environment result durable agent] snapshot :execution/evidence}]
                   (let [task (task-of domain environment)
                         outcome (:run/value result)
                         ;; the bill of the episode: the candidate (its chat
@@ -109,7 +122,7 @@
                         ;; the candidate's model) and the customer
                         role-models {:agent (get-in agent [:agent/model-policy :model])
                                      :customer (:model user)}
-                        {:keys [world log]} (when room (episode/episode-snapshot room))
+                        log (:trajectory snapshot)
                         ;; A Run that did not complete has no outcome: an
                         ;; infrastructure fault, never a model verdict.
                         termination (or (:termination outcome) :infrastructure-error)]
@@ -131,9 +144,8 @@
                      :episode (select-keys outcome [:steps :errors :usage :agent-runs])
                      :spend (spend/of-roles role-models (:usage outcome))
                      :transcript (:transcript outcome)
-                     :world (when world {:final-hash ((:world-hash domain) world)})
-                     :facts (when (and world (#{:agent-stop :user-stop} termination))
-                              (t2/world-facts domain task {:world world}))
+                     :world (:world snapshot)
+                     :facts (when (#{:agent-stop :user-stop} termination) (:facts snapshot))
                      :prompts {:user-system-sha256 (pj/sha256-hex (t2/user-system-prompt domain task))}}))
        :verify (fn [definition {:keys [trajectory facts nl-assertions] :as evidence}]
                  (let [task (task-of domain definition)
@@ -159,18 +171,27 @@
 
 (defn environment-def
   "EnvironmentDef for one tau2 task on the generic evaluation path.
-   `capabilities` fixes the exact world setup, protocol and verifier."
+   `capabilities` fixes the exact world setup, protocol and verifier.
+   `:max-steps` and `:max-errors` are tau2's; `:max-model-steps` (optional)
+   lowers the candidate's own model-step bound, `:on-limit` (optional) says
+   what an Attempt stopped by a limit is (`evaluation/limit-disposition`).
+   A retired limit (`:on-timeout`) is refused, not dropped."
   [domain task-id {:keys [world-setup protocol evaluator]}
-   {:keys [max-steps max-errors timeout-ms cancel-timeout-ms]
-    :or {max-steps 200 max-errors 10 timeout-ms (* 30 60 1000) cancel-timeout-ms 60000}}]
+   {:keys [max-steps max-errors timeout-ms cancel-timeout-ms max-model-steps on-limit]
+    :or {max-steps 200 max-errors 10 timeout-ms (* 30 60 1000) cancel-timeout-ms 60000}
+    :as limits}]
+  ;; the limits are projected below: a key they do not name would be lost
+  (environment/refuse-retired-limits! limits)
   (let [ver (evaluation/evaluator-ref evaluator)]
     (environment/make-environment
      {:id (keyword (str "tau2." (:domain domain)) (str "task-" (id-name task-id)))
       :task {:domain (:domain domain) :task-id task-id}
       :verifier (cond-> {:id (:verifier/id ver) :version (:verifier/version ver)}
                   (:verifier/basis ver) (assoc :basis (:verifier/basis ver)))
-      :limits {:max-steps max-steps :max-errors max-errors
-               :timeout-ms timeout-ms :cancel-timeout-ms cancel-timeout-ms}
+      :limits (cond-> {:max-steps max-steps :max-errors max-errors
+                       :timeout-ms timeout-ms :cancel-timeout-ms cancel-timeout-ms}
+                max-model-steps (assoc :max-model-steps max-model-steps)
+                on-limit (assoc :on-limit on-limit))
       :world {:isolation :ctx :settlement :discard
               :setup (evaluation/world-setup-ref world-setup)
               :protocol (evaluation/protocol-ref protocol)}

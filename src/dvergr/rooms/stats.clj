@@ -19,8 +19,7 @@
             [dvergr.chat.accounting :as accounting]
             [dvergr.model.registry :as registry]
             [dvergr.agent.room-context :as room-context]
-            [datahike.api :as dh]
-            [org.replikativ.spindel.engine.core :as ec]))
+            [datahike.api :as dh]))
 
 (defn- room-conn
   "A room's OWN msgs-store datahike conn — where its cost ledger now lives
@@ -103,8 +102,7 @@
     (try
       (let [model (latest-model conn (:chat-id cc))
             cw    (or (some-> model registry/context-window) default-context-window)
-            full  (binding [ec/*execution-context* (:spindel-ctx cc)]
-                    (compaction/context-fullness cc cw))
+            full  (compaction/context-fullness cc cw)
             cost  (when conn (/ (double (accounting/get-total-cost conn (:chat-id cc))) 1e6))]
         (assoc full :agent agent-id :model model :cost-dollars cost))
       (catch Throwable _ nil))))

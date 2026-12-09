@@ -45,6 +45,8 @@
   (with-open [ch (FileChannel/open p (into-array [StandardOpenOption/READ]))]
     (.force ch true)))
 
+;; [id file, its file key] of the id files made durable in this process; an
+;; id file leaves with its store (`forget!`)
 (defonce ^:private durable (atom #{}))
 
 (defn- file-key [^java.io.File f]
@@ -122,7 +124,10 @@
    created again there gets its own."
   [path]
   (locking lock
-    (Files/deleteIfExists (.toPath (id-file path)))
+    (let [f (str (id-file path))]
+      (Files/deleteIfExists (.toPath (io/file f)))
+      ;; a store created there again syncs its own id file
+      (swap! durable (fn [ks] (into #{} (remove #(= f (first %))) ks))))
     nil))
 
 (defn path-derived

@@ -1,0 +1,3 @@
+{:issues [{:id "L1" :status :open :question "address the roof repair (L1)"}
+          {:id "L2" :status :closed :question "address the deposit (L2)"}
+          {:id "L3" :status :closed :question "address the break clause notice (L3)"}]}

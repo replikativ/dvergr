@@ -15,8 +15,7 @@
             [jsonista.core :as json]
             [muschel.fs :as fs]
             [muschel.fs.geschichte :as mounted]
-            [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.engine.impl.simple :as simple])
+            [org.replikativ.spindel.core :as spindel])
   (:import [java.util.concurrent CountDownLatch]))
 
 (def ^:private versions ["2024-11-05" "2025-03-26" "2025-06-18" "2025-11-25" "2026-07-28"])
@@ -121,7 +120,7 @@
       owned-first?
       (fn [{:keys [room owned other stamp calls]}]
         (repo/write! owned "docs/a.md" (.getBytes "Owned document" "UTF-8"))
-        (let [selected (workspace/selected-system-id) before @other handle (name (:id room))]
+        (let [selected (workspace/selected-system-id (:ctx room)) before @other handle (name (:id room))]
           (doseq [version versions]
             (let [send (session version alice)
                   read-result (data (tool send "room_read" {:room handle :path "identity.txt"}))]
@@ -143,7 +142,7 @@
           (is (= (* 6 (count versions)) (count @calls)) "ONE resolver call per tool/resource, directory fallback included")
           (is (= #{:list :read :resource} (set (map :operation @calls))))
           (is (every? #(= handle (:room %)) @calls))
-          (is (= selected (workspace/selected-system-id)))
+          (is (= selected (workspace/selected-system-id (:ctx room))))
           (is (= before @other)))))))
 
 (deftest directory-fallback-and-file-bodies-use-the-returned-db-not-a-later-target
@@ -204,9 +203,15 @@
           (is (get-in (tool send "room_read" {:room handle :path "identity.txt"}) [:result :isError]))
           (is (:error (send "resources/read" {:uri (str "room://" handle "/files/identity.txt")})))
           (is (= n (count @calls))))
-        (with-redefs [simple/on-drain-thread? (constantly true)]
-          (is (thrown? clojure.lang.ExceptionInfo
-                       (ops/room-file-read host alice :read {:room handle :path "identity.txt"}))))))))
+        (spindel/with-world (:ctx room)
+          (let [before @calls
+                result (spindel/value
+                        (spindel/task
+                         (try
+                           (ops/room-file-read host alice :read {:room handle :path "identity.txt"})
+                           (catch clojure.lang.ExceptionInfo e (:reason (ex-data e))))))]
+            (is (= :unavailable result))
+            (is (= before @calls))))))))
 
 (deftest unconfigured-host-retains-selected-mountfs-and-refuses-unsupported-stamps
   (with-host
@@ -214,7 +219,7 @@
     (fn [{:keys [room host owned other]}]
       (let [handle (name (:id room))
             legacy (update host :config dissoc :room-files)
-            filesystem (workspace/filesystem (workspace/current-workspace))]
+            filesystem (workspace/filesystem (workspace/current-workspace (:ctx room)))]
         (fs/mkdir filesystem "/mounted")
         (mounted/mount-repository! filesystem "/mounted" {:conn owned} {:allow-nested? true})
         (with-redefs [server/current-daemon (constantly legacy)

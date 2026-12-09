@@ -23,8 +23,8 @@
    price. For any other model the notional cost is the cost. So cost per
    solved task compares across a subscription, a customer's own key and a
    paid run; the bill (`:microdollars`) stays what was paid."
-  (:require [dvergr.chat.accounting :as acct]
-            [dvergr.agent.measurements :as measurements]
+  (:require [dvergr.agent.measurements :as measurements]
+            [dvergr.model.pricing :as pricing]
             [dvergr.model.registry :as registry]))
 
 (def ^:private token-keys
@@ -41,40 +41,28 @@
   [x]
   (and (map? x) (some #(contains? x %) (keys token-keys))))
 
-(defn- tokens-of [usage]
-  (reduce-kv (fn [acc k [canonical _]]
-               (if-let [n (get usage k)]
-                 (update acc canonical (fnil + 0) (long n))
-                 acc))
-             {}
-             token-keys))
+(def ^:private normalized-key
+  ;; canonical token key -> its count in `pricing/normalize-usage`
+  {:input :input-tokens :output :output-tokens :cache-read :cache-read-tokens
+   :cache-write :cache-write-tokens :reasoning :reasoning-output-tokens})
+
+(defn- tokens-of
+  "`usage`'s token counts under the canonical keys it reports, counted as
+   its price counts them (`pricing/normalize-usage`): cache writes reported
+   under both names are one count, not their sum."
+  [usage]
+  (let [normalized (pricing/normalize-usage usage)]
+    (into {}
+          (keep (fn [[k [canonical _]]]
+                  (when (contains? usage k) [canonical (get normalized (normalized-key canonical))])))
+          token-keys)))
 
 (defn- price
-  "Microdollars for `usage` under `model`, or nil when the model has no
-   registry price. Never invents a price: an unpriced Attempt says so.
-
-   `:input-tokens` counts every input token, cached ones included (as Codex
-   and Claude Code report it): the cached part is billed at the cache rates
-   (`:cache-read`; `:cache-write`, else the input rate), the rest at the
-   input rate. Billing cached input at the full rate overstated a Luna
-   attempt by about a fifth. `:cache-write-1h-tokens`, the part of the cache
-   writes kept an hour, is billed at `:cache-write-1h` (twice the input rate
-   when the registry has none)."
+  "Microdollars for `usage` under `model`, or nil when the model is unpriced:
+   the one price (`dvergr.model.pricing/priced-usage`; reasoning tokens are
+   a breakdown of output and never priced apart)."
   [model usage]
-  (when-let [pricing (and model (or (registry/long-context-pricing model (get usage :input-tokens))
-                                    (acct/get-model-pricing model)))]
-    (let [n #(long (or (get usage %) 0))
-          cache-read (n :cache-read-tokens)
-          cache-write (+ (n :cache-creation-tokens) (n :cache-write-tokens))
-          hour (min cache-write (n :cache-write-1h-tokens))
-          fresh (max 0 (- (n :input-tokens) cache-read cache-write))
-          at (fn [tokens rate] (Math/round (double (* tokens (double rate)))))]
-      (+ (at fresh (:input pricing 1))
-         (at cache-read (:cache-read pricing (:input pricing 1)))
-         (at (- cache-write hour) (:cache-write pricing (:input pricing 1)))
-         (at hour (:cache-write-1h pricing (* 2 (:input pricing 1))))
-         (at (n :output-tokens) (:output pricing 1))
-         (at (n :reasoning-output-tokens) (:output pricing 1))))))
+  (:microdollars (pricing/priced-usage model usage)))
 
 (defn- list-price-model
   "The model whose list price `model`'s tokens are worth: its `:list-price-of`
@@ -116,19 +104,26 @@
   (measurements/summarize spends))
 
 (defn of-usage
-  "The spend of one provider usage record under `model`."
-  [model usage]
-  (let [tokens (tokens-of usage)
-        md (price model usage)
-        worth (notional model usage)
-        one (cond-> {:microdollars (or md 0) :tokens tokens :priced? (some? md)}
-              worth (assoc :notional-microdollars worth))]
-    (assoc one :by-model (if model {model one} {}))))
+  "The spend of one provider usage record under `model`, at its own price
+   (`priced`, `pricing/priced-usage` as its answer carried it), else at the
+   registry's now."
+  ([model usage] (of-usage model usage nil))
+  ([model usage priced]
+   (let [tokens (tokens-of usage)
+         md (if priced (:microdollars priced) (price model usage))
+         worth (notional model usage)
+         one (cond-> {:microdollars (or md 0) :tokens tokens :priced? (some? md)}
+               worth (assoc :notional-microdollars worth))]
+     (assoc one :by-model (if model {model one} {})))))
 
-(defn of-budget
-  "The spend a chat budget already accounted (`:used` microdollars, `:by-type`
-   natural units), attributed to `model`."
-  [model {:keys [used by-type unreported-types]}]
+(defn total
+  "Fold spends."
+  [spends]
+  (reduce merge-spend zero (remove nil? spends)))
+
+(defn- budget-spend
+  "The spend of one model's part of a chat budget (`of-budget`)."
+  [model {:keys [used by-type unreported-types unpriced?]}]
   ;; a chat budget accounts uncached input under :input-tokens and cached
   ;; input apart (`dvergr.chat.agent`); a spend's input counts both
   ;; and the writes kept an hour apart from the other writes, a usage counts
@@ -140,9 +135,33 @@
         by-type (apply dissoc by-type unreported-types)
         tokens (tokens-of by-type)
         worth (when-not (seq unreported-types) (notional model by-type))
-        one (cond-> {:microdollars (long (or used 0)) :tokens tokens :priced? (not (seq unreported-types))}
+        one (cond-> {:microdollars (long (or used 0)) :tokens tokens
+                     :priced? (and (not (seq unreported-types)) (not unpriced?))}
               worth (assoc :notional-microdollars worth))]
     (assoc one :by-model (if model {model one} {}))))
+
+(defn of-budget
+  "The spend a chat budget already accounted (`:used` microdollars, `:by-type`
+   natural units). A budget that kept it per model (`:by-model`,
+   `chat.context/account-usage!`) is each model's; what no model accounted
+   (a tool's charge, usage restored without its model) and a budget without
+   `:by-model` are `model`'s."
+  [model {:keys [by-model] :as budget}]
+  (if (empty? by-model)
+    (budget-spend model budget)
+    (let [shared (select-keys budget [:unreported-types])
+          parts (vals by-model)
+          used (- (:used budget 0) (reduce + 0 (map #(:used % 0) parts)))
+          by-type (into {}
+                        (remove (comp zero? val))
+                        (reduce (fn [acc [k v]] (update acc k (fnil - 0) v))
+                                (or (:by-type budget) {})
+                                (mapcat :by-type parts)))]
+      (total (cond-> (mapv (fn [[m part]] (budget-spend m (merge part shared))) by-model)
+               (or (not (zero? used)) (seq by-type))
+               (conj (budget-spend model (assoc shared :used used :by-type by-type
+                                                :unpriced? (and (:unpriced? budget)
+                                                                (not-any? :unpriced? parts))))))))))
 
 (defn of-metrics
   "The spend of a Run's `:run/metrics`, as an LLM program leaves them:
@@ -165,10 +184,12 @@
              zero
              (or usages {})))
 
-(defn total
-  "Fold spends."
-  [spends]
-  (reduce merge-spend zero (remove nil? spends)))
+(defn of-calls
+  "The spend of the model calls a charge scope recorded
+   (`dvergr.resource/spending`'s `:calls`), each at the price it was
+   charged at."
+  [calls]
+  (total (map (fn [{:keys [model usage priced]}] (of-usage model usage priced)) calls)))
 
 (defn dollars [spend]
   (/ (double (:microdollars spend 0)) 1e6))

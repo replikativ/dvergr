@@ -9,11 +9,7 @@
 
    Budget tracking uses microdollars (μ$) as the numéraire:
    1 USD = 1,000,000 μ$"
-  (:require [org.replikativ.spindel.engine.core :as rtc]
-            [org.replikativ.spindel.yggdrasil :as ygg]
-            [org.replikativ.spindel.engine.context :as ctx]
-            [org.replikativ.spindel.signal :as sig]
-            [org.replikativ.spindel.core :as d]
+  (:require [org.replikativ.spindel.core :as spindel]
             [dvergr.runtime.ctx :as runtime-ctx]
             [dvergr.chat.schema :as schema]
             [dvergr.chat.accounting :as acct]
@@ -21,7 +17,9 @@
             [dvergr.sandbox :as sandbox]
             [dvergr.sandbox.extensions :as extensions]
             [taoensso.telemere :as tel]
-            [datahike.api :as dh]))
+            [datahike.api :as dh]
+            [dvergr.model.pricing :as pricing]
+            [dvergr.resource :as resource]))
 
 ;; ============================================================================
 ;; Chat Context Record
@@ -33,10 +31,10 @@
             title
 
      ;; Spindel
-            spindel-ctx       ; ExecutionContext for reactive state
+            spindel-ctx       ; the owning world of the reactive state
 
-     ;; Reactive signals (stored in spindel-ctx)
-            messages-signal   ; Deltaable vector of messages
+     ;; Reactive signals: signal handles of spindel-ctx
+            messages-signal   ; vector of messages
             budget-signal     ; {:total :used :by-type}
             status-signal     ; :active :paused :completed etc
 
@@ -44,15 +42,18 @@
             db-conn           ; Datahike connection for persistence
 
      ;; SCI (optional - for agent computation)
-            sci-component     ; stable ref; resolves to this world's SCI interpreter
+            sci-component     ; the interpreter registry key (`dvergr.sandbox.interpreters`):
+                              ; resolves to the interpreter of a world
             ])
 
 (defn sci-context-in
-  "Resolve `chat-ctx`'s SCI interpreter in explicit `execution-context`.
+  "`chat-ctx`'s SCI interpreter registered for exactly world
+   `execution-context`, else nil.
 
-   The ChatContext retains only a stable world-component reference. A forked
-   Spindel context therefore selects a forked interpreter instead of retaining
-   the parent's mutable SCI heap."
+   The ChatContext retains only the interpreter's registry key. A world with
+   no interpreter of its own (a `:ctx` fork until port step 6d forks
+   interpreters) has none here; code inherited by it reads through to its
+   ancestor's (`dvergr.sandbox.interpreters/resolve`)."
   [chat-ctx execution-context]
   (sandbox/sci-context-in execution-context (:sci-component chat-ctx)))
 
@@ -63,7 +64,14 @@
    context's owner. This keeps the ChatContext value stable while its signals
    and SCI interpreter select fork-local realizations."
   [chat-ctx]
-  (runtime-ctx/selected-context (:spindel-ctx chat-ctx)))
+  (runtime-ctx/selected-world (:spindel-ctx chat-ctx)))
+
+(defn- selected
+  "Signal `k` of `chat-ctx`, in its selected world."
+  [chat-ctx k]
+  (let [h (get chat-ctx k)
+        w (selected-execution-context chat-ctx)]
+    (if (identical? w (:spindel-ctx chat-ctx)) h (spindel/in-world w h))))
 
 (defn sci-context
   "Resolve `chat-ctx`'s SCI interpreter in the bound world, falling back to
@@ -119,26 +127,23 @@
            [(extension-owner execution-context (sci-context-in chat-ctx execution-context) plan)]
            [])))
 ;; ============================================================================
-;; Signal Accessors (must be called with spindel context bound)
+;; Signal Accessors (host reads, in the selected world)
 ;; ============================================================================
 
 (defn get-messages
   "Get current messages vector from chat context."
   [chat-ctx]
-  (binding [rtc/*execution-context* (selected-execution-context chat-ctx)]
-    @(:messages-signal chat-ctx)))
+  @(selected chat-ctx :messages-signal))
 
 (defn get-budget
   "Get current budget map from chat context."
   [chat-ctx]
-  (binding [rtc/*execution-context* (selected-execution-context chat-ctx)]
-    @(:budget-signal chat-ctx)))
+  @(selected chat-ctx :budget-signal))
 
 (defn get-status
   "Get current status from chat context."
   [chat-ctx]
-  (binding [rtc/*execution-context* (selected-execution-context chat-ctx)]
-    @(:status-signal chat-ctx)))
+  @(selected chat-ctx :status-signal))
 
 ;; ============================================================================
 ;; Signal Mutations
@@ -155,38 +160,56 @@
 
    Returns:
      {:cost-microdollars N :threshold-crossed? bool :threshold-level kw}"
-  [chat-ctx resource-type amount & {:keys [model provider tool] :as opts}]
-  ;; `opts` may carry :prompt-tokens, for the pricing band (`acct/calculate-cost`)
-  (let [cost (acct/calculate-cost resource-type amount opts)
+  [chat-ctx resource-type amount & {:keys [model provider tool settled?] :as opts}]
+  ;; `opts` may carry :prompt-tokens, for the pricing band (`acct/calculate-cost`);
+  ;; `:cost`, the price the usage already has (`dvergr.model.pricing`, nil when
+  ;; its model is unpriced: then nothing is priced or charged for it, and the
+  ;; budget says it holds unpriced usage);
+  ;; `:settled?` when the answer's settlement already paid it on the ledger
+  ;; (`:usage-settled`): recorded and counted, not charged again
+  (let [given? (contains? opts :cost)
+        unpriced? (and given? (nil? (:cost opts)))
+        cost (if given? (or (:cost opts) 0) (acct/calculate-cost resource-type amount opts))
         ;; Atomic threshold detection: the crossed threshold is computed INSIDE
         ;; the swap (pure) and read back from the resulting state — never via a
         ;; side-effected outer atom, since swap!'s fn may retry under contention
         ;; and a side effect in it would record an abandoned computation. The
         ;; transient `::just-crossed` key always reflects this call (nil if none).
         new-state
-        (binding [rtc/*execution-context* (selected-execution-context chat-ctx)]
-          (swap! (:budget-signal chat-ctx)
-                 (fn [{:keys [total used by-type crossed-thresholds] :as budget}]
-                   (let [new-used (+ used cost)
-                         pct-used (if (pos? total) (/ (double new-used) total) 0.0)
-                         threshold (acct/check-thresholds pct-used (or crossed-thresholds #{}))
-                         new-crossed (if threshold
-                                       (conj (or crossed-thresholds #{}) (:pct threshold))
-                                       crossed-thresholds)]
-                     (assoc budget :total total
-                            :used new-used
-                            :by-type (update by-type resource-type (fnil + 0) amount)
-                            :crossed-thresholds new-crossed
-                            ::just-crossed threshold)))))
+        (swap! (selected chat-ctx :budget-signal)
+               (fn [{:keys [total used by-type crossed-thresholds] :as budget}]
+                 (let [new-used (+ used cost)
+                       pct-used (if (pos? total) (/ (double new-used) total) 0.0)
+                       threshold (acct/check-thresholds pct-used (or crossed-thresholds #{}))
+                       new-crossed (if threshold
+                                     (conj (or crossed-thresholds #{}) (:pct threshold))
+                                     crossed-thresholds)]
+                   (cond-> (assoc budget :total total
+                                  :used new-used
+                                  :by-type (update by-type resource-type (fnil + 0) amount)
+                                  :cost-by-type (update (:cost-by-type budget) resource-type (fnil + 0) cost)
+                                  :crossed-thresholds new-crossed
+                                  ::just-crossed threshold)
+                     unpriced? (assoc :unpriced? true)
+                     ;; the same, per model: a chat may call more than one (a
+                     ;; summary's model beside the agent's), and what it spent
+                     ;; is each one's (`dvergr.agent.spend/of-budget`)
+                     model (update-in [:by-model model]
+                                      (fn [m]
+                                        (cond-> (-> m
+                                                    (update :used (fnil + 0) cost)
+                                                    (update-in [:by-type resource-type] (fnil + 0) amount))
+                                          unpriced? (assoc :unpriced? true))))))))
         threshold-info (::just-crossed new-state)
         ;; model spend on the one ledger: a Run with a microdollar wallet pays
         ;; from it, and has no more budget when it is empty
-        {:keys [exhausted?]} ((requiring-resolve 'dvergr.resource/charge-spend!) cost)
+        exhausted? (if settled?
+                     (and (pos? cost) (resource/spend-exhausted?))
+                     (:exhausted? (resource/charge-spend! cost)))
         _ (when exhausted?
-            (binding [rtc/*execution-context* (selected-execution-context chat-ctx)]
-              ;; the budget ends at what was used: `:used` stays the spend
-              ;; (receipts and reports read it), the total comes down to it
-              (swap! (:budget-signal chat-ctx) (fn [b] (assoc b :total (min (:total b) (:used b)))))))]
+            ;; the budget ends at what was used: `:used` stays the spend
+            ;; (receipts and reports read it), the total comes down to it
+            (swap! (selected chat-ctx :budget-signal) (fn [b] (assoc b :total (min (:total b) (:used b))))))]
 
     ;; Persist via THE ledger writer (acct/record-usage!): the ledger row +
     ;; the :chat/budget-used rollup land in one atomic transact there. This
@@ -194,15 +217,34 @@
     ;; ledger dimensions (e.g. the kontor commodity/settlement stamping)
     ;; only reached the simmis billing path, never the room-turn rows.
     (when-let [conn (:db-conn chat-ctx)]
-      (acct/record-usage! conn (:chat-id chat-ctx) resource-type amount
-                          :model model :provider provider :tool tool
-                          :prompt-tokens (:prompt-tokens opts)))
+      (apply acct/record-usage! conn (:chat-id chat-ctx) resource-type amount
+             :model model :provider provider :tool tool
+             :prompt-tokens (:prompt-tokens opts)
+             (when given? [:cost (:cost opts)])))
 
     ;; Return cost info
     (cond-> {:cost-microdollars cost}
       threshold-info (assoc :threshold-crossed? true
                             :threshold-level (:level threshold-info)
                             :threshold-message (:message threshold-info)))))
+
+(declare account-tokens!)
+
+(defn account-priced-usage!
+  "Account one answer's usage, priced once (`dvergr.model.pricing/priced-usage`,
+   carried on the response as `:priced`), part by part at the price each
+   carries: nothing is priced again here. `opts`: `:settled?` (its settlement
+   paid it), `:prompt-tokens`, `:parts` (which parts to account even at zero,
+   default those with tokens). Returns `{part result}`."
+  [chat-ctx model priced {:keys [settled? prompt-tokens parts]}]
+  (into {}
+        (for [part [:cache-read :cache-write :cache-write-1h :input :output]
+              :let [{:keys [tokens microdollars]} (get-in priced [:components part])]
+              :when (or (pos? (or tokens 0)) (contains? (set parts) part))]
+          [part (account-tokens! chat-ctx (pricing/component-resource-types part)
+                                 (or tokens 0)
+                                 {:model model :prompt-tokens prompt-tokens :settled? settled?
+                                  :cost (when (:priced? priced) microdollars)})])))
 
 (defn account-tokens!
   "Account token usage in the chat.
@@ -211,19 +253,21 @@
      chat-ctx - ChatContext
      type - :input-tokens or :output-tokens
      amount - Token count
-     opts - {:model model-id} for cost calculation"
+     opts - {:model model-id} for cost calculation; `:settled?` when the
+            answer's settlement paid it (`:usage-settled`)"
   ([chat-ctx type amount]
    (account-tokens! chat-ctx type amount {}))
-  ([chat-ctx type amount {:keys [model prompt-tokens]}]
-   (account-usage! chat-ctx type amount :model model :prompt-tokens prompt-tokens)))
+  ([chat-ctx type amount {:keys [model prompt-tokens settled?] :as opts}]
+   (apply account-usage! chat-ctx type amount :model model :prompt-tokens prompt-tokens
+          :settled? settled?
+          (when (contains? opts :cost) [:cost (:cost opts)]))))
 
 (defn mark-usage-incomplete!
   "Missing dimensions stay missing even if later steps report those tokens."
   [chat-ctx usage]
   (let [missing (remove #(contains? usage %) [:input-tokens :output-tokens])]
     (when (seq missing)
-      (binding [rtc/*execution-context* (selected-execution-context chat-ctx)]
-        (swap! (:budget-signal chat-ctx) update :unreported-types (fnil into #{}) missing)))))
+      (swap! (selected chat-ctx :budget-signal) update :unreported-types (fnil into #{}) missing))))
 
 (defn add-message!
   "Add a message to the chat.
@@ -239,9 +283,8 @@
         msg-entity (if-let [conn (:db-conn chat-ctx)]
                      (schema/create-message-entity! conn opts)
                      (schema/create-message-entity opts))]
-    ;; Update spindel signal (reactive)
-    (binding [rtc/*execution-context* (selected-execution-context chat-ctx)]
-      (swap! (:messages-signal chat-ctx) conj msg-entity))
+    ;; Update the reactive signal
+    (swap! (selected chat-ctx :messages-signal) conj msg-entity)
 
     ;; Persist to datahike (durable) — UNLESS this ctx delegates durability to
     ;; the room store (`:durable? false`, set by dvergr.agent.room-context).
@@ -276,8 +319,7 @@
      chat-ctx - ChatContext
      new-messages - Complete replacement message vector"
   [chat-ctx new-messages]
-  (binding [rtc/*execution-context* (selected-execution-context chat-ctx)]
-    (reset! (:messages-signal chat-ctx) (d/deltaable-vector (vec new-messages)))))
+  (reset! (selected chat-ctx :messages-signal) (vec new-messages)))
 
 (defn set-status!
   "Set chat status.
@@ -286,8 +328,7 @@
      chat-ctx - ChatContext
      status - :active :paused :completed :cancelled :budget-exceeded"
   [chat-ctx status]
-  (binding [rtc/*execution-context* (selected-execution-context chat-ctx)]
-    (reset! (:status-signal chat-ctx) status))
+  (reset! (selected chat-ctx :status-signal) status)
 
   ;; Persist status change
   (when-let [conn (:db-conn chat-ctx)]
@@ -355,26 +396,18 @@
        :db-conn - Datahike connection to use (the room path passes the room's
                   own store); without it a local DB is created
        :db-path - Path for that local DB (default in-memory)
-       :with-sci? - Register a fork-selected SCI world component (default true)
+       :with-sci? - Register a fresh SCI interpreter in the world (default true)
 
    There is no shared chat DB to fall back to: without :db-conn the chat-ctx
    gets a database of its own.
 
-   Spindel-ctx selection (priority):
-     1. Explicit `:execution-context` opt
-     2. The current dynamically-bound `*execution-context*` (so the
-        chat-ctx anchors on the surrounding room / daemon ctx)
-     3. A fresh root ctx via `ctx/create-execution-context`
-        (back-compat path for callers without a room — e.g. standalone
-        chat.agent flows, tests)
-
-   The dynamic-bind path is what makes the room (not the chat-ctx)
-   the unit of work isolation: when a room is forked via
+   `:execution-context` (required) is the world the chat's signals live
+   in: the room's, so the room (not the chat-ctx) is the unit of work
+   isolation: when a room is forked via
    `d/fork-room :isolation :ctx`, yggdrasil's registered systems
    (Geschichte workspace, Datahike branches) live on the fork's ctx. The
-   ChatContext retains a stable SCI component ref; callers resolve its
-   interpreter through `sci-context-in`, so a fork selects a fork-local heap
-   without reconstructing the interpreter."
+   ChatContext retains its interpreter's registry key; callers resolve the
+   interpreter of a world through `sci-context-in`."
   [{:keys [chat-id title budget-dollars budget db-path with-sci?
            db-conn execution-context]
     :or {budget-dollars 1.0
@@ -385,11 +418,9 @@
         budget-microdollars (or budget
                                 (long (* budget-dollars acct/MICRODOLLARS-PER-DOLLAR)))
 
-        ;; Spindel ctx: prefer explicit > bound > fresh.
         spindel-ctx (or execution-context
-                        (when (rtc/execution-context-bound?)
-                          rtc/*execution-context*)
-                        (ctx/create-execution-context))
+                        (throw (ex-info "A chat context needs its world (:execution-context)"
+                                        {:type ::world-required})))
 
         ;; Datahike connection — priority: explicit :db-conn > a local ephemeral DB.
         ;; RF5 S4.3: there is no shared chat-db to auto-resolve. The room path passes
@@ -462,12 +493,11 @@
            :by-type {}
            :crossed-thresholds #{}})
 
-        ;; Create signals within the owning execution context.
+        ;; Signals of the owning world.
         [messages-signal budget-signal status-signal]
-        (binding [rtc/*execution-context* spindel-ctx]
-          [(sig/signal (d/deltaable-vector []))
-           (sig/signal initial-budget)
-           (sig/signal :active)])
+        [(spindel/signal spindel-ctx [])
+         (spindel/signal spindel-ctx initial-budget)
+         (spindel/signal spindel-ctx :active)]
 
         ;; Create chat entity in datahike — only when fresh; on restore
         ;; we don't want :chat/budget-total / :chat/budget-used clobbered.
@@ -482,7 +512,7 @@
         ;; durable/signal initialization step. Once registered, no operation
         ;; below can strand the component without returning its ChatContext.
         sci-component (when with-sci?
-                        (sandbox/create-spindel-sci-world! spindel-ctx))]
+                        (sandbox/register-interpreter! spindel-ctx))]
 
     (->ChatContext
      chat-id
@@ -520,7 +550,7 @@
    This is idempotent and does not close the chat's durable connection. Forked
    room caches use it when a child world is discarded."
   [chat-ctx execution-context]
-  (binding [rtc/*execution-context* execution-context]
+  (do
     (if (contains? chat-ctx :extension-owners)
       (doseq [{owner-context :execution-context :as owner}
               (reverse (:extension-owners chat-ctx))
@@ -531,12 +561,12 @@
     (sandbox/release-agent-resources! execution-context (:capability-id chat-ctx))
   ;; A failed resource callback must retain the selected heap, together with
   ;; its exact extension chain, in the caller's existing cleanup lease.
-    (sandbox/release-spindel-sci-world! execution-context (:sci-component chat-ctx))))
+    (sandbox/release-interpreter! execution-context (:sci-component chat-ctx))))
 
 (defn close-chat!
   "Close chat and release resources."
   [chat-ctx]
-  (binding [rtc/*execution-context* (:spindel-ctx chat-ctx)]
+  (do
     (release-sci-in! chat-ctx (:spindel-ctx chat-ctx))
     ;; Close datahike connection
     (when-let [conn (:db-conn chat-ctx)]

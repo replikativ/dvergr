@@ -1,6 +1,7 @@
 (ns dvergr.runtime.peer-bus
-  "Daemon-wide pub/sub bus — one per JVM, lives on the base execution
-   context. Every per-room bus (and every fork bus) is created with
+  "Daemon-wide pub/sub bus: the bus (a stream) of the running daemon's
+   control plane (`dvergr.runtime.control`), in the daemon's control world.
+   Every per-room bus (and every fork bus) is created with
    `:relay-to <peer-bus>` so messages mirror up automatically, tagged
    with `:dvergr/origin <room-id>` + `:dvergr/scope :room | :fork`.
 
@@ -19,76 +20,54 @@
 
    Matches the replikativ/kabel peer-bus idiom: a `:type`-keyed
    `bus-in`/`bus-out` pair carrying every event on the machine,
-   subscribers filter."
+   subscribers filter.
+
+   A room relays into it with an owned task that posts each message from
+   a host worker outside both world gates. The peer bus
+   lives as long as its daemon: `dvergr.runtime.control/create!` makes it,
+   `stop!` releases it."
   (:require [dvergr.runtime.bus :as bus]
-            [org.replikativ.spindel.engine.core :as ec]))
-
-;; ============================================================================
-;; State location
-;; ============================================================================
-
-(def ^:private peer-bus-path
-  "Slot on the base execution context where the peer-bus lives. A child
-   ctx (forked) inherits this slot via CoW so the same peer-bus is
-   reachable from anywhere in the daemon."
-  [:dvergr/peer-bus])
-
-;; ============================================================================
-;; Construction + lookup
-;; ============================================================================
-
-(defn create!
-  "Create a peer-bus on `base-ctx` and stash it at `[:dvergr/peer-bus]`.
-   Returns the bus. Called by daemon init; idempotent — re-creating
-   would orphan existing subscribers, so we no-op if one's already
-   there."
-  [base-ctx]
-  (binding [ec/*execution-context* base-ctx]
-    (or (ec/get-state peer-bus-path)
-        (let [b (bus/create-bus {:ctx base-ctx})]
-          (ec/swap-state! peer-bus-path (fn [x] (or x b)))
-          (ec/get-state peer-bus-path)))))
+            [dvergr.runtime.control :as control]))
 
 (defn current
-  "Return the peer-bus visible from the current execution context, or
-   nil if none registered. Resolves through ctx fork inheritance: a
-   forked ctx sees its parent's peer-bus."
+  "Return the running daemon's peer-bus, or nil when no daemon runs."
   []
-  (ec/get-state peer-bus-path))
+  (some-> (control/current) :peer-bus))
 
 ;; ============================================================================
 ;; Post / subscribe
 ;; ============================================================================
 
 (defn post!
-  "Post a control-plane event to the peer-bus. `msg` should at minimum
-   carry `:type` (so :type-pub subscribers can route it). Adds nothing
-   else — callers attach `:dvergr/origin`, `:dvergr/scope`, etc.
-   themselves as needed.
+  "Post a control-plane event. The one-argument form uses the current
+   daemon, and the two-argument form uses an explicitly supplied peer bus.
+   `msg` should carry `:type` so `[:type …]` subscribers see it. Callers
+   attach `:dvergr/origin` and `:dvergr/scope` as needed.
 
-   No-op (logs a warning via the bus layer's own telemetry) when no
-   peer-bus is registered, so library callers don't have to guard."
-  [msg]
-  (when-let [b (current)]
-    (bus/post! b msg))
-  nil)
+   With no peer bus, or after its world is released, the event has no
+   live destination."
+  ([msg] (post! (current) msg))
+  ([peer msg]
+   (when peer
+     (try (bus/post! peer msg)
+          (catch clojure.lang.ExceptionInfo error
+            (when-not (= :org.replikativ.spindel.core/released (:type (ex-data error)))
+              (throw error)))))
+   nil))
 
 (defn subscribe!
-  "Subscribe to peer-bus events. Topic forms are the same as
+  "Subscribe to peer-bus events. Topic forms and opts are the same as
    `dvergr.runtime.bus/subscribe!` — `[:to id]` or `[:type tag]`. Returns a
-   `dvergr.runtime.bus.Subscription` (`:aseq` is a `PAsyncSeq` of events).
+   `dvergr.runtime.bus.Subscription` (`:position` is a position in the
+   peer-bus world).
 
    Throws if no peer-bus is registered — there's no sensible
    fallback for a subscriber."
-  ([topic]
+  ([topic] (subscribe! topic nil))
+  ([topic opts]
    (if-let [b (current)]
-     (bus/subscribe! b topic)
-     (throw (ex-info "dvergr.runtime.peer-bus: no peer-bus registered in current ctx"
-                     {:topic topic}))))
-  ([topic buffer]
-   (if-let [b (current)]
-     (bus/subscribe! b topic buffer)
-     (throw (ex-info "dvergr.runtime.peer-bus: no peer-bus registered in current ctx"
+     (bus/subscribe! b topic opts)
+     (throw (ex-info "dvergr.runtime.peer-bus: no peer-bus registered"
                      {:topic topic})))))
 
 (defn log

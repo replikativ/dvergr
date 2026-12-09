@@ -12,6 +12,7 @@
   (:require [clojure.string :as str]
             [dvergr.agent.environment :as environment]
             [dvergr.agent.evaluation :as evaluation]
+            [dvergr.agent.program :as program]
             [dvergr.agent.roster :as roster]
             [dvergr.agent.spend :as spend]
             [dvergr.benchmarks.live :as live]
@@ -230,42 +231,48 @@
 (defn step
   "The episode after one more turn: `generate` proposes, its tool calls are
   applied. Ends it (`:termination`) on submit, on a turn without tool calls,
-  or at `max-turns`."
-  [state generate max-turns]
-  (let [{:keys [turn history wb writes usage]} state]
-    (if (>= turn max-turns)
-      (assoc state :termination :max-turns)
-      (let [{:keys [content tool-calls] :as response}
-            (generate {:system system-prompt :messages history :tools tools})
-            usage (merge-with #(if (and (number? %1) (number? %2)) (+ %1 %2) %2)
-                              usage (select-keys (:usage response) [:input-tokens :output-tokens :cache-read-tokens]))
-            history (conj history (cond-> {:role :assistant :content content}
-                                    (seq tool-calls) (assoc :tool-calls (vec tool-calls))))
+  at `max-turns` (the protocol's own end), or before a model step past
+  `max-model-steps` (the candidate's bound: `:max-model-steps`)."
+  ([state generate max-turns] (step state generate max-turns nil))
+  ([state generate max-turns max-model-steps]
+   (let [{:keys [turn history wb writes usage]} state]
+     (cond
+       (>= turn max-turns)
+       (assoc state :termination :max-turns)
+       (and max-model-steps (>= turn max-model-steps))
+       (assoc state :termination :max-model-steps)
+       :else
+       (let [{:keys [content tool-calls] :as response}
+             (generate {:system system-prompt :messages history :tools tools})
+             usage (merge-with #(if (and (number? %1) (number? %2)) (+ %1 %2) %2)
+                               usage (select-keys (:usage response) [:input-tokens :output-tokens :cache-read-tokens]))
+             history (conj history (cond-> {:role :assistant :content content}
+                                     (seq tool-calls) (assoc :tool-calls (vec tool-calls))))
             ;; the calls of a response that submits are applied first: a
             ;; final write sent with the submit is part of the answer
-            [wb writes results errors]
-            (reduce (fn [[wb writes results errs] {:keys [id name arguments]}]
-                      (case name
-                        "read" [wb writes (conj results [id (read-range wb (str (or (:range arguments) (get arguments "range"))))]) errs]
-                        "write" (let [ws (normalize-writes (or (:cells arguments) (get arguments "cells")))
-                                      {wb' :wb errors :errors} (apply-writes wb ws)]
-                                  [wb' (into writes ws)
-                                   (conj results [id (str "Wrote " (cells-written wb' ws) " cell(s)."
-                                                          (when (seq errors) (str " Errors: " (str/join "; " errors)))
-                                                          "\n" (write-feedback wb' ws))])
-                                   (+ errs (count errors))])
-                        "submit" [wb writes results errs]
-                        [wb writes (conj results [id (str "Unknown tool " name)]) errs]))
-                    [wb writes [] 0] tool-calls)
-            submitted? (or (some #(= "submit" (:name %)) tool-calls) (empty? tool-calls))]
-        (cond-> (assoc state
-                       :turn (inc turn)
-                       :history (if submitted?
-                                  history
-                                  (into history (map (fn [[id text]] {:role :tool :id id :content text})) results))
-                       :wb wb :writes writes :usage usage
-                       :errors (+ (:errors state) errors))
-          submitted? (assoc :termination :submitted))))))
+             [wb writes results errors]
+             (reduce (fn [[wb writes results errs] {:keys [id name arguments]}]
+                       (case name
+                         "read" [wb writes (conj results [id (read-range wb (str (or (:range arguments) (get arguments "range"))))]) errs]
+                         "write" (let [ws (normalize-writes (or (:cells arguments) (get arguments "cells")))
+                                       {wb' :wb errors :errors} (apply-writes wb ws)]
+                                   [wb' (into writes ws)
+                                    (conj results [id (str "Wrote " (cells-written wb' ws) " cell(s)."
+                                                           (when (seq errors) (str " Errors: " (str/join "; " errors)))
+                                                           "\n" (write-feedback wb' ws))])
+                                    (+ errs (count errors))])
+                         "submit" [wb writes results errs]
+                         [wb writes (conj results [id (str "Unknown tool " name)]) errs]))
+                     [wb writes [] 0] tool-calls)
+             submitted? (or (some #(= "submit" (:name %)) tool-calls) (empty? tool-calls))]
+         (cond-> (assoc state
+                        :turn (inc turn)
+                        :history (if submitted?
+                                   history
+                                   (into history (map (fn [[id text]] {:role :tool :id id :content text})) results))
+                        :wb wb :writes writes :usage usage
+                        :errors (+ (:errors state) errors))
+           submitted? (assoc :termination :submitted)))))))
 
 (defn outcome
   "What a protocol returns of a finished episode."
@@ -274,12 +281,12 @@
    :transcript (subvec history 1)})
 
 (defn- episode!
-  [{:keys [task generate max-turns cancelled?]}]
+  [{:keys [task generate max-turns max-model-steps cancelled?]}]
   (loop [state (initial-state task)]
     (cond
       (done? state) (outcome state)
       (and cancelled? (cancelled?)) (outcome (assoc state :termination :cancelled))
-      :else (recur (step state generate max-turns)))))
+      :else (recur (step state generate max-turns max-model-steps)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Grading
@@ -302,8 +309,10 @@
 (defn capabilities
   "The trusted capabilities over `tasks`. `:agent-generate` `(fn [task]) ->
    generate fn` replaces the model; `:run-episode` `(fn [task {:keys
-   [generate max-turns cancelled?]}]) -> outcome` replaces the single episode
-   (a search over episodes, `spreadsheetbench.smc`)."
+   [generate max-turns max-model-steps cancelled?]}]) -> outcome` replaces
+   the single episode (a search over episodes, `spreadsheetbench.smc`). An
+   outcome ended by the candidate's bound (`:max-model-steps`) stops it
+   (`program/candidate-limit`)."
   [tasks {:keys [agent-generate run-episode]}]
   (let [by-id (into {} (map (juxt :id identity)) tasks)
         basis {:upstream "SpreadsheetBench verified_400" :grading "compare_workbooks (evaluation.py), gold saved values"}]
@@ -313,17 +322,22 @@
        ;; what the candidate is presented with beyond its task: a resume
        ;; re-runs cells made with another system prompt or tool schema
        :inputs (fn [_agent] {:system-prompt system-prompt :tools tools})
-       :run (fn [{:keys [agent environment cancelled? model-scope]}]
+       :run (fn [{:keys [agent environment cancelled? model-scope max-model-steps]}]
               (let [task (task-of by-id environment)
                     opts {:max-turns (get-in environment [:environment/limits :max-turns] 30)
+                          :max-model-steps max-model-steps
                           :cancelled? cancelled?
                           :generate (live/scoped (if agent-generate
                                                    (agent-generate task)
                                                    (live/model-generate (:agent/model-policy agent)))
                                                  model-scope)}]
-                (if run-episode
-                  (run-episode task opts)
-                  (episode! (assoc opts :task task)))))})
+                (let [outcome (if run-episode
+                                (run-episode task opts)
+                                (episode! (assoc opts :task task)))]
+                  ;; the candidate's bound stopped it, not the protocol
+                  (if (= :max-model-steps (:termination outcome))
+                    (program/candidate-limit :max-model-steps outcome)
+                    outcome))))})
      :evaluator
      (evaluation/make-evaluator
       {:id :spreadsheetbench/answer-range :version version :basis basis :tier :trusted
@@ -348,15 +362,24 @@
                     :metrics (select-keys g [:cells :mismatched :mismatches])}))})}))
 
 (defn environment-def
+  "EnvironmentDef of one task. `:max-turns` is the protocol's own end;
+   `:max-model-steps` (optional) lowers the candidate's model-step bound,
+   `:on-limit` (optional) says what an Attempt stopped by a limit is
+   (`evaluation/limit-disposition`)."
   [{:keys [id type]} {:keys [protocol evaluator]}
-   {:keys [max-turns timeout-ms] :or {max-turns 30 timeout-ms (* 10 60 1000)}}]
+   {:keys [max-turns timeout-ms max-model-steps on-limit] :or {max-turns 30 timeout-ms (* 10 60 1000)}
+    :as limits}]
+  ;; the limits are projected below: a key they do not name would be lost
+  (environment/refuse-retired-limits! limits)
   (let [ver (evaluation/evaluator-ref evaluator)]
     (environment/make-environment
      {:id (keyword "spreadsheetbench" (str "t-" id))
       :task {:id id}
       :verifier (cond-> {:id (:verifier/id ver) :version (:verifier/version ver)}
                   (:verifier/basis ver) (assoc :basis (:verifier/basis ver)))
-      :limits {:max-turns max-turns :timeout-ms timeout-ms :cancel-timeout-ms 30000}
+      :limits (cond-> {:max-turns max-turns :timeout-ms timeout-ms :cancel-timeout-ms 30000}
+                max-model-steps (assoc :max-model-steps max-model-steps)
+                on-limit (assoc :on-limit on-limit))
       :world {:isolation :ctx :settlement :discard :protocol (evaluation/protocol-ref protocol)}
       :metadata {:benchmark :spreadsheetbench :instruction-type type}})))
 

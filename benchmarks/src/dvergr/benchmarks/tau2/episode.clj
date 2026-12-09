@@ -20,11 +20,12 @@
    from metrics), model outcomes as :completed. See
    doc/design/conversation-evaluation.md."
   (:refer-clojure :exclude [run!])
-  (:require [clojure.string :as str]
+  (:require [dvergr.runtime.ctx :as rctx]
+            [clojure.string :as str]
             [dvergr.agent.conversation :as conv]
             [dvergr.agent.environment :as environment]
             [dvergr.agent.room-context :as room-context]
-            [org.replikativ.spindel.engine.context :as ectx]
+            [dvergr.runtime.host :as host]
             [dvergr.agent.run :as run]
             [dvergr.benchmarks.tau2.core :as t2]
             [dvergr.benchmarks.live :as live]
@@ -43,8 +44,7 @@
             [dvergr.tools :as tools]
             [malli.core :as m]
             [malli.error :as me]
-            [org.replikativ.spindel.core :as sp]
-            [org.replikativ.spindel.engine.core :as ec]
+            [org.replikativ.spindel.core :as spindel]
             [taoensso.telemere :as tel]))
 
 (def ^:private world-path [::world])
@@ -53,30 +53,29 @@
 ;; Episode state
 
 (defn- world [room]
-  (binding [ec/*execution-context* (:ctx room)]
-    (ec/get-state world-path)))
+  (spindel/get-in-world (:ctx room) world-path))
 
 (defn- set-world! [room w]
-  (binding [ec/*execution-context* (:ctx room)]
-    (ec/swap-state! world-path (constantly w))))
+  (spindel/assoc-in-world! (:ctx room) world-path w)
+  w)
+
+(defn- update-cell! [ctx path f & args]
+  (get-in (apply spindel/update-in-world! ctx path f args) path))
 
 (deftype CtxAtom [ctx path]
-  ;; An atom whose value lives in an execution context's state, so forking
-  ;; the context forks the value (copy-on-write) with the tau2 world and the
-  ;; candidate's working context. Update fns must be pure: state swaps retry.
   clojure.lang.IDeref
-  (deref [_] (binding [ec/*execution-context* ctx] (ec/get-state path)))
+  (deref [_] (spindel/get-in-world ctx path))
   clojure.lang.IAtom
-  (swap [_ f] (binding [ec/*execution-context* ctx] (ec/swap-state! path f)))
-  (swap [_ f x] (binding [ec/*execution-context* ctx] (ec/swap-state! path #(f % x))))
-  (swap [_ f x y] (binding [ec/*execution-context* ctx] (ec/swap-state! path #(f % x y))))
-  (swap [_ f x y args] (binding [ec/*execution-context* ctx] (ec/swap-state! path #(apply f % x y args))))
+  (swap [_ f] (update-cell! ctx path f))
+  (swap [_ f x] (update-cell! ctx path f x))
+  (swap [_ f x y] (update-cell! ctx path f x y))
+  (swap [_ f x y args] (apply update-cell! ctx path f x y args))
   (compareAndSet [_ old new]
-    (binding [ec/*execution-context* ctx]
-      (let [set? (volatile! false)]
-        (ec/swap-state! path (fn [cur] (if (= cur old) (do (vreset! set? true) new) (do (vreset! set? false) cur))))
-        @set?)))
-  (reset [_ new] (binding [ec/*execution-context* ctx] (ec/swap-state! path (constantly new)))))
+    (let [matched? (volatile! false)]
+      (update-cell! ctx path (fn [cur]
+                               (if (vreset! matched? (= cur old)) new cur)))
+      @matched?))
+  (reset [_ new] (spindel/assoc-in-world! ctx path new) new))
 
 (defn- ctx-atom
   "Episode state cell `k` in `room`'s execution context."
@@ -378,6 +377,20 @@
 
 (defn- enqueue-policy [_] (attention/enqueue :tau2/half-duplex))
 
+(def candidate-limits
+  "The episode terminations that are a limit of the candidate's own, not one
+   of tau2's: each with the limit it is (`dvergr.agent.program/candidate-limit`)."
+  {:max-model-steps :max-model-steps})
+
+(defn- candidate-max-model-steps
+  "The candidate's model-step bound: the episode's (the protocol's, as the
+   Run resolved it), else its AgentDef's own (an episode run outside the
+   evaluation path)."
+  [episode agent]
+  (or (:max-model-steps episode)
+      (get-in agent [:agent/program :max-model-steps])
+      100))
+
 (defn- dvergr-candidate
   "Dvergr's production LLM participant with the environment's tools. Returns
    `{:participant :after-greeting (fn []) :usage (fn [])}`."
@@ -385,12 +398,14 @@
   (providers/ensure-initialized!)
   (let [{:keys [domain room]} episode
         {:keys [provider model]} (:agent/model-policy agent)
-        {:keys [max-model-steps budget-dollars]} (:agent/program agent)
+        {:keys [budget-dollars]} (:agent/program agent)
+        max-model-steps (candidate-max-model-steps episode agent)
         action-space (get-in agent [:agent/metadata :conversation/action-space] :tools)
         system-prompt (agent-system-prompt domain agent)
         budget (double (or budget-dollars 5.0))
         model-steps (ctx-atom room :model-steps)
-        ctx-opts {:system-prompt system-prompt :budget-dollars budget}
+        ;; the REPL's `tau2` namespace, installed once, by the first turn
+        installed? (atom false)
         tool-map (case action-space
                    :tools (schema-tool-map episode (:tool-schemas domain) :assistant)
                    :repl {"clojure_eval" (tools/get-tool "clojure_eval")})]
@@ -409,56 +424,71 @@
        ;; model step that ran tools (the text reply is counted by the
        ;; customer when it arrives).
        :run-turn-fn (fn [chat-ctx opts]
-                      (if (> (swap! model-steps (fnil inc 0)) (or max-model-steps 100))
+                      (if (> (swap! model-steps (fnil inc 0)) max-model-steps)
                         (do (end! episode :max-model-steps) :error)
-                        (let [failure (volatile! nil)
-                              outcome (binding [resource/*model-scope* (:model-scope episode)
-                                                resource/*spend-wallet* (:spend-wallet episode)
-                                                chat-agent/*turn-failure* failure]
-                                        (chat-agent/run-agent-turn! chat-ctx (dissoc opts :system-suffix)))]
-                          ;; the path to the model failing (transport, provider
-                          ;; limits) is not the model's: the episode faults and
-                          ;; is run again, as for the reference candidate
-                          (when (and (= :error outcome) (= :infrastructure (:kind @failure)))
-                            (fault! episode :agent-model
-                                    (ex-info (str "Model provider failed: " (:cause @failure))
-                                             {:failure @failure})))
-                          (when (= :continue outcome) (add-steps! episode 2))
-                          outcome)))})
-     ;; The working ctx hydrates from the store on first use, so it is
-     ;; resolved after the greeting is durable (both action spaces see it).
-     :after-greeting
-     (fn []
-       (let [chat-ctx (room-context/ensure-ctx! room :agent ctx-opts)]
-         (when (= :repl action-space)
-           (install-tau2-namespace! (cc/sci-context chat-ctx) episode))))
+                        ;; The first turn installs the REPL's `tau2` namespace in
+                        ;; the interpreter of the working context it runs with,
+                        ;; before the model can call `clojure_eval`. Not from the
+                        ;; episode's thread: the participant prepares that context
+                        ;; per turn, under a room lease, and the customer's reply
+                        ;; may already be preparing it. Failing to install is the
+                        ;; harness's, not the model's: the episode faults.
+                        (if-let [error (when (and (= :repl action-space) (not @installed?))
+                                         (try (install-tau2-namespace! (cc/sci-context chat-ctx) episode)
+                                              (reset! installed? true)
+                                              nil
+                                              (catch Throwable t t)))]
+                          (do (fault! episode :setup error) :error)
+                          (let [failure (volatile! nil)
+                                outcome (binding [resource/*model-scope* (:model-scope episode)
+                                                  resource/*spend-wallet* (:spend-wallet episode)
+                                                  chat-agent/*turn-failure* failure]
+                                          (chat-agent/run-agent-turn! chat-ctx (dissoc opts :system-suffix)))]
+                            ;; the path to the model failing (transport, provider
+                            ;; limits) is not the model's: the episode faults and
+                            ;; is run again, as for the reference candidate
+                            (when (and (= :error outcome) (= :infrastructure (:kind @failure)))
+                              (fault! episode :agent-model
+                                      (ex-info (str "Model provider failed: " (:cause @failure))
+                                               {:failure @failure})))
+                            (when (= :continue outcome) (add-steps! episode 2))
+                            outcome))))})
+     ;; Nothing: the working ctx hydrates from the store when the agent's
+     ;; first turn prepares it, which is after the greeting is durable (the
+     ;; customer answers the greeting), and that turn installs the REPL's
+     ;; namespace. Reaching for the ctx here raced that preparation.
+     :after-greeting (fn [])
+     ;; Read after the episode's Runs were cancelled: the context the turns
+     ;; ran with, if any turn prepared one (none: no usage, no transcript).
      :usage (fn []
-              (some-> (room-context/ensure-ctx! room :agent ctx-opts) cc/get-budget
+              (some-> (room-context/lookup (:id room) :agent) cc/get-budget
                       (select-keys [:used :by-type])))
      ;; The harness's own view, as portable data: every model message with
      ;; its tool uses (e.g. the clojure_eval code) and each tool result. The
      ;; system prompt is recorded by hash, not repeated here.
      :transcript (fn []
-                   (->> (cc/get-messages (room-context/ensure-ctx! room :agent ctx-opts))
-                        (remove #(= :system (:message/role %)))
-                        (mapv (fn [m]
-                                (cond-> {:role (:message/role m)
-                                         :content (str (:message/content m))}
-                                  (:message/tool-use-id m) (assoc :tool-use-id (str (:message/tool-use-id m)))
-                                  (seq (:message/tool-uses m))
-                                  (assoc :tool-uses
-                                         (mapv (fn [tu] {:id (str (:tool-use/id tu))
-                                                         :name (:tool-use/name tu)
-                                                         :input (pr-str (dissoc (:tool-use/input tu) :db/id))})
-                                               (:message/tool-uses m))))))))}))
+                   (some->> (room-context/lookup (:id room) :agent)
+                            cc/get-messages
+                            (remove #(= :system (:message/role %)))
+                            (mapv (fn [m]
+                                    (cond-> {:role (:message/role m)
+                                             :content (str (:message/content m))}
+                                      (:message/tool-use-id m) (assoc :tool-use-id (str (:message/tool-use-id m)))
+                                      (seq (:message/tool-uses m))
+                                      (assoc :tool-uses
+                                             (mapv (fn [tu] {:id (str (:tool-use/id tu))
+                                                             :name (:tool-use/name tu)
+                                                             :input (pr-str (dissoc (:tool-use/input tu) :db/id))})
+                                                   (:message/tool-uses m))))))))}))
 
 (defn- generate-loop
   "Model steps until a text message: tool calls go through the effect
    interpreter as `requestor`. Returns the text, or nil once the episode has
-   ended. Throws on provider failure."
-  [episode role generate request-fn history requestor]
+   ended. Throws on provider failure. `bound` (optional), before each model
+   call: true when the call may not be made (it ended the episode)."
+  [episode role generate request-fn history requestor & [bound]]
   (loop []
-    (when-not (ended? episode)
+    (when-not (or (ended? episode) (and bound (bound)))
       (let [{:keys [content tool-calls usage]} (generate (request-fn @history))
             calls (not-empty (vec tool-calls))]
         (add-usage! episode role usage)
@@ -484,17 +514,23 @@
         system (t2/agent-system-prompt domain)
         tools (:tool-schemas domain)
         history (doto (ctx-atom room :agent-history)
-                  (swap! #(or % [{:role :assistant :content t2/first-agent-message}])))]
+                  (swap! #(or % [{:role :assistant :content t2/first-agent-message}])))
+        ;; its model-step bound, as the Dvergr participant's: a call past it
+        ;; is not made, the episode ends (`candidate-limits`)
+        max-model-steps (candidate-max-model-steps episode agent)
+        model-steps (ctx-atom room :model-steps)
+        bound (fn []
+                (if (> (swap! model-steps (fnil inc 0)) max-model-steps)
+                  (do (end! episode :max-model-steps) true)
+                  false))]
     {:participant
      (d/participant
       {:id :agent
        :ctx (:ctx room)
        :on-message
        (fn [p msg]
-         (sp/spin
-          (let [run-id (:run/id (run/start! room :agent msg nil))
-                ;; an abandoned turn finishes once its model call returned
-                calls (gen/call-fence)
+         (spindel/task
+          (let [run-id (:run/id (host/blocking (run/start! room :agent msg nil)))
                 ;; the participant settles the Run with the reply, or when the
                 ;; turn ends any other way (it threw, or the agent left)
                 obligation
@@ -504,40 +540,39 @@
                     :on-dropped
                     (fn [reason error]
                       (if (= :abandoned reason)
-                        (do (run/cancel-run! run-id)
-                            (gen/abandon-fence!
-                             calls #(run/finish-durably! run-id :cancelled {:reason reason})))
+                        (run/settle! run-id :cancelled {:reason reason})
                         (run/finish-durably! run-id :failed
                                              (cond-> {:reason reason}
                                                error (assoc :error error)))))})
                 h (gen/future-handle
                    (:ctx room)
-                   #(gen/fenced-call
-                     calls
-                     (fn []
-                       (swap! history conj {:role :user :content (:content msg)})
-                       (generate-loop episode :agent generate
-                                      (fn [h] {:system system :messages h :tools tools})
-                                      history :assistant))
-                     {::gen/error "the agent left"}))
-                _ (run/register-cancel-hook! run-id ::model-call (:cancel! h))
-                reply (sp/await (:done h))]
-            (cond
-              (gen/error-result? reply)
-              (do (d/release-obligation! p obligation)
-                  (run/finish-durably! run-id :failed {:reason :provider-error})
-                  (fault! episode :agent-model (::gen/error reply))
-                  nil)
+                   (fn []
+                     (swap! history conj {:role :user :content (:content msg)})
+                     (generate-loop episode :agent generate
+                                    (fn [h] {:system system :messages h :tools tools})
+                                    history :assistant bound)))
+                _ (host/blocking (run/register-cancel-hook! run-id ::model-call (:cancel! h)))
+                reply (spindel/await (:done h))]
+            (host/blocking
+             (let [open? (not (ended? episode))]
+               (cond
+                 ;; A bound ends the episode before it cancels the generation.
+                 ;; Its cancellation result belongs to teardown.
+                 (and open? (gen/error-result? reply))
+                 (do (d/release-obligation! p obligation)
+                     (run/finish-durably! run-id :failed {:reason :provider-error})
+                     (fault! episode :agent-model (::gen/error reply))
+                     nil)
 
-              (and (string? reply) (not (str/blank? reply)))
-              (d/carry-obligation {:to :customer :content reply} obligation)
+                 (and open? (string? reply) (not (str/blank? reply)))
+                 (d/carry-obligation {:to :customer :content reply} obligation)
 
-              :else
-              (do (d/release-obligation! p obligation)
-                  (run/finish-durably! run-id (if (ended? episode) :cancelled :failed)
-                                       {:reason :no-reply})
-                  (when-not (ended? episode) (end! episode :agent-error))
-                  nil)))))})
+                 :else
+                 (do (d/release-obligation! p obligation)
+                     (run/finish-durably! run-id (if (ended? episode) :cancelled :failed)
+                                          {:reason :no-reply})
+                     (when-not (ended? episode) (end! episode :agent-error))
+                     nil)))))))})
      :after-greeting (fn [])
      :usage (fn [] (get-in @(:state episode) [:usage :agent]))
      ;; The reference loop has no state beyond the graded log.
@@ -565,13 +600,13 @@
       :ctx (:ctx room)
       :on-message
       (fn [_p msg]
-        (sp/spin
+        (spindel/task
          (when (and (= :agent (:from msg)) (not (ended? episode)))
            (let [text (str (:content msg))]
-             (record-message! episode :assistant text)
+             (host/blocking (record-message! episode :assistant text))
              (cond
                (str/includes? text t2/stop-token) (do (end! episode :agent-stop) nil)
-               (bound-exceeded! episode) nil
+               (host/blocking (bound-exceeded! episode)) nil
                :else
                (let [h (gen/future-handle
                         (:ctx room)
@@ -581,35 +616,36 @@
                                          (fn [h] (cond-> {:system system :messages h}
                                                    user-tools (assoc :tools user-tools)))
                                          history :user)))
-                     reply (sp/await (:done h))]
-                 (cond
-                   (gen/error-result? reply) (do (fault! episode :user-model (::gen/error reply)) nil)
-                   (ended? episode) nil
-                   (not (and (string? reply) (not (str/blank? reply))))
-                   (do (end! episode :user-error) nil)
-                   (some #(str/includes? reply %) t2/user-stop-tokens)
-                   (do (record-final! reply :tau2/stop) (end! episode :user-stop) nil)
-                   :else
-                   (do (record-message! episode :user reply)
-                       (cond
-                         (bound-exceeded! episode)
-                         (do (d/post! room (d/message :customer :_activity reply nil
-                                                      {:role :user :kind :tau2/after-bound}))
-                             nil)
+                     reply (spindel/await (:done h))]
+                 (host/blocking
+                  (cond
+                    (ended? episode) nil
+                    (gen/error-result? reply) (do (fault! episode :user-model (::gen/error reply)) nil)
+                    (not (and (string? reply) (not (str/blank? reply))))
+                    (do (end! episode :user-error) nil)
+                    (some #(str/includes? reply %) t2/user-stop-tokens)
+                    (do (record-final! reply :tau2/stop) (end! episode :user-stop) nil)
+                    :else
+                    (do (record-message! episode :user reply)
+                        (cond
+                          (bound-exceeded! episode)
+                          (do (d/post! room (d/message :customer :_activity reply nil
+                                                       {:role :user :kind :tau2/after-bound}))
+                              nil)
 
-                         ;; Checkpoint: hold the k-th customer message back.
-                         ;; The candidate is idle, so the Room is a clean fork
-                         ;; point; each branch delivers it.
-                         (= (:checkpoint-at episode) (customer-message-count episode))
-                         (do (swap! (:state episode) assoc :pending {:content reply})
-                             (end! episode :checkpoint)
-                             nil)
+                          ;; Checkpoint: hold the k-th customer message back.
+                          ;; The candidate is idle, so the Room is a clean fork
+                          ;; point; each branch delivers it.
+                          (= (:checkpoint-at episode) (customer-message-count episode))
+                          (do (swap! (:state episode) assoc :pending {:content reply})
+                              (end! episode :checkpoint)
+                              nil)
 
-                         :else
-                         ;; plain, as the reference harnesses deliver it: no
-                         ;; `[customer · HH:mm]` (the wall clock leaked into a
-                         ;; frozen-clock world)
-                         {:to :agent :content reply :metadata {:role :user :plain? true}})))))))))})))
+                          :else
+                          ;; plain, as the reference harnesses deliver it: no
+                          ;; `[customer · HH:mm]` (the wall clock leaked into a
+                          ;; frozen-clock world)
+                          {:to :agent :content reply :metadata {:role :user :plain? true}}))))))))))})))
 
 ;; ---------------------------------------------------------------------------
 ;; Orchestration (host thread)
@@ -683,8 +719,9 @@
         candidate (case (get-in agent [:agent/metadata :conversation/harness] :dvergr)
                     :dvergr (dvergr-candidate episode agent)
                     :reference (reference-candidate episode agent agent-generate))]
-    (binding [ec/*execution-context* (:ctx room)]
-      (d/join room (:participant candidate))
+    (spindel/with-world (:ctx room)
+      ;; Branches attach fresh handlers bound to their own episode.
+      (d/join room (assoc (:participant candidate) :factory nil))
       (d/join room (customer episode user)))
     candidate))
 
@@ -770,20 +807,24 @@
    prepared with `prepare-world!`: join the candidate and the simulated
    customer, deliver the greeting, wait for termination (or `cancelled?`),
    then cancel and await candidate Runs and leave the Room quiescent.
+   `max-model-steps` (the protocol's) bounds the candidate's model calls, not
+   the customer's: reaching it ends the episode (`candidate-limits`).
 
    Blocking host work. Returns portable data:
    `{:termination :steps :errors :usage :failure :agent-runs :transcript}`; the graded log
    and final world stay in the Room's context (`episode-snapshot`). An
    infrastructure fault is returned under `:failure`, never thrown, so the
    caller decides how to certify it."
-  [{:keys [room domain task agent agent-generate user limits timeout-ms cancelled? model-scope]
+  [{:keys [room domain task agent agent-generate user limits max-model-steps timeout-ms cancelled? model-scope]
     :or {limits {:max-steps 200 :max-errors 10} timeout-ms (* 30 60 1000)
          cancelled? (constantly false)}}]
   (let [room-id (:id room)
         ;; the protocol worker's spend binding, for the candidate's turns on
         ;; its participant thread
         episode (assoc (new-episode domain task limits room nil)
-                       :model-scope model-scope :spend-wallet resource/*spend-wallet*)
+                       :model-scope model-scope :spend-wallet resource/*spend-wallet*
+                       ;; the candidate's (`candidate-max-model-steps`)
+                       :max-model-steps max-model-steps)
         _ (reset! (:state episode) {:seq 0 :steps 0 :errors 0 :log [] :usage {}})
         _ (watch-candidate-runs! episode)
         candidate* (volatile! nil)]
@@ -791,7 +832,7 @@
       (try
         (let [candidate (attach! episode agent agent-generate user)]
           (vreset! candidate* candidate)
-          (binding [ec/*execution-context* (:ctx room)]
+          (spindel/with-world (:ctx room)
             ;; The customer logs the greeting on arrival like every candidate
             ;; message, which counts a step; the greeting is not a tau2 step.
             (swap! (:state episode) update :steps dec)
@@ -857,7 +898,7 @@
         room* (atom nil)
         keep-room? (volatile! false)]
     (try
-      (let [room (d/make-room {:id room-id :store store :parent-id (:id experiment-room)
+      (let [room (d/make-room {:ctx (rctx/world) :id room-id :store store :parent-id (:id experiment-room)
                                :title (str (:domain domain) " task " (get task "id"))})
             _ (reset! room* room)
             episode (new-episode domain task limits room checkpoint-at)
@@ -866,7 +907,7 @@
             candidate (attach! episode agent agent-generate user)]
         (try
           (set-world! room ((:initial-world domain) task))
-          (binding [ec/*execution-context* (:ctx room)]
+          (spindel/with-world (:ctx room)
             ;; The customer logs the greeting on arrival like every candidate
             ;; message, which counts a step; the greeting is not a tau2 step.
             (swap! (:state episode) update :steps dec)
@@ -912,56 +953,48 @@
    the checkpoint's. The Attempt records `{:branch {:checkpoint-room :at}}`."
   ([cp] (branch! cp {}))
   ([cp opts]
-   (let [{:keys [experiment-room store domain task definition agent agent-generate user judge
+   (let [{:keys [experiment-room domain task definition agent agent-generate user judge
                  limits timeout-ms repetition experiment-content-id room at pending]
           :or {timeout-ms (* 30 60 1000)}} (merge cp opts)
          parent room
          started-at (System/currentTimeMillis)
          started-nanos (System/nanoTime)
-         room-id (keyword "tau2" (str "br-" (random-uuid)))
          harness (get-in agent [:agent/metadata :conversation/harness] :dvergr)
          branch-info {:checkpoint-room (:id parent) :at at}
          base-metrics {:repetition (or repetition 0)
                        :experiment-content-id experiment-content-id
                        :harness harness
                        :branch branch-info}
-         {episode-run :run opened :opened}
-         (conv/open-episode! experiment-room agent (environment/environment-ref definition) room-id)
-         run-id (:run/id episode-run)
-         room* (atom nil)]
+         room (d/fork-room parent {:isolation :ctx})
+         room-id (:id room)]
      (try
-       (let [child-ctx (ectx/fork-context (:ctx parent) :mode :frozen)
-             room (d/make-room {:id room-id :store store :parent-id (:id experiment-room)
-                                :ctx child-ctx
-                                :title (str (:domain domain) " task " (get task "id") " branch at " at)})
-             _ (reset! room* room)
-             ;; The candidate's working context (chat history + SCI heap) forks
-             ;; with the world; project it into the branch before the
-             ;; candidate participant is built.
-             _ (when (= :dvergr harness) (room-context/fork-ctx! parent room :agent))
-             episode (new-episode domain task limits room nil)
-             _ (watch-candidate-runs! episode)
-             candidate (attach! episode agent agent-generate user)]
+       (let [{episode-run :run opened :opened}
+             (conv/open-episode! experiment-room agent (environment/environment-ref definition) room-id)
+             run-id (:run/id episode-run)]
          (try
-           ;; Rebinds the branch's tools (the forked heap's tau2/* still
-           ;; point at the checkpoint's world) before the message arrives.
-           ((:after-greeting candidate))
-           (binding [ec/*execution-context* (:ctx room)]
-             (d/post! room (d/message :customer :agent (:content pending) nil {:role :user :plain? true})))
-           (when (= ::timeout (deref (:ended episode) timeout-ms ::timeout))
-             (end! episode :timeout))
-           (catch Throwable t (fault! episode :setup t)))
-         (conclude! {:experiment-room experiment-room :domain domain :task task
-                     :definition definition :agent agent :judge judge :run-id run-id
-                     :opened opened :started-at started-at :started-nanos started-nanos
-                     :base-metrics base-metrics :evidence-extra {:branch branch-info}}
-                    episode candidate))
-       (catch Throwable t
-         (certify-fault! experiment-room definition agent run-id opened room-id
-                         started-at started-nanos base-metrics t))
+           ;; Project the copied SCI heap before binding branch-local tools.
+           (when (= :dvergr harness) (room-context/fork-ctx! parent room :agent))
+           (let [episode (new-episode domain task limits room nil)
+                 _ (watch-candidate-runs! episode)
+                 candidate (attach! episode agent agent-generate user)]
+             (try
+               ((:after-greeting candidate))
+               (spindel/with-world (:ctx room)
+                 (d/post! room (d/message :customer :agent (:content pending) nil {:role :user :plain? true})))
+               (when (= ::timeout (deref (:ended episode) timeout-ms ::timeout))
+                 (end! episode :timeout))
+               (catch Throwable t (fault! episode :setup t)))
+             (conclude! {:experiment-room experiment-room :domain domain :task task
+                         :definition definition :agent agent :judge judge :run-id run-id
+                         :opened opened :started-at started-at :started-nanos started-nanos
+                         :base-metrics base-metrics :evidence-extra {:branch branch-info}}
+                        episode candidate))
+           (catch Throwable t
+             (certify-fault! experiment-room definition agent run-id opened room-id
+                             started-at started-nanos base-metrics t))))
        (finally
          (run/unwatch-runs! room-id)
-         (close-quietly! @room*))))))
+         (d/discard room))))))
 
 (defn release-checkpoint!
   "Close a checkpoint's Room once no more branches will be taken."

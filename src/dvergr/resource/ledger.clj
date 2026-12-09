@@ -2,6 +2,7 @@
   "Datahike boundary for immutable resource-account classification and views.
    Kontor remains the only authority for balances and governed transfers."
   (:require [datahike.api :as d]
+            [dvergr.resource.seal :as seal]
             [dvergr.room.store.governance :as governance]
             [kontor.gate :as gate]
             [kontor.resource :as kontor]))
@@ -12,7 +13,30 @@
   (when-not (d/entity @conn :dvergr.resource-account/purpose)
     (d/transact conn [{:db/ident :dvergr.resource-account/purpose
                        :db/valueType :db.type/keyword :db/cardinality :db.cardinality/one}]))
+  (when-not (d/entity @conn :dvergr.ledger-marker/id)
+    (d/transact conn [{:db/ident :dvergr.ledger-marker/id :db/valueType :db.type/uuid
+                       :db/cardinality :db.cardinality/one :db/unique :db.unique/value}]))
+  ;; where a wallet refunds, and the wallet seal (`dvergr.resource.seal`)
+  (seal/ensure-schema! conn)
   conn)
+
+(defn marked?
+  "Is durable marker `id` recorded in ledger `db`?"
+  [db id]
+  (some? (d/q '[:find ?m . :in $ ?id :where [?m :dvergr.ledger-marker/id ?id]] db id)))
+
+(defn mark!
+  "Record durable marker `id` (a uuid) in ledger `conn` once: `:marked`, or
+   `:exists` when it was recorded before. A marker is an outcome without a
+   transfer that a replay must find: a capped debit's zero, a single-use
+   Run's one entry."
+  [conn id]
+  (if (marked? @conn id)
+    :exists
+    (try (d/transact conn [{:dvergr.ledger-marker/id id}])
+         :marked
+         (catch Throwable t
+           (if (marked? @conn id) :exists (throw t))))))
 
 (defn validate-report! [{:keys [db-before db-after tx-data] :as report}]
   (let [purpose-eid (:db/id (d/entity db-after :dvergr.resource-account/purpose))
@@ -38,21 +62,36 @@
     report))
 
 (defn govern! [conn]
-  (governance/compose! conn ::purpose validate-report!))
+  (governance/compose! conn ::purpose validate-report!)
+  (governance/compose! conn ::seal seal/validate-report!))
 
-(defn account-tx-data [{:keys [id purpose] :as spec}]
+(defn account-tx-data
+  "tx-data of a new wallet with its immutable `:purpose` and, for a
+   closable wallet or a reservation, the wallet it refunds to (`:refund-to`,
+   a uuid; `dvergr.resource.seal`)."
+  [{:keys [id purpose refund-to] :as spec}]
   (when-not (contains? purposes purpose)
     (throw (ex-info "Dvergr resource wallet requires an explicit purpose"
                     {:type ::invalid-purpose :id id :purpose purpose})))
-  (mapv #(assoc % :dvergr.resource-account/purpose purpose)
+  (mapv #(cond-> (assoc % :dvergr.resource-account/purpose purpose)
+           refund-to (assoc :dvergr.resource-account/refund-to (kontor/account-ref refund-to)))
         (kontor/open-account-tx-data spec)))
 
-(defn- assert-purpose! [db {:keys [id purpose]}]
-  (let [actual (:dvergr.resource-account/purpose
-                (d/pull db [:dvergr.resource-account/purpose] (kontor/account-ref id)))]
+(defn- assert-purpose! [db {:keys [id purpose] :as spec}]
+  (let [{actual :dvergr.resource-account/purpose refund :dvergr.resource-account/refund-to}
+        (d/pull db [:dvergr.resource-account/purpose
+                    {:dvergr.resource-account/refund-to [:kontor.resource-account/id]}]
+                (kontor/account-ref id))]
     (when-not (= purpose actual)
       (throw (ex-info "Resource wallet purpose conflicts with its immutable classification"
-                      {:type ::purpose-conflict :id id :requested purpose :actual actual})))))
+                      {:type ::purpose-conflict :id id :requested purpose :actual actual})))
+    ;; an account opened before refund edges existed has none: it refunds to
+    ;; its Room root when it closes, and a replay naming one is not refused
+    (when (and (contains? spec :refund-to) refund
+               (not= (:refund-to spec) (:kontor.resource-account/id refund)))
+      (throw (ex-info "Resource wallet refund-to conflicts with its immutable one"
+                      {:type ::refund-to-conflict :id id :requested (:refund-to spec)
+                       :actual (:kontor.resource-account/id refund)})))))
 
 (defn open-account! [conn {:keys [id] :as spec}]
   (when-not (contains? purposes (:purpose spec))

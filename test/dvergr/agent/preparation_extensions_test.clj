@@ -1,7 +1,9 @@
 (ns dvergr.agent.preparation-extensions-test
   (:require [clojure.test :refer [deftest is]]
             [sci.core :as sci]
-            [dvergr.agent.program :as program]
+            [dvergr.runtime.ctx :as ctx]
+            [dvergr.room.run-traces :as run-traces]
+            [konserve.memory :as memory]
             [dvergr.agent.turn :as turn]
             [dvergr.agent.room-context :as room-context]
             [dvergr.actors :as actors]
@@ -9,37 +11,28 @@
             [dvergr.discourse :as d]
             [dvergr.discourse.llm :as llm]
             [dvergr.runtime.preparation :as preparation]
-            [dvergr.sandbox :as sandbox]
+            [dvergr.sandbox.interpreters :as interpreters]
             [dvergr.sandbox.extensions :as extensions]
             [dvergr.tools :as tools]
-            [org.replikativ.spindel.core :as sp]
-            [org.replikativ.spindel.engine.core :as ec])
+            [org.replikativ.spindel.core :as spindel])
   (:import [java.util.concurrent CountDownLatch]))
 
 (defn- prepare! [room participant ids before-publish]
-  (binding [ec/*execution-context* (:ctx room)]
-    (let [scope (program/preparation-scope (:ctx room))
-          lease (preparation/admit!
-                 room participant
-                 {:cancel! #(program/cancel-preparation! scope)
-                  :join! #(program/await-preparation! scope %)
-                  :finished? #(program/preparation-finished? scope)})]
-      (try
-        (let [worker (program/start-preparation!
-                      scope #(room-context/stage-ctx!
-                              room (:id participant) {:sandbox ids :budget-dollars 1.0} lease
-                              (partial program/register-preparation-cleanup! scope)))
-              stage @(program/preparation-result worker)]
-          (when before-publish (before-publish stage))
-          (preparation/with-current!
-            lease #(program/with-preparation-decision! scope
-                     (fn [] (room-context/publish-staged! stage)))))
-        (catch Throwable t
-          (program/cancel-preparation! scope)
-          (throw t))
-        (finally
-          (program/complete-preparation! scope)
-          (program/await-preparation! scope 5000))))))
+  (let [owner (promise)]
+    (try
+      (spindel/with-world (:ctx room)
+        (spindel/value
+         (#'llm/prepare-participant
+          participant
+          (fn [lease own-cleanup!]
+            (deliver owner lease)
+            (room-context/stage-ctx! room (:id participant)
+                                     {:sandbox ids :budget-dollars 1.0} lease own-cleanup!))
+          (fn [stage]
+            (when before-publish (before-publish stage))
+            (room-context/publish-staged! stage)))))
+      (finally
+        (when (realized? owner) ((:join! @owner) 5000))))))
 
 (defn- owned-extension [resources id fail?]
   {:version 1
@@ -60,15 +53,35 @@
   (with-redefs-fn
     {#'extensions/registry (atom {})}
     (fn []
-      (let [room (d/make-room {:id (keyword (str "extension-preparation-" (random-uuid)))})
+      (let [room (d/make-room {:ctx (ctx/world) :id (keyword (str "extension-preparation-" (random-uuid)))})
             resources (atom {})
             fail? (atom false)]
         (try
           (extensions/register! :test/owned-a (owned-extension resources :test/owned-a nil))
           (extensions/register! :test/owned-b (owned-extension resources :test/owned-b fail?))
-          (let [participant (d/join room (d/participant {:id :agent :on-message (fn [_ _] (sp/spin nil))}))]
+          (let [participant (d/join room (d/participant {:id :agent :on-message (fn [_ _] (spindel/task nil))}))]
             (f room participant resources fail?))
           (finally (d/close-room! room)))))))
+
+(deftest failed-cleanup-transfer-keeps-lexical-constructor-ownership
+  (with-fixture
+    (fn [room _ _ _]
+      (let [world (:ctx room)
+            conn (run-traces/ensure-connection! room)
+            release! chat-context/release-sci-in!]
+        (doseq [transfer [(fn [_] (throw (ex-info "transfer failed" {})))
+                          (constantly nil)]]
+          (let [releases (atom 0)
+                before (interpreters/in-world world)]
+            (with-redefs [chat-context/release-sci-in!
+                          (fn [chat execution-world]
+                            (swap! releases inc)
+                            (release! chat execution-world))]
+              (is (thrown? clojure.lang.ExceptionInfo
+                           (turn/new-working-ctx {:execution-ctx world :db-conn conn
+                                                  :own-cleanup! transfer})))
+              (is (= 1 @releases))
+              (is (= before (interpreters/in-world world))))))))))
 
 (deftest expansion-retains-user-state-and-releases-original-and-added-envs
   (with-fixture
@@ -123,8 +136,7 @@
                         room participant #{:test/owned-a :test/owned-b}
                         (when (= failure :publication)
                           (fn [_]
-                            (sandbox/replace-spindel-sci-context!
-                             (:ctx room) (:sci-component original) interpreter (sci/fork interpreter)))))))
+                            (interpreters/replace! interpreter (sci/fork interpreter) (:ctx room)))))))
           (is (identical? original (room-context/lookup (:id room) :agent)))
           (is (= :retained (sci/eval-string* (chat-context/sci-context original) "user-state")))
           (is (= :alive (sci/eval-string* (chat-context/sci-context original) "(owned-a/ping)")))
@@ -138,11 +150,11 @@
     (fn [room participant resources _]
       (prepare! room participant #{:test/owned-a} nil)
       (let [expanded (prepare! room participant #{:test/owned-a :test/owned-b} nil)
-            child (binding [ec/*execution-context* (:ctx room)]
-                    (d/fork-room room {:isolation :ctx :clone-participants? false}))
+            child (spindel/with-world (:ctx room)
+                    (d/fork-room room {:isolation :ctx :clone-participants? true}))
             discarded? (atom false)]
         (try
-          (let [projected (binding [ec/*execution-context* (:ctx child)]
+          (let [projected (spindel/with-world (:ctx child)
                             (room-context/fork-ctx! room child :agent))]
             (is (= 1 (count (:extension-owners projected))))
             (is (every? #(identical? (:ctx child) (:execution-context %))
@@ -184,13 +196,12 @@
   (with-fixture
     (fn [room participant resources _]
       (prepare! room participant #{:test/owned-a} nil)
-      (let [scope (binding [ec/*execution-context* (:ctx room)]
-                    (program/preparation-scope (:ctx room)))
+      (let [finished (promise)
             lease (preparation/admit!
                    room participant
-                   {:cancel! #(program/cancel-preparation! scope)
-                    :join! #(program/await-preparation! scope %)
-                    :finished? #(program/preparation-finished? scope)})]
+                   {:cancel! #(deliver finished true)
+                    :join! #(deref finished % nil)
+                    :finished? #(realized? finished)})]
         (try
           (is (= ::preparation/not-quiescent
                  (try (room-context/ensure-ctx! room :agent {:sandbox #{}}) nil
@@ -201,7 +212,7 @@
           (is (every? #(zero? (:releases %)) (vals @resources)))
           (finally
             (preparation/cancel! lease)
-            (program/await-preparation! scope 5000)))))))
+            (is (true? (deref finished 5000 nil)))))))))
 
 (deftest cache-retirement-is-retained-across-a-fresh-participant-rejoin
   (with-fixture
@@ -222,12 +233,12 @@
               (is (= true (deref entered 3000 ::timeout)))
               (is (nil? (room-context/lookup (:id room) :agent)))
               (is (= [:room-cleanup] (mapv :kind (vals (get @(:meta room) preparation/leases-key)))))
-              (let [replacement (d/join room (d/participant {:id :agent :on-message (fn [_ _] (sp/spin nil))}))
+              (let [replacement (d/join room (d/participant {:id :agent :on-message (fn [_ _] (spindel/task nil))}))
                     fresh (prepare! room replacement #{:test/owned-a} nil)]
                 (is (not= (:capability-id original) (:capability-id fresh)))
                 (is (identical? fresh (room-context/lookup (:id room) :agent)))
                 (is (= ::preparation/not-quiescent
-                       (try (binding [ec/*execution-context* (:ctx room)]
+                       (try (spindel/with-world (:ctx room)
                               (d/fork-room room {:clone-participants? false}))
                             nil
                             (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))))
@@ -240,3 +251,148 @@
                 (d/close-room! room)
                 (is (every? #(= 1 (:releases %)) (vals @resources))))))
           (finally (.countDown gate)))))))
+
+(deftest blocked-preparation-allows-progress-and-leave-joins-before-reuse
+  (let [room (d/room :blocked-agent-preparation (ctx/world))
+        world (:ctx room)
+        staged (promise)
+        interrupted (promise)
+        gate (CountDownLatch. 1)
+        cleaned (promise)
+        model-calls (atom 0)
+        stage! room-context/stage-ctx!]
+    (try
+      (let [original (d/join room (llm/llm-agent
+                                   {:id :agent :spec {:provider :test :model "fixture"}
+                                    :run-turn-fn (fn [_ _] (swap! model-calls inc) :complete)}))]
+        (d/join room (d/echo :sibling world))
+        (with-redefs [room-context/stage-ctx!
+                      (fn [target agent opts lease own!]
+                        (let [stage (stage! target agent opts lease own!)]
+                          (own! #(deliver cleaned true))
+                          (deliver staged {:world (:ctx target) :in-run? (spindel/in-run?)})
+                          (loop []
+                            (when-not (try (.await gate) true
+                                           (catch InterruptedException _
+                                             (deliver interrupted true)
+                                             false))
+                              (recur)))
+                          stage))]
+          (d/post! room (d/message :human :agent "prepare"))
+          (is (= {:world world :in-run? false} (deref staged 30000 ::timeout)))
+          (spindel/with-world world
+            (is (= "echo: progress"
+                   (:content (spindel/value (d/ask room :sibling {:content "progress"}) 5000 nil))))
+            (is (= ::preparation/not-quiescent
+                   (try (d/fork-room room {:clone-participants? false}) nil
+                        (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))))
+          (let [left (future (d/leave room :agent (:participant/incarnation original)))]
+            (try
+              (is (true? (deref interrupted 5000 false)))
+              (is (not (realized? left)))
+              (is (not (realized? cleaned)))
+              (is (seq (preparation/open-leases room)))
+              (is (nil? (room-context/lookup (:id room) :agent)))
+              (let [fresh (d/join room (d/echo :agent world))]
+                (.countDown gate)
+                (is (nil? (deref left 5000 ::timeout)))
+                (is (true? (deref cleaned 5000 false)))
+                (d/leave room :agent (:participant/incarnation original))
+                (is (= (:participant/incarnation fresh)
+                       (:participant/incarnation (get @(:participants room) :agent))))
+                (spindel/with-world world
+                  (is (= "echo: replacement"
+                         (:content (spindel/value (d/ask room :agent {:content "replacement"}) 5000 nil)))))
+                (is (zero? @model-calls))
+                (is (nil? (room-context/lookup (:id room) :agent))))
+              (finally (.countDown gate) (deref left 5000 nil))))))
+      (finally (.countDown gate) (d/close-room! room)))))
+
+(deftest failed-native-release-fences-model-and-survives-close-timeout
+  (let [room (d/room :release-ack (ctx/world))
+        calls (atom [])
+        retry-entered (promise)
+        allow-release (promise)
+        model-calls (atom 0)
+        stage! room-context/stage-ctx!]
+    (try
+      (d/join room (llm/llm-agent {:id :agent :spec {:provider :test :model "fixture"}
+                                   :run-turn-fn (fn [_ _] (swap! model-calls inc) :complete)}))
+      (with-redefs [room-context/stage-ctx!
+                    (fn [room agent opts lease own!]
+                      (own! #(swap! calls conj :first))
+                      (own! (fn []
+                              (let [[before _] (swap-vals! calls conj :retryable)]
+                                (if (some #{:retryable} before)
+                                  (do (deliver retry-entered true) @allow-release)
+                                  (throw (ex-info "release failed" {}))))))
+                      (own! #(swap! calls conj :last))
+                      (stage! room agent opts lease own!))]
+        (spindel/with-world (:ctx room)
+          (is (= ::preparation/cleanup-failed
+                 (try (spindel/value (d/ask room :agent {:content "prepare"}) 30000 ::timeout)
+                      (catch clojure.lang.ExceptionInfo error (:type (ex-data error))))))))
+      (is (zero? @model-calls))
+      (is (= [:last :retryable :first] @calls))
+      (is (= 1 (count (preparation/join-room! room 100))))
+      (spindel/with-world (:ctx room)
+        (is (= ::preparation/cleanup-failed
+               (try (spindel/value (d/ask room :agent {:content "retry too early"}) 5000 ::timeout)
+                    (catch clojure.lang.ExceptionInfo error (:type (ex-data error)))))))
+      (is (zero? @model-calls))
+      (is (= [:last :retryable :first] @calls))
+      (let [result (d/close-room! room {:deadline-ms 100})]
+        (is (= :stuck (:status result)))
+        (is (= [:agent] (mapv :agent-id (get-in result [:open :host-operations])))))
+      (is (true? (deref retry-entered 5000 nil)))
+      (is (= :stuck (:status (d/close-room! room {:deadline-ms 50}))))
+      (deliver allow-release true)
+      (is (nil? (d/close-room! room)))
+      (is (= [:last :retryable :first :retryable] @calls))
+      (is (empty? (preparation/open-leases room)))
+      (finally
+        (deliver allow-release true)
+        (d/close-room! room)))))
+
+(deftest room-close-retains-the-failed-native-callback-and-its-interpreter
+  (doseq [isolation [:root :none :ctx]]
+    (with-fixture
+      (fn [parent _ _ _]
+        (let [room (if (= :root isolation) parent
+                       (d/fork-room parent {:isolation isolation :clone-participants? false}))
+              calls (atom 0)]
+          (try
+            (extensions/register! :test/close-retry
+                                  {:version 1 :install (fn [_ _])
+                                   :release (fn [_]
+                                              (when (= 1 (swap! calls inc))
+                                                (throw (ex-info "native release failed" {}))))})
+            (let [cctx (room-context/ensure-ctx! room :agent {:sandbox #{:test/close-retry}})
+                  key (:sci-component cctx)
+                  world (:ctx room)
+                  heap (interpreters/own key world)]
+              (is (some? heap))
+              (is (thrown? clojure.lang.ExceptionInfo (d/close-room! room)))
+              (is (= 1 @calls))
+              (is (identical? heap (interpreters/own key world)))
+              (is (false? (d/room-closed? room)))
+              (is (nil? (d/close-room! room)))
+              (is (= 2 @calls))
+              (is (nil? (interpreters/own key world))))
+            (finally
+              (d/close-room! room)
+              (when (= :ctx isolation) (d/discard room)))))))))
+
+(deftest storeless-participants-have-private-room-owned-chat-connections
+  (with-fixture
+    (fn [room participant _ _]
+      (let [plain (room-context/ensure-ctx! room :sync-agent {})
+            prepared (prepare! room participant #{} nil)
+            run-conn (run-traces/ensure-connection! room)
+            store-ids (mapv #(get-in @% [:config :store :id])
+                            [(:db-conn plain) (:db-conn prepared) run-conn])]
+        (is (= 3 (count (set store-ids))))
+        (is (identical? (:db-conn prepared) (:db-conn (prepare! room participant #{} nil))))
+        (is (every? #(contains? @memory/memory-store-registry %) store-ids))
+        (d/close-room! room)
+        (is (not-any? #(contains? @memory/memory-store-registry %) store-ids))))))

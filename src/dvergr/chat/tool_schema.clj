@@ -207,62 +207,6 @@
             old-shape)))
 
 ;; ============================================================================
-;; Schema Installation
-;; ============================================================================
-
-(defn- install-compatible-schema! [conn schema]
-  ;; Provider history formatting only needs the pure conversion vocabulary.
-  ;; Keep schema installation at the trusted database boundary, with the same
-  ;; serialized writer claim and durable-shape checks as before.
-  ((requiring-resolve 'dvergr.chat.tool-schema.datahike/install-compatible-schema!) conn schema))
-
-(defn install-tool-schema!
-  "Install schema for a tool into a Datahike connection.
-
-   Args:
-     conn     - Datahike connection
-     tool-def - Tool definition map
-
-   Returns:
-     Number of attributes installed.
-
-   Note: This function is idempotent - Datahike handles duplicate
-   schema installations gracefully. We removed the global tracking
-   because each chat context has its own separate Datahike database."
-  [conn tool-def]
-  (when-let [schema (generate-tool-schema tool-def)]
-    (when (seq schema)
-      (install-compatible-schema! conn schema)
-      (count schema))))
-
-;; Defined below; referenced by install-all-tool-schemas! (resolved at call time).
-(declare raw-input-schema)
-
-(defn install-all-tool-schemas!
-  "Install schemas for all tools in a registry, plus the raw-EDN fallback
-   attributes.
-
-   Args:
-     conn     - Datahike connection
-     registry - Map of tool-name -> tool-def
-
-   Returns:
-     Map of tool-name -> count of attributes installed."
-  [conn registry]
-  ;; Always install the raw-EDN fallback attributes. serialize-tool-use degrades
-  ;; a tool input it cannot type into :tool-input.raw/*, so persistence stays
-  ;; total — these MUST exist before any such write can land.
-  ;; One claim for all of them: a transaction per tool made provisioning a
-  ;; room's store cost one durable write per registered tool (seconds).
-  (let [schemas (->> registry
-                     (keep (fn [[tool-name tool-def]]
-                             (when-let [schema (seq (generate-tool-schema tool-def))]
-                               [tool-name (vec schema)])))
-                     (into {}))]
-    (install-compatible-schema! conn (into (vec raw-input-schema) cat (vals schemas)))
-    (update-vals schemas count)))
-
-;; ============================================================================
 ;; Input Conversion (Map → Entity)
 ;; ============================================================================
 

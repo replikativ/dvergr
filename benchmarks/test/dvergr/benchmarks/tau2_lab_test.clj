@@ -3,7 +3,8 @@
    forks copy-on-write into independent certified continuations. Branches
    inherit the world, dialogue, customer history and the candidate's REPL
    heap, never see each other, and leave the checkpoint unchanged."
-  (:require [dvergr.test-support :as support]
+  (:require [dvergr.runtime.ctx :as rctx]
+            [dvergr.test-support :as support]
             [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing use-fixtures]]
@@ -48,7 +49,7 @@
   (paths/set-home! (str dir "/home"))
   (sdb/reset-conn!)
   (let [xs (conv/open-store! dir)
-        room (d/make-room {:id :tau2/lab-test :store (:store xs)})
+        room (d/make-room {:ctx (rctx/world) :id :tau2/lab-test :store (:store xs)})
         team (tx/candidate-roster specs dom)]
     {:xs xs :room room :team team
      :definition (tx/environment-def dom task-id {:max-steps 200 :max-errors 10})

@@ -17,40 +17,44 @@
 
    Effects are applied by `run-effect!`, a multimethod against
    chat-ctx — unknown ops are logged and skipped, never crash."
-  (:require [dvergr.runtime.threads :as threads]
-            [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.engine.impl.simple :as simple]
-            [org.replikativ.spindel.signal :as sig]
+  (:require [dvergr.runtime.host-scope :as host-scope]
+            [org.replikativ.spindel.core :as spindel]
             [dvergr.chat.context :as chat-ctx]
             [dvergr.chat.accounting :as acct]
             [taoensso.telemere :as tel])
-  (:import [java.util.concurrent CancellationException CountDownLatch TimeUnit]
+  (:import [java.util Collections IdentityHashMap Map]
+           [java.util.concurrent CancellationException CountDownLatch TimeUnit]
            [java.util.concurrent.atomic AtomicReference]))
 
 ;; ============================================================================
-;; Registry (ctx-scoped under [:dvergr/processes] on chat-ctx's spindel-ctx)
+;; Registry: per world (the chat-ctx's selected world), host state
 ;; ============================================================================
 
-(def ^:private registry-path [:dvergr/processes])
+;; world -> atom {id process}, by identity. A process holds live host objects
+;; (signals of the world, latches), so it is not world state: a fork has no
+;; processes. The entry is the world's: dropped when the world completes
+;; (never weakly keyed, since a process's signals reference the world).
+(defonce ^:private ^Map registries (Collections/synchronizedMap (IdentityHashMap.)))
 
-(defn- with-chat-ctx*
-  "Run f with the chat-ctx's spindel-ctx bound. f sees a stable
-   *execution-context* for ec/swap-state! and signal derefs."
-  [chat-ctx f]
-  (binding [ec/*execution-context* (chat-ctx/selected-execution-context chat-ctx)]
-    (f)))
+(defn- world-registry [w create?]
+  (or (.get registries w)
+      (when create?
+        (let [[a fresh?] (locking registries
+                           (if-let [a (.get registries w)]
+                             [a false]
+                             (let [a (atom {})] (.put registries w a) [a true])))]
+          ;; outside the lock: at once when the world is already complete
+          (when fresh? (spindel/on-complete w #(.remove registries w)))
+          a))))
 
 (defn- registry
   "Current process registry on a chat-ctx (map of id → record). May be nil."
   [chat-ctx]
-  (with-chat-ctx* chat-ctx #(ec/get-state registry-path)))
+  (some-> (world-registry (chat-ctx/selected-execution-context chat-ctx) false) deref))
 
 (defn- swap-registry!
   [chat-ctx f & args]
-  (with-chat-ctx* chat-ctx
-    (fn []
-      (ec/swap-state! registry-path
-                      (fn [m] (apply f (or m {}) args))))))
+  (apply swap! (world-registry (chat-ctx/selected-execution-context chat-ctx) true) f args))
 
 ;; ============================================================================
 ;; Effects
@@ -68,8 +72,9 @@
 (defmethod run-effect! :extend-budget
   [chat-ctx {:keys [dollars]}]
   (let [delta (long (* (or dollars 0) acct/MICRODOLLARS-PER-DOLLAR))]
-    (with-chat-ctx* chat-ctx
-      #(swap! (:budget-signal chat-ctx) update :total + delta))
+    (let [w (chat-ctx/selected-execution-context chat-ctx)
+          h (:budget-signal chat-ctx)]
+      (swap! (if (identical? w (:spindel-ctx chat-ctx)) h (spindel/in-world w h)) update :total + delta))
     {:op :extend-budget :delta-microdollars delta}))
 
 (defmethod run-effect! :inject-message
@@ -149,8 +154,7 @@
   "Return the latest progress snapshot for a process — a pure read.
    Does not disturb the parked spin."
   [process]
-  (binding [ec/*execution-context*
-            (chat-ctx/selected-execution-context (:chat-ctx process))]
+  (do
     (let [now (System/currentTimeMillis)
           term-at (some-> (:terminated-at-ref process) .get)]
       {:id             (:id process)
@@ -197,9 +201,8 @@
   [{:keys [state description]}]
   (if-let [process *current-process*]
     (let [chat-ctx  (:chat-ctx process)
-          grace-ms  (:grace-ms process 5000)
-          chat-spc  (chat-ctx/selected-execution-context chat-ctx)]
-      (binding [ec/*execution-context* chat-spc]
+          grace-ms  (:grace-ms process 5000)]
+      (do
         (reset! (:progress-signal process)
                 (cond-> (or state {})
                   description (assoc :description description)))
@@ -212,13 +215,11 @@
             directive (or (.get dref)
                           {:type :continue :effects-applied []})
             applied   (or (:effects-applied directive) [])]
-        (binding [ec/*execution-context* chat-spc]
-          (reset! (:status-signal process) :running))
+        (reset! (:status-signal process) :running)
         (case (:type directive)
           :abort
           (let [reason (or (:reason directive) "aborted by manager")]
-            (binding [ec/*execution-context* chat-spc]
-              (reset! (:status-signal process) :aborted))
+            (reset! (:status-signal process) :aborted)
             (mark-terminated! process)
             (throw (CancellationException. reason)))
 
@@ -259,8 +260,7 @@
           ;; sees the latch — flip status directly so work-owners
           ;; polling (aborted? proc) see the abort.
           (when (and (:tracked-only? process) (= :abort (:type canonical)))
-            (binding [ec/*execution-context* (chat-ctx/selected-execution-context chat-ctx)]
-              (reset! (:status-signal process) :aborted))
+            (reset! (:status-signal process) :aborted)
             (mark-terminated! process))
           :delivered)
         :already-decided))
@@ -291,30 +291,25 @@
         world (chat-ctx/selected-execution-context chat-ctx)
         process-chat-ctx (assoc chat-ctx :spindel-ctx world)
         process
-        (binding [ec/*execution-context* world]
-          (let [s (sig/signal :running)
-                p (sig/signal {})]
-            (map->Proc
-             {:id              pid
-              :chat-ctx        process-chat-ctx
-              :description     description
-              :grace-ms        grace-ms
-              :status-signal   s
-              :progress-signal p
-              :directive-ref     (AtomicReference. nil)
-              :directive-latch   (CountDownLatch. 1)
-              :started-at        (System/currentTimeMillis)
-              :terminated-at-ref (AtomicReference. nil)
-              :tracked-only?   true})))]
+        (map->Proc
+         {:id              pid
+          :chat-ctx        process-chat-ctx
+          :description     description
+          :grace-ms        grace-ms
+          :status-signal   (spindel/signal world :running)
+          :progress-signal (spindel/signal world {})
+          :directive-ref     (AtomicReference. nil)
+          :directive-latch   (CountDownLatch. 1)
+          :started-at        (System/currentTimeMillis)
+          :terminated-at-ref (AtomicReference. nil)
+          :tracked-only?   true})]
     (swap-registry! process-chat-ctx assoc pid process)
     process))
 
 (defn progress!
   "Update the progress signal on a tracked process."
   [process state]
-  (binding [ec/*execution-context*
-            (chat-ctx/selected-execution-context (:chat-ctx process))]
-    (reset! (:progress-signal process) state))
+  (reset! (:progress-signal process) state)
   state)
 
 (defn complete!
@@ -322,9 +317,8 @@
    active view. Called by the work-owner when the underlying work
    finishes normally."
   [process]
-  (let [cctx (:chat-ctx process)]
-    (binding [ec/*execution-context* (chat-ctx/selected-execution-context cctx)]
-      (reset! (:status-signal process) :completed))
+  (do
+    (reset! (:status-signal process) :completed)
     (mark-terminated! process)
     ;; Stays in registry briefly so a manager can still snapshot. We
     ;; don't trim here — list-processes filters terminal states later.
@@ -363,16 +357,14 @@
    summary is wanted it should be an explicit choice — which is what the
    decision protocol makes it (see .internal/decision-protocol-assessment.md)."
   [agent-id chat-ctx]
-  (let [spc           (chat-ctx/selected-execution-context chat-ctx)
-        budget        (binding [ec/*execution-context* spc]
-                        @(:budget-signal chat-ctx))
+  (let [budget        (chat-ctx/get-budget chat-ctx)
         used-dollars  (/ (:used budget) (double acct/MICRODOLLARS-PER-DOLLAR))
         total-dollars (/ (:total budget) (double acct/MICRODOLLARS-PER-DOLLAR))
         proc          (register! chat-ctx
                                  {:description
                                   (format "%s — budget exhausted ($%.3f / $%.3f). Raise the budget to continue."
                                           (name agent-id) used-dollars total-dollars)})]
-    (binding [ec/*execution-context* spc]
+    (do
       (reset! (:progress-signal proc)
               {:budget                  budget
                :used-dollars            used-dollars
@@ -384,12 +376,10 @@
 
 (defn aborted?
   "True if a manager has aborted the process. Work-owners poll this
-   at safe points."
-  [process]
-  (= :aborted
-     (binding [ec/*execution-context*
-               (chat-ctx/selected-execution-context (:chat-ctx process))]
-       @(:status-signal process))))
+   at safe points. With `timeout-ms`, a read the world does not answer in
+   time counts as not aborted."
+  ([process] (= :aborted @(:status-signal process)))
+  ([process timeout-ms] (= :aborted (spindel/value (:status-signal process) timeout-ms ::unknown))))
 
 (defn ->process
   "Wrap a spin body as a Process registered on chat-ctx. Starts the
@@ -413,50 +403,42 @@
         world (chat-ctx/selected-execution-context chat-ctx)
         process-chat-ctx (assoc chat-ctx :spindel-ctx world)
         process
-        (binding [ec/*execution-context* world]
-          (let [s (sig/signal :running)
-                p (sig/signal {})]
-            (map->Proc
-             {:id              pid
-              :chat-ctx        process-chat-ctx
-              :description     description
-              :grace-ms        grace-ms
-              :status-signal   s
-              :progress-signal p
-              :directive-ref     (AtomicReference. nil)
-              :directive-latch   (CountDownLatch. 1)
-              :started-at        (System/currentTimeMillis)
-              :terminated-at-ref (AtomicReference. nil)})))]
+        (map->Proc
+         {:id              pid
+          :chat-ctx        process-chat-ctx
+          :description     description
+          :grace-ms        grace-ms
+          :status-signal   (spindel/signal world :running)
+          :progress-signal (spindel/signal world {})
+          :directive-ref     (AtomicReference. nil)
+          :directive-latch   (CountDownLatch. 1)
+          :started-at        (System/currentTimeMillis)
+          :terminated-at-ref (AtomicReference. nil)})]
     (swap-registry! process-chat-ctx assoc pid process)
-    (threads/future
-      (binding [*current-process*    process
-                ec/*execution-context* world
-                ;; Clojure futures convey dynamic bindings from their creator.
-                ;; ->process is often called by a Spindel drain slice, but its
-                ;; body runs on a genuinely separate worker and may safely
-                ;; deref a Spin. Do not leak the creator's re-entrancy guard or
-                ;; structural Spin identity across this detached boundary.
-                simple/*in-drain?* false
-                ec/*spin-id* nil]
-        (try
-          (let [result (body-fn)]
-            (reset! (:status-signal process) :completed)
-            (mark-terminated! process)
-            (when on-complete (on-complete result))
-            result)
-          (catch CancellationException e
-            (reset! (:status-signal process) :aborted)
-            (mark-terminated! process)
-            (when on-abort (on-abort (.getMessage e)))
-            nil)
-          (catch Throwable e
-            (reset! (:status-signal process) :aborted)
-            (mark-terminated! process)
-            (tel/log! {:level :error :id :process/error
-                       :data {:process-id pid
-                              :description description}
-                       :error e}
-                      "Process threw")
-            (when on-abort (on-abort (.getMessage e)))
-            nil))))
+    ;; host executor, until the process is a task of its owner (step 6)
+    (host-scope/submit!
+     (fn []
+       (spindel/with-world world
+         (binding [*current-process* process]
+           (try
+             (let [result (body-fn)]
+               (reset! (:status-signal process) :completed)
+               (mark-terminated! process)
+               (when on-complete (on-complete result))
+               result)
+             (catch CancellationException e
+               (reset! (:status-signal process) :aborted)
+               (mark-terminated! process)
+               (when on-abort (on-abort (.getMessage e)))
+               nil)
+             (catch Throwable e
+               (reset! (:status-signal process) :aborted)
+               (mark-terminated! process)
+               (tel/log! {:level :error :id :process/error
+                          :data {:process-id pid
+                                 :description description}
+                          :error e}
+                         "Process threw")
+               (when on-abort (on-abort (.getMessage e)))
+               nil))))))
     process))

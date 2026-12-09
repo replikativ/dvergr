@@ -12,8 +12,8 @@
             [dvergr.substrate.geschichte :as g]
             [hasch.core :as hasch]
             [muschel.fs :as fs]
-            [org.replikativ.spindel.engine.context :as ctx]
-            [org.replikativ.spindel.engine.core :as ec]))
+            [dvergr.runtime.ctx :as ctx]
+            [org.replikativ.spindel.core :as spindel]))
 
 (def source-path "/src/org/replikativ/spindel/incremental/permutation.cljc")
 (def test-path "/test/permutation_repair_test.clj")
@@ -89,10 +89,10 @@
 (def verifier-ref {:verifier/id :coding/permutation :verifier/version 1 :verifier/basis basis})
 (def offline-id (hasch/uuid [:coding/offline-http-v1]))
 
-(defn- offline! []
-  (sandbox-io/install-http-fixture!
-   {:id offline-id :env {}
-    :transport (fn [_] {:status 404 :headers {} :body "Offline coding fixture"})}))
+(defn- offline! [world]
+  (sandbox-io/install-http-fixture! world
+                                    {:id offline-id :env {}
+                                     :transport (fn [_] {:status 404 :headers {} :body "Offline coding fixture"})}))
 
 (defn definition []
   (environment/make-environment
@@ -107,9 +107,9 @@
    {:id (:setup/id setup-ref) :version 1 :basis basis
     :prepare
     (fn [{:keys [room]}]
-      (binding [ec/*execution-context* (:ctx room)]
-        (offline!)
-        (let [filesystem (g/filesystem)]
+      (let [world (:ctx room)]
+        (offline! world)
+        (let [filesystem (g/filesystem (g/current-workspace world))]
           (when-not filesystem
             (throw (ex-info "Coding fixture needs a registered Geschichte workspace" {})))
           (doseq [[path text] [[source-path seeded-source]
@@ -125,9 +125,9 @@
   [source]
   (if-not (and (string? source) (<= 1 (alength (.getBytes ^String source "UTF-8")) 32768))
     {:source? false}
-    (let [runtime (ctx/create-execution-context)]
+    (let [runtime (ctx/world)]
       (try
-        (binding [ec/*execution-context* runtime] (offline!))
+        (offline! runtime)
         (let [interpreter (sandbox/fork-for-session runtime)
               _ (sandbox/setup-agent-namespaces! interpreter runtime)
               result (sandbox/eval-code
@@ -138,7 +138,7 @@
                 (map (fn [[k value]]
                        [k (and (true? (:success result)) (= value (get (:value result) k)))]))
                 expected))
-        (finally (ctx/close-context! runtime))))))
+        (finally (spindel/release-world! runtime) (spindel/await-complete runtime))))))
 
 (defn evaluator []
   (evaluation/make-evaluator

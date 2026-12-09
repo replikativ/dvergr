@@ -9,9 +9,11 @@
             [datahike.api :as dh]
             [dvergr.effects :as effects]
             [dvergr.runtime.ctx :as runtime-ctx]
-            [org.replikativ.spindel.engine.core :as rtc]
-            [org.replikativ.spindel.engine.impl.simple :as simple]
-            [dvergr.sandbox.ns.doc :as doc]))
+            [dvergr.runtime.host :as host]
+            [org.replikativ.spindel.core :as spindel]
+            [dvergr.sandbox.ns.doc :as doc]
+            [dvergr.room.registry :as rreg]
+            [dvergr.room.store :as rstore]))
 
 (defn add-llm-ns!
   "Expose cheap one-shot LLM calls as 'llm namespace in SCI.
@@ -28,14 +30,13 @@
    `chat-ctx`, calls are the agent's spend: refused over budget and charged,
    as the `llm_call` tool is (`dvergr.agent.turn/rebind-working-ctx!` binds it)."
   [sci-ctx & [agent-program-ceiling chat-ctx effects]]
-  (load/require! 'dvergr.tools.llm-call)
-  (let [raw-call-fn  @(ns-resolve 'dvergr.tools.llm-call 'cheap-llm-call)
+  (let [raw-call-fn  @(load/resolve! 'dvergr.tools.llm-call/cheap-llm-call)
         call-fn      (fn [& args]
                        (when (false? (:provider-effects? agent-program-ceiling))
                          (throw (ex-info
                                  "LLM provider effects exceed this sandbox's delegation ceiling"
                                  {:type ::provider-effects-disallowed})))
-                       (when (and chat-ctx ((requiring-resolve 'dvergr.chat.context/budget-exceeded?) chat-ctx))
+                       (when (and chat-ctx ((load/resolve! 'dvergr.chat.context/budget-exceeded?) chat-ctx))
                          (throw (ex-info "Budget exceeded — llm call refused" {:type :budget-exceeded})))
                        ;; The documented 2-arity: default opts.
                        (effects/perform!
@@ -44,15 +45,15 @@
                                  :result-of :text}
                         #(let [result (apply raw-call-fn (cond-> (vec args) (= 2 (count args)) (conj {})))]
                            (when chat-ctx
-                             ((requiring-resolve 'dvergr.tools.llm-call/account-response!) chat-ctx result))
+                             ((load/resolve! 'dvergr.tools.llm-call/account-response!) chat-ctx result))
                            result)))
         summarize-fn (fn [content & [opts]]
                        (call-fn "Summarize the key points concisely:"
                                 content (or opts {})))]
     (sci/add-namespace! sci-ctx 'llm
                         (doc/with-docs
-                          {'call      call-fn
-                           'summarize summarize-fn}
+                          {'call      (host/host-only "llm/call" call-fn)
+                           'summarize (host/host-only "llm/summarize" summarize-fn)}
                           '{call      [([system-prompt content] [system-prompt content opts]) "One-shot call to a CHEAP model — for mechanical language work (extract, classify, rewrite) inside a larger job, not for reasoning you should do yourself. `opts` takes :max-tokens. Available only when this sandbox has provider-effect authority."
                                        [:=> [:cat :string [:maybe :string]
                                              [:? [:map [:max-tokens {:optional true} :int]
@@ -113,7 +114,7 @@
   "A spin continuation runs on the drain, which `op`'s teardown needs: it is
    refused there, as `@spin` is."
   [op]
-  (when (simple/on-drain-thread?)
+  (when (spindel/in-run?)
     (throw (ex-info (str op " waits for the room's teardown, which cannot happen"
                          " inside a spin body; call it outside the spin, e.g. on"
                          " the value of @(spin …)")
@@ -140,33 +141,28 @@
    namespace (mounted, merged with the DB surface, by `dvergr.sandbox.ns.room`).
    Persistent rooms + forks are behind one surface — same for agents, TUI, web."
   [spindel-ctx & [agent-program-ceiling source-room {:keys [acting-agent effects]}]]
-  (load/require! 'dvergr.discourse)
-  (load/require! 'dvergr.rooms)
-  (load/require! 'dvergr.room.registry)
-  (load/require! 'dvergr.room.store)
-  (load/require! 'dvergr.rooms.forks)
-  (let [selected-ctx    #(runtime-ctx/selected-context spindel-ctx)
-        fork-diff*      @(ns-resolve 'dvergr.rooms.forks 'fork-diff)
-        fork-review*    @(ns-resolve 'dvergr.rooms.forks 'review)
-        fork-classify*  @(ns-resolve 'dvergr.rooms.forks 'classify)
-        post*           @(ns-resolve 'dvergr.discourse 'post!)
-        msg*            @(ns-resolve 'dvergr.discourse 'message)
-        join-disc*      @(ns-resolve 'dvergr.discourse 'join)
-        leave-disc*     @(ns-resolve 'dvergr.discourse 'leave)
-        messages*       @(ns-resolve 'dvergr.discourse 'messages)
-        fork-room*      @(ns-resolve 'dvergr.discourse 'fork-room)
-        merge-room*     @(ns-resolve 'dvergr.discourse 'merge-room)
-        discard-outcome* @(ns-resolve 'dvergr.discourse 'discard-outcome)
-        create-room!*   @(ns-resolve 'dvergr.rooms 'create-room!)
-        join-agent!*    @(ns-resolve 'dvergr.rooms 'join-agent!)
-        leave-agent!*   @(ns-resolve 'dvergr.rooms 'leave-agent!)
-        set-parent!*    @(ns-resolve 'dvergr.rooms 'set-parent!)
-        archive-room!*  @(ns-resolve 'dvergr.rooms 'archive-room!)
-        get-by-slug*    @(ns-resolve 'dvergr.rooms 'get-room-by-slug)
-        slug->id*       @(ns-resolve 'dvergr.room.store 'slug->room-id)
-        rreg-lookup*    @(ns-resolve 'dvergr.room.registry 'lookup)
-        rreg-list*      @(ns-resolve 'dvergr.room.registry 'list-rooms)
-        rreg-children*  @(ns-resolve 'dvergr.room.registry 'children)
+  (let [selected-ctx    #(runtime-ctx/selected-world spindel-ctx)
+        fork-diff*      @(load/resolve! 'dvergr.rooms.forks/fork-diff)
+        fork-review*    @(load/resolve! 'dvergr.rooms.forks/review)
+        fork-classify*  @(load/resolve! 'dvergr.rooms.forks/classify)
+        post*           @(load/resolve! 'dvergr.discourse/post!)
+        msg*            @(load/resolve! 'dvergr.discourse/message)
+        join-disc*      @(load/resolve! 'dvergr.discourse/join)
+        leave-disc*     @(load/resolve! 'dvergr.discourse/leave)
+        messages*       @(load/resolve! 'dvergr.discourse/messages)
+        fork-room*      @(load/resolve! 'dvergr.discourse/fork-room)
+        merge-room*     @(load/resolve! 'dvergr.discourse/merge-room)
+        discard-outcome* @(load/resolve! 'dvergr.discourse/discard-outcome)
+        create-room!*   @(load/resolve! 'dvergr.rooms/create-room!)
+        join-agent!*    @(load/resolve! 'dvergr.rooms/join-agent!)
+        leave-agent!*   @(load/resolve! 'dvergr.rooms/leave-agent!)
+        set-parent!*    @(load/resolve! 'dvergr.rooms/set-parent!)
+        archive-room!*  @(load/resolve! 'dvergr.rooms/archive-room!)
+        get-by-slug*    @(load/resolve! 'dvergr.rooms/get-room-by-slug)
+        slug->id*       rstore/slug->room-id
+        rreg-lookup*    rreg/lookup
+        rreg-list*      rreg/list-rooms
+        rreg-children*  rreg/children
         registry*       (find-ns 'dvergr.room.registry)
         rstore-ns*      (find-ns 'dvergr.room.store)
         current-source-room (fn []
@@ -175,7 +171,7 @@
                                 source-room))
         ;; Helpers
         resolve-room    (fn [ref]
-                          (binding [rtc/*execution-context* (selected-ctx)]
+                          (spindel/with-world (selected-ctx)
                             (cond
                               (and (map? ref) (:id ref))
                               (rreg-lookup* (:id ref))            ; canonical Room only
@@ -196,8 +192,10 @@
         create-fn   (fn [{:keys [title slug type telegram-chat-id agents
                                  agent-ids parent-id]
                           :as _opts}]
+                      ;; room lifecycle (stores, registry): a host operation
+                      (host/refuse-in-body! "dvergr.room/create!" {})
                       (let [world (selected-ctx)]
-                        (binding [rtc/*execution-context* world]
+                        (spindel/with-world world
                           (let [aset (set (or agents agent-ids))]
                             (create-room!*
                              (cond-> {:title title
@@ -210,7 +208,7 @@
                             {:slug slug :title (or title slug) :agents aset
                              :room (view (rreg-lookup* (slug->id* slug)))}))))
         list-fn     (fn [& {:keys [where]}]
-                      (binding [rtc/*execution-context* (selected-ctx)]
+                      (spindel/with-world (selected-ctx)
                         ;; the caller's predicate sees views too
                         (cond->> (mapv view (rreg-list*))
                           where (filterv where))))
@@ -225,7 +223,7 @@
                                              (str/join ", " claimed))
                                         {:refused (vec claimed)})))
                       (if-let [room (resolve-room ref)]
-                        (binding [rtc/*execution-context* (:ctx room)]
+                        (spindel/with-world (:ctx room)
                           (post* room (msg* (or (when acting-agent (acting-agent)) :sandbox)
                                             nil content nil {}))
                           {:posted-to (:id room) :content content})
@@ -235,10 +233,11 @@
                         (messages* room (cond-> {} limit (assoc :limit limit)
                                                 since (assoc :since since)))))
         children-fn (fn [ref]
-                      (binding [rtc/*execution-context* (selected-ctx)]
+                      (spindel/with-world (selected-ctx)
                         (when-let [room (resolve-room ref)]
                           (mapv view (rreg-children* (:id room))))))
         set-parent-fn (fn [child-ref parent-ref]
+                        (host/refuse-in-body! "dvergr.room/set-parent!" {})
                         (let [c (resolve-room child-ref)
                               p (resolve-room parent-ref)]
                           (if (and c p)
@@ -254,7 +253,8 @@
                         (leave-agent!* room agent-id)
                         {:left agent-id :room (:id room)}))
         delete-fn   (fn [ref]
-                      (binding [rtc/*execution-context* (selected-ctx)]
+                      (host/refuse-in-body! "dvergr.room/delete!" {})
+                      (spindel/with-world (selected-ctx)
                         (if-let [room (resolve-room ref)]
                           (do
                             ;; An SCI evaluation cannot synchronously join its
@@ -283,17 +283,22 @@
         fork-fn     (fn fork-fn
                       ([ref] (fork-fn ref {}))
                       ([ref opts]
-                       (binding [rtc/*execution-context* (selected-ctx)]
+                       (host/refuse-in-body! "dvergr.room/fork!" {})
+                       (spindel/with-world (selected-ctx)
                          (when-let [room (resolve-room ref)]
-                           (binding [rtc/*execution-context* (:ctx room)]
+                           ;; an isolated fork forks the SCI participants'
+                           ;; heaps too (port step 6d), also when the agent
+                           ;; forks its own room from its evaluation
+                           (spindel/with-world (:ctx room)
                              (view (fork-room* room (merge {:isolation :ctx} opts))))))))
         merge-fn    (fn [parent-ref fork-ref]
-                      (let [[parent fork] (binding [rtc/*execution-context* (selected-ctx)]
+                      (host/refuse-in-body! "dvergr.room/merge!" {})
+                      (let [[parent fork] (spindel/with-world (selected-ctx)
                                             [(resolve-room parent-ref) (resolve-room fork-ref)])]
                         (cond
                           (nil? parent) {:error (str "Room not found: " parent-ref)}
                           (nil? fork)   {:error (str "Room not found: " fork-ref)}
-                          :else (let [result (try (binding [rtc/*execution-context* (:ctx fork)]
+                          :else (let [result (try (spindel/with-world (:ctx fork)
                                                     (merge-room* parent fork))
                                                   (catch clojure.lang.ExceptionInfo e
                                                     ;; a discard holds or settled the fork
@@ -304,11 +309,12 @@
                                     (view result)
                                     result)))))
         discard-fn  (fn [fork-ref]
-                      (if-let [fork (binding [rtc/*execution-context* (selected-ctx)]
+                      (host/refuse-in-body! "dvergr.room/discard!" {})
+                      (if-let [fork (spindel/with-world (selected-ctx)
                                       (resolve-room fork-ref))]
                         (let [snapshot (view fork)]
                           (let [{:keys [outcome settlement in-progress?]}
-                                (binding [rtc/*execution-context* (:ctx fork)]
+                                (spindel/with-world (:ctx fork)
                                   (discard-outcome* fork))]
                             ;; a merge holds or settled the fork: this
                             ;; discard did nothing
@@ -320,22 +326,22 @@
                         {:error (str "Room not found: " fork-ref)}))
         ;; Merge review — the per-system diff + tier the agent reads to decide.
         diff-fn     (fn [fork-ref]
-                      (binding [rtc/*execution-context* (selected-ctx)]
+                      (spindel/with-world (selected-ctx)
                         (some-> (resolve-room fork-ref) fork-diff*)))
         review-fn   (fn [fork-ref]
-                      (binding [rtc/*execution-context* (selected-ctx)]
+                      (spindel/with-world (selected-ctx)
                         (some-> (resolve-room fork-ref) fork-review*)))
         forks-fn    (fn []
-                      (binding [rtc/*execution-context* (selected-ctx)]
+                      (spindel/with-world (selected-ctx)
                         (mapv view (rreg-list* :where #(some? (:forked-from @(:meta %)))))))
         participants-fn (fn [ref]
-                          (when-let [room (binding [rtc/*execution-context* (selected-ctx)]
+                          (when-let [room (spindel/with-world (selected-ctx)
                                             (resolve-room ref))]
                             (vec (keys @(:participants room)))))
         root-fn     (fn []
-                      (binding [rtc/*execution-context* (selected-ctx)]
+                      (spindel/with-world (selected-ctx)
                         (view (or (rreg-lookup* :daemon)
-                                  (rtc/get-state [:dvergr/discourse-root])))))]
+                                  (rreg/discourse-root)))))]
     (doc/with-docs
       (through-boundary
        effects

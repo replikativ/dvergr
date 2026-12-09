@@ -23,22 +23,21 @@
             [dvergr.sandbox.ns.kb :as ns-kb]
             [dvergr.tools :as tools]
             [dvergr.tools.llm-call :as llm-call]
-            [org.replikativ.spindel.engine.context :as ctx]
-            [org.replikativ.spindel.engine.core :as rtc]
+            [dvergr.runtime.ctx :as runtime]
+            [org.replikativ.spindel.core :as spindel]
             [sci.core :as sci]))
 
 (defn- with-sandbox [f]
-  (let [ec (ctx/create-execution-context)
+  (let [ec (runtime/world)
         sci-ctx (sandbox/fork-for-session ec)]
     (try
       (sandbox/setup-agent-namespaces! sci-ctx ec)
       (f sci-ctx ec)
-      (finally (ctx/stop-context! ec)))))
+      (finally (spindel/release-world! ec)))))
 
 (defn- eval-in [sci-ctx ec code]
-  (binding [rtc/*execution-context* ec]
-    (let [r (sandbox/eval-code sci-ctx code)]
-      (if (:success r) {:ok (:value r)} {:err (get-in r [:error :message])}))))
+  (let [r (sandbox/eval-code sci-ctx code :execution-context ec :timeout-ms 10000)]
+    (if (:success r) {:ok (:value r)} {:err (get-in r [:error :message])})))
 
 (deftest xml-parse-reads-no-uri
   (with-sandbox
@@ -109,25 +108,27 @@
                           (sci/eval-string* sci-ctx "(processes/directive! #uuid \"00000000-0000-0000-0000-000000000001\" {:type :continue :effects [{:op :extend-budget :dollars 1}]})")))))
 
 (deftest post-takes-its-author-from-the-runtime
-  (let [room (d/make-room {:id :hardening-post :store (memory/make)})
+  (let [room (d/make-room {:ctx (runtime/world) :id :hardening-post :store (memory/make)})
         acting (atom :var)
         post! ('post! (ns-kb/room-ops-map (:ctx room) nil
                                           (select-keys room [:id :incarnation])
                                           {:acting-agent #(deref acting)}))
         last-from #(:from (last (d/messages room {})))]
-    (testing "the acting agent is the author"
-      (post! (:id room) {:content "hello"})
-      (is (= :var (last-from))))
-    (testing "a claimed author is refused, not posted"
-      (doseq [claim [{:from :user} {:source-user "alice"} {:source-username "alice"}
-                     {:source-user-id 42}]]
-        (is (thrown-with-msg? Exception #"author from the runtime"
-                              (post! (:id room) (assoc claim :content "spoof")))))
-      (is (= :var (last-from))))
-    (testing "with no acting agent the sandbox is the author, never :user"
-      (reset! acting nil)
-      (post! (:id room) {:content "bare"})
-      (is (= :sandbox (last-from))))))
+    (try
+      (testing "the acting agent is the author"
+        (post! (:id room) {:content "hello"})
+        (is (= :var (last-from))))
+      (testing "a claimed author is refused, not posted"
+        (doseq [claim [{:from :user} {:source-user "alice"} {:source-username "alice"}
+                       {:source-user-id 42}]]
+          (is (thrown-with-msg? Exception #"author from the runtime"
+                                (post! (:id room) (assoc claim :content "spoof")))))
+        (is (= :var (last-from))))
+      (testing "with no acting agent the sandbox is the author, never :user"
+        (reset! acting nil)
+        (post! (:id room) {:content "bare"})
+        (is (= :sandbox (last-from))))
+      (finally (d/close-room! room)))))
 
 (defn- with-sys-conn [f]
   (let [cfg {:store {:backend :memory :id (random-uuid)}

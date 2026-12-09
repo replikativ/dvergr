@@ -1,15 +1,31 @@
 (ns dvergr.sandbox.work
-  "Room-owned capability boundary for SCI work-admission controllers.
+  "Room-owned work admission for agent SCI code: the `spindel.work`
+   namespace on Spindel (port step 6c, D4/W3).
 
-   Native Spindel controllers intentionally remain process-local. This namespace
-   gives them an opaque SCI handle, bounds their resource fan-out, and ties them
-   to the Room lifecycle so a discarded fork cannot leave work running on the
-   root executor. The registry contains handles only; semantic state and public
-   projections remain in Spindel."
-  (:require [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.work :as work]
+   A controller is one task in its room's runtime (`dvergr.discourse/
+   spawn-in!`): a fork-local child of the room's runtime owner, so no fork
+   inherits it (F9) and closing the room joins it. Values reach it through a
+   mailbox; each accepted value becomes an item task, a child of the
+   controller, that calls the work fn. It accepts a plain value or awaits a
+   task created by that invocation as owned work. Strategies:
+   - `:serial`   FIFO, one item at a time;
+   - `:parallel` FIFO, up to `:concurrency` items at a time;
+   - `:busy`     a value arriving while an item runs or waits is dropped;
+   - `:latest`   a new value cancels the running item and replaces a waiting
+                 one; it starts once the superseded item has ended.
+   `submit!`, `close!`, `cancel!`, `snapshot` and `completion` never wait, so
+   they work at the top level and in bodies; creating a controller starts
+   work in the room and is a host operation. Event taps are not ported
+   (decision W3) and refuse.
+
+   The room lifecycle registry stays: it bounds controllers per room, refuses
+   a stale incarnation, and fences a room's controllers at teardown
+   (`close-room-work!` cancels and joins them before a fork's quiescence is
+   sealed; `recover-room-work!` reopens admission after a failed teardown)."
+  (:require [org.replikativ.spindel.core :as spindel]
             [dvergr.room.registry :as room-registry]
-            [dvergr.runtime.ctx :as runtime-ctx]))
+            [dvergr.runtime.ctx :as runtime-ctx]
+            [dvergr.substrate.load :as load]))
 
 (def default-ceiling
   {:controllers 16
@@ -17,6 +33,11 @@
    :capacity 1024
    :ingress-capacity 1024
    :event-taps 8})
+
+;; the controller: its task, ingress mailbox and a host atom of counters
+;; and lifecycle (the controller task is the only writer of :active/:waiting/
+;; :phase after creation; submitters count :queued)
+(deftype Native [task ingress state])
 
 (deftype Controller [native room-id lifecycle-key generation owner-context taps ceiling])
 
@@ -59,11 +80,103 @@
     (throw (ex-info "Structured work admission requires a room-scoped SCI session"
                     {:type ::room-required}))))
 
-(defn- root-key [ctx]
-  (:fork-id (runtime-ctx/root-ctx ctx)))
+(defn- lifecycle-key
+  "Room admission is keyed by room id, as the host room registry is."
+  [_ctx room-id]
+  room-id)
 
-(defn- lifecycle-key [ctx room-id]
-  [(root-key ctx) room-id])
+(defn work-task?
+  "False for plain values, true for tasks owned by the current item body.
+   Other handles fail the item before they are demanded."
+  [x]
+  (when (spindel/handle? x)
+    (when-not (spindel/owned-task? x)
+      (throw (ex-info "Work must return a task owned by the item"
+                      {:type ::unowned-work-task})))
+    true))
+
+(defn- item!
+  "Start one item, a child of the calling run (the controller): a task
+   whose child `inner` calls the work fn and awaits what it returns. It
+   reports `[::done id outcome]` to the controller's `ingress` once it has
+   joined (`on-joined`): `inner`, its owned tasks and their offloads
+   have physically ended, also when it was cancelled. A cancellation alone
+   frees no slot: a cancelled item's waiters hear of it at once, while its
+   host work may still run (T14). Returns the item's task. (The controller
+   never awaits its children with `await-any`: that cancels the losing ones,
+   T6.)"
+  [ingress work-fn id value]
+  (let [outcome (atom :cancelled)
+        item (spindel/task
+              (let [inner (spindel/task (let [x (work-fn value)]
+                                          (if (work-task? x) (spindel/await x) x)))]
+                ;; a cancelled item runs no catch: its outcome stays :cancelled
+                (reset! outcome (try (spindel/await inner)
+                                     :completed
+                                     (catch Throwable t
+                                       (if (spindel/cancelled? t) :cancelled :failed))))))]
+    (spindel/on-joined item #(spindel/post! ingress [::done id @outcome]))
+    item))
+
+(defn- start-items
+  "Start waiting values while the strategy allows; returns [active waiting]."
+  [ingress strategy concurrency work-fn active waiting]
+  (loop [active active waiting waiting]
+    (if (and (seq waiting) (< (count active) concurrency)
+             (not (and (= :latest strategy) (seq active))))
+      (let [[id value] (peek waiting)]
+        (recur (assoc active id (item! ingress work-fn id value)) (pop waiting)))
+      [active waiting])))
+
+(defn- cancel-items! [active]
+  (doseq [inner (vals active)]
+    (try (spindel/cancel-task! inner) (catch Throwable _ nil))))
+
+(defn- control-task
+  "The controller: a task taking from its ingress (submissions, close and
+   cancel requests, item reports) and starting items; it ends when closed
+   and drained, or cancelled and joined. Its loop is lexically inside the
+   task body (effects are CPS breakpoints only there)."
+  [ingress state strategy concurrency work-fn]
+  (spindel/task
+   (loop [active {} waiting clojure.lang.PersistentQueue/EMPTY phase :open]
+     (let [[active waiting] (start-items ingress strategy concurrency work-fn active waiting)]
+       (swap! state assoc :active (count active) :waiting (count waiting) :phase phase)
+       (if (and (not= :open phase) (empty? active) (empty? waiting))
+         (swap! state assoc :phase :terminal)
+         (let [[op id x] (spindel/take! ingress)]
+           (case op
+             :submit
+             (if (not= :open phase)
+               (do (swap! state #(-> % (update :queued dec) (update :dropped inc)))
+                   (recur active waiting phase))
+               (do (swap! state update :queued dec)
+                   (case strategy
+                     :busy (if (or (seq active) (seq waiting))
+                             (do (swap! state update :dropped inc)
+                                 (recur active waiting phase))
+                             (recur active (conj waiting [id x]) phase))
+                     :latest (do (cancel-items! active)
+                                 (when (seq waiting) (swap! state update :dropped + (count waiting)))
+                                 (recur active (conj clojure.lang.PersistentQueue/EMPTY [id x]) phase))
+                     (recur active (conj waiting [id x]) phase))))
+             :close (recur active waiting (if (= :open phase) :closing phase))
+             :cancel (do (cancel-items! active)
+                         (swap! state update :dropped + (count waiting))
+                         (recur active clojure.lang.PersistentQueue/EMPTY :cancelling))
+             ::done (do (swap! state update x (fnil inc 0))
+                        (recur (dissoc active id) waiting phase)))))))))
+
+(defn- start-native!
+  "Spawn the controller task in `room`'s runtime."
+  [room strategy {:keys [concurrency capacity]} work-fn]
+  (let [state (atom {:strategy strategy :capacity capacity :queued 0 :active 0 :waiting 0
+                     :completed 0 :failed 0 :cancelled 0 :dropped 0 :phase :open})
+        ingress (spindel/mailbox (:ctx room))
+        task ((load/resolve! 'dvergr.discourse/spawn-in!)
+              room #(control-task ingress state strategy concurrency work-fn))]
+    (spindel/on-joined task #(swap! state assoc :phase :terminal :active 0 :waiting 0))
+    (Native. task ingress state)))
 
 (defn- bounded-opts [strategy ceiling opts]
   (let [allowed #{:concurrency :capacity :ingress-capacity}
@@ -91,7 +204,8 @@
                            :option option
                            :requested value
                            :ceiling (get ceiling limit)})))))
-    effective))
+    (cond-> effective
+      (#{:serial :latest :busy} strategy) (assoc :concurrency 1))))
 
 (defn- forget-controller! [^Controller controller]
   (locking lifecycle-lock
@@ -106,118 +220,171 @@
                  rooms)))))
   nil)
 
+(defn- admit!
+  "Check the room's lifecycle and ceiling and reserve a controller slot
+   (`reservation` counts until the controller replaces it). Under the lock."
+  [key room-id incarnation owner-context ceiling reservation]
+  (let [{:keys [state controllers generation]
+         lifecycle-owner :owner-context
+         :as lifecycle} (get @rooms* key)]
+    (when-not lifecycle
+      (throw (ex-info "Room work admission has no live lifecycle owner"
+                      {:type ::room-not-registered :room-id room-id})))
+    (when-not (= incarnation generation)
+      (throw (ex-info "SCI session belongs to a stale Room incarnation"
+                      {:type ::stale-room-incarnation :room-id room-id})))
+    (when-not (identical? lifecycle-owner owner-context)
+      (throw (ex-info "SCI session does not own this Room incarnation"
+                      {:type ::stale-room-incarnation :room-id room-id})))
+    (when-not (= :open state)
+      (throw (ex-info "Room work admission is closed for teardown"
+                      {:type ::admission-closed :room-id room-id})))
+    (when (>= (count controllers) (:controllers ceiling))
+      (throw (ex-info "SCI work-admission controller limit reached"
+                      {:type ::ceiling-exceeded
+                       :limit :controllers
+                       :ceiling (:controllers ceiling)})))
+    (swap! rooms* update-in [key :controllers] conj reservation)
+    generation))
+
 (defn create!
-  "Create and register an opaque, room-owned controller."
+  "Create and register an opaque, room-owned controller: a task in the
+   room's runtime (host only). The room's lifecycle lock is not held while
+   the room's owner starts it; a slot is reserved meanwhile. The work fn
+   returns a plain value or a fresh child task created during the call.
+   Keep that task and its effectful work owned by the item until it ends.
+   Returning a borrowed or already detached task fails the item. Transferring
+   ownership after acceptance is outside the work function contract.
+   Use task effects such as offload and await-op for native work."
   [room-id incarnation owner-context ceiling strategy opts work-fn]
   (ensure-room! room-id)
   (let [key (lifecycle-key owner-context room-id)
         ceiling (normalize-ceiling ceiling)
-        opts (bounded-opts strategy ceiling opts)]
-    (locking lifecycle-lock
-      (let [{:keys [state controllers generation]
-             lifecycle-owner :owner-context
-             :as lifecycle} (get @rooms* key)]
-        (when-not lifecycle
-          (throw (ex-info "Room work admission has no live lifecycle owner"
-                          {:type ::room-not-registered :room-id room-id})))
-        (when-not (= incarnation generation)
-          (throw (ex-info "SCI session belongs to a stale Room incarnation"
-                          {:type ::stale-room-incarnation :room-id room-id})))
-        (when-not (identical? lifecycle-owner owner-context)
-          (throw (ex-info "SCI session does not own this Room incarnation"
-                          {:type ::stale-room-incarnation :room-id room-id})))
-        (when-not (= :open state)
-          (throw (ex-info "Room work admission is closed for teardown"
-                          {:type ::admission-closed :room-id room-id})))
-        (when (>= (count controllers) (:controllers ceiling))
-          (throw (ex-info "SCI work-admission controller limit reached"
-                          {:type ::ceiling-exceeded
-                           :limit :controllers
-                           :ceiling (:controllers ceiling)})))
-        (let [native (binding [ec/*execution-context* owner-context]
-                       (work/work-admission (assoc opts :strategy strategy) work-fn))
-              controller (Controller. native room-id key generation owner-context
-                                      (atom #{}) ceiling)]
-          (swap! rooms* update-in [key :controllers] conj controller)
-          ;; A passive completion observer releases the allocation slot. It does
-          ;; not own/cancel the controller and cannot be abandoned by SCI.
-          (binding [ec/*execution-context* owner-context]
-            ((work/completion native)
-             (fn [_] (forget-controller! controller))
-             (fn [_] (forget-controller! controller))))
-          controller)))))
+        opts (bounded-opts strategy ceiling opts)
+        reservation (Object.)
+        generation (locking lifecycle-lock
+                     (admit! key room-id incarnation owner-context ceiling reservation))
+        release! #(locking lifecycle-lock
+                    (swap! rooms* (fn [rooms]
+                                    (if (contains? rooms key)
+                                      (update-in rooms [key :controllers] disj reservation)
+                                      rooms))))]
+    (try
+      (let [room (or (spindel/with-world owner-context (room-registry/lookup room-id))
+                     (throw (ex-info "Room work admission has no live lifecycle owner"
+                                     {:type ::room-not-registered :room-id room-id})))
+            native (start-native! room strategy opts work-fn)
+            controller (Controller. native room-id key generation owner-context (atom #{}) ceiling)
+            admitted? (locking lifecycle-lock
+                        (let [{:keys [state controllers] gen :generation} (get @rooms* key)]
+                          (when (and (= :open state) (= gen generation)
+                                     (contains? controllers reservation))
+                            (swap! rooms* update-in [key :controllers]
+                                   #(-> % (disj reservation) (conj controller)))
+                            true)))]
+        (if admitted?
+          ;; joining releases the controller's slot
+          (spindel/on-joined (.-task ^Native native) #(forget-controller! controller))
+          ;; the room began its teardown meanwhile: the controller never ran
+          ;; admitted work
+          (do (release!)
+              (spindel/cancel-task! (.-task ^Native native))
+              (throw (ex-info "Room work admission is closed for teardown"
+                              {:type ::admission-closed :room-id room-id}))))
+        controller)
+      (catch Throwable t
+        (release!)
+        (throw t)))))
 
 (defn submit!
-  ([controller value]
-   (work/submit! (native-controller controller) value))
+  "Hand `value` to the controller without waiting; returns its correlation
+   id, or nil when the controller is closed or its capacity is full."
+  ([controller value] (submit! controller (random-uuid) value))
   ([controller id value]
-   (work/submit! (native-controller controller) id value)))
+   (let [^Native n (native-controller controller)
+         ok? (fn [s] (and (= :open (:phase s)) (not (::closing s))
+                          (< (+ (:queued s) (:waiting s)) (:capacity s))))
+         [old _] (swap-vals! (.-state n) #(if (ok? %) (update % :queued inc) %))]
+     (when (ok? old)
+       (spindel/post! (.-ingress n) [:submit id value])
+       id))))
 
-(defn snapshot [controller]
-  (work/snapshot (native-controller controller)))
+(defn snapshot
+  "Counters and lifecycle of the controller, no live handles."
+  [controller]
+  (let [s @(.-state ^Native (native-controller controller))]
+    {:work/active (:active s) :work/queued (+ (:queued s) (:waiting s))
+     :work/strategy (:strategy s) :work/completed (:completed s) :work/failed (:failed s)
+     :work/cancelled (:cancelled s) :work/dropped (:dropped s)
+     :phase (:phase s) :terminal? (= :terminal (:phase s))}))
 
-(defn completion [controller]
-  (work/completion (native-controller controller)))
+(defn completion
+  "The controller's task (passive: awaiting it never cancels the
+   controller). A controller counts an item done, and frees its slot, only
+   once the item and its owned work have joined. The `close!` and
+   `cancel!` commands both drain the controller before it returns.
+   Direct task cancellation or world release can notify awaiters earlier.
+   Its physical end is its join (`spindel/on-joined`, `:terminal?` in
+   `snapshot`)."
+  [controller]
+  (.-task ^Native (native-controller controller)))
 
-(defn close! [controller]
-  (work/close! (native-controller controller)))
+(defn close!
+  "Stop admission; accepted values still run, then the controller ends."
+  [controller]
+  (let [^Native n (native-controller controller)
+        [old _] (swap-vals! (.-state n) assoc ::closing true)]
+    (when-not (::closing old) (spindel/post! (.-ingress n) [:close]))
+    nil))
 
-(defn cancel! [controller]
-  (work/cancel! (native-controller controller)))
+(defn cancel!
+  "Stop admission, drop waiting values, cancel running items; the controller
+   ends once they have joined."
+  [controller]
+  (let [^Native n (native-controller controller)]
+    (swap! (.-state n) assoc ::closing true)
+    ;; a released ingress (the room's world is being released, which cancels
+    ;; the controller's work itself) refuses the post: the join decides
+    (try (spindel/post! (.-ingress n) [:cancel])
+         (catch clojure.lang.ExceptionInfo e
+           (when-not (= ::spindel/released (:type (ex-data e))) (throw e))))
+    nil))
 
-(defn events! [^Controller controller]
-  (when-not (instance? Controller controller)
-    (native-controller controller))
-  (let [taps (.-taps controller)
-        ceiling (get (.-ceiling controller) :event-taps)]
-    (locking taps
-      (when (>= (count @taps) ceiling)
-        (throw (ex-info "SCI work-admission event-tap limit reached"
-                        {:type ::ceiling-exceeded
-                         :limit :event-taps
-                         :ceiling ceiling})))
-      (let [tap (work/events (.-native controller))]
-        (swap! taps conj tap)
-        tap))))
+(defn acting!
+  "Refuse operation `op` on `controller` unless the calling code acts in the
+   controller's own room world: a fork of it (a `:ctx` fork, a Run world, a
+   `:world-policy :fork` particle) must not drive the room's work, and a fresh
+   inference world is refused like any capability
+   (`runtime-ctx/selected-world`). Returns `controller`."
+  [controller op]
+  (let [^Controller c (if (instance? Controller controller)
+                        controller
+                        (throw (ex-info "Expected a spindel.work controller" {:type ::invalid-controller})))
+        owner (.-owner-context c)]
+    (when-not (identical? owner (runtime-ctx/selected-world owner))
+      (throw (ex-info (str "spindel.work/" op ": a controller belongs to its room's world; "
+                           "a fork of that world cannot drive it")
+                      {:type ::foreign-world :op op})))
+    c))
 
-(defn untap! [^Controller controller event-source]
-  (when-not (instance? Controller controller)
-    (native-controller controller))
-  (let [taps (.-taps controller)]
-    (locking taps
-      (when-not (contains? @taps event-source)
-        (throw (ex-info "Event source does not belong to this controller"
-                        {:type ::foreign-event-source})))
-      (work/untap-events! (.-native controller) event-source)
-      (swap! taps disj event-source)))
-  nil)
+(defn not-ported
+  "Event taps (`events`, `next-event`, `untap!`) are not ported to Spindel
+   (port step 6c, W3)."
+  [& _]
+  (throw (ex-info "spindel.work event taps are not available on this engine; use completion and snapshot"
+                  {:type ::not-ported})))
 
 (defn- cancel-controller! [^Controller controller]
-  (binding [ec/*execution-context* (.-owner-context controller)]
-    (work/cancel! (.-native controller))))
+  (cancel! controller))
 
 (defn- await-controller! [^Controller controller deadline-ms]
-  (let [settled (promise)
-        ctx (.-owner-context controller)]
-    (binding [ec/*execution-context* ctx]
-      ((work/completion (.-native controller))
-       #(deliver settled [:ok %])
-       #(deliver settled [:error %])))
-    (let [remaining (max 0 (- deadline-ms (System/currentTimeMillis)))
-          result (deref settled remaining ::timeout)]
-      (if (= ::timeout result)
-        (throw (ex-info "Room teardown timed out waiting for SCI work"
-                        {:type ::teardown-timeout
-                         :room-id (.-room-id controller)
-                         :snapshot (binding [ec/*execution-context*
-                                             (.-owner-context controller)]
-                                     (work/snapshot (.-native controller)))}))
-        (case (first result)
-          :ok nil
-          :error (throw (ex-info "SCI work controller failed during Room teardown"
-                                 {:type ::teardown-failed
-                                  :room-id (.-room-id controller)}
-                                 (second result))))))))
+  (let [^Native n (native-controller controller)
+        remaining (max 0 (- deadline-ms (System/currentTimeMillis)))]
+    (when-not (true? (spindel/await-joined (.-task n) remaining false))
+      (throw (ex-info "Room teardown timed out waiting for SCI work"
+                      {:type ::teardown-timeout
+                       :room-id (.-room-id controller)
+                       :snapshot (snapshot controller)})))))
 
 (defn close-room-work!
   "Fence, broadcast cancellation to, and join every SCI controller owned by
@@ -283,12 +450,7 @@
 (defn- register-room! [room]
   (let [room-id (:id room)
         owner-context (:ctx room)
-        registry-root (runtime-ctx/current-root)
-        owner-root (runtime-ctx/root-ctx owner-context)
-        _ (when-not (= (root-key registry-root) (root-key owner-root))
-            (throw (ex-info "Room must register in its execution tree's root registry"
-                            {:type ::registry-root-mismatch :room-id room-id})))
-        key (lifecycle-key registry-root room-id)
+        key (lifecycle-key owner-context room-id)
         incarnation (:incarnation room)]
     (locking lifecycle-lock
       (if-let [lifecycle (get @rooms* key)]
@@ -321,7 +483,7 @@
   ;; makes stale SCI sessions fail closed instead of attaching to a later Room
   ;; that happens to reuse the durable id.
   (locking lifecycle-lock
-    (swap! rooms* dissoc (lifecycle-key (runtime-ctx/current-root) room-id)))
+    (swap! rooms* dissoc (lifecycle-key nil room-id)))
   nil)
 
 ;; The safety hook runs before add-or-replace registration and may reject a

@@ -19,12 +19,11 @@
             [dvergr.web.server :as server]
             [dvergr.web.apps :as web-apps]
             [dvergr.principal :as principal]
-            [hiccup2.core :as h]
-            [org.replikativ.spindel.engine.context :as ctx])
+            [hiccup2.core :as h])
   (:import (java.io ByteArrayInputStream)))
 
 (defn- mock-daemon []
-  {:config {} :execution-ctx (ctx/create-execution-context) :status (atom :running)})
+  {:config {} :status (atom :running)})
 
 (defn- app
   ([] (app {}))

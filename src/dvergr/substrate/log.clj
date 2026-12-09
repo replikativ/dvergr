@@ -13,7 +13,9 @@
   (:require [taoensso.telemere :as tel]
             [taoensso.telemere.timbre :as tel-timbre]
             [taoensso.timbre :as timbre]
-            [dvergr.substrate.paths :as paths]))
+            [dvergr.substrate.paths :as paths]
+            [taoensso.trove :as trove]
+            [taoensso.trove.telemere :as trove-telemere]))
 
 (defn default-log-file
   "The default log path: `.dvergr/dvergr.log` under the project state root."
@@ -86,8 +88,8 @@
    ;; Trove (datahike's warnings, e.g. :datahike/value-caps-unset): into
    ;; Telemere, else its console backend prints them to stdout
   (try
-    (let [log-fn ((requiring-resolve 'taoensso.trove.telemere/get-log-fn))]
-      (alter-var-root (requiring-resolve 'taoensso.trove/*log-fn*) (constantly log-fn)))
+    (let [log-fn (trove-telemere/get-log-fn)]
+      (alter-var-root #'trove/*log-fn* (constantly log-fn)))
     (catch Throwable _ nil))
 
    ;; Timbre (datahike, other libs): redirect into Telemere

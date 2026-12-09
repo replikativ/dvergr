@@ -7,7 +7,9 @@
             [dvergr.ops :as ops]
             [dvergr.orchestration.daemon :as daemon]
             [dvergr.substrate.paths :as paths]
-            [dvergr.system.db :as sdb]))
+            [dvergr.system.db :as sdb]
+            [dvergr.system.rooms :as srooms]
+            [org.replikativ.spindel.core :as spindel]))
 
 (def ^:dynamic *daemon* nil)
 
@@ -31,18 +33,23 @@
 (deftest delete-archives-unarchive-restores-purge-removes
   (ops/invoke *daemon* dvergr.principal/local-principal :room/create {:slug "archived-room"})
   (ops/invoke *daemon* dvergr.principal/local-principal :room/post {:room "archived-room" :content "remember this"})
-  (let [before (messages "archived-room")]
+  (let [before (messages "archived-room")
+        room-id (:room/id (sdb/room-by-slug "archived-room"))
+        old-world (srooms/room-ctx-for room-id)]
     (is (seq before))
     (testing "delete archives: closed and not listed, the registry row kept"
       (is (= {:deleted "archived-room" :archived true}
              (select-keys (ops/invoke *daemon* dvergr.principal/local-principal :room/delete {:room "archived-room"}) [:deleted :archived])))
       (is (not (live? "archived-room")))
       (is (not (listed? "archived-room")))
+      (is (spindel/complete? old-world))
+      (is (nil? (srooms/room-ctx-for room-id)))
       (is (:room/archived-at (sdb/room-by-slug "archived-room"))))
     (testing "unarchive brings it back with its history"
       (ops/invoke *daemon* dvergr.principal/local-principal :room/unarchive {:room "archived-room"})
       (is (live? "archived-room"))
       (is (listed? "archived-room"))
+      (is (not (identical? old-world (srooms/room-ctx-for room-id))))
       (is (= (map :content before) (map :content (messages "archived-room")))))
     (testing "a purge refuses a room that is not archived, or unconfirmed"
       (is (thrown-with-msg? clojure.lang.ExceptionInfo #"not archived"

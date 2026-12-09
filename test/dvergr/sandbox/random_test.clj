@@ -1,7 +1,10 @@
 (ns dvergr.sandbox.random-test
   (:require [clojure.test :refer [deftest is testing]]
             [dvergr.sandbox :as sandbox]
-            [org.replikativ.spindel.engine.context :as ctx]))
+            [dvergr.runtime.ctx :as rctx]
+            [dvergr.sandbox.interpreters :as interpreters]
+            [org.replikativ.spindel.core :as spindel]
+            [sci.core :as sci]))
 
 (defn- value [interpreter runtime code]
   (let [r (sandbox/eval-code interpreter code :execution-context runtime)]
@@ -31,13 +34,13 @@
         "a static method taken as a value obeys the closed class")))
 
 (deftest seeded-random-in-session-and-managed-world
-  (let [runtime (ctx/create-execution-context)]
+  (let [runtime (rctx/world)]
     (try
       (testing "ordinary session"
         (check-random (sandbox/fork-for-session runtime) runtime))
       (testing "managed world"
-        (let [ref (sandbox/create-spindel-sci-world! runtime)
+        (let [ref (sandbox/register-interpreter! runtime)
               interpreter (sandbox/sci-context-in runtime ref)]
           (sandbox/setup-agent-namespaces! interpreter runtime)
           (check-random interpreter runtime)))
-      (finally (ctx/close-context! runtime)))))
+      (finally (spindel/release-world! runtime)))))

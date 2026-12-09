@@ -1,5 +1,6 @@
 (ns dvergr.catalog.fixture-pack-test
   (:require [clojure.test :refer [deftest is]]
+            [dvergr.runtime.ctx :as runtime]
             [dvergr.catalog.fixture-pack :as pack]
             [dvergr.catalog.room :as room]
             [dvergr.catalog.workspace :as workspace]
@@ -62,7 +63,7 @@
                       "cases/one/gold.edn" "{:secret \"held\"}"
                       "cases/two/fixture-pack.edn" (packed {"/docs/other.md" "not selected"}))
         b (room/bundle "read" source)
-        world (discourse/make-room {:id (keyword (str "fixture-pack-" (random-uuid)))
+        world (discourse/make-room {:ctx (runtime/world) :id (keyword (str "fixture-pack-" (random-uuid)))
                                     :store (memory/make)})]
     (try
       ((:prepare (room/world-setup b)) {:room world :environment {:environment/metadata {:case "one"}}})

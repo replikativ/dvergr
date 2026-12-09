@@ -9,7 +9,11 @@
             [dvergr.chat.schema :as schema]
             [dvergr.discourse :as d]
             [dvergr.room.store.memory :as memory]
-            [dvergr.agent.run :as run])
+            [dvergr.agent.run :as run]
+            [dvergr.runtime.bus-test :refer [new-bus]]
+            [dvergr.runtime.ctx :as rctx]
+            [dvergr.runtime.host :as host]
+            [org.replikativ.spindel.core :as spindel])
   (:import [java.util.concurrent CountDownLatch]))
 
 (defn- post-at-once!
@@ -33,8 +37,8 @@
                (swap! batches conj (count msgs))
                (swap! durable into (map :id msgs))
                (mapv (constantly :inserted) msgs))]
-    (reset! b (bus/create-bus {:durable-append! (fn [m] (first (hook [m])))
-                               :durable-append-batch! hook}))
+    (reset! b (new-bus {:durable-append! (fn [m] (first (hook [m])))
+                        :durable-append-batch! hook}))
     (let [msgs (mapv #(hash-map :id (random-uuid) :to :x :content %) (range 32))
           errors (post-at-once! @b msgs)]
       (is (every? nil? errors))
@@ -47,8 +51,8 @@
 (deftest a-failing-message-fails-only-its-post
   (let [bad (random-uuid)
         hook1 (fn [m] (if (= bad (:id m)) :failed :inserted))
-        b (bus/create-bus {:durable-append! hook1
-                           :durable-append-batch! (fn [msgs] (Thread/sleep 20) (mapv hook1 msgs))})
+        b (new-bus {:durable-append! hook1
+                    :durable-append-batch! (fn [msgs] (Thread/sleep 20) (mapv hook1 msgs))})
         msgs (into [{:id bad :to :x :content "bad"}]
                    (map #(hash-map :id (random-uuid) :to :x :content %) (range 7)))
         errors (post-at-once! b msgs)]
@@ -59,7 +63,7 @@
 
 (deftest quiesce-waits-for-posts-in-flight
   (let [entered (promise) release (promise)
-        b (bus/create-bus {:durable-append! (fn [_] (deliver entered true) @release :inserted)})
+        b (new-bus {:durable-append! (fn [_] (deliver entered true) @release :inserted)})
         posted (future (bus/post! b {:to :x :content "slow"}))]
     (is (true? (deref entered 2000 false)))
     (let [q (future (bus/quiesce! b) (count (bus/log b)))]
@@ -119,7 +123,7 @@
   ;; the written message must not be written again: a store reads it back as
   ;; a duplicate, and it would never be published
   (let [bad (random-uuid) entered (promise) release (promise)
-        b (bus/create-bus (held-store entered release #{bad}))
+        b (new-bus (held-store entered release #{bad}))
         good {:id (random-uuid) :to :x :content "good"}
         errors (post-behind-a-held-commit! b entered release [good {:id bad :to :x :content "bad"}])]
     (is (= 1 (count (remove nil? errors))) "only the bad post fails")
@@ -127,7 +131,7 @@
 
 (deftest a-failed-publication-answers-every-poster
   (let [entered (promise) release (promise)
-        b (bus/create-bus (held-store entered release #{}))
+        b (new-bus (held-store entered release #{}))
         boom (random-uuid)
         publish @#'bus/publish!]
     (with-redefs [bus/publish! (fn [bus msg] (if (= boom (:id msg)) (throw (ex-info "mailbox down" {})) (publish bus msg)))]
@@ -140,7 +144,7 @@
         (is (= 6 (count (bus/log b))) "the first post and the five others are published")))))
 
 (deftest a-repeated-id-in-a-batch-is-published-once
-  (let [room (d/make-room {:id (keyword (str "batch-dup-" (random-uuid))) :store (memory/make)})
+  (let [room (d/make-room {:ctx (rctx/world) :id (keyword (str "batch-dup-" (random-uuid))) :store (memory/make)})
         m (d/message :customer :agent "twice" nil {:role :user})]
     (try
       (d/post-batch! room [m m])
@@ -163,7 +167,7 @@
 (deftest a-store-without-batches-keeps-what-it-wrote-before-a-throw
   ;; the per-message fallback: a later message that throws must not cost
   ;; the earlier, written ones their publication
-  (let [room (d/make-room {:id (keyword (str "fallback-" (random-uuid))) :store (memory/make)})
+  (let [room (d/make-room {:ctx (rctx/world) :id (keyword (str "fallback-" (random-uuid))) :store (memory/make)})
         good (d/message :customer :agent "good" nil {:role :user})
         bad (d/message :customer :agent "bad" nil {:role :user :not-a-modelled-key true})]
     (try
@@ -192,7 +196,7 @@
   (let [root (d/message :customer :agent "root" nil {:role :user})
         parent (d/reply :agent :customer "parent" root)
         entered (promise) release (promise)
-        room (d/make-room {:id (keyword (str "pending-parent-" (random-uuid)))
+        room (d/make-room {:ctx (rctx/world) :id (keyword (str "pending-parent-" (random-uuid)))
                            :store (->HoldingMessageStore (memory/make) #(= (:id parent) (:id %)) entered release)})]
     (try
       (d/post! room root)
@@ -211,7 +215,7 @@
       (finally (d/close-room! room)))))
 
 (deftest a-failing-batch-leaves-nothing-admitted
-  (let [room (d/make-room {:id (keyword (str "batch-fail-" (random-uuid))) :store (memory/make)})
+  (let [room (d/make-room {:ctx (rctx/world) :id (keyword (str "batch-fail-" (random-uuid))) :store (memory/make)})
         bad (d/message :customer :agent "bad" nil {:role :user :not-a-modelled-key true})
         goods (repeatedly 3 #(d/message :customer :agent "good" nil {:role :user}))]
     (try
@@ -225,7 +229,7 @@
   ;; would make it durable after B, while the log has A before B. A fails.
   (let [a (random-uuid) bm (random-uuid) durable (atom []) entered (promise) release (promise)
         first? (atom true)
-        b (bus/create-bus
+        b (new-bus
            {:durable-append! (fn [m]
                                (when (compare-and-set! first? true false) (deliver entered true) @release)
                                (swap! durable conj (:id m)) :inserted)
@@ -247,7 +251,7 @@
 (deftest a-bus-without-a-store-never-waits-on-the-commit-lock
   ;; nothing to make durable: a post (also from the drain thread) is on the
   ;; log at once, whatever another thread holds
-  (let [b (bus/create-bus {})
+  (let [b (new-bus {})
         ^java.util.concurrent.locks.ReentrantLock lock (:commit-lock b)]
     (.lock lock)
     (try
@@ -258,9 +262,55 @@
 
 (deftest a-bus-with-only-the-batch-hook-persists-single-posts
   (let [durable (atom [])
-        b (bus/create-bus {:durable-append-batch! (fn [msgs] (swap! durable into (map :id msgs))
-                                                    (mapv (constantly :inserted) msgs))})
+        b (new-bus {:durable-append-batch! (fn [msgs] (swap! durable into (map :id msgs))
+                                             (mapv (constantly :inserted) msgs))})
         m {:id (random-uuid) :to :x :content "alone"}]
     (bus/post! b m)
     (is (= [(:id m)] @durable) "a single post is written through the batch hook")
     (is (= [(:id m)] (mapv :id (bus/log b))))))
+
+(deftest a-batch-that-threw-publishes-what-it-wrote
+  ;; the store committed, then the write threw (a lost acknowledgement): the
+  ;; per-message retry reads the messages back as duplicates, which this
+  ;; process never put on the log, so they are published (review item 3)
+  (let [written (atom #{}) entered (promise) release (promise) first? (atom true)
+        one (fn [m] (if (contains? @written (:id m)) :duplicate (do (swap! written conj (:id m)) :inserted)))
+        b (new-bus {:durable-append! (fn [m] (when (compare-and-set! first? true false) (deliver entered true) @release) (one m))
+                    :durable-append-batch! (fn [msgs] (run! one msgs) (throw (ex-info "acknowledgement lost" {})))})
+        msgs (mapv #(hash-map :id (random-uuid) :to :x :content %) (range 4))
+        errors (post-behind-a-held-commit! b entered release msgs)
+        log-ids (mapv :id (bus/log b))]
+    (is (every? nil? errors) "every post succeeds")
+    (is (= (set log-ids) @written) "every durable message is on the log")
+    (is (= (count log-ids) (count (set log-ids))) "once")))
+
+(deftest a-cancelled-poster-cannot-interrupt-the-commit
+  ;; A body's post waits for the committer; cancelling the body interrupts
+  ;; only its wait. Before, the poster's thread ran the commit, and the
+  ;; interrupt hit the store write after it had committed (review item 3).
+  (let [written (atom []) entered (promise) release (promise) first? (atom true)
+        write (fn [msgs]
+                (let [statuses (mapv (fn [m] (if (some #{(:id m)} @written)
+                                               :duplicate
+                                               (do (swap! written conj (:id m)) :inserted)))
+                                     msgs)]
+                  ;; written; the write returns only on `release`, and an
+                  ;; interrupt makes it throw (like an NIO channel)
+                  (when (compare-and-set! first? true false) (deliver entered true) @release)
+                  statuses))
+        b (new-bus {:durable-append! (fn [m] (first (write [m]))) :durable-append-batch! write})
+        body-id (random-uuid)
+        poster (spindel/with-world (:world b)
+                 (spindel/task (host/blocking (bus/post! b {:id body-id :to :x :content "body"}))))]
+    (is (true? (deref entered 2000 ::timeout)) "the body's post is being committed")
+    (let [others (mapv (fn [i] (future (try (bus/post! b {:id (random-uuid) :to :x :content i}) nil
+                                            (catch Throwable t t))))
+                       (range 4))]
+      (spindel/cancel-task! poster)
+      (is (true? (spindel/await-joined poster 2000 false)) "the cancelled poster stopped waiting")
+      (deliver release true)
+      (is (every? nil? (mapv #(deref % 5000 ::hung) others)) "the other posters succeed")
+      (let [log-ids (mapv :id (bus/log b))]
+        (is (= @written log-ids) "every durable message is on the log, in durable order")
+        (is (some #{body-id} log-ids) "the cancelled poster's message too")
+        (is (= (count log-ids) (count (set log-ids))) "once")))))

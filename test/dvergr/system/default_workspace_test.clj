@@ -4,15 +4,13 @@
             [dvergr.system.db :as db]
             [dvergr.system.rooms :as rooms]
             [dvergr.substrate.geschichte :as geschichte]
-            [org.replikativ.spindel.engine.context :as context]
-            [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.yggdrasil :as ygg]
+            [dvergr.substrate.systems :as systems]
             [yggdrasil.protocols :as p])
   (:import [java.nio.file Files]
            [java.nio.file.attribute FileAttribute]))
 
 (defn- fixture [f]
-  (let [ctx (context/create-execution-context)
+  (let [ctx (Object.) ; the room's world: only resolution sees it
         room (random-uuid) repository (random-uuid)
         registry {:system/id repository :system/type :repo :system/scope "/virtual/room-repo"}
         system {:id "room-repo-room-repo" :type :geschichte
@@ -27,13 +25,12 @@
                                      (is (= ::registry-snapshot snapshot))
                                      [registry])
                     rooms/room-ctx-for (fn [id] (when (= room id) ctx))
-                    ygg/registered-systems (fn []
-                                             (is (identical? ctx ec/*execution-context*))
-                                             {(:id system) system})
+                    systems/registered (fn [w & _]
+                                         (is (identical? ctx w) "resolved in the room's own world")
+                                         {(:id system) system})
                     p/system-id :id p/system-type :type
                     geschichte/gy-connection :conn geschichte/gy-workspace-id (constantly :fixture)]
-        (f {:ctx ctx :room room :repository repository :system system :registry registry}))
-      (finally (context/close-context! ctx)))))
+        (f {:ctx ctx :room room :repository repository :system system :registry registry})))))
 
 (deftest resolution-binds-the-explicit-repository-in-its-own-room-context
   (fixture
@@ -116,7 +113,7 @@
                       {"attached" (assoc system :id "room-repo-attached")}
                       {"one" system "two" system}
                       {"one" (assoc system :type :datahike)}]]
-       (with-redefs [ygg/registered-systems (constantly systems)]
+       (with-redefs [systems/registered (constantly systems)]
          (is (thrown? clojure.lang.ExceptionInfo (rooms/default-workspace room))))))))
 
 (deftest runtime-name-alone-does-not-prove-the-physical-store-binding
@@ -126,7 +123,7 @@
                    (atom {:config {:store {:backend :file :id (random-uuid) :path "/other/datahike"} :branch :db}})
                    (atom {:config {:store {:backend :memory :id (random-uuid)} :branch :db}})
                    (atom {:config {:store {:backend :file :path "/virtual/room-repo/datahike"} :branch :db}})]]
-       (with-redefs [ygg/registered-systems (constantly {"one" (assoc system :conn conn)})]
+       (with-redefs [systems/registered (constantly {"one" (assoc system :conn conn)})]
          (is (thrown? clojure.lang.ExceptionInfo (rooms/default-workspace room))))))))
 
 (deftest canonical-registry-aliases-cannot-share-physical-ownership
@@ -157,7 +154,7 @@
                          db/all-systems (constantly [registered
                                                      (assoc registry :system/id (random-uuid)
                                                             :system/scope (str right))])
-                         ygg/registered-systems (constantly {"one" runtime})]
+                         systems/registered (constantly {"one" runtime})]
              (is (thrown? clojure.lang.ExceptionInfo (rooms/default-workspace room)))))))
       (finally
         (Files/deleteIfExists alias)

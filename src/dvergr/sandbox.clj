@@ -9,16 +9,14 @@
             [dvergr.sandbox.ns.malli :as ns-malli]
             [sci.core :as sci]
             [sci.ctx-store :as sci-ctx-store]
+            [org.replikativ.spindel.sci :as spindel-sci]
+            [org.replikativ.spindel.host :as spindel-host]
+            [taoensso.telemere :as tel]
+            [dvergr.sandbox.interpreters :as interpreters]
             [sci.impl.utils :refer [clojure-core-ns]]
             [clojure.string :as str]
             [datahike.api :as dh]
-            [org.replikativ.spindel.engine.core :as rtc]
-            [org.replikativ.spindel.engine.impl.simple :as simple]
-            [org.replikativ.spindel.spin.core :as spin-core]
-            [org.replikativ.spindel.engine.component :as component]
-            [org.replikativ.spindel.sci.world :as sci-world]
-            [org.replikativ.spindel.yggdrasil :as ygg]
-            [org.replikativ.spindel.core :as sync]
+            [org.replikativ.spindel.core :as spindel]
             [dvergr.sci.clojure-test :as sci-test]
             [dvergr.sandbox.ns.intake :as ns-intake]
             [dvergr.sandbox.ns.codec :as ns-codec]
@@ -30,15 +28,20 @@
             [dvergr.sandbox.ns.doc :as ns-doc]
             [dvergr.sandbox.ns.datahike :as ns-datahike]
             [dvergr.sandbox.workspace :as workspace]
+            [dvergr.sandbox.retired :as retired]
             [dvergr.sandbox.ns.agent :as ns-agent]
             [dvergr.sandbox.ns.io :as ns-io]
             [dvergr.authority :as authority]
             [dvergr.effects :as effects]
             [dvergr.runtime.ctx :as runtime-ctx]
-            [dvergr.runtime.invocation :as invocation]
             [dvergr.runtime.allocation :as allocation]
             [dvergr.runtime.bounded-output :as output]
-            [dvergr.system.db :as sdb])
+            [dvergr.runtime.preparation :as preparation]
+            [dvergr.system.db :as sdb]
+            [dvergr.room.registry :as rreg]
+            [dvergr.substrate.config :as cfg]
+            [dvergr.substrate.geschichte :as geschichte]
+            [dvergr.system.rooms :as sys-rooms])
   (:import [java.lang.management ManagementFactory]))
 
 ;; ---------------------------------------------------------------------------
@@ -69,11 +72,6 @@
 (defn unregister-ns-injector! [f] (swap! ns-injectors* (fn [v] (vec (remove #{f} v)))) nil)
 
 (defn registered-ns-injectors [] @ns-injectors*)
-
-;; Lazy-load spindel SCI macro support to avoid compile-time dep
-(defn- spindel-sci-macro-ns []
-  (load/require! 'org.replikativ.spindel.sci.macro)
-  (find-ns 'org.replikativ.spindel.sci.macro))
 
 ;; ---------------------------------------------------------------------------
 ;; Base Context Creation
@@ -139,68 +137,80 @@
               split toString equals hashCode]
             (repeat true))}})
 
-(def ^:dynamic ^:private *awaited*
-  "The spins an evaluation blocked on with `deref` (an atom), or nil outside
-   an owned evaluation worker."
-  nil)
-
-(def ^:dynamic ^:private *evaluation-aborted?* nil)
-
-(defn- cancel-pending-spin! [world task]
-  (when world
-    (binding [rtc/*execution-context* world]
-      ;; Refuse already-cached nodes; this is not a cancellation/completion CAS.
-      (when-not (rtc/spin-current-result (spin-core/spin-id task))
-        (try (spin-core/cancel-spin! task) (catch Throwable _ nil))))))
-
-(defn- interrupted-cause? [error]
+(defn- interrupted-cause?
+  "Whether `error` comes from an interruption of its thread: an
+   InterruptedException in its causes, or the resource limits' interrupt
+   check (which clears the thread's flag)."
+  [error]
   (loop [cause error remaining 8]
     (when (and cause (pos? remaining))
       (or (instance? InterruptedException cause)
+          (= :thread-interrupt (:cause (ex-data cause)))
           (recur (.getCause ^Throwable cause) (dec remaining))))))
 
-(defn- waiting-on
-  "Call `f`, with `x` in `*awaited*` while `f` blocks on it: a deref that
-   returns (a cached spin, a timed deref that gave up) leaves no trace, one
-   that is interrupted stays recorded."
-  [x f]
-  (if (and *awaited* (instance? org.replikativ.spindel.spin.core.Spin x))
-    (let [entry (Object.) world rtc/*execution-context*
-          cancel-pending #(cancel-pending-spin! world x)]
-      (swap! *awaited* assoc entry x)
-      (try
-        (let [v (f)]
-          (when (and *evaluation-aborted?* (*evaluation-aborted?*))
-            (cancel-pending))
-          (swap! *awaited* dissoc entry)
-          v)
-        (catch Throwable error
-          ;; Cancel before SCI can catch the interrupt and continue. The
-          ;; supported Spin promise wait is interruptible. Cancellation can
-          ;; run user finally code, so it belongs on this still-owned worker,
-          ;; never on the deadline thread or under a retirement monitor.
-          (when (or (interrupted-cause? error)
-                    (.isInterrupted (Thread/currentThread))
-                    (and *evaluation-aborted?* (*evaluation-aborted?*)))
-            (cancel-pending))
-          (throw error))))
-    (f)))
+;; The stop of the evaluation running on this thread: `(stop)` throws when
+;; the evaluation must stop (deadline, cancel predicate, an interruption seen
+;; before), `(stop kind)` records why. A ThreadLocal, not a dynamic var: B10
+;; conveys dynamic bindings into the tasks an evaluation starts, and detached
+;; work must not inherit the evaluation's deadline.
+(def ^:private ^ThreadLocal evaluation-stop (ThreadLocal.))
+
+(defn- check-stop!
+  "Throw when the evaluation on this thread must stop. Only its own code:
+   a body's slice the engine runs on this thread (a world turn processed
+   inline by a host call of the evaluation, a task's finalizer when it
+   cancels one) belongs to that task, not to the evaluation."
+  []
+  (when-not (spindel/in-run?)
+    (when-let [stop (.get evaluation-stop)] (stop))))
+
+(defn- interrupted!
+  "The evaluation on this thread saw an interruption (`t`, the exception that
+   reports it): it stays stopped, also when its code catches the exception
+   and goes on."
+  [t]
+  (when-not (spindel/in-run?)
+    (when-let [stop (.get evaluation-stop)] (stop :interrupted t))))
+
+(def ^:private wait-slice-ms 50)
+
+(defn- host-wait
+  "Wait on this host thread for handle `h` (`spindel/value`), in slices that
+   re-check the evaluation's stop. With `timeout-ms`, returns `timeout-val`
+   when it passes. When the evaluation stops (deadline, cancel) or the
+   thread is interrupted, a task `h` names is cancelled before this throws:
+   the work an evaluation awaited stops with it."
+  [h timeout-ms timeout-val]
+  (when (spindel/in-run?)
+    (throw (ex-info "A blocking deref inside a body (B7): use await" {:type ::deref-in-body})))
+  (let [p (promise)
+        unawait (spindel/value-async h (fn [v err?] (deliver p [v err?])))
+        until (when timeout-ms (+ (System/nanoTime) (* 1000000 (long timeout-ms))))]
+    (try
+      (loop []
+        (check-stop!)
+        (let [left (if until (quot (- until (System/nanoTime)) 1000000) wait-slice-ms)
+              r (if (pos? left) (deref p (min left wait-slice-ms) ::pending) ::timeout)]
+          (cond
+            (identical? ::timeout r) (do (unawait) timeout-val)
+            (identical? ::pending r) (recur)
+            :else (let [[v err?] r] (if err? (throw v) v)))))
+      (catch Throwable t
+        (when (instance? InterruptedException t) (interrupted! t))
+        (when-not (realized? p)
+          (unawait)
+          (try (spindel/cancel-task! h) (catch Throwable _ nil)))
+        (throw t)))))
 
 (defn- sandbox-deref
-  "`clojure.core/deref` for the sandbox: a Spin it is blocked on when the
-   evaluation times out or is cancelled is cancelled too, so the computation
-   it was waiting for stops with the evaluation, not only its thread."
-  ([x] (waiting-on x #(deref x)))
-  ([x timeout-ms timeout-val] (waiting-on x #(deref x timeout-ms timeout-val))))
-
-(defn- cancel-awaited!
-  "Cancel the spins an interrupted evaluation was waiting for, in its world:
-   their computations (an inference's chains, say) stop with them."
-  [awaited execution-ctx]
-  (when execution-ctx
-    (binding [rtc/*execution-context* execution-ctx]
-      (doseq [s (vals @awaited)]
-        (cancel-pending-spin! execution-ctx s)))))
+  "`clojure.core/deref` for the sandbox. A handle (`@(task …)`, a
+   deferred, a signal) is a host wait (`spindel/value`); a task it waits for is
+   cancelled when the evaluation stops or is interrupted, so the computation
+   stops with the evaluation, not only its thread. Inside a body a blocking
+   deref is refused (B7: use `await`)."
+  ([x] (if (spindel/handle? x) (host-wait x nil nil) (deref x)))
+  ([x timeout-ms timeout-val]
+   (if (spindel/handle? x) (host-wait x timeout-ms timeout-val) (deref x timeout-ms timeout-val))))
 
 (defn- regex-result-snapshot
   "Snapshot matches from one finite input; never export a native Matcher cursor."
@@ -248,7 +258,7 @@
 
 (defn call-with-allocation-scope
   "Run direct SCI work in a fresh HOST allocation scope on its actual thread.
-   eval-code/start-evaluation! already provide this, including realization.
+   eval-code already provides this, including realization.
    Raw SCI embedders should use this around each top-level evaluation."
   [f]
   (allocation/call-with-scope f))
@@ -263,57 +273,21 @@
    Options: :max-bytes (default 4 GiB). Custom callbacks and explicit nil in
    create-base-ctx retain their existing behavior."
   [& {:keys [max-bytes] :or {max-bytes (* 4 1024 1024 1024)}}]
-  (allocation/interrupt-policy max-bytes))
-
-(defn make-timeout
-  "Start a watchdog daemon thread that interrupts the calling thread after timeout-ms.
-
-   Returns {:cancel! fn} — call cancel! when eval completes to stop the watchdog.
-   If you don't cancel and the timeout fires, the eval thread receives Thread.interrupt().
-
-   The interrupt signal is picked up by:
-     1. make-resource-limits check-fn (next SCI op after the interrupt is set)
-     2. Java blocking IO that checks the interrupt flag (sockets, NIO channels)
-     3. Thread.sleep / Object.wait inside JVM code
-
-   For non-interruptible blocking syscalls, pair with eval-code's :timeout-ms option
-   which uses future/deref as an outer fence.
-
-   Legacy standalone usage. eval-code uses the owned invocation guard instead.
-   Always cancel this helper before leaving the calling thread's operation:
-     (let [{:keys [cancel!]} (make-timeout 5000)]
-       (try (eval-code ctx code)
-            (finally (cancel!))))"
-  [timeout-ms]
-  (let [target     (Thread/currentThread)
-        cancelled? (atom false)
-        ;; Set true when the watchdog actually fired its interrupt (as
-        ;; opposed to being cancelled by `cancel!` after a clean
-        ;; completion). Callers use this to distinguish a
-        ;; watchdog-caused InterruptedException from one with another
-        ;; origin, so the timeout can be surfaced clearly rather than
-        ;; as a bare InterruptedException.
-        fired?     (atom false)
-        watchdog (doto (Thread.
-                        ^Runnable
-                        (fn []
-                          (try
-                            (Thread/sleep (long timeout-ms))
-                             ;; Timeout elapsed — signal the eval thread unless cancelled
-                            (locking cancelled?
-                              (when-not @cancelled?
-                                (reset! fired? true)
-                                (.interrupt target)))
-                            (catch InterruptedException _
-                               ;; Watchdog interrupted by cancel! — exit quietly
-                              nil)))
-                        "sci-sandbox-watchdog")
-                   (.setDaemon true)
-                   .start)]
-    {:cancel! (fn []
-                (locking cancelled? (reset! cancelled? true))
-                (.interrupt watchdog))
-     :fired?  (fn [] @fired?)}))
+  (let [limits (allocation/interrupt-policy max-bytes)]
+    (fn []
+      (if (spindel/in-run?)
+        ;; a run's slice, maybe another task's running inline on this
+        ;; thread: the thread's state (its interrupt flag, allocation scope,
+        ;; the evaluation's stop) is not its; only the slice budget applies
+        (spindel-sci/check-budget!)
+        (do
+          (try (limits)
+               (catch clojure.lang.ExceptionInfo e
+                 ;; it cleared the thread's flag: the evaluation stays stopped
+                 (when (= :thread-interrupt (:cause (ex-data e))) (interrupted! e))
+                 (throw e)))
+          ;; the deadline/cancellation of the evaluation on this thread
+          (check-stop!))))))
 
 ;; ---------------------------------------------------------------------------
 ;; IO Audit Log + Policies
@@ -381,7 +355,8 @@
     ;; clojure.test is always available — agents write tests via clojure_eval
     ;; and run them with (clojure.test/run-tests) inside SCI, fully isolated.
     ;; Use ctx-aware-test-namespace so run-tests can find vars via the real SCI ctx.
-    (sci/merge-opts ctx {:namespaces {'clojure.test (sci-test/ctx-aware-test-namespace ctx)}})
+    (sci/merge-opts ctx {:namespaces {'clojure.test (sci-test/ctx-aware-test-namespace ctx)}
+                         :fork-fns sci-test/clojure-test-fork-fns})
     ctx))
 
 (def ^:private base-context
@@ -392,82 +367,70 @@
 ;; Spindel SCI Context (Full FRP)
 ;; ---------------------------------------------------------------------------
 
-(defn create-spindel-sci-ctx
-  "Create an SCI context with full spindel macro support (spin/await/track).
+(def ^:dynamic *slice-budget-ms*
+  "The hard elapsed-time budget of one adapter activation of an agent task's
+   SCI code (spindel.sci `:slice-budget-ms`, spec Z#80), read when an interpreter
+   is created. It bounds how long effect-free SCI code holds its world: an
+   activation past it is aborted, its finalizers may be skipped, and its run
+   fails with `::spindel-sci/budget-exceeded`. 10 s: legitimate interpreted loops
+   of 20–30 M iterations took over 1 s in the probes, so 10 s leaves about
+   10× headroom, and it stays well below the evaluation timeout. Long
+   compute belongs in `offload` or in loops with effects."
+  10000)
 
-   Uses spindel's create-spin-macro-context which provides CPS-transformed
-   spin macro, await effect, and track effect inside SCI. This gives agents
-   full reactive programming capabilities in sandboxed code.
+(defn- slice-abandoned!
+  "spindel.sci `:on-abandon`: an activation was hard-aborted past its budget."
+  [{:keys [run-id regions budget-ms]}]
+  (tel/log! {:level :warn :id ::slice-abandoned
+             :data {:run-id run-id :regions-abandoned regions :budget-ms budget-ms}}
+            "An agent task's SCI code ran past its slice budget and was aborted; finalizers of its open regions were skipped"))
 
-   Args:
-     spindel-ctx - Spindel execution context (from create-execution-context or fork-context)
+(defn create-interpreter
+  "A fresh agent interpreter: a forkable SCI context (`:runtime-mode
+   :forkable`) with dvergr's base classes, core shims, denials, the workspace
+   `:load-fn`, the resource limits (which also stop an evaluation at its
+   deadline or cancellation) and Spindel's body surface
+   (`org.replikativ.spindel.sci`: `task`, `spin`, `await`, … in
+   `org.replikativ.spindel.core`; retired spellings are rejected with the
+   current name, see `dvergr.sandbox.retired`). Its resolver is the
+   registry's (`dvergr.sandbox.interpreters`): code resumes in the
+   interpreter registered for the world it runs in. Interop stays gated by the
+   class allowlist (no `:allow :all`). Agent task code has a hard slice
+   budget (`*slice-budget-ms*`). Not registered: see `register-interpreter!`."
+  []
+  (let [ctx (sci/init {:runtime-mode :forkable
+                       :classes base-classes
+                       :deny '[eval load-file clojure.core/eval clojure.core/load-file]
+                       :load-fn workspace/load-fn
+                       :namespaces {'clojure.core (core-extras)}
+                       :features #{:clj}
+                       :interrupt-fn (make-resource-limits)})
+        ctx (spindel-sci/install! ctx {:slice-budget-ms *slice-budget-ms*
+                                       :on-abandon slice-abandoned!})]
+    (spindel-sci/set-resolver! ctx (interpreters/resolver (interpreters/key-of ctx)))
+    (sci/merge-opts ctx {:namespaces {'clojure.test (sci-test/ctx-aware-test-namespace ctx)}
+                         :fork-fns sci-test/clojure-test-fork-fns})
+    ctx))
 
-   Returns an SCI context that supports:
-     (require '[org.replikativ.spindel.spin.cps :refer [spin]])
-     (require '[org.replikativ.spindel.effects.await :refer [await]])
-     (spin (let [x (await some-spin)] (* x 2)))"
-  [spindel-ctx]
-  (let [macro-ns (spindel-sci-macro-ns)
-        create-fn (ns-resolve macro-ns 'create-spin-macro-context)]
-    ;; Hand spindel the same make-resource-limits interrupt-fn the
-    ;; non-spindel base context uses. Without it the spindel-backed
-    ;; sandbox couldn't notice Thread.interrupt() at SCI fn-entry, so
-    ;; user-cancel only fired at the eval-code outer fence (~100ms
-    ;; minimum). With it, the interrupt unwinds at the next fn entry.
-    (create-fn {:runtime      spindel-ctx
-                :interrupt-fn (make-resource-limits)
-                ;; Pass the workspace :load-fn through to SCI's init so agents can
-                ;; `(require '[my.ns])` their OWN files from the room repo. (Needs
-                ;; spindel ≥ the version whose create-spin-macro-context accepts
-                ;; :sci-opts and merges it into sci/init.)
-                :sci-opts     {:load-fn workspace/load-fn}})))
-
-(defn create-spindel-sci-world!
-  "Create a fork-selected SCI interpreter component in `spindel-ctx`.
-
-   Returns a stable Spindel ComponentRef rather than the interpreter itself.
-   Resolve it with `sci-context-in`; a descendant execution context selects its
-   own SCI fork while the reference remains unchanged."
-  [spindel-ctx]
-  (let [ref (sci-world/create!
-             spindel-ctx
-             {:interrupt-fn (make-resource-limits)
-              :sci-opts {:load-fn workspace/load-fn}})
-        interpreter (sci-world/context-in spindel-ctx ref)]
-    ;; The world constructor starts from Spindel's SCI environment, not
-    ;; dvergr's plain base context. Restore the same safe classes/core shims and
-    ;; bind clojure.test to this interpreter before any descendant forks it.
-    (sci/merge-opts interpreter
-                    {:classes base-classes
-                     :namespaces {'clojure.core (core-extras)}})
-    (sci/merge-opts interpreter
-                    {:namespaces
-                     {'clojure.test
-                      (sci-test/ctx-aware-test-namespace interpreter)}})
-    ref))
+(defn register-interpreter!
+  "A fresh interpreter (`create-interpreter`) registered for world `w` as a
+   working context's heap (`:copy`: a managed fork copies it). Returns its
+   registry key, the stable ref a ChatContext keeps."
+  [w]
+  (interpreters/key-of (interpreters/register! (create-interpreter) w {:policy :copy})))
 
 (defn sci-context-in
-  "Resolve stable SCI world `ref` in `spindel-ctx`."
-  [spindel-ctx ref]
-  (when ref
-    (sci-world/context-in spindel-ctx ref)))
+  "The interpreter of key `ref` registered for exactly world `w`, else nil."
+  [w ref]
+  (interpreters/own ref w))
 
-(defn replace-spindel-sci-context!
-  "Publish a privately prepared interpreter under the same stable world ref.
-   The caller owns quiescence, expected-identity fencing and resource leases."
-  [spindel-ctx ref expected replacement]
-  (sci-world/replace-context! spindel-ctx ref expected replacement))
+(defn release-interpreter!
+  "Retire the interpreter of key `ref` registered for world `w` (if any).
 
-(defn release-spindel-sci-world!
-  "Remove stable SCI world `ref` from `spindel-ctx`.
-
-   This releases only the selected process-local interpreter realization. It is
-   deliberately separate from closing durable room resources: a forked room
-   may share a ChatContext identity while selecting an independent SCI heap."
-  [spindel-ctx ref]
-  (when ref
-    (binding [rtc/*execution-context* spindel-ctx]
-      (component/unregister! ref)))
+   This releases only the process-local interpreter. It is deliberately
+   separate from closing durable room resources."
+  [w ref]
+  (when ref (interpreters/release! ref w))
   nil)
 
 ;; ---------------------------------------------------------------------------
@@ -482,23 +445,23 @@
    - Changes don't affect other sessions
    - clojure.test run-tests/test-ns enumerate vars in THIS forked ctx
 
-   When spindel-ctx is provided, creates a spindel-backed SCI context
-   with full spin/await/track macro support instead of a plain SCI fork."
+   With a world, returns a fresh agent interpreter (`create-interpreter`)
+   registered for it (Spindel bodies; retired when the world completes).
+   It is private to that world: a managed fork (a `:ctx` Room fork, a Run)
+   refuses its code, unless `{:share-into-forks? true}` (the world needs a
+   dvergr token) lets managed descendants share it (port step 6d)."
   ([] (fork-for-session nil))
-  ([spindel-ctx]
-   (let [forked (if spindel-ctx
-                  (create-spindel-sci-ctx spindel-ctx)
-                  (sci/fork @base-context))]
-     ;; Spindel creates a fresh SCI context without the base classes OR the 1.11
-     ;; core shims — re-add both (else agents lose `(catch Throwable …)` +
-     ;; `(random-uuid)`/`(parse-long …)` in the real sandbox they actually run in).
-     (when spindel-ctx
-       (sci/merge-opts forked {:classes    base-classes
-                               :namespaces {'clojure.core (core-extras)}}))
-     ;; Re-bind high-level test runners to close over the forked ctx, not the base.
-     ;; Without this, run-tests would look up vars in the base context and find none.
-     (sci/merge-opts forked {:namespaces {'clojure.test (sci-test/ctx-aware-test-namespace forked)}})
-     forked)))
+  ([world] (fork-for-session world {}))
+  ([world {:keys [share-into-forks?]}]
+   (if world
+     (interpreters/register! (create-interpreter) world
+                             {:policy (if share-into-forks? :share :private)})
+     (let [forked (sci/fork @base-context)]
+       ;; Re-bind high-level test runners to close over the forked ctx, not the base.
+       ;; Without this, run-tests would look up vars in the base context and find none.
+       (sci/merge-opts forked {:namespaces {'clojure.test (sci-test/ctx-aware-test-namespace forked)}
+                               :fork-fns sci-test/clojure-test-fork-fns})
+       forked))))
 
 ;; ---------------------------------------------------------------------------
 ;; Evaluation
@@ -531,7 +494,7 @@
    (fn []
      (sci-ctx-store/with-ctx sci-ctx
        (sci/binding [sci/out stdout sci/err stderr]
-         (let [value (sci/eval-string* sci-ctx code)
+         (let [value (do (retired/check! code) (sci/eval-string* sci-ctx code))
                printed (when realize? (print-value value output-limit))]
            (cond-> {:value (if realize? (:text printed) value) :success true}
              (:truncated? printed) (assoc :value-truncated? true))))))))
@@ -548,153 +511,282 @@
            :data (when (instance? clojure.lang.ExceptionInfo error) (ex-data error))
            :stacktrace (when (instance? Exception error) (sci/stacktrace error))}})
 
-(defn start-evaluation!
-  "Start HOST-owned SCI evaluation with separate result and physical exit.
-   :with-interpreter is a trusted synchronous fn of [evaluate! control]. It
-   acquires the ORIGINAL application/actual Room lifetime and interpreter gate,
-   rechecks authority, then calls evaluate! with that interpreter at most once
-   on this actual worker. It retains ownership until evaluation and cleanup end.
+(defn- stop-result
+  "The result of an evaluation stopped by `kind` (:timeout, :cancelled or
+   :released, its world released)."
+  [kind timeout-ms entered?]
+  {:success false :partial? entered?
+   :error {:type (case kind :timeout "TimeoutException" "CancellationException")
+           :message (case kind
+                      :timeout (str "Timed out after " timeout-ms "ms")
+                      :released "Evaluation was cancelled: its world was released"
+                      "Evaluation was cancelled")
+           :data {:cause kind :timeout-ms timeout-ms}}})
 
-   control contains HOST-only check!/entered?/aborted?/reason/cancel!/cancel-awaited!
-   callbacks, never sandbox or transport values. A timed-out result can arrive
-   before physical exit; retain/quarantine the interpreter until its real exit.
-   Only work this invocation actually awaited is cancellation-tracked. Arbitrary
-   detached computation is not an implicitly joined task tree.
+(defn- release-watcher!
+  "A task of world `w` that waits forever: it joins only when cancelled, by
+   the world's release or by `stop-watching!` at the evaluation's end. Its
+   join calls `(on-join)`, which acts only while the evaluation runs.
 
-   Options: timeout-ms (includes queue/admission), cancel?, realize?, bounded
-   output-limit (default64K), execution-context, with-interpreter, trusted executor.
-   Saving/reading source never invokes this entrypoint."
-  [code {:keys [with-interpreter timeout-ms cancel? realize? output-limit execution-context executor]
-         :or {output-limit 65536} :as options}]
-  (when-not (and (string? code) (fn? with-interpreter)
-                 (every? #{:with-interpreter :timeout-ms :cancel? :realize? :output-limit :execution-context :executor}
-                         (keys options)))
-    (throw (ex-info "Invalid owned SCI evaluation" {:type ::invalid-evaluation})))
-  (let [stdout (output/create output-limit) stderr (output/create output-limit)
-        cancelled-result
-        (fn [{:keys [kind body-entered?]}]
-          (captured-output
-           stdout stderr
-           {:success false :partial? body-entered?
-            :error {:type (case kind :timeout "TimeoutException" :rejected "RejectedExecutionException"
-                                "CancellationException")
-                    :message (case kind :timeout (str "Timed out after " timeout-ms "ms")
-                                   :rejected "Evaluation dispatch was refused" "Evaluation was cancelled")
-                    :data {:cause kind :timeout-ms timeout-ms}}}))
-        native
-        (invocation/start!
-         (fn [native]
-           (when (simple/on-drain-thread?)
-             (throw (ex-info "SCI evaluation requires a native worker" {:type ::engine-thread})))
-           ;; Dynamic engine markers travel with bound-fn. They are not proof
-           ;; this executor thread is draining; the physical thread guard above
-           ;; is. Do not carry a caller's drain marker into blocking user code.
-           (binding [rtc/*spin-id* nil simple/*in-drain?* false]
-             (let [thread (Thread/currentThread) forwarding (volatile! :open)
-                   awaited (atom {}) eval-context (atom nil)
-                   current! (fn []
-                              (when-not (and (identical? thread (Thread/currentThread))
-                                             (not= :closed @forwarding))
-                                (throw (ex-info "Evaluation callback is no longer owned"
-                                                {:type ::stale-evaluation-callback}))))
-                   cancel-awaited (fn [] (current!) (cancel-awaited! awaited @eval-context))
-                   control {:check! #(do (current!) (invocation/check! native))
-                            :aborted? #(invocation/aborted? native)
-                            :reason #(invocation/reason native)
-                            :entered? #(invocation/body-entered? native)
-                            :cancel! #(invocation/cancel! native %)
-                            :cancel-awaited! cancel-awaited}
-                   evaluate
-                   (fn [sci-ctx]
-                     (current!)
-                     (when-not (= :open @forwarding)
-                       (throw (ex-info "Evaluation callback already entered" {:type ::duplicate-evaluation})))
-                     (invocation/check! native)
-                     (vreset! forwarding :entered)
-                     (let [body (fn []
-                                  (reset! eval-context rtc/*execution-context*)
-                                  (binding [*awaited* awaited
-                                            *evaluation-aborted?* #(invocation/aborted? native)]
-                                    (try
-                                      (let [result (invocation/with-deadline!
-                                                     native
-                                                     #(captured-output
-                                                       stdout stderr
-                                                       (metered (fn []
-                                                                  (try (eval-value! sci-ctx code (:writer stdout) (:writer stderr)
-                                                                                    realize? output-limit)
-                                                                       (catch Throwable error (evaluation-error error)))))))]
-                                        ;; The owning wrapper sees the same
-                                        ;; classified stop receipt as the caller.
-                                        (if (invocation/aborted? native)
-                                          (:result (invocation/result-now native)) result))
-                                      (catch Throwable error
-                                        (if (invocation/aborted? native)
-                                          (:result (invocation/result-now native))
-                                          (captured-output stdout stderr (evaluation-error error))))
-                                      (finally
-                                        (when (invocation/aborted? native) (cancel-awaited))))))]
-                       (try
-                         (if execution-context
-                           (binding [rtc/*execution-context* execution-context] (body))
-                           (body))
-                         (finally (vreset! forwarding :completed)))))]
-               (try
-                 (let [result (with-interpreter evaluate control)]
-                   (when (and (= :open @forwarding) (not (invocation/aborted? native)))
-                     (throw (ex-info "Owned evaluation never selected an interpreter"
-                                     {:type ::evaluation-not-entered})))
-                   (when-not (and (map? result) (boolean? (:success result)))
-                     (throw (ex-info "Owned evaluation wrapper returned no result map"
-                                     {:type ::invalid-evaluation-result})))
-                   result)
-                 (finally (vreset! forwarding :closed))))))
-         {:timeout-ms timeout-ms :cancel? cancel? :cancel-result cancelled-result :executor executor})]
-    {:id (:id native) ::invocation native}))
+   Its registration is acknowledged: the watcher and its join callback are
+   made in one host item of `w`, and the caller waits for that item. Under
+   `spindel/without-inline-turns` a creation the caller only queued could be
+   refused at item time by a release queued ahead of it, leaving an unbound
+   handle whose join never comes; here a release that came first refuses the
+   item itself (`::released`), which the caller treats as the release."
+  [w on-join own-watcher!]
+  (spindel/host-call!
+   w
+   (fn []
+     (let [never (spindel/with-world w (spindel/deferred))
+           t (spindel/with-world w (spindel/task (spindel/await never)))]
+       (try
+         (spindel/on-joined t on-join)
+         (finally (own-watcher! t)))))))
 
-(defn await-evaluation!
-  "One caller receipt. worker-finished? is physical acknowledgement as observed
-   at delivery, not a claim that every asynchronous effect has been joined."
-  [handle]
-  (let [result (invocation/await! (::invocation handle))]
-    (assoc result :invocation-id (:id handle)
-           :worker-finished? (invocation/finished? (::invocation handle))
-           :evaluation-entered? (invocation/body-entered? (::invocation handle)))))
+(defn- stop-watching! [watcher]
+  (when watcher
+    (try (spindel/cancel-task! watcher) (catch Throwable _ nil))))
 
-(defn cancel-evaluation! [handle]
-  (invocation/cancel! (::invocation handle))
-  handle)
-
-(defn join-evaluation! [handle timeout-ms]
-  (invocation/join! (::invocation handle) timeout-ms))
-
-(defn evaluation-finished? [handle]
-  (invocation/finished? (::invocation handle)))
+(declare eval-code*)
 
 (defn eval-code
-  "Evaluate in the selected SCI/Spindel world. A timed or cancellable call has a
-   bounded result fence, which is NOT physical worker completion. Consumers that
-   own native Room/application resources use start-evaluation! and retain those
-   owners through actual worker exit. Untimed calls remain synchronous.
+  "Evaluate `code` in interpreter `sci-ctx`, inline on the calling thread:
+   the host work of the caller's task (K4), so cancelling that task interrupts
+   it and the task joins once the evaluation has exited. Refused inside a
+   body (B7).
 
-   Options: timeout-ms, cancel?, realize?, execution-context. Captured output is
-   bounded while written; truncation flags accompany captured text. realize?
-   prints the value INSIDE the interpreter scope, using current print limits."
-  [sci-ctx code & {:keys [timeout-ms cancel? realize? execution-context]}]
-  (if (or timeout-ms cancel?)
-    (let [handle (start-evaluation! code {:timeout-ms timeout-ms :cancel? cancel? :realize? realize?
-                                          :execution-context execution-context
-                                          :with-interpreter (fn [evaluate _] (evaluate sci-ctx))})]
-      ;; Preserve the legacy result-map facade without implying native ownership.
-      (invocation/await! (::invocation handle)))
-    (let [stdout (output/create) stderr (output/create)
-          body #(captured-output stdout stderr
-                                 (metered (fn []
-                                            (try (eval-value! sci-ctx code (:writer stdout) (:writer stderr) realize? 65536)
-                                                 (catch Throwable error (evaluation-error error))))))]
-      (if execution-context
-        (binding [rtc/*execution-context* execution-context] (body))
-        (body)))))
+   `spindel/with-world` selects `:execution-context`, else the world the
+   interpreter is registered in, so a `(task …)` the code starts runs there.
+
+   Options: `:timeout-ms` (a deadline: interpreted fn entries and sandbox
+   derefs check it, and an owned timer task interrupts a blocking host call),
+   `:cancel?` (polled at the same points), `:caller-cancelled?` (whether the
+   caller's task was cancelled: an interruption pending when the evaluation
+   ends that merged with the deadline timer's is the caller's when it says
+   so), `:realize?` (print the value
+   inside the interpreter, bounded), `:output-limit` (captured output bound,
+   default 64K). A deadline or cancel cancels the task a sandbox deref is
+   waiting for. The result is returned once the code has stopped; a stopped
+   evaluation answers a TimeoutException/CancellationException map with
+   `:partial?` and the output captured so far.
+
+   The evaluation runs no inline turns (`spindel/without-inline-turns`, spec H2,
+   Z#79): its host operations are handed to their world's drainer, so no
+   other task's slice runs on its thread with its interrupt, allocation scope
+   or stop."
+  [sci-ctx code & opts]
+  (when (spindel/in-run?)
+    (throw (ex-info "SCI evaluation is host work: it cannot run inside a body"
+                    {:type ::engine-thread})))
+  (spindel/without-inline-turns #(apply eval-code* sci-ctx code opts)))
+
+(defonce ^:private document-sessions (atom {}))
+
+(defn- document-key [room party]
+  [(:incarnation room) party])
+
+(defn- retire-document-ref! [room key ref]
+  (swap! document-sessions
+         #(if (= ref (get % key)) (dissoc % key) %))
+  (release-interpreter! (:ctx room) ref))
+
+(defn- retire-document-or-retain! [lease key ref on-cleanup-held!]
+  (try
+    (retire-document-ref! (:room lease) key ref)
+    (catch Throwable error
+      (let [cleanup (preparation/retain-host-cleanup!
+                     lease {ref ref}
+                     #(retire-document-ref! (:room lease) key %))]
+        (when on-cleanup-held! (on-cleanup-held! (:join! cleanup)))
+        (tel/log! {:level :warn :id ::document-cleanup-held
+                   :data {:room (:id (:room lease)) :error (ex-message error)}})))))
+
+(defn retire-document-session!
+  "Retire the session of this exact Room and party only if `ref` is still
+   selected. Host only. Returns true if retirement was selected, else false."
+  [room party ref]
+  (let [key (document-key room party)]
+    (preparation/with-host-operation!
+      room {:exclusive-key [::document party]}
+      (fn [lease]
+        (if (and ref (= ref (get @document-sessions key)))
+          (do (retire-document-or-retain! lease key ref nil) true)
+          false)))))
+
+(defn eval-document!
+  "Evaluate in the exact Room and party's private document session, on the
+   calling host worker. A fork gets an independent session. Requires a finite
+   positive `:timeout-ms` and `:authorize!` (zero arguments, throws on refusal).
+   Optional `:configure!` installs trusted SCI bindings before evaluation.
+   Returns the eval-code result with the selected `:session-ref`. An entered
+   error, cancellation or partial adapter result retires that ref and sets
+   `:session-quarantined?`. `:on-cleanup-held!`, if given, receives the join
+   function of any retained cleanup for an outer application owner."
+  [room party code {:keys [authorize! configure! timeout-ms on-cleanup-held!] :as opts}]
+  (when-not (and (some? party) (fn? authorize!) (pos-int? timeout-ms))
+    (throw (ex-info "Document evaluation requires a party, authorization and a finite timeout"
+                    {:type ::invalid-document-evaluation})))
+  (let [key (document-key room party)
+        w (:ctx room)]
+    (preparation/with-host-operation!
+      room {:exclusive-key [::document party]}
+      (fn [lease]
+        (authorize!)
+        (preparation/with-host-current! lease (constantly nil))
+        (let [ref (or (get @document-sessions key)
+                      (let [ref (interpreters/key-of (fork-for-session w))]
+                        (swap! document-sessions assoc key ref)
+                        ref))
+              interpreter (sci-context-in w ref)
+              cancelled? #(= :cancelled @(:state lease))
+              quarantine? (volatile! true)]
+          (try
+            (when configure! (configure! interpreter))
+            (let [result (eval-code interpreter code
+                                    (assoc (select-keys opts [:timeout-ms :realize? :output-limit])
+                                           :execution-context w :cancel? cancelled?
+                                           :caller-cancelled? cancelled?))
+                  result (try
+                           (preparation/with-host-current! lease (constantly result))
+                           (catch clojure.lang.ExceptionInfo e
+                             (if (= ::preparation/stale-host-operation (:type (ex-data e)))
+                               (merge (select-keys result [:stdout :stderr])
+                                      (stop-result :cancelled timeout-ms true))
+                               (throw e))))]
+              (vreset! quarantine? (or (not (:success result)) (:partial? (:value result))))
+              (assoc result :session-ref ref :session-quarantined? (boolean @quarantine?)))
+            (finally
+              (when @quarantine?
+                (retire-document-or-retain! lease key ref on-cleanup-held!)))))))))
+
+(rreg/add-pre-unregister-hook!
+ ::document-sessions
+ (fn [room]
+   (preparation/drain-room! room)
+   (let [entries (into {} (for [[[incarnation _ :as key] ref] @document-sessions
+                                :when (= (:incarnation room) incarnation)]
+                            [key [key ref]]))]
+     (when (seq entries)
+       (preparation/retain-room-cleanup! room entries
+                                         (fn [[key ref]] (retire-document-ref! room key ref)))
+       (preparation/drain-room! room)))))
+
+(defn- eval-code*
+  [sci-ctx code & {:keys [timeout-ms cancel? caller-cancelled? realize? execution-context output-limit]
+                   :or {output-limit 65536}}]
+  (let [world (or execution-context (interpreters/world-of sci-ctx))
+        stdout (output/create output-limit) stderr (output/create output-limit)
+        thread (Thread/currentThread)
+        deadline (when timeout-ms (+ (System/nanoTime) (* 1000000 (long timeout-ms))))
+        state (Object.)
+        reason (volatile! nil)          ; :timeout | :cancelled | :interrupted, the first
+        running? (volatile! true)
+        watcher (volatile! nil)
+        ;; Interrupting host-call! does not retract its queued item. Hand off
+        ;; the handle to the evaluation, or cancel it here if cleanup won.
+        own-watcher! (fn [task]
+                       (when-not (locking state
+                                   (when @running?
+                                     (vreset! watcher task)))
+                         (stop-watching! task)))
+        stop! (fn [kind] (locking state
+                           (when @running?
+                             (when-not @reason (vreset! reason kind))
+                             true)))
+        polled (volatile! (System/nanoTime))
+        ;; the interruptions the evaluation observed (each consumed the
+        ;; thread's flag once), by the exception that reported it
+        observed (java.util.Collections/newSetFromMap (java.util.IdentityHashMap.))
+        observe! (fn [t]
+                   (when-not (loop [c t n 8]
+                               (when (and c (pos? n))
+                                 (or (.contains observed c) (recur (.getCause ^Throwable c) (dec n)))))
+                     (.add observed t))
+                   (stop! :interrupted))
+        stop (fn
+               ([kind t] (when (= :interrupted kind) (observe! t)))
+               ([]
+                (let [now (System/nanoTime)]
+                  (cond
+                    (and deadline (not (pos? (- deadline now)))) (stop! :timeout)
+                   ;; the predicate reads world state: at most every 50 ms
+                    (and cancel? (> (- now @polled) 50000000))
+                    (do (vreset! polled now) (when (cancel?) (stop! :cancelled)))))
+                (when @reason
+                  (throw (ex-info "Evaluation stopped" {:type ::stopped :cause @reason})))))
+        ;; sticky states, each recorded before its own interrupt: the host
+        ;; deadline timer's, the release watcher's; `sent` counts the
+        ;; interrupts this evaluation sent its own thread (interrupts coalesce,
+        ;; so the caller's interruption is told from ours by counting)
+        timed-out? (volatile! false)
+        released? (volatile! false)
+        sent (volatile! 0)
+        ;; stop the evaluation and interrupt a blocking host call, unless it
+        ;; is over: the deadline (a host timer, off the world: it fires also
+        ;; while the world is busy) or the world's release
+        expire! (fn [kind]
+                  (locking state
+                    (when @running?
+                      (case kind :timeout (vreset! timed-out? true) :released (vreset! released? true))
+                      (when (nil? @reason)
+                        (vreset! reason kind)
+                        (vswap! sent inc)
+                        (.interrupt thread)))))
+        stopped-result #(captured-output stdout stderr (stop-result @reason timeout-ms %))]
+    (if (and cancel? (cancel?))
+      (do (stop! :cancelled) (stopped-result false))
+      (let [timer (when deadline
+                    (spindel-host/schedule! (max 0 (inc (quot (- deadline (System/nanoTime)) 1000000)))
+                                            #(expire! :timeout)))
+            prev (.get evaluation-stop)]
+        (try
+          (.set evaluation-stop stop)
+          (when (and world (not @reason))
+            (try
+              (release-watcher! world (fn [] (expire! :released)) own-watcher!)
+              (catch InterruptedException e (observe! e))
+              (catch clojure.lang.ExceptionInfo e
+                (if (= ::spindel/released (:type (ex-data e)))
+                  (expire! :released)
+                  (throw e)))))
+          (let [entered? (nil? @reason)
+                result (when entered?
+                         (captured-output
+                          stdout stderr
+                          (metered (fn []
+                                     (try (spindel/with-world world
+                                            (eval-value! sci-ctx code (:writer stdout) (:writer stderr)
+                                                         realize? output-limit))
+                                          (catch Throwable error
+                                            (when (interrupted-cause? error) (observe! error))
+                                            (if @reason {:success false} (evaluation-error error))))))))]
+            (case @reason
+              nil result
+              ;; the caller's task was cancelled: its interruption stays one
+              :interrupted (throw (InterruptedException. "Evaluation interrupted"))
+              (stopped-result entered?)))
+          (finally
+            (.set evaluation-stop prev)
+            (locking state (vreset! running? false))
+            ;; the host calls below run with the interrupt status cleared;
+            ;; it is restored unless only our own interrupts set it. Each of
+            ;; ours is observed at most once: beyond them, an observed or a
+            ;; still pending interruption is the caller's (one arriving before
+            ;; ours were observed merges with them; `caller-cancelled?` tells)
+            (let [pending? (Thread/interrupted)
+                  n (.size observed)
+                  k (long @sent)]
+              (when timer (spindel-host/unschedule! timer))
+              ;; queued (no inline turns): its join finds the evaluation over
+              (stop-watching! @watcher)
+              (when (or (= :interrupted @reason)
+                        (if (pos? k)
+                          (or (> n k) (and pending? (>= n k))
+                              (and pending? caller-cancelled?
+                                   (try (caller-cancelled?) (catch Throwable _ false))))
+                          pending?))
+                (.interrupt thread)))))))))
 
 (defn eval-forms
   "Evaluate multiple forms sequentially in the same context.
@@ -780,7 +872,7 @@
                    "(dvergr.codec/base64-encode s)  (dvergr.codec/url-encode s)  (dvergr.codec/strip-tags html)"]
    "dvergr.room" ["YOUR room: *kb*/*room* conns, databases, fork!/merge!, post to other rooms, + queries"
                   "(dvergr.room/kb-search \"datahike\")  (dvergr.room/post! \"research\" {:content \"found a lead\"})"]
-   "dvergr.mail" ["YOUR room's attached mailbox conn (`*inbox*`, fork-aware; nil if none). Read helpers are seed source."
+   "dvergr.mail" ["YOUR room's attached mailbox: `(dvergr.mail/inbox)` is its conn (fork-aware; nil when none is attached); `*inbox*` is the same live handle (a deref fails while none is attached). Read helpers are seed source."
                   "(require '[dvergr.mail.inbox]) (dvergr.mail.inbox/recent :limit 10)"]
    "dvergr.intake" ["read-only world sources as require-able SOURCE (dvergr/intake/*.clj — read/extend): hn github sec stock rss arxiv wikidata …"
                     "(require '[dvergr.intake.hn]) (dvergr.intake.hn/search-stories \"clojure\")"]
@@ -794,10 +886,10 @@
                        "(dvergr.scheduler/create {:agent-id :var :schedule {:every :hour :n 4} :code \"(require 'my.ns)(my.ns/run!)\" :description \"…\"})  (dvergr.scheduler/list)  (dvergr.scheduler/cancel id)"]
    "dvergr.tasks"    ["the shared task ledger — list/accept/complete work items"
                       "(dvergr.tasks/list)   (dvergr.tasks/complete! id \"what was done\")"]
-   "dvergr.agent"    ["program specialized agents as immutable rosters; define content-addressed verified environments as portable data; exact programs are {:kind :echo :delay-ms n}, {:kind :scripted :delay-ms n :reply value}, or {:kind :llm ...}; hire! starts a durable Run with an explicit result Spin"
-                      "join with result-spin; for a first-result race that really cancels losing Runs: (require '[org.replikativ.spindel.spin.cps :refer [spin]] '[org.replikativ.spindel.effects.await :refer [await]]) (let [team (-> (dvergr.agent/roster) (dvergr.agent/make-agent {:id :fast :program {:kind :scripted :delay-ms 10 :reply :fast}}) (dvergr.agent/make-agent {:id :slow :program {:kind :scripted :delay-ms 5000 :reply :slow}})) a (dvergr.agent/hire! team :fast {:task :solve}) b (dvergr.agent/hire! team :slow {:task :solve})] @(spin (-> (await (spindel.comb/race (dvergr.agent/owned-result-spin a) (dvergr.agent/owned-result-spin b))) :run/value)))"]
+   "dvergr.agent"    ["program specialized agents as immutable rosters; define content-addressed verified environments as portable data; exact programs are {:kind :echo :delay-ms n}, {:kind :scripted :delay-ms n :reply value}, or {:kind :llm ...}; hire! starts a durable Run (at the top level, not inside a task) and returns a handle: @(agent/result h) waits for its result"
+                      "a first-result race that cancels the losing Runs: (require '[dvergr.agent :as agent]) (let [team (-> (agent/roster) (agent/make-agent {:id :fast :program {:kind :scripted :delay-ms 10 :reply :fast}}) (agent/make-agent {:id :slow :program {:kind :scripted :delay-ms 5000 :reply :slow}})) a (agent/hire! team :fast {:task :solve}) b (agent/hire! team :slow {:task :solve})] (:run/value @(agent/race-runs a b)))"]
    "spindel.work"    ["structured higher-order FRP admission: latest, serial, busy, and bounded parallel; each accepted value becomes owned work"
-                      "(require '[org.replikativ.spindel.spin.cps :refer [spin]] '[org.replikativ.spindel.effects.await :refer [await]]) (let [c (spindel.work/latest (fn [x] (spindel.work/task x)))] (spindel.work/submit! c :first) (spindel.work/submit! c :newest) (spindel.work/close! c) @(spin (await (spindel.work/completion c))))"]
+                      "(require '[org.replikativ.spindel.core :refer [task]]) (let [c (spindel.work/latest (fn [x] (task x)))] (spindel.work/submit! c :first) (spindel.work/submit! c :newest) (spindel.work/close! c) @(spindel.work/completion c) (spindel.work/snapshot c))"]
    "dvergr.agents"   ["directory of agents (read-only): who exists / is online"
                       "(dvergr.agents/list)   (dvergr.agents/online? :var)"]
    "dvergr.actors"   ["durable participant identities — register/retire agents or humans and assign skills"
@@ -1018,17 +1110,20 @@
        "`toURL` is unavailable; fetching uses the HTTP capability.\n\n"
        "**Reactive agent programs.** `dvergr.agent` provides immutable rosters "
        "and Run-backed execution; `agent/environment` creates a content-addressed "
-       "task/verifier/policy definition without starting an attempt. Use the exact Spindel namespaces: "
-       "`(require '[dvergr.agent :as agent] "
-       "'[org.replikativ.spindel.spin.cps :refer [spin]] "
-       "'[org.replikativ.spindel.effects.await :refer [await]])`. "
+       "task/verifier/policy definition without starting an attempt. Tasks and "
+       "spins come from `(require '[org.replikativ.spindel.core :refer [task spin await]])`: "
+       "`task` is one-shot work (it starts at once and runs to its end), `spin` a "
+       "cached computation of a value (it may re-run or not run at all: keep side "
+       "effects in tasks). At the top level `@t` waits; inside a body use `await`. "
        "`agent/roster`, `agent/make-agent`, and `agent/revise-agent` return new "
-       "values; only `agent/hire!` starts an effect. Compose `(agent/result-spin "
-       "handle)` with `await`, parallel Spins, or `race`; inspect exact signatures "
-       "with `(sandbox/doc 'dvergr.agent)`. For ongoing event sources, use "
-       "`spindel.work/latest`, `serial`, `busy`, or bounded `parallel`; their "
-       "`task` bodies use the same `await` algebra. Inspect `(sandbox/doc "
-       "'spindel.work)`.\n\n"
+       "values (`(require '[dvergr.agent :as agent])`); `agent/hire!` starts a Run (at the top level: starting work, model "
+       "calls, HTTP and shell commands refuse inside a body). `@(agent/result h)` waits "
+       "for a Run; `(agent/race-runs a b)` takes the first and cancels the others; "
+       "inspect exact signatures with `(sandbox/doc 'dvergr.agent)`. For ongoing event sources, use "
+       "`spindel.work/latest`, `serial`, `busy`, or bounded `parallel`; their work "
+       "fns return a `task`. Inspect `(sandbox/doc "
+       "'spindel.work)`. Agent task code that runs more than 10 s between effects is aborted: "
+       "long computation belongs in `offload` or a loop with effects.\n\n"
        "**Your databases.** Your room owns its data — NOT a shared global DB. "
        "`dvergr.room/*kb*` is your knowledge base, `dvergr.room/*room*` your room's "
        "messages store (read-only: post with `dvergr.room/post!`); query them with ordinary datahike, e.g. "
@@ -1122,23 +1217,23 @@
   sci-ctx)
 
 (defn agent-effect-boundary
-  "The shared effect boundary for agent namespaces and working-context remounts."
+  "The shared effect boundary for agent namespaces and working-context
+   remounts. `execution-ctx` is the world owning the capability binding."
   [execution-ctx capability-id room-id receipts]
   (let [binding-resolver (when capability-id
                            (runtime-ctx/sandbox-binding-resolver execution-ctx capability-id))
-        relations #(binding [rtc/*execution-context* (runtime-ctx/selected-context execution-ctx)]
-                     (authority/relations ((requiring-resolve 'dvergr.room.registry/list-rooms))))]
+        relations #(authority/relations (rreg/list-rooms))]
     (effects/boundary-resolver
      binding-resolver receipts
      {:relations relations
       :write-refusal (fn [effect]
                        ;; Database handles check their exact target themselves.
                        (when-not (= :db/transact (:effect effect))
-                         (binding [rtc/*execution-context* (runtime-ctx/selected-context execution-ctx)]
-                           ((requiring-resolve 'dvergr.system.rooms/effect-write-refusal)
-                            (or (some-> binding-resolver (apply []) :room-id) room-id) effect))))
-      :world #(effects/world-handlers (runtime-ctx/selected-context execution-ctx))
-      :world-sink #(effects/world-sink (runtime-ctx/selected-context execution-ctx))})))
+                         (sys-rooms/effect-write-refusal
+                          (runtime-ctx/selected-world execution-ctx)
+                          (or (some-> binding-resolver (apply []) :room-id) room-id) effect)))
+      :world #(effects/world-handlers (runtime-ctx/selected-world execution-ctx))
+      :world-sink #(effects/world-sink (runtime-ctx/selected-world execution-ctx))})))
 
 (defn setup-agent-namespaces!
   "Wire execution-context-aware namespaces into a SCI context.
@@ -1163,11 +1258,9 @@
    agent context writes to the isolated fork — nothing lands in the parent
    until merge! is called.
 
-   base-path controls where babashka.fs and git/* resolve relative paths.
-   Pass the worktree directory for task contexts.
-
-   Commands run through the jailed shell. git/* is always available and
-   uses git directly (already scoped to worktree).
+   Filesystem operations use the room's managed workspace or an explicit
+   host-provided base-path. The shell and structured Git use the managed
+   workspace.
 
    allowed-http-domains is a set of URL prefixes; non-empty restricts outbound HTTP.
 
@@ -1187,25 +1280,11 @@
                                  spindel-ctx capability-id f args)))
         workspace-resolver
         (fn []
-          (binding [rtc/*execution-context* (runtime-ctx/selected-context spindel-ctx)]
-            ((requiring-resolve 'dvergr.substrate.geschichte/optional-workspace))))
-        workspace  (binding [rtc/*execution-context* spindel-ctx]
-                     ((requiring-resolve 'dvergr.substrate.geschichte/optional-workspace)))
-        filesystem (when workspace
-                     ((requiring-resolve 'dvergr.substrate.geschichte/filesystem)
-                      workspace))
-        ;; The agent's PROJECT is its room's OWN git repo (a per-room yggdrasil git
-        ;; system), not the daemon's cwd. Default `fs`/`git`/`proc` (and so the
-        ;; `require` workspace) to that worktree — resolved fork-aware under the
-        ;; room ctx — so write/update/require/commit happen in the room's repo,
-        ;; isolated from the dvergr source tree. A fork's ctx yields the fork's
-        ;; branched worktree automatically. When there's NO repo system (room-less
-        ;; ctxs: sidecar/tests, or the bare root room) we fall back to the isolated
-        ;; `.dvergr/workspace` clone — NEVER the host cwd / dvergr source tree.
-        cwd        (or base-path
-                       (when workspace "/")
-                       ((requiring-resolve 'dvergr.substrate.git/safe-workspace-root)))]
-    (binding [rtc/*execution-context* spindel-ctx]
+          (geschichte/optional-workspace
+           (runtime-ctx/selected-world spindel-ctx)))
+        workspace  (geschichte/optional-workspace spindel-ctx)
+        filesystem (when workspace (geschichte/filesystem workspace))]
+    (spindel/with-world spindel-ctx
       ;; The agent's DATA lives in ITS room (fork-aware) — `*room*` = the room's own
       ;; datahike (messages store), `*kb*` = its knowledge base — never system-db.
       ;; system-db (`sys-conn`) backs ONLY the global registry surface: the narrow
@@ -1231,7 +1310,7 @@
                                              :incarnation room-incarnation}})
         ;; dvergr.mail/*inbox* — the room's attached mailbox conn (fork-aware),
         ;; nil when no mailbox attached. Read helpers are seed source (dvergr/mail/).
-        (ns-mail/add-mail-ns! sci-ctx)
+        (ns-mail/add-mail-ns! sci-ctx spindel-ctx)
         (ns-agent/add-actors-ns! sci-ctx sys-conn binding-resolver boundary)
         (ns-agent/add-skills-ns! sci-ctx sys-conn boundary)
         (ns-agent/add-tasks-ns! sci-ctx sys-conn binding-resolver boundary)))
@@ -1249,32 +1328,37 @@
       :world-binding binding-resolver})
     (ns-codec/add-codec-namespaces! sci-ctx)   ; cheshire.core / clojure.data.xml / dvergr.codec
     (ns-intake/add-intake-namespaces! sci-ctx boundary)
-    (ns-io/add-fs-ns!   sci-ctx :base-path cwd :filesystem filesystem
+    (ns-io/add-fs-ns!   sci-ctx :base-path base-path :filesystem filesystem
                         :workspace-resolver (when workspace workspace-resolver)
                         :filesystem-resolver
                         (when workspace
                           #(when-let [workspace (workspace-resolver)]
-                             ((requiring-resolve
-                               'dvergr.substrate.geschichte/filesystem)
+                             (geschichte/filesystem
                               workspace)))
+                        ;; An explicit physical directory belongs to the world
+                        ;; where the host installed it.
+                        :check-physical-access!
+                        #(when-let [active (spindel/current-world)]
+                           (when-not (identical? active spindel-ctx)
+                             (throw (ex-info "The host-provided filesystem is unavailable in a forked execution world"
+                                             {:type ::physical-workspace-refused
+                                              :muschel/denied true}))))
                         :effects boundary)
     ;; (proc folded into the muschel-backed babashka.process — add-bash-ns! in turn.clj)
-    (ns-io/add-git-ns!  sci-ctx :base-path cwd :workspace workspace
+    (ns-io/add-git-ns!  sci-ctx :workspace workspace
                         :workspace-resolver (when workspace workspace-resolver)
                         :effects boundary)
     (ns-kb/add-llm-ns!  sci-ctx agent-program-ceiling nil boundary)
     ;; Boundary secret injection (doc/effects.md, section Secrets at the boundary): build the
     ;; host-side secret registry from config `:secrets` (resolved against the host
     ;; env), and share it between `env` (returns placeholders) and `http`
-    ;; (substitutes at egress + scrubs the response). requiring-resolve to avoid a
-    ;; sandbox→config compile dep; nil specs ⇒ empty registry ⇒ no-op.
-    (let [fixture (binding [rtc/*execution-context* spindel-ctx]
-                    (rtc/get-state [:dvergr.sandbox.ns.io/http-fixture]))
+    ;; (substitutes at egress and scrubs the response).
+    (let [fixture (spindel/get-in-world spindel-ctx [:dvergr.sandbox.ns.io/http-fixture])
           secret-specs (when-not fixture
-                         (try ((requiring-resolve 'dvergr.substrate.config/secret-specs))
+                         (try (cfg/secret-specs)
                               (catch Throwable _ nil)))
           sandbox-env  (if fixture (:env fixture)
-                           (try ((requiring-resolve 'dvergr.substrate.config/sandbox-env))
+                           (try (cfg/sandbox-env)
                                 (catch Throwable _ nil)))
           secrets      (ns-io/build-secret-registry secret-specs)]
       (when binding-swap!
@@ -1319,13 +1403,22 @@
     (lock-interop! sci-ctx)
     audit-log))
 
+(defn- binding-of
+  "The capability binding `capability-id` in world `ctx`, nil when the world
+   is released: its state, and the scratch databases it recorded, went with
+   it (a room closed before the Run's cleanup ran)."
+  [ctx capability-id]
+  (try (runtime-ctx/sandbox-binding ctx capability-id)
+       (catch clojure.lang.ExceptionInfo e
+         (when-not (= ::spindel/released (:type (ex-data e))) (throw e)))))
+
 (defn release-agent-resources!
   "Release disposable resources for the exact selected capability world.
    Failed scratch cleanup remains owned and prevents interpreter removal."
   [ctx capability-id]
   (when capability-id
-    (binding [rtc/*execution-context* ctx]
-      (when (runtime-ctx/sandbox-binding ctx capability-id)
+    (spindel/with-world ctx
+      (when (binding-of ctx capability-id)
         (let [resolver (runtime-ctx/sandbox-binding-resolver ctx capability-id)
               swap! (fn [f & args]
                       (apply runtime-ctx/update-sandbox-binding! ctx capability-id f args))
@@ -1375,6 +1468,7 @@
 
    Returns the result of the last evaluated form."
   [sci-ctx source]
+  (retired/check! source)
   (allocation/call-with-scope (fn [] (sci/eval-string* sci-ctx source))))
 
 (defn load-file!

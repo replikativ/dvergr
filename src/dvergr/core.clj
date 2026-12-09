@@ -6,7 +6,7 @@
 
      (require '[dvergr.core :as d])
 
-     (def room (d/room :my-room))
+     (def room (d/room :my-room (dvergr.runtime.ctx/world)))
      (d/join room (d/llm-agent {:id :coder :spec spec}))
      (d/post! room (d/message :you :coder \"hello\"))
 
@@ -39,7 +39,7 @@
 
 ;; macros can't be re-exported via (def … @#'…) — delegate explicitly
 (defmacro with-room
-  "Bind a room's execution context for a block. See `dvergr.discourse/with-room`."
+  "Select a room's world (`org.replikativ.spindel.core/with-world`) for a block. See `dvergr.discourse/with-room`."
   [room & body]
   `(dvergr.discourse/with-room ~room ~@body))
 
@@ -104,18 +104,13 @@
 (def from-chat-context       @#'dvergr.participant.context/from-chat-context)
 
 ;; ============================================================================
-;; Bus (compositional pub/sub kernel — usually accessed via Room, but useful
-;; for tag-routed handlers that don't need a full Participant)
+;; Bus (the room log, a stream with routing views — usually accessed via
+;; Room, but useful for tag-routed readers that don't need a full Participant)
 ;; ============================================================================
 
 (def create-bus              @#'dvergr.runtime.bus/create-bus)
-(def bus-post!               @#'dvergr.runtime.bus/post!)
 (def bus-subscribe!          @#'dvergr.runtime.bus/subscribe!)
-(def bus-unsubscribe!        @#'dvergr.runtime.bus/unsubscribe!)
 (def bus-log                 @#'dvergr.runtime.bus/log)
-;; The root value of `*default-buffers*` when this ns loaded: a `binding` or a
-;; later root change does not show here.
-(def default-buffers         @#'dvergr.runtime.bus/*default-buffers*)
 
 ;; ============================================================================
 ;; GenerationHandle (F-side primitive for swapping the decider shape)

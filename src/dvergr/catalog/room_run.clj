@@ -21,31 +21,39 @@
    report (`experiment_report`) printed to stdout, or written to `--report
    FILE`; the exit code is 1 when cells did not finish. stdout has progress
    lines and the report; the log goes to <home>/dvergr.log. Nothing is
-   written outside the home."
+   written outside the home.
+
+   `--fake-models` enables the deterministic fake models on the home
+   (`dvergr.model.fake`): `--models fake/replay` plays the bundle's
+   scripts, a `:judge {:model \"fake/judge\"}` answers from its recorded
+   judgements; free, for CI."
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure.tools.cli :as cli]
             [dvergr.principal :as principal]
             [datahike.blob :as blob]
-            [dvergr.agent.evaluation :as evaluation]
             [dvergr.agent.experiment :as experiment]
             [dvergr.agent.experiment.runner :as runner]
             [dvergr.catalog.room :as room-wf]
             [dvergr.ops :as ops]
             [dvergr.rooms.files :as room-files]
             [dvergr.substrate.log :as log]
-            [org.replikativ.spindel.engine.core :as ec]))
+            [dvergr.system.home :as home]))
 
 (def ^:private options
   [[nil "--models MODELS" "Comma-separated model ids or aliases" :parse-fn #(str/split % #",")]
    [nil "--repetitions N" "Attempts per model" :default 1 :parse-fn #(Integer/parseInt %)]
-   [nil "--budget-dollars USD" "Budget per attempt" :parse-fn #(Double/parseDouble %)]
+   [nil "--budget-dollars USD" "Budget per attempt (over workflow.edn's :budget-dollars, default 0.50)"
+    :parse-fn #(Double/parseDouble %) :validate [#(and (pos? %) (Double/isFinite %)) "Must be positive"]]
    [nil "--timeout-ms MS" "Per attempt" :parse-fn #(Integer/parseInt %)]
+   [nil "--max-model-steps N" "Model steps per attempt (1-256; over workflow.edn's :max-model-steps, default 128)"
+    :parse-fn #(Integer/parseInt %) :validate [#(<= 1 % 256) "Must be from 1 to 256"]]
    [nil "--cases N" "A dataset's first N cases of a fixed shuffle (default all)" :parse-fn #(Integer/parseInt %)]
    [nil "--home DIR" (str "The dvergr home the experiment is kept in (default $DVERGR_HOME/workflow-runs/<bundle name>, "
                           "or workflow-runs/<bundle name> without DVERGR_HOME)")]
    [nil "--report FILE" "Write the report to FILE instead of printing it"]
    [nil "--check" "Only check and calibrate the bundle (in its room)"]
+   [nil "--fake-models" "Enable the fake models (fake/replay, fake/judge) on the home"]
    ["-h" "--help"]])
 
 ;; ---------------------------------------------------------------------------
@@ -125,22 +133,6 @@
       (when (and on-progress p (not= p seen)) (on-progress p))
       (if (or (= "running" (:status st)) (false? (:settled st))) (recur (or p seen)) st))))
 
-(defn- cell-count
-  "How many cells the experiment of `b` on `models` has."
-  [b {:keys [models repetitions cases]}]
-  (* (count models) (or repetitions 1)
-     (let [n (count (:cases b))]
-       (cond (zero? n) 1
-             (number? cases) (min n cases)
-             ;; case ids, as `room-wf/experiment-plan` selects them
-             (seq cases) (count (filter (set cases) (keys (:cases b))))
-             :else n))))
-
-(defn- verdicts [daemon room experiment-id]
-  (->> (:experiments (ops/invoke daemon principal/local-principal :experiment/progress {:room room}))
-       (filter #(= experiment-id (str (:experiment/content-id %))))
-       (mapcat :candidates) (map :verdicts) (reduce + 0)))
-
 (defn- verify!
   "Throw unless `found` (the content id of the bundle an op read from the
    room) is `b`'s."
@@ -158,11 +150,14 @@
    from `experiment_report`. `:parallelism`, `:params` and `:prompt` go to
    `catalog_benchmark`; `:judge-fn` and `:tier` cannot cross an op and are
    refused. With `:check?`, only `catalog_calibrate`. `:on-progress`, a fn,
-   gets the job's progress whenever it changes.
+   gets the job's progress whenever it changes. `:fake-models? true` enables
+   the fake models on the home once it holds it
+   (`dvergr.system.home/enable-fake-models!`).
    Returns `{:home :room :job :experiment :scorecard (the Scorecard) :failed-cells
-   :report (Markdown)}`, or `{:home :room :calibration}`."
-  [{:keys [name files] :as b} {:keys [home models repetitions budget-dollars timeout-ms cases check? fault-retries
-                                      parallelism params prompt on-progress]
+   :report (Markdown)}`. The failed-cell count is nil if the job ended without
+   a cell result or its in-process summary expired. With `:check?`, returns `{:home :room :calibration}`."
+  [{:keys [name files] :as b} {:keys [home models repetitions budget-dollars timeout-ms max-model-steps cases check? fault-retries
+                                      parallelism params prompt on-progress fake-models?]
                                :or {fault-retries 1} :as opts}]
   (when-not (re-matches #"[a-z0-9][a-z0-9-]*" (str name))
     (throw (ex-info (str "A bundle's name (its directory's) is lowercase letters, digits and dashes: " name)
@@ -177,6 +172,8 @@
                     {:type ::unsupported-options :options (vec unsupported)})))
   (runner/with-home home
     (fn [daemon]
+      ;; the process holds the home now: the one writer of its home.edn
+      (when fake-models? (home/enable-fake-models!))
       (when-not (ops/resolve-room daemon name)
         (ops/invoke daemon principal/local-principal :room/create {:title (str "Workflow " (get-in b [:definition :title] name)) :slug name}))
       (sync-bundle! daemon name name files)
@@ -190,13 +187,17 @@
                             :repetitions (or repetitions 1)}
                      budget-dollars (assoc :budget-dollars (double budget-dollars))
                      timeout-ms (assoc :timeout-ms timeout-ms)
+                     max-model-steps (assoc :max-model-steps max-model-steps)
                      (number? cases) (assoc :cases cases)
                      (and cases (not (number? cases))) (assoc :case-ids (vec cases))
                      parallelism (assoc :parallelism parallelism)
                      params (assoc :params params)
                      prompt (assoc :prompt prompt))
-              report-of #(ops/invoke daemon principal/local-principal :experiment/report
-                                     {:room name :title (get-in b [:definition :title]) :experiment %})
+              report-of (fn [exp-id job]
+                          (ops/invoke daemon principal/local-principal :experiment/report
+                                      (cond-> {:room name :title (get-in b [:definition :title]) :experiment exp-id}
+                                        (get-in job [:result :scorecard])
+                                        (assoc :scorecard (get-in job [:result :scorecard])))))
               [done exp-id report]
               (loop [n 0]
                 (let [{exp-id :experiment :as job} (ops/invoke daemon principal/local-principal :catalog/benchmark args)
@@ -205,25 +206,29 @@
                                (ops/invoke daemon principal/local-principal :job/cancel {:job (:id job)})
                                (throw t)))
                       st (wait-for daemon job on-progress)
-                      report (report-of exp-id)]
+                      report (report-of exp-id st)]
                   ;; cells that faulted (a lost connection, a provider
                   ;; failure) run once more: the resume keeps the rest
                   ;; not when admission refused cells (an allowance): each
                   ;; call would grant a fresh share
                   (if (and (= "completed" (:status st)) (not= "refused" (:reason st))
-                           (not (:complete report)) (< n fault-retries))
+                           (or (pos? (or (get-in st [:result :failed-cells]) 0))
+                               (not (:complete report))) (< n fault-retries))
                     (recur (inc n))
                     [st exp-id report])))
+              ;; the job joined: its evaluations and their Runs have ended
               r (ops/resolve-room daemon name)
-              ;; detached evaluation cleanup, before the home closes
-              _ (try (evaluation/await-cleanups! r) (catch Throwable _ nil))
-              scorecard (when-let [id (:scorecard report)]
-                          (binding [ec/*execution-context* (:ctx r)]
-                            (experiment/scorecard r (parse-uuid id))))]
+              failed-cells (get-in done [:result :failed-cells])
+              scorecard (when-let [id (when (zero? (or failed-cells -1))
+                                        (get-in done [:result :scorecard]))]
+                          (experiment/scorecard r (parse-uuid id)))]
           {:home (str home) :room name :job done :experiment exp-id
            :scorecard scorecard
-           :failed-cells (if scorecard 0 (- (cell-count b opts) (verdicts daemon name exp-id)))
-           :report (:markdown report)})))))
+           :failed-cells (if scorecard 0 failed-cells)
+           :report (if (and (nil? scorecard) (:complete report))
+                     (str "No Scorecard was confirmed for this job. The stored experiment report follows.\n\n"
+                          (:markdown report))
+                     (:markdown report))})))))
 
 (defn default-home
   "Where `room-run` keeps the bundle `name`'s experiment without `--home`:
@@ -255,6 +260,7 @@
             {:keys [calibration scorecard failed-cells report job]}
             (benchmark! b (cond-> {:home home :models (:models options) :repetitions (:repetitions options)
                                    :check? (:check options)
+                                   :fake-models? (:fake-models options)
                                    :on-progress (fn [{:keys [cells-done cells-total faults phase]}]
                                                   (println (str "Progress: " cells-done
                                                                 (when cells-total (str "/" cells-total))
@@ -263,6 +269,7 @@
                                                                 " (" phase ")")))}
                             (:budget-dollars options) (assoc :budget-dollars (:budget-dollars options))
                             (:timeout-ms options) (assoc :timeout-ms (:timeout-ms options))
+                            (:max-model-steps options) (assoc :max-model-steps (:max-model-steps options))
                             (:cases options) (assoc :cases (:cases options))))]
         (if (:check options)
           (do (prn (select-keys calibration [:ok? :problems]))
@@ -286,4 +293,4 @@
               (println (str "\n" report)))
             (shutdown-agents)
             ;; unfinished cells are a failed run: run again to resume them
-            (System/exit (if (or (pos? (or failed-cells 0)) (not= "completed" (:status job))) 1 0))))))))
+            (System/exit (if scorecard 0 1))))))))

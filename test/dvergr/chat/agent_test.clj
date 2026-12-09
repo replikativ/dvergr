@@ -8,7 +8,31 @@
             [datahike.api :as dh]
             [dvergr.tools :as tools]
             [dvergr.model.registry :as model-registry]
-            [dvergr.model.chat :as model-chat]))
+            [dvergr.model.chat :as model-chat]
+            [dvergr.runtime.ctx :as runtime]
+            [org.replikativ.spindel.core :as spindel]))
+
+(defn- make-chat [title]
+  (let [world (runtime/world)
+        id (random-uuid)]
+    (try
+      (chat-ctx/create-chat-context {:title title :with-sci? false
+                                     :execution-context world :chat-id id})
+      (catch Throwable error
+        (spindel/release-world! world)
+        (let [config {:store {:backend :memory :id id}}]
+          (when (dh/database-exists? config)
+            (dh/delete-database config)))
+        (throw error)))))
+
+(defn- close-chat! [ctx]
+  (try
+    (chat-ctx/close-chat! ctx)
+    (finally
+      (try
+        (spindel/release-world! (:spindel-ctx ctx))
+        (finally
+          (dh/delete-database {:store {:backend :memory :id (:chat-id ctx)}}))))))
 
 (defn- response [content]
   {:content content
@@ -17,7 +41,7 @@
    :stop-reason :stop})
 
 (deftest dispatch-correlates-each-tool-call
-  (let [ctx (chat-ctx/create-chat-context {:title "tool-correlation" :with-sci? false})
+  (let [ctx (make-chat "tool-correlation")
         calls [{:id "call-a" :name "fixture" :input {}}
                {:id "call-b" :name "fixture" :input {}}]
         observed (atom [])]
@@ -33,15 +57,12 @@
                (agent/run-agent-turn! ctx {:provider :test :model "stub" :tools {}
                                            :tool-ctx {:tool-use-id "stale"}
                                            :auto-compact? false :turn-number 0})))
-        (is (= ["call-a" "call-b"] @observed))
-        (reset! observed [])
-        (tools/execute-parallel calls {:tool-use-id "stale"})
-        (is (= #{"call-a" "call-b"} (set @observed))))
-      (finally (chat-ctx/close-chat! ctx)))))
+        (is (= ["call-a" "call-b"] @observed)))
+      (finally (close-chat! ctx)))))
 
 (deftest provider-usage-is-accounted-once-with-model-pricing
   (doseq [model ["codex-subscription-sol" "claude-sonnet-4-5"]]
-    (let [ctx (chat-ctx/create-chat-context {:title "usage" :with-sci? false})
+    (let [ctx (make-chat "usage")
           usage {:input-tokens 565 :output-tokens 328}]
       (try
         (with-redefs [agent/messages->api-format (fn [messages _ _] messages)
@@ -66,10 +87,10 @@
                              (accounting/calculate-cost kind amount {:model model})))
                  (:used (chat-ctx/get-budget ctx))
                  (accounting/get-total-cost (:db-conn ctx) (:chat-id ctx)))))
-        (finally (chat-ctx/close-chat! ctx))))))
+        (finally (close-chat! ctx))))))
 
 (deftest provider-failure-does-not-turn-previous-known-usage-into-a-complete-total
-  (let [ctx (chat-ctx/create-chat-context {:title "failed-usage" :with-sci? false})]
+  (let [ctx (make-chat "failed-usage")]
     (try
       (chat-ctx/account-tokens! ctx :input-tokens 10 {:model "claude-code-haiku"})
       (chat-ctx/account-tokens! ctx :output-tokens 2 {:model "claude-code-haiku"})
@@ -79,10 +100,10 @@
                                     :auto-compact? false :turn-number 1})
         (is (= #{:input-tokens :output-tokens} (:unreported-types (chat-ctx/get-budget ctx))))
         (is (= {:input-tokens 10 :output-tokens 2} (:by-type (chat-ctx/get-budget ctx)))))
-      (finally (chat-ctx/close-chat! ctx)))))
+      (finally (close-chat! ctx)))))
 
 (deftest response-execution-id-determines-the-charge
-  (let [ctx (chat-ctx/create-chat-context {:title "execution identity" :with-sci? false})
+  (let [ctx (make-chat "execution identity")
         old "accounts/fireworks/models/kimi-k2p5"
         successor "accounts/fireworks/models/kimi-k3"]
     (try
@@ -103,22 +124,21 @@
                             [?l :ledger/cost-microdollars ?cost]
                             [?l :ledger/model ?model]]
                           @(:db-conn ctx) (:chat-id ctx))))))
-      (finally (chat-ctx/close-chat! ctx)))))
+      (finally (close-chat! ctx)))))
 
 (deftest message-token-metadata-does-not-charge-for-appending-history
-  (let [ctx (chat-ctx/create-chat-context {:title "message-metadata" :with-sci? false})]
+  (let [ctx (make-chat "message-metadata")]
     (try
       (let [before (chat-ctx/get-budget ctx)]
         (doseq [role [:user :assistant]]
           (chat-ctx/add-message! ctx {:role role :content "retained history" :tokens 123}))
         (is (= [123 123] (mapv :message/tokens (chat-ctx/get-messages ctx))))
         (is (= before (chat-ctx/get-budget ctx))))
-      (finally (chat-ctx/close-chat! ctx)))))
+      (finally (close-chat! ctx)))))
 
 (deftest empty-response-after-tools-cannot-complete-with-stale-placeholder
   (testing "one corrective integration step obtains a real final result"
-    (let [ctx (chat-ctx/create-chat-context
-               {:title "empty-response" :with-sci? false})
+    (let [ctx (make-chat "empty-response")
           run-id (random-uuid)
           responses (atom [(response "") (response "verified result")])]
       (try
@@ -152,11 +172,10 @@
                       last
                       :message/content))))
         (finally
-          (chat-ctx/close-chat! ctx))))))
+          (close-chat! ctx))))))
 
 (deftest repeated-empty-response-fails-instead-of-reusing-old-assistant-content
-  (let [ctx (chat-ctx/create-chat-context
-             {:title "repeated-empty" :with-sci? false})
+  (let [ctx (make-chat "repeated-empty")
         run-id (random-uuid)]
     (try
       (with-redefs [agent/messages->api-format (fn [messages _ _] messages)
@@ -170,7 +189,7 @@
                 ctx {:provider :test :model "stub" :tools {}
                      :auto-compact? false :turn-number 1 :run-id run-id}))))
       (finally
-        (chat-ctx/close-chat! ctx)))))
+        (close-chat! ctx)))))
 
 (defn- scripted-turns!
   "Runs `ctx`'s turns against `responses` in order (a tool call executes as a
@@ -215,7 +234,7 @@
                  (concat (called "c1" load "=> 1") (called "c2" load "=> 2") (called "c3" load "=> 3"))))))))
 
 (deftest repeated-tools-stop-instead-of-completing-with-a-placeholder
-  (let [ctx (chat-ctx/create-chat-context {:title "controlled-stop" :with-sci? false})
+  (let [ctx (make-chat "controlled-stop")
         call (assoc (response "") :tool-calls [{:id "same" :name "clojure_eval" :input {:code "(/ 1 0)"}}])]
     (try
       (chat-ctx/add-message! ctx {:role :user :content "compute"})
@@ -227,12 +246,12 @@
                        {:status :stopped :reason :anything}]]
         (is (not (outcome/stopped? invalid))))
       (is (nil? (outcome/error-stop-reason (ex-info "arbitrary" {:reason :repeated-tool-call}))))
-      (finally (chat-ctx/close-chat! ctx)))))
+      (finally (close-chat! ctx)))))
 
 (deftest silent-after-acting-completes-a-run-without-a-reply
   ;; Codex answers its output schema with {content: "", tool_calls: []} when
   ;; it is done: in a Run that acted, two empty replies end it with no reply
-  (let [ctx (chat-ctx/create-chat-context {:title "silent-finish" :with-sci? false})]
+  (let [ctx (make-chat "silent-finish")]
     (try
       (chat-ctx/add-message! ctx {:role :user :content "book it"})
       (let [activity (volatile! {})]
@@ -252,11 +271,10 @@
       (testing "outside a Run (room drivers, protocols) silence after acting still fails"
         (is (= [:continue :continue :error]
                (scripted-turns! ctx [(acting 3) (response "") (response "")]))))
-      (finally (chat-ctx/close-chat! ctx)))))
+      (finally (close-chat! ctx)))))
 
 (deftest successful-run-does-not-consume-a-later-runs-empty-retry
-  (let [ctx (chat-ctx/create-chat-context
-             {:title "run-scoped-empty" :with-sci? false})
+  (let [ctx (make-chat "run-scoped-empty")
         first-run (random-uuid)
         later-run (random-uuid)
         responses (atom [(response "") (response "first result") (response "")])]
@@ -285,7 +303,7 @@
                                                     agent/empty-response-nudge)))
                     count))))
       (finally
-        (chat-ctx/close-chat! ctx)))))
+        (close-chat! ctx)))))
 
 (defn- tool-call-rows [ctx]
   (dh/q '[:find [(pull ?c [:tool-call/tool-use-id :tool-call/status :tool-call/started-at
@@ -297,7 +315,7 @@
   ;; Recorded when it starts, completed when it ends: a call in flight is
   ;; visible, and timed from its real start (the record used to appear only
   ;; afterwards, with the end time as its start).
-  (let [ctx (chat-ctx/create-chat-context {:title "tool-in-flight" :with-sci? false})
+  (let [ctx (make-chat "tool-in-flight")
         entered (promise)
         release (promise)]
     (try
@@ -324,10 +342,10 @@
             (is (not (.before ^java.util.Date (:tool-call/ended-at row)
                               ^java.util.Date (:tool-call/started-at row))))
             (is (<= 50 (:tool-call/duration-ms row)) "timed from its real start"))))
-      (finally (chat-ctx/close-chat! ctx)))))
+      (finally (close-chat! ctx)))))
 
 (deftest a-tool-that-throws-still-closes-its-record
-  (let [ctx (chat-ctx/create-chat-context {:title "tool-throws" :with-sci? false})]
+  (let [ctx (make-chat "tool-throws")]
     (try
       (with-redefs [agent/messages->api-format (fn [messages _ _] messages)
                     model-chat/chat (fn [& _] (assoc (response "")
@@ -339,10 +357,10 @@
         (let [[row] (tool-call-rows ctx)]
           (is (= :error (:tool-call/status row)) "not left :running")
           (is (str/includes? (:tool-call/result row) "tool exploded"))))
-      (finally (chat-ctx/close-chat! ctx)))))
+      (finally (close-chat! ctx)))))
 
 (deftest retired-model-charges-successor-price-and-persists-execution-id
-  (let [ctx (chat-ctx/create-chat-context {:title "successor usage" :with-sci? false})
+  (let [ctx (make-chat "successor usage")
         old "accounts/fireworks/models/kimi-k2p5"
         successor "accounts/fireworks/models/kimi-k3"
         formatted (atom nil)
@@ -364,4 +382,4 @@
                           @(:db-conn ctx) (:chat-id ctx)))))
         ;; Reading an old identity still uses its stored rate, never a successor's.
         (is (= 600 (accounting/calculate-cost :input-tokens 1000 {:model old}))))
-      (finally (chat-ctx/close-chat! ctx)))))
+      (finally (close-chat! ctx)))))

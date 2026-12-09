@@ -1,14 +1,32 @@
 (ns dvergr.model.api.claude-code-test
-  (:require [clojure.string :as str]
+  (:require [clojure.java.io :as io]
+            [clojure.string :as str]
             [jsonista.core]
             [dvergr.mcp.server]
-            [clojure.test :refer [deftest is testing]]
+            [clojure.test :refer [deftest is testing use-fixtures]]
             [dvergr.model.api.claude-code :as claude-code]
             [dvergr.model.cli-process :as cli-process]
             [dvergr.model.provider]
             [dvergr.substrate.paths]
-            [dvergr.model.subscription :as subscription])
-  (:import [java.util.concurrent CancellationException]))
+            [dvergr.model.subscription :as subscription]
+            [dvergr.runtime.ctx :as rctx]
+            [dvergr.runtime.host :as host]
+            [org.replikativ.spindel.core :as spindel])
+  (:import [java.nio.file Files]
+           [java.nio.file.attribute FileAttribute]
+           [java.util.concurrent CancellationException]))
+
+(def ^:private project-free-dir @#'claude-code/cli-work-dir)
+
+(use-fixtures :each
+  (fn [test]
+    (let [base (.toPath (io/file (System/getProperty "java.io.tmpdir")))
+          dir (Files/createTempDirectory base "mock-claude-" (make-array FileAttribute 0))]
+      ;; The subprocesses in this namespace are test scripts. Exercise real
+      ;; cwd selection separately from stream and process behavior.
+      (try
+        (with-redefs-fn {#'claude-code/cli-work-dir (constantly (.toFile dir))} test)
+        (finally (Files/deleteIfExists dir))))))
 
 (def ^:private result-json
   (str "{\"type\":\"result\",\"result\":\"transport ok\","
@@ -22,6 +40,22 @@
     #(@#'claude-code/run-claude-streaming
       [{:role :user :content "test prompt"}]
       opts)))
+
+(defn- in-call-task
+  "Run `(f)` as a provider call does: host work of a task under its stall
+   bound (`host/stall-bounded`, spec-v2 K5). A future of its value, or of the
+   Throwable it failed with, delivered once the task has joined."
+  [f]
+  (future
+    (let [w (rctx/world)]
+      (try
+        (let [t (spindel/with-world w (spindel/task (host/stall-bounded (f))))
+              r (try (spindel/value t 30000 ::timeout) (catch Throwable e e))]
+          (spindel/await-joined t 30000 false)
+          r)
+        (finally
+          (spindel/release-world! w)
+          (spindel/await-complete w 5000 false))))))
 
 (deftest explicit-text-never-acquires-agent-authority
   (with-redefs-fn {#'claude-code/relay-command (fn [] (throw (AssertionError. "No relay lookup in explicit text mode")))}
@@ -140,8 +174,9 @@
 (deftest explicit-text-stops-descendants-after-parent-exit
   (let [cancel? (atom false)
         command ["sh" "-c" "cat >/dev/null; sleep 30 & exit 0"]
-        task (future (try (run-with-command command {:execution-mode :text :cancel? #(deref cancel?)})
-                          (catch Throwable e e)))]
+        ;; the CLI sends nothing: the steering stop is polled by the call's
+        ;; stall timer
+        task (in-call-task #(run-with-command command {:execution-mode :text :cancel? (fn [] @cancel?)}))]
     (Thread/sleep 300)
     (reset! cancel? true)
     (is (not= ::timeout (deref task 5000 ::timeout)))))
@@ -167,17 +202,15 @@
                                              (deliver started process)
                                              process))}
             (fn []
-              (let [call (future
-                           (try
-                             {:value (@#'claude-code/run-claude-streaming
-                                      [{:role :user :content "test prompt"}]
-                                      {:cancel? #(deref cancelled?)})}
-                             (catch Throwable t
-                               {:throwable t})))
-                    process (deref started 1000 ::not-started)]
+              (let [call (in-call-task
+                          #(@#'claude-code/run-claude-streaming
+                            [{:role :user :content "test prompt"}]
+                            {:cancel? (fn [] @cancelled?)}))
+                    process (deref started 5000 ::not-started)]
                 (reset! cancelled? true)
                 {:process process
-                 :outcome (deref call 5000 ::timeout)})))]
+                 :outcome (let [r (deref call 5000 ::timeout)]
+                            (if (instance? Throwable r) {:throwable r} {:value r}))})))]
       (is (not= ::not-started process))
       (let [{:keys [throwable]} outcome]
         (is (not= ::timeout outcome))
@@ -352,11 +385,20 @@
   ;; the CLI reads project settings, skills and CLAUDE.md from its working
   ;; directory and the git root above it: a candidate launched from a
   ;; checkout saw that project's configuration
-  (let [dir (@#'claude-code/cli-work-dir)]
-    (is (.isDirectory dir))
-    (is (not-any? #(.exists (java.io.File. ^java.io.File % ".git"))
-                  (take-while some? (iterate #(.getParentFile ^java.io.File %) (.getCanonicalFile dir))))
-        "no repository above it")))
+  (letfn [(git-ancestor? [dir]
+            (some #(.exists (io/file % ".git"))
+                  (take-while some? (iterate #(.getParentFile ^java.io.File %) (.getCanonicalFile dir)))))]
+    (try
+      (let [dir (project-free-dir)]
+        (is (.isDirectory dir))
+        (is (not (git-ancestor? dir)) "no repository above it"))
+      (catch clojure.lang.ExceptionInfo error
+        (is (= ::claude-code/unsafe-directory (:type (ex-data error))))
+        (is (every? (fn [path]
+                      (let [dir (io/file path)]
+                        (or (not (.isDirectory dir)) (not (.canWrite dir)) (git-ancestor? dir))))
+                    ["/tmp" "/var/tmp" (System/getProperty "java.io.tmpdir")])
+            "refusal requires every directory candidate to be unavailable or part of a project")))))
 
 (deftest haiku-tool-use-calls-parse-flat-arguments-and-stop-at-the-first-run
   ;; SpreadsheetBench, verbatim shape: flat arguments, the same calls again
@@ -407,9 +449,9 @@
     (try
       (claude-code/configure! {:cli (.getAbsolutePath script) :stall-timeout-ms 1000})
       (let [t0 (System/currentTimeMillis)
-            e (try (@#'claude-code/run-claude-streaming [{:role :user :content "hi"}] {:model "claude-code-haiku"})
-                   nil
-                   (catch clojure.lang.ExceptionInfo e e))]
+            e (deref (in-call-task #(@#'claude-code/run-claude-streaming [{:role :user :content "hi"}]
+                                                                         {:model "claude-code-haiku"}))
+                     20000 ::timeout)]
         (is (= ::claude-code/stalled (:type (ex-data e))) (pr-str e))
         (is (= 504 (:status (ex-data e))) "retried like an upstream timeout")
         (is (< (- (System/currentTimeMillis) t0) 10000) "abandoned after the timeout, not after the sleep"))

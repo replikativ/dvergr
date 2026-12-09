@@ -4,6 +4,7 @@
    the input as it is is not; and the grading rules. Skipped without the
    dataset (see `dvergr.benchmarks.spreadsheetbench.core`)."
   (:require [clojure.test :refer [deftest is testing]]
+            [dvergr.runtime.ctx :as runtime]
             [dvergr.agent.evaluation :as evaluation]
             [dvergr.benchmarks.spreadsheetbench.core :as sb]
             [dvergr.benchmarks.spreadsheetbench.provider :as provider]
@@ -14,7 +15,7 @@
             [rechentafel.eval]
             [rechentafel.rc]
             [rechentafel.unparse]
-            [org.replikativ.spindel.engine.core :as ec])
+            [org.replikativ.spindel.core :as spindel])
   (:import (org.apache.poi.ss.util CellReference)))
 
 (deftest the-grading-rules-are-upstreams
@@ -61,8 +62,10 @@
   (let [caps (provider/capabilities [task] {:agent-generate (scripted steps)})
         env (provider/environment-def task caps {:timeout-ms 300000})
         team (provider/candidate-roster [{:id :scripted :model "claude-code-sonnet"}])]
-    (binding [ec/*execution-context* (:ctx room)]
-      (:attempt-receipt @(evaluation/evaluate room team :scripted env (:evaluator caps) {:protocol (:protocol caps)})))))
+    (spindel/with-world (:ctx room)
+      (:attempt-receipt
+       (spindel/value (evaluation/evaluate room team :scripted env (:evaluator caps) {:protocol (:protocol caps)})
+                      310000 ::timeout)))))
 
 (deftest a-range-write-fills-it
   (let [wb (:wb (provider/apply-writes (rechentafel.eval/empty-workbook ["S"])
@@ -80,7 +83,7 @@
   (if-not (sb/available?)
     (support/skip! "writing-the-gold-answer-is-graded-correct: no SpreadsheetBench data")
     (let [task (some #(when (= "17-35" (:id %)) %) (sb/tasks))
-          room (d/make-room {:id :spreadsheetbench/provider-test :store (memory/make)})]
+          room (d/make-room {:ctx (runtime/world) :id :spreadsheetbench/provider-test :store (memory/make)})]
       (try
         (let [r (evaluate! room task [["write" {"cells" (gold-writes task)}] ["submit" {}]])]
           (is (= 1.0 (:attempt/reward r)) (pr-str (:attempt/checks r))))

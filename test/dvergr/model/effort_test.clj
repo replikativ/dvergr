@@ -39,6 +39,10 @@
          (registry/resolve-alias "accounts/fireworks/models/kimi-k2p6@low")))
   (is (= "codex-subscription-sol-6.1@medium"
          (registry/resolve-candidate "codex-sol-6.1" :medium)))
+  (is (= "codex-subscription-sol-6.2@medium"
+         (registry/resolve-candidate "codex-sol-6.2" :medium)))
+  (is (= "codex-subscription-astra-6.2@high"
+         (registry/resolve-candidate "codex-astra-6.2" :high)))
   (is (= "claude-code-sonnet@high"
          (registry/resolve-candidate "cc-sonnet@high" "high")))
   (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Conflicting"

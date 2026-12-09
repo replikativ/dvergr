@@ -310,10 +310,10 @@ With `src` and `dev` on the classpath and the chosen provider registered:
 
 ```clojure
 (require '[dvergr.agent.market-bench :as market]
-         '[org.replikativ.spindel.engine.core :as ec])
+         '[org.replikativ.spindel.core :as spindel])
 
-;; Host REPL: room is caller-owned. evaluate returns a lazy Spindel computation.
-(binding [ec/*execution-context* (:ctx room)]
+;; Host REPL: room is caller-owned. evaluate returns the evaluation task.
+(spindel/with-world (:ctx room)
   @(market/evaluate room :codex-subscription "codex-subscription-sol"))
 ```
 

@@ -21,16 +21,14 @@
    pluggable handler) can dispatch on `:notification/type` to render
    differently than a regular reply.
 
-   Background tasks run on the shared room execution context — no
-   separate executor — so they share the spindel VT pool with the rest
-   of the room's spins. Spawn keep-alive (spindel ≥ 0.1.11) means the
-   spawned Spin survives GC even when nothing in user code holds a
-   reference."
+   A background task is a task in the room's scope (spec-v2 O1): the room's
+   close cancels and joins it. Its deadline is a race inside it (K5): the ask
+   loses to the timeout and is cancelled with its asker. Cancelling it is
+   cancelling the task (K1); its status is derived from its completion."
   (:require [dvergr.discourse :as d]
-            [org.replikativ.spindel.core :as sp]
-            [org.replikativ.spindel.spin.core :as spin-core]
-            [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.spin.combinators :as comb]))
+            [dvergr.runtime.host :as host]
+            [dvergr.runtime.room-scope :as room-scope]
+            [org.replikativ.spindel.core :as spindel]))
 
 ;; ===========================================================================
 ;; Notification envelopes
@@ -59,9 +57,22 @@
 ;; spawn-task!
 ;; ===========================================================================
 
+;; room-id -> {task-id entry}: the live background tasks of each room, a host
+;; registry (O2). An entry leaves when its task has joined; a room's entries
+;; leave with the room's scope.
+(defonce ^:private registry (atom {}))
+
+(defn- ended-status
+  "The status of a joined task, from its completion: its value, or
+   :cancelled for a task that was stopped."
+  [h cb]
+  (try (spindel/value-async h (fn [v err?] (cb (if err? :cancelled v))))
+       (catch Throwable _ (cb :cancelled))))
+
 (defn spawn-task!
-  "Fire-and-forget background task: spawn a spin that asks `agent-id` to
-   do `task-msg`, then posts a notification to `notify-id` when done.
+  "Fire-and-forget background task: a task in `room`'s scope that asks
+   `agent-id` to do `task-msg`, then posts a notification to `notify-id` when
+   done.
 
    The agent must already be joined to `room` (typically via
    `dvergr.discourse.llm/llm-agent` or `dvergr.discourse.personas/*`).
@@ -77,96 +88,80 @@
    Optional keys:
      :from         — :from id on the goal message sent to the agent.
                      Default `:background`. Mostly informational.
-     :timeout-ms   — give up if the agent doesn't reply in this window.
-                     Posts a :task-failed notification with content
-                     '[timed out]'. Default 300000 (5 min).
+     :timeout-ms   — give up if the agent doesn't reply in this window: the
+                     ask is cancelled and a :task-failed notification with
+                     content '[timed out]' is posted. Default 300000 (5 min).
      :metadata     — extra typed durable metadata merged into the notification;
                      keys must belong to
                      `dvergr.room.store/durable-message-metadata-keys`.
 
-   Returns a TASK HANDLE map (the spawned spin is held alive by spindel's spawn
-   keep-alive until its body resolves, so the task survives GC while suspended):
+   Returns a TASK HANDLE map:
 
      {:task-id <uuid>     ;; correlation id (also on the notification's
-                          ;;   :notification/task), key in the room-ctx registry
+                          ;;   :notification/task)
       :status  (fn [])    ;; → :running | :complete | :failed | :cancelled
-      :cancel! (fn [])    ;; cooperatively cancel the task spin + deregister
-      :spin    <spin>}
+      :cancel! (fn [])    ;; cancel the task (and its ask)
+      :task    <task handle>}
 
-   The task is also registered at `[:dvergr/background-tasks <task-id>]` on the
-   room's execution context, so a supervisor / web UI / a `/cancel` command can
-   enumerate (`list-tasks`) and cancel (`cancel-task!`) by id without holding the
-   handle.
-
-   CANCELLATION SCOPE: `:cancel!`/`cancel-task!` cancel the task SPIN — they stop
-   the await, suppress the notification, and unwind the suspended body through
-   its `try/finally`, so the `d/ask` asker subscription IS reclaimed on cancel
-   even though the ask is wrapped in `comb/timeout` (cancel propagates through
-   the race/parallel/timeout combinators into their in-flight children). What
-   cancel does NOT do is abort the agent's already-running LLM turn for this
-   message — aborting the underlying turn is part of the separate per-turn-cancel
-   work."
+   The task is listed by `list-tasks` and can be cancelled by id
+   (`cancel-task!`) without holding the handle. Cancelling it stops the ask
+   and suppresses the notification; it does not abort the agent's turn for
+   the message (cancel that turn's Run for that)."
   [{:keys [room agent task notify from timeout-ms metadata]
     :or   {from        :background
            timeout-ms  300000}}]
   {:pre [(some? room) (some? agent) (some? task) (some? notify)]}
   (let [task-id (random-uuid)
-        ctx     (:ctx room)
-        status  (atom :running)
-        dereg!  (fn [] (binding [ec/*execution-context* ctx]
-                         (ec/swap-state! [:dvergr/background-tasks]
-                                         (fn [m] (dissoc (or m {}) task-id)))))
-        spin (sp/spin
-              (let [start-ts (System/currentTimeMillis)
-                    reply (sp/await
-                           (comb/timeout
-                            (d/ask room agent
-                                   (-> task
-                                       (update :metadata (fnil merge {})
-                                               {:notification/task task-id
-                                                :from from})))
-                            timeout-ms ::timeout))
-                    elapsed (- (System/currentTimeMillis) start-ts)
-                    timed-out? (= reply ::timeout)]
-                (reset! status (if timed-out? :failed :complete))
-                (d/post! room
-                         (notification
-                          {:from   agent :to notify
-                           :content (if timed-out? "[timed out]" (:content reply))
-                           :type   (if timed-out? :task-failed :task-complete)
-                           :agent  agent :task task-id :elapsed elapsed :extra metadata}))
-                (dereg!)
-                nil))]
-    (sp/spawn! spin)
-    (binding [ec/*execution-context* ctx]
-      (ec/swap-state! [:dvergr/background-tasks]
-                      (fn [m] (assoc (or m {}) task-id
-                                     {:task-id task-id :agent agent :notify notify
-                                      :started-at (System/currentTimeMillis)
-                                      :status status :spin spin}))))
+        room-id (:id room)
+        ended (atom nil)
+        h (d/spawn-in!
+           room
+           #(spindel/task
+             (let [start-ts (System/currentTimeMillis)
+                   ;; one deadline: the ask races the timeout inside this task
+                   reply (spindel/await-any
+                          [(d/ask room agent
+                                  (-> task
+                                      (update :metadata (fnil merge {})
+                                              {:notification/task task-id
+                                               :from from})))
+                           (spindel/timer timeout-ms ::timeout)])
+                   elapsed (- (System/currentTimeMillis) start-ts)
+                   timed-out? (= reply ::timeout)]
+               (d/post room
+                       (notification
+                        {:from   agent :to notify
+                         :content (if timed-out? "[timed out]" (:content reply))
+                         :type   (if timed-out? :task-failed :task-complete)
+                         :agent  agent :task task-id :elapsed elapsed :extra metadata}))
+               (if timed-out? :failed :complete))))
+        entry {:task-id task-id :agent agent :notify notify
+               :started-at (System/currentTimeMillis) :task h
+               :status (fn [] (or @ended :running))}]
+    (swap! registry assoc-in [room-id task-id] entry)
+    (host/after-join! h (fn []
+                          (ended-status h #(reset! ended %))
+                          (swap! registry update room-id dissoc task-id)))
+    (room-scope/on-end! (:ctx room) (:scope room)
+                        #(swap! registry dissoc room-id))
     {:task-id task-id
-     :status  (fn [] @status)
-     :spin    spin
-     :cancel! (fn [] (spin-core/cancel-spin! spin) (reset! status :cancelled) (dereg!) nil)}))
+     :status  (:status entry)
+     :task    h
+     :cancel! (fn [] (spindel/cancel-task! h) nil)}))
 
 (defn list-tasks
-  "Live background tasks on `room`'s ctx as a vector of registry entries
-   `{:task-id :agent :notify :started-at :status <atom> :spin}`."
+  "Live background tasks of `room`, as entries
+   `{:task-id :agent :notify :started-at :status (fn) :task}`."
   [room]
-  (binding [ec/*execution-context* (:ctx room)]
-    (vec (vals (or (ec/get-state [:dvergr/background-tasks]) {})))))
+  (vec (vals (get @registry (:id room)))))
 
 (defn cancel-task!
-  "Cancel a registered background task by id (for callers that don't hold the
-   handle — a supervisor, `/cancel`, or the web UI). Returns true if found."
+  "Cancel a live background task of `room` by id (for callers that don't hold
+   the handle — a supervisor, `/cancel`, or the web UI). Returns true if
+   found."
   [room task-id]
-  (when-let [entry (binding [ec/*execution-context* (:ctx room)]
-                     (get (ec/get-state [:dvergr/background-tasks]) task-id))]
-    (spin-core/cancel-spin! (:spin entry))
-    (reset! (:status entry) :cancelled)
-    (binding [ec/*execution-context* (:ctx room)]
-      (ec/swap-state! [:dvergr/background-tasks]
-                      (fn [m] (dissoc (or m {}) task-id))))
+  (when-let [entry (get-in @registry [(:id room) task-id])]
+    (spindel/cancel-task! (:task entry))
     true))
 
 ;; ===========================================================================

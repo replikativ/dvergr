@@ -32,6 +32,24 @@ executors:
       JVM_OPTS: "-Xmx3200m"
 
 jobs:
+  repair-benchmark:
+    executor: clojure-java22
+    steps:
+      - checkout
+      - install-clojure
+      - restore_cache:
+          keys:
+            - v1-deps-{{ checksum "deps.edn" }}
+            - v1-deps-
+      - run:
+          name: Measure scripted repairs through SCI retirement
+          command: |
+            clojure -X:deps prep
+            mkdir -p target/repair-bench
+            clojure -M:repair-bench -m dvergr.benchmarks.repair 5 > target/repair-bench/results.edn
+      - store_artifacts:
+          path: target/repair-bench
+
   setup:
     executor: clojure-java22
     steps:
@@ -126,6 +144,24 @@ jobs:
       - store_test_results:
           path: test-results
 
+  formal-test:
+    executor: clojure-java22
+    steps:
+      - checkout
+      - install-clojure
+      - restore_cache:
+          keys:
+            - v1-formal-deps-{{ checksum "formal/deps.edn" }}
+            - v1-formal-deps-
+      - run:
+          name: Run formal proofs and fixture tests
+          command: cd formal && clojure -M:test
+      - save_cache:
+          paths:
+            - ~/.m2
+            - ~/.gitlibs
+          key: v1-formal-deps-{{ checksum "formal/deps.edn" }}
+
   build-harness:
     executor: clojure-java22
     steps:
@@ -207,6 +243,7 @@ workflows:
       - test:
           requires:
             - setup
+      - formal-test
       - build-harness:
           requires:
             - setup
@@ -219,6 +256,7 @@ workflows:
           requires:
             - test
             - format
+            - formal-test
       - release:
           context:
             - github-token
@@ -228,4 +266,15 @@ workflows:
           requires:
             - test
             - format
+            - formal-test
             - build-harness
+
+  weekly-repair-benchmark:
+    triggers:
+      - schedule:
+          cron: "17 6 * * 1"
+          filters:
+            branches:
+              only: main
+    jobs:
+      - repair-benchmark

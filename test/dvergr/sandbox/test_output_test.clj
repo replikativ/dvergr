@@ -19,23 +19,22 @@
    (`with-out-str`, `binding *test-out*`) still behave."
   (:require [clojure.test :refer [deftest is testing]]
             [dvergr.sandbox :as sandbox]
-            [org.replikativ.spindel.engine.core :as rtc]
-            [org.replikativ.spindel.engine.context :as ctx]))
+            [org.replikativ.spindel.core :as spindel]
+            [dvergr.runtime.ctx :as runtime]))
 
 (defn- with-sandbox [f]
-  (let [ec      (ctx/create-execution-context)
+  (let [ec      (runtime/world)
         sci-ctx (sandbox/fork-for-session ec)]
     (try
       (sandbox/setup-agent-namespaces! sci-ctx ec)
       (f sci-ctx ec)
-      (finally (ctx/stop-context! ec)))))
+      (finally (spindel/release-world! ec)))))
 
 (defn- eval-in
   "Evaluate the way production does — execution context bound — returning the
    whole result map so a test can assert on `:stdout` as well as `:value`."
   [sci-ctx ec code]
-  (binding [rtc/*execution-context* ec]
-    (sandbox/eval-code sci-ctx code)))
+  (sandbox/eval-code sci-ctx code :execution-context ec :timeout-ms 10000))
 
 (deftest inspection-guidance-matches-evaluation-semantics
   (with-sandbox

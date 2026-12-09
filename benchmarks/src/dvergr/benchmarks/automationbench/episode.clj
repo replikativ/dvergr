@@ -6,17 +6,15 @@
    loop is `run-episode!`; Dvergr's is `harness`."
   (:require [dvergr.benchmarks.automationbench.sidecar :as sc]
             [dvergr.benchmarks.pyjson :as pj]
-            [org.replikativ.spindel.engine.core :as ec]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (def ^:private episode-path [::episode])
 
 (defn episode-state [room]
-  (binding [ec/*execution-context* (:ctx room)]
-    (ec/get-state episode-path)))
+  (spindel/get-in-world (:ctx room) episode-path))
 
 (defn swap-episode! [room f & args]
-  (binding [ec/*execution-context* (:ctx room)]
-    (ec/swap-state! episode-path #(apply f % args))))
+  (get-in (apply spindel/update-in-world! (:ctx room) episode-path f args) episode-path))
 
 (defn- add-usage [acc usage]
   (if (map? usage)
@@ -54,10 +52,11 @@
 (defn run-episode!
   "Upstream's rollout in `room`'s world: model steps (`generate`, taking
    `{:system :messages :tools}`) until a reply without tool calls or
-   `max-turns` model steps. Returns `{:termination :calls :transcript
-   :usage :model-steps}`; every call's world is in the Run's world as it
-   happens."
-  [{:keys [room generate max-turns cancelled?] :as episode}]
+   `max-turns` model steps; the candidate's bound `max-model-steps` ends it
+   before a model step past it (`:max-model-steps`). Returns `{:termination
+   :calls :transcript :usage :model-steps}`; every call's world is in the
+   Run's world as it happens."
+  [{:keys [room generate max-turns max-model-steps cancelled?] :as episode}]
   (let [{:keys [system messages tools]} (task-prompt room)
         opening messages
         calls (atom [])
@@ -69,6 +68,7 @@
         (cond
           (and cancelled? (cancelled?)) (done :cancelled turn history usage)
           (>= turn max-turns) (done :max-turns turn history usage)
+          (and max-model-steps (>= turn max-model-steps)) (done :max-model-steps turn history usage)
           :else
           (let [{:keys [content tool-calls] :as response}
                 (generate {:system system :messages history :tools tools})

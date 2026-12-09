@@ -2,8 +2,7 @@
   "Single project-local root for dvergr's on-disk state: `.dvergr/`.
 
    Everything dvergr writes at runtime — the system-db, the per-room stores
-   under `systems/`, the fallback Geschichte workspace store, the sandbox
-   workspace clone, blobs, mail, the MCP token, the log file — lives under one
+   under `systems/`, blobs, mail, the MCP token and the log file — lives under one
    directory so it's obvious, easy to .gitignore, and trivial to reset
    (`rm -rf .dvergr`).
 
@@ -17,6 +16,11 @@
   (:require [clojure.java.io :as io]))
 
 (def ^:private home-atom (atom nil))
+
+(defn home-override
+  "The explicitly configured home, or nil when home resolution uses its defaults."
+  []
+  @home-atom)
 
 (defn set-home!
   "Override the state root from Clojure. Pass a path (String/File) or nil to
@@ -59,8 +63,8 @@
 ;; (whose real store/file is a child) may be pre-created with `dir`.
 (defn db-dir           "Legacy single chat-store path; no caller (rooms have their own stores under `systems/`)." [] (path "db"))
 (defn worktrees-dir    "Native git worktrees container, for `dvergr.substrate.git/create-git-system` only (room workspaces are Geschichte, with no directory)." [] (dir "worktrees"))
-(defn workspace-dir    "Agent code workspace — a dedicated git repo, the SCI sandbox's load root." [] (dir "workspace"))
-(defn workspace-store  "Fallback Geschichte repository store (Datahike creates it)." [] (path "geschichte-workspace"))
+(defn workspace-dir    "Legacy per-home native workspace, for explicit host access." [] (dir "workspace"))
+(defn workspace-store  "Location used by earlier homes for the daemon-wide Geschichte store." [] (path "geschichte-workspace"))
 (defn system-db-dir    "System DB store: registry of parties/systems/rooms/grants (datahike makes it)." [] (path "system-db"))
 (defn systems-dir      "Per-system store container (each KB/repo scope gets a child under it)." [] (dir "systems"))
 (defn transcripts-dir  "Intake transcript cache (files under it)." [] (dir "transcripts"))

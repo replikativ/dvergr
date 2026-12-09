@@ -8,7 +8,8 @@
             [dvergr.discourse :as d]
             [dvergr.room.store :as store]
             [dvergr.room.store.memory :as memory]
-            [org.replikativ.spindel.engine.core :as ec]))
+            [dvergr.runtime.ctx :as ctx]
+            [org.replikativ.spindel.core :as spindel]))
 
 (def fixture-answer
   {:room-boundaries {:label :supported :source :authorization
@@ -65,26 +66,17 @@
 
 (deftest scripted-certification-persists-and-cleans-up
   (doseq [[reply reward] [[(pr-str fixture-answer) 1.0] ["{}" 0.0]]]
-    (let [room (d/make-room {:id (keyword (str "market-evidence-" (random-uuid)))
+    (let [room (d/make-room {:ctx (ctx/world) :id (keyword (str "market-evidence-" (random-uuid)))
                              :store (memory/make)})
           team (roster/make-agent (roster/make-roster)
                                   {:id :fixture
                                    :program {:kind :scripted :reply reply}})]
       (try
-        (binding [ec/*execution-context* (:ctx room)]
-          (let [completion (promise)
-                computation (evaluation/evaluate room team :fixture
+        (spindel/with-world (:ctx room)
+          (let [computation (evaluation/evaluate room team :fixture
                                                  (evidence/definition)
                                                  (evidence/evaluator))
-                ;; Observe asynchronous completion; never block by dereferencing
-                ;; the Spin. Only the host test runner waits on this barrier.
-                _ (computation #(deliver completion {:result %})
-                               #(deliver completion {:error %}))
-                outcome (deref completion 200000 ::timeout)
-                _ (when (= ::timeout outcome)
-                    (throw (ex-info "Evaluation did not complete" {})))
-                _ (when-let [error (:error outcome)] (throw error))
-                result (:result outcome)
+                result (spindel/value computation)
                 receipt (:attempt-receipt result)]
             (is (= :completed (:attempt/status receipt)))
             (is (= reward (:attempt/reward receipt)))
@@ -92,5 +84,4 @@
                    (store/-load-attempt (:store room) (:id room) (:run/id result))))
             (is (empty? (run/active-runs (:id room))))))
         (finally
-          (evaluation/await-cleanups! room)
           (d/close-room! room))))))

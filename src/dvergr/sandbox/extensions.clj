@@ -18,7 +18,9 @@
 
    Built in: `:foerster/inference` (probabilistic inference,
    `dvergr.sandbox.ns.data/install-foerster!`)."
-  (:require [dvergr.agent.roster :as roster]))
+  (:require [dvergr.agent.roster :as roster]
+            [dvergr.sandbox.ns.data :as ns-data]
+            [dvergr.substrate.load :as load]))
 
 (defn- foerster-version []
   (or (some-> (Thread/currentThread) .getContextClassLoader
@@ -31,8 +33,8 @@
 (defonce ^:private registry
   (atom {:foerster/inference {:version 1
                               :basis {:foerster (delay (foerster-version))}
-                              :install 'dvergr.sandbox.ns.data/install-foerster!
-                              :release 'dvergr.sandbox.ns.data/release-foerster!}}))
+                              :install ns-data/install-foerster!
+                              :release ns-data/release-foerster!}}))
 
 (defn register!
   "Register extension `id` (a qualified keyword). Replaces an existing one."
@@ -83,7 +85,7 @@
   [sci-ctx execution-ctx ids]
   (let [extensions (mapv (fn [id] [id (lookup id)]) (sort ids))]
     (doseq [[_ {:keys [install]}] extensions]
-      ((if (symbol? install) (requiring-resolve install) install) sci-ctx execution-ctx))
+      ((if (symbol? install) (load/resolve! install) install) sci-ctx execution-ctx))
     sci-ctx))
 
 (defn snapshot
@@ -91,7 +93,7 @@
    Resolve before allocating a new interpreter. Later registry replacement must
    not choose a different destructor for resources already acquired. HOST only."
   [ids]
-  (let [resolve-fn (fn [f] (if (symbol? f) @(requiring-resolve f) f))]
+  (let [resolve-fn (fn [f] (if (symbol? f) @(load/resolve! f) f))]
     (into (sorted-map)
           (map (fn [id]
                  (let [extension (lookup id)]
@@ -115,4 +117,4 @@
   (doseq [id (sort ids)
           :let [release (:release (get @registry id))]
           :when (and sci-ctx release)]
-    ((if (symbol? release) (requiring-resolve release) release) sci-ctx)))
+    ((if (symbol? release) (load/resolve! release) release) sci-ctx)))

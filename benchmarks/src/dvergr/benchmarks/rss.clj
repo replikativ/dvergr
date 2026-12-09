@@ -12,8 +12,8 @@
             [dvergr.substrate.geschichte :as g]
             [hasch.core :as hasch]
             [muschel.fs :as fs]
-            [org.replikativ.spindel.engine.context :as ctx]
-            [org.replikativ.spindel.engine.core :as ec]))
+            [dvergr.runtime.ctx :as ctx]
+            [org.replikativ.spindel.core :as spindel]))
 
 (def source-path "/dvergr/intake/rss.clj")
 (def test-path "/test/rss_repair_test.clj")
@@ -102,10 +102,10 @@
 (def setup-ref {:setup/id :coding/rss :setup/version 1 :setup/basis basis})
 (def verifier-ref {:verifier/id :coding/rss :verifier/version 1 :verifier/basis basis})
 
-(defn- offline! []
-  (sandbox-io/install-http-fixture!
-   {:id (hasch/uuid [:coding/rss-offline-v1]) :env {}
-    :transport (fn [_] {:status 404 :headers {} :body "Offline RSS fixture"})}))
+(defn- offline! [world]
+  (sandbox-io/install-http-fixture! world
+                                    {:id (hasch/uuid [:coding/rss-offline-v1]) :env {}
+                                     :transport (fn [_] {:status 404 :headers {} :body "Offline RSS fixture"})}))
 
 (defn definition []
   (environment/make-environment
@@ -118,9 +118,9 @@
   (evaluation/make-world-setup
    {:id :coding/rss :version 1 :basis basis
     :prepare (fn [{:keys [room]}]
-               (binding [ec/*execution-context* (:ctx room)]
-                 (offline!)
-                 (let [filesystem (g/filesystem)]
+               (let [world (:ctx room)]
+                 (offline! world)
+                 (let [filesystem (some-> (g/current-workspace world) g/filesystem)]
                    (when-not filesystem
                      (throw (ex-info "RSS fixture needs a registered Geschichte workspace" {})))
                    (doseq [[path text] [[source-path original-source]
@@ -133,9 +133,9 @@
 (defn check-source [source]
   (if-not (and (string? source) (<= 1 (alength (.getBytes ^String source "UTF-8")) 32768))
     {:source? false}
-    (let [runtime (ctx/create-execution-context)]
+    (let [runtime (ctx/world)]
       (try
-        (binding [ec/*execution-context* runtime] (offline!))
+        (offline! runtime)
         (let [interpreter (sandbox/fork-for-session runtime)
               _ (sandbox/setup-agent-namespaces! interpreter runtime)
               result (sandbox/eval-code
@@ -147,7 +147,7 @@
                 (map (fn [{:keys [id expected]}]
                        [id (and (true? (:success result)) (= expected (get (:value result) id)))]))
                 cases))
-        (finally (ctx/close-context! runtime))))))
+        (finally (spindel/release-world! runtime) (spindel/await-complete runtime))))))
 
 (defn evaluator []
   (evaluation/make-evaluator

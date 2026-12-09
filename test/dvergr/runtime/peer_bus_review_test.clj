@@ -5,751 +5,577 @@
    - propose-merge! emits :dvergr/merge-proposed + a tagged chat message
    - merge-room emits :dvergr/fork-merged
    - discard emits :dvergr/fork-discarded
-   - pending-proposals scans a room's log"
+   - pending-proposals scans a room's log
+   Fork transfer and partition (simmis proposals) come back with port step
+   5c-3."
   (:require [clojure.test :refer [deftest is testing use-fixtures]]
-            [dvergr.agent.run :as agent-run]
             [dvergr.runtime.bus :as bus]
-            [dvergr.orchestration.daemon :as daemon]
+            [dvergr.runtime.control :as control]
+            [dvergr.runtime.ctx :as rctx]
             [dvergr.discourse :as d]
-            [dvergr.intake.bash :as b]
             [dvergr.substrate.geschichte :as geschichte]
             [dvergr.room.registry :as registry]
-            [dvergr.system.rooms :as srooms]
+            [dvergr.rooms.forks :as forks]
             [dvergr.runtime.peer-bus :as peer-bus]
             [dvergr.sandbox.work :as sandbox-work]
-            [org.replikativ.spindel.core :as sp]
-            [org.replikativ.spindel.engine.core :as ec]
+            [dvergr.substrate.datahike :as sdh]
+            [dvergr.system.forks :as fork-lifecycle]
+            [dvergr.system.rooms :as srooms]
+            [dvergr.test-support :as test-support]
+            [geschichte.repo :as repo]
+            [org.replikativ.spindel.core :as spindel]
+            [dvergr.rooms :as rooms]
             [org.replikativ.spindel.yggdrasil :as ygg]))
 
-;; ============================================================================
-;; Sandbox fixture (reuses pattern from bash_isolation_test)
-;; ============================================================================
-
-(defn- run-shell [& cmd-parts]
-  (let [pb (-> (ProcessBuilder. ^java.util.List (vec cmd-parts))
-               (.redirectErrorStream true))
-        proc (.start pb)]
-    (.waitFor proc)
-    {:out (slurp (.getInputStream proc))}))
-
-(def ^:dynamic *sandbox-dir* nil)
-(def ^:dynamic *base-ctx* nil)
-
-(defn- with-sandbox [test-fn]
-  (let [dir (str (System/getProperty "java.io.tmpdir") "/dvergr-pb-" (System/nanoTime))]
+;; The daemon's control plane (its control world, the peer bus, the rooms
+;; tree) for one test; rooms are worlds of their own, `:ctx` forks are layer
+;; forks of them.
+(defn- with-control [test-fn]
+  (let [preexisting (set (registry/list-rooms))
+        control (control/create!)]
     (try
-      (let [ctx (daemon/create-shared-context
-                 :repo-path (str dir "/repository")
-                 :with-git? true
-                 :with-datahike? false)]
-        (binding [*sandbox-dir* dir
-                  *base-ctx* ctx]
-          (test-fn)))
+      (test-fn)
       (finally
-        (run-shell "rm" "-rf" dir)))))
+        (try
+          (let [rooms (remove preexisting (registry/list-rooms))]
+            (doseq [room rooms
+                    :when (and (identical? room (registry/lookup (:id room)))
+                               (= :open (d/fork-status room)))]
+              (d/discard room))
+            (doseq [room rooms
+                    :when (identical? room (registry/lookup (:id room)))]
+              (is (nil? (d/close-room! room))))
+            (is (empty? (remove preexisting (registry/list-rooms)))
+                "the test released all of its rooms"))
+          (finally (control/stop! control)))))))
 
-(use-fixtures :each with-sandbox)
+(use-fixtures :each with-control)
 
 ;; ============================================================================
 ;; Helpers
 ;; ============================================================================
 
 (defn- peer-events-of-type [tag]
-  (binding [ec/*execution-context* *base-ctx*]
-    (->> (peer-bus/log)
-         (filter #(= tag (:type %)))
-         vec)))
+  (->> (peer-bus/log)
+       (filter #(= tag (:type %)))
+       vec))
 
-(defn- chat [ctx]
-  {:spindel-ctx ctx :chat-id (random-uuid) :title "t"})
+(defn- room-with-repo
+  "A room whose world holds a repository (`room-repo-<id>`)."
+  [id]
+  (let [room (d/room id (rctx/world))]
+    (test-support/register-repository! (:ctx room) (str "room-repo-" (name id)))
+    room))
 
-(defn- bash [ctx-or-chat cmd]
-  (b/run (if (:spindel-ctx ctx-or-chat)
-           ctx-or-chat
-           (chat ctx-or-chat))
-         cmd))
+(defn- commit-in!
+  "Write `path` in `room`'s workspace and commit it (in a fork: on its
+   branch)."
+  [room path text]
+  (let [{:keys [conn]} (geschichte/current-workspace (:ctx room))]
+    (repo/write! conn path (.getBytes ^String text "UTF-8"))
+    (repo/stage-all! conn)
+    (repo/commit! conn {:message (str "Add " path)})))
 
 ;; ============================================================================
 ;; Tests
 ;; ============================================================================
 
 (deftest peer-bus-is-registered-on-daemon-init
-  (binding [ec/*execution-context* *base-ctx*]
-    (is (some? (peer-bus/current)))))
+  (is (some? (peer-bus/current))))
 
 (deftest fork-room-emits-fork-created-event
-  (binding [ec/*execution-context* *base-ctx*]
-    (let [parent (d/room :parent *base-ctx*)
-          fork   (d/fork-room parent {:isolation :ctx})]
-      (is (= {:fork/purpose :workroom
-              :fork/owner (:id fork)
-              :fork/status :open}
-             (select-keys (d/fork-descriptor fork)
-                          [:fork/purpose :fork/owner :fork/status]))
-          "the Room projects the canonical world descriptor")
-      (Thread/sleep 50)                                ; let drain catch up
-      (let [evts (peer-events-of-type :dvergr/fork-created)]
-        (is (= 1 (count evts)) "exactly one fork-created event")
-        (is (= (:id fork) (:dvergr/origin (first evts))))
-        (is (= :parent (:dvergr/parent (first evts))))
-        (is (vector? (:workspace-id (first evts))))))))
+  (let [parent (d/room :parent (rctx/world))
+        fork   (d/fork-room parent {:isolation :ctx})]
+    (is (= {:fork/status :open :fork/room-id (:id fork) :fork/parent-id :parent}
+           (select-keys (d/fork-descriptor fork) [:fork/status :fork/room-id :fork/parent-id]))
+        "the Room projects its layer settlement record")
+    (is (= #{:fork/id :fork/settlement-id :fork/root-id :fork/leaf :fork/systems :fork/status :fork/owner
+             :fork/room-id :fork/parent-id :fork/hook-status :fork/locators}
+           (set (keys (d/fork-descriptor fork))))
+        "the descriptor's contract (D1): exactly these keys, plain data")
+    (is (= (d/fork-descriptor fork) (read-string (pr-str (d/fork-descriptor fork)))) "it round-trips as EDN")
+    (Thread/sleep 50)                                ; let drain catch up
+    (let [evts (peer-events-of-type :dvergr/fork-created)]
+      (is (= 1 (count evts)) "exactly one fork-created event")
+      (is (= (:id fork) (:dvergr/origin (first evts))))
+      (is (= :parent (:dvergr/parent (first evts))))
+      (is (= (:fork/id (d/fork-descriptor fork)) (:fork/id (first evts)))))))
 
 (deftest failed-fork-construction-rolls-back-the-world
-  (binding [ec/*execution-context* *base-ctx*]
-    (let [parent (d/room :rollback-parent *base-ctx*)
-          bad (assoc (d/echo :bad)
-                     :factory (fn [_]
-                                (throw (ex-info "clone failed" {:type ::clone-failed}))))
-          rooms-before (set (keys (registry/snapshot)))
-          discarded (atom 0)
-          discard! ygg/discard-fork!]
-      (d/join parent bad)
-      (is (thrown-with-msg?
-           clojure.lang.ExceptionInfo #"clone failed"
-           (with-redefs [ygg/discard-fork!
-                         (fn [& args]
-                           (swap! discarded inc)
-                           (apply discard! args))]
-             (d/fork-room parent {:isolation :ctx}))))
-      (is (pos? @discarded) "the unreachable affine fork handle was settled")
-      (is (= rooms-before (set (keys (registry/snapshot))))
-          "no partially constructed Room became reachable")
-      (is (empty? (registry/structural-children (:id parent)))
-          "no stale settlement topology survived rollback"))))
+  (let [parent (d/room :rollback-parent (rctx/world))
+        bad (assoc (d/echo :bad)
+                   :factory (fn [_]
+                              (throw (ex-info "clone failed" {:type ::clone-failed}))))
+        discarded (atom [])
+        discard! ygg/discard!]
+    (d/join parent bad)
+    (is (thrown-with-msg?
+         clojure.lang.ExceptionInfo #"clone failed"
+         (with-redefs [ygg/discard!
+                       (fn [fork & args]
+                         (swap! discarded conj fork)
+                         (apply discard! fork args))]
+           (d/fork-room parent {:isolation :ctx}))))
+    (is (= 1 (count @discarded)) "the unpublished fork was discarded")
+    (is (= :discarded (:status (ygg/status (first @discarded)))))
+    (is (true? (spindel/await-complete (:world (first @discarded)) 10000 false))
+        "its world was closed")
+    (is (empty? (registry/children (:id parent)))
+        "no partially constructed Room became reachable")
+    (is (empty? (registry/structural-children (:id parent)))
+        "no stale settlement topology survived rollback")
+    (is (empty? (peer-events-of-type :dvergr/fork-discarded))
+        "an unpublished fork's rollback is not announced")))
 
 (deftest failed-fork-construction-drops-deferred-grants
-  (binding [ec/*execution-context* *base-ctx*]
-    (let [parent (d/room :rollback-grant-parent *base-ctx*)
-          grant {:room-id (random-uuid) :name "scratch" :scope :room}
-          dropped (atom [])
-          bad (assoc (d/echo :bad-grant)
-                     :factory (fn [_]
-                                (ec/swap-state! [:dvergr/pending-grants]
-                                                (constantly [grant]))
-                                (throw (ex-info "clone failed after grant" {}))))]
-      (d/join parent bad)
-      (is (thrown-with-msg?
-           clojure.lang.ExceptionInfo #"clone failed after grant"
-           (with-redefs [srooms/drop-fork-grant! #(swap! dropped conj %)]
-             (d/fork-room parent {:isolation :ctx}))))
-      (is (= [grant] @dropped)
-          "rollback releases storage grants provisioned inside the child world"))))
+  ;; F8: a store a fork creates is a child-only registration carrying its
+  ;; grant; the rollback's discard deletes it (its `:cleanup`)
+  (let [parent (d/room :rollback-grant-parent (rctx/world))
+        grant {:room-id (random-uuid) :name "scratch" :scope (str (random-uuid)) :type :data}
+        dropped (atom [])
+        bad (assoc (d/echo :bad-grant)
+                   :factory (fn [child]
+                              (sdh/provision! child {:cfg {:store {:backend :memory :id (random-uuid)}
+                                                           :schema-flexibility :read}
+                                                     :schema? false :system-name "room-data-scratch"
+                                                     :system-type :data :meta {:grant grant}
+                                                     :policy {:cleanup fork-lifecycle/child-only-cleanup}})
+                              (throw (ex-info "clone failed after grant" {}))))]
+    (d/join parent bad)
+    (is (thrown-with-msg?
+         clojure.lang.ExceptionInfo #"clone failed after grant"
+         (with-redefs [srooms/drop-fork-grant! #(swap! dropped conj %)]
+           (d/fork-room parent {:isolation :ctx}))))
+    (is (= [grant] @dropped)
+        "rollback releases storage grants provisioned inside the child world")))
 
 (deftest fork-created-observability-failure-does-not-roll-back-publication
-  (binding [ec/*execution-context* *base-ctx*]
-    (let [parent (d/room :event-failure-parent *base-ctx*)
-          discarded (atom 0)
-          fork (with-redefs [peer-bus/post! (fn [_]
-                                              (throw (ex-info "observer unavailable" {})))
-                             ygg/discard-fork! (fn [& _] (swap! discarded inc))]
-                 (d/fork-room parent {:isolation :ctx}))]
-      (try
-        (is (identical? fork (registry/lookup (:id fork)))
-            "the atomically published Room remains authoritative")
-        (is (zero? @discarded)
-            "a failed control-plane notification cannot settle its live handle")
-        (finally
-          ;; The test replaced settlement only during construction; normal
-          ;; cleanup owns and settles the retained fork now.
-          (d/discard fork))))))
+  (let [parent (d/room :event-failure-parent (rctx/world))
+        discarded (atom 0)
+        fork (with-redefs [peer-bus/post! (fn [_ _]
+                                            (throw (ex-info "observer unavailable" {})))
+                           ygg/discard! (fn [& _] (swap! discarded inc))]
+               (d/fork-room parent {:isolation :ctx}))]
+    (try
+      (is (identical? fork (registry/lookup (:id fork)))
+          "the published Room remains authoritative")
+      (is (zero? @discarded)
+          "a failed control-plane notification cannot settle its live fork")
+      (is (= :open (d/fork-status fork)))
+      (finally
+        (d/discard fork)))))
 
 (deftest propose-merge!-emits-event-and-tagged-message
-  (binding [ec/*execution-context* *base-ctx*]
-    (let [parent (d/room :p *base-ctx*)
-          fork   (d/fork-room parent {:isolation :ctx})
-          _      (bash (:ctx fork)
-                       "echo added > side.txt && git add . && git commit -q -m wip")
-          prop   (d/propose-merge! fork :note "Adds side.txt")]
-      (Thread/sleep 100)
-      (testing "proposal payload includes a diff"
-        (is (string? (get-in prop [:diff :branch])))
-        (is (re-find #"side.txt" (get-in prop [:diff :stat]))))
-      (testing "peer-bus saw :dvergr/merge-proposed"
-        (let [evts (peer-events-of-type :dvergr/merge-proposed)]
-          (is (= 1 (count evts)))
-          (is (= (:id fork) (:dvergr/origin (first evts))))))
-      (testing "fork's log carries a :dvergr/proposal message"
-        (is (= 1 (count (d/pending-proposals fork))))))))
+  (let [parent (room-with-repo :p)
+        fork   (d/fork-room parent {:isolation :ctx})
+        _      (commit-in! fork "side.txt" "added")
+        prop   (d/propose-merge! fork :note "Adds side.txt")]
+    (Thread/sleep 100)
+    (testing "proposal payload includes a diff"
+      (is (string? (get-in prop [:diff :branch])))
+      (is (= ["side.txt"] (get-in prop [:diff :files])))
+      (is (re-find #"side.txt" (get-in prop [:diff :stat]))))
+    (testing "peer-bus saw :dvergr/merge-proposed"
+      (let [evts (peer-events-of-type :dvergr/merge-proposed)]
+        (is (= 1 (count evts)))
+        (is (= (:id fork) (:dvergr/origin (first evts))))))
+    (testing "fork's log carries a :dvergr/proposal message"
+      (is (= 1 (count (d/pending-proposals fork)))))))
 
 (deftest merge-room-emits-fork-merged
-  (binding [ec/*execution-context* *base-ctx*]
-    (let [parent (d/room :p *base-ctx*)
-          fork   (d/fork-room parent {:isolation :ctx})
-          handle (d/fork-handle fork)]
-      (bash (:ctx fork) "echo m > m.txt && git add . && git commit -q -m wip")
-      (d/merge-room parent fork)
-      (is (= :merged (:status (ygg/fork-disposition handle))))
-      (Thread/sleep 50)
-      (let [evts (peer-events-of-type :dvergr/fork-merged)]
-        (is (= 1 (count evts)))
-        (is (= (:id fork) (:dvergr/origin (first evts))))))))
+  (let [parent (room-with-repo :p)
+        fork   (d/fork-room parent {:isolation :ctx})
+        handle (d/fork-handle fork)]
+    (commit-in! fork "m.txt" "m")
+    (d/merge-room parent fork)
+    (is (= :merged (:status (ygg/status handle))))
+    (is (= "m" (String. ^bytes (repo/read (:conn (geschichte/current-workspace (:ctx parent))) "m.txt")
+                        "UTF-8"))
+        "the fork's commit landed in the parent's workspace")
+    (Thread/sleep 50)
+    (let [evts (peer-events-of-type :dvergr/fork-merged)]
+      (is (= 1 (count evts)))
+      (is (= (:id fork) (:dvergr/origin (first evts)))))))
 
 (deftest discard-emits-fork-discarded
-  (binding [ec/*execution-context* *base-ctx*]
-    (let [parent (d/room :p *base-ctx*)
-          fork   (d/fork-room parent {:isolation :ctx})
-          handle (d/fork-handle fork)]
-      (d/discard fork)
-      (is (= :discarded (:status (ygg/fork-disposition handle))))
-      (Thread/sleep 50)
+  (let [parent (d/room :p (rctx/world))
+        fork   (d/fork-room parent {:isolation :ctx})
+        handle (d/fork-handle fork)
+        later-world (rctx/world)
+        later-bus (bus/create-bus {:ctx later-world})]
+    (try
+      (with-redefs [peer-bus/current (constantly later-bus)]
+        (d/discard fork))
+      (is (= :discarded (:status (ygg/status handle))))
       (let [evts (peer-events-of-type :dvergr/fork-discarded)]
         (is (= 1 (count evts)))
-        (is (= (:id fork) (:dvergr/origin (first evts))))))))
+        (is (= (:id fork) (:dvergr/origin (first evts)))))
+      (is (empty? (bus/log later-bus)) "a later peer bus never receives the old fork's event")
+      (finally
+        (spindel/release-world! later-world)
+        (is (true? (spindel/await-complete later-world 5000 false)))))
+    (is (nil? (peer-bus/post! later-bus {:type :dvergr/fork-discarded}))
+        "a retired peer bus has no live destination")))
+
+;; ---------------------------------------------------------------------------
+;; Adoption (D1): a retained fork's settlement moves to a durable owner,
+;; splits into caller-keyed leaves, and each leaf settles once
+
+(defn- two-store-room
+  "A room with two KB stores, `room-kb-a` and `room-kb-b`."
+  [id]
+  (let [room (d/room id (rctx/world))]
+    (test-support/register-datahike! (:ctx room) "room-kb-a")
+    (test-support/register-datahike! (:ctx room) "room-kb-b")
+    room))
+
+(defn- conn-of [room sid] (:conn (dvergr.substrate.systems/system (:ctx room) sid)))
+
+(defn- write! [room sid text]
+  (datahike.api/transact (:conn (dvergr.substrate.systems/system (:ctx room) sid)) [{:datum/text text}]))
+
+(defn- worked-fork
+  "A `:ctx` fork of `parent` that wrote into both stores."
+  [parent]
+  (let [fork (d/fork-room parent {:isolation :ctx})]
+    (write! fork "room-kb-a" "a work")
+    (write! fork "room-kb-b" "b work")
+    fork))
+
+(defn- adopt [fork owner & [opts]]
+  (forks/adopt! fork owner (merge {:prepare! (fn [descriptor] [:receipt (:fork/id descriptor)])} opts)))
+
+(defn- discard-adoption! [transfer]
+  (when (:ok? transfer)
+    (forks/release-adoption! (forks/settle-adoption! transfer :discard))))
+
+(defn- error-type [f]
+  (try (f) nil (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))
+
+(defn- texts [room sid] (test-support/texts (conn-of room sid)))
 
 (deftest fork-transfer-is-durability-first-and-affine
-  (binding [ec/*execution-context* *base-ctx*]
-    (let [parent (d/room :transfer-parent *base-ctx*)
-          fork (d/fork-room parent {:isolation :ctx})
-          original (d/fork-handle fork)
-          owner (random-uuid)
-          prepared (atom nil)
-          sealed-post-error (atom nil)
-          admitted-run (agent-run/start!
-                        fork :worker (d/message :human :worker "work") nil)
-          admitted-run-id (:run/id admitted-run)
-          _cancel-hook (agent-run/register-cancel-hook!
-                        admitted-run-id :test-finish
-                        #(agent-run/finish! admitted-run-id :cancelled))
-          listener (d/on-each-message fork (fn [_]))]
-      (bash (:ctx fork) "echo adopted > adopted.txt && git add . && git commit -q -m adopted")
-      (let [{:fork/keys [handle descriptor receipt] :as transfer}
-            (d/transfer-fork! fork owner
-                              {:prepare! (fn [prospective]
-                                           (reset! prepared prospective)
-                                           (reset! sealed-post-error
-                                                   (try
-                                                     (d/post! fork
-                                                              (d/message
-                                                               :worker nil "too late"
-                                                               nil {:run-id admitted-run-id}))
-                                                     nil
-                                                     (catch clojure.lang.ExceptionInfo error
-                                                       error)))
-                                           {:proposal owner})
-                               :abort! (fn [_])})]
-        (is (= @prepared descriptor))
-        (is (= {:proposal owner} receipt))
-        (is (= owner (:fork/owner descriptor)))
-        (is (= (:id fork) (:dvergr/room-id descriptor)))
-        (is (= (:id parent) (:dvergr/parent-room-id descriptor)))
-        (is (= ::d/fork-transfer-in-progress
-               (:type (ex-data @sealed-post-error)))
-            "durable preparation starts after admitted Run posting is sealed")
-        (is (not (ygg/open-fork? original))
-            "the Run/Room capability is stale after transfer")
-        (is (ygg/open-fork? handle))
-        (is (nil? (registry/lookup (:id fork)))
-            "raw Room merge/discard controls disappear")
-        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"transferred"
-                              (ygg/discard-fork! original)))
-        (is (= ::d/fork-transfer-in-progress
-               (:type (ex-data (try
-                                 (d/post! fork (d/message :human nil "late"))
-                                 (catch clojure.lang.ExceptionInfo error error))))))
-        (is (= ::d/fork-transfer-in-progress
-               (:type (ex-data (try
-                                 (binding [ec/*execution-context* (:ctx fork)]
-                                   @(d/ask fork :nobody {:content "late"}))
-                                 (catch clojure.lang.ExceptionInfo error error))))))
-        (ygg/merge-fork! handle)
-        (d/release-transferred-fork! transfer)
-        (is (= "adopted\n" (:stdout (bash (:ctx parent) "cat adopted.txt"))))
-        (Thread/sleep 50)
-        (let [events (peer-events-of-type :dvergr/fork-transferred)]
-          (is (= 1 (count events)))
-          (is (= owner (:fork/owner (first events)))))))))
+  (let [parent (two-store-room :transfer-durable)
+        fork (worked-fork parent)
+        seen (atom nil)
+        transfer (adopt fork :governance
+                        {:prepare! (fn [descriptor]
+                                     ;; durability first: the owner is recorded
+                                     ;; while the fork still settles itself
+                                     (reset! seen [descriptor (d/fork-status fork)])
+                                     :receipt)})]
+    (is (:ok? transfer) (pr-str transfer))
+    (is (= [:governance :open] [(:fork/owner (first @seen)) (second @seen)]))
+    (is (= :receipt (:fork/receipt transfer)))
+    (is (= :transferred (:fork/status (:fork/descriptor transfer))))
+    (testing "the fork room can no longer settle itself"
+      (is (= ::d/adopted (error-type #(d/merge-room parent fork))))
+      (is (false? (:ok? (forks/discard! fork))))
+      (is (false? (:ok? (adopt fork :someone-else))) "authority moved once"))
+    (testing "the owner settles it"
+      (let [settled (forks/settle-adoption! transfer :merge)]
+        (try
+          (is (= :committed (get-in settled [:fork/settlement :status])))
+          (is (= ["a work"] (texts parent "room-kb-a")))
+          (finally (forks/release-adoption! settled)))))))
 
 (deftest transferred-world-partitions-into-exhaustive-affine-authority
-  (binding [ec/*execution-context* *base-ctx*]
-    ;; The fixture has one Geschichte system. A second independent repository
-    ;; gives this world two real settlement scopes without a mock substrate.
-    (ygg/register! (geschichte/create-system
-                    :scope (str *sandbox-dir* "/second-repository")
-                    :system-name :second-repository))
-    (let [parent (d/room :partition-transfer-parent *base-ctx*)
-          fork (d/fork-room parent {:isolation :ctx})
-          transfer (d/transfer-fork! fork :proposal
-                                     {:prepare! (constantly :adoption-receipt)
-                                      :abort! (fn [_])})
-          systems (vec (keys (get-in transfer [:fork/descriptor :fork/systems])))
-          prepared (atom nil)
-          committed (atom nil)
-          partitioned
-          (d/partition-transferred-fork!
-           transfer
-           [{:systems #{(first systems)} :owner :reviewer-a :purpose :component}
-            {:systems #{(second systems)} :owner :reviewer-b :purpose :component}]
-           {:prepare! (fn [plan]
-                        (reset! prepared plan)
-                        :partition-receipt)
-            :abort! (fn [_])
-            :commit! (fn [receipt descriptors]
-                       (reset! committed [receipt descriptors]))})
-          parts (:fork/partitions partitioned)
-          settlement-commits (atom [])]
-      (is (= 2 (count systems)))
-      (is (= 2 (count parts)))
-      (is (= :partitioned
-             (:fork/status (:fork/descriptor partitioned))))
-      (is (= systems
-             (->> @prepared :fork/descriptor :fork/systems keys vec)))
-      (is (= :partition-receipt (first @committed)))
-      (is (= (set systems)
-             (->> (second @committed)
-                  (mapcat (comp keys :fork/systems))
-                  set)))
-      (is (every? #(= (:id fork)
-                      (get-in % [:fork/descriptor :dvergr/room-id]))
-                  parts))
-      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"has not settled"
-                            (d/release-transferred-fork! partitioned)))
-      (let [lifecycle {:prepare! (fn [plan] (:fork/operation plan))
-                       :abort! (fn [_])
-                       :commit! (fn [receipt terminal]
-                                  (swap! settlement-commits conj
-                                         [receipt (:fork/descriptor terminal)]))}
-            settled [(d/settle-transferred-fork! (first parts) :merge lifecycle)
-                     (d/settle-transferred-fork! (second parts) :discard lifecycle)]
-            settled-tree (assoc partitioned :fork/partitions settled)]
-        (is (= 2 (count @settlement-commits)))
-        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"incomplete"
-                              (d/release-transferred-fork!
-                               (assoc settled-tree :fork/partitions
-                                      [(first settled)]))))
-        (let [forged (assoc (first settled)
-                            :fork/descriptor (:fork/descriptor (second settled)))
-              error (try
-                      (d/release-transferred-fork!
-                       (assoc settled-tree :fork/partitions
-                              [(first settled) forged]))
-                      (catch clojure.lang.ExceptionInfo error error))]
-          (is (= ::d/transferred-fork-capability-mismatch
-                 (:type (ex-data error)))))
-        (is (nil? (d/release-transferred-fork! settled-tree)))))))
+  (let [parent (two-store-room :transfer-partition)
+        transfer (adopt (worked-fork parent) [:proposal 1])]
+    (is (= ::forks/invalid-partition
+           (error-type #(forks/partition-adoption! transfer {:a #{"room-kb-a"}})))
+        "a split must cover every system")
+    (is (= ::forks/invalid-partition
+           (error-type #(forks/partition-adoption! transfer {:a #{"room-kb-a" "room-kb-b"} :b #{"room-kb-b"}})))
+        "and not overlap")
+    (let [tree (forks/partition-adoption! transfer {:a #{"room-kb-a"} :b #{"room-kb-b"}})
+          [a b] (:fork/partitions tree)]
+      (is (= :partitioned (:fork/status (:fork/descriptor tree))))
+      (is (= [:a :b] (mapv :fork/leaf (:fork/partitions tree))))
+      (is (= {"room-kb-a" {:type :kb :merge-rank 2}} (:fork/systems (:fork/descriptor a))))
+      (forks/settle-adoption! a :merge)
+      (forks/settle-adoption! b :discard)
+      (is (= ["a work"] (texts parent "room-kb-a")))
+      (is (= [] (texts parent "room-kb-b")) "the discarded leaf's system did not land")
+      (is (= ::forks/settled (error-type #(forks/settle-adoption! a :discard))) "each leaf settles once")
+      (is (true? (forks/release-adoption! tree))))))
 
 (deftest partition-commit-failure-returns-every-live-capability
-  (binding [ec/*execution-context* *base-ctx*]
-    (ygg/register! (geschichte/create-system
-                    :scope (str *sandbox-dir* "/commit-failure-repository")
-                    :system-name :commit-failure-repository))
-    (let [parent (d/room :partition-commit-parent *base-ctx*)
-          fork (d/fork-room parent {:isolation :ctx})
-          transfer (d/transfer-fork! fork :proposal
-                                     {:prepare! (constantly :adoption-receipt)
-                                      :abort! (fn [_])})
-          systems (vec (keys (get-in transfer [:fork/descriptor :fork/systems])))
-          partitioned
-          (d/partition-transferred-fork!
-           transfer
-           [{:systems #{(first systems)} :owner :a}
-            {:systems #{(second systems)} :owner :b}]
-           {:prepare! (constantly :partition-receipt)
-            :abort! (fn [_])
-            :commit! (fn [_ _] (throw (ex-info "store unavailable" {})))})
-          parts (:fork/partitions partitioned)]
-      (is (= :failed (get-in partitioned [:fork/partition-commit :status])))
-      (is (= "store unavailable"
-             (ex-message (get-in partitioned [:fork/partition-commit :error]))))
-      (is (= 2 (count parts)))
-      (is (every? (comp ygg/open-fork? :fork/handle) parts))
-      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"not durably committed"
-                            (d/release-transferred-fork! partitioned)))
-      (let [partitioned (d/retry-partition-commit! partitioned (fn [_ _] :ok))
-            first-settled
-            (d/settle-transferred-fork!
-             (first (:fork/partitions partitioned)) :discard
-             {:prepare! (constantly :first-receipt)
-              :abort! (fn [_])
-              :commit! (fn [_ _] (throw (ex-info "terminal store unavailable" {})))})
-            second-settled
-            (d/settle-transferred-fork!
-             (second (:fork/partitions partitioned)) :discard
-             {:prepare! (constantly :second-receipt)
-              :abort! (fn [_])
-              :commit! (fn [_ _] :ok)})
-            failed-tree (assoc partitioned :fork/partitions
-                               [first-settled second-settled])]
-        (is (= :commit-failed (get-in first-settled [:fork/settlement :status])))
-        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"not durably committed"
-                              (d/release-transferred-fork! failed-tree)))
-        (let [recovered (d/retry-settlement-commit! first-settled (fn [_ _] :ok))
-              recovered-tree (assoc failed-tree :fork/partitions
-                                    [recovered second-settled])]
-          (d/release-transferred-fork! recovered-tree))))))
+  ;; D1: no partition-commit phase. Leaf ids are deterministic, so the owner
+  ;; records its components before partitioning; a repeated split returns
+  ;; the same leaves, a different one is refused
+  (let [parent (two-store-room :transfer-leaf-ids)
+        transfer (adopt (worked-fork parent) [:proposal 2])
+        root-id (:fork/id (:fork/descriptor transfer))
+        named {:a (forks/leaf-id root-id :a) :b (forks/leaf-id root-id :b)}
+        split {:a #{"room-kb-a"} :b #{"room-kb-b"}}
+        tree (forks/partition-adoption! transfer split)]
+    (is (= named (into {} (map (juxt :fork/leaf (comp :fork/id :fork/descriptor)) (:fork/partitions tree))))
+        "the leaves have the ids the owner named before")
+    (is (= (mapv (comp :fork/settlement-id :fork/descriptor) (:fork/partitions tree))
+           (mapv (comp :fork/settlement-id :fork/descriptor) (:fork/partitions (forks/partition-adoption! transfer split))))
+        "repeating the split returns the same leaves")
+    (is (= ::forks/invalid-partition
+           (error-type #(forks/partition-adoption! transfer {:x #{"room-kb-a"} :y #{"room-kb-b"}}))))
+    (doseq [leaf (:fork/partitions tree)] (forks/settle-adoption! leaf :discard))
+    (forks/release-adoption! tree)))
 
 (deftest governed-settlement-prepares-exactly-one-concurrent-decision
-  (binding [ec/*execution-context* *base-ctx*]
-    (let [parent (d/room :governed-settlement-parent *base-ctx*)
-          fork (d/fork-room parent {:isolation :ctx})
-          transfer (d/transfer-fork! fork :governance
-                                     {:prepare! (constantly :adoption-receipt)
-                                      :abort! (fn [_])})
-          ready (java.util.concurrent.CountDownLatch. 2)
-          start (java.util.concurrent.CountDownLatch. 1)
-          prepares (atom [])
-          lifecycle (fn [decision]
-                      {:prepare! (fn [_]
-                                   (swap! prepares conj decision)
-                                   decision)
-                       :abort! (fn [_])
-                       :commit! (fn [_ _] :ok)})
-          decide (fn [decision]
-                   (future
-                     (.countDown ready)
-                     (.await start)
-                     (try
-                       (d/settle-transferred-fork!
-                        transfer decision (lifecycle decision))
-                       (catch clojure.lang.ExceptionInfo error error))))
-          merge-result (decide :merge)
-          discard-result (decide :discard)]
-      (.await ready)
-      (.countDown start)
-      (let [results [@merge-result @discard-result]
-            winner (first (filter map? results))
-            loser (first (filter #(instance? clojure.lang.ExceptionInfo %) results))]
-        (is (= 1 (count @prepares)))
-        (is (map? winner))
-        (is (= ::d/transferred-fork-not-open (:type (ex-data loser))))
-        (is (= :committed (get-in winner [:fork/settlement :status])))
-        (d/release-transferred-fork! winner)))))
+  (let [parent (two-store-room :transfer-concurrent)
+        transfer (adopt (worked-fork parent) [:proposal 3])
+        prepared (atom 0)
+        entered (promise) go (promise)
+        first-settle (future (forks/settle-adoption! transfer :merge
+                                                     {:prepare! (fn [_]
+                                                                  (swap! prepared inc)
+                                                                  (deliver entered true)
+                                                                  (when-not (deref go 10000 false)
+                                                                    (throw (ex-info "Settlement gate timed out" {}))))}))]
+    (try
+      (is (true? (deref entered 10000 ::timeout)))
+      (is (= ::forks/settling
+             (error-type #(forks/settle-adoption! transfer :discard {:prepare! (fn [_] (swap! prepared inc))}))))
+      (finally
+        (deliver go true)
+        (let [settled (deref first-settle 10000 ::timeout)]
+          (is (= :committed (get-in settled [:fork/settlement :status])))
+          (is (= 1 @prepared) "exactly one decision was prepared")
+          (when (map? settled) (forks/release-adoption! settled)))))))
 
 (deftest whole-world-governance-retries-only-portable-durable-commit
-  (binding [ec/*execution-context* *base-ctx*]
-    (let [parent (d/room :whole-world-governance-parent *base-ctx*)
-          fork (d/fork-room parent {:isolation :ctx})
-          transfer (d/transfer-fork! fork :governance
-                                     {:prepare! (constantly :adoption-receipt)
-                                      :abort! (fn [_])})
-          settled (d/settle-transferred-fork!
-                   transfer :discard
-                   {:prepare! (constantly :settlement-receipt)
-                    :abort! (fn [_])
-                    :commit! (fn [_ _]
-                               (throw (ex-info "terminal store unavailable" {})))})]
-      (is (= :commit-failed (get-in settled [:fork/settlement :status])))
-      (is (= #{:fork/operation :fork/descriptor}
-             (set (keys (get-in settled [:fork/settlement :commit-value]))))
-          "the retry value contains no live Spindel settlement payload")
-      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"not durably committed"
-                            (d/release-transferred-fork! settled)))
-      (let [recovered (d/retry-settlement-commit! settled (fn [_ _] :ok))]
-        (d/release-transferred-fork! recovered)))))
+  (let [parent (two-store-room :transfer-retry)
+        transfer (adopt (worked-fork parent) [:proposal 4])
+        commits (atom 0)
+        settled (forks/settle-adoption! transfer :merge
+                                        {:commit! (fn [_] (when (= 1 (swap! commits inc))
+                                                            (throw (ex-info "projection unavailable" {}))))})]
+    (is (= :commit-failed (get-in settled [:fork/settlement :status])))
+    (is (= ["a work"] (texts parent "room-kb-a")) "the stores landed: the outcome stands")
+    (is (thrown? clojure.lang.ArityException
+                 (apply forks/retry-settlement-commit! [settled (constantly nil)])))
+    (let [retried (forks/retry-settlement-commit! settled)]
+      (is (= :committed (get-in retried [:fork/settlement :status])))
+      (is (= 2 @commits) "only the commit ran again")
+      (is (= ["a work"] (texts parent "room-kb-a")) "the substrate was not merged twice")
+      (forks/release-adoption! retried))))
 
 (deftest failed-settlement-compensation-retains-recovery-receipt
-  (binding [ec/*execution-context* *base-ctx*]
-    (let [parent (d/room :settlement-abort-parent *base-ctx*)
-          fork (d/fork-room parent {:isolation :ctx})
-          transfer (d/transfer-fork! fork :governance
-                                     {:prepare! (constantly :adoption-receipt)
-                                      :abort! (fn [_])})
-          result (with-redefs [ygg/merge-fork! (fn [& _]
-                                                 (throw (ex-info "preflight failed" {})))]
-                   (d/settle-transferred-fork!
-                    transfer :merge
-                    {:prepare! (constantly :settlement-receipt)
-                     :abort! (fn [_]
-                               (throw (ex-info "abort store unavailable" {})))
-                     :commit! (fn [_ _] :ok)}))]
-      (is (= :abort-failed (get-in result [:fork/settlement :status])))
-      (is (= :settlement-receipt (get-in result [:fork/settlement :receipt])))
-      (is (ygg/open-fork? (:fork/handle result)))
-      (let [recovered (d/retry-settlement-abort! result (fn [_] :ok))
-            discarded (d/settle-transferred-fork!
-                       recovered :discard
-                       {:prepare! (constantly :discard-receipt)
-                        :abort! (fn [_])
-                        :commit! (fn [_ _] :ok)})]
-        (is (nil? (:fork/settlement recovered)))
-        (d/release-transferred-fork! discarded)))))
+  ;; compensation is the caller's catch (D1): a refused settlement throws a
+  ;; dvergr error with the record still the owner's, nothing landed
+  (let [parent (two-store-room :transfer-refused)
+        transfer (adopt (worked-fork parent) [:proposal 5])
+        settling (atom #{})
+        result (try (forks/settle-adoption! transfer :merge
+                                            {:prepare! (fn [d] (swap! settling conj (:fork/id d))
+                                                         (throw (ex-info "permission refused" {})))})
+                    (catch clojure.lang.ExceptionInfo e
+                      (swap! settling empty)   ; the caller's compensation
+                      (ex-data e)))]
+    (is (= [::forks/merge-refused false] [(:type result) (:landed? result)]))
+    (is (= ::forks/not-commit-recoverable
+           (error-type #(forks/retry-settlement-commit! transfer))))
+    (is (empty? @settling))
+    (is (= :transferred (:fork/status (forks/fork-descriptor transfer))))
+    (is (= [] (texts parent "room-kb-a")))
+    (forks/settle-adoption! transfer :discard)
+    (forks/release-adoption! transfer)))
 
 (deftest failed-transfer-preparation-preserves-the-review-world
-  (binding [ec/*execution-context* *base-ctx*]
-    (let [parent (d/room :failed-transfer-parent *base-ctx*)
-          fork (d/fork-room parent {:isolation :ctx})
-          original (d/fork-handle fork)
-          relayed (promise)
-          _listener (d/on-each-message fork (fn [_] (deliver relayed true)))]
-      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"prepare failed"
-                            (d/transfer-fork! fork (random-uuid)
-                                              {:prepare! (fn [_]
-                                                           (throw (ex-info "prepare failed" {})))
-                                               :abort! (fn [_])})))
-      (is (ygg/open-fork? original))
-      (is (identical? fork (registry/lookup (:id fork))))
-      (is (= :open (binding [ec/*execution-context* (:ctx fork)]
-                     (ec/get-state [:dvergr/run-admissions (:id fork)])))
-          "failed preparation reopens Run admission")
-      (d/post! fork (d/message :human nil "listener restored"))
-      (is (= true (deref relayed 2000 ::timeout))
-          "recoverable transfer failure reinstalls Room-owned listeners")
-      (d/discard fork))))
+  (let [parent (two-store-room :transfer-prepare-failed)
+        fork (worked-fork parent)
+        result (adopt fork [:proposal 6] {:prepare! (fn [_] (throw (ex-info "store unavailable" {})))})]
+    (is (= {:ok? false :prepared? false} (select-keys result [:ok? :prepared?])))
+    (is (= :open (d/fork-status fork)) "authority did not move")
+    (is (identical? fork (registry/lookup (:id fork))) "the fork stays registered")
+    (is (= :reviewable (:tier (forks/review fork))) "and reviewable")
+    (let [transfer (adopt fork [:proposal 6])]
+      (try
+        (is (:ok? transfer) "a later adoption succeeds")
+        (finally (discard-adoption! transfer))))))
 
 (deftest transfer-waits-for-an-active-listener-callback
-  (binding [ec/*execution-context* *base-ctx*]
-    (let [parent (d/room :transfer-listener-parent *base-ctx*)
-          fork (d/fork-room parent {:isolation :ctx})
-          entered (promise)
-          release (promise)
-          _listener (d/on-each-message
-                     fork
-                     (fn [_]
-                       (deliver entered true)
-                       @release))]
-      (d/post! fork (d/message :human nil "block relay"))
-      (is (= true (deref entered 2000 ::timeout)))
-      (let [transfer-future
-            (future
-              (binding [ec/*execution-context* *base-ctx*]
-                (d/transfer-fork! fork :owner
-                                  {:prepare! (fn [_] :row)
-                                   :abort! (fn [_])})))]
-        (Thread/sleep 100)
-        (is (not (realized? transfer-future))
-            "authority cannot move while callback code is still executing")
-        (deliver release true)
-        (let [transfer (deref transfer-future 5000 ::timeout)]
-          (is (map? transfer))
-          (ygg/discard-fork! (:fork/handle transfer))
-          (d/release-transferred-fork! transfer))))))
+  ;; the transfer acts on a fork whose runtime ended: the close joins a
+  ;; callback still running
+  (let [parent (two-store-room :transfer-listener)
+        fork (worked-fork parent)
+        exited (promise)
+        _ (d/on-each-message fork (fn [_] (try (Thread/sleep 200) (finally (deliver exited true)))))
+        _ (d/post! fork (d/message :human nil "in flight"))
+        _ (Thread/sleep 20)
+        transfer (adopt fork [:proposal 7])]
+    (try
+      (is (:ok? transfer))
+      (is (realized? exited) "the callback had exited when authority moved")
+      (is (d/room-closed? fork))
+      (finally (discard-adoption! transfer)))))
 
 (deftest transfer-requires-compensation-before-fencing-the-room
-  (binding [ec/*execution-context* *base-ctx*]
-    (let [parent (d/room :transfer-contract-parent *base-ctx*)
-          fork (d/fork-room parent {:isolation :ctx})
-          error (try
-                  (d/transfer-fork! fork :owner {:prepare! identity})
-                  (catch clojure.lang.ExceptionInfo error error))]
-      (is (= ::d/durable-abort-required (:type (ex-data error))))
-      (is (ygg/open-fork? (d/fork-handle fork)))
-      (is (identical? fork (registry/lookup (:id fork))))
-      (d/discard fork))))
+  ;; durability first: no prepare! callback, no adoption, and nothing of the
+  ;; fork was touched
+  (let [parent (two-store-room :transfer-no-prepare)
+        fork (worked-fork parent)
+        result (forks/adopt! fork [:proposal 8] {})]
+    (is (= [false ::forks/durable-prepare-required] [(:ok? result) (:type result)]))
+    (is (not (d/room-closed? fork)) "its runtime still runs")
+    (is (= :open (d/fork-status fork)))))
 
 (deftest transfer-fence-rejects-participants-and-children-during-prepare
-  (binding [ec/*execution-context* *base-ctx*]
-    (let [parent (d/room :transfer-fence-parent *base-ctx*)
-          fork (d/fork-room parent {:isolation :ctx})
-          join-error (atom nil)
-          child-error (atom nil)
-          post-error (atom nil)
-          ask-error (atom nil)
-          listener-error (atom nil)
-          transfer
-          (d/transfer-fork!
-           fork :governance
-           {:prepare!
-            (fn [_]
-              (reset! join-error
-                      (try
-                        (d/join fork (d/participant {:id :late
-                                                     :on-message (fn [_ _] nil)}))
-                        (catch clojure.lang.ExceptionInfo error error)))
-              (reset! child-error
-                      (try
-                        (d/fork-room fork {:isolation :ctx})
-                        (catch clojure.lang.ExceptionInfo error error)))
-              (reset! post-error
-                      (try
-                        (d/post! fork (d/message :human nil "late"))
-                        (catch clojure.lang.ExceptionInfo error error)))
-              (reset! ask-error
-                      (try
-                        (binding [ec/*execution-context* (:ctx fork)]
-                          @(d/ask fork :nobody {:content "late"}))
-                        (catch clojure.lang.ExceptionInfo error error)))
-              (reset! listener-error
-                      (try
-                        (d/on-each-message fork (fn [_]))
-                        (catch clojure.lang.ExceptionInfo error error)))
-              :prepared)
-            :abort! (fn [_])})]
-      (is (= ::d/fork-transfer-in-progress
-             (:type (ex-data @join-error))))
-      (is (= ::d/fork-transfer-in-progress
-             (:type (ex-data @child-error))))
-      (is (= ::d/fork-transfer-in-progress
-             (:type (ex-data @post-error))))
-      (is (= ::d/fork-transfer-in-progress
-             (:type (ex-data @ask-error))))
-      (is (= ::d/fork-transfer-in-progress
-             (:type (ex-data @listener-error))))
-      (ygg/discard-fork! (:fork/handle transfer))
-      (d/release-transferred-fork! transfer))))
+  (let [parent (two-store-room :transfer-fenced)
+        fork (worked-fork parent)
+        during (atom nil)
+        transfer (adopt fork [:proposal 9]
+                        {:prepare! (fn [_]
+                                     (reset! during
+                                             [(d/room-closed? fork)
+                                              (some? (error-type #(d/post! fork (d/message :human nil "late"))))])
+                                     :receipt)})]
+    (try
+      (is (:ok? transfer))
+      (is (= [true true] @during) "while the owner prepares, the room admits nothing")
+      (finally (discard-adoption! transfer)))))
 
 (deftest failed-compensation-keeps-the-world-fenced-for-recovery
-  (binding [ec/*execution-context* *base-ctx*]
-    (let [parent (d/room :transfer-recovery-parent *base-ctx*)
-          fork (d/fork-room parent {:isolation :ctx})
-          original (d/fork-handle fork)
-          error (try
-                  (d/transfer-fork!
-                   fork :owner
-                   {:prepare! (fn [_]
-                                (ygg/transfer-fork! original :winner)
-                                :prepared)
-                    :abort! (fn [_]
-                              (throw (ex-info "durable rollback failed" {})))})
-                  (catch clojure.lang.ExceptionInfo error error))]
-      (is (= ::d/fork-transfer-recovery-required (:type (ex-data error))))
-      (is (= :closed (binding [ec/*execution-context* (:ctx fork)]
-                       (ec/get-state [:dvergr/run-admissions (:id fork)]))))
-      (is (= :recovery-required
-             (get-in @(:meta fork) [:dvergr/fork-transfer-state :state])))
-      ;; The test deliberately lost the winner handle; this verifies fencing,
-      ;; not cleanup of a simulated external claimant.
-      (registry/unregister! (:id fork)))))
+  ;; the owner was recorded but authority did not move: the result says so,
+  ;; the caller compensates, and the fork stays open for a later adoption
+  (let [parent (two-store-room :transfer-after-prepare)
+        fork (worked-fork parent)
+        result (with-redefs [ygg/transfer! (fn [& _] (throw (ex-info "transfer interrupted" {})))]
+                 (adopt fork [:proposal 10]))]
+    (is (= {:ok? false :prepared? true :receipt [:receipt (:fork/id (d/fork-descriptor fork))]}
+           (select-keys result [:ok? :prepared? :receipt])))
+    (is (= :open (d/fork-status fork)))
+    (let [transfer (adopt fork [:proposal 10])]
+      (try
+        (is (:ok? transfer))
+        (finally (discard-adoption! transfer))))))
 
 (deftest transfer-race-aborts-the-durable-preparation
-  (binding [ec/*execution-context* *base-ctx*]
-    (let [parent (d/room :transfer-race-parent *base-ctx*)
-          fork (d/fork-room parent {:isolation :ctx})
-          original (d/fork-handle fork)
-          winner (atom nil)
-          aborted (atom nil)
-          result (try
-                   (d/transfer-fork!
-                    fork (random-uuid)
-                    {:prepare!
-                     (fn [_]
-                       ;; Models another claimant winning after our durable
-                       ;; prepare but before our affine CAS.
-                       (reset! winner (ygg/transfer-fork! original :winner))
-                       :prepared-row)
-                     :abort! #(reset! aborted %)})
-                   (catch clojure.lang.ExceptionInfo error error))]
-      (is (= :prepared-row @aborted))
-      (is (= :winner (:fork/owner (ygg/fork-descriptor @winner))))
-      (is (ygg/open-fork? @winner))
-      (is (nil? (registry/lookup (:id fork)))
-          "a stale claimant is detached from executable Room lookup")
-      (is (= :closed (binding [ec/*execution-context* (:ctx fork)]
-                       (ec/get-state [:dvergr/run-admissions (:id fork)]))))
-      (ygg/discard-fork! @winner)
-      (d/release-transferred-fork! {:fork/handle @winner
-                                    :fork/room-id (:id fork)
-                                    :fork/descriptor (assoc (ygg/fork-descriptor @winner)
-                                                            :dvergr/room-id (:id fork))})
-      (is (= ::ygg/stale-fork-handle (:type (ex-data result)))))))
+  (let [parent (two-store-room :transfer-race)
+        fork (worked-fork parent)
+        entered (promise) go (promise)
+        first-adoption (future (adopt fork :first {:prepare! (fn [_]
+                                                               (deliver entered true)
+                                                               (or (deref go 10000 nil)
+                                                                   (throw (ex-info "Adoption gate timed out" {}))))}))
+        second-adoption (volatile! nil)]
+    (try
+      (is (true? (deref entered 10000 ::timeout)))
+      (vreset! second-adoption (adopt fork :second))
+      (finally
+        (deliver go :first)
+        (let [first-result (deref first-adoption 10000 ::timeout)
+              results [first-result @second-adoption]
+              winner (first (filter :ok? results))]
+          (try
+            (is (= 1 (count (filter :ok? results))) "one owner wins")
+            (is (every? :prepared? (remove :ok? results)) "the loser learns it must compensate")
+            (is (= (if (:ok? first-result) :first :second)
+                   (:fork/owner (d/fork-descriptor fork))))
+            (finally (discard-adoption! winner))))))))
 
 (deftest parent-transfer-requires-children-to-settle-first
-  (binding [ec/*execution-context* *base-ctx*]
-    (let [root (d/room :transfer-tree-root *base-ctx*)
-          parent (d/fork-room root {:isolation :ctx})
-          child (binding [ec/*execution-context* (:ctx parent)]
-                  (d/fork-room parent {:isolation :ctx}))
-          prepared? (atom false)
-          error (try
-                  (d/transfer-fork! parent (random-uuid)
-                                    {:prepare! #(do (reset! prepared? true) %)
-                                     :abort! (fn [_])})
-                  (catch clojure.lang.ExceptionInfo error error))]
-      (is (= ::d/fork-has-open-children (:type (ex-data error))))
-      (is (false? @prepared?)
-          "structural ownership is checked before durable proposal creation")
-      (is (ygg/open-fork? (d/fork-handle parent)))
-      (is (ygg/open-fork? (d/fork-handle child)))
-      (binding [ec/*execution-context* (:ctx parent)]
-        (d/discard child))
-      (d/discard parent))))
+  (let [parent (two-store-room :transfer-children)
+        fork (worked-fork parent)
+        child (d/fork-room fork {:isolation :ctx})
+        result (adopt fork [:proposal 11])]
+    (is (= [false ::forks/open-children false] ((juxt :ok? :type :prepared?) result)))
+    (d/discard child)
+    (let [transfer (adopt fork [:proposal 11])]
+      (try
+        (is (:ok? transfer))
+        (finally (discard-adoption! transfer))))))
 
 (deftest transferred-child-remains-structurally-owned-until-settlement
-  (binding [ec/*execution-context* *base-ctx*]
-    (let [root (d/room :transfer-adopted-tree-root *base-ctx*)
-          parent (d/fork-room root {:isolation :ctx})
-          child (binding [ec/*execution-context* (:ctx parent)]
-                  (d/fork-room parent {:isolation :ctx}))
-          child-transfer
-          (d/transfer-fork! child :child-owner
-                            {:prepare! (fn [_] :child-row)
-                             :abort! (fn [_])})
-          blocked (try
-                    (d/transfer-fork! parent :parent-owner
-                                      {:prepare! (fn [_] :parent-row)
-                                       :abort! (fn [_])})
-                    (catch clojure.lang.ExceptionInfo error error))]
-      (is (= ::d/fork-has-open-children (:type (ex-data blocked))))
-      (let [stale (:fork/handle child-transfer)
-            successor (ygg/transfer-fork! stale :successor)]
-        (is (= ::d/transferred-fork-not-settled
-               (:type (ex-data (try
-                                 (d/release-transferred-fork! child-transfer)
-                                 (catch clojure.lang.ExceptionInfo error error))))))
-        (ygg/discard-fork! successor)
-        (is (= ::d/transferred-fork-identity-mismatch
-               (:type (ex-data
-                       (try
-                         (d/release-transferred-fork!
-                          (assoc child-transfer
-                                 :fork/handle successor
-                                 :fork/room-id (:id parent)))
-                         (catch clojure.lang.ExceptionInfo error error))))))
-        (d/release-transferred-fork! (assoc child-transfer :fork/handle successor)))
-      (let [parent-transfer
-            (d/transfer-fork! parent :parent-owner
-                              {:prepare! (fn [_] :parent-row)
-                               :abort! (fn [_])})]
-        (ygg/discard-fork! (:fork/handle parent-transfer))
-        (d/release-transferred-fork! parent-transfer)))))
+  ;; P5/P7: an adopted fork stays registered, addressable and reviewable
+  ;; until its owner settles it, and counts as unsettled for its parent
+  (let [parent (two-store-room :transfer-structural)
+        fork (worked-fork parent)
+        transfer (adopt fork [:proposal 12])]
+    (is (identical? fork (registry/lookup (:id fork))))
+    (is (= [(:id fork)] (mapv :fork/id (registry/structural-children (:id parent)))))
+    (is (string? (forks/state-token fork)))
+    (is (contains? (forks/fork-diff transfer) "room-kb-a"))
+    (is (= [(:id fork)] (:forks (dvergr.rooms/archive-room! parent))) "an adopted fork blocks its parent's deletion")
+    (let [settled (forks/settle-adoption! transfer :discard)]
+      (forks/release-adoption! settled))
+    (is (nil? (registry/lookup (:id fork))))
+    (is (empty? (registry/structural-children (:id parent))))))
 
 (deftest transferred-ancestry-requires-a-terminal-authority-state
-  (binding [ec/*execution-context* *base-ctx*]
-    (let [root (d/room :transfer-terminal-root *base-ctx*)
-          fork (d/fork-room root {:isolation :ctx})
-          transfer (d/transfer-fork! fork :owner
-                                     {:prepare! (fn [_] :row)
-                                      :abort! (fn [_])})
-          handle (:fork/handle transfer)
-          authority (:authority handle)
-          open-state @authority]
-      (doseq [status [:settling :incomplete]]
-        (swap! authority assoc :status status)
-        (is (= ::d/transferred-fork-not-settled
-               (:type (ex-data (try
-                                 (d/release-transferred-fork! transfer)
-                                 (catch clojure.lang.ExceptionInfo error error)))))))
-      (reset! authority open-state)
-      (ygg/discard-fork! handle)
-      (d/release-transferred-fork! transfer))))
+  (let [parent (two-store-room :transfer-terminal)
+        transfer (adopt (worked-fork parent) [:proposal 13])
+        tree (forks/partition-adoption! transfer {:a #{"room-kb-a"} :b #{"room-kb-b"}})
+        [a b] (:fork/partitions tree)]
+    (is (= ::forks/not-settled (error-type #(forks/release-adoption! tree))))
+    (let [a (forks/settle-adoption! a :merge)]
+      (is (= ::forks/partition-cannot-release (error-type #(forks/release-adoption! a))))
+      (is (= ::forks/not-settled (error-type #(forks/release-adoption! (assoc tree :fork/partitions [a b])))))
+      (let [b (forks/settle-adoption! b :discard)]
+        (is (true? (forks/release-adoption! (assoc tree :fork/partitions [a b]))))))))
+
+(deftest a-parents-end-dismisses-adopted-leaves-through-the-standing-hook
+  ;; P2: the owner hears of every terminal outcome, the parent-ended
+  ;; discard included
+  (let [parent (two-store-room :transfer-parent-ended)
+        heard (atom [])
+        completed (promise)
+        transfer (adopt (worked-fork parent) [:proposal 14]
+                        {:on-settled (fn [event]
+                                       (when (= 2 (count (swap! heard conj event)))
+                                         (deliver completed true)))})
+        tree (forks/partition-adoption! transfer {:a #{"room-kb-a"} :b #{"room-kb-b"}})
+        [a] (:fork/partitions tree)]
+    (forks/settle-adoption! a :merge)
+    (d/close-room! parent)
+    (is (true? (deref completed 10000 false)))
+    (try
+      (is (= #{[:merged nil] [:discarded :parent-ended]} (set (map (juxt :status :reason) @heard))))
+      (is (= #{:a :b} (set (map :leaf @heard))))
+      (finally (forks/release-adoption! tree)))))
 
 (deftest failed-merge-reopens-listener-admission
-  (binding [ec/*execution-context* *base-ctx*]
-    (let [parent (d/room :failed-merge-listener-parent *base-ctx*)
-          fork (d/fork-room parent {:isolation :ctx})
-          relayed (promise)
-          _listener (d/on-each-message fork (fn [_] (deliver relayed true)))
-          error (try
-                  (with-redefs [ygg/merge-fork! (fn [& _]
-                                                  (throw (ex-info "preflight conflict" {})))]
-                    (d/merge-room parent fork))
-                  (catch clojure.lang.ExceptionInfo error error))]
-      (is (= "preflight conflict" (ex-message error)))
-      (is (ygg/open-fork? (d/fork-handle fork)))
-      (let [controller (sandbox-work/create!
-                        (:id fork) (:incarnation fork) (:ctx fork) nil :serial {}
-                        (fn [value] (sp/spin value)))]
-        (is (some? controller)
-            "failed settlement reopens the exact SCI work-admission generation")
-        (binding [ec/*execution-context* (:ctx fork)]
-          (sandbox-work/close! controller)))
-      (d/post! fork (d/message :human nil "relay after failed merge"))
-      (is (= true (deref relayed 2000 ::timeout)))
-      (d/discard fork))))
+  ;; a refusal before any store changed (F5): the fork's runtime restarts,
+  ;; its listeners, SCI work admission and relay with it
+  (let [parent (d/room :failed-merge-listener-parent (rctx/world))
+        fork (d/fork-room parent {:isolation :ctx})
+        relayed (promise)
+        _listener (d/on-each-message fork (fn [_] (deliver relayed true)))
+        error (try
+                (d/merge-room parent fork {:precheck #(throw (ex-info "preflight conflict" {}))})
+                (catch clojure.lang.ExceptionInfo error error))]
+    (is (= "preflight conflict" (ex-message error)))
+    (is (= :open (d/fork-status fork)))
+    (is (= :open (get-in @@#'sandbox-work/rooms*
+                         [(#'sandbox-work/lifecycle-key (:ctx fork) (:id fork)) :state]))
+        "failed settlement reopens the exact SCI work-admission generation")
+    (d/post! fork (d/message :human nil "relay after failed merge"))
+    (is (= true (deref relayed 2000 ::timeout)))
+    (Thread/sleep 100)
+    (is (some #(= "relay after failed merge" (:content %))
+              (filter #(= (:id fork) (:dvergr/origin %)) (peer-bus/log)))
+        "the restarted relay mirrors the fork's posts")
+    (d/discard fork)))
 
 (deftest concurrent-merge-has-one-integration-owner
-  (binding [ec/*execution-context* *base-ctx*]
-    (let [parent (d/room :single-merge-owner-parent *base-ctx*)
+  (do
+    (let [parent (d/room :single-merge-owner-parent (rctx/world))
           fork (d/fork-room parent {:isolation :none :clone-participants? false})
           entered (promise)
           release (promise)
+          ;; the callback ignores interruption: the first merge's listener
+          ;; drain waits for it to exit, so that merge holds the settlement
           _listener (d/on-each-message
                      fork
                      (fn [_]
                        (deliver entered true)
-                       @release))]
+                       (loop []
+                         (when-not (try (deref release) true
+                                        (catch InterruptedException _ false))
+                           (recur)))))]
       (d/post! fork (d/message :human nil "merge exactly once"))
       (is (= true (deref entered 2000 ::timeout)))
       (let [first-merge (future
-                          (binding [ec/*execution-context* *base-ctx*]
+                          (do
                             (d/merge-room parent fork)))
             _ (Thread/sleep 50)
             contender (try
@@ -766,13 +592,13 @@
                                 (d/log parent)))))))))
 
 (deftest room-messages-relay-to-peer-bus-with-scope-tag
-  (binding [ec/*execution-context* *base-ctx*]
-    (let [parent (d/room :pp *base-ctx*)
+  (do
+    (let [parent (d/room :pp (rctx/world))
           fork   (d/fork-room parent {:isolation :ctx})]
       (bus/post! (:bus parent) {:type :test/ping :from :tester :body "parent"})
       (bus/post! (:bus fork)   {:type :test/ping :from :tester :body "fork"})
       (Thread/sleep 100)
-      (let [pings (binding [ec/*execution-context* *base-ctx*]
+      (let [pings (do
                     (->> (peer-bus/log)
                          (filter #(= :test/ping (:type %)))
                          vec))

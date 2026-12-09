@@ -223,7 +223,7 @@ graph TD
 
 | family | layer | role |
 |--------|-------|------|
-| `substrate/{config,geschichte,git,log,paths,load}` | L0 | EDN config load/cache; Geschichte room workspaces (a Datahike branch + a muschel filesystem); native git helpers (the sandbox stdlib clone, the safe fallback workspace); structured logging; `.dvergr/` state-root resolution; thread-safe runtime `require` |
+| `substrate/{config,geschichte,git,log,paths,load}` | L0 | EDN config load/cache; Geschichte room workspaces (a Datahike branch + a muschel filesystem); native git helpers for explicitly supplied repositories; structured logging; `.dvergr/` state-root resolution; thread-safe runtime `require` |
 | `substrate/{datahike,store_ids,kontor_book}` | L0/L2 | the one helper that provisions a dvergr Datahike store and registers it as a forkable system; each file store's logical id kept beside it (`<store>.id`, so a moved home opens its stores); a room's Kontor business book, settled by replay |
 | `code` + `code/index` | L0/L2 | Clojure source parse/diff + in-memory katzen ACSet code index |
 | `kb/schema` | L0 | Knowledge-base schema (katzen canonical → Datahike idents) |
@@ -241,7 +241,7 @@ graph TD
 | `rooms/{facts,files,repo,subsystems}` | L3/L6 | one change feed per room (a signal bumped on each durable change); workspace files for outside clients (`room_files`/`room_read`/`room_write`); import a Git repository into a room workspace and export its changes as a patch; the one call that starts every per-room subsystem |
 | `adapters/core` | L3 | transport-agnostic medium adapter: inbound posting + egress Participant |
 | `tools` + `tools/{structural,llm_call}` | L4 | tool registry/executor (role-scoped); structural edits; one-shot LLM tool |
-| `effects`, `authority`, `resource` + `resource/authority` | L4 | the effect boundary between sandbox code and the world (doc/effects.md); the `can?` authorization seam; conserved budgets and spindel's resource authority over the ledger (doc/worlds-and-forks.md) |
+| `effects`, `authority`, `resource` | L4 | the effect boundary between sandbox code and the world (doc/effects.md); the `can?` authorization seam; conserved budgets on the ledger, Run and fork wallets (doc/worlds-and-forks.md) |
 | `drive/{core,fs,blobs,integration}` | L4 | the built-in room drive mounted at `/drive`: file nodes, the muschel FS, content-addressed blobs, host wiring |
 | `io/{frozen_web,acquisition}`, `search/secondary`, `media/{doc,vision}`, `audio/{stt,record}` | L4 | frozen web for discovery experiments; HTTP acquisition records; fulltext over Datahike's scriptum secondary index; document text and vision; speech-to-text |
 | `sandbox` + `sandbox/{deps,workspace,work,extensions}` + `sandbox/ns/*` | L4 | SCI runtime (ctx/eval/limits); gated add-libs; the workspace load-root; room-owned handles for spindel work-admission controllers; the extensions an AgentDef's `:sandbox` set names (`:foerster/inference`); the injected namespaces (`io`/`data`/`datahike`/`agent`/`kb`/`room`/`mail`/`codec`/`dev`/`intake`/`malli`), with `doc` attaching their docstrings |

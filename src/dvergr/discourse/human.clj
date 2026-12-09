@@ -41,8 +41,8 @@
    uniform persistence with LLM agents."
   (:require [dvergr.discourse :as d]
             [dvergr.participant.context :as pctx]
-            [org.replikativ.spindel.core :as sp]
-            [org.replikativ.spindel.engine.core :as ec]))
+            [org.replikativ.spindel.core :as spindel]
+            [dvergr.runtime.host :as host]))
 
 (defn human-participant
   "Construct a discourse `Participant` representing a human.
@@ -52,15 +52,13 @@
      :on-receive  — (fn [msg]) called for every inbox Message. Side-effects
                     only; return value is ignored. Errors do NOT propagate
                     — the participant catches Throwable so a bad handler
-                    doesn't take the participant-spin loop down. The
-                    callback runs synchronously inside the spin body, so
-                    long-running work belongs in another thread.
+                    doesn't take the participant down. The callback runs
+                    off the room's world (`spindel/blocking`), one message at a
+                    time, in order.
 
    Optional keys:
-     :ctx                 — execution context (default:
-                            `ec/*execution-context*`). Use this when
-                            constructing outside a binding — e.g. on
-                            app boot, before any spin body runs.
+     :ctx                 — ignored (the participant runs in the world
+                            of the room it joins).
      :participant-context — a `dvergr.participant.context/Participant
                             Context` (role :human). When supplied,
                             every inbox message is also appended to
@@ -77,17 +75,18 @@
   {:pre [(some? id) (some? on-receive)]}
   (d/participant
    {:id  id
-    :ctx (or ctx ec/*execution-context*)
+    :ctx ctx
     :on-message
     (fn [_p msg]
-      (sp/spin
-       (try (on-receive msg)
-            (catch Throwable _ nil))
-         ;; Mirror the inbox into the participant-context's memory so
-         ;; the human's history is uniformly forkable with LLM agents'.
-       (when participant-context
-         (try (pctx/append-memory! participant-context msg)
-              (catch Throwable _ nil)))
+      (spindel/task
+       (host/blocking
+        (try (on-receive msg)
+             (catch Throwable _ nil))
+        ;; Mirror the inbox into the participant-context's memory so
+        ;; the human's history is uniformly forkable with LLM agents'.
+        (when participant-context
+          (try (pctx/append-memory! participant-context msg)
+               (catch Throwable _ nil))))
        nil))
     :factory
     (fn [new-ctx]

@@ -4,25 +4,35 @@
             [datahike.connector :as connector]
             [dvergr.room.registry :as registry]
             [dvergr.system.room-preparation :as preparation]
-            [org.replikativ.spindel.yggdrasil :as ygg]
-            [org.replikativ.spindel.engine.core :as ec]
+            [dvergr.substrate.systems :as systems]
+            [dvergr.test-support :as test-support]
             [yggdrasil.protocols :as p]))
 
-(defn- fixture [f]
-  (let [ctx {:parent-ctx {}} systems (atom {}) rooms (atom []) events (atom [])
-        conn (Object.)
-        spec (fn [id] {:id id :acquire! (fn [] (swap! events conj [:acquire id]) conn)
-                       :prepare! (fn [c] (swap! events conj [:prepare id]) {:id id :conn c})})]
-    (with-redefs [connector/connection? #(identical? conn %)
-                  registry/list-rooms #(deref rooms)
-                  ygg/registered-systems #(deref systems)
-                  ygg/system #(get @systems %)
-                  ygg/register! (fn [system] (swap! events conj [:register (:id system)])
-                                  (swap! systems assoc (:id system) system))
-                  ygg/unregister! (fn [id] (swap! events conj [:unregister id]) (swap! systems dissoc id))
-                  p/system-id :id
-                  d/release (fn [c] (is (identical? conn c)) (swap! events conj [:release]))]
-      (f {:ctx ctx :systems systems :rooms rooms :events events :conn conn :spec spec}))))
+(defn- fixture
+  "A fresh room world whose systems are a map: the world's registrations go
+   through `dvergr.substrate.systems`, redefined here per world."
+  [f]
+  (test-support/with-room-world [ctx]
+    (let [systems (atom {}) rooms (atom []) events (atom [])
+          conn (Object.)
+          spec (fn [id] {:id id :acquire! (fn [] (swap! events conj [:acquire id]) conn)
+                         :prepare! (fn [c] (swap! events conj [:prepare id]) {:id id :conn c})})
+          world! (fn [w] (is (identical? ctx w) "resolution names the Room's world") w)]
+      (with-redefs [connector/connection? #(identical? conn %)
+                    registry/list-rooms #(deref rooms)
+                    systems/registered (fn [w & _] (world! w) @systems)
+                    systems/metas (fn [w] (world! w) (update-vals @systems (constantly {})))
+                    systems/system (fn [w id] (world! w) (get @systems id))
+                    systems/has? (fn [w id] (world! w) (contains? @systems id))
+                    systems/register! (fn [w system & _] (world! w)
+                                        (swap! events conj [:register (:id system)])
+                                        (swap! systems assoc (:id system) system)
+                                        (:id system))
+                    systems/unregister! (fn [w id] (world! w)
+                                          (swap! events conj [:unregister id]) (swap! systems dissoc id) true)
+                    p/system-id :id
+                    d/release (fn [c] (is (identical? conn c)) (swap! events conj [:release]))]
+        (f {:ctx ctx :systems systems :rooms rooms :events events :conn conn :spec spec})))))
 
 (defn- attempt [f] (try (f) nil (catch Throwable error error)))
 
@@ -38,9 +48,9 @@
 (deftest duplicate-connection-objects-still-own-two-leases
   (fixture
    (fn [{:keys [ctx spec events systems]}]
-     (let [original ygg/register! failure (ex-info "register b failed" {})]
-       (with-redefs [ygg/register! (fn [system] (original system)
-                                     (when (= "b" (:id system)) (throw failure)))]
+     (let [original systems/register! failure (ex-info "register b failed" {})]
+       (with-redefs [systems/register! (fn [w system & more] (apply original w system more)
+                                         (when (= "b" (:id system)) (throw failure)))]
          (is (identical? failure (attempt #(preparation/with-prepared! ctx [(spec "a") (spec "b")] identity)))))
        (is (empty? @systems))
        (is (= [[:unregister "b"] [:unregister "a"] [:release] [:release]] (take-last 4 @events)))))))
@@ -71,9 +81,9 @@
 (deftest unexpected-registration-during-register-quarantines
   (fixture
    (fn [{:keys [ctx spec conn systems events]}]
-     (with-redefs [ygg/register! (fn [system]
-                                   (swap! systems assoc (:id system) system "foreign" {:id "foreign" :conn conn})
-                                   (throw (ex-info "unexpected registration" {})))]
+     (with-redefs [systems/register! (fn [_ system & _]
+                                       (swap! systems assoc (:id system) system "foreign" {:id "foreign" :conn conn})
+                                       (throw (ex-info "unexpected registration" {})))]
        (is (preparation/recovery-required? (attempt #(preparation/with-prepared! ctx [(spec "a")] identity))))
        (is (not-any? #{[:release]} @events))))))
 
@@ -90,7 +100,7 @@
   (fixture
    (fn [{:keys [ctx spec events]}]
      (let [published (atom false)]
-       (with-redefs [ygg/register! (constantly nil)]
+       (with-redefs [systems/register! (constantly nil)]
          (is (preparation/recovery-required?
               (attempt #(preparation/with-prepared! ctx [(spec "a")] (fn [] (reset! published true)))))))
        (is (false? @published))
@@ -101,9 +111,9 @@
    (fn [{:keys [ctx spec events systems]}]
      (let [owner (preparation/with-prepared-owner! ctx [(spec "a") (spec "b")] identity)]
        (is (= :published (preparation/published-phase owner)))
-       (binding [ec/*execution-context* ctx]
-         (is (true? (preparation/retire-published! owner (constantly true))))
-         (is (true? (preparation/retire-published! owner (constantly true)))))
+       (do
+         (is (true? (preparation/retire-published! ctx owner (constantly true))))
+         (is (true? (preparation/retire-published! ctx owner (constantly true)))))
        (is (empty? @systems))
        (is (= 2 (count (filter #{[:release]} @events))))
        (is (= :retired (preparation/published-phase owner)))))))
@@ -115,11 +125,11 @@
            hold? (atom true)
            current! #(when (and @hold? (= 1 (count (filter #{[:release]} @events))))
                        (throw (ex-info "Native owner temporarily unavailable" {})))]
-       (binding [ec/*execution-context* ctx]
-         (is (some? (attempt #(preparation/retire-published! owner current!))))
+       (do
+         (is (some? (attempt #(preparation/retire-published! ctx owner current!))))
          (is (= :retiring (preparation/published-phase owner)))
          (reset! hold? false)
-         (is (true? (preparation/retire-published! owner current!))))
+         (is (true? (preparation/retire-published! ctx owner current!))))
        (is (= 2 (count (filter #{[:release]} @events))))))))
 
 (deftest uncertain-release-is-never-blindly-repeated
@@ -131,24 +141,24 @@
                                  (is (identical? conn actual))
                                  (swap! calls inc)
                                  (throw (ex-info "Release acknowledgement lost" {})))]
-         (binding [ec/*execution-context* ctx]
-           (is (some? (attempt #(preparation/retire-published! owner (constantly true)))))
+         (do
+           (is (some? (attempt #(preparation/retire-published! ctx owner (constantly true)))))
            (is (= :native-release-needs-reconciliation
-                  (:reason (ex-data (attempt #(preparation/retire-published! owner (constantly true)))))))))
+                  (:reason (ex-data (attempt #(preparation/retire-published! ctx owner (constantly true)))))))))
        (is (= 1 @calls))))))
 
 (deftest lost-unregister-ack-is-observed-without-repeating-native-removal
   (fixture
    (fn [{:keys [ctx spec events systems]}]
      (let [owner (preparation/with-prepared-owner! ctx [(spec "a") (spec "b")] identity)
-           unregister ygg/unregister! calls (atom 0)]
-       (with-redefs [ygg/unregister! (fn [id]
-                                       (unregister id)
-                                       (when (= 1 (swap! calls inc))
-                                         (throw (ex-info "Unregister ACK lost" {}))))]
-         (binding [ec/*execution-context* ctx]
-           (is (some? (attempt #(preparation/retire-published! owner (constantly true)))))
-           (is (true? (preparation/retire-published! owner (constantly true))))))
+           unregister systems/unregister! calls (atom 0)]
+       (with-redefs [systems/unregister! (fn [w id]
+                                           (unregister w id)
+                                           (when (= 1 (swap! calls inc))
+                                             (throw (ex-info "Unregister ACK lost" {}))))]
+         (do
+           (is (some? (attempt #(preparation/retire-published! ctx owner (constantly true)))))
+           (is (true? (preparation/retire-published! ctx owner (constantly true))))))
        (is (= 2 @calls))
        (is (empty? @systems))
        (is (= 2 (count (filter #{[:release]} @events))))))))
@@ -158,9 +168,9 @@
    (fn [{:keys [ctx spec events systems]}]
      (let [owner (preparation/with-prepared-owner! ctx [(spec "a")] identity)]
        (swap! systems assoc "foreign" {:id "foreign" :conn (Object.)})
-       (binding [ec/*execution-context* ctx]
+       (do
          (is (= :registration-owner-changed
-                (:reason (ex-data (attempt #(preparation/retire-published! owner (constantly true))))))))
+                (:reason (ex-data (attempt #(preparation/retire-published! ctx owner (constantly true))))))))
        (is (not-any? #{[:release] [:unregister "a"]} @events))))))
 
 (deftest invalid-publication-callback-refuses-before-any-acquisition

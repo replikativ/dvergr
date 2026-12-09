@@ -20,15 +20,15 @@
             [dvergr.tools :as tools]
             [geschichte.repo :as repo]
             [muschel.fs :as mfs]
-            [org.replikativ.spindel.engine.core :as ec])
+            [dvergr.runtime.ctx :as rctx])
   (:import [java.util Base64]))
 
 (defn- room []
-  (let [r (d/make-room {:id (keyword (str "files-test-" (random-uuid))) :store (memory/make)})]
+  (let [r (d/make-room {:id (keyword (str "files-test-" (random-uuid))) :ctx (rctx/world) :store (memory/make)})]
     (ws/ensure-workspace! r)
     r))
 
-(defn- conn [r] (binding [ec/*execution-context* (:ctx r)] (:conn (gs/current-workspace))))
+(defn- conn [r] (:conn (gs/current-workspace (:ctx r))))
 (defn- commits [r] (count (repo/log (conn r) {:limit 1000})))
 (defn- b64 [^bytes b] (.encodeToString (Base64/getEncoder) b))
 (defn- unb64 [^String s] (.decode (Base64/getDecoder) s))
@@ -505,7 +505,7 @@
   (let [r (room)]
     (files/write! r {"a.txt" {:text "head"}} {})
     (mfs/write-string! (ws/room-fs r) "/a.txt" "index" false)
-    (binding [ec/*execution-context* (:ctx r)] (gs/execute-git ["add" "a.txt"]))
+    (gs/execute-git (gs/current-workspace (:ctx r)) ["add" "a.txt"])
     (mfs/write-string! (ws/room-fs r) "/a.txt" "worktree" false)
     (is (thrown-with-msg? clojure.lang.ExceptionInfo #"staged changes"
                           (files/write! r {"a.txt" {:text "mine"}} {})))
@@ -529,7 +529,7 @@
 (deftest a-shell-git-waits-for-a-batch
   ;; the room shell's git builtin takes the same lock as a room_write batch
   (let [r (room)
-        ws (binding [ec/*execution-context* (:ctx r)] (gs/current-workspace))
+        ws (gs/current-workspace (:ctx r))
         host (bash/make-host {:workspace ws})
         git (get (:builtins host) "git")
         fs (:fs host)]
@@ -545,7 +545,7 @@
 (deftest staged-changes-of-others-refuse-the-batch
   (let [r (room)]
     (mfs/write-string! (ws/room-fs r) "/scratch.md" "staged by an agent" false)
-    (binding [ec/*execution-context* (:ctx r)] (gs/execute-git ["add" "scratch.md"]))
+    (gs/execute-git (gs/current-workspace (:ctx r)) ["add" "scratch.md"])
     (let [e (try (files/write! r {"notes.md" {:text "mine"}} {}) nil
                  (catch clojure.lang.ExceptionInfo e e))]
       (is (= ::files/staged-changes (:type (ex-data e))) (pr-str (ex-data e))))

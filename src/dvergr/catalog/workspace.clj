@@ -13,10 +13,11 @@
             [geschichte.query :as query]
             [muschel.fs :as mfs]
             [muschel.fs.geschichte :as primary-fs]
-            [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.engine.impl.simple :as simple]
-            [org.replikativ.spindel.yggdrasil :as ygg]
-            [yggdrasil.adapters.geschichte :as gy])
+            [org.replikativ.spindel.core :as spindel]
+            [dvergr.substrate.systems :as systems]
+            [yggdrasil.adapters.geschichte :as gy]
+            [yggdrasil.protocols :as yp]
+            [dvergr.rooms.files :as files])
   (:import [java.nio CharBuffer]
            [java.nio.charset CharacterCodingException CodingErrorAction StandardCharsets]))
 
@@ -26,8 +27,7 @@
 (defn room-fs
   "`room`'s workspace filesystem, or nil when it has none."
   [room]
-  (binding [ec/*execution-context* (:ctx room)]
-    (gs/filesystem)))
+  (some-> (gs/current-workspace (:ctx room)) gs/filesystem))
 
 (defn read-tree
   "`{path text}` of the files under `dir` in `room`'s workspace (recursive,
@@ -116,7 +116,7 @@
     (refuse-seed! :invalid-limits-or-files))
   ;; Share the existing canonical path gate without introducing a namespace
   ;; load cycle through the Room's operation surface. No alternative resolver.
-  (let [path! (requiring-resolve 'dvergr.rooms.files/workspace-path)
+  (let [path! files/workspace-path
         entries (into (sorted-map)
                       (for [[path text] files]
                         (do
@@ -133,22 +133,23 @@
     entries))
 
 (defn seed-in-context!
-  "HOST fixture seeding in one explicitly selected, caller-owned context.
+  "HOST fixture seeding in one explicitly selected, caller-owned world `w`.
    Preflight canonical text files and finite limits before mutation. Writes use
    only the primary Geschichte adapter, never a Room rebind or nested mount.
    Starting index/worktree must be clean. Limits may only lower hard caps.
    Return a portable written manifest and whether the logical tree changed.
    Caller owns authorization/lifetime and discards the temporary world on error;
    this is fixture initialization, not Simmis document projection or a grant."
-  [files limits]
-  (when (simple/on-drain-thread?) (refuse-seed! :engine-drain))
-  (when-not (gs/workspace-selected?) (refuse-seed! :workspace-not-selected))
+  [w files limits]
+  (when (spindel/in-run?) (refuse-seed! :engine-drain))
+  (systems/require-world! w "seed-in-context!")
+  (when-not (gs/workspace-selected? w) (refuse-seed! :workspace-not-selected))
   (let [entries (prepare-fixture-files files limits)
-        selected (gs/selected-system-id)
-        workspace (or (gs/current-workspace) (refuse-seed! :workspace-unavailable))
+        selected (gs/selected-system-id w)
+        workspace (or (gs/current-workspace w) (refuse-seed! :workspace-unavailable))
         conn (:conn workspace)
         current! #(do (gs/assert-workspace-current! workspace)
-                      (when-not (= selected (gs/selected-system-id)) (refuse-seed! :selection-changed)))
+                      (when-not (= selected (gs/selected-system-id w)) (refuse-seed! :selection-changed)))
         fs (primary-fs/make conn)
         rel #(subs % 1)
         parents (fn [path]
@@ -200,22 +201,35 @@
 (defn ensure-workspace!
   "`room`'s workspace: the one it has (a daemon room's forked repository), or
    a fresh in-memory one registered in its context when its store has none
-   (an experiment store). The in-memory repository is not deleted afterwards:
-   the evaluator's capture reads it after the Run's cleanups, so a cleanup
-   cannot release it; it is the size of the fixtures."
+   (an experiment store). Fork settlement disposes of a discarded workspace
+   after the evaluator has captured its files."
   [room]
-  (or (binding [ec/*execution-context* (:ctx room)] (gs/current-workspace))
+  (or (gs/current-workspace (:ctx room))
       (do (open-memory-workspace! room)
-          (binding [ec/*execution-context* (:ctx room)] (gs/current-workspace)))))
+          (gs/current-workspace (:ctx room)))))
 
 (defn open-memory-workspace!
-  "Register a fresh in-memory workspace in `room`'s context (see
+  "Register a fresh in-memory workspace in `room`'s world (see
    `ensure-workspace!`)."
   [room]
   (let [cfg (assoc gs/repository-options :store {:backend :memory :id (random-uuid)})]
     (d/create-database cfg)
-    (let [conn (d/connect cfg)]
-      (repo/init! conn {:name "attempt workspace"})
-      (binding [ec/*execution-context* (:ctx room)]
-        (ygg/register! (gy/create conn {:system-name (str "room-repo-attempt-" (random-uuid))})))
-      conn)))
+    (try
+      (let [conn (d/connect cfg)]
+        (try
+          (repo/init! conn {:name "attempt workspace"})
+          (let [system (gy/create conn {:system-name (str "room-repo-attempt-" (random-uuid))})
+                cleanup (fn [{:keys [handle]}]
+                          ;; The policy follows the repository on adoption. A
+                          ;; descendant using it owns only its overlay.
+                          (if (identical? handle system)
+                            (do (d/release conn) (d/delete-database cfg))
+                            (yp/discard! handle)))]
+            (systems/register! (:ctx room) system :repo {:policy {:cleanup cleanup}})
+            conn)
+          (catch Throwable error
+            (d/release conn)
+            (throw error))))
+      (catch Throwable error
+        (d/delete-database cfg)
+        (throw error)))))

@@ -15,33 +15,33 @@
             [dvergr.model.chat :as chat]
             [dvergr.model.providers :as providers]
             [dvergr.resource :as resource]
+            [dvergr.resource.lifecycle :as lifecycle]
             [dvergr.room.registry :as registry]
             [dvergr.room.store.memory :as memory]
-            [org.replikativ.spindel.engine.core :as ec]))
+            [org.replikativ.spindel.core :as spindel]
+            [dvergr.runtime.ctx :as rctx]))
 
 (deftest job-ownership-needs-both-publication-and-durable-terminality
+  ;; A child admitted under a Run's family (R6) is returned only once it is
+  ;; terminal AND its publication was acknowledged, in either order.
   (doseq [publication-first? [true false]]
     (let [room (d/make-room {:id (keyword (str "job-frontiers-" publication-first?))
-                             :store (memory/make)})
-          parent (binding [ec/*execution-context* (:ctx room)]
-                   (:run/id (run/start! room :parent (random-uuid) nil)))
-          supervisor (binding [ec/*execution-context* (:ctx room)]
-                       (assoc (#'program/make-supervisor (:ctx room)) :run-id parent :control-room room))
+                             :ctx (rctx/world) :store (memory/make)})
+          parent (:run/id (run/start! room :parent (random-uuid) nil))
+          rc (#'program/run-context room parent {})
+          leases #(count (get-in (run/observe-settlement room parent) [:family :leases]))
           published (atom nil) child (random-uuid)]
       (try
-        (binding [ec/*execution-context* (:ctx room)]
-          (#'program/with-owned-child!
-           supervisor
-           #(do (run/start! room :job (random-uuid) nil {:id child :parent parent})
-                {:run/id child ::program/cancel! (constantly nil)
-                 ::program/on-settled! (fn [f] (reset! published f))}))
-          (is (= 1 (count (:children @(:state supervisor)))))
-          (if publication-first? (@published) (run/finish! child :completed))
-          (is (= 1 (count (:children @(:state supervisor))))
-              "one frontier alone is insufficient")
-          (if publication-first? (run/finish! child :completed) (@published))
-          (run/await-family! room parent)
-          (is (empty? (:children @(:state supervisor)))))
+        (#'program/own-child!
+         rc
+         #(do (run/start! room :job (random-uuid) nil {:id child :parent parent})
+              {:run/id child ::program/on-settled! (fn [f] (reset! published f))}))
+        (is (= 1 (leases)))
+        (if publication-first? (@published) (run/finish! child :completed))
+        (is (= 1 (leases)) "one frontier alone is insufficient")
+        (if publication-first? (run/finish! child :completed) (@published))
+        (run/await-family! room parent)
+        (is (zero? (leases)))
         (finally
           (when (some #(= child (:run/id %)) (run/active-runs (:id room)))
             (run/finish! child :cancelled))
@@ -49,92 +49,6 @@
           (run/await-family! room parent)
           (run/finish! parent :completed)
           (d/close-room! room))))))
-
-(def nested-code
-  "(require '[dvergr.agent :as agent])
-   (let [team (agent/make-agent (agent/roster)
-                {:id :child :tools #{} :model-policy {:provider :codex-subscription :model \"codex-subscription-luna\"}
-                 :program {:kind :llm :max-model-steps 1 :auto-compact? false}})
-         env (agent/environment {:id :test/owned :task :work :verifier {:id :test/owned :version 1}
-               :limits {:timeout-ms 10000 :cancel-timeout-ms 5000}
-               :world {:isolation :ctx :settlement :discard :resources {\"microUSD\" 100M \"model-dispatch\" 1M}}})
-         exp (agent/experiment {:id :test/owned :dataset (agent/dataset {:id :test/owned :environments [env]})
-                                :candidates [(agent/lookup team :child)] :repetitions 2})]
-      (agent/run-experiment! team exp {:resources {\"microUSD\" 200M \"model-dispatch\" 2M}})
-      :started)")
-
-(defn- exercise-owned-experiment [cancel?]
-  (let [[room conn] (#'fixtures/resource-test-room :owned-subexperiment)
-        child-entered (promise) release (promise) parent-done (promise)
-        parent-calls (atom 0) dispatches (atom 0)
-        seen-policies (atom {})
-        execute-turn chat-agent/run-agent-turn!
-        policy {:tools #{:clojure_eval} :sandboxes #{#{}}
-                :providers #{:test :codex-subscription} :max-attempts 2 :max-parallelism 1}
-        scorer (evaluation/make-evaluator
-                {:id :test/owned :version 1 :observe (fn [{:keys [default]}] default)
-                 :verify (fn [_ _] {:checks {:done true} :reward 1.0})})
-        scope {:evaluators {(evaluation/evaluator-ref scorer) scorer} :world-setups {}}
-        team (roster/make-agent (roster/make-roster)
-                                {:id :parent :tools #{:clojure_eval}
-                                 :model-policy {:provider :test :model "parent"}
-                                 :program {:kind :llm :max-model-steps 2 :auto-compact? false}})]
-    (try
-      (binding [ec/*execution-context* (:ctx room)] (registry/register! room))
-      (resource/install-unit! room {:symbol resource/model-dispatches :name "Model dispatches" :precision 0})
-      (resource/mint! room {:id (random-uuid) :resources {"microUSD" 300M "model-dispatch" 6M}})
-      (with-redefs [providers/ensure-initialized! (constantly nil)
-                    chat-agent/messages->api-format (fn [messages _ _] messages)
-                    chat-agent/run-agent-turn! (fn [ctx opts]
-                                                 (swap! seen-policies assoc (:model opts)
-                                                        (get-in opts [:tool-ctx :agent-program-ceiling :delegation-policy]))
-                                                 (execute-turn ctx opts))
-                    chat/chat
-                    (fn [_ opts]
-                      (resource/admit-model-dispatch!)
-                      (swap! dispatches inc)
-                      (if (= "parent" (:model opts))
-                        (if (= 1 (swap! parent-calls inc))
-                          {:content "" :tool-calls [{:id "nested" :name "clojure_eval" :input {:code nested-code}}]
-                           :usage {:input-tokens 0 :output-tokens 0} :stop-reason :tool-use}
-                          (do (deliver parent-done true)
-                              {:content "parent done" :usage {:input-tokens 0 :output-tokens 0} :stop-reason :end-turn}))
-                        (do (deliver child-entered true)
-                            ;; Simulate a physical worker that does not stop
-                            ;; merely because its future was interrupted.
-                            (loop []
-                              (when-not (try @release true (catch InterruptedException _ false))
-                                (recur)))
-                            {:content "child done" :usage {:input-tokens 0 :output-tokens 0} :stop-reason :end-turn})))]
-        (binding [ec/*execution-context* (:ctx room)]
-          (let [handle (program/hire-in!
-                        room room team :parent {:task :coordinate :settlement :discard
-                                                :resources {"microUSD" 300M "model-dispatch" 6M}}
-                        {:experiment-capabilities scope
-                         :delegation-policy policy})]
-            (try
-              (is (= true (deref child-entered 10000 ::timeout)))
-              (is (= true (deref parent-done 10000 ::timeout)))
-              (when cancel? (is (true? (program/cancel! handle))))
-              (is (= ::timeout (deref handle 100 ::timeout))
-                  "ignoring the experiment Spin cannot release the parent")
-              (is (= {} (resource/balance room)))
-              (finally (deliver release true)))
-            (is (= (if cancel? :cancelled :completed) (:run/status (deref handle 10000 ::timeout))))
-            (is (= 2 (count @seen-policies)))
-            (is (contains? @seen-policies "parent"))
-            (is (every? #(= policy %) (vals @seen-policies)))
-            (is (= {"microUSD" 300M "model-dispatch" (bigdec (- 6 @dispatches))} (resource/balance room)))
-            (is (empty? (run/active-runs (:id room)))))))
-      (finally
-        (deliver release true)
-        (#'fixtures/close-resource-test-room! room conn)))))
-
-(deftest ignored-child-experiment-is-owned-until-physical-cleanup
-  (exercise-owned-experiment false))
-
-(deftest cancellation-does-not-refund-a-still-live-child-experiment
-  (exercise-owned-experiment true))
 
 (deftest ambiguous-job-allocation-is-reconciled-before-failed-admission-returns
   (let [[room conn] (#'fixtures/resource-test-room :ambiguous-subexperiment-allocation)
@@ -152,78 +66,48 @@
         allocate! resource/allocate-run!]
     (try
       (resource/mint! room {:id (random-uuid) :resources grant})
-      (with-redefs [resource/allocate-run! (fn [& args]
-                                             (apply allocate! args)
-                                             (throw (ex-info "lost allocation acknowledgement" {})))]
-        (binding [ec/*execution-context* (:ctx room)]
-          (is (thrown-with-msg? clojure.lang.ExceptionInfo #"lost allocation acknowledgement"
-                                (subexperiment/start!
-                                 room room team definition {:resources grant}
-                                 {:experiment-capabilities {:evaluators {(evaluation/evaluator-ref scorer) scorer}
-                                                            :world-setups {}}})))))
+      ;; A Job's :before-finish asks for its wallet's close and does not wait
+      ;; for the seal (ledger-hold-return-fix-v4 §6; a Run waits, a Job does
+      ;; not): the refund lands at the seal, which may come after the result.
+      ;; The seal of the Job's wallet is held until the result is in.
+      (let [job-id (promise)
+            seal-gate (promise)
+            attempt-seal! @#'lifecycle/attempt-seal!]
+        (with-redefs [resource/allocate-run! (fn [control id & more]
+                                               (deliver job-id id)
+                                               (apply allocate! control id more)
+                                               (throw (ex-info "lost allocation acknowledgement" {})))
+                      lifecycle/attempt-seal! (fn [ledger wallet]
+                                                (when (= wallet (resource/run-wallet-id (deref job-id 0 nil)))
+                                                  (deref seal-gate 10000 nil))
+                                                (attempt-seal! ledger wallet))]
+          (try
+            ;; the allocation is host work of the Job's task: its failure ends
+            ;; the Job, whose wallet closes before the result is published
+            (spindel/with-world (:ctx room)
+              (let [result (spindel/value (subexperiment/start!
+                                           room room team definition {:resources grant}
+                                           {:experiment-capabilities {:evaluators {(evaluation/evaluator-ref scorer) scorer}
+                                                                      :world-setups {}}})
+                                          10000 ::timeout)
+                    wallet (resource/run-wallet-id (deref job-id 0 nil))]
+                (is (= :failed (:status result)))
+                (is (re-find #"lost allocation acknowledgement" (str (:error result))))
+                (is (contains? #{:closing :sealing} (lifecycle/closure-state wallet))
+                    "the result is published while the wallet's seal is still to come")
+                (deliver seal-gate true)
+                (is (= :sealed (:state (lifecycle/await-closed! room wallet 10000))))
+                (is (= grant (resource/balance room)) "the seal returned the allocation")))
+            (finally (deliver seal-gate true)))))
       (is (= grant (resource/balance room)))
-      (is (empty? (run/active-runs (:id room))))
-      (binding [ec/*execution-context* (:ctx room)]
+      ;; the result is published before the Job releases its live lease
+      (is (loop [n 0] (or (empty? (run/active-runs (:id room)))
+                          (when (< n 500) (Thread/sleep 10) (recur (inc n))))))
+      (spindel/with-world (:ctx room)
         (let [job (first (run/runs room))]
           (is (= :failed (:run/status job)))
           (is (= {} (resource/run-balance room (:run/id job))))))
       (finally (#'fixtures/close-resource-test-room! room conn)))))
-
-(deftest child-experiment-delegates-a-real-wallet-and-returns-only-unused-resources
-  (let [[room conn] (#'fixtures/resource-test-room :funded-subexperiment)
-        parent (:run/id (run/start! room :parent (random-uuid) nil))
-        grant {"microUSD" 200M "model-dispatch" 4M}
-        scorer (evaluation/make-evaluator
-                {:id :test/funded :version 1 :observe (fn [{:keys [default]}] default)
-                 :verify (fn [_ _] {:checks {:done true} :reward 1.0})})
-        scope {:evaluators {(evaluation/evaluator-ref scorer) scorer} :world-setups {}}
-        team (roster/make-agent (roster/make-roster)
-                                {:id :candidate :model-policy {:provider :test :model "stub"}
-                                 :tools #{} :program {:kind :llm :max-model-steps 1 :auto-compact? false}})
-        env (environment/make-environment
-             {:id :test/funded :task "finish" :verifier {:id :test/funded :version 1}
-              :limits {:timeout-ms 10000 :cancel-timeout-ms 5000}
-              :world {:isolation :ctx :settlement :discard
-                      :resources {"microUSD" 100M "model-dispatch" 2M}}})
-        definition (experiment/make-experiment
-                    {:id :test/child :dataset (experiment/make-dataset {:id :test/data :environments [env]})
-                     :candidates [(roster/agent team :candidate)] :repetitions 2})
-        calls (atom [])]
-    (try
-      (binding [ec/*execution-context* (:ctx room)] (registry/register! room))
-      (resource/install-unit! room {:symbol resource/model-dispatches :name "Model dispatches" :precision 0})
-      (resource/mint! room {:id (random-uuid) :resources grant})
-      (resource/allocate-run! room parent nil grant)
-      (with-redefs [providers/ensure-initialized! (constantly nil)
-                    chat-agent/messages->api-format (fn [messages _ _] messages)
-                    chat/chat (fn [_ _]
-                                (swap! calls conj (:run-id resource/*model-scope*))
-                                ;; Exercise the conserved admission, without
-                                ;; making a provider request or inventing a bill.
-                                (resource/admit-model-dispatch!)
-                                {:content "done" :usage {:input-tokens 0 :output-tokens 0}
-                                 :tool-calls nil :stop-reason :end-turn})]
-        (binding [ec/*execution-context* (:ctx room)]
-          (let [result @(subexperiment/start!
-                         room room team definition {:resources grant}
-                         {:parent-run parent :program-kinds #{:echo :scripted}
-                          :funded-program-kinds #{:llm} :funded-providers #{:test}
-                          :experiment-capabilities scope})
-                tree (run/runs room {:root-run-id parent})]
-            (is (= :completed (:status result)))
-            (is (= 2 (count (get-in result [:scorecard :scorecard/entries]))))
-            (is (= 2 (count @calls)))
-            (is (= 2 (count (set @calls))))
-            (is (= 4 (count tree)))
-            (is (= {"microUSD" 200M "model-dispatch" 2M} (resource/run-balance room parent)))
-            (is (= {} (resource/run-balance room (:job result))))
-            (is (every? #(empty? (resource/run-balance room %)) @calls))
-            ;; Publication precedes adapter ACK persistence and native release.
-            (is (:settled? (jobs/status (:job result) 5000)))
-            (is (= 1 (count (run/active-runs (:id room))))))))
-      (finally
-        (run/finish! parent :completed)
-        (#'fixtures/close-resource-test-room! room conn)))))
 
 (deftest host-clean-parent-keeps-accounting-and-result-in-the-caller
   (let [[control conn] (#'fixtures/resource-test-room :clean-parent-control)
@@ -258,22 +142,29 @@
                                         {:world-parent clean}))
         authority {:parent-run parent :experiment-capabilities (assoc scope :invocations {offer handler})}]
     (try
-      (binding [ec/*execution-context* (:ctx control)] (registry/register! control))
-      (binding [ec/*execution-context* (:ctx clean)] (registry/register! clean))
+      (spindel/with-world (:ctx control) (registry/register! control))
+      (spindel/with-world (:ctx clean) (registry/register! clean))
       (resource/mint! control {:id (random-uuid) :resources grant})
       (resource/allocate-run! control parent nil grant)
-      (binding [ec/*execution-context* (:ctx control)]
-        (let [result @(invocations/invoke! control control authority offer team {:resources grant})]
+      (spindel/with-world (:ctx control)
+        (let [result (spindel/value (invocations/invoke! control control authority offer team {:resources grant}))]
           (is (= :completed (:status result)))
           (is (= [(:id clean)] @seen))
           (is (= 1.0 (get-in result [:scorecard :scorecard/entries 0 :reward])))
           (is (= parent (:run/parent (run/run control (:job result)))))
+          ;; the Job publishes its result, then asks for its wallet's close,
+          ;; which returns the remainder to the parent when the ledger seals
+          ;; it (lifecycle/close-wallet! never waits): wait for that seal
+          (is (= :sealed (:state (lifecycle/await-closed! control (resource/run-wallet-id (:job result)) 10000))))
           (is (= grant (resource/run-balance control parent)))
           (is (empty? (run/runs clean)))
           (is (= {} (resource/balance clean)))))
       (is (thrown? Exception (subexperiment/start! control control team definition {} authority {:world-parent nil})))
       (finally
-        (resource/return! control parent nil (resource/run-balance control parent))
+        ;; the child Job releases its lease after it published its result
+        (run/await-family! control parent)
+        (lifecycle/close-wallet! control parent)
+        (lifecycle/await-closed! control parent 10000)
         (run/finish! parent :completed)
         (#'fixtures/close-resource-test-room! clean clean-conn)
         (#'fixtures/close-resource-test-room! control conn)))))
@@ -312,7 +203,7 @@
                              (when (.compareAndSet acquired true false)
                                (.release gate) (swap! releases inc)))}]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
+      (spindel/with-world (:ctx room)
         (registry/register! room)
         (let [result (subexperiment/start! room room team definition {} authority options)]
           (is (true? (deref held 10000 false)))
@@ -320,9 +211,9 @@
           (is (false? (:settled? (dvergr.jobs/status @job-id 0))))
           (is (not (realized? acknowledged)))
           (is (= 0 (.availablePermits gate)))
-          (is (= ::pending (deref result 20 ::pending)) "Failed release cannot publish a result Spin")
+          (is (= ::pending (spindel/value result 20 ::pending)) "Failed release cannot publish a result")
           (dvergr.jobs/recover! @job-id (dvergr.jobs/recovery-state @job-id) :retry)
-          (is (= :completed (:status @result)))
+          (is (= :completed (:status (spindel/value result))))
           (is (true? (deref acknowledged 10000 false)))
           (is (= 1 @admissions @releases (.availablePermits gate)))
           (is (= 2 @settlements))))

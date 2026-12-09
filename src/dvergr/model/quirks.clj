@@ -18,7 +18,8 @@
    assistant `content`. Fireworks has acknowledged this and is working with Moonshot
    on a fix; until then `strip-kimi-tool-tokens` removes exactly those leaked tokens
    — gated to Kimi models only (the `:kimi-tool-id-format?` quirk), nothing else."
-  (:require [clojure.string :as str]))
+  (:require [clojure.string :as str]
+            [jsonista.core :as json]))
 
 (defn strip-kimi-tool-tokens
   "Remove ONLY Kimi K2's leaked tool-call control tokens from assistant text
@@ -106,7 +107,7 @@
   [^String v]
   (let [t (str/trim v)]
     (if (re-matches #"-?\d+(\.\d+)?|true|false|null|\".*\"" t)
-      (try ((requiring-resolve 'jsonista.core/read-value) t) (catch Exception _ v))
+      (try (json/read-value t) (catch Exception _ v))
       v)))
 
 (defn- envelope->args

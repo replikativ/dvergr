@@ -7,19 +7,15 @@
             [dvergr.chat.schema :as schema]
             [dvergr.discourse :as d]
             [dvergr.resource :as resource]
-            [dvergr.resource.authority :as authority]
+            [dvergr.resource.dispatch :as dispatch]
             [dvergr.room.store :as store]
             [dvergr.room.store.datahike :as datahike-store]
+            [dvergr.system.forks :as forks]
+            [dvergr.resource.lifecycle-support :as support]
             [kontor.governance :as governance]
+            [dvergr.runtime.ctx :as rctx]
             [kontor.resource :as kontor]
-            [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.world.scope :as scope]))
-
-(defn- cps [op]
-  (let [done (promise)]
-    (op #(deliver done [:ok %]) #(deliver done [:error %]))
-    (let [[status value] (deref done 10000 [:error (ex-info "cleanup timed out" {})])]
-      (if (= :ok status) value (throw value)))))
+            [org.replikativ.spindel.core :as spindel]))
 
 (defn- ledger-room []
   (let [id :budget-worlds
@@ -32,56 +28,38 @@
       (dh/transact conn [(merge (schema/create-chat-entity {:id chat-id :title "Budget worlds"})
                                 {:room/slug (store/room-id->slug id) :room/type :internal})])
       (resource/install-connection! conn id chat-id)
-      [(d/make-room {:id id :store (datahike-store/make conn)}) conn])))
+      [(d/make-room {:id id :ctx (rctx/world) :store (datahike-store/make conn)}) conn])))
 
 (deftest outstanding-world-grants-are-not-spend
+  ;; a fork of a Run's world funded from the Run's wallet holds budget the
+  ;; Run has not spent; what the fork consumes is the Run's spend, and its
+  ;; discard returns the rest (escrow and copies that split a grant are step
+  ;; 7's)
   (let [[room conn] (ledger-room)
         id (random-uuid)
-        worlds (scope/create {:authority (authority/authority room)
-                              :fork-opts {:systems :none}})
-        lease (scope/begin-activity! worlds :test)
         run-world (atom nil)]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
-        (resource/mint! room {:id (random-uuid) :resources {resource/microdollars 100M}})
-        (run/start! room :worker (d/message :test :_runs "budget" nil) nil {:id id})
-        (resource/allocate-run! room id nil {resource/microdollars 100M})
-        (reset! run-world (world/open! room id :discard))
-        (let [child (:child-ctx
-                     (cps #(scope/fork! worlds (:ctx (:work @run-world))
-                                        {:grant {resource/microdollars 30M}} %1 %2)))]
-          (is (= {} (budget/spend-of room id)) "a live world holds 30, but consumed nothing")
-          (store/-transfer-resources! (:store room)
-                                      {:id (random-uuid) :kind :consume
-                                       :source (authority/wallet-of room child)
-                                       :destination kontor/sink-account
-                                       :resources {resource/microdollars 7M}})
-          (is (= {resource/microdollars 7M} (budget/spend-of room id)))
-          (let [auth (:authority @worlds)
-                copies (cps #(scope/copy! worlds child 2 {:split? true} %1 %2))
-                leaving (:child-ctx (first copies))
-                key (random-uuid)
-                arriving (:child-ctx (cps #(scope/fork! worlds (:ctx (:work @run-world)) nil %1 %2)))]
-            (is (= {resource/microdollars 7M} (budget/spend-of room id))
-                "copy grants remain available, not new spend")
-            (scope/escrow! auth leaving key)
-            (is (= {resource/microdollars 7M} (budget/spend-of room id)))
-            (scope/claim! auth key arriving)
-            (is (= {resource/microdollars 7M} (budget/spend-of room id)))
-            (store/-transfer-resources! (:store room)
-                                        {:id (random-uuid) :kind :consume
-                                         :source (authority/wallet-of room arriving)
-                                         :destination kontor/sink-account
-                                         :resources {resource/microdollars 3M}})
-            (is (= {resource/microdollars 10M} (budget/spend-of room id))))
-          (scope/end-activity! worlds lease)
-          (cps (scope/discard! worlds))
-          (is (= {resource/microdollars 10M} (budget/spend-of room id))))
-        (world/settle! @run-world :failed)
-        (run/finish! id :failed {:reason :test-cleanup}))
+      (resource/mint! room {:id (random-uuid) :resources {resource/microdollars 100M}})
+      (run/start! room :worker (d/message :test :_runs "budget" nil) nil {:id id})
+      (resource/allocate-run! room id nil {resource/microdollars 100M})
+      (reset! run-world (world/open! room id :discard))
+      (let [child (d/fork-room (:work @run-world)
+                               {:isolation :ctx :fork-opts {:grant {resource/microdollars 30M}}})]
+        (is (= {} (budget/spend-of room id)) "a live world holds 30, but consumed nothing")
+        (is (= 70M (resource/wallet-microdollars room id)) "granted from the Run's wallet")
+        (store/-transfer-resources! (:store room)
+                                    {:id (random-uuid) :kind :consume
+                                     :source (forks/world-wallet room (:ctx child))
+                                     :destination kontor/sink-account
+                                     :resources {resource/microdollars 7M}})
+        (is (= {resource/microdollars 7M} (budget/spend-of room id)))
+        (d/discard child)
+        (is (= :sealed (:state (support/await-fork-closed! (:id (d/fork-handle child)) 10000))))
+        (is (= 93M (resource/wallet-microdollars room id)) "the discard returned the rest to the Run")
+        (is (= {resource/microdollars 7M} (budget/spend-of room id))))
+      (world/settle! @run-world :failed)
+      (run/finish! id :failed {:reason :test-cleanup})
       (finally
-        (scope/end-activity! worlds lease)
-        (cps (scope/discard! worlds))
         (when @run-world (world/settle! @run-world :failed))
         (when (some #(= id (:run/id %)) (run/active-runs (:id room)))
           (run/finish! id :failed {:reason :test-cleanup}))
@@ -89,30 +67,28 @@
         (d/close-room! room)
         (dh/release conn)))))
 
-(deftest actual-reservations-holds-and-charges-count-once
+(deftest actual-reservations-settlements-and-charges-count-once
   (let [[room conn] (ledger-room)
         id (random-uuid)
         run-world (atom nil)]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
+      (do
         (resource/install-unit! room {:symbol resource/model-dispatches :precision 0})
         (resource/mint! room {:id (random-uuid) :resources {resource/microdollars 100M
                                                             resource/model-dispatches 10M}})
         (run/start! room :worker (d/message :test :_runs "reserve" nil) nil {:id id})
         (resource/allocate-run! room id nil {resource/microdollars 100M resource/model-dispatches 10M})
         (reset! run-world (world/open! room id :discard))
-        (binding [ec/*execution-context* (:ctx (:work @run-world))
-                  resource/*model-scope* (resource/model-scope room id)
-                  resource/*spend-wallet* (resource/spending (resource/spend-wallet room id) [:reservation-test])
-                  resource/*dispatch-bound* 30M
-                  resource/*dispatches* (atom [])]
-          (resource/reserve-dispatch!)
-          (is (= {resource/microdollars 30M} (budget/spend-of room id)))
-          (resource/dispatch-status! 200)
-          (resource/settle-dispatches! 7M)
-          (is (= {resource/microdollars 7M} (budget/spend-of room id)))
-          (resource/charge-spend! 7M)
-          (is (= {resource/microdollars 7M} (budget/spend-of room id))))
+        (spindel/with-world (:ctx (:work @run-world))
+          (binding [resource/*model-scope* (resource/model-scope room id) resource/*spend-wallet* (resource/spending (resource/spend-wallet room id) [:reservation-test]) dispatch/*dispatch-bound* 30M dispatch/*dispatches* (atom [])]
+            (dispatch/reserve-dispatch!)
+            (is (= {resource/microdollars 30M} (budget/spend-of room id)))
+            (dispatch/dispatch-status! 200)
+            (dispatch/settle-dispatches! 7M)
+            (is (= {resource/microdollars 7M} (budget/spend-of room id))
+                "the settlement consumed the answer's cost; its consumers do not charge it again")
+            (resource/charge-spend! 2M)
+            (is (= {resource/microdollars 9M} (budget/spend-of room id)) "a charge of its own adds once")))
         (world/settle! @run-world :failed)
         (run/finish! id :failed {:reason :test-cleanup}))
       (finally
@@ -152,8 +128,8 @@
       (dh/transact conn [(merge (schema/create-chat-entity {:id other-chat :title "Other budget"})
                                 {:room/slug (store/room-id->slug other-id) :room/type :internal})])
       (resource/install-connection! conn other-id other-chat)
-      (reset! other (d/make-room {:id other-id :store (datahike-store/make conn)}))
-      (binding [ec/*execution-context* (:ctx @other)]
+      (reset! other (d/make-room {:id other-id :ctx (rctx/world) :store (datahike-store/make conn)}))
+      (do
         (resource/mint! @other {:id (random-uuid) :resources {resource/microdollars 100M}})
         (run/start! @other :worker (d/message :test :_runs "other room" nil) nil {:id id})
         (resource/allocate-run! @other id nil {resource/microdollars 100M})

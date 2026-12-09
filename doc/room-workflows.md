@@ -25,18 +25,44 @@ A directory in the room's repository, `workflows/<name>/`:
 
 | File | What |
 |---|---|
-| `workflow.edn` | `{:title :doc :params {…defaults} :task "template with {param}" :profile :capture ["/out"] :outputs ["/out/answer.edn"] :timeout-ms :score-on-timeout}` |
+| `workflow.edn` | `{:title :doc :params {…defaults} :task "template with {param}" :profile :capture ["/out"] :outputs ["/out/answer.edn"] :timeout-ms :score-on-limit :max-model-steps :budget-dollars}` |
 | `checker.clj` | a namespace with `(check {:files … :params … :gold …}) → {:checks {k bool} :reward 0..1}`, over the files the Attempt left under the captured directories (receipts later) |
 | `gold.edn`, `fixtures/` | the reference facts and the documents a benchmark world starts from, or |
 | `generator.clj` | `(world seed opts) → {:docs … :gold …}`, for generated benchmark sets with splits |
 | `calibration.edn` | a reference answer and damaged variants (see below) |
+| `fake.edn`, `cases/<id>/fake.edn` | optional: the script the fake candidate `fake/replay` plays ([Fake models](#fake-models)) |
+| `cases/<id>/judgements.edn` | optional: what the fake judge `fake/judge` answers for that case, by criterion id |
 
 It is ordinary room content: versioned, forked and merged with the room, reviewable as a diff.
 
-An Attempt that runs past `:timeout-ms` scores 0, whatever it wrote. With `:score-on-timeout
-true` it is scored on the files it left instead, its `:completed?` check false and its
-receipt marked timed out: for tasks whose answer is a file the agent keeps current while it
-works.
+An Attempt stopped by a limit (it runs past `:timeout-ms`, reaches its model-step bound
+`:max-model-steps`, exhausts its budget, or a SCI program's own timer stops it) scores 0,
+whatever it wrote. With `:score-on-limit
+true` it is scored on the files it left instead, its `:completed?` check false: for tasks whose
+answer is a file the agent keeps current while it works. Either way its receipt says which limit
+stopped it, `:stopped-by` (`:timeout`, `:program-timeout`, `:model-steps` or `:budget`), beside the cause (timed out:
+`:timed-out? true`; step bound: `:failure {:cause "model-step bound reached" :limit
+:max-model-steps}`; budget: `:failure {:cause "budget exhausted" :limit :budget-dollars}`), so a
+leaderboard can tell an Attempt that finished from one scored at a limit. Any other failure still
+scores 0. A room workflow's Attempts count a limit stop against the candidate (`:on-limit
+:verdict`, [evaluation-model.md](evaluation-model.md#what-is-certified)).
+
+`:max-model-steps` (an integer from 1 to 256, the bound an LLM AgentDef's program allows) is
+how many model steps a candidate may take in one Attempt; without it the program default, 128,
+applies. A caller's value overrides the bundle's, as for `:timeout-ms`: `catalog_benchmark`'s
+`max-model-steps` argument, `room-run --max-model-steps N`. The bound is part of the
+candidate's AgentDef, so it is part of the ExperimentDef's content id: results at two bounds
+are two experiments, never pooled. The default is not in the AgentDef; a changed default comes
+with a new interpreter version (`dvergr.agent.program/interpreter-version`), which is part of
+every LLM Attempt's inputs id, so a resume runs the cells made under the old default again.
+
+`:budget-dollars` (a positive number of USD) is each candidate's budget in one Attempt; without
+it $0.50. A bundle whose task needs more declares it. A caller's value overrides the bundle's,
+as for `:max-model-steps`: `catalog_benchmark`'s and `catalog_start`'s `budget-dollars`
+argument, `room-run --budget-dollars USD`. The budget is the candidate's AgentDef's
+`:budget-dollars`, so a different budget is a different ExperimentDef, never pooled. It
+counts what the candidate's calls are billed, so it does not bound a subscription candidate,
+whose calls bill nothing.
 
 `:outputs` names the files the answer must be in. An LLM candidate that ends its turn while
 one is missing is told so once and continues, instead of finishing with nothing to score (a
@@ -67,6 +93,86 @@ model sometimes ends by announcing its next step, or writes a tool call as text)
    content id, the dvergr version it was exported from, the calibration result);
    `catalog_import` installs it in another room or on another machine, where
    `dvergr.catalog.room-run` or the local MCP server runs and benchmarks it (Part 3).
+
+## Fake models
+
+A bundle can run end to end without a model: in CI, to test the harness, a checker or a
+bundle's plumbing, at no cost and the same way every time. Two registry models of the provider
+`:fake`, both priced 0 and marked `:fake? true` (`dvergr.model.fake`), are selected by id like
+any other model:
+
+- **`fake/replay`**, a candidate (`--models fake/replay`, `models: ["fake/replay"]`), plays a
+  script. The world setup installs the case's `cases/<id>/fake.edn`, else the bundle's
+  `fake.edn`, in the room each Attempt's Run works in (`dvergr.model.fake/install-script!`),
+  and the fake plays the script of the room it works in. The script is that room's own: a
+  fork of the room has none. Benchmarks install scripts (`catalog_benchmark`, `room-run`);
+  `catalog_start` on a user's room does not, so `fake/replay` fails there as below.
+- **`fake/judge`**, a bundle's judge (`:judge {:model "fake/judge"}` in `workflow.edn`),
+  answers each of the checker's `judge-requests` by its `:id` from the case's
+  `cases/<id>/judgements.edn`, else from `calibration.edn`'s `:judgements`
+  (`dvergr.catalog.room/judgements-of`). A criterion without a judgement is an error: the
+  Attempt is not certified and its cell faults. It is never a default pass.
+
+A script is a vector of assistant turns, each with text, tool calls with exact inputs, or both:
+
+```clojure
+{:turns [{:text "I read the matter first."
+          :tool-calls [{:name "read_file" :input {:path "/docs/matter.md"}}]}
+         {:tool-calls [{:name "write_file" :input {:path "/out/memo.md" :content "# Memo …"}}
+                       {:name "write_file" :input {:path "/out/tracker.edn" :content "{\"I1\" :open}"}}]
+          :usage {:input-tokens 1200 :output-tokens 90}}   ; optional
+         {:text "Wrote /out/memo.md and /out/tracker.edn."}]}
+```
+
+Turn *i* is played when the conversation holds *i* assistant turns and the results of
+exactly the tool calls of turns 0 to *i*−1, by call id. The tool calls run through the candidate's real tools (a
+name must be one the Run offers: `read_file`, `write_file`, … for the `developer` profile),
+so the checker scores the files they wrote. Tool call ids are `fake-<turn>-<call>`. Token
+usage is synthetic and deterministic: a quarter of the characters of the conversation (input)
+and of the turn (output), or the turn's `:usage`. A conversation the script does not fit
+(asked for a turn past the last one, results of other calls than the turn expects, a tool not
+offered, no script in the room) fails the model step as `{:kind :fake-script :cause …}`: on
+the Attempt's `:failure`, a fault, not a verdict, and never a hang. A tool result's content is
+not checked: a script that relies on a call succeeding states it in the fixtures. A turn
+without tool calls ends the Run's turn loop as a real model's does; later turns are played
+only when the Run asks again (an outputs nudge), so put the closing text last.
+
+`judgements.edn` maps criterion ids to answers, `{"addresses-I1" "Yes." …}`; both files and
+`calibration.edn`'s `:judgements` are checked with the bundle (`catalog_check`):
+`dvergr.model.fake/Script` and `dvergr.model.fake/Judgements`. The judge answers at most the
+judge's `:max-requests` requests, as a real judge does. `examples/workflows/fake-memo/` is a bundle that ships both.
+
+**Enabling.** Admission refuses the fake models (as candidates and as a judge, and the
+provider and the judge refuse each call) unless the process config sets `:fake-models? true`
+(`config.local.edn` or `$DVERGR_CONFIG`) or the home enables them: `:home/fake-models? true`
+in its `home.edn`. A process enables it on a home it holds
+(`dvergr.system.home/enable-fake-models!`; `room-run --fake-models` and
+`dvergr.catalog.room-run/benchmark!`'s `:fake-models? true` do so once they hold the home):
+
+```bash
+clojure -M -m dvergr.catalog.room-run examples/workflows/fake-memo \
+  --models fake/replay --fake-models --home target/fake-memo
+```
+
+**Roles and separation.** `fake/replay` is only a candidate (or reviewer) and `fake/judge` only
+a judge. A bundle runs fakes only with fakes: its candidates are all fake or all real, and
+`fake/judge`, whose recorded answers say nothing of a real model's work, judges only fake
+candidates (`catalog_benchmark` and `catalog_start` refuse otherwise). A fake model runs only
+on the `:fake` provider, which registration cannot replace; only that pair is exempt from the
+dispatch governance of a governed Run, since it sends nothing.
+
+**Labelling.** The model id is part of the ExperimentDef and the judge model part of the
+verifier's basis, so a fake score never shares a Scorecard with a real one. The report says
+when fake models ran on the Attempts it shows (`**Fake models:** fake/judge, fake/replay ran
+here …`, `dvergr.catalog.report/fake-note`), and every Attempt and export line names
+`fake/replay` as its model.
+
+**Determinism.** The same bundle, cases and scripts give the same Attempts and
+`attempt_export` lines, except for these volatile fields: an Attempt's `:id`, `:run-id`,
+`:content-id` (it hashes them), `:started-at`, `:elapsed-ms`, `:certified-at`, the effect
+log's id (`[:metrics :effects :log]`) and the Run ids in its trace (`:run/id`,
+`:run/parent`); an export line's `:attempt` and each effect's `:ms`. `dvergr.model.fake-test`
+runs a bundle twice and compares the rest.
 
 ## Trust
 
@@ -154,7 +260,10 @@ Everything it keeps is in the home's stores: the bundle in the room's repository
 Attempts and Scorecard in the room's Datahike store. Running it again resumes, keeping cells
 that have a verdict made with the current inputs (the assembled system prompt, the tools, the
 resolved model: doc/running-benchmarks.md); cells that faulted run once more within the run. A
-changed bundle or model list is a new experiment in the same room, so its cells run afresh. `--cases N` takes the
+changed bundle or model list is a new experiment in the same room, so its cells run afresh.
+`--max-model-steps N` sets the
+candidates' model-step bound over the bundle's `:max-model-steps` (a different bound is a new
+experiment too); `--timeout-ms MS` likewise overrides the bundle's `:timeout-ms`, and `--budget-dollars USD` the bundle's `:budget-dollars`. `--cases N` takes the
 first N cases of a dataset in a fixed shuffle (seed 20261001), so the same N gives the same
 cases every time. It prints each candidate's reward and two costs, then the report from
 `experiment_report` (to stdout, or to `--report FILE` when given), and exits 1 when cells did

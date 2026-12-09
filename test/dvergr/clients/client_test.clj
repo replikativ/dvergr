@@ -14,9 +14,9 @@
             [dvergr.room.registry :as registry]
             [dvergr.substrate.paths :as paths]
             [dvergr.system.db :as sdb]
-            [org.replikativ.spindel.core :as sp]
-            [org.replikativ.spindel.engine.context :as sctx]
-            [org.replikativ.spindel.engine.core :as ec]))
+            [dvergr.runtime.control :as control]
+            [dvergr.runtime.ctx :as runtime]
+            [org.replikativ.spindel.core :as spindel]))
 
 (def ^:dynamic *conn* nil)
 
@@ -51,52 +51,38 @@
              (reset! @#'sdb/conn-atom nil)
              (paths/set-home! saved-home))))))
 
-(defn- with-daemon-mock
-  "Fake a running daemon so dvergr.clients.client/with-ctx finds something. We
-   register the test's Datahike conn under the canonical external-ref
-   key (\"dvergr-chat-db\") so client/with-ctx hands the right conn
-   to its callees."
-  [f]
-  (let [ctx (sctx/create-execution-context)
-        saved @daemon/current-daemon]
-    (binding [ec/*execution-context* ctx]
-      (ec/swap-state! [:external-refs "dvergr-chat-db"]
-                      (constantly {:conn *conn*})))
-    (reset! daemon/current-daemon
-            {:execution-ctx ctx
-             :config        {}
-             :status        (atom :running)})
+(defn- with-daemon-mock [f]
+  (let [saved @daemon/current-daemon]
+    (reset! daemon/current-daemon {:config {} :status (atom :running)})
     (try (f)
          (finally
-           (try (d/close-shutdown-contexts! (d/close-registered-rooms! ctx))
+           (try (d/close-registered-rooms!)
                 (finally (reset! daemon/current-daemon saved)))))))
 
 (use-fixtures :each mem-db-fixture sys-db-fixture with-daemon-mock)
 
-(deftest closing-a-client-room-preserves-the-daemon-owned-world
-  (let [root (:execution-ctx @daemon/current-daemon)]
-    (doseq [facade? [false true]]
-      (let [context (if facade? (assoc root :metadata {:test/facade true}) root)
-            left (d/make-room {:id (keyword (str "client-close-left-" facade?)) :ctx context})
-            right (d/make-room {:id (keyword (str "client-close-right-" facade?)) :ctx root})]
+(deftest closing-client-rooms-preserves-the-daemon-control-world
+  (let [plane (control/create!)
+        root (:world plane)]
+    (try
+      (let [left (d/room :client-close-left (runtime/world))
+            right (d/room :client-close-right (runtime/world))]
         (is (= :closed (client/close! left)))
-        (is @(:running root))
-        (is (binding [ec/*execution-context* root]
-              (identical? right (registry/lookup (:id right)))))
+        (is (true? (spindel/await-complete (:ctx left) 1000 false)))
+        (is (identical? right (registry/lookup (:id right))))
+        (is (false? (spindel/await-complete (:ctx right) 0 false)))
         (is (= :closed (client/close! right)))
-        (is @(:running root) "even its final Room cannot release the daemon's executor")
-        (let [alive (promise)]
-          (binding [ec/*execution-context* root]
-            (sp/spawn! (sp/spin (deliver alive :alive))))
-          (is (= :alive (deref alive 3000 ::timeout))))))))
+        (is (true? (spindel/await-complete (:ctx right) 1000 false)))
+        (is (false? (spindel/await-complete root 0 false)))
+        (is (= :alive (spindel/with-world root
+                        (spindel/value (spindel/task :alive) 3000 ::timeout)))))
+      (finally (control/stop! plane)))))
 
-(deftest closing-a-standalone-client-room-releases-its-own-context
-  (let [room (d/make-room {:id :client-close-standalone})
-        root (:execution-ctx @daemon/current-daemon)]
+(deftest closing-a-standalone-client-room-releases-its-own-world
+  (let [room (d/room :client-close-standalone (runtime/world))]
     (try
       (is (= :closed (client/close! room)))
-      (is (false? @(:running (:ctx room))))
-      (is @(:running root))
+      (is (true? (spindel/await-complete (:ctx room) 1000 false)))
       (finally (d/close-room! room)))))
 
 ;; ============================================================================

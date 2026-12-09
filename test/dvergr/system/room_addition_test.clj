@@ -3,24 +3,29 @@
             [datahike.api :as d]
             [datahike.connector :as connector]
             [dvergr.system.room-preparation :as preparation]
-            [org.replikativ.spindel.yggdrasil :as ygg]
+            [dvergr.substrate.systems :as systems]
+            [dvergr.test-support :as test-support]
             [yggdrasil.protocols :as p]))
 
 (defn- attempt [f] (try (f) nil (catch Throwable error error)))
 
 (defn- fixture [f]
-  (let [ctx {:parent-ctx {}} conn (Object.) previous (Object.)
-        systems (atom {"existing" previous}) events (atom [])
-        spec {:id "added" :acquire! #(do (swap! events conj :acquire) conn)
-              :prepare! (fn [c] (swap! events conj :prepare) {:id "added" :conn c})}]
-    (with-redefs [connector/connection? #(identical? conn %)
-                  ygg/registered-systems #(deref systems)
-                  ygg/register! (fn [system] (swap! events conj :register)
-                                  (swap! systems assoc (:id system) system))
-                  ygg/unregister! (fn [& _] (throw (AssertionError. "Never unregister live additions")))
-                  p/system-id :id
-                  d/release (fn [c] (is (identical? conn c)) (swap! events conj :release))]
-      (f {:ctx ctx :conn conn :previous previous :systems systems :events events :spec spec}))))
+  (test-support/with-room-world [ctx]
+    (let [conn (Object.) previous (Object.)
+          systems (atom {"existing" previous}) events (atom [])
+          spec {:id "added" :acquire! #(do (swap! events conj :acquire) conn)
+                :prepare! (fn [c] (swap! events conj :prepare) {:id "added" :conn c})}]
+      (with-redefs-fn
+        (merge (test-support/system-map-redefs
+                ctx systems
+                :register (fn [w system & _] (is (identical? ctx w))
+                            (swap! events conj :register)
+                            (swap! systems assoc (:id system) system))
+                :unregister (fn [& _] (throw (AssertionError. "Never unregister live additions"))))
+               {#'connector/connection? #(identical? conn %)
+                #'p/system-id :id
+                #'d/release (fn [c] (is (identical? conn c)) (swap! events conj :release))})
+        #(f {:ctx ctx :conn conn :previous previous :systems systems :events events :spec spec})))))
 
 (deftest additive-publication-preserves-existing-adapters
   (fixture
@@ -58,8 +63,9 @@
 (deftest registration-can-be-observed-before-throwing-and-is-never-compensated
   (fixture
    (fn [{:keys [ctx systems spec events]}]
-     (let [register ygg/register!]
-       (with-redefs [ygg/register! (fn [system] (register system) (throw (ex-info "Registration uncertain" {})))]
+     (let [register systems/register!]
+       (with-redefs [systems/register! (fn [w system & more] (apply register w system more)
+                                         (throw (ex-info "Registration uncertain" {})))]
          (let [error (attempt #(preparation/with-addition! ctx spec (constantly true)))]
            (is (preparation/recovery-required? error))
            (is (contains? @systems "added"))

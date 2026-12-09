@@ -18,9 +18,7 @@
             [dvergr.substrate.paths :as paths]
             [dvergr.channels.telegram :as tg]
             [dvergr.security.allowlist :as allowlist]
-            [dvergr.test-registries :as test-registries]
-            [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.yggdrasil :as ygg]))
+            [dvergr.test-registries :as test-registries]))
 
 ;; ============================================================================
 ;; Fixtures
@@ -36,7 +34,7 @@
 
 (defn- snapshot-daemon [d]
   (when d
-    (binding [ec/*execution-context* (:execution-ctx d)]
+    (do
       ;; Snapshot participants of EVERY registered room, not just the
       ;; :daemon room — agents also join boardroom/config rooms, and
       ;; presence-derived views (actors/online-actors) read all rooms.
@@ -45,7 +43,7 @@
 
 (defn- restore-daemon! [d snap]
   (when (and d snap)
-    (binding [ec/*execution-context* (:execution-ctx d)]
+    (do
       (doseq [r (rreg/list-rooms)]
         (reset! (:participants r) (get (:rooms snap) (:id r) {}))))))
 
@@ -80,23 +78,15 @@
 ;; :each — between tests, restore the global registry/sessions/etc.
 ;; AND the shared daemon's room participants + response sinks so
 ;; per-test agent creation doesn't leak across tests.
-;;
-;; ALSO bind the daemon's execution-context for the test body so that
-;; ctx-scoped state (sessions, stats, schedules, rooms-bus subscribers)
-;; reads/writes land on the same ctx the daemon writes to from its
-;; dispatch path.
 (use-fixtures :each
   (fn [f]
-    (let [d *shared-daemon*
-          ctx (when d (:execution-ctx d))]
-      (binding [ec/*execution-context* (or ctx ec/*execution-context*)]
-        (let [g-snap (test-registries/snapshot)
-              d-snap (snapshot-daemon *shared-daemon*)]
-          (try
-            (f)
-            (finally
-              (restore-daemon! *shared-daemon* d-snap)
-              (test-registries/restore! g-snap))))))))
+    (let [g-snap (test-registries/snapshot)
+          d-snap (snapshot-daemon *shared-daemon*)]
+      (try
+        (f)
+        (finally
+          (restore-daemon! *shared-daemon* d-snap)
+          (test-registries/restore! g-snap))))))
 
 ;; ============================================================================
 ;; Tests
@@ -211,7 +201,7 @@
       (let [actor (actors/lookup-by-external-ref conn :telegram uid)]
         (is (some? actor) "user-actor materialized")
         (is (= :human (:kind actor)))
-        (binding [ec/*execution-context* (:execution-ctx d)]
+        (do
           (let [room (rreg/lookup (rstore/slug->room-id (str "tg-" chat-id)))]
             (is (some? room) "per-chat room created and registered")
             ;; persistence listener is async — poll the room log. d/messages

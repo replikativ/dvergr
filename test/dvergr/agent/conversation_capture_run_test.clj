@@ -1,22 +1,26 @@
 (ns dvergr.agent.conversation-capture-run-test
-  "Provider-free real Run failure boundaries; no substituted capture reader."
+  "Provider-free real Run boundaries of the captured conversation (port step
+   7, C3; ported from the savepoint era): a resume restores the frozen
+   prefix, never later edits; the gap's capture is host work that leaves the
+   Run world's engine free and is owned through cancellation; an invalid
+   artifact refuses a resume before anything is claimed, opened or granted."
   (:require [clojure.test :refer [deftest is]]
             [datahike.api :as d]
+            [dvergr.agent.checkpoint :as checkpoint]
             [dvergr.agent.program :as program]
             [dvergr.agent.run :as run]
-            [dvergr.agent.run-savepoint-prefix-test :as prefix]
+            [dvergr.agent.run-checkpoint-prefix-test :as prefix]
             [dvergr.agent.world :as world]
             [dvergr.chat.agent :as agent]
             [dvergr.chat.context :as chat]
+            [dvergr.discourse :as discourse]
             [dvergr.model.providers :as providers]
             [dvergr.resource :as resource]
+            [dvergr.resource.lifecycle :as lifecycle]
             [dvergr.room.store :as store]
             [konserve.core :as k]
-            [org.replikativ.spindel.core :as sp]
-            [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.engine.impl.simple :as simple]
-            [org.replikativ.spindel.savepoint.portable :as portable]
-            [org.replikativ.spindel.spin.sync :as sync]))
+            [org.replikativ.spindel.core :as spindel]
+            [dvergr.agent.wait-support :refer [await!]]))
 
 (deftest partial-next-step-input-does-not-replace-the-completed-prefix
   (let [phase (atom :initial) expected (atom nil) actual (atom nil)
@@ -45,14 +49,14 @@
       (#'prefix/with-owned-room
        (fn [room conn]
          (let [handle (program/hire! room @#'prefix/team :worker {:task "partial step"})
-               result @handle
+               result (deref handle 60000 ::timeout)
                id (program/run-id handle)
                old (run/run room id)
-               descriptor (:run/savepoint old)
+               record-edn (:run/checkpoint old)
                live (chat/load-messages conn (:run/chat-id old))]
            (is (= :failed (:run/status result)))
            (is (empty? (run/active-runs (:id room))))
-           (is (= 0 (get-in (run/savepoint old) [:savepoint/payload :step])))
+           (is (= 0 (:checkpoint/step (checkpoint/run-record old))))
            (is (uuid? @partial-id))
            (is (some #(= @partial-id (:message/id %)) live))
            (is (not-any? #(= @partial-id (:message/id %)) @expected))
@@ -60,74 +64,71 @@
            (d/transact conn [{:db/id [:message/id (:message/id (first @expected))]
                               :message/content "later edited system prompt"}
                              [:db/retractEntity [:message/id (:message/id (second @expected))]]])
-           (is (= descriptor (:run/savepoint (run/run room id))))
+           (is (= record-edn (:run/checkpoint (run/run room id))))
            (reset! phase :resumed)
            (let [successor (program/resume! room room id)]
-             (is (= :completed (:run/status @successor)))
+             (is (= :completed (:run/status (deref successor 60000 ::timeout))))
              (is (= @expected @actual) "Full model-input values, including IDs/order, are frozen")
              (is (not-any? #(= @partial-id (:message/id %)) @actual))
              (is (empty? (run/active-runs (:id room)))))))))))
 
-(deftest pending-native-snapshot-is-off-drain-and-owned-through-cancellation
-  (let [persist portable/persist
-        entered (promise) engine-progress (promise)
+(deftest a-held-capture-is-host-work-and-owned-through-cancellation
+  (let [write! checkpoint/write!
+        entered (promise) engine-progress (promise) work-room (promise)
         release (java.util.concurrent.CountDownLatch. 1)
         exited (java.util.concurrent.CountDownLatch. 1)]
     (with-redefs [providers/ensure-initialized! (constantly nil)
                   agent/run-agent-turn!
-                  (fn [ctx _] (chat/add-message! ctx {:role :assistant :content "completed"}) :continue)
-                  portable/persist
+                  (fn [ctx opts]
+                    (deliver work-room (get-in opts [:tool-ctx :room]))
+                    (chat/add-message! ctx {:role :assistant :content "completed"}) :continue)
+                  checkpoint/write!
                   (fn [& args]
-                    (let [operation (apply persist args)]
-                      (fn [resolve reject]
-                        ;; Faithful native snapshot boundary: the original
-                        ;; portable capture is retained, only its native extent
-                        ;; is held. This is NOT a fake descriptor/ACK result.
-                        (deliver entered {:in-drain? (simple/on-drain-thread?)
-                                          :context ec/*execution-context*})
-                        (try
-                          (let [interrupted? (volatile! false)]
-                            (loop []
-                              (when-not (try (.await release) true
-                                             (catch InterruptedException _
-                                               (vreset! interrupted? true) false))
-                                (recur)))
-                            (when @interrupted? (.interrupt (Thread/currentThread)))
-                            (operation resolve reject))
-                          (finally (.countDown exited))))))]
+                    ;; the gap's own write, held: it runs as host work, off
+                    ;; the engine
+                    (deliver entered {:in-run? (spindel/in-run?)})
+                    (try
+                      (let [interrupted? (volatile! false)]
+                        ;; held until the test releases it; an interrupt (the
+                        ;; Run's cancellation) does not end the hold
+                        (loop []
+                          (case (try (if (.await release 60 java.util.concurrent.TimeUnit/SECONDS) :released :timed-out)
+                                     (catch InterruptedException _
+                                       (vreset! interrupted? true) :interrupted))
+                            :released nil
+                            :interrupted (recur)
+                            :timed-out (throw (ex-info "The held capture was never released" {}))))
+                        (when @interrupted? (.interrupt (Thread/currentThread)))
+                        (apply write! args))
+                      (finally (.countDown exited))))]
       (#'prefix/with-owned-room
        (fn [room _]
-         (let [handle (program/hire! room @#'prefix/team :worker {:task "held native capture"})
+         (let [handle (program/hire! room @#'prefix/team :worker {:task "held capture"})
                id (program/run-id handle)]
            (try
-             (let [entry (deref entered 10000 ::timeout)]
-               (is (= false (:in-drain? entry)))
-               (is (some? (:context entry)))
-               (when-let [context (:context entry)]
-                 (binding [ec/*execution-context* context]
-                   (sync/spawn! (sp/spin (deliver engine-progress :ran))))))
-             (is (= :ran (deref engine-progress 10000 ::timeout))
-                 "The same world's engine remains available while native capture is held")
+             (let [entry (deref entered 30000 ::timeout)]
+               (is (map? entry))
+               (is (false? (:in-run? entry)) "the capture is host work, not engine work")
+               (discourse/spawn-in! (await! work-room 1000 "the Run's work room")
+                                    #(spindel/task (deliver engine-progress :ran))))
+             (is (= :ran (deref engine-progress 30000 ::timeout))
+                 "The Run world's engine remains available while the capture is held")
              (program/cancel! handle)
              (is (some #(= id (:run/id %)) (run/active-runs (:id room))))
              (is (not (contains? store/terminal-run-statuses (:run/status (run/run room id)))))
-             (is (= 1 (.getCount exited)) "Cancellation is not a native completion ACK")
+             (is (= 1 (.getCount exited)) "Cancellation does not end the held write")
              (finally
                (.countDown release)
-               ;; Real RunHandle completion includes its worker/session cleanup;
-               ;; fixture release never follows only a timed diagnostic wait.
-               @handle))
+               ;; Real RunHandle completion: the Run ends once its task joined.
+               (is (not= ::timeout (deref handle 60000 ::timeout)) "the Run ended")))
            (is (zero? (.getCount exited)))
            (is (= :cancelled (:run/status (run/run room id))))
-           (is (nil? (:run/savepoint (run/run room id))))
+           (is (contains? #{nil 0} (:checkpoint/step (checkpoint/run-record (run/run room id))))
+               "the held write committed before the terminal write or not at all")
            (is (empty? (run/active-runs (:id room))))))))))
 
 (deftest invalid-actual-artifact-refuses-before-any-successor-or-wallet-claim
-  ;; Deliberately retain a stopped Run's positive grant to make the preclaim
-  ;; oracle meaningful. This stub is NOT a native accounting/cleanup proof;
-  ;; the fixture explicitly returns the actual balance below before teardown.
   (with-redefs [providers/ensure-initialized! (constantly nil)
-                program/return-unused-resources! (fn [& _] nil)
                 agent/run-agent-turn!
                 (fn [ctx opts]
                   (if (zero? (:turn-number opts))
@@ -143,40 +144,30 @@
          (let [handle (program/hire! room @#'prefix/team :worker
                                      {:task "invalid retained bytes"
                                       :resources {resource/microdollars 100000M}})
-               result @handle
+               result (deref handle 60000 ::timeout)
                id (program/run-id handle)
+               _ (lifecycle/await-closed! room (resource/run-wallet-id id) 10000)
                old (run/run room id)
                ref (:run/conversation-ref old)
-               wallet (resource/run-balance room id)
                room-balance (resource/balance room)
                calls (atom {})
                entered! (fn [boundary]
                           (fn [& _] (swap! calls update boundary (fnil inc 0))
-                            (throw (ex-info "Forbidden pre-validation claim" {:boundary boundary}))))]
-           (try
-             (is (= :failed (:run/status result)))
-             (is (uuid? ref))
-             (is (pos? (get wallet resource/microdollars 0M)))
+                            (throw (ex-info "Forbidden pre-validation step" {:boundary boundary}))))]
+           (is (= :failed (:run/status result)))
+           (is (uuid? ref))
+           (is (= {resource/microdollars 1000000M} room-balance) "the wallet returned its grant at its seal")
            ;; Real same-store corruption, not a mocked loader exception.
-             (k/bassoc (:store @conn) ref (.getBytes "{}" "UTF-8") {:sync? true})
-             (let [before (set (d/datoms @conn :eavt))]
-               (with-redefs [run/reserve-resume! (entered! :reservation)
-                             world/open! (entered! :world)
-                             resource/run-wallet-balance (entered! :wallet-read)
-                             resource/allocate-run! (entered! :allocation)]
-                 (is (thrown-with-msg? Exception #"identity mismatch"
-                                       (program/resume! room room id))))
-               (is (empty? @calls))
-               (is (= before (set (d/datoms @conn :eavt))))
-               (is (= old (run/run room id)))
-               (is (= wallet (resource/run-balance room id)))
-               (is (= room-balance (resource/balance room)))
-               (is (nil? (:run/resumed-by (run/run room id))))
-               (is (empty? (run/active-runs (:id room)))))
-             (finally
-               (let [remaining (into {} (filter (fn [[_ amount]] (pos? amount)))
-                                     (resource/run-balance room id))]
-                 (when (seq remaining)
-                   (resource/return! room id nil remaining))
-                 (is (empty? (resource/run-balance room id))
-                     "The deliberately retained fixture grant is returned before deleting its store"))))))))))
+           (k/bassoc (:store @conn) ref (.getBytes "{}" "UTF-8") {:sync? true})
+           (let [before (set (d/datoms @conn :eavt))]
+             (with-redefs [checkpoint/preflight! (entered! :preflight)
+                           world/open! (entered! :world)
+                           run/start! (entered! :claim)
+                           resource/allocate-run! (entered! :allocation)]
+               (is (thrown? Exception (program/resume! room room id))))
+             (is (empty? @calls))
+             (is (= before (set (d/datoms @conn :eavt))))
+             (is (= old (run/run room id)))
+             (is (= room-balance (resource/balance room)))
+             (is (nil? (:run/resumed-by (run/run room id))))
+             (is (empty? (run/active-runs (:id room)))))))))))

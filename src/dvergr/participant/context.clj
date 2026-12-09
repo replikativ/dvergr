@@ -11,14 +11,13 @@
 
      - `:participant-id`  — stable id, matches the discourse Participant.
      - `:role`            — :llm | :human | :hybrid | :scripted.
-     - `:ctx`             — the participant's private spindel execution
-                            context (own signals, atoms, drain): the
-                            one passed in, or a fresh root
-                            (`create-human-context`), or the chat-ctx's
+     - `:ctx`             — the world the participant's signals
+                            live in: the one passed to
+                            `create-human-context`, or the chat-ctx's
                             (`create-llm-context`). `dvergr.discourse/
                             fork-room {:isolation :ctx}` forks the Room's
                             ctx, not this one. Same name as `Room.ctx`.
-     - `:memory-signal`   — Deltaable vector of memory entries. For an
+     - `:memory-signal`   — vector of memory entries. For an
                             LLM agent these are chat messages; for a
                             human they're saved notes / received items;
                             for a hybrid both interleaved. The shape is
@@ -47,10 +46,7 @@
    for the :llm role's shape; `from-chat-context` / `to-chat-context`
    translate without copying signals (they SHARE the signal refs)."
   (:require [dvergr.chat.context :as cc]
-            [org.replikativ.spindel.engine.core :as rtc]
-            [org.replikativ.spindel.engine.context :as ctx]
-            [org.replikativ.spindel.signal :as sig]
-            [org.replikativ.spindel.core :as d]))
+            [org.replikativ.spindel.core :as spindel]))
 
 ;; ===========================================================================
 ;; ParticipantContext record
@@ -59,7 +55,7 @@
 (defrecord ParticipantContext
            [participant-id
             role             ;; :llm | :human | :hybrid | :scripted
-            ctx              ;; spindel execution context
+            ctx              ;; the world of the signals
             memory-signal
             budget-signal
             status-signal
@@ -77,19 +73,15 @@
      :participant-id — stable id (uuid / keyword)
 
    Optional:
-     :ctx       — own execution context; if not provided, a fresh one
-                  is created via `ctx/create-execution-context`.
+     :ctx       — the world the participant's signals live in (required)
      :db-conn   — datahike conn for persistent memory (notes, prefs).
                   Often yggdrasil-managed so substrate-fork branches it.
                   nil ⇒ no durable persistence (signal-only).
      :role-data — initial role-data map (UI prefs, presence, …)."
   [{:keys [participant-id ctx db-conn role-data]}]
-  {:pre [(some? participant-id)]}
-  (let [sctx (or ctx (ctx/create-execution-context))
-        [memory-signal status-signal]
-        (binding [rtc/*execution-context* sctx]
-          [(sig/signal (d/deltaable-vector []))
-           (sig/signal :active)])]
+  {:pre [(some? participant-id) (some? ctx)]}
+  (let [sctx ctx
+        [memory-signal status-signal] [(spindel/signal sctx []) (spindel/signal sctx :active)]]
     (->ParticipantContext participant-id
                           :human
                           sctx
@@ -141,8 +133,7 @@
   "Read the current memory vector. Role-uniform: LLM messages, human
    notes, hybrid mix."
   [pctx]
-  (binding [rtc/*execution-context* (:ctx pctx)]
-    @(:memory-signal pctx)))
+  @(:memory-signal pctx))
 
 (defn append-memory!
   "Append `entry` to the participant's memory. For :llm role with a
@@ -159,20 +150,17 @@
     :llm (when-let [chat-ctx (get-in pctx [:role-data :chat-ctx])]
            (cc/add-message! chat-ctx entry))
     ;; default: signal-only append
-    (binding [rtc/*execution-context* (:ctx pctx)]
-      (swap! (:memory-signal pctx) conj entry))))
+    (swap! (:memory-signal pctx) conj entry)))
 
 (defn get-status
   "Read the participant's status signal (:active / :paused / …)."
   [pctx]
-  (binding [rtc/*execution-context* (:ctx pctx)]
-    @(:status-signal pctx)))
+  @(:status-signal pctx))
 
 (defn set-status!
   "Set the participant's status."
   [pctx new-status]
-  (binding [rtc/*execution-context* (:ctx pctx)]
-    (reset! (:status-signal pctx) new-status)))
+  (reset! (:status-signal pctx) new-status))
 
 (defn get-role-data
   "Pull a key out of the role-specific extension map."
@@ -198,25 +186,22 @@
   "Return (used / total) as a double, or 0.0 if no budget set / total 0."
   [pctx]
   (when-let [b (:budget-signal pctx)]
-    (binding [rtc/*execution-context* (:ctx pctx)]
-      (let [{:keys [total used]} @b]
-        (if (and (number? total) (pos? total))
-          (/ (double (or used 0)) total)
-          0.0)))))
+    (let [{:keys [total used]} @b]
+      (if (and (number? total) (pos? total))
+        (/ (double (or used 0)) total)
+        0.0))))
 
 (defn crossed-thresholds
   "Return the set of budget threshold fractions already crossed."
   [pctx]
   (when-let [b (:budget-signal pctx)]
-    (binding [rtc/*execution-context* (:ctx pctx)]
-      (or (:crossed-thresholds @b) #{}))))
+    (or (:crossed-thresholds @b) #{})))
 
 (defn memory-size
   "Number of entries in the participant's memory signal."
   [pctx]
   (when-let [m (:memory-signal pctx)]
-    (binding [rtc/*execution-context* (:ctx pctx)]
-      (count @m))))
+    (count @m)))
 
 (defn budget-update!
   "Mutate the budget-signal via `f`. `f` receives the current
@@ -224,8 +209,7 @@
    No-op when the participant has no budget."
   [pctx f]
   (when-let [b (:budget-signal pctx)]
-    (binding [rtc/*execution-context* (:ctx pctx)]
-      (swap! b f))))
+    (swap! b f)))
 
 ;; ===========================================================================
 ;; Bridge: existing ChatContext interop

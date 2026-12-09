@@ -1,13 +1,19 @@
 (ns dvergr.system.component-merge-test
+  "Merge permissions per system: the registry identity of a runtime system
+   is exact, and a merge that would write a system the room may no longer
+   write is refused, on a whole fork and on an adopted settlement leaf
+   (`dvergr.rooms.forks` adoption, D1)."
   (:require [clojure.test :refer [deftest is testing]]
             [datahike.api :as dh]
             [dvergr.discourse :as discourse]
             [dvergr.room.store.memory :as memory]
+            [dvergr.rooms.forks :as forks]
+            [dvergr.runtime.ctx :as rctx]
             [dvergr.substrate.datahike :as substrate]
+            [dvergr.substrate.systems :as systems]
             [dvergr.system.db :as sdb]
             [dvergr.system.rooms :as rooms]
-            [org.replikativ.spindel.engine.context :as context]
-            [org.replikativ.spindel.engine.core :as ec]
+            [dvergr.test-support :as test-support]
             [org.replikativ.spindel.yggdrasil :as ygg]))
 
 (defn- database []
@@ -18,9 +24,8 @@
 
 (defn with-world [f]
   (let [registry (database) left (database) right (database)
-        root (context/create-execution-context)
         room-id (random-uuid) slug (str "component-merge-" room-id)
-        parent (discourse/make-room {:id (keyword slug) :ctx root :store (memory/make)})
+        parent (discourse/make-room {:id (keyword slug) :ctx (rctx/world) :store (memory/make)})
         systems (mapv (fn [side]
                         (let [id (random-uuid) name (str "component-" (name side) "-" id)]
                           {:system/id id :system/type :kb :system/name name
@@ -29,21 +34,20 @@
       (dh/transact (:conn registry) sdb/schema)
       (dh/transact (:conn registry) (into [{:room/id room-id :room/slug slug :room/name slug}]
                                           (map #(dissoc % :sid) systems)))
-      (binding [ec/*execution-context* root]
-        (doseq [[db system] (map vector [left right] systems)]
-          (substrate/provision! {:conn (:conn db) :schema? false :system-name (:sid system)
-                                 :extra-schema [{:db/ident :datum/id :db/valueType :db.type/uuid
-                                                 :db/cardinality :db.cardinality/one :db/unique :db.unique/identity}
-                                                {:db/ident :datum/text :db/valueType :db.type/string
-                                                 :db/cardinality :db.cardinality/one}]})
-          (dh/transact (:conn db) [{:datum/id room-id :datum/text "base"}]))
-        (with-redefs [sdb/get-conn (constantly (:conn registry))]
-          (doseq [system systems] (sdb/attach! room-id (:system/id system) :read-write))
-          (f {:parent parent :room-id room-id :slug slug :systems systems
-              :left (:conn left) :right (:conn right)})))
+      (doseq [[db system] (map vector [left right] systems)]
+        (substrate/provision! (:ctx parent)
+                              {:conn (:conn db) :schema? false :system-name (:sid system) :system-type :kb
+                               :extra-schema [{:db/ident :datum/id :db/valueType :db.type/uuid
+                                               :db/cardinality :db.cardinality/one :db/unique :db.unique/identity}
+                                              {:db/ident :datum/text :db/valueType :db.type/string
+                                               :db/cardinality :db.cardinality/one}]})
+        (dh/transact (:conn db) [{:datum/id room-id :datum/text "base"}]))
+      (with-redefs [sdb/get-conn (constantly (:conn registry))]
+        (doseq [system systems] (sdb/attach! room-id (:system/id system) :read-write))
+        (f {:parent parent :room-id room-id :slug slug :systems systems
+            :left (:conn left) :right (:conn right)}))
       (finally
         (discourse/close-room! parent)
-        (context/close-context! root)
         (doseq [{:keys [cfg conn]} [registry left right]]
           (dh/release conn)
           (dh/delete-database cfg))))))
@@ -53,30 +57,32 @@
 
 (defn fork-and-change [parent room-id systems sides]
   (let [fork (discourse/fork-room parent {:isolation :ctx})]
-    (binding [ec/*execution-context* (:ctx fork)]
-      (doseq [n sides]
-        (dh/transact (:conn (ygg/system (:sid (nth systems n))))
-                     [{:datum/id room-id :datum/text (str "changed-" n)}])))
+    (doseq [n sides]
+      (dh/transact (:conn (systems/system (:ctx fork) (:sid (nth systems n))))
+                   [{:datum/id room-id :datum/text (str "changed-" n)}]))
     fork))
 
-(defn partition-world [fork systems]
-  (let [transfer (discourse/transfer-fork! fork :test-adopter
-                                           {:prepare! (constantly :adoption-receipt) :abort! (fn [_])})
-        parts (discourse/partition-transferred-fork!
-               transfer (mapv (fn [system] {:systems #{(:sid system)} :owner :test-adopter}) systems))]
-    parts))
+(defn partition-world
+  "Adopt `fork` and split it into one leaf per system, keyed `:left` and
+   `:right`."
+  [fork systems]
+  (let [transfer (forks/adopt! fork :test-adopter {:prepare! (constantly :adoption-receipt)})]
+    (forks/partition-adoption! transfer (zipmap [:left :right] (map (comp hash-set :sid) systems)))))
 
 (defn leaf [tree sid]
   (first (filter #(contains? (get-in % [:fork/descriptor :fork/systems]) sid) (:fork/partitions tree))))
 
-(defn lifecycle [slug node prepared]
-  {:prepare! (fn [{operation :fork/operation}]
-               (when (= :merge operation)
-                 (rooms/assert-fork-merge-permitted! slug (:fork/handle node)))
-               (swap! prepared inc)
-               :receipt)
-   :abort! (fn [_])
-   :commit! (fn [_ _])})
+(defn lifecycle
+  "The owner's settlement callbacks: the grant preflight on a merge, then
+   its durable intent (counted)."
+  [slug node prepared]
+  {:prepare! (fn [_]
+               (rooms/assert-fork-merge-permitted! slug (:fork/handle node))
+               (swap! prepared inc))})
+
+(defn- settle [node operation lifecycle]
+  (forks/settle-adoption! node (if (= :discard operation) :discard :merge)
+                          (if (= :discard operation) (dissoc lifecycle :prepare!) lifecycle)))
 
 (deftest adopted-component-rechecks-downgraded-and-detached-grants-before-journaling
   (doseq [revocation [:downgrade :detach]]
@@ -91,16 +97,16 @@
             (sdb/attach! room-id (:system/id (first systems)) :read)
             (sdb/detach! room-id (:system/id (first systems))))
           (is (thrown-with-msg? clojure.lang.ExceptionInfo #"may no longer write"
-                                (discourse/settle-transferred-fork! blocked :merge (lifecycle slug blocked prepared))))
+                                (settle blocked :merge (lifecycle slug blocked prepared))))
           (is (zero? @prepared) "No durable settling intent before permission")
-          (is (ygg/open-fork? (:fork/handle blocked)))
+          (is (= :transferred (:fork/status (forks/fork-descriptor blocked))))
           (is (= "base" (value left)))
-          (let [merged (discourse/settle-transferred-fork! allowed :merge (lifecycle slug allowed prepared))
-                discarded (discourse/settle-transferred-fork! blocked :discard (lifecycle slug blocked prepared))]
+          (let [merged (settle allowed :merge (lifecycle slug allowed prepared))
+                discarded (settle blocked :discard (lifecycle slug blocked prepared))]
             (is (= "changed-1" (value right)) "A blocked sibling does not block the selected allowed leaf")
             (is (= "base" (value left)))
-            (is (= 2 @prepared) "Revocation does not prevent discard")
-            (discourse/release-transferred-fork! (assoc tree :fork/partitions [merged discarded]))))))))
+            (is (= 1 @prepared) "Revocation does not prevent discard")
+            (forks/release-adoption! (assoc tree :fork/partitions [merged discarded]))))))))
 
 (deftest unchanged-blocked-component-can-settle-without-authorizing-a-write
   (with-world
@@ -108,40 +114,37 @@
       (let [tree (partition-world (fork-and-change parent room-id systems [1]) systems)
             prepared (atom 0)]
         (sdb/detach! room-id (:system/id (first systems)))
-        (let [settled (mapv #(discourse/settle-transferred-fork! % :merge (lifecycle slug % prepared))
-                            (:fork/partitions tree))]
+        (let [settled (mapv #(settle % :merge (lifecycle slug % prepared)) (:fork/partitions tree))]
           (is (= "base" (value left)))
           (is (= "changed-1" (value right)))
-          (discourse/release-transferred-fork! (assoc tree :fork/partitions settled)))))))
+          (forks/release-adoption! (assoc tree :fork/partitions settled)))))))
 
 (deftest protected-unknown-error-and-uninspectable-deltas-fail-closed
   (with-world
     (fn [{:keys [parent room-id slug systems left]}]
       (let [tree (partition-world (fork-and-change parent room-id systems [0]) systems)
             node (leaf tree (:sid (first systems))) handle (:fork/handle node)
-            prepared (atom 0) sid (:sid (first systems))]
+            sid (:sid (first systems))]
         (sdb/detach! room-id (:system/id (first systems)))
         (doseq [diff [{} {sid nil} {sid {:error :unavailable}}]]
-          (with-redefs [ygg/fork-diff (constantly diff)]
+          (with-redefs [ygg/diff (constantly diff)]
             (is (thrown? clojure.lang.ExceptionInfo (rooms/assert-fork-merge-permitted! slug handle)))))
-        (with-redefs [ygg/fork-diff (fn [_] (throw (ex-info "Cannot diff" {})))]
+        (with-redefs [ygg/diff (fn [_] (throw (ex-info "Cannot diff" {})))]
           (is (thrown? clojure.lang.ExceptionInfo (rooms/assert-fork-merge-permitted! slug handle))))
         (is (thrown? clojure.lang.ExceptionInfo (rooms/assert-fork-merge-permitted! "missing-room" handle)))
         (is (= "base" (value left)))
-        (is (ygg/open-fork? handle))
-        (discourse/release-transferred-fork!
-         (assoc tree :fork/partitions
-                (mapv #(discourse/settle-transferred-fork! % :discard (lifecycle slug % prepared))
-                      (:fork/partitions tree))))))))
+        (is (= :transferred (:fork/status (forks/fork-descriptor node))))
+        (forks/release-adoption!
+         (assoc tree :fork/partitions (mapv #(settle % :discard {}) (:fork/partitions tree))))))))
 
 (deftest unpartitioned-authority-is-not-confused-with-a-fixed-settlement-leaf
   (with-world
     (fn [{:keys [parent room-id slug systems]}]
-      (let [transfer (discourse/transfer-fork! (fork-and-change parent room-id systems []) :test-adopter
-                                               {:prepare! (constantly :receipt) :abort! (fn [_])})]
+      (let [transfer (forks/adopt! (fork-and-change parent room-id systems []) :test-adopter
+                                   {:prepare! (constantly :receipt)})]
         (is (thrown-with-msg? clojure.lang.ExceptionInfo #"fixed partition leaf"
                               (rooms/assert-fork-merge-permitted! slug (:fork/handle transfer))))
-        (discourse/release-transferred-fork! (discourse/settle-transferred-fork! transfer :discard))))))
+        (forks/release-adoption! (forks/settle-adoption! transfer :discard))))))
 
 (deftest registry-identity-is-exact-and-ambiguity-refuses
   (with-world
@@ -154,14 +157,12 @@
         (is (thrown? clojure.lang.ExceptionInfo (rooms/registry-system-for (:sid system))))))))
 
 (deftest ambiguous-target-cannot-borrow-a-colliding-systems-write-grant
+  ;; the whole-fork merge; the same on an adopted leaf comes with 5c-3
   (with-world
     (fn [{:keys [parent room-id slug systems left]}]
       (let [fork (fork-and-change parent room-id systems [0])
-            tree (partition-world fork systems)
             system (first systems)
-            node (leaf tree (:sid system))
-            before-collision (rooms/system-write-check room-id false)
-            prepared (atom 0)]
+            before-collision (rooms/system-write-check room-id false)]
         (dh/transact (sdb/get-conn)
                      [{:system/id (random-uuid) :system/type :kb :system/name "collision"
                        :system/scope (str "/other/" (:system/name system))}])
@@ -169,16 +170,12 @@
         (is (thrown-with-msg? clojure.lang.ExceptionInfo #"ambiguous registry identity"
                               ((rooms/system-write-check room-id false) (:sid system))))
         (is (thrown-with-msg? clojure.lang.ExceptionInfo #"ambiguous registry identity"
-                              (rooms/assert-merge-permitted! slug (:ctx fork))))
+                              (rooms/assert-merge-permitted! slug (discourse/fork-handle fork))))
         (is (thrown-with-msg? clojure.lang.ExceptionInfo #"ambiguous registry identity"
-                              (discourse/settle-transferred-fork! node :merge (lifecycle slug node prepared))))
-        (is (zero? @prepared))
+                              (discourse/merge-room parent fork)))
         (is (= "base" (value left)))
-        (is (ygg/open-fork? (:fork/handle node)))
-        (discourse/release-transferred-fork!
-         (assoc tree :fork/partitions
-                (mapv #(discourse/settle-transferred-fork! % :discard (lifecycle slug % prepared))
-                      (:fork/partitions tree))))))))
+        (is (= :open (discourse/fork-status fork)) "the refused merge left the fork open")
+        (discourse/discard fork)))))
 
 (deftest malformed-protected-locator-never-becomes-an-unregistered-local-system
   (with-world

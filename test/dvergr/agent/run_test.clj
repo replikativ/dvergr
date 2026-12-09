@@ -4,14 +4,18 @@
             [dvergr.chat.context :as chat-ctx]
             [dvergr.discourse :as d]
             [dvergr.room.store :as store]
-            [dvergr.room.store.memory :as memory]))
+            [dvergr.room.store.memory :as memory]
+            [dvergr.runtime.ctx :as rctx]
+            [dvergr.runtime.host :as host]
+            [org.replikativ.spindel.core :as spindel]))
 
 (defn- run-room [id]
   (let [st (memory/make)]
-    [(d/make-room {:id id :store st}) st]))
+    [(d/make-room {:id id :ctx (rctx/world) :store st}) st]))
 
 (defn- live-ctx []
-  (chat-ctx/create-chat-context {:budget-dollars 0.01 :with-sci? false}))
+  (chat-ctx/create-chat-context {:budget-dollars 0.01 :with-sci? false
+                                 :execution-context (rctx/world)}))
 
 (defn- controlled-run-store [delegate receipts?]
   (reify store/PRoomStore
@@ -64,6 +68,27 @@
           (is (= :run/finished (:type (last @events))))))
       (finally
         (run/unwatch-runs! watch-key)
+        (d/close-room! room)))))
+
+(deftest room-cancellation-that-races-a-finish-keeps-the-original-owner
+  (let [[room _] (run-room :finishing-owner)
+        [successor-room _] (run-room :successor-owner)
+        id (:run/id (run/start! room :agent (random-uuid) nil))
+        key (random-uuid)]
+    (try
+      (run/watch-runs!
+       key (fn [{:keys [type run]}]
+             (when (and (= :run/cancel-requested type) (= id (:run/id run)))
+               (run/finish! id :completed)
+               (run/start! successor-room :agent (random-uuid) nil {:id id}))))
+      (is (= 1 (run/cancel-room-runs! (:id room))))
+      (is (= :completed (:run/status (store/-load-run (:store room) (:id room) id))))
+      (is (= [id] (mapv :run/id (run/active-runs (:id successor-room)))))
+      (is (false? (run/cancel-requested? id)))
+      (finally
+        (run/unwatch-runs! key)
+        (run/finish! id :completed)
+        (d/close-room! successor-room)
         (d/close-room! room)))))
 
 (deftest targeted-cancel-does-not-touch-a-peer-run
@@ -161,7 +186,7 @@
         (d/close-room! room)))))
 
 (deftest storeless-runs-cannot-claim-durable-causality
-  (let [room (d/make-room {:id :storeless-causality})
+  (let [room (d/make-room {:id :storeless-causality :ctx (rctx/world)})
         parent (run/start! room :orchestrator (random-uuid) (live-ctx))]
     (try
       (is (thrown-with-msg?
@@ -240,7 +265,7 @@
   (let [base (memory/make)
         receipts? (atom false)
         st (controlled-run-store base receipts?)
-        room (d/make-room {:id :durable-admission :store st})
+        room (d/make-room {:id :durable-admission :ctx (rctx/world) :store st})
         ctx (live-ctx)
         trigger (d/message :alice :agent "work")
         events (atom [])
@@ -343,7 +368,7 @@
 
 (deftest a-finish-stored-but-reported-refused-is-retried-to-the-same-end
   (let [delegate (memory/make)
-        room (d/make-room {:id :run-lost-receipt :store (lost-receipt-store delegate)})
+        room (d/make-room {:id :run-lost-receipt :ctx (rctx/world) :store (lost-receipt-store delegate)})
         r (run/start! room :worker (random-uuid) (live-ctx))]
     (is (nil? (run/finish-durably! (:run/id r) :completed {:reason :silent}))
         "the first write was reported refused")
@@ -359,76 +384,162 @@
              (:run/ended-at (run/run room (:run/id r))))))
     (d/close-room! room)))
 
-(deftest the-first-cancellation-request-is-timed-by-the-lifecycle
-  ;; What tells a cancellation from a deadline: the time of the first request,
-  ;; recorded with the token under the lifecycle lock, kept for a watcher past
-  ;; the Run's retirement, and independent of when hooks run.
-  (let [[room _] (run-room :cancel-time)
-        start #(:run/id (run/start! room :agent (d/message :alice :agent "work") nil))
-        run-id (start)
-        early (start)
-        unwatched (start)
-        entered (promise) release (promise)]
+;; ---------------------------------------------------------------------------
+;; Runs owned by a task (spec-v2 R7, R9, R2)
+
+(defn- await-run-end
+  "Wait (a lifecycle watch, not a poll) until Run `run-id` is no longer live."
+  [run-id ms]
+  (let [ended (promise) key (Object.)]
+    (run/watch-runs! key (fn [{:keys [type run runs]}]
+                           (when (or (and (= :runs/snapshot type) (not-any? #(= run-id (:run/id %)) runs))
+                                     (and (= :run/finished type) (= run-id (:run/id run))))
+                             (deliver ended true))))
+    (try (deref ended ms false) (finally (run/unwatch-runs! key)))))
+
+(deftest cancelling-an-owned-run-cancels-its-task-and-ends-it-after-the-join
+  (let [[room st] (run-room :owned-cancel)
+        run-id (:run/id (run/start! room :agent (d/message :alice :agent "work") nil))
+        started (promise) exited (atom false)
+        h (spindel/with-world (:ctx room)
+            (spindel/task (host/blocking (deliver started true)
+                                         (try (Thread/sleep 60000)
+                                              (finally (Thread/sleep 100) (reset! exited true))))))]
     (try
-      (run/watch-cancel-time! run-id)
-      (is (nil? (run/watched-cancel-time run-id)) "watched, not yet asked")
-      (testing "a request made before the watch is kept"
-        (run/cancel-run! early)
-        (let [t (run/cancel-requested-nanos early)]
-          (run/watch-cancel-time! early)
-          (is (= t (run/watched-cancel-time early)))))
-      ;; a hook that blocks delivery does not delay the record
-      (run/register-cancel-hook! run-id :slow #(do (deliver entered true) @release))
-      (let [before (System/nanoTime)
-            cancelling (future (run/cancel-run! run-id))]
-        (is (deref entered 5000 false))
-        (let [recorded (run/watched-cancel-time run-id)]
-          (is (some? recorded) "recorded before the blocked hook returns")
-          (is (<= before recorded))
-          (deliver release true)
-          @cancelling
-          (testing "a repeated request keeps the first time"
-            (run/cancel-run! run-id)
-            (is (= recorded (run/watched-cancel-time run-id))))
-          (testing "the record outlives the Run"
-            (run/finish! run-id :cancelled)
-            (is (empty? (filter #(= run-id (:run/id %)) (run/active-runs :cancel-time))))
-            (is (= recorded (run/watched-cancel-time run-id))))))
-      (testing "an unwatched Run leaves no record"
-        (run/cancel-run! unwatched)
-        (is (nil? (run/watched-cancel-time unwatched))))
-      (testing "taking it returns and drops it; a later request records nothing"
-        (let [t (run/watched-cancel-time early)]
-          (is (= t (run/take-cancel-time! early)))
-          (is (nil? (run/watched-cancel-time early)))
-          (run/cancel-run! early)
-          (is (not (contains? @@#'run/watched-cancel-times early)) "no entry recreated")))
-      (testing "a Run watched before it starts has its first request recorded"
-        (let [id (random-uuid)]
-          (run/watch-cancel-time! id)
-          (run/start! room :agent (d/message :alice :agent "work") nil {:id id})
-          (run/cancel-run! id)
-          (is (some? (run/take-cancel-time! id)))
-          (run/finish! id :cancelled)))
+      (is (true? (run/own! run-id h)))
+      (is (identical? h (run/task run-id)))
+      (is (true? (deref started 5000 false)))
+      (is (true? (run/cancel-run! run-id)) "R7: a request")
+      (is (= :cancelling (:run/status (first (run/active-runs :owned-cancel)))))
+      (is (true? (await-run-end run-id 5000)))
+      (is (true? @exited) "R2: cancelled only after its host work exited")
+      (is (= [:cancelled :cancel-requested]
+             ((juxt :run/status :run/reason) (store/-load-run st :owned-cancel run-id))))
+      (finally (d/close-room! room)))))
+
+(deftest an-owned-run-ends-with-its-outcome-once-joined
+  (let [[room st] (run-room :owned-outcome)
+        run-id (:run/id (run/start! room :agent (d/message :alice :agent "work") nil))
+        owned (spindel/deferred (:ctx room))
+        go (promise)
+        ;; own! comes before the work can end: the task waits for it
+        h (spindel/with-world (:ctx room)
+            (spindel/task (spindel/await owned)
+                          (run/settle! run-id :failed {:reason :error :error (ex-info "boom" {})})
+                     ;; still running after it settled: the Run stays live
+                          (host/blocking (deref go 5000 nil))
+                          :done))]
+    (try
+      (run/own! run-id h)
+      (spindel/deliver! owned true)
+      (is (false? (await-run-end run-id 200)) "the outcome alone does not end it")
+      (deliver go true)
+      (is (true? (await-run-end run-id 5000)))
+      (is (= [:failed :error "boom"]
+             ((juxt :run/status :run/reason :run/error) (store/-load-run st :owned-outcome run-id))))
+      (finally (d/close-room! room)))))
+
+(deftest an-owned-run-stopped-without-an-outcome-reads-cancelled
+  (let [[room st] (run-room :owned-abandoned)
+        run-id (:run/id (run/start! room :agent (d/message :alice :agent "work") nil))
+        h (spindel/with-world (:ctx room)
+            (spindel/task (spindel/await (spindel/deferred (:ctx room)))))]
+    (try
+      (run/own! run-id h)
+      ;; stopped by its owner, not through the Run
+      (spindel/cancel-task! h)
+      (is (true? (await-run-end run-id 5000)))
+      (is (= [:cancelled :abandoned]
+             ((juxt :run/status :run/reason) (store/-load-run st :owned-abandoned run-id))))
+      (finally (d/close-room! room)))))
+
+(deftest a-cancel-requested-before-the-task-applies-at-once
+  (let [[room st] (run-room :owned-sticky)
+        run-id (:run/id (run/start! room :agent (d/message :alice :agent "work") nil))
+        _ (run/cancel-run! run-id)
+        h (spindel/with-world (:ctx room)
+            (spindel/task (spindel/await (spindel/deferred (:ctx room)))))]
+    (try
+      (run/own! run-id h)
+      (is (true? (await-run-end run-id 5000)))
+      (is (= :cancelled (:run/status (store/-load-run st :owned-sticky run-id))))
+      (finally (d/close-room! room)))))
+
+(deftest temporary-cancel-hook-live-states
+  (let [[room _] (run-room :hook-states)
+        id (:run/id (run/start! room :agent (random-uuid) nil))
+        calls (atom [])]
+    (try
+      (let [withdraw! (run/register-cancel-hook! id :key #(swap! calls conj :withdrawn))]
+        (is (fn? withdraw!))
+        (when (fn? withdraw!)
+          (is (true? (withdraw!)))
+          (is (false? (withdraw!)))))
+      (is (run/cancel-run! id))
+      (let [withdraw! (run/register-cancel-hook! id :key #(swap! calls conj :sticky))]
+        (is (fn? withdraw!))
+        (is (= [:sticky] @calls))
+        (when (fn? withdraw!)
+          (is (false? (withdraw!)))))
+      (is (run/cancel-run! id))
+      (is (= [:sticky] @calls))
+      (run/finish! id :cancelled)
+      (is (nil? (run/register-cancel-hook! id :key #(swap! calls conj :dead))))
       (finally
-        (deliver release true)
-        (doseq [id [run-id early unwatched]]
-          (run/take-cancel-time! id)
-          (run/finish! id :cancelled))
+        (run/finish! id :cancelled)
         (d/close-room! room)))))
 
-(deftest taking-a-cancellation-time-races-no-request-into-a-leak
-  (let [[room _] (run-room :cancel-take-race)]
+(deftest claimed-hook-survives-withdrawal-and-a-new-incarnation
+  (let [[room _] (run-room :hook-first)
+        [replacement _] (run-room :hook-second)
+        id (:run/id (run/start! room :agent (random-uuid) nil))
+        cancelling (promise)
+        allow-callback (promise)
+        calls (atom [])
+        hook #(swap! calls conj :called)
+        watch-key (random-uuid)
+        old-withdraw! (run/register-cancel-hook! id :key hook)]
     (try
-      (dotimes [_ 200]
-        (let [id (random-uuid)
-              _ (run/watch-cancel-time! id)
-              _ (run/start! room :agent (d/message :alice :agent "work") nil {:id id})
-              go (promise)
-              cancelling (future @go (run/cancel-run! id))
-              taking (future @go (run/take-cancel-time! id))]
-          (deliver go true)
-          @cancelling @taking
-          (is (not (contains? @@#'run/watched-cancel-times id)) "taken, and not recreated by the request")
-          (run/finish! id :cancelled)))
-      (finally (d/close-room! room)))))
+      (let [superseded! old-withdraw!
+            old-withdraw! (run/register-cancel-hook! id :key hook)]
+        (is (fn? superseded!))
+        (when (fn? superseded!)
+          (is (false? (superseded!))))
+        (run/watch-runs!
+         watch-key (fn [{:keys [type run]}]
+                     (when (and (= :run/cancel-requested type) (= id (:run/id run))
+                                (= (:id room) (:run/room run)))
+                       (run/finish! id :cancelled)
+                       (run/start! replacement :agent (random-uuid) nil {:id id})
+                       (deliver cancelling (run/register-cancel-hook! id :key hook))
+                       (deref allow-callback 5000 ::timeout))))
+        (let [request (future (run/cancel-room-run! (:id room) id))]
+          (try
+            (is (fn? (deref cancelling 5000 ::timeout)))
+            (finally (deliver allow-callback true)))
+          (is (true? (deref request 5000 ::timeout))))
+        (is (fn? old-withdraw!))
+        (when (fn? old-withdraw!)
+          (is (false? (old-withdraw!))))
+        (is (= [:called] @calls))
+        (is (run/cancel-room-run! (:id replacement) id))
+        (is (= [:called :called] @calls)))
+      (finally
+        (deliver allow-callback true)
+        (run/unwatch-runs! watch-key)
+        (run/finish! id :cancelled)
+        (d/close-room! replacement)
+        (d/close-room! room)))))
+
+(deftest cancellation-claims-hooks-supplied-at-native-admission
+  (let [[room _] (run-room :native-admission-hook)
+        called (atom 0)
+        id (:run/id (run/start! room :agent (random-uuid) nil
+                                {:native-controls {:cancel-hooks {:probe #(swap! called inc)}}}))]
+    (try
+      (is (true? (run/cancel-run! id)))
+      (is (true? (run/cancel-run! id)))
+      (is (= 1 @called))
+      (finally
+        (run/finish! id :cancelled)
+        (d/close-room! room)))))

@@ -1,43 +1,35 @@
 (ns dvergr.substrate.git
   "Native git worktree integration (yggdrasil's git adapter).
 
-   Room workspaces are Geschichte (`dvergr.substrate.geschichte`), not native
-   worktrees, and no production path registers a git system here; what dvergr
-   still uses is `safe-workspace-root` (the isolated `.dvergr/workspace`
-   clone, the fallback when no room workspace is in scope) and
-   `current-worktree-path` (nil without a registered git system). The session
-   worktree fns (one worktree per session, nested branch-from-branch) remain
-   for a host that registers one."
+   A host may register a native worktree at an explicit repository path.
+   Standard room workspaces use Geschichte."
   (:require [yggdrasil.adapters.git :as git-adapter]
             [yggdrasil.protocols :as p]
-            [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.yggdrasil :as ygg]
+            [dvergr.substrate.systems :as systems]
             [dvergr.substrate.paths :as paths]
             [clojure.java.io :as io]
+            [clojure.java.shell :as shell]
+            [dvergr.runtime.threads :as threads]
             [clojure.string :as str]
-            [taoensso.telemere :as tel])
+            [taoensso.telemere :as tel]
+            [dvergr.substrate.config :as cfg])
   (:import))
 
 ;; ---------------------------------------------------------------------------
 ;; Git System Management
 ;; ---------------------------------------------------------------------------
 
-(declare ensure-workspace-repo!)
-
 (defn create-git-system
   "Create a GitSystem for a repository.
 
    Options:
-   - :repo-path - Path to git repository (default: the `.dvergr/workspace` agent
-                  code repo, auto-initialised — NOT dvergr's own source tree).
-                  Pass a user project path to point a room at that instead.
+   - :repo-path - Path to an existing git repository, supplied by the host.
    - :worktrees-dir - Where to create worktrees (default: .dvergr/worktrees)
    - :system-name - Yggdrasil system id (default: derived from repo-path). Pass a
                     unique name so multiple per-room repos coexist in one composite."
-  [& {:keys [repo-path worktrees-dir system-name]
-      :or {repo-path (paths/workspace-dir)}}]
-  ;; The default workspace repo is auto-initialised; explicit project paths used as-is.
-  (when (= repo-path (paths/workspace-dir)) (ensure-workspace-repo!))
+  [& {:keys [repo-path worktrees-dir system-name]}]
+  (when-not repo-path
+    (throw (ex-info "A native git workspace requires :repo-path" {:type ::missing-repo-path})))
   (let [repo-file (io/file repo-path)
         _ (when-not (.exists repo-file)
             (throw (ex-info "Repository path does not exist"
@@ -52,8 +44,8 @@
         ;; Resolve to absolute path
         abs-repo-path (.getCanonicalPath repo-file)
         ;; PER-REPO worktrees dir. A composite can hold MORE than one git system
-        ;; (e.g. the default `.dvergr/workspace` repo + a room's own per-room
-        ;; repo). On a fork, every system branches to the SAME name
+        ;; (for example two projects attached by the host). On a fork,
+        ;; every system branches to the SAME name
         ;; (`main-fork-<id>`), so a SHARED worktrees-dir makes them collide on
         ;; `<worktrees-dir>/<branch>` — the 2nd `git worktree add` fails
         ;; "already exists". Keying the dir by system-name / repo basename gives
@@ -87,7 +79,7 @@
 
 (defn- sandbox-repo []
   (or (System/getenv "DVERGR_SANDBOX_REPO")
-      (try (:sandbox-repo ((requiring-resolve 'dvergr.substrate.config/config)))
+      (try (:sandbox-repo (cfg/config))
            (catch Throwable _ nil))
       (default-sandbox-repo)))
 
@@ -96,6 +88,12 @@
 (defn- seed-lock [root]
   (.computeIfAbsent ^java.util.concurrent.ConcurrentHashMap seed-locks (.getCanonicalPath (io/file root))
                     (reify java.util.function.Function (apply [_ _] (Object.)))))
+
+(defn- seed-git [& args]
+  ;; shell/sh conveys dynamic bindings to its pipe-reader futures. Forward
+  ;; the caller's shell options explicitly so those workers can release the room.
+  (let [args (concat ["git"] args [:dir shell/*sh-dir* :env shell/*sh-env*])]
+    (threads/call-unbound #(apply shell/sh args))))
 
 (defn ensure-repo!
   "Ensure `root` is a git repo seeded with the dvergr sandbox stdlib by CLONING it
@@ -113,10 +111,10 @@
   (locking (seed-lock root)
     (when-not (.exists (io/file root ".git"))
       (let [src (sandbox-repo)
-            res (clojure.java.shell/sh "git" "clone" "--quiet" (str src) (str root))]
+            res (seed-git "clone" "--quiet" (str src) (str root))]
         (if (zero? (:exit res))
-          (clojure.java.shell/sh "git" "-C" (str root) "remote" "rename" "origin" "upstream")
-          (let [sh (fn [& args] (apply clojure.java.shell/sh "git" "-C" (str root) args))]
+          (seed-git "-C" (str root) "remote" "rename" "origin" "upstream")
+          (let [sh (fn [& args] (apply seed-git "-C" (str root) args))]
             (tel/log! {:level :warn :id :workspace/seed-clone-failed
                        :data {:source src :err (:err res)}}
                       "Sandbox stdlib clone failed — creating an empty workspace repo")
@@ -128,22 +126,15 @@
   root)
 
 (defn ensure-workspace-repo!
-  "Ensure the default agent code workspace (`.dvergr/workspace`) is initialised.
-   Distinct from any user project the agent might edit; keeping it under
-   `.dvergr/` means the sandbox never forks dvergr's own source tree."
+  "Initialize the legacy per-home checkout on an explicit host request."
   []
   (ensure-repo! (paths/workspace-dir)))
 
 (defn safe-workspace-root
-  "A sandbox-SAFE workspace path — the ensured `.dvergr/workspace` (a clone of the
-   sandbox stdlib, isolated under `.dvergr/`). This is the ONLY permitted fallback
-   when no room/worktree git system is in scope. It must NEVER be the host JVM cwd
-   (the dvergr source tree): an agent's shell/fs/git/require must not be able to
-   read or mutate dvergr's own checkout. Idempotent (clone is a no-op once present)."
+  "Explicitly open or initialize the legacy per-home stdlib checkout for a host
+   that wants it. Agent-facing workspace resolution must never call this."
   []
-  (let [w (paths/workspace-dir)]
-    (ensure-repo! w)
-    (str w)))
+  (str (ensure-workspace-repo!)))
 
 ;; ---------------------------------------------------------------------------
 ;; Session Worktree Management
@@ -308,39 +299,35 @@
    Returns: Absolute path string to the working directory
 
    Example:
-     (def ygit (ygg/register! (create-git-system)))
+     (systems/register! w (create-git-system) :git)
      (spit (str (worktree-path @ygit) \"/new-file.clj\") \"...\")"
   [git-sys]
   (p/working-path git-sys))
 
 (defn current-git-system
-  "Find the registered git system in the **current** execution context
-   (must be bound via `binding [ec/*execution-context* …]`).
+  "Find the registered git system (type `:git`) of world `w`.
 
-   When the context has been forked, the git system stored under the
-   same external-ref id will be the forked one — pointing at the
-   child's worktree — so its `working-path` returns the per-fork
-   workspace.
+   When `w` is a fork, the git system stored under the same id is the
+   forked one — pointing at the child's worktree — so its `working-path`
+   returns the per-fork workspace.
 
-   When a ctx holds more than one git system (e.g. a room composite that inherited
-   a workspace git from its parent, or a multi-repo room), prefer the room's OWN
-   repo — its system-id is `room-repo-<dir>` (see system/rooms/repo-system-name).
-   Resolving by name is fork-correct because `checkout` preserves system-name.
-   Falls back to the sole/first git system (e.g. the default `.dvergr/workspace`).
+   When `w` holds more than one git system (e.g. a multi-repo room), prefer
+   the room's OWN repo — its system-id is `room-repo-<dir>` (see
+   system/rooms/repo-system-name). Falls back to the first git system.
 
    Returns the git system, or nil if no git system is registered."
-  []
-  (let [gits (->> (ygg/registered-systems)
-                  vals
-                  (filter #(= :git (p/system-type %))))]
-    (or (first (filter #(some-> (p/system-id %) str (str/starts-with? "room-repo-")) gits))
-        (first gits))))
+  [w]
+  (let [gits (sort (keep (fn [[sid meta]] (when (= :git (:type meta)) sid))
+                         (systems/metas w)))]
+    (some->> (or (first (filter #(str/starts-with? (str %) "room-repo-") gits))
+                 (first gits))
+             (systems/system w))))
 
 (defn current-worktree-path
-  "Working-tree filesystem path of the registered git system in the
-   current execution context. nil if no git system is registered."
-  []
-  (some-> (current-git-system) p/working-path))
+  "Working-tree filesystem path of the registered git system of world `w`.
+   nil if no git system is registered."
+  [w]
+  (some-> (current-git-system w) p/working-path))
 
 (defn- git-in
   "Run `git <args>` inside `dir`, return {:exit :out}. Best-effort —
@@ -356,15 +343,13 @@
     {:exit exit :out out}))
 
 (defn diff-since-fork
-  "Compute the diff that a fork-context's branch has accumulated over
+  "Compute the diff that a fork world's branch has accumulated over
    its parent branch. Used by `dvergr.discourse/propose-merge!` to
    build a payload the human (or another agent) can scan before
    approving a merge.
 
-   `fork-ctx` is the spindel execution context returned by
-   `ctx/fork-context` (i.e. the `:child-ctx` of a yggdrasil
-   ForkHandle, or `(:ctx fork-room)` after `fork-room :isolation
-   :ctx`).
+   `fork-ctx` is the fork's world (`(:ctx fork-room)` after `fork-room
+   :isolation :ctx`).
 
    Returns a map:
      {:branch         \"main-fork-…\"           ; fork's branch
@@ -375,13 +360,13 @@
       :files          [\"side.txt\" \"x.clj\" …] ; changed file paths
       :empty?         false}                    ; true when no diff"
   [fork-ctx]
-  (let [in-ctx (fn [c] (binding [ec/*execution-context* c]
-                         (current-git-system)))
+  ;; the parent is the world dvergr forked (`dvergr.substrate.systems/fork!`)
+  (let [in-ctx current-git-system
         fork-sys (in-ctx fork-ctx)]
     (when fork-sys
       (let [fork-branch   (name (p/current-branch fork-sys))
             worktree      (p/working-path fork-sys)
-            parent-ctx    (:parent-ctx fork-ctx)
+            parent-ctx    (systems/parent-world fork-ctx)
             parent-sys    (when parent-ctx (in-ctx parent-ctx))
             parent-wt     (some-> parent-sys p/working-path)
             ;; The fork worktree branches off the parent worktree's ACTUAL HEAD,

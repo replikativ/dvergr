@@ -24,10 +24,13 @@
           (governance/ungovern! conn)
           (d/release conn))))))
 
+(defn- room-wallet! [conn]
+  (let [id (random-uuid)] (ledger/open-account! conn {:id id :purpose :room}) id))
+
 (deftest purpose-is-atomic-immutable-and-checked-on-replay
   (with-ledger
     (fn [conn]
-      (let [id (random-uuid) spec {:id id :purpose :world}]
+      (let [id (random-uuid) spec {:id id :purpose :world :refund-to (room-wallet! conn)}]
         (ledger/open-account! conn spec)
         (is (= (kontor/account-ref id) (ledger/open-account! conn spec)))
         (is (thrown? Exception (ledger/open-account! conn (assoc spec :purpose :hold))))
@@ -48,7 +51,7 @@
       (is (thrown? Exception
                    (ledger/open-account! conn {:id (random-uuid) :purpose :run})))
       (let [id (random-uuid)]
-        (ledger/open-account! conn {:id id :purpose :world})
+        (ledger/open-account! conn {:id id :purpose :world :refund-to (room-wallet! conn)})
         (is (thrown? Exception (d/transact conn [{:db/id (kontor/account-ref id)
                                                   :dvergr.resource-account/purpose :hold}])))
         (is (thrown? Exception (d/transact conn [[:db/retract (kontor/account-ref id)
@@ -60,16 +63,18 @@
       (let [id (random-uuid)
             ready (java.util.concurrent.CountDownLatch. 2)
             start (promise)
+            root (room-wallet! conn)
             open (fn [purpose]
                    (future
                      (.countDown ready)
                      @start
                      (try
-                       (ledger/open-account! conn {:id id :purpose purpose})
+                       (ledger/open-account! conn (cond-> {:id id :purpose purpose}
+                                                    (= :world purpose) (assoc :refund-to root)))
                        [:ok purpose]
                        (catch Exception _ [:conflict purpose]))))
             a (open :world)
-            b (open :hold)]
+            b (open :room)]
         (is (.await ready 5 java.util.concurrent.TimeUnit/SECONDS))
         (deliver start true)
         (let [results [(deref a 10000 :timeout) (deref b 10000 :timeout)]
@@ -84,7 +89,7 @@
       (kontor/install-unit! conn {:symbol "dispatch" :precision 0})
       (let [a (random-uuid) b (random-uuid)
             _ (ledger/open-account! conn {:id a :purpose :room})
-            _ (ledger/open-account! conn {:id b :purpose :world})
+            _ (ledger/open-account! conn {:id b :purpose :world :refund-to a})
             send! #(kontor/transfer! conn (assoc % :id (random-uuid)))
             check! (fn []
                      (let [view (ledger/read-view conn)]

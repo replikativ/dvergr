@@ -6,7 +6,7 @@
    replaced so nothing leaks across sandboxes or forks:
 
    - `m/=>` is a sandbox macro. It registers the function schema in the
-     CURRENT WORLD's state (`rtc/*execution-context*`), so a registration
+     CURRENT WORLD's state (`spindel/current-world`), so a registration
      forks, merges and is discarded with the room, like the rest of the
      world. `m/function-schemas` reads the same registry.
    - The global mutators (`-register-function-schema!`, the deregisters and
@@ -19,7 +19,7 @@
             [malli.provider]
             [malli.registry]
             [malli.util]
-            [org.replikativ.spindel.engine.core :as rtc]
+            [org.replikativ.spindel.core :as spindel]
             [sci.core :as sci]))
 
 (def ^:private state-path [::fn-schemas])
@@ -28,7 +28,7 @@
   "`{ns-sym {name-sym {:form schema-form :ns :name}}}` registered with `m/=>`
    in the current world (empty without one)."
   []
-  (or (when rtc/*execution-context* (rtc/get-state state-path)) {}))
+  (or (some-> (spindel/current-world) (spindel/get-in-world state-path)) {}))
 
 (defn register!
   "Register `form` as the function schema of `ns-sym/name-sym` in the current
@@ -36,11 +36,11 @@
    `m/=>` call, not later."
   [ns-sym name-sym form]
   (m/function-schema form)
-  (when-not rtc/*execution-context*
-    (throw (ex-info "m/=> needs an execution context (the sandbox's world)" {:name name-sym})))
-  (rtc/swap-state! state-path
-                   (fn [s] (assoc-in (or s {}) [ns-sym name-sym]
-                                     {:form form :ns ns-sym :name name-sym})))
+  (when-not (spindel/current-world)
+    (throw (ex-info "m/=> needs a world (the sandbox's)" {:name name-sym})))
+  (spindel/update-in-world! (spindel/current-world) state-path
+                            (fn [s] (assoc-in (or s {}) [ns-sym name-sym]
+                                              {:form form :ns ns-sym :name name-sym})))
   name-sym)
 
 (defn- function-schemas

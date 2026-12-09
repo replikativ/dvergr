@@ -29,6 +29,7 @@
    Op key → binding name: `:room/post` → `room_post` (MCP tool), etc."
   (:require [clojure.string :as str]
             [malli.json-schema :as mjs]
+            [dvergr.agent.checkpoint :as checkpoint]
             [dvergr.agent.episode :as attempts]
             [dvergr.agent.experiment :as experiment]
             [dvergr.agent.ops :as aops]
@@ -63,10 +64,10 @@
             [dvergr.model.registry :as reg]
             [dvergr.principal :as principal]
             [dvergr.runtime.host-lifetime :as host-lifetime]
-            [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.engine.impl.simple :as simple]
-            [org.replikativ.spindel.yggdrasil :as ygg]
-            [taoensso.telemere :as tel]))
+            [org.replikativ.spindel.core :as spindel]
+            [taoensso.telemere :as tel]
+            [dvergr.scheduler.core :as scheduler]
+            [dvergr.substrate.load :as load]))
 
 ;; ============================================================================
 ;; Context + handle resolution
@@ -74,11 +75,6 @@
 
 (defn- slugify [s]
   (-> (str s) str/lower-case (str/replace #"[^a-z0-9]+" "-") (str/replace #"(^-+|-+$)" "")))
-
-(defn- dctx [daemon] (:execution-ctx daemon))
-
-(defmacro ^:private in-ctx [daemon & body]
-  `(binding [ec/*execution-context* (dctx ~daemon)] ~@body))
 
 (def ^:dynamic *principal*
   "The principal the current op runs for, bound by `invoke` (nil outside it).
@@ -176,15 +172,14 @@
   "`room` arg → a live Room. Accepts a Room, a room-id (keyword/UUID/string), or a slug.
    Public so bindings (e.g. the MCP resource-subscription layer) can resolve handles."
   [daemon room]
-  (in-ctx daemon
-          (cond
-            (or (nil? room) (record? room)) room
-            :else
-            (or (rreg/lookup room)                         ; the value as-is (keyword/UUID)
-                (when (string? room)
-                  (or (rreg/lookup (keyword room))
-                      (try (rreg/lookup (java.util.UUID/fromString room)) (catch Throwable _ nil))
-                      (some-> (rstore/slug->room-id room) rreg/lookup)))))))
+  (cond
+    (or (nil? room) (record? room)) room
+    :else
+    (or (rreg/lookup room)                         ; the value as-is (keyword/UUID)
+        (when (string? room)
+          (or (rreg/lookup (keyword room))
+              (try (rreg/lookup (java.util.UUID/fromString room)) (catch Throwable _ nil))
+              (some-> (rstore/slug->room-id room) rreg/lookup))))))
 
 ;; ---- errors: an op that fails throws, so every binding reports a failure ----
 
@@ -263,25 +258,24 @@
     (when (and (contains? config :room-files)
                (or (not (map? files-config)) (contains? files-config :resolve-read)))
       (let [resolver (:resolve-read files-config)]
-        (when (or (simple/on-drain-thread?) (not (fn? resolver)))
+        (when (or (spindel/in-run?) (not (fn? resolver)))
           (file-read-error! :unavailable nil))
         (when-not (and (map? authenticated-principal) (:principal/id authenticated-principal)
                        (host-read-request? operation args))
           (file-read-error! :refused nil))
-        (in-ctx daemon
-                (let [binding (try (resolver authenticated-principal (assoc args :operation operation))
-                                   (catch InterruptedException error
-                                     (.interrupt (Thread/currentThread))
-                                     (file-read-error! :unavailable error))
-                                   (catch Throwable error (file-read-error! :unavailable error)))]
-                  (when-not (and (map? binding) (= #{:db :target-stamp} (set (keys binding)))
-                                 (room-files/immutable-workspace-db? (:db binding))
-                                 (target-stamp? (:target-stamp binding)))
-                    (file-read-error! :unavailable nil))
-                  (when (and (contains? args :expected-target-stamp)
-                             (not= (:expected-target-stamp args) (:target-stamp binding)))
-                    (file-read-error! :target-changed nil))
-                  binding))))))
+        (let [binding (try (resolver authenticated-principal (assoc args :operation operation))
+                           (catch InterruptedException error
+                             (.interrupt (Thread/currentThread))
+                             (file-read-error! :unavailable error))
+                           (catch Throwable error (file-read-error! :unavailable error)))]
+          (when-not (and (map? binding) (= #{:db :target-stamp} (set (keys binding)))
+                         (room-files/immutable-workspace-db? (:db binding))
+                         (target-stamp? (:target-stamp binding)))
+            (file-read-error! :unavailable nil))
+          (when (and (contains? args :expected-target-stamp)
+                     (not= (:expected-target-stamp args) (:target-stamp binding)))
+            (file-read-error! :target-changed nil))
+          binding)))))
 
 (defn room-file-read
   "INTERNAL, already-authorized adapter gateway, NOT an authorization endpoint.
@@ -301,43 +295,41 @@
    not generic replacements for nested MountFS/selected sandbox access."
   [daemon authenticated-principal operation args]
   (if-let [binding (configured-room-file-binding daemon authenticated-principal operation args)]
-    (in-ctx daemon
-            (let [db (:db binding) stamp (:target-stamp binding)
-                  result (try
-                           (case operation
-                             :list (room-files/list-dir-in db (:path args) (select-keys args [:offset]))
-                             :read (room-files/read-file-in db (:path args) (select-keys args [:offset :length]))
-                             :resource
-                             (try {:kind :file :data (room-files/read-file-in db (:path args)
-                                                                              {:max room-files/max-resource-bytes :whole? true})}
-                                  (catch clojure.lang.ExceptionInfo error
-                                    (if (= ::room-files/directory (:type (ex-data error)))
-                                      {:kind :directory :data (room-files/list-dir-in db (:path args))}
-                                      (throw error)))))
-                           (catch InterruptedException error
-                             (.interrupt (Thread/currentThread))
-                             (file-read-error! :unavailable error))
-                           (catch clojure.lang.ExceptionInfo error
-                             (file-read-error! (case (:type (ex-data error))
-                                                 ::room-files/not-found :not-found
-                                                 (::room-files/invalid ::room-files/not-a-directory ::room-files/directory) :refused
-                                                 :unavailable) error))
-                           (catch Throwable error (file-read-error! :unavailable error)))]
-              (assoc result :target-stamp stamp)))
+    (let [db (:db binding) stamp (:target-stamp binding)
+          result (try
+                   (case operation
+                     :list (room-files/list-dir-in db (:path args) (select-keys args [:offset]))
+                     :read (room-files/read-file-in db (:path args) (select-keys args [:offset :length]))
+                     :resource
+                     (try {:kind :file :data (room-files/read-file-in db (:path args)
+                                                                      {:max room-files/max-resource-bytes :whole? true})}
+                          (catch clojure.lang.ExceptionInfo error
+                            (if (= ::room-files/directory (:type (ex-data error)))
+                              {:kind :directory :data (room-files/list-dir-in db (:path args))}
+                              (throw error)))))
+                   (catch InterruptedException error
+                     (.interrupt (Thread/currentThread))
+                     (file-read-error! :unavailable error))
+                   (catch clojure.lang.ExceptionInfo error
+                     (file-read-error! (case (:type (ex-data error))
+                                         ::room-files/not-found :not-found
+                                         (::room-files/invalid ::room-files/not-a-directory ::room-files/directory) :refused
+                                         :unavailable) error))
+                   (catch Throwable error (file-read-error! :unavailable error)))]
+      (assoc result :target-stamp stamp))
     (do
       (when (contains? args :expected-target-stamp) (file-read-error! :refused nil))
       (files-op daemon (:room args)
                 (fn [room]
-                  (in-ctx daemon
-                          (case operation
-                            :list (room-files/list-dir room (:path args) (select-keys args [:offset]))
-                            :read (room-files/read-file room (:path args) (select-keys args [:offset :length]))
-                            :resource
-                            (try {:kind :file :data (room-files/read-file room (:path args) {:max room-files/max-resource-bytes})}
-                                 (catch clojure.lang.ExceptionInfo error
-                                   (if (= ::room-files/directory (:type (ex-data error)))
-                                     {:kind :directory :data (room-files/list-dir room (:path args))}
-                                     (throw error)))))))))))
+                  (case operation
+                    :list (room-files/list-dir room (:path args) (select-keys args [:offset]))
+                    :read (room-files/read-file room (:path args) (select-keys args [:offset :length]))
+                    :resource
+                    (try {:kind :file :data (room-files/read-file room (:path args) {:max room-files/max-resource-bytes})}
+                         (catch clojure.lang.ExceptionInfo error
+                           (if (= ::room-files/directory (:type (ex-data error)))
+                             {:kind :directory :data (room-files/list-dir room (:path args))}
+                             (throw error))))))))))
 
 ;; ---- plain-data projections (serializable for any binding) ----
 
@@ -351,7 +343,7 @@
 (defn- room-result
   "Project a Room OR a room-id (what create-room!/fork! return) to room-data."
   [daemon x]
-  (in-ctx daemon (room-data (if (record? x) x (rreg/lookup x)))))
+  (room-data (if (record? x) x (rreg/lookup x))))
 
 (defn- kw->str
   "A namespaced keyword in full (`:bfcl.simple_python/task-3`), a bare one by name."
@@ -405,10 +397,11 @@
      :created-at     (:run/created-at r)
      :started-at     (:run/started-at r)
      :ended-at       (:run/ended-at r)
-     ;; resuming (doc/runs.md, Resuming a Run): the step its latest savepoint follows,
-     ;; and the Run that continued it
-     :resumable-from-step (some-> (run/savepoint r) :savepoint/payload :step)
-     :resumed-by     (some-> (:run/resumed-by r) str)}))
+     ;; resuming (dvergr.agent.checkpoint): the step the checkpoint it holds
+     ;; follows, the Run that continued it, and the Run it continues
+     :resumable-from-step (:checkpoint/step (checkpoint/run-record r))
+     :resumed-by     (some-> (:run/resumed-by r) str)
+     :resumes        (some-> (:run/resumes r) str)}))
 
 (defn- attempt-data
   "One certified Attempt as a leaderboard row: who, on what, reward, checks,
@@ -429,6 +422,7 @@
                :provider     (id->str (:attempt/provider receipt))
                :model        (:attempt/model receipt)
                :status       (some-> (:attempt/status receipt) name)
+               :verdict?     (boolean (experiment/verdict? a))
                :started-at   (:attempt/started-at receipt)
                :elapsed-ms   (:attempt/elapsed-ms receipt)
                :reward       (:attempt/reward receipt)
@@ -623,12 +617,48 @@
 (def ^:private Room    [:string {:description "room id or slug"}])
 (def ^:private Fork    [:string {:description "fork room id/slug"}])
 
+(defn- positive-dollars?
+  "A budget in USD as an LLM program's `:budget-dollars` must be: a positive,
+   finite number."
+  [v]
+  (and (number? v) (pos? (double v)) (Double/isFinite (double v))))
+
+(defn- budget-dollars
+  "A budget in USD (`positive-dollars?`), refused here rather than when a
+   candidate is hired."
+  [description]
+  [:and {:description description
+         ;; one schema for strict clients, which refuse allOf
+         :json-schema {:type "number" :exclusiveMinimum 0 :description description}}
+   :double [:fn {:error/message "must be positive and finite"} positive-dollars?]])
+
+(def ^:private retired-arguments
+  "Arguments no op takes any longer, each with where its replacement lives:
+   a caller still sending one is told, not silently ignored."
+  {:score-on-timeout "a room workflow's workflow.edn :score-on-limit"
+   :on-timeout "an EnvironmentDef's :limits :on-limit"})
+
+(defn- refuse-invalid-arguments!
+  "Refuse `args` of op `op` that name a retired argument (in either
+   spelling, `score-on-timeout` or `score_on_timeout`) or a budget that is
+   not positive and finite, before the op is authorized or does anything."
+  [op args]
+  (doseq [k (keys args)
+          :let [k* (keyword (str/replace (name k) "_" "-"))]
+          :when (contains? retired-arguments k*)]
+    (op-error! (str "The argument " k* " is retired: use " (retired-arguments k*))
+               ::retired-argument 400 {:op op :argument k*}))
+  (when (and (contains? args :budget-dollars) (not (positive-dollars? (:budget-dollars args))))
+    (op-error! (str "budget-dollars must be a positive, finite number of USD, not "
+                    (pr-str (:budget-dollars args)))
+               ::invalid-budget 400 {:op op :budget-dollars (:budget-dollars args)})))
+
 (def ^:private WorkflowArgs
   [:map [:room Room]
    [:task [:string {:description "what the agent should do"}]]
    [:attempts {:optional true} [:int {:min 1 :max 8 :description "attempts per model (default 1)"}]]
    [:models {:optional true} [:vector {:description "model ids or aliases (default: the configured default)"} :string]]
-   [:budget-dollars {:optional true} [:double {:description "budget per attempt in USD (default 0.50)"}]]
+   [:budget-dollars {:optional true} (budget-dollars "budget per attempt in USD (default 0.50)")]
    [:profile {:optional true} [:enum {:description "developer = may edit files; worker = read-only (default)"} "developer" "worker"]]
    [:timeout-ms {:optional true} [:int {:description "per attempt (default 10 minutes)"}]]
    [:parallelism {:optional true} [:int {:min 1 :max 8 :description "attempts running at once (default 4)"}]]])
@@ -666,26 +696,41 @@
             :review (when (and world (rreg/lookup world))
                       (workflow/review world))}))))
 
-(defonce ^:private job-experiments
-  ;; job id -> the ExperimentDef content id a `catalog/benchmark` job runs:
-  ;; what names its Scorecard when every cell resumed (no child Run to read
-  ;; it from). Process-local; after a restart the child Runs say it.
-  (atom {}))
+(def ^:private job-plan-cap
+  "How many benchmark jobs' plans this process keeps (`job-plans`)."
+  256)
 
-(defonce ^:private job-cells
-  ;; job id -> how many cells its experiment has (candidates × cases ×
-  ;; repetitions): the total its progress counts towards. Process-local.
-  (atom {}))
+(defonce ^:private job-plans
+  ;; job id -> {:experiment :cells} of a `catalog/benchmark` job: the
+  ;; ExperimentDef content id it runs, what names its Scorecard when every
+  ;; cell resumed (no child Run to read it from), and how many cells it has
+  ;; (candidates × cases × repetitions), the total its progress counts
+  ;; towards. Process-local, read after the job is over too (its last poll),
+  ;; so kept for the latest `job-plan-cap` jobs: an older job reads as after
+  ;; a restart (its child Runs name the experiment, its progress has no
+  ;; total).
+  (atom {:plans {} :order clojure.lang.PersistentQueue/EMPTY}))
+
+(defn- remember-job-plan! [id plan]
+  (swap! job-plans (fn [{:keys [plans order]}]
+                     (let [order (conj order id)]
+                       (if (> (count order) job-plan-cap)
+                         {:plans (assoc (dissoc plans (peek order)) id plan) :order (pop order)}
+                         {:plans (assoc plans id plan) :order order}))))
+  nil)
+
+(defn- job-plan [id]
+  (get-in @job-plans [:plans id]))
 
 (defn- job-progress
   "How far an experiment job is, for a poll to show: cells with a verdict of
    the total, faults so far, and the phase (`running`, or
    `settling` while its worlds are archived after the last cell, `done`)."
   [daemon {:keys [id kind room-value status settled?]}]
-  (when-let [exp (and (= :experiment kind) room-value (get @job-experiments id))]
-    (let [p (in-ctx daemon (binding [ec/*execution-context* (:ctx room-value)] (experiment/progress room-value)))
+  (when-let [exp (and (= :experiment kind) room-value (:experiment (job-plan id)))]
+    (let [p (experiment/progress room-value)
           cands (:candidates (some #(when (= exp (:experiment/content-id %)) %) (:experiments p)))
-          total (get @job-cells id)
+          total (:cells (job-plan id))
           verdicts (reduce + 0 (map :verdicts cands))]
       (cond-> {:cells-done (cond-> verdicts total (min total))
                :faults (reduce + 0 (map :faults cands))
@@ -698,42 +743,45 @@
   "What a finished job produced, read from its room's store."
   [daemon {:keys [id kind room-value status]}]
   (when (and room-value (= :completed status))
-    (in-ctx daemon
-            (binding [ec/*execution-context* (:ctx room-value)]
-              (case kind
-                :workflow
-                (let [rows (workflow-rows room-value id)]
-                  (workflow-result daemon room-value
-                                   (get-in (first rows) [:attempt :attempt/environment :environment/task])
-                                   rows))
-                :experiment
+    (case kind
+      :workflow
+      (let [rows (workflow-rows room-value id)]
+        (workflow-result daemon room-value
+                         (get-in (first rows) [:attempt :attempt/environment :environment/task])
+                         rows))
+      :experiment
                 ;; The Scorecard of this job's experiment: a room may keep several.
-                (let [cells (->> (run/runs room-value {:root-run-id id :limit 1000})
-                                 (filter #(= id (:run/parent %))))
-                      exps (or (some-> (get @job-experiments id) hash-set)
-                               (->> cells
-                                    (keep #(attempts/attempt room-value (:run/id %)))
-                                    (keep #(get-in % [:attempt/receipt :attempt/metrics :experiment-content-id]))
-                                    set))
+      (let [cells (->> (run/runs room-value {:root-run-id id :limit 1000})
+                       (filter #(= id (:run/parent %))))
+            exps (or (some-> (:experiment (job-plan id)) hash-set)
+                     (->> cells
+                          (keep #(attempts/attempt room-value (:run/id %)))
+                          (keep #(get-in % [:attempt/receipt :attempt/metrics :experiment-content-id]))
+                          set))
                       ;; A cell whose world setup failed has a failed Run and
                       ;; no Attempt, so no progress row: without these the
                       ;; job reads as completed with nothing to show.
-                      failed (->> cells
-                                  (filter #(= :failed (:run/status %)))
-                                  (remove #(attempts/attempt room-value (:run/id %)))
-                                  (mapv (fn [r] (cond-> {:run (id->str (:run/id r)) :error (:run/error r)}
-                                                  (:run/reason r) (assoc :reason (name (:run/reason r)))))))
-                      sc (some #(first (experiment/scorecards room-value {:experiment-content-id % :limit 1}))
-                               exps)]
-                  (cond-> {:room (id->str (:id room-value))}
+            failed (->> cells
+                        (filter #(= :failed (:run/status %)))
+                        (remove #(attempts/attempt room-value (:run/id %)))
+                        (mapv (fn [r] (cond-> {:run (id->str (:run/id r)) :error (:run/error r)}
+                                        (:run/reason r) (assoc :reason (name (:run/reason r)))))))
+            outcome (some-> (job-plan id) :outcome deref)
+            sc (if outcome
+                 (when-let [sc-id (:scorecard outcome)]
+                   (experiment/scorecard room-value sc-id))
+                 (some #(first (experiment/scorecards room-value {:experiment-content-id % :limit 1}))
+                       exps))]
+        (cond-> {:room (id->str (:id room-value))}
                     ;; its ExperimentDef (one per job) and Scorecard: what
                     ;; experiment_report and scorecard_detail take
-                    (= 1 (count exps)) (assoc :experiment (str (first exps)))
-                    sc (assoc :summary (:scorecard/summary sc)
-                              :scorecard (str (:scorecard/content-id sc)))
-                    (nil? sc) (assoc :incomplete (experiment/progress room-value))
-                    (seq failed) (assoc :failed-runs failed)))
-                nil)))))
+          outcome (assoc :failed-cells (:failed-cells outcome))
+          (= 1 (count exps)) (assoc :experiment (str (first exps)))
+          sc (assoc :summary (:scorecard/summary sc)
+                    :scorecard (str (:scorecard/content-id sc)))
+          (nil? sc) (assoc :incomplete (experiment/progress room-value))
+          (seq failed) (assoc :failed-runs failed)))
+      nil)))
 
 (defn- refused-reason
   "The reason an experiment job records when cells were not admitted."
@@ -759,17 +807,17 @@
   "Start `opts` (a `workflow/start` option map) on room `r` as a job, a Run
    whose children are the attempts; the job data a client polls."
   [daemon r op opts]
-  (let [finish (promise)]
-    (-> (in-ctx daemon
-                (jobs/start! r (job-opts {:kind :workflow})
-                             (fn [job-id]
-                               (let [{:keys [spin] :as started}
-                                     (workflow/start r (assoc opts :parent-run job-id
-                                                              :daemon daemon :principal *principal*))]
-                                 (deliver finish (:finish started))
-                                 spin))
+  (let [principal *principal*
+        finish (promise)]
+    (-> (jobs/start! r (job-opts {:kind :workflow})
+                     (fn [job-id]
+                       (let [{:keys [task] :as started}
+                             (workflow/start r (assoc opts :parent-run job-id
+                                                      :daemon daemon :principal principal))]
+                         (deliver finish (:finish started))
+                         task))
                              ;; The attempts' files, committed in their worlds.
-                             :finish #(@finish %)))
+                     :finish #(@finish %))
         (->> (job-data daemon))
         (assoc :op op :task (:task opts) :poll-after-ms 10000))))
 
@@ -778,13 +826,17 @@
    worlds, reviews and grounds, the pairs that read the same external sources
    (`:shared-sources`, indexing `:attempts`), the per-model table, and the room's wallet after."
   [daemon room task rows]
-  (let [gs (mapv #(grounds/grounds (grounds/attempt-receipts room (:attempt %))) rows)
-        attempts (mapv (fn [{:keys [attempt world review]} g]
+  (let [effect-evidence (mapv #(grounds/attempt-effects room (:attempt %)) rows)
+        gs (mapv (fn [{:keys [status receipts]}]
+                   (when (= :complete status) (grounds/grounds receipts)))
+                 effect-evidence)
+        attempts (mapv (fn [{:keys [attempt world review]} g {:keys [status]}]
                          (assoc (attempt-data attempt)
                                 :world (id->str world)
                                 :review review
-                                :grounds (grounds/summary g)))
-                       rows gs)
+                                :grounds-status (name status)
+                                :grounds (some-> g grounds/summary)))
+                       rows gs effect-evidence)
         shared (grounds/shared-sources gs)]
     {:task task
      :attempts attempts
@@ -797,9 +849,11 @@
           (mapv (fn [[model xs]]
                   (let [measured (spend/measurements (map :spend xs))
                         md (:microdollars measured)
-                        ok (count (filter #(= 1.0 (:reward %)) xs))
-                        rewards (keep :reward xs)]
+                        verdicts (filter :verdict? xs)
+                        ok (count (filter #(= 1.0 (:reward %)) verdicts))
+                        rewards (keep :reward verdicts)]
                     {:model model :attempts (count xs) :completed ok
+                     :verdicts (count verdicts) :faults (- (count xs) (count verdicts))
                      :mean-reward (when (seq rewards)
                                     (/ (Math/round (* 1000 (/ (reduce + rewards) (count rewards)))) 1000.0))
                      :microdollars md
@@ -808,7 +862,7 @@
                      :microdollars-per-completion (when (and (some? md) (pos? ok)) (quot md ok))})))
           (sort-by (juxt #(- (or (:mean-reward %) 0)) #(- (:completed %)) #(or (:microdollars %) Long/MAX_VALUE)))
           vec)
-     :wallet (in-ctx daemon (wallet-data room nil))
+     :wallet (wallet-data room nil)
      :adopt (str "room_merge {room: <world>, expect-state: <review.state>} adopts one attempt; "
                  "room_discard {room: <world>} drops one")}))
 (def ^:private AgentId [:string {:description "agent id"}])
@@ -862,7 +916,7 @@
     :authz {:action :read :resource on-global :filter (visible :room :id)}
     :kind :read
     :schema [:map]
-    :impl (fn [daemon _] (in-ctx daemon (mapv room-data (rreg/list-rooms))))}
+    :impl (fn [daemon _] (mapv room-data (rreg/list-rooms)))}
 
    :room/messages
    {:doc "Recent messages in a room — the conversation history."
@@ -871,7 +925,7 @@
              [:limit {:optional true} [:int {:description "max messages (default 50)"}]]]
     :impl (fn [daemon {:keys [room limit]}]
             (when-let [r (resolve-room daemon room)]
-              (in-ctx daemon (mapv msg-data (d/messages r {:limit (or limit 50)})))))}
+              (mapv msg-data (d/messages r {:limit (or limit 50)}))))}
 
    ;; ---- the evaluation read model ----
    :run/list
@@ -883,11 +937,10 @@
              [:root {:optional true} [:string {:description "a root run id: that Run and its descendants"}]]]
     :impl (fn [daemon {:keys [room limit status root]}]
             (when-let [r (resolve-room daemon room)]
-              (in-ctx daemon
-                      (mapv run-data
-                            (run/runs r (cond-> {:limit (or limit 50)}
-                                          status (assoc :status (keyword status))
-                                          root (assoc :root-run-id (uuid-arg root))))))))}
+              (mapv run-data
+                    (run/runs r (cond-> {:limit (or limit 50)}
+                                  status (assoc :status (keyword status))
+                                  root (assoc :root-run-id (uuid-arg root)))))))}
 
    :run/detail
    {:doc "One durable Run: status, settlement, error, world, timestamps."
@@ -896,23 +949,26 @@
     :schema [:map [:room Room] [:id [:string {:description "run id"}]]]
     :impl (fn [daemon {:keys [room id]}]
             (when-let [r (resolve-room daemon room)]
-              (in-ctx daemon (run-data (run/run r (uuid-arg id))))))}
+              (run-data (run/run r (uuid-arg id)))))}
 
    :run/resume
-   {:doc (str "Continue a stopped Run (failed when its process stopped, cancelled, or failed) from "
-              "its latest turn savepoint (run_detail's resumable-from-step): a new Run, caused by it, "
-              "whose world is forked at the snapshots the savepoint recorded and whose conversation "
-              "starts where the old one was; the old Run's remaining budget moves to it. A Run is "
-              "resumed once. The step it stopped in is redone: if that step had posted, committed or "
-              "run a shell command, check its effects first.")
+   {:doc (str "Continue a stopped Run (failed, also when its process stopped, or cancelled) from "
+              "the checkpoint of its last turn gap (run_detail's resumable-from-step): a new Run, "
+              "caused by it, whose stores start at the states the checkpoint recorded and whose "
+              "conversation starts where the old one was. A Run that was resumed before is "
+              "followed to its last successor, which is resumed. Funding: the old Run's wallet "
+              "returned what was left to its source when it ended; the new Run is granted that "
+              "amount from the same source again, if the source still has it. A Run is resumed "
+              "once. The step it stopped in is redone: if that step had posted, committed or run "
+              "a shell command, check its effects first.")
     :authz {:action :admin}
     :kind :write
     :schema [:map [:room Room] [:run [:string {:description "the stopped Run's id"}]]]
     :impl (fn [daemon {:keys [room run]}]
             (when-let [r (resolve-room daemon room)]
-              (let [old (uuid-arg run)
-                    handle (in-ctx daemon (program/resume! r r old))]
-                {:run (str (program/run-id handle)) :resumes (str old)})))}
+              (let [id (program/run-id (program/resume! r r (uuid-arg run)))]
+                ;; the Run it continues: the last of the chain
+                {:run (str id) :resumes (some-> (run/run r id) :run/resumes str)})))}
 
    :room/wallet
    {:doc "Conserved resources of a room's wallet, or of one Run's wallet: what is left to spend."
@@ -921,7 +977,7 @@
              [:run {:optional true} [:string {:description "a run id: that Run's wallet"}]]]
     :impl (fn [daemon {:keys [room run]}]
             (when-let [r (resolve-room daemon room)]
-              (in-ctx daemon (wallet-data r (some-> run uuid-arg)))))}
+              (wallet-data r (some-> run uuid-arg))))}
 
    :experiment/progress
    {:doc (str "What the experiments in a room have done so far, from its store: per experiment and "
@@ -934,7 +990,7 @@
     :schema [:map [:room Room]]
     :impl (fn [daemon {:keys [room]}]
             (when-let [r (resolve-room daemon room)]
-              (in-ctx daemon (experiment/progress r))))}
+              (experiment/progress r)))}
 
    :experiment/report
    {:doc (str "The report of an experiment kept in a room, as Markdown: per candidate how often it "
@@ -958,12 +1014,10 @@
     :impl (fn [daemon {:keys [room scorecard experiment title baseline]}]
             (let [r (or (resolve-room daemon room)
                         (op-error! (str "No room " room) ::no-room 404 {:room room}))]
-              (in-ctx daemon
-                      (binding [ec/*execution-context* (:ctx r)]
-                        (report/room-report r {:scorecard (some-> scorecard uuid-arg)
-                                               :experiment (some-> experiment uuid-arg)
-                                               :baseline baseline
-                                               :title title})))))}
+              (report/room-report r {:scorecard (some-> scorecard uuid-arg)
+                                     :experiment (some-> experiment uuid-arg)
+                                     :baseline baseline
+                                     :title title})))}
 
    :catalog/list
    {:doc (str "Workflows that come with their own checker and benchmark set; run one with catalog_start. "
@@ -977,14 +1031,14 @@
                     (if-let [{:keys [db target-stamp]}
                              (configured-room-file-binding daemon *principal* :list
                                                            {:room room :path "/workflows"})]
-                      (try (in-ctx daemon (immutable-catalog/list-in db room target-stamp))
+                      (try (immutable-catalog/list-in db room target-stamp)
                            (catch InterruptedException error
                              (.interrupt (Thread/currentThread))
                              (file-read-error! :unavailable error))
                            (catch Throwable error (file-read-error! :unavailable error)))
                       (when-let [r (resolve-room daemon room)]
-                        (for [n (in-ctx daemon (room-wf/list-bundles r))
-                              :let [b (try (in-ctx daemon (room-wf/read-bundle r n)) (catch Exception _ nil))]]
+                        (for [n (room-wf/list-bundles r)
+                              :let [b (try (room-wf/read-bundle r n) (catch Exception _ nil))]]
                           (cond-> {:id (str (:slug r) "/" n) :room (:slug r)}
                             b (merge (select-keys (:definition b) [:title :doc :params :profile])
                                      {:bundle (str (:id b)) :verifier (name (room-wf/tier b))})
@@ -999,7 +1053,7 @@
     :schema [:map [:room Room] [:name :string]]
     :impl (fn [daemon {:keys [room name]}]
             (when-let [r (resolve-room daemon room)]
-              (room-wf/calibrate (in-ctx daemon (room-wf/read-bundle r name)))))}
+              (room-wf/calibrate (room-wf/read-bundle r name))))}
 
    :catalog/promote
    {:doc (str "Promote a room's workflow bundle on this host: it is calibrated now and, when "
@@ -1010,7 +1064,7 @@
     :schema [:map [:room Room] [:name :string]]
     :impl (fn [daemon {:keys [room name]}]
             (when-let [r (resolve-room daemon room)]
-              (room-wf/promote! (in-ctx daemon (room-wf/read-bundle r name)) (:slug r))))}
+              (room-wf/promote! (room-wf/read-bundle r name) (:slug r))))}
 
    :catalog/export
    {:doc (str "A room's workflow bundle to take elsewhere: {manifest, files}, the files by path "
@@ -1022,7 +1076,7 @@
     :schema [:map [:room Room] [:name :string]]
     :impl (fn [daemon {:keys [room name]}]
             (when-let [r (resolve-room daemon room)]
-              (in-ctx daemon (room-wf/export r name))))}
+              (room-wf/export r name)))}
 
    :catalog/import
    {:doc (str "Install a workflow export ({manifest, files}, from catalog_export) in a room as "
@@ -1036,7 +1090,7 @@
     :impl (fn [daemon {:keys [room export as]}]
             (when-let [r (resolve-room daemon room)]
               (let [export (update export :manifest #(update-keys % keyword))
-                    b (in-ctx daemon (room-wf/import! r export as))]
+                    b (room-wf/import! r export as)]
                 {:imported (str (:slug r) "/" (:name b)) :bundle (str (:id b))
                  :verifier (name (room-wf/tier b))})))}
 
@@ -1070,30 +1124,29 @@
             (when-not (re-matches #"[a-z0-9][a-z0-9-]*" (str name))
               (throw (ex-info (str "A workflow name is lowercase letters, digits and dashes: " name) {:name name})))
             (when-let [r (resolve-room daemon room)]
-              (in-ctx daemon
-                      (let [table (if (str/starts-with? table "/") table (str "/" table))
-                            dir (subs table 0 (str/last-index-of table "/"))
-                            tree (catalog-ws/read-tree r (if (str/blank? dir) "/" dir))
-                            text (or (get tree table)
-                                     (throw (ex-info (str "No table " table " in the room's workspace") {:table table})))
-                            spec (-> spec
-                                     (assoc :name name)
-                                     (update :expected
-                                             (fn [m] (into {} (for [[f rule] m]
-                                                                [(clojure.core/name f)
-                                                                 (cond-> (update-keys rule keyword)
-                                                                   (:rule rule) (update :rule keyword)
-                                                                   (get rule "rule") (assoc :rule (keyword (get rule "rule"))))])))))
-                            rows (casepack/table-rows text table {:delimiter (some-> delimiter first)})
-                            {:keys [files certification]} (casepack/case-pack spec rows #(get tree (str dir "/" %)))]
-                        (when files
-                          (catalog-ws/ensure-workspace! r)
-                          (catalog-ws/seed! r (into {} (map (fn [[p t]] [(str "/workflows/" name "/" p) t])) files)))
-                        {:workflow (when files (str (:slug r) "/" name))
-                         :cases (:cases certification)
-                         :certified (:certified certification)
-                         :by-reason (:by-reason certification)
-                         :excluded (vec (take 25 (filter #(= :excluded (:status %)) (:verdicts certification))))}))))}
+              (let [table (if (str/starts-with? table "/") table (str "/" table))
+                    dir (subs table 0 (str/last-index-of table "/"))
+                    tree (catalog-ws/read-tree r (if (str/blank? dir) "/" dir))
+                    text (or (get tree table)
+                             (throw (ex-info (str "No table " table " in the room's workspace") {:table table})))
+                    spec (-> spec
+                             (assoc :name name)
+                             (update :expected
+                                     (fn [m] (into {} (for [[f rule] m]
+                                                        [(clojure.core/name f)
+                                                         (cond-> (update-keys rule keyword)
+                                                           (:rule rule) (update :rule keyword)
+                                                           (get rule "rule") (assoc :rule (keyword (get rule "rule"))))])))))
+                    rows (casepack/table-rows text table {:delimiter (some-> delimiter first)})
+                    {:keys [files certification]} (casepack/case-pack spec rows #(get tree (str dir "/" %)))]
+                (when files
+                  (catalog-ws/ensure-workspace! r)
+                  (catalog-ws/seed! r (into {} (map (fn [[p t]] [(str "/workflows/" name "/" p) t])) files)))
+                {:workflow (when files (str (:slug r) "/" name))
+                 :cases (:cases certification)
+                 :certified (:certified certification)
+                 :by-reason (:by-reason certification)
+                 :excluded (vec (take 25 (filter #(= :excluded (:status %)) (:verdicts certification))))})))}
 
    :catalog/deploy
    {:doc (str "Deploy a room's workflow: a schedule in the room gives the bundle's task (its "
@@ -1110,15 +1163,14 @@
              [:params {:optional true} [:map-of :keyword :any]]]
     :impl (fn [daemon {:keys [room name agent every at on params]}]
             (when-let [r (resolve-room daemon room)]
-              (let [b (in-ctx daemon (room-wf/read-bundle r name))
-                    create! (requiring-resolve 'dvergr.scheduler.core/create-schedule!)
-                    id (in-ctx daemon
-                               (create! r {:agent-id (keyword agent)
-                                           :task (room-wf/task b params)
-                                           :schedule (cond-> {:every (keyword every)}
-                                                       at (assoc :at at)
-                                                       on (assoc :on (keyword on)))
-                                           :description (str "workflow " name " (" (subs (str (:id b)) 0 8) ")")}))]
+              (let [b (room-wf/read-bundle r name)
+                    create! scheduler/create-schedule!
+                    id (create! r {:agent-id (keyword agent)
+                                   :task (room-wf/task b params)
+                                   :schedule (cond-> {:every (keyword every)}
+                                               at (assoc :at at)
+                                               on (assoc :on (keyword on)))
+                                   :description (str "workflow " name " (" (subs (str (:id b)) 0 8) ")")})]
                 {:schedule (str id) :workflow (str (:slug r) "/" name) :bundle (str (:id b))
                  :agent agent})))}
 
@@ -1134,18 +1186,17 @@
              [:as {:optional true} [:string {:description "the frozen bundle's name (default <name>-frozen)"}]]]
     :impl (fn [daemon {:keys [room name as]}]
             (when-let [r (resolve-room daemon room)]
-              (in-ctx daemon
-                      (let [files (room-wf/bundle-files r name)
-                            b (room-wf/bundle name files)
-                            as (or as (str name "-frozen"))
-                            atts (attempts/attempts r {:environment-id (keyword "room-workflow" name) :limit 200})
-                            fetched (keep #(get-in % [:attempt/evidence :fetched]) atts)
-                            pages (room-wf/frozen-pages fetched)
-                            frozen (room-wf/freeze b files pages)]
-                        (catalog/seed! r (into {} (map (fn [[p t]] [(str "/workflows/" as "/" p) t])) frozen))
-                        (let [fb (room-wf/bundle as frozen)]
-                          {:frozen (str (:slug r) "/" as) :bundle (str (:id fb))
-                           :pages (count pages) :from-attempts (count fetched)})))))}
+              (let [files (room-wf/bundle-files r name)
+                    b (room-wf/bundle name files)
+                    as (or as (str name "-frozen"))
+                    atts (attempts/attempts r {:environment-id (keyword "room-workflow" name) :limit 200})
+                    fetched (keep #(get-in % [:attempt/evidence :fetched]) atts)
+                    pages (room-wf/frozen-pages fetched)
+                    frozen (room-wf/freeze b files pages)]
+                (catalog/seed! r (into {} (map (fn [[p t]] [(str "/workflows/" as "/" p) t])) frozen))
+                (let [fb (room-wf/bundle as frozen)]
+                  {:frozen (str (:slug r) "/" as) :bundle (str (:id fb))
+                   :pages (count pages) :from-attempts (count fetched)}))))}
 
    :catalog/check
    {:doc (str "Check a workflow bundle in a room (workflows/<name>/: workflow.edn, checker.clj, "
@@ -1158,7 +1209,7 @@
              [:answer {:optional true} [:map-of :string :string]]]
     :impl (fn [daemon {:keys [room name answer]}]
             (when-let [r (resolve-room daemon room)]
-              (let [files (in-ctx daemon (room-wf/bundle-files r name))
+              (let [files (room-wf/bundle-files r name)
                     problems (room-wf/check-files files)]
                 (if (seq problems)
                   {:ok false :problems problems}
@@ -1182,7 +1233,7 @@
     :schema [:map [:job [:string {:description "job id"}]]
              [:wait-ms {:optional true} [:int {:min 0 :max 25000 :description "wait up to this long (default 0)"}]]]
     :impl (fn [daemon {:keys [job wait-ms]}]
-            (or (some-> (in-ctx daemon (jobs/status (uuid-arg job) (or wait-ms 0)))
+            (or (some-> (jobs/status (uuid-arg job) (or wait-ms 0))
                         (#(let [p (job-progress daemon %)]
                             (cond-> (job-data daemon % true) p (assoc :progress p)))))
                 (throw (ex-info (str "No job " job) {:type ::no-job}))))}
@@ -1194,7 +1245,7 @@
     :schema [:map [:room {:optional true} Room]]
     :impl (fn [daemon {:keys [room]}]
             (let [r (when room (resolve-room daemon room))]
-              (mapv #(job-data daemon %) (in-ctx daemon (if r (jobs/jobs r) (jobs/jobs))))))}
+              (mapv #(job-data daemon %) (if r (jobs/jobs r) (jobs/jobs)))))}
 
    :attempt/list
    {:doc "Certified Attempts of a room, newest first — each a leaderboard row: agent, environment, reward, checks, the bill."
@@ -1206,12 +1257,11 @@
              [:status {:optional true} [:string {:description "completed | failed | cancelled"}]]]
     :impl (fn [daemon {:keys [room limit environment model status]}]
             (when-let [r (resolve-room daemon room)]
-              (in-ctx daemon
-                      (mapv attempt-data
-                            (attempts/attempts r (cond-> {:limit (or limit 50)}
-                                                   environment (assoc :environment-id (keyword environment))
-                                                   model (assoc :model model)
-                                                   status (assoc :status (keyword status))))))))}
+              (mapv attempt-data
+                    (attempts/attempts r (cond-> {:limit (or limit 50)}
+                                           environment (assoc :environment-id (keyword environment))
+                                           model (assoc :model model)
+                                           status (assoc :status (keyword status)))))))}
 
    :review/list
    {:doc (str "Reviews of a room's retained worlds, newest first: the world, its checks (each passed "
@@ -1225,24 +1275,23 @@
              [:limit {:optional true} [:int {:description "max reviews (default 50)"}]]]
     :impl (fn [daemon {:keys [room decision run limit]}]
             (when-let [r (resolve-room daemon room)]
-              (in-ctx daemon
-                      (mapv (fn [rv]
-                              (cond-> {:id (str (:review/id rv))
-                                       :world (:review/world rv)
-                                       :state_token (:review/state-token rv)
-                                       :decision (name (:review/decision rv))
-                                       :reasons (vec (:review/reasons rv))
-                                       :checks (mapv (fn [c] {:check (pr-str (:check c)) :passed (boolean (:pass? c))
-                                                              :evidence (pr-str (:evidence c))})
-                                                     (:review/checks rv))
-                                       :reviewed_at (str (.toInstant ^java.util.Date (:review/reviewed-at rv)))}
-                                (:review/effective-policy rv) (assoc :effective_policy (:review/effective-policy rv))
-                                (:review/run-id rv) (assoc :run (str (:review/run-id rv)))
-                                (:review/verdict rv) (assoc :verdict (update (:review/verdict rv) :review/verdict name))
-                                (:review/spot-check? rv) (assoc :spot_check true)))
-                            (review/reviews r (cond-> {:limit (or limit 50)}
-                                                decision (assoc :decision (keyword decision))
-                                                run (assoc :run-id (or (parse-uuid run) (throw (ex-info (str "Not a Run id: " run) {:run run}))))))))))}
+              (mapv (fn [rv]
+                      (cond-> {:id (str (:review/id rv))
+                               :world (:review/world rv)
+                               :state_token (:review/state-token rv)
+                               :decision (name (:review/decision rv))
+                               :reasons (vec (:review/reasons rv))
+                               :checks (mapv (fn [c] {:check (pr-str (:check c)) :passed (boolean (:pass? c))
+                                                      :evidence (pr-str (:evidence c))})
+                                             (:review/checks rv))
+                               :reviewed_at (str (.toInstant ^java.util.Date (:review/reviewed-at rv)))}
+                        (:review/effective-policy rv) (assoc :effective_policy (:review/effective-policy rv))
+                        (:review/run-id rv) (assoc :run (str (:review/run-id rv)))
+                        (:review/verdict rv) (assoc :verdict (update (:review/verdict rv) :review/verdict name))
+                        (:review/spot-check? rv) (assoc :spot_check true)))
+                    (review/reviews r (cond-> {:limit (or limit 50)}
+                                        decision (assoc :decision (keyword decision))
+                                        run (assoc :run-id (or (parse-uuid run) (throw (ex-info (str "Not a Run id: " run) {:run run})))))))))}
 
    :attempt/export
    {:doc (str "A room's certified Attempts as trajectories, training and analysis data: the task, "
@@ -1265,11 +1314,10 @@
                                       #"^[A-Za-z0-9][A-Za-z0-9._-]*\.jsonl$"]]]
     :impl (fn [daemon {:keys [room limit environment min-reward file]}]
             (when-let [r (resolve-room daemon room)]
-              (let [ts (in-ctx daemon
-                               (trajectory/trajectories
-                                r (cond-> {:limit (or limit (if file 1000 20))}
-                                    environment (assoc :environment-id (keyword environment))
-                                    min-reward (assoc :min-reward min-reward))))]
+              (let [ts (trajectory/trajectories
+                        r (cond-> {:limit (or limit (if file 1000 20))}
+                            environment (assoc :environment-id (keyword environment))
+                            min-reward (assoc :min-reward min-reward)))]
                 (if file
                   (let [path (paths/path (str "exports/" file))]
                     {:file path :count (trajectory/write-jsonl! path ts)})
@@ -1282,10 +1330,9 @@
     :schema [:map [:room Room] [:id [:string {:description "attempt id"}]]]
     :impl (fn [daemon {:keys [room id]}]
             (when-let [r (resolve-room daemon room)]
-              (in-ctx daemon
-                      (attempt-data (some-> (:store r)
-                                            (rstore/-load-attempt (rstore/conversation-id r) (uuid-arg id)))
-                                    {:full? true}))))}
+              (attempt-data (some-> (:store r)
+                                    (rstore/-load-attempt (rstore/conversation-id r) (uuid-arg id)))
+                            {:full? true})))}
 
    :scorecard/list
    {:doc "Completed Scorecards of a room, newest first, each with its leaderboard (candidates ranked by reward, then cost per pass)."
@@ -1296,10 +1343,9 @@
              [:experiment {:optional true} [:string {:description "experiment id"}]]]
     :impl (fn [daemon {:keys [room limit experiment]}]
             (when-let [r (resolve-room daemon room)]
-              (in-ctx daemon
-                      (mapv scorecard-data
-                            (experiment/scorecards r (cond-> {:limit (or limit 20)}
-                                                       experiment (assoc :experiment-id (keyword experiment))))))))}
+              (mapv scorecard-data
+                    (experiment/scorecards r (cond-> {:limit (or limit 20)}
+                                               experiment (assoc :experiment-id (keyword experiment)))))))}
 
    :scorecard/detail
    {:doc (str "One Scorecard with every cell (candidate x environment x repetition: reward, pass, spend), each "
@@ -1315,25 +1361,24 @@
              [:baseline {:optional true} [:string {:description "candidate to compare the others against (default: the top of the leaderboard for `comparison`; for `paired` every pair, beyond five candidates each against the best)"}]]]
     :impl (fn [daemon {:keys [room id baseline]}]
             (when-let [r (resolve-room daemon room)]
-              (in-ctx daemon
-                      (scorecard-data (experiment/scorecard r (uuid-arg id))
-                                      {:full? true :compare? true :baseline baseline
-                                       :load-attempt (when-let [st (:store r)]
-                                                       #(rstore/-load-attempt st (rstore/conversation-id r) %))}))))}
+              (scorecard-data (experiment/scorecard r (uuid-arg id))
+                              {:full? true :compare? true :baseline baseline
+                               :load-attempt (when-let [st (:store r)]
+                                               #(rstore/-load-attempt st (rstore/conversation-id r) %))})))}
 
    :agent/list
    {:doc "List all agents (durable — includes offline), with model/provider/status."
     :authz {:action :read :resource on-global}
     :kind :read
     :schema [:map]
-    :impl (fn [daemon _] (in-ctx daemon (vec (aops/list-agents))))}
+    :impl (fn [daemon _] (vec (aops/list-agents)))}
 
    :agent/config
    {:doc "An agent's full configuration (model, provider, tags, prompt source)."
     :authz {:action :read :resource on-agent}
     :kind :read
     :schema [:map [:id AgentId]]
-    :impl (fn [daemon {:keys [id]}] (in-ctx daemon (aops/get-agent (keyword id))))}
+    :impl (fn [daemon {:keys [id]}] (aops/get-agent (keyword id)))}
 
    :room/stats
    {:doc "A room's stats — message count, cost, agents, fork count, last-active."
@@ -1341,7 +1386,7 @@
     :schema [:map [:room Room]]
     :impl (fn [daemon {:keys [room]}]
             (when-let [r (resolve-room daemon room)]
-              (in-ctx daemon (stats/room-stats r))))}
+              (stats/room-stats r)))}
 
    :room/detail
    {:doc "A room's identity + lineage — title, parent, fork status, participants."
@@ -1349,16 +1394,15 @@
     :schema [:map [:room Room]]
     :impl (fn [daemon {:keys [room]}]
             (when-let [r (resolve-room daemon room)]
-              (in-ctx daemon
-                      {:id           (id->str (:id r))
-                       :slug         (:slug r)
-                       :title        (or (:title r) (name (:id r)))
-                       :parent-id    (some-> (:parent-id r) id->str)
-                       :fork?        (forks/fork? r)
-                       :forked-from  (some-> (:meta r) deref :forked-from id->str)
-                       :participants (->> (some-> (:participants r) deref keys)
-                                          (remove #(str/starts-with? (name %) "_"))
-                                          (mapv id->str))})))}
+              {:id           (id->str (:id r))
+               :slug         (:slug r)
+               :title        (or (:title r) (name (:id r)))
+               :parent-id    (some-> (:parent-id r) id->str)
+               :fork?        (forks/fork? r)
+               :forked-from  (some-> (:meta r) deref :forked-from id->str)
+               :participants (->> (some-> (:participants r) deref keys)
+                                  (remove #(str/starts-with? (name %) "_"))
+                                  (mapv id->str))}))}
 
    ;; ---- a room's workspace files (dvergr.rooms.files) ----
    :room/files
@@ -1398,7 +1442,7 @@
     :schema [:map [:room Fork]]
     :impl (fn [daemon {:keys [room]}]
             (when-let [r (resolve-room daemon room)]
-              (in-ctx daemon (forks/fork-diff r))))}
+              (forks/fork-diff r)))}
 
    :models/list
    {:doc "Available LLM models (for agent configuration): id, name, provider, context."
@@ -1406,8 +1450,7 @@
     :kind :read
     :schema [:map]
     :impl (fn [daemon _]
-            (in-ctx daemon
-                    (mapv #(select-keys % [:id :name :provider :context]) (reg/list-models))))}
+            (mapv #(select-keys % [:id :name :provider :context]) (reg/list-models)))}
 
    :system/stats
    {:doc "Whole-system rollup — room count, message count, agents online, total cost."
@@ -1415,7 +1458,7 @@
     :kind :read
     :schema [:map]
     :impl (fn [daemon _]
-            (in-ctx daemon (stats/system-stats)))}
+            (stats/system-stats))}
 
    ;; ---- writes (tools) ----
    :room/post
@@ -1438,9 +1481,8 @@
                                                      ::principal/denied 403 {:as as})
                                :else (principal/actor p))]
               (when-let [r (resolve-room daemon room)]
-                (in-ctx daemon
-                        (d/post! r (d/message poster (d/room-target r) text nil {:role :user}))
-                        {:posted true :room (id->str (:id r))}))))}
+                (do (d/post! r (d/message poster (d/room-target r) text nil {:role :user}))
+                    {:posted true :room (id->str (:id r))}))))}
 
    :room/create
    {:doc (str "Create a new room. An existing slug is refused (409), except that the principal "
@@ -1453,15 +1495,14 @@
              [:slug {:optional true} :string]
              [:agents {:optional true} [:vector {:description "agent ids to join"} :string]]]
     :impl (fn [daemon {:keys [title slug agents]}]
-            (in-ctx daemon
-                    (let [sl (or slug (slugify title))]
-                      (when (= :new (creation sl))
+            (let [sl (or slug (slugify title))]
+              (when (= :new (creation sl))
                         ;; create-room! returns the room-id keyword; look the live Room up.
-                        (provisioned! sl #(rooms/create-room! (cond-> {:title title :slug sl}
-                                                                agents (assoc :agent-ids (mapv keyword agents))))))
-                      (let [rd (room-data (rreg/lookup (keyword sl)))]
-                        (created! daemon [:room (or (:id rd) sl)])
-                        rd))))}
+                (provisioned! sl #(rooms/create-room! (cond-> {:title title :slug sl}
+                                                        agents (assoc :agent-ids (mapv keyword agents))))))
+              (let [rd (room-data (rreg/lookup (keyword sl)))]
+                (created! daemon [:room (or (:id rd) sl)])
+                rd)))}
 
    :room/delete
    {:doc (str "Delete a room: close it and archive it, so it is neither listed nor started again. "
@@ -1469,12 +1510,16 @@
               "it back, room_purge removes it for good.")
     :authz {:action :admin} ;; archives the room (dvergr.authority: deleting is :admin)
     :kind :write
-    :schema [:map [:room Room]]
-    :impl (fn [daemon {:keys [room]}]
+    :schema [:map [:room Room]
+             [:discard-forks {:optional true}
+              [:boolean {:description "discard the room's unsettled forks first (a room with unsettled forks is refused otherwise)"}]]]
+    :impl (fn [daemon {:keys [room discard-forks]}]
             (when-let [r (resolve-room daemon room)]
-              (let [{:keys [ok? error]} (in-ctx daemon (rooms/archive-room! r))]
+              (let [{:keys [ok? error forks]} (rooms/archive-room! r {:discard-forks? (boolean discard-forks)})]
                 (when-not ok?
-                  (throw (ex-info (str "Could not archive " room ": " error) {:type ::archive-failed :room room})))
+                  (throw (ex-info (str "Could not archive " room ": " error)
+                                  (cond-> {:type ::archive-failed :room room}
+                                    forks (assoc :forks (mapv id->str forks))))))
                 {:deleted (id->str (:id r)) :archived true})))}
 
    :room/unarchive
@@ -1483,10 +1528,10 @@
     :kind :write
     :schema [:map [:room [:string {:description "slug of the archived room"}]]]
     :impl (fn [daemon {:keys [room]}]
-            (let [{:keys [ok? error]} (in-ctx daemon (rooms/unarchive-room! (:execution-ctx daemon) room))]
+            (let [{:keys [ok? error]} (rooms/unarchive-room! room)]
               (when-not ok?
                 (throw (ex-info (str "Could not unarchive " room ": " error) {:type ::unarchive-failed :room room})))
-              (in-ctx daemon (room-data (rreg/lookup (rstore/slug->room-id room))))))}
+              (room-data (rreg/lookup (rstore/slug->room-id room)))))}
 
    :room/purge
    {:doc (str "Remove an archived room for good: its registry entry and the stores it owns "
@@ -1500,7 +1545,7 @@
     :impl (fn [daemon {:keys [room confirm]}]
             (when-not (= room confirm)
               (throw (ex-info "confirm must repeat the room's slug" {:type ::purge-unconfirmed :room room})))
-            (let [{:keys [ok? error owned-systems-removed]} (in-ctx daemon (rooms/purge-room! room))]
+            (let [{:keys [ok? error owned-systems-removed]} (rooms/purge-room! room)]
               (when-not ok?
                 (throw (ex-info (str "Could not purge " room ": " error) {:type ::purge-failed :room room})))
               ;; the slug is free again: no claim outlives its room
@@ -1555,14 +1600,14 @@
              [:room {:optional true} Room]
              [:attempts {:optional true} [:int {:min 1 :max 8 :description "attempts per model (default 1)"}]]
              [:models {:optional true} [:vector {:description "model ids or aliases (default: the configured default)"} :string]]
-             [:budget-dollars {:optional true} [:double {:description "budget per attempt in USD (default 0.50)"}]]
+             [:budget-dollars {:optional true} (budget-dollars "budget per attempt in USD (default a room workflow's workflow.edn :budget-dollars, else 0.50)")]
              [:timeout-ms {:optional true} [:int {:description "per attempt (default 10 minutes)"}]]
              [:parallelism {:optional true} [:int {:min 1 :max 8 :description "attempts running at once (default 4)"}]]]
     :impl (fn [daemon {:keys [workflow room] :as args}]
             (let [wf (get catalog/workflows (keyword workflow))
                   [_ source name] (when-not wf (re-find #"^([^/]+)/([^/]+)$" workflow))
                   source-room (when source (resolve-room daemon source))
-                  bundle (when source-room (in-ctx daemon (room-wf/read-bundle source-room name)))
+                  bundle (when source-room (room-wf/read-bundle source-room name))
                   wf (or wf (when bundle {:id (keyword source name) :title (get-in bundle [:definition :title])})
                          (catalog/lookup workflow))
                   benchmark? (and (nil? room) (nil? bundle))
@@ -1570,13 +1615,12 @@
                       (if room (resolve-room daemon room) source-room)
                       (let [slug (str "bench-" (slugify (subs (str (:id wf)) 1)) "-"
                                       (subs (str (random-uuid)) 0 8))]
-                        (in-ctx daemon
-                                (rooms/create-room! {:title (str (:title wf) " (benchmark)") :slug slug})
-                                (let [r (rreg/lookup (keyword slug))]
-                                  (created! daemon [:room (id->str (:id r))])
-                                  (catalog/seed! r ((get-in wf [:benchmark :fixtures])))
-                                  r))))
-                  plan (if bundle (room-wf/plan bundle {}) (catalog/plan wf {:benchmark? benchmark?}))]
+                        (do (rooms/create-room! {:title (str (:title wf) " (benchmark)") :slug slug})
+                            (let [r (rreg/lookup (keyword slug))]
+                              (created! daemon [:room (id->str (:id r))])
+                              (catalog/seed! r ((get-in wf [:benchmark :fixtures])))
+                              r))))
+                  plan (if bundle (room-wf/plan bundle (select-keys args [:models])) (catalog/plan wf {:benchmark? benchmark?}))]
               (when r
                 (-> (start-workflow-job daemon r "catalog/start"
                                         (merge plan
@@ -1616,15 +1660,16 @@
              [:parallelism {:optional true} [:int {:min 1 :max 16 :description "attempts at a time (default 1)"}]]
              [:params {:optional true} [:map-of {:description "a room workflow's task parameters, over its workflow.edn :params"} :keyword :any]]
              [:prompt {:optional true} [:string {:description "the candidates' system prompt (default the workflow's)"}]]
-             [:budget-dollars {:optional true} [:double {:description "budget per attempt in USD (default 0.50)"}]]
-             [:timeout-ms {:optional true} [:int {:description "per attempt (default 10 minutes)"}]]]
+             [:budget-dollars {:optional true} (budget-dollars "budget per attempt in USD (default a room workflow's workflow.edn :budget-dollars, else 0.50)")]
+             [:timeout-ms {:optional true} [:int {:description "per attempt (default 10 minutes)"}]]
+             [:max-model-steps {:optional true} [:int {:min 1 :max 256 :description "model steps per attempt, the candidates' bound (default a room workflow's workflow.edn :max-model-steps, else 128)"}]]]
     :impl (fn [daemon {:keys [workflow models repetitions room] :as args}]
             (let [wf (or (get catalog/workflows (keyword workflow))
                          ;; a workflow defined in a room: "<room>/<name>"
                          (let [[_ rref n] (re-find #"^([^/]+)/([^/]+)$" workflow)
                                r (or (some->> rref (resolve-room daemon))
                                      (catalog/lookup workflow))
-                               b (in-ctx daemon (room-wf/read-bundle r n))]
+                               b (room-wf/read-bundle r n)]
                            {:id (keyword (:slug r) n)
                             :title (get-in b [:definition :title])
                             :experiment-plan #(room-wf/experiment-plan b %)}))
@@ -1641,7 +1686,8 @@
                   _ (when (and exp-name (not (re-matches #"[a-z0-9][a-z0-9-]{0,63}" exp-name)))
                       (op-error! (str "An experiment name is lowercase letters, digits and dashes: " exp-name)
                                  ::invalid-experiment 400 {:name exp-name}))
-                  plan (plan-fn (cond-> (cond-> (select-keys args [:models :budget-dollars :timeout-ms :cases :params :prompt])
+                  plan (plan-fn (cond-> (cond-> (select-keys args [:models :budget-dollars :timeout-ms :max-model-steps
+                                                                   :cases :params :prompt])
                                           (:case-ids args) (assoc :cases (vec (:case-ids args))))
                                   (:environments args) (assoc :n (:environments args))
                                   (:split args) (assoc :split (keyword (:split args)))
@@ -1649,47 +1695,54 @@
                                   (:prose args) (assoc :prose (:prose args))
                                   (:noise args) (assoc :noise (:noise args))))
                   slug (str "bench-" (slugify (subs (str (:id wf)) 1)) "-" (subs (str (random-uuid)) 0 8))
-                  r (in-ctx daemon
-                            (rooms/create-room! {:title (str (:title wf) " (benchmark)") :slug slug})
-                            (doto (rreg/lookup (keyword slug))
-                              (#(created! daemon [:room (id->str (:id %))]))))
+                  r (do (rooms/create-room! {:title (str (:title wf) " (benchmark)") :slug slug})
+                        (doto (rreg/lookup (keyword slug))
+                          (#(created! daemon [:room (id->str (:id %))]))))
                   exp (runner/experiment-def (assoc plan :id (keyword (or exp-name slug))
                                                     :repetitions (or repetitions 1)
                                                     ;; the host's versions: a resume never mixes two
                                                     :metadata (merge (:metadata plan) (runner/runtime-identity models))))
+                  ;; Retries can leave several receipts for one cell. Keep this
+                  ;; invocation's count alongside its bounded job plan.
+                  outcome (volatile! nil)
+                  record-outcome! (fn [{:keys [scorecard]}]
+                                    (vreset! outcome {:scorecard (:scorecard/content-id scorecard)
+                                                      :failed-cells (get-in scorecard [:incomplete :cells] 0)}))
                   ;; no new cell once the run has taken its share of a
                   ;; subscription window (the user's own quota)
                   plan (cond-> (assoc plan :admit (runner/admit-for models))
                          (:parallelism args) (assoc :parallelism (:parallelism args)))]
-              (-> (in-ctx daemon
-                          (doto
-                           (if control
+              (-> (doto
+                   (if control
                             ;; The records in `control`, the worlds forked from `r`.
-                             (jobs/start! control (job-opts {:kind :experiment :ctx (:ctx r)})
-                                          #(runner/run-in control (assoc plan :experiment exp :parent-run %
-                                                                         :world-parent r))
+                     (jobs/start! control (job-opts {:kind :experiment :ctx (:ctx r)})
+                                  #(runner/run-in control (assoc plan :experiment exp :parent-run %
+                                                                 :world-parent r))
+                                  :finish record-outcome!
                                          ;; an allowance stopped it: running again resumes
-                                          :reason-of refused-reason
+                                  :reason-of refused-reason
                                          ;; The fixture room's work is done once the job is
                                          ;; over (every cell's world settled, every record in
                                          ;; `control`): retire it, keeping its history.
-                                          :settled (fn [_ _]
-                                                     (let [{:keys [ok? error]} (in-ctx daemon (rooms/archive-room! r))]
-                                                       (when-not ok?
-                                                         (tel/log! {:level :warn :id ::fixture-room-not-archived
-                                                                    :data {:room (id->str (:id r)) :error error}}
-                                                                   "A benchmark's fixture room could not be archived")
-                                                         (throw (ex-info "Benchmark fixture retirement was not acknowledged"
-                                                                         {:type ::fixture-retirement-unconfirmed
-                                                                          :room (:id r) :error error}))))))
-                             (jobs/start! r (job-opts {:kind :experiment})
-                                          #(runner/run-in r (assoc plan :experiment exp :parent-run %))
-                                          :reason-of refused-reason))
-                            (#(do (swap! job-experiments assoc (:id %) (:experiment/content-id exp))
-                                  (swap! job-cells assoc (:id %)
-                                         (* (count (:experiment/candidates exp))
-                                            (count (get-in exp [:experiment/dataset :dataset/environments]))
-                                            (:experiment/repetitions exp)))))))
+                                  :settled (fn [_ _]
+                                             (let [{:keys [ok? error]} (rooms/archive-room! r)]
+                                               (when-not ok?
+                                                 (tel/log! {:level :warn :id ::fixture-room-not-archived
+                                                            :data {:room (id->str (:id r)) :error error}}
+                                                           "A benchmark's fixture room could not be archived")
+                                                 (throw (ex-info "Benchmark fixture retirement was not acknowledged"
+                                                                 {:type ::fixture-retirement-unconfirmed
+                                                                  :room (:id r) :error error}))))))
+                     (jobs/start! r (job-opts {:kind :experiment})
+                                  #(runner/run-in r (assoc plan :experiment exp :parent-run %))
+                                  :finish record-outcome!
+                                  :reason-of refused-reason))
+                    (#(remember-job-plan! (:id %)
+                                          {:experiment (:experiment/content-id exp)
+                                           :outcome outcome
+                                           :cells (* (count (:experiment/candidates exp))
+                                                     (count (get-in exp [:experiment/dataset :dataset/environments]))
+                                                     (:experiment/repetitions exp))})))
                   (->> (job-data daemon))
                   (assoc :op "catalog/benchmark" :task workflow :models models
                          ;; its ExperimentDef: experiment_report {room, experiment}
@@ -1706,7 +1759,7 @@
     :kind :write
     :schema [:map [:job [:string {:description "job id"}]]]
     :impl (fn [daemon {:keys [job]}]
-            (or (some->> (in-ctx daemon (jobs/cancel! (uuid-arg job))) (job-data daemon))
+            (or (some->> (jobs/cancel! (uuid-arg job)) (job-data daemon))
                 (throw (ex-info (str "No job " job) {:type ::no-job}))))}
 
    :room/fork
@@ -1716,10 +1769,10 @@
     :schema [:map [:room Room]]
     :impl (fn [daemon {:keys [room]}]
             (when-let [r (resolve-room daemon room)]
-              (let [f (room-result daemon (in-ctx daemon (forks/fork! r)))]
+              (let [f (room-result daemon (forks/fork! r))]
                 ;; a fork whose grant failed is discarded: a retry forks anew
                 (created! daemon [:room (:id f)]
-                          #(in-ctx daemon (some-> (resolve-room daemon (:id f)) forks/discard!)))
+                          #(some-> (resolve-room daemon (:id f)) forks/discard!))
                 f)))}
 
    :room/merge
@@ -1737,22 +1790,22 @@
               [:string {:description "the fork state token the merge was decided on"}]]]
     :impl (fn [daemon {:keys [room expect-state]}]
             (when-let [r (resolve-room daemon room)]
-              (in-ctx daemon
-                      ;; checked early for a clear error, and again inside the merge
-                      ;; (`forks/merge!`): nothing changes between the check and the merge
-                      (when expect-state
-                        (let [now (forks/state-token r)]
-                          (when (not= expect-state now)
-                            (throw (ex-info (str "Fork " (id->str (:id r)) " changed since it was reviewed"
-                                                 " (reviewed " expect-state ", now " now "); review it again")
-                                            {:type ::fork-changed :expected expect-state :actual now})))))
-                      (let [{:keys [ok? error] :as res} (forks/reconcile-merge! r :expect-state expect-state)]
-                        (when-not ok?
-                          (throw (ex-info (str "Merge of " (id->str (:id r)) " failed: " error)
-                                          {:type ::merge-failed :error error})))
-                        (cond-> {:merged (id->str (:id r))}
-                          (:parent-slug res) (assoc :into (:parent-slug res))
-                          (:reconciled res) (assoc :reconciled (:reconciled res)))))))}
+              (do (when (and expect-state (not (forks/merge-recovery? r)))
+                    (let [now (forks/state-token r)]
+                      (when (not= expect-state now)
+                        (throw (ex-info (str "Fork " (id->str (:id r)) " changed since it was reviewed"
+                                             " (reviewed " expect-state ", now " now "); review it again")
+                                        {:type ::fork-changed :expected expect-state :actual now})))))
+                  (let [{:keys [ok? error settlement] :as res} (forks/reconcile-merge! r :expect-state expect-state)]
+                    (when-not ok?
+                      (if (= :merged (:decision settlement))
+                        (op-error! (str "Merge of " (id->str (:id r)) " requires teardown recovery")
+                                   ::merge-recovery-required 409 {:room (id->str (:id r)) :settlement settlement})
+                        (throw (ex-info (str "Merge of " (id->str (:id r)) " failed: " error)
+                                        {:type ::merge-failed :error error}))))
+                    (cond-> {:merged (id->str (:id r))}
+                      (:parent-slug res) (assoc :into (:parent-slug res))
+                      (:reconciled res) (assoc :reconciled (:reconciled res)))))))}
 
    :room/review
    {:doc "What a reviewer decides a merge on: the fork's tier (trivial, reviewable, conflict), a per-system summary of its changes, the conflict count, and its state token for room_merge's expect-state."
@@ -1760,7 +1813,7 @@
     :schema [:map [:room Fork]]
     :impl (fn [daemon {:keys [room]}]
             (when-let [r (resolve-room daemon room)]
-              (in-ctx daemon (workflow/review (:id r)))))}
+              (workflow/review (:id r))))}
 
    :room/write
    {:doc (str "Write files into a room's workspace as ONE commit of its repository: `files` maps a path "
@@ -1794,9 +1847,8 @@
     :impl (fn [daemon {:keys [room files message]}]
             (files-op daemon room
                       (fn [r]
-                        (in-ctx daemon
-                                (assoc (room-files/write! r files {:message message})
-                                       :room (id->str (:id r)))))))}
+                        (assoc (room-files/write! r files {:message message})
+                               :room (id->str (:id r))))))}
 
    :room/import
    {:doc (str "Create a room from a Git repository: its workspace is a clone of a local checkout "
@@ -1813,7 +1865,7 @@
             (let [grant! #(created! daemon [:room (or (some-> (resolve-room daemon room) :id id->str) room)])]
               (if (= :retry (creation room))
                 (do (grant!) {:room room :retried true})
-                (doto (provisioned! room #(in-ctx daemon (room-repo/import-room! {:slug room :title title :source source :branch branch})))
+                (doto (provisioned! room #(room-repo/import-room! {:slug room :title title :source source :branch branch}))
                   ((fn [_] (grant!)))))))}
 
    :room/export
@@ -1824,7 +1876,7 @@
     :schema [:map [:room Room]]
     :impl (fn [daemon {:keys [room]}]
             (when-let [r (resolve-room daemon room)]
-              (in-ctx daemon (room-repo/export r))))}
+              (room-repo/export r)))}
 
    :room/discard
    {:doc "Discard a fork without merging."
@@ -1833,12 +1885,14 @@
     :schema [:map [:room Fork]]
     :impl (fn [daemon {:keys [room]}]
             (when-let [r (resolve-room daemon room)]
-              (in-ctx daemon
-                      (let [{:keys [ok? error]} (forks/discard! r)]
-                        (when-not ok?
-                          (op-error! (str "Discard of " (id->str (:id r)) " refused: " error)
-                                     ::discard-refused 409 {:error error}))
-                        {:discarded (id->str (:id r))}))))}
+              (let [{:keys [ok? error settlement]} (forks/discard! r)]
+                (when-not ok?
+                  (if (= :discarded (:decision settlement))
+                    (op-error! (str "Discard of " (id->str (:id r)) " requires teardown recovery")
+                               ::discard-recovery-required 409 {:room (id->str (:id r)) :settlement settlement})
+                    (op-error! (str "Discard of " (id->str (:id r)) " refused: " error)
+                               ::discard-refused 409 {:error error})))
+                {:discarded (id->str (:id r))})))}
 
    :agent/create
    {:doc (str "Create an agent (provision a durable row + bring it online). `tools`: the agent's tool "
@@ -1855,17 +1909,16 @@
               (let [kid (keyword id)
                     ;; the typed shape, whatever surface sent it; refused before any write
                     fields (fields/normalize (dissoc args :id))]
-                (in-ctx daemon
-                        (when (aops/get-agent kid)
-                          (op-error! (str "Agent " id " already exists") ::agent-exists 409 {:id id}))
-                        (when-not ((requiring-resolve 'dvergr.orchestration.daemon/provision-agent!)
-                                   daemon (assoc fields :id kid))
-                          (op-error! (str "Could not create agent " id ": no system database")
-                                     ::create-failed 500 {:id id}))
-                        (created! daemon [:agent id]
+                (do (when (aops/get-agent kid)
+                      (op-error! (str "Agent " id " already exists") ::agent-exists 409 {:id id}))
+                    (when-not ((load/resolve! 'dvergr.orchestration.daemon/provision-agent!)
+                               daemon (assoc fields :id kid))
+                      (op-error! (str "Could not create agent " id ": no system database")
+                                 ::create-failed 500 {:id id}))
+                    (created! daemon [:agent id]
                                   ;; an agent whose grant failed is removed: a retry creates it anew
-                                  #(aops/delete-agent! kid))
-                        {:created id}))))}
+                              #(aops/delete-agent! kid))
+                    {:created id}))))}
 
    :agent/update
    {:doc (str "Update an agent's config (partial patch: model/provider/tags/prompt/…, and `tools`: "
@@ -1876,10 +1929,9 @@
     :schema [:map [:id AgentId] [:patch (fields/update-schema)]]
     :impl (fn [daemon {:keys [id patch]}]
             (let [patch (fields/normalize patch)]
-              (in-ctx daemon
-                      (when-not (aops/update-agent! (keyword id) patch)
-                        (op-error! (str "Unknown agent: " id) ::no-agent 404 {:id id}))
-                      {:updated id})))}
+              (do (when-not (aops/update-agent! (keyword id) patch)
+                    (op-error! (str "Unknown agent: " id) ::no-agent 404 {:id id}))
+                  {:updated id})))}
 
    :agent/open
    {:doc "Open (ensure) a direct-message room with an agent; returns the room."
@@ -1896,9 +1948,8 @@
                               (subs (str (java.util.UUID/nameUUIDFromBytes (.getBytes (creator-of p) "UTF-8"))) 0 8)))
                   ;; claimed before the room exists: nobody else's room by that name
                   _ (when own? (creation slug))
-                  open! #(in-ctx daemon
-                                 ((requiring-resolve 'dvergr.orchestration.daemon/ensure-agent-room!)
-                                  daemon (keyword id) (when own? {:slug slug})))
+                  open! #((load/resolve! 'dvergr.orchestration.daemon/ensure-agent-room!)
+                          daemon (keyword id) (when own? {:slug slug}))
                   r (room-result daemon (if own? (provisioned! slug open!) (open!)))]
               (when (and r own?)
                 ;; its own room by construction: granted on every open (idempotent)
@@ -1913,13 +1964,12 @@
     :impl (fn [daemon {:keys [room agent]}]
             (let [r (or (resolve-room daemon room)
                         (op-error! (str "No room " room) ::no-room 404 {:room room}))]
-              (in-ctx daemon
-                      (let [aid (keyword agent)
-                            cfg (or ((requiring-resolve 'dvergr.orchestration.daemon/agent-join-config) daemon aid)
-                                    (op-error! (str "Unknown agent: " agent) ::no-agent 404 {:agent agent}))
-                            safe ((requiring-resolve 'dvergr.orchestration.daemon/resolve-safe-config) cfg)]
-                        ((requiring-resolve 'dvergr.orchestration.daemon/join-agent-to-room!) daemon safe r)
-                        {:invited agent :room (id->str (:id r))}))))}
+              (let [aid (keyword agent)
+                    cfg (or ((load/resolve! 'dvergr.orchestration.daemon/agent-join-config) daemon aid)
+                            (op-error! (str "Unknown agent: " agent) ::no-agent 404 {:agent agent}))
+                    safe ((load/resolve! 'dvergr.orchestration.daemon/resolve-safe-config) cfg)]
+                ((load/resolve! 'dvergr.orchestration.daemon/join-agent-to-room!) daemon safe r)
+                {:invited agent :room (id->str (:id r))})))}
 
    :agent/delete
    {:doc (str "Delete an agent — stop the live participant, then retract its row + persona. "
@@ -1928,13 +1978,10 @@
     :kind :write
     :schema [:map [:id AgentId]]
     :impl (fn [daemon {:keys [id]}]
-            (in-ctx daemon
-              ;; Stop the running agent first (the runtime half), then delete the
-              ;; durable half — the complete deletion every surface should do.
-                    (try ((requiring-resolve 'dvergr.orchestration.daemon/stop-agent!) daemon (keyword id))
-                         (catch Throwable _ nil))
-                    (aops/delete-agent! (keyword id))
-                    {:deleted id}))}})
+            (do (try ((load/resolve! 'dvergr.orchestration.daemon/stop-agent!) daemon (keyword id))
+                     (catch Throwable _ nil))
+                (aops/delete-agent! (keyword id))
+                {:deleted id}))}})
 
 ;; ============================================================================
 ;; Derivation helpers
@@ -2038,7 +2085,7 @@
   (case kind
     :room (when (some? x)
             (when-let [r (resolve-room daemon x)] {:room (id->str (:id r))}))
-    :job (when-let [{:keys [room owner]} (in-ctx daemon (some-> (uuid-arg x) jobs/owner))]
+    :job (when-let [{:keys [room owner]} (some-> (uuid-arg x) jobs/owner)]
            {:room (id->str (:id room)) :owner owner})
     nil))
 
@@ -2116,9 +2163,9 @@
    There is no default principal. A surface passes the one it authenticated
    (`dvergr.principal`); in-process code that holds the daemon (the REPL, the
    TUI, room-run, the experiment runner) passes `principal/local-principal`.
-   `daemon` is anything with the `:execution-ctx` the ops run in and, for
-   the seams, a `:config` with `:auth`: a host without a dvergr daemon passes
-   `{:execution-ctx ctx}` and configures the seams with `principal/configure!`."
+   `daemon` is the running daemon or any host map; the seams read its
+   `:config` `:auth`: a host without a dvergr daemon passes `{}` (or its
+   config) and configures the seams with `principal/configure!`."
   [daemon principal op args]
   (host-lifetime/call daemon
                       (fn []
@@ -2129,6 +2176,7 @@
                                      ::principal/denied 403 {:op op}))
                         (if-let [{:keys [impl]} (get (operations) op)]
                           (let [args (or args {})]
+                            (refuse-invalid-arguments! op args)
                             (authorize! daemon principal op args)
                             (let [result (binding [*principal* principal] (impl daemon args))
                                   filt (:filter (authz-decl op))]

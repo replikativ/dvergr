@@ -19,9 +19,11 @@
             [dvergr.agent.environment :as environment]
             [dvergr.agent.evaluation :as evaluation]
             [dvergr.agent.evaluators :as evaluators]
+            [dvergr.discourse :as d]
             [dvergr.agent.experiment :as experiment]
             [dvergr.agent.roster :as roster]
             [dvergr.agent.program :as program]
+            [dvergr.model.fake :as fake]
             [dvergr.model.providers :as providers]
             [dvergr.principal :as principal]
             [dvergr.resource :as resource]
@@ -32,7 +34,8 @@
             [dvergr.rooms.forks :as forks]
             [dvergr.tools :as tools]
             [hasch.core :as hasch]
-            [org.replikativ.spindel.engine.core :as ec]))
+            [org.replikativ.spindel.core :as spindel]
+            [dvergr.substrate.load :as load]))
 
 (def max-attempts
   "Attempts per model, and models per call: bounded, since every attempt is a
@@ -64,25 +67,29 @@
 
 (defn admit-model!
   "The same caller admission for candidates and reviewers. Registry aliases
-   are resolved before consulting the caller's model cap and host authorizer."
+   are resolved before consulting the caller's model cap and host authorizer.
+   A fake model (`dvergr.model.fake`) is refused unless enabled."
   [opts model]
   (let [policy (model-policy model)
         caller (:principal opts)]
+    (fake/admit! (:model policy) :candidate)
     (when caller
       (when-let [allowed (:principal/models caller)]
         (when-not (contains? (set (map registry/resolve-alias allowed)) (:model policy))
           (throw (ex-info "Model outside caller policy" {:model (:model policy)})))))
     (when (and caller (not (principal/local? caller)))
-      ((requiring-resolve 'dvergr.ops/check!) (:daemon opts) caller
-                                              {:op :workflow/start :action :use :resource [:model (:model policy)]
-                                               :resolved (when-let [room (:room opts)]
-                                                           {:room (if (keyword? room) (subs (str room) 1) (str room))})
-                                               :args {:model (:model policy)}}))
+      ((load/resolve! 'dvergr.ops/check!) (:daemon opts) caller
+                                          {:op :workflow/start :action :use :resource [:model (:model policy)]
+                                           :resolved (when-let [room (:room opts)]
+                                                       {:room (if (keyword? room) (subs (str room) 1) (str room))})
+                                           :args {:model (:model policy)}}))
     policy))
 
 (defn candidates
-  "AgentDefs, one per model: `{:team roster :ids [agent-id ...]}`."
-  [{:keys [models budget-dollars profile prompt] :as opts}]
+  "AgentDefs, one per model: `{:team roster :ids [agent-id ...]}`. Without
+   `:max-model-steps` the program's default bound applies and the AgentDef
+   has no such key, so existing AgentDefs keep their identity."
+  [{:keys [models budget-dollars max-model-steps profile prompt] :as opts}]
   (let [policies (if (seq models)
                    (mapv #(admit-model! opts %) models)
                    [(let [p (or (providers/default-spec)
@@ -101,8 +108,9 @@
                                            :prompt (or prompt default-prompt)
                                            :tools tool-set
                                            :model-policy policy
-                                           :program {:kind :llm
-                                                     :budget-dollars (or budget-dollars 0.50)}}))
+                                           :program (cond-> {:kind :llm
+                                                             :budget-dollars (or budget-dollars 0.50)}
+                                                      max-model-steps (assoc :max-model-steps max-model-steps))}))
                      (roster/make-roster {:id :workflow/candidates})
                      (map vector ids policies))]
     {:team team :ids ids}))
@@ -119,7 +127,7 @@
                 (cond-> {:id (:verifier/id ref) :version (:verifier/version ref)}
                   (:verifier/basis ref) (assoc :basis (:verifier/basis ref))))
     :limits {:timeout-ms (or timeout-ms (* 10 60 1000)) :cancel-timeout-ms 30000
-             :on-timeout :verdict}
+             :on-limit :verdict}
     :world (cond-> {:isolation :ctx :settlement :review}
              ;; the attempt world's effect handlers (dvergr.effects), e.g. a
              ;; search's speculative filter
@@ -152,7 +160,7 @@
                :state state}
         (seq uncommitted) (assoc :uncommitted uncommitted)))))
 
-(defn- review-fn [name] (requiring-resolve (symbol "dvergr.agent.review" name)))
+(defn- review-fn [name] (load/resolve! (symbol "dvergr.agent.review" name)))
 
 (defn- authority
   [room world opts run-id]
@@ -171,21 +179,21 @@
                  (some (fn [p]
                          (when p
                            (try
-                             ((requiring-resolve 'dvergr.ops/authorize!) daemon p op (merge {:room world} grant-args))
+                             ((load/resolve! 'dvergr.ops/authorize!) daemon p op (merge {:room world} grant-args))
                              p (catch Throwable _ nil))))
                        [caller delegated]))
         merge-p (choose :room/merge) discard-p (choose :room/discard)]
     {:merge? (boolean merge-p) :discard? (boolean discard-p)
      :close #(when token (principal/revoke-run-token! token))
+     ;; the settlement's own decision: refused once decided, or once its
+     ;; work (a settlement Run's task, `program/on-worker!`) was cancelled
      :invoke (fn [op args]
-               (program/with-worker-decision!
-                 (fn []
-                   (when (or ((review-fn "decision") room run-id)
-                             (.isInterrupted (Thread/currentThread))
-                             (and (:parent-run opts) (run/cancel-requested? (:parent-run opts))))
-                     (throw (ex-info "Settlement cancelled before decision" {})))
-                   ((requiring-resolve 'dvergr.ops/invoke) daemon
-                                                           (case op :room/merge merge-p :room/discard discard-p nil) op (merge args grant-args)))))}))
+               (when (or ((review-fn "decision") room run-id)
+                         (.isInterrupted (Thread/currentThread))
+                         (and (:parent-run opts) (run/cancel-requested? (:parent-run opts))))
+                 (throw (ex-info "Settlement cancelled before decision" {})))
+               ((load/resolve! 'dvergr.ops/invoke) daemon
+                                                   (case op :room/merge merge-p :room/discard discard-p nil) op (merge args grant-args)))}))
 
 (defn effective-policy
   "Bundle review is a request. The host adds the declared write scope and
@@ -323,7 +331,7 @@
 
 (defn- settle-on-worker! [room opts result]
   (if-not (:review opts)
-    (program/on-worker! room #(settle! room opts result))
+    (settle! room opts result)
     (let [run-id (:run/id result)
           world (get-in result [:run/result :run/world])]
       (or ((review-fn "decision") room run-id)
@@ -343,13 +351,13 @@
 
 (defn start
   "Start `task` `attempts` times for each of `models` on forks of `room`.
-   Returns `{:spin s :ctx c :finish f}`: `s` yields the evaluations (deref or
-   cancel it with `c` bound), `(f evaluations)` the rows `attempt!` returns.
-   Validates before starting anything.
+   Returns `{:task t :finish f}`: `t` is a task yielding the evaluations (a
+   child of the caller's run in a body; on the host a task in `room`'s
+   runtime, `spindel/value` it or `cancel-task!` it), `(f evaluations)` the rows
+   `attempt!` returns (host). Validates before starting anything.
 
-   The evaluations run in `room`'s own context (`c`), never a caller's: a Run's
-   supervisor delivers into its room's context, and a daemon room's context is
-   a child of the daemon's, so evaluating in the latter loses every wakeup.
+   The evaluations run in `room`'s world: their Runs' results are sources
+   there.
 
    At most `:parallelism` attempts (default 4) run at once. With `:parent-run`
    every attempt's Run is that Run's child (a job, `dvergr.jobs`).
@@ -370,17 +378,16 @@
         {:keys [team ids]} (candidates (assoc opts :room (:id room)))
         evaluator (or (:evaluator opts) completion-evaluator)
         env (environment-def task opts)
-        ctx (:ctx room)
         order (vec (for [id ids _ (range n)] id))]
-    {:ctx ctx
-     :spin (binding [ec/*execution-context* ctx]
-             (experiment/run-batches
-              (mapv #(evaluation/evaluate room team % env evaluator
-                                          (select-keys opts [:parent-run :hold?]))
+    {:task (d/owned-task
+            room
+            #(experiment/run-batches
+              (mapv (fn [id] (fn [] (evaluation/evaluate room team id env evaluator
+                                                         (select-keys opts [:parent-run :hold?]))))
                     order)
               (max 1 (or (:parallelism opts) 4))))
      :finish (fn [results]
-               (binding [ec/*execution-context* ctx]
+               (do
                  ;; All completed attempts must survive a crash in the first review.
                  (let [intents (when (:review opts)
                                  (mapv (fn [r]
@@ -414,5 +421,5 @@
    with worlds retained unless a review spec or settlement hook decided them.
    Adopt an open world with `forks/merge!`, drop it with `forks/discard!`."
   [room opts]
-  (let [{:keys [spin ctx finish]} (start room opts)]
-    (finish (binding [ec/*execution-context* ctx] @spin))))
+  (let [{:keys [task finish]} (start room opts)]
+    (finish (spindel/value task))))

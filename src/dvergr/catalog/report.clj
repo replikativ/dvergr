@@ -15,7 +15,9 @@
    - where candidates fail: per check, how often it failed;
    - which cases could not grade an answer, and why (certification);
    - when cells ran again because their inputs changed, a note saying how
-     many (`inputs-note`).
+     many (`inputs-note`);
+   - when fake models ran (`dvergr.model.fake`), a note saying so
+     (`fake-note`).
 
    As Markdown, to read or to publish. `room-report` renders it from what an
    experiment Room stores (its Scorecard and certified Attempts): the
@@ -25,7 +27,9 @@
             [dvergr.agent.experiment :as experiment]
             [dvergr.agent.experiment.stats :as xstats]
             [dvergr.agent.spend :as spend]
-            [dvergr.room.store :as store]))
+            [dvergr.model.fake :as fake]
+            [dvergr.room.store :as store]
+            [dvergr.catalog.room :as room]))
 
 (defn- money [microdollars] (format "$%.4f" (/ (double microdollars) 1e6)))
 
@@ -313,7 +317,7 @@
   [room exp]
   (let [{:dataset/keys [id metadata]} (:experiment/dataset exp)]
     (when (= "room-workflow" (some-> id namespace))
-      (try (let [b ((requiring-resolve 'dvergr.catalog.room/read-bundle) room (name id))]
+      (try (let [b (room/read-bundle room (name id))]
              (when (= (str (:id b)) (:bundle metadata))
                (:certification b)))
            (catch Exception _ nil)))))
@@ -382,6 +386,32 @@
                 "count in no Scorecard, frontier or comparison here."))
          "\n\n")))
 
+(defn fake-note
+  "What the report says when any of `models` (candidates' and judges') is a
+   fake model (`dvergr.model.fake`), or nil."
+  [models]
+  (when-let [fakes (seq (sort (distinct (filter #(and (string? %) (fake/fake-model? %)) models))))]
+    (str "**Fake models:** " (str/join ", " fakes) " ran here: scripted answers and recorded "
+         "judgements, free and deterministic. These results test the harness and the bundle, "
+         "not a model.\n\n")))
+
+(defn- receipt-models
+  "The model an Attempt's `receipt` ran and those that judged it."
+  [receipt]
+  (cons (:attempt/model receipt) (keys (get-in receipt [:attempt/metrics :judge-spend :by-model]))))
+
+(defn- attempt-models
+  "The models the Attempts of ExperimentDef `exp-id` in `room` ran and were
+   judged by (no Scorecard yet: the report shows what was certified so far)."
+  [room exp-id]
+  (let [st (:store room)]
+    (when (and exp-id (satisfies? store/PAttemptStore st))
+      (mapcat (fn [a]
+                (let [r (:attempt/receipt a)]
+                  (when (= (str exp-id) (str (get-in r [:attempt/metrics :experiment-content-id])))
+                    (receipt-models r))))
+              (store/-list-attempts st (store/conversation-id room) {:limit 1000000})))))
+
 (defn room-report
   "The report of an experiment kept in `room`, from its store: the Scorecard
    `scorecard` (a content id), else the newest one of the ExperimentDef
@@ -424,6 +454,8 @@
         receipts (vec (keep (fn [{:attempt/keys [id]}]
                               (some-> (store/-load-attempt st cid id) :attempt/receipt (assoc :attempt/id id)))
                             (:scorecard/entries sc)))
+        ;; the Scorecard's Attempts, else those certified so far
+        fake-text (fake-note (if sc (mapcat receipt-models receipts) (attempt-models room exp-id)))
         title (or title
                   (some-> (:experiment/id exp) (#(str (namespace %) " — " (name %))))
                   (:title room))
@@ -437,5 +469,5 @@
      :inputs (some-> inputs (dissoc :current))
      :markdown (markdown (cond-> {:title title :result {:scorecard sc :receipts receipts} :paired comparisons}
                            sc (assoc :certification (bundle-certification room exp))
-                           (and sc inputs-text) (assoc :note (str/trimr inputs-text))
-                           (nil? sc) (assoc :note (str inputs-text (progress-note room experiment)))))}))
+                           (and sc (or fake-text inputs-text)) (assoc :note (str/trimr (str fake-text inputs-text)))
+                           (nil? sc) (assoc :note (str fake-text inputs-text (progress-note room experiment)))))}))

@@ -3,17 +3,17 @@
    harness and probe (`dvergr.benchmarks.tau2.harness`, `.probe`); daemon rooms
    never use one."
   (:require [dvergr.agent.attempt :as attempt]
-            [dvergr.room.store :as store]))
+            [dvergr.room.store :as store]
+            [dvergr.agent.experiment :as experiment]))
 
 (defn- validate-scorecard [value]
   ;; Keep the generic Room store below the Experiment execution layer. The
   ;; validator is resolved only at this protocol boundary to avoid making Room
   ;; construction depend cyclically on agent/program/discourse namespaces.
-  ((requiring-resolve 'dvergr.agent.experiment/validate-scorecard) value))
+  (experiment/validate-scorecard value))
 
 (defn- validate-scorecard-attempts [value attempts]
-  ((requiring-resolve
-    'dvergr.agent.experiment/validate-scorecard-attempts)
+  (experiment/validate-scorecard-attempts
    value attempts))
 
 (defrecord MemoryStore [state]
@@ -185,6 +185,14 @@
            vec)))
 
   store/PAttemptStore
+
+  (-store-attempt! [this room-id value named]
+    ;; keeps no artifacts: an Attempt that names some is refused
+    (when (seq named)
+      (throw (ex-info "A memory store keeps no Attempt artifacts"
+                      {:type :room-store/attempt-artifacts-unsupported
+                       :attempt/id (:attempt/id value)})))
+    (store/-store-attempt! this room-id value))
 
   (-store-attempt! [_ room-id value]
     (let [value (attempt/validate-attempt value)

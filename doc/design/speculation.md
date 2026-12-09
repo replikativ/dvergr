@@ -9,7 +9,7 @@ An agent should be able to try alternatives before committing to one, simulate w
 | Part | Where | Guarantee |
 |---|---|---|
 | Forking and settlement | the fork contract in [worlds-and-forks.md](../worlds-and-forks.md) | a world forks; a child is merged, discarded or transferred exactly once by an affine token; a nested merge targets the immediate parent |
-| Conserved budgets | `dvergr.resource` wallets on one ledger; `dvergr.resource.authority/authority` as spindel's `PResourceAuthority` | a fork moves authority (grant), a discard returns it, a resume grants the remainder; transfer ids make retries idempotent |
+| Conserved budgets | `dvergr.resource` wallets on one ledger; a granted `:ctx` fork owns a wallet (`dvergr.system.forks`) | a fork moves authority (grant), its settlement closes its wallet back to its parent; transfer ids make retries idempotent |
 | Model spend | `dvergr.resource/charge-spend!` against the bound `dvergr.resource/*spend-wallet*` | every model call is charged once, to the wallet of its charge scope (a Run's model step, a protocol Run, an Attempt's observation) |
 | Inference in forked worlds | foerster's `:world-policy :fork` with `:authority` and `:grant` | the root draws the grant, particles split it, copies split their ancestor's remainder at resampling, discards refund |
 | Search over agent steps | `org.replikativ.foerster.steer/model`; best-of-n over Runs with `:review` settlement | SMC over scored steps; Runs side by side, each in its own fork |
@@ -49,7 +49,7 @@ How many worlds to fork, how to split a budget among them, and when to stop are 
 
 Verified by reading the code on main (2026-10-15):
 
-- **G1, spend does not follow the world.**  Model spend goes to the dynamically bound `dvergr.resource/*spend-wallet*`, the Run's.  A grant from a world authority goes to the world's own wallet (`dvergr.resource.authority/wallet-of`), which model calls never charge.  So a particle funded with a share would refund its share untouched while its model calls draw on the Run's wallet.  Law 4 fails, and Law 2 holds only because both wallets are on the same ledger.
+- **G1, spend does not follow the world.**  Model spend goes to the dynamically bound `dvergr.resource/*spend-wallet*`, the Run's.  A grant from a world authority goes to the world's own wallet (the old engine's ledger authority, since removed), which model calls never charge.  So a particle funded with a share would refund its share untouched while its model calls draw on the Run's wallet.  Law 4 fails, and Law 2 holds only because both wallets are on the same ledger.
 - **G2, the sandbox's inference runs unfunded.**  `infer/` in the sandbox passes `:world-policy :fresh` and no `:authority`, so foerster's particle scope has none and particle worlds have no wallet.  With `:fork`, the particles are copies of the Run's world and spend, through G1, from the Run's wallet without a per-particle bound.
 - **G3, two searches.**  Best-of-n over Runs and `steer` over steps implement the same search separately; a Run is not yet a world a scope can copy, weight and select (step 6's "scope whose fork and discard the embedder supplies").
 - **G4, no effect classes.**  Capabilities carry no classification, so a speculative world cannot tell a refusable effect from a free one (Law 7).
@@ -57,7 +57,7 @@ Verified by reading the code on main (2026-10-15):
 
 Found by tests (2026-10-16):
 
-- **G6, the ledger authority could not split.**  `dvergr.resource.authority/authority` did not implement `PResourceAuthority/balance`, which `world-scope/copy!` asks to split a world's remainder between its copies, so SMC under `:world-policy :fork` with the ledger authority failed at the first resampling.
+- **G6, the ledger authority could not split.**  The old engine's ledger authority (since removed) did not implement `PResourceAuthority/balance`, which `world-scope/copy!` asks to split a world's remainder between its copies, so SMC under `:world-policy :fork` with the ledger authority failed at the first resampling.
 - **G7, spend in particle threads is not charged.**  Particle code runs on spindel's executor threads, where the caller's `dvergr.resource/*spend-wallet*` binding is absent, so a charge made inside a particle finds no spend wallet and is not recorded.  Charging it needs the world, not the thread, to carry the charge scope: a world with a wallet of its own charges it under a scope named by its fork id, with a per-world debit counter in its state, so a retried step still debits once.  Spindel stays unaware of the ledger: the world records its Room's id, and dvergr finds the Room through a process-local registry.
 
 ## Plan

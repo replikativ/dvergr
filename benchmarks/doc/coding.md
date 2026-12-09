@@ -14,7 +14,7 @@ AgentDef; an already initialized Dvergr room is the intended entry point.
 (require '[dvergr.agent.evaluation :as evaluation]
          '[dvergr.agent.roster :as roster]
          '[dvergr.benchmarks.permutation :as permutation]
-         '[org.replikativ.spindel.engine.core :as ec])
+         '[org.replikativ.spindel.core :as spindel])
 
 (def team
   (roster/make-agent
@@ -24,18 +24,16 @@ AgentDef; an already initialized Dvergr room is the intended entry point.
     :model-policy {:provider :codex-subscription :model "codex-subscription-luna"}
     :program {:kind :llm :auto-compact? false :max-model-steps 16}}))
 
-;; REPL top-level convenience. Inside a workflow, use spin/await and compose
-;; evaluation Spins with Spindel's existing parallel/race/etc. combinators.
-(def completion (promise))
-(binding [ec/*execution-context* (:ctx room)]
-  (let [attempt (evaluation/evaluate
-                 room team :coder (permutation/definition) (permutation/evaluator)
-                 {:world-setup (permutation/world-setup)})]
-    (attempt #(deliver completion {:result %})
-             #(deliver completion {:error %}))))
+;; REPL top-level convenience. Inside a workflow, await the evaluation task
+;; and compose evaluations with Spindel's parallel/race/etc. combinators.
+(def attempt
+  (spindel/with-world (:ctx room)
+    (evaluation/evaluate
+     room team :coder (permutation/definition) (permutation/evaluator)
+     {:world-setup (permutation/world-setup)})))
 
-;; Poll without blocking the REPL. A nil result means it is still running.
-(deref completion 0 nil)
+;; Poll without blocking the REPL. ::running means it is still running.
+(spindel/value attempt 0 ::running)
 ```
 
 The environment allows 180 seconds. The model-step cap is a runaway fuse, not
@@ -123,21 +121,16 @@ the other also receives `clojure_edit` and `write_file`. The treatment includes
 their descriptions/context overhead and optional use, not just editor speed.
 The fixture's instruction to use the REPL is unchanged; the common AgentDef
 prompt permits all granted tools. Inspect actual tool usage before attributing
-any outcome to structured editing.
+any outcome to structured editing. Supply a room with a registered Geschichte
+workspace and at least one commit. Each candidate forks that revision.
 
 ```clojure
 (load-file "examples/coding_tool_comparison.clj")
 (def comparison
   (coding-tool-comparison/plan
    {:provider :codex-subscription :model "codex-subscription-luna"}))
-(def group (evaluation/cleanup-group))
-(def done (promise))
-(binding [ec/*execution-context* (:ctx room)]
-  (let [workflow (coding-tool-comparison/run room comparison group)]
-    (workflow #(deliver done {:result %}) #(deliver done {:error %}))))
-(deref done 0 nil)
-;; Once finished/cancelled, join detached cleanup before closing the Room:
-;; (evaluation/await-cleanups-for! room group)
+(require '[org.replikativ.spindel.core :as spindel])
+(def results (spindel/value (coding-tool-comparison/run room comparison)))
 ```
 
 The order is REPL → editing → editing → REPL, implemented as two serial ordinary

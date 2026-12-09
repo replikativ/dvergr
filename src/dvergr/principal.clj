@@ -57,7 +57,9 @@
         for the same principal and resource (a retry): make it idempotent."
   (:require [clojure.string :as str]
             [dvergr.security.allowlist :as allowlist]
-            [taoensso.telemere :as tel]))
+            [taoensso.telemere :as tel]
+            [dvergr.substrate.load :as load]
+            [dvergr.substrate.paths :as paths]))
 
 ;; ============================================================================
 ;; Principals
@@ -211,7 +213,7 @@
    from before it had one keeps the token of its `mcp/http-token`, so a
    client configured with that one still connects (and now reaches the web
    and TCP with it too)."
-  ([] (local-token ((requiring-resolve 'dvergr.substrate.paths/home))))
+  ([] (local-token (paths/home)))
   ([home]
    (let [f (local-token-file home)
          old (java.io.File. (str home) "mcp/http-token")]
@@ -340,7 +342,7 @@
 
 (defn- seam [x]
   (cond (nil? x) nil
-        (symbol? x) @(requiring-resolve x)
+        (symbol? x) @(load/resolve! x)
         (ifn? x) x
         :else (throw (ex-info (str "Not a function or symbol: " (pr-str x)) {:value x}))))
 

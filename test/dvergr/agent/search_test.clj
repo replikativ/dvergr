@@ -1,19 +1,22 @@
 (ns dvergr.agent.search-test
   "A search: alternatives of one task in their own worlds, weighed, joined by
    a policy, and recorded on every member's Run (doc/design/runs-as-worlds.md)."
-  (:require [clojure.test :refer [deftest is testing]]
+  (:require [dvergr.agent.roster :as roster]
+            [clojure.test :refer [deftest is testing]]
             [dvergr.agent.run :as run]
             [dvergr.agent.search :as search]
             [dvergr.agent.workflow :as workflow]
             [dvergr.chat.agent :as chat-agent]
             [dvergr.discourse :as d]
+            [dvergr.test-support :as ts]
             [dvergr.rooms.forks :as forks]
             [dvergr.model.chat :as model-chat]
             [dvergr.model.providers :as providers]
             [dvergr.room.registry :as rreg]
             [dvergr.room.store :as store]
             [dvergr.room.store.memory :as memory]
-            [org.replikativ.spindel.engine.core :as ec]))
+            [org.replikativ.spindel.core :as spindel]
+            [dvergr.runtime.ctx :as rctx]))
 
 (deftest decisions-follow-the-weights
   (let [w [-1.0 -0.2 ##-Inf -0.2 -3.0]]
@@ -35,8 +38,19 @@
   (is (= 0.0 (search/reward-weight {:attempt {:attempt/receipt {:attempt/reward 1.0}}})))
   (is (= ##-Inf (search/reward-weight {:attempt {:attempt/receipt {:attempt/reward 0.0}}}))))
 
+(defn- echo-candidates
+  "One deterministic candidate per model: the search's mechanics do not
+   depend on the program kind (an LLM candidate's working context is SCI,
+   port step 6)."
+  [{:keys [models]}]
+  (let [ids (mapv #(keyword "workflow" (str "echo-" %)) (range (max 1 (count models))))]
+    {:team (reduce #(roster/make-agent %1 {:id %2 :prompt "Echo" :tools #{} :program {:kind :echo}})
+                   (roster/make-roster {:id :search/test}) ids)
+     :ids ids}))
+
 (defmacro ^:private with-stub-model [& body]
-  `(with-redefs [providers/ensure-initialized! (constantly nil)
+  `(with-redefs [workflow/candidates echo-candidates
+                 providers/ensure-initialized! (constantly nil)
                  chat-agent/messages->api-format (fn [messages# _# _#] messages#)
                  model-chat/chat (fn [_# _#]
                                    {:content "done: nothing to change"
@@ -49,15 +63,15 @@
   (run/search-record (store/-load-run (:store room) (store/conversation-id room) run-id)))
 
 (defn- with-room [id f]
-  (let [room (d/make-room {:id id :store (memory/make)})]
+  (let [room (d/make-room {:id id :ctx (rctx/world) :store (memory/make)})]
     (try
-      (binding [ec/*execution-context* (:ctx room)] (rreg/register! room))
+      (spindel/with-world (:ctx room) (rreg/register! room))
       (with-stub-model (f room))
       (finally
         ;; Review worlds intentionally remain live after these assertions. This
         ;; fixture owns the whole root, so drain all owners before releasing it;
         ;; shutdown does not claim that those proposals merged or were discarded.
-        (d/close-shutdown-contexts! (d/close-registered-rooms! (:ctx room)))))))
+        (ts/close-registered-rooms!)))))
 
 (deftest a-search-merges-one-world-and-records-every-member
   (with-room :search-test
@@ -74,7 +88,7 @@
           (is (= [:discard :merge :review] (mapv :search/decision members)))
           (is (= (:run/id (second members)) (:search/selected outcome)))
           (is (every? #(= :settled (:search/status %)) members)))
-        (binding [ec/*execution-context* (:ctx room)]
+        (spindel/with-world (:ctx room)
           (testing "only the retained world is still open"
             (is (some? (rreg/lookup (:world (first (:review by-decision))))))
             (is (nil? (rreg/lookup (:world (first (:merge by-decision))))))
@@ -122,7 +136,7 @@
       (let [rows (workflow/attempt! room {:task "t" :attempts 2 :models ["claude-haiku-4-5"]})]
         (is (thrown-with-msg? clojure.lang.ExceptionInfo #"not held by the search"
                               (search/select! room rows {:policy :automatic})))
-        (binding [ec/*execution-context* (:ctx room)]
+        (spindel/with-world (:ctx room)
           (is (every? #(some? (rreg/lookup (:world %))) rows) "no world was settled"))
         (is (every? #(nil? (durable-search room (get-in % [:attempt :attempt/receipt :attempt/run-id]))) rows)
             "nothing was recorded")))))
@@ -268,25 +282,28 @@
         (is (thrown-with-msg? clojure.lang.ExceptionInfo #"one set of members"
                               (search/select! room [c d] {:policy :review :search-id id})))))))
 
-(deftest a-failed-settlement-write-after-a-merge-is-projected-again
+(deftest a-failed-final-merge-projection-keeps-the-search-incomplete
   (with-room :search-projection-test
     (fn [room]
       (let [members (held room 2 search/speculative-effects)
             update! run/update-durable-settlement!
-            failures (atom 2)
+            id (random-uuid)
+            select! (fn [] (search/select! room members {:policy :automatic :search-id id}))
+            winner #(some (fn [member] (when (= :merge (:search/decision member)) member))
+                          (:search/members %))
             outcome (with-redefs [run/update-durable-settlement!
                                   (fn [r rid status & more]
-                                    (if (and (= :merged status) (pos? (swap! failures dec)))
+                                    (if (= :review-approved (first more))
                                       (throw (ex-info "settlement write failed" {}))
                                       (apply update! r rid status more)))]
-                      (search/select! room members {:policy :automatic}))
-            winner (some #(when (= :merge (:search/decision %)) %) (:search/members outcome))]
-        (is (= :merged (:search/outcome winner)))
-        (let [again (search/select! room members {:policy :automatic :search-id (:search/id outcome)})
-              winner (some #(when (= :merge (:search/decision %)) %) (:search/members again))]
-          (is (= [:merged :settled] ((juxt :search/outcome :search/status) winner)))
-          (is (= :merged (:run/settlement-status
-                          (store/-load-run (:store room) (store/conversation-id room) (:run/id winner))))))))))
+                      (winner (select!)))]
+        (is (nil? (rreg/lookup (:world outcome))))
+        (is (= [:merged :incomplete :merge-recovery-required]
+               ((juxt :search/outcome :search/status :search/recovery-reason) outcome)))
+        (is (= outcome (winner (select!))))
+        (is (= {} (d/resume-settlement-closes! (:id room) 5000)))
+        (is (= [:merged :settled] ((juxt :search/outcome :search/status) (winner (select!)))))
+        (is (= :review-approved (:run/settlement-reason (run/run room (:run/id outcome)))))))))
 
 (deftest a-member-of-another-search-is-refused-even-when-settled
   (with-room :search-foreign-settled-test
@@ -327,7 +344,11 @@
             update! run/update-durable-settlement!
             outcome-writes-fail? (atom true)
             id (random-uuid)]
-        (with-redefs [run/record-search! (fn [r rid search]
+        ;; The low-level merge completes its hook without updating the Run.
+        (with-redefs [forks/merge! (fn [fork & _]
+                                     (d/merge-room room fork)
+                                     {:ok? true})
+                      run/record-search! (fn [r rid search]
                                            (if (and @outcome-writes-fail? (not= :pending (:search/status search)))
                                              (throw (ex-info "storage down" {}))
                                              (record! r rid search)))
@@ -341,19 +362,99 @@
           (is (some #(= [:merged :settled] ((juxt :search/outcome :search/status) %)) (:search/members again))
               "the merged world is settled from this process's evidence"))))))
 
-(deftest only-a-landed-merge-is-evidence
-  (let [confirmed? @#'search/confirmed-merged?
-        fork (fn [meta] {:meta (atom meta)})]
-    (is (false? (confirmed? (fork {:dvergr.discourse/settlement-claim
-                                   {:settlement {:op :merged} :active? true}})))
-        "a claim in progress may abort")
-    (is (false? (confirmed? (fork {:dvergr.discourse/settlement-claim
-                                   {:settlement {:op :merged} :active? false}})))
-        "an ended claim is not proof that all substrate mutation completed")
-    (is (true? (confirmed? (fork {:dvergr.discourse/settled {:op :merged}}))))
-    (is (false? (confirmed? (fork {:dvergr.discourse/settled {:op :discarded}}))))))
+(deftest a-discard-decision-keeps-its-pending-teardown-on-search-retry
+  (with-room :search-discard-teardown-test
+    (fn [room]
+      (let [[member] (held room 1 search/speculative-effects)
+            world (:world member)
+            original-settled @#'d/fork-settled!
+            select! #(search/select! room [member] {:policy :automatic :search-id % :weigh (constantly ##-Inf)})
+            id (random-uuid)
+            pending (with-redefs [d/fork-settled!
+                                  (fn [fork event]
+                                    (if (= world (:id fork))
+                                      (throw (ex-info "unregister unavailable" {}))
+                                      (original-settled fork event)))]
+                      (first (:search/members (select! id))))]
+        (is (= [:discarded :incomplete :discard-recovery-required]
+               ((juxt :search/outcome :search/status :search/recovery-reason) pending)))
+        (is (= {:decision :discarded :complete? false :hook :failed}
+               (select-keys (:search/settlement pending) [:decision :complete? :hook])))
+        (let [lookup rreg/lookup
+              detached (with-redefs [rreg/lookup #(when-not (= world %) (lookup %))]
+                         (first (:search/members (select! id))))]
+          (is (= pending detached) "the durable report survives the loss of the live fork"))
+        (is (= {} (d/resume-settlement-closes! (:id room) 5000)))
+        (let [done (first (:search/members (select! id)))]
+          (is (= [:discarded :settled] ((juxt :search/outcome :search/status) done)))
+          (is (nil? (:search/settlement done))))))))
 
-(deftest a-merge-whose-reads-and-writes-failed-is-reconciled-from-the-evidence
+(deftest a-landed-merge-with-an-outstanding-hook-is-incomplete-without-the-fork
+  (with-room :search-merge-teardown-test
+    (fn [room]
+      (let [[member] (held room 1 search/speculative-effects)
+            run-id (get-in member [:attempt :attempt/receipt :attempt/run-id])
+            merge! forks/merge!
+            id (random-uuid)
+            select! (fn [] (search/select! room [member] {:policy :automatic :search-id id}))
+            report {:decision :merged :runtime :closed :cleanup :done :hook :failed :complete? false}
+            pending (with-redefs [forks/merge!
+                                  (fn [fork & opts]
+                                    (is (:ok? (apply merge! fork opts)))
+                                    (run/update-durable-settlement! room run-id :merged :merge-recovery-required)
+                                    {:ok? false :settlement report :error "hook unavailable"})]
+                      (first (:search/members (select!))))]
+        (is (nil? (rreg/lookup (:world member))))
+        (is (= [:merged :incomplete :merge-recovery-required]
+               ((juxt :search/outcome :search/status :search/recovery-reason) pending)))
+        (is (= report (:search/settlement pending)))
+        (is (= pending (first (:search/members (select!)))))
+        ;; The Run's marker can outlive both the fork and the search's
+        ;; attempted write of the teardown report.
+        (run/record-search! room run-id {:search/id id :search/status :pending})
+        (let [retry (first (:search/members (select!)))]
+          (is (= [:merged :incomplete :merge-recovery-required]
+                 ((juxt :search/outcome :search/status :search/recovery-reason) retry)))
+          (is (nil? (:search/settlement retry))))
+        (run/update-durable-settlement! room run-id :merged :review-approved)
+        (let [done (first (:search/members (select!)))]
+          (is (= [:merged :settled] ((juxt :search/outcome :search/status) done)))
+          (is (nil? (:search/settlement done))))))))
+
+(deftest search-fallback-writes-do-not-replace-a-concurrent-recovery-marker
+  (with-room :search-settlement-marker-race
+    (fn [room]
+      (let [[member] (held room 1 search/speculative-effects)
+            fork (rreg/lookup (:world member))
+            run-id (get-in member [:attempt :attempt/receipt :attempt/run-id])
+            update! run/update-durable-settlement!
+            race #(update! room run-id :merged :merge-recovery-required)
+            check #(let [row (run/run room run-id)]
+                     (is (= [:merged :merge-recovery-required]
+                            ((juxt :run/settlement-status :run/settlement-reason) row))))]
+        (with-redefs [run/update-durable-settlement!
+                      (fn [& args]
+                        (race)
+                        (apply update! args))]
+          (is (false? (#'search/project-merged! room member)))
+          (check)
+          (update! room run-id :review :test-reset)
+          (with-redefs [d/fork-status (constantly :incomplete)]
+            (is (= :merge-recovery-required
+                   (:recovery-reason (#'search/recovery-result! room member fork nil)))))
+          (check))))))
+
+(deftest only-a-landed-merge-is-evidence
+  ;; a message-only fork's settlement claim (a :ctx fork's is its layer
+  ;; record, port step 5c)
+  (let [confirmed? @#'search/confirmed-merged?
+        fork (fn [claim] {:meta (atom {:dvergr.discourse/none-settlement claim})})]
+    (is (false? (confirmed? (fork {:op :merged :status :settling})))
+        "a claim in progress may abort")
+    (is (true? (confirmed? (fork {:op :merged :status :settled}))))
+    (is (false? (confirmed? (fork {:op :discarded :status :settled}))))))
+
+(deftest a-merge-whose-reads-and-writes-failed-is-reconciled-after-teardown
   (with-room :search-read-failure-test
     (fn [room]
       (let [members (held room 2 search/speculative-effects)
@@ -369,9 +470,11 @@
                                                             (if @down? (throw (ex-info "storage down" {}))
                                                                 (apply update! r rid status more)))}
           #(is (thrown? Exception (search/select! room members {:policy :automatic :search-id id}))))
+        (let [before (search/select! room members {:policy :automatic :search-id id})]
+          (is (some #(= [:merged :incomplete] ((juxt :search/outcome :search/status) %)) (:search/members before))))
+        (is (= {} (d/resume-settlement-closes! (:id room) 5000)))
         (let [again (search/select! room members {:policy :automatic :search-id id})]
-          (is (some #(= [:merged :settled] ((juxt :search/outcome :search/status) %)) (:search/members again))
-              "the merged world is settled from the evidence kept before the store failed"))))))
+          (is (some #(= [:merged :settled] ((juxt :search/outcome :search/status) %)) (:search/members again))))))))
 
 (deftest a-world-is-checked-against-its-run-before-anything-is-written
   (with-room :search-evidence-mismatch-test
@@ -384,7 +487,7 @@
         (is (thrown-with-msg? clojure.lang.ExceptionInfo #"not its Run's world"
                               (search/select! room [(assoc c :world merged-world)] {:policy :automatic})))
         (is (nil? (durable-search room c-run)) "nothing was written for the mismatched member")
-        (binding [ec/*execution-context* (:ctx room)]
+        (spindel/with-world (:ctx room)
           (is (some? (rreg/lookup (:world c))) "its own world is still held"))))))
 
 (deftest a-winner-settled-by-another-caller-is-recorded-as-it-ended
@@ -401,11 +504,16 @@
           (is (nil? (:search/selected outcome)))))
       (testing "a competing settlement still in progress stays pending"
         (let [members (held room 2 search/speculative-effects)
+              held-record (atom nil)
+              ;; another merge holds the fork's layer record (:settling)
               outcome (with-redefs [forks/merge! (fn [fork & _]
-                                                   (swap! (:meta fork) assoc :dvergr.discourse/settlement-claim
-                                                          {:settlement {:op :merged} :active? true})
+                                                   (let [rec (:record (d/fork-handle fork))]
+                                                     (reset! held-record rec)
+                                                     (swap! rec assoc :status :settling :operation :merge))
                                                    {:ok? false :error "busy"})]
                         (search/select! room members {:policy :automatic}))
               winner (some #(when (= :merge (:search/decision %)) %) (:search/members outcome))]
+          ;; the other merge gives up: the record is open again
+          (some-> @held-record (swap! assoc :status :open :operation nil))
           (is (= :pending (:search/status winner)))
           (is (nil? (:search/outcome winner))))))))

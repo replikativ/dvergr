@@ -21,7 +21,8 @@
             [dvergr.tools :as tools]
             [dvergr.sandbox.workspace :as workspace]
             [datahike.api :as dh]
-            [taoensso.telemere :as tel]))
+            [taoensso.telemere :as tel]
+            [dvergr.model.pricing :as pricing]))
 
 ;; ============================================================================
 ;; Convert ChatContext messages to API format
@@ -128,9 +129,11 @@
 
 (def ^:dynamic *turn-failure*
   "When bound to a volatile, a turn that ends in `:error` records why:
-   `{:kind :model|:infrastructure :cause text}`. `:model` is the model's own
-   failure (it gave no answer), a verdict about the model; `:infrastructure`
-   is the path to it failing (transport, provider limits), not a verdict."
+   `{:kind :model|:infrastructure|:fake-script :cause text}`. `:model` is the
+   model's own failure (it gave no answer), a verdict about the model;
+   `:infrastructure` is the path to it failing (transport, provider limits),
+   not a verdict; `:fake-script` a fake model's script that does not fit the
+   conversation (`dvergr.model.fake`), not a verdict either."
   nil)
 
 (def ^:dynamic *run-activity*
@@ -146,13 +149,18 @@
   #"(?i)max retries|rate.?limit|too many requests|usage limit|quota|timed? ?out|timeout|connection|connect|unavailable|overloaded|provider not registered|http (5\d\d|40[18])|status (5\d\d|40[18])|interrupted|reset by peer|eof")
 
 (defn- failure-of-exception
-  "Classify a turn exception: transport and provider failures are
-   infrastructure; anything else is a harness error, also not a verdict."
+  "Classify a turn exception: one that names its failure
+   (`::failure {:kind :cause}` in its ex-data, e.g. a fake model's script that
+   does not fit, `{:kind :fake-script}`) is that; transport and provider
+   failures are infrastructure; anything else is a harness error, also not a
+   verdict."
   [^Throwable e]
-  (let [msgs (->> (iterate ex-cause e) (take-while some?) (keep ex-message) (str/join " | "))]
-    {:kind :infrastructure
-     :cause (subs msgs 0 (min 300 (count msgs)))
-     :harness? (not (re-find infrastructure-error msgs))}))
+  (let [chain (take-while some? (iterate ex-cause e))
+        msgs (->> chain (keep ex-message) (str/join " | "))]
+    (or (some #(::failure (ex-data %)) chain)
+        {:kind :infrastructure
+         :cause (subs msgs 0 (min 300 (count msgs)))
+         :harness? (not (re-find infrastructure-error msgs))})))
 
 (defn- record-failure! [failure]
   (when-let [v *turn-failure*] (vreset! v failure)))
@@ -205,6 +213,43 @@
       (tel/log! {:level :warn :id :agent/tool-call-persist-error :error e}
                 "Failed to persist tool-call result"))))
 
+(defn- account-answer!
+  "Account one model answer's usage in `chat-ctx` under `model`. A governed
+   call's settlement already paid it (`:usage-settled`): recorded and
+   counted, not charged again. Returns `{part result}`
+   (`chat-ctx/account-priced-usage!`)."
+  [chat-ctx model {:keys [usage] :as response}]
+  (chat-ctx/mark-usage-incomplete! chat-ctx usage)
+  ;; the answer's one price (`dvergr.model.pricing`): carried from its
+  ;; settlement, else priced once here; cached input (inside :input-tokens)
+  ;; and the writes kept an hour at their own rates; an unpriced model's
+  ;; usage is recorded without a price
+  (chat-ctx/account-priced-usage!
+   chat-ctx model (or (:priced response) (pricing/priced-usage model usage))
+   {:settled? (boolean (:usage-settled response)) :prompt-tokens (:input-tokens usage)
+    :parts (cond-> [] (:input-tokens usage) (conj :input) (:output-tokens usage) (conj :output))}))
+
+(defn summarizer-model
+  "The model a compaction of a chat summarizes with: its `compaction-model`,
+   else the registry default."
+  [compaction-model]
+  (or compaction-model
+      (model-registry/get-default :compaction-model)
+      "accounts/fireworks/models/minimax-m3"))
+
+(defn summary-accounting
+  "The `:on-response` of a compaction's summary (`compaction/compact!`): the
+   summary is a model call of the chat, accounted in `chat-ctx` under its
+   own model (`summarizer` when the answer names none), so its spend counts
+   against the chat's budget whoever started the compaction."
+  [chat-ctx summarizer]
+  (fn [response]
+    (account-answer! chat-ctx
+                     (or (:model response) (model-registry/resolve-alias summarizer))
+                     response)))
+
+(declare run-model-step!)
+
 (defn run-agent-turn!
   "Execute a single agent turn.
 
@@ -233,6 +278,7 @@
    - :auto-compact? - Enable automatic compaction (default true)
    - :compaction-model - Model for summarization
    - :turn-number - Current turn number (for message grouping)
+   - :before-dispatch - trusted Run hook at the candidate's transport handoff
    - :model-opts - further options of the model call, as `model.chat/chat`
                    takes them (`:parallel-tool-calls`, `:effort`, ...)
 
@@ -240,25 +286,50 @@
    - :continue if more turns needed (tool calls made)
    - :complete if agent is done (no tool calls)
    - :cancelled if the turn was cancelled
+   - :budget-exhausted if its compaction's summary spent the chat's budget:
+     the model was not called
    - :error if something failed"
-  [chat-ctx {:keys [provider model tools tool-ctx actor on-text auto-compact? compaction-model turn-number cancel?
-                    system-suffix on-reply run-id model-opts]
-             :or {auto-compact? true}}]
+  [chat-ctx {:keys [provider model auto-compact? compaction-model]
+             :or {auto-compact? true}
+             :as opts}]
   (try
-    ;; Check for automatic compaction before turn
-    (when auto-compact?
-      (compaction/maybe-compact! chat-ctx
-                                 :model (or compaction-model
-                                            (model-registry/get-default :compaction-model)
-                                            "accounts/fireworks/models/minimax-m3")
-                                 :provider (or provider :fireworks)
-                                 :context-window (or (model-registry/context-window
-                                                      (model-registry/resolve-alias model))
-                                                     128000)))
+    ;; Check for automatic compaction before turn. Its summary is a model
+    ;; call of this turn: accounted in this chat, under its own model
+    (let [summarized? (volatile! false)]
+      ;; its summary is a paid call: none is launched once the budget is spent
+      (when (and auto-compact? (not (chat-ctx/budget-exceeded? chat-ctx)))
+        (let [summarizer (summarizer-model compaction-model)
+              account! (summary-accounting chat-ctx summarizer)]
+          (compaction/maybe-compact! chat-ctx
+                                     :model summarizer
+                                     :provider (or provider :fireworks)
+                                     :context-window (or (model-registry/context-window
+                                                          (model-registry/resolve-alias model))
+                                                         128000)
+                                     :on-response
+                                     (fn [response]
+                                       (vreset! summarized? true)
+                                       (account! response)))))
+      (if (and @summarized? (chat-ctx/budget-exceeded? chat-ctx))
+        ;; the summary spent what was left: the model is not called
+        :budget-exhausted
+        (run-model-step! chat-ctx opts)))
+    (catch java.util.concurrent.CancellationException _
+      (tel/log! {:level :info :id :agent/turn-cancelled} "Agent turn cancelled")
+      :cancelled)
+    (catch Exception e
+      (tel/log! {:level :error :id :agent/turn-error :error e} "Agent turn error")
+      (record-failure! (failure-of-exception e))
+      :error)))
 
-    (let [model (model-registry/resolve-alias model)
+(defn- run-model-step!
+  "The model call of `run-agent-turn!` and what follows it: its answer
+   accounted, its tool calls executed."
+  [chat-ctx {:keys [provider model tools tool-ctx actor on-text turn-number cancel?
+                    system-suffix on-reply run-id model-opts before-dispatch]}]
+  (let [model (model-registry/resolve-alias model)
           ;; Get active messages (filtered by compaction point)
-          messages (cond->> (compaction/get-active-messages chat-ctx)
+        messages (cond->> (compaction/get-active-messages chat-ctx)
                      ;; Transient per-turn system note (e.g. the /plan-mode
                      ;; guideline): appended to the FIRST system message for THIS
                      ;; call ONLY — never written back to chat-ctx. Mirrors the
@@ -266,57 +337,57 @@
                      ;; the persistent conversation. Active messages carry
                      ;; ns-qualified keys (:message/role / :message/content); be
                      ;; robust to the plain-key shape too (tests).
-                     system-suffix
-                     (map-indexed (fn [i m]
-                                    (if (and (zero? i)
-                                             (= :system (or (:message/role m) (:role m))))
-                                      (cond
-                                        (contains? m :message/content)
-                                        (update m :message/content str "\n\n" system-suffix)
-                                        (contains? m :content)
-                                        (update m :content str "\n\n" system-suffix)
-                                        :else m)
-                                      m))))
-          api-messages (messages->api-format messages provider model)
+                   system-suffix
+                   (map-indexed (fn [i m]
+                                  (if (and (zero? i)
+                                           (= :system (or (:message/role m) (:role m))))
+                                    (cond
+                                      (contains? m :message/content)
+                                      (update m :message/content str "\n\n" system-suffix)
+                                      (contains? m :content)
+                                      (update m :content str "\n\n" system-suffix)
+                                      :else m)
+                                    m))))
+        api-messages (messages->api-format messages provider model)
 
-          _ (tel/log! {:level :info :id :agent/llm-call
-                       :data {:provider provider :model model
-                              :messages (count api-messages)
-                              :tools (count tools)
-                              :turn turn-number}}
-                      "LLM call starting")
+        _ (tel/log! {:level :info :id :agent/llm-call
+                     :data {:provider provider :model model
+                            :messages (count api-messages)
+                            :tools (count tools)
+                            :turn turn-number}}
+                    "LLM call starting")
 
           ;; Call LLM using new model abstraction. :cancel? is polled
           ;; per SSE event inside model-chat/chat so Esc closes the
           ;; socket mid-stream and stops billed-token generation.
-          response (try (model-chat/chat
-                         api-messages
-                         (merge
-                          model-opts
-                          {:model model
-                           :provider provider
-                           :tools (if tools
-                                    (tools/tool-definitions tools)
-                                    (tools/tool-definitions))
-                           :on-text (or on-text (fn [_]))
-                           :cancel? cancel?}))
-                        (catch Throwable error
-                          ;; A failed/partial exchange can have generated
-                          ;; tokens without delivering an authoritative report.
-                          (try (chat-ctx/mark-usage-incomplete! chat-ctx nil)
-                               (catch Throwable marking (.addSuppressed error marking)))
-                          (throw error)))
+        response (try
+                   (let [opts (merge model-opts
+                                     {:model model
+                                      :provider provider
+                                      :tools (if tools
+                                               (tools/tool-definitions tools)
+                                               (tools/tool-definitions))
+                                      :on-text (or on-text (fn [_]))
+                                      :cancel? cancel?})]
+                     (binding [model-provider/*before-dispatch* before-dispatch]
+                       (model-chat/chat api-messages opts)))
+                   (catch Throwable error
+                       ;; A failed/partial exchange can have generated
+                       ;; tokens without delivering an authoritative report.
+                     (try (chat-ctx/mark-usage-incomplete! chat-ctx nil)
+                          (catch Throwable marking (.addSuppressed error marking)))
+                     (throw error)))
 
           ;; Extract from new response format
-          {:keys [content tool-calls usage stop-reason reasoning]} response
+        {:keys [content tool-calls usage stop-reason reasoning]} response
           ;; Charge and attribute the execution id returned by model.chat.
-          model (or (:model response) model)
-          _ (tel/log! {:level :info :id :agent/llm-response
-                       :data {:stop-reason stop-reason
-                              :tool-calls (mapv :name tool-calls)
-                              :content-len (count content)
-                              :tokens usage}}
-                      "LLM response received")
+        model (or (:model response) model)
+        _ (tel/log! {:level :info :id :agent/llm-response
+                     :data {:stop-reason stop-reason
+                            :tool-calls (mapv :name tool-calls)
+                            :content-len (count content)
+                            :tokens usage}}
+                    "LLM response received")
 
           ;; Product reference hook: let the embedder rewrite outbound
           ;; references in the reply (e.g. bare [[Title]] → [[dh://…]]) so the
@@ -327,176 +398,157 @@
           ;; visible message or an extra turn. Fail-safe: a hook error (or a nil
           ;; return) leaves the reply untouched — a product hook must never
           ;; break a turn.
-          reply-hook  (when (and on-reply (string? content) (seq content))
-                        (try (on-reply content)
-                             (catch Throwable t
-                               (tel/log! {:level :warn :id :agent/on-reply-failed
-                                          :data {:error (.getMessage t)}}
-                                         "on-reply hook threw; using raw reply")
-                               nil)))
-          content     (or (:content reply-hook) content)
-          reply-notes (:notes reply-hook)
+        reply-hook  (when (and on-reply (string? content) (seq content))
+                      (try (on-reply content)
+                           (catch Throwable t
+                             (tel/log! {:level :warn :id :agent/on-reply-failed
+                                        :data {:error (.getMessage t)}}
+                                       "on-reply hook threw; using raw reply")
+                             nil)))
+        content     (or (:content reply-hook) content)
+        reply-notes (:notes reply-hook)
 
-          ;; Account for token usage and capture threshold warnings
-          _ (chat-ctx/mark-usage-incomplete! chat-ctx usage)
-          ;; cached input (inside :input-tokens, as Codex and Claude Code
-          ;; report it) is billed at its own rate, apart
-          cache-read (long (or (:cache-read-tokens usage) 0))
-          cache-write (long (or (:cache-creation-tokens usage) (:cache-write-tokens usage) 0))
-          ;; the part of the writes kept an hour, at its own rate
-          hour (min cache-write (long (or (:cache-write-1h-tokens usage) 0)))
-          _ (when (pos? cache-read)
-              (chat-ctx/account-tokens! chat-ctx :cache-read-tokens cache-read {:model model :prompt-tokens (:input-tokens usage)}))
-          _ (when (pos? (- cache-write hour))
-              (chat-ctx/account-tokens! chat-ctx :cache-creation-tokens (- cache-write hour) {:model model :prompt-tokens (:input-tokens usage)}))
-          _ (when (pos? hour)
-              (chat-ctx/account-tokens! chat-ctx :cache-write-1h-tokens hour {:model model :prompt-tokens (:input-tokens usage)}))
-          input-result (when (:input-tokens usage)
-                         (chat-ctx/account-tokens! chat-ctx
-                                                   :input-tokens
-                                                   (max 0 (- (long (:input-tokens usage)) cache-read cache-write))
-                                                   {:model model :prompt-tokens (:input-tokens usage)}))
-          output-result (when (:output-tokens usage)
-                          (chat-ctx/account-tokens! chat-ctx
-                                                    :output-tokens
-                                                    (:output-tokens usage)
-                                                    {:model model :prompt-tokens (:input-tokens usage)}))
+          ;; Account for token usage and capture threshold warnings. A
+          ;; governed call's settlement already paid it (`:usage-settled`):
+          ;; recorded and counted, not charged again.
+        results (account-answer! chat-ctx model response)
+        input-result (:input results)
+        output-result (:output results)
 
           ;; Inject threshold warnings as system messages
-          _ (doseq [result [input-result output-result]
-                    :when (:threshold-crossed? result)]
-              (chat-ctx/add-system-note! chat-ctx
-                                         (str "⚠️ BUDGET ALERT: " (:threshold-message result))
-                                         :important? true))
+        _ (doseq [result [input-result output-result]
+                  :when (:threshold-crossed? result)]
+            (chat-ctx/add-system-note! chat-ctx
+                                       (str "⚠️ BUDGET ALERT: " (:threshold-message result))
+                                       :important? true))
 
-          _ (when (and (seq tool-calls) *run-activity*)
-              (vswap! *run-activity* assoc :acted? true))
+        _ (when (and (seq tool-calls) *run-activity*)
+            (vswap! *run-activity* assoc :acted? true))
 
           ;; Add assistant message if there's content
-          _ (when (or (not (str/blank? content)) (seq tool-calls))
-              (chat-ctx/add-message! chat-ctx
-                                     {:role :assistant
-                                      :content (if (empty? content)
-                                                 (str "Tool calls: " (mapv :name tool-calls))
-                                                 content)
+        _ (when (or (not (str/blank? content)) (seq tool-calls))
+            (chat-ctx/add-message! chat-ctx
+                                   {:role :assistant
+                                    :content (if (empty? content)
+                                               (str "Tool calls: " (mapv :name tool-calls))
+                                               content)
                                       ;; Interleaved-thinking trace, fed back to
                                       ;; the model next turn (see openai provider).
-                                      :reasoning reasoning
+                                    :reasoning reasoning
                                       ;; Sanitize BEFORE persisting: a leaked
                                       ;; GLM envelope in the name or a nil
                                       ;; argument map, once durable, makes every
                                       ;; later turn replay an invalid tool_call
                                       ;; and 400 forever (bricks the room). This
                                       ;; is the load-bearing guard.
-                                      :tool-uses (when (seq tool-calls)
-                                                   (mapv (fn [tc]
-                                                           (let [{:keys [id name input]}
-                                                                 (quirks/sanitize-tool-call tc)]
-                                                             {:tool-use/id id
-                                                              :tool-use/name name
-                                                              :tool-use/input input}))
-                                                         tool-calls))
-                                      :tokens (:output-tokens usage)
-                                      :turn-number turn-number}))
+                                    :tool-uses (when (seq tool-calls)
+                                                 (mapv (fn [tc]
+                                                         (let [{:keys [id name input]}
+                                                               (quirks/sanitize-tool-call tc)]
+                                                           {:tool-use/id id
+                                                            :tool-use/name name
+                                                            :tool-use/input input}))
+                                                       tool-calls))
+                                    :tokens (:output-tokens usage)
+                                    :turn-number turn-number}))
 
           ;; Surface embedder reply notes (e.g. unresolvable links) as system
           ;; messages the agent reads next turn — same channel as budget alerts.
-          _ (doseq [note reply-notes
-                    :when (and (string? note) (seq note))]
-              (chat-ctx/add-system-note! chat-ctx note))]
+        _ (doseq [note reply-notes
+                  :when (and (string? note) (seq note))]
+            (chat-ctx/add-system-note! chat-ctx note))]
 
       ;; Handle tool calls
-      (if (seq tool-calls)
-        (let [_ (tel/log! {:level :info :id :agent/tool-calls
-                           :data {:tools (mapv :name tool-calls)
-                                  :turn turn-number}}
-                          "Executing tools")
+    (if (seq tool-calls)
+      (let [_ (tel/log! {:level :info :id :agent/tool-calls
+                         :data {:tools (mapv :name tool-calls)
+                                :turn turn-number}}
+                        "Executing tools")
               ;; Use passed tool-ctx or create default. Thread cancel?
               ;; through so individual tools (clojure_eval, future shell)
               ;; can short-circuit; we also check between tools.
-              ctx (or (some-> tool-ctx (assoc :cancel? cancel?))
-                      (tools/make-context {:cwd ((requiring-resolve 'dvergr.substrate.git/safe-workspace-root))
-                                           :cancel? cancel?
-                                           :actor actor}))
+            ctx (or (some-> tool-ctx (assoc :cancel? cancel?))
+                    (tools/make-context {:execution-ctx (chat-ctx/selected-execution-context chat-ctx)
+                                         :cancel? cancel?
+                                         :actor actor}))
 
               ;; Execute tools sequentially. Reduce instead of mapv so a
               ;; mid-batch cancel stops dispatching further calls — any
               ;; remaining tools get a synthetic :cancelled result so the
               ;; LLM history stays coherent (one result per tool_use_id).
-              results (reduce
-                       (fn [acc {:keys [id name input]}]
-                         (let [cancelled? (and cancel? (cancel?))]
-                           (if cancelled?
-                             (conj acc {:id id
-                                        :result {:type :error
-                                                 :content "[cancelled before execution]"
-                                                 :error "cancelled"}
-                                        :duration-ms 0})
-                             (let [start-time (System/currentTimeMillis)
-                                   conn (:db-conn chat-ctx)
-                                   call-id (when conn
-                                             (record-tool-call-start! conn {:name name :input input
-                                                                            :tool-use-id id :run-id run-id
-                                                                            :started-at start-time}))
+            results (reduce
+                     (fn [acc {:keys [id name input]}]
+                       (let [cancelled? (and cancel? (cancel?))]
+                         (if cancelled?
+                           (conj acc {:id id
+                                      :result {:type :error
+                                               :content "[cancelled before execution]"
+                                               :error "cancelled"}
+                                      :duration-ms 0})
+                           (let [start-time (System/currentTimeMillis)
+                                 conn (:db-conn chat-ctx)
+                                 call-id (when conn
+                                           (record-tool-call-start! conn {:name name :input input
+                                                                          :tool-use-id id :run-id run-id
+                                                                          :started-at start-time}))
                                     ;; P2c: resolve clojure_eval's (require …) against
-                                    ;; the room's own + attached repos (load-fn falls
-                                    ;; back to the base workspace if absent).
-                                   result (try
-                                            (binding [workspace/*workspace-roots* (:workspace-roots ctx)]
-                                              (tools/execute name input (assoc ctx :tool-use-id id)))
-                                            (catch Throwable t
-                                              (when call-id
-                                                (record-tool-call-end! conn call-id
-                                                                       {:type :error :error (or (ex-message t) (str t))}
-                                                                       (- (System/currentTimeMillis) start-time)))
-                                              (throw t)))
-                                   duration-ms (- (System/currentTimeMillis) start-time)]
-                               (when call-id
-                                 (record-tool-call-end! conn call-id result duration-ms))
-                               (conj acc {:id id :result result :duration-ms duration-ms})))))
-                       []
-                       tool-calls)
+                                    ;; the room's own and attached repos.
+                                 result (try
+                                          (binding [workspace/*workspace-roots* (:workspace-roots ctx)]
+                                            (tools/execute name input (assoc ctx :tool-use-id id)))
+                                          (catch Throwable t
+                                            (when call-id
+                                              (record-tool-call-end! conn call-id
+                                                                     {:type :error :error (or (ex-message t) (str t))}
+                                                                     (- (System/currentTimeMillis) start-time)))
+                                            (throw t)))
+                                 duration-ms (- (System/currentTimeMillis) start-time)]
+                             (when call-id
+                               (record-tool-call-end! conn call-id result duration-ms))
+                             (conj acc {:id id :result result :duration-ms duration-ms})))))
+                     []
+                     tool-calls)
 
-              _ (tel/log! {:level :info :id :agent/tool-results
-                           :data {:tools (mapv (fn [r]
-                                                 {:id (:id r)
-                                                  :error? (= :error (get-in r [:result :type]))
-                                                  :duration-ms (:duration-ms r)})
-                                               results)
-                                  :turn turn-number}}
-                          "Tool results ready")]
+            _ (tel/log! {:level :info :id :agent/tool-results
+                         :data {:tools (mapv (fn [r]
+                                               {:id (:id r)
+                                                :error? (= :error (get-in r [:result :type]))
+                                                :duration-ms (:duration-ms r)})
+                                             results)
+                                :turn turn-number}}
+                        "Tool results ready")]
 
           ;; Add tool results to chat
-          (doseq [{:keys [id result]} results]
-            (chat-ctx/add-message! chat-ctx
-                                   {:role :tool-result
-                                    :tool-use-id id
-                                    :content (or (:content result)
-                                                 (:error result)
-                                                 (pr-str result))
-                                    :turn-number turn-number}))
+        (doseq [{:keys [id result]} results]
+          (chat-ctx/add-message! chat-ctx
+                                 {:role :tool-result
+                                  :tool-use-id id
+                                  :content (or (:content result)
+                                               (:error result)
+                                               (pr-str result))
+                                  :turn-number turn-number}))
           ;; Loop bound: if the agent is repeating the SAME tool call with the
           ;; same args and making no progress, stop the auto-continue cycle
           ;; instead of spinning until budget runs out. History stays coherent
           ;; (tool_uses + their results are both present); a nudge tells the
           ;; model why it stopped, and the next human turn resumes it. This
           ;; finally wires detect-doom-loop, which was dead code.
-          (if-let [looped (detect-doom-loop (chat-ctx/get-messages chat-ctx))]
-            (do
-              (tel/log! {:level :warn :id :agent/doom-loop
-                         :data {:tool (:tool-use/name looped) :turn turn-number}}
-                        "Repeated identical tool call with no progress — ending turn cycle")
-              (chat-ctx/add-system-note! chat-ctx
-                                         (str "You have called `" (:tool-use/name looped)
-                                              "` with identical arguments "
-                                              doom-loop-threshold "+ times without making "
-                                              "progress. Stop repeating it — either take a "
-                                              "materially different approach, or reply to the "
-                                              "room describing what you found and what is "
-                                              "blocking you.")
-                                         :important? true)
-              outcome/repeated-tool-call)
-            :continue))
+        (if-let [looped (detect-doom-loop (chat-ctx/get-messages chat-ctx))]
+          (do
+            (tel/log! {:level :warn :id :agent/doom-loop
+                       :data {:tool (:tool-use/name looped) :turn turn-number}}
+                      "Repeated identical tool call with no progress — ending turn cycle")
+            (chat-ctx/add-system-note! chat-ctx
+                                       (str "You have called `" (:tool-use/name looped)
+                                            "` with identical arguments "
+                                            doom-loop-threshold "+ times without making "
+                                            "progress. Stop repeating it — either take a "
+                                            "materially different approach, or reply to the "
+                                            "room describing what you found and what is "
+                                            "blocking you.")
+                                       :important? true)
+            outcome/repeated-tool-call)
+          :continue))
 
         ;; No tool calls. Usually that means the agent is done — but a model can
         ;; also fumble its code into the PROSE channel (stop_reason=stop, no
@@ -506,72 +558,64 @@
         ;; misaddressed a tool call. Name that once and let it try again — the
         ;; turn loop is bounded by BUDGET, not by a turn cap, so one corrective
         ;; turn costs a few cents and rescues the work.
-        (cond
+      (cond
           ;; Cut off at the output limit before any answer or tool call (a
           ;; reasoning model can spend the whole limit thinking): not an empty
           ;; answer, and a nudge to take smaller steps usually fixes it.
-          (and (str/blank? content) (#{:length :max-tokens} stop-reason))
-          (let [note (str "Your previous reply was cut off at the output limit before it "
-                          "produced an answer or a tool call. Take smaller steps: think "
-                          "briefly, and write one file per tool call.")]
-            (if-not (has-system-note? chat-ctx note)
-              (do
-                (tel/log! {:level :warn :id :agent/output-truncated
-                           :data {:turn turn-number :run-id run-id}}
-                          "Model output cut off at the token limit — requesting smaller steps")
-                (chat-ctx/add-system-note! chat-ctx note :important? true)
-                :continue)
-              (do
-                (tel/log! {:level :error :id :agent/repeated-output-truncation
-                           :data {:turn turn-number :run-id run-id}}
-                          "Model output cut off at the token limit again")
-                (record-failure! {:kind :model
-                                  :cause "output cut off at the output-token limit"})
-                :error)))
+        (and (str/blank? content) (#{:length :max-tokens} stop-reason))
+        (let [note (str "Your previous reply was cut off at the output limit before it "
+                        "produced an answer or a tool call. Take smaller steps: think "
+                        "briefly, and write one file per tool call.")]
+          (if-not (has-system-note? chat-ctx note)
+            (do
+              (tel/log! {:level :warn :id :agent/output-truncated
+                         :data {:turn turn-number :run-id run-id}}
+                        "Model output cut off at the token limit — requesting smaller steps")
+              (chat-ctx/add-system-note! chat-ctx note :important? true)
+              :continue)
+            (do
+              (tel/log! {:level :error :id :agent/repeated-output-truncation
+                         :data {:turn turn-number :run-id run-id}}
+                        "Model output cut off at the token limit again")
+              (record-failure! {:kind :model
+                                :cause "output cut off at the output-token limit"})
+              :error)))
 
-          (str/blank? content)
-          (let [note (empty-response-note chat-ctx run-id)]
-            (if-not (has-system-note? chat-ctx note)
-              (do
-                (tel/log! {:level :warn :id :agent/empty-response
-                           :data {:turn turn-number :run-id run-id}}
-                          "Model returned no content or tools — requesting one bounded retry")
-                (chat-ctx/add-system-note! chat-ctx note :important? true)
-                :continue)
-              (if (some-> *run-activity* deref :acted?)
+        (str/blank? content)
+        (let [note (empty-response-note chat-ctx run-id)]
+          (if-not (has-system-note? chat-ctx note)
+            (do
+              (tel/log! {:level :warn :id :agent/empty-response
+                         :data {:turn turn-number :run-id run-id}}
+                        "Model returned no content or tools — requesting one bounded retry")
+              (chat-ctx/add-system-note! chat-ctx note :important? true)
+              :continue)
+            (if (some-> *run-activity* deref :acted?)
                 ;; Twice silent after this Run acted: done, with no reply
                 ;; (the Run answers "", not an earlier message)
-                (do
-                  (vswap! *run-activity* assoc :silent? true)
-                  (tel/log! {:level :warn :id :agent/silent-finish
-                             :data {:turn turn-number :run-id run-id}}
-                            "Model ended silently after acting — turn complete without a reply")
-                  :complete)
-                (do
-                  (tel/log! {:level :error :id :agent/repeated-empty-response
-                             :data {:turn turn-number :run-id run-id}}
-                            "Model returned an empty response after corrective retry")
-                  (record-failure! {:kind :model
-                                    :cause "empty response after a corrective retry"})
-                  :error))))
+              (do
+                (vswap! *run-activity* assoc :silent? true)
+                (tel/log! {:level :warn :id :agent/silent-finish
+                           :data {:turn turn-number :run-id run-id}}
+                          "Model ended silently after acting — turn complete without a reply")
+                :complete)
+              (do
+                (tel/log! {:level :error :id :agent/repeated-empty-response
+                           :data {:turn turn-number :run-id run-id}}
+                          "Model returned an empty response after corrective retry")
+                (record-failure! {:kind :model
+                                  :cause "empty response after a corrective retry"})
+                :error))))
 
-          (and (quirks/code-fragment? content)
-               (not (nudged-for-fragment? chat-ctx)))
-          (do
-            (tel/log! {:level :warn :id :agent/code-in-prose-channel
-                       :data {:turn turn-number
-                              :preview (subs (str content) 0 (min 80 (count (str content))))}}
-                      "Model emitted code as content instead of a tool call — nudging")
-            (chat-ctx/add-system-note! chat-ctx fragment-nudge :important? true)
-            :continue)
+        (and (quirks/code-fragment? content)
+             (not (nudged-for-fragment? chat-ctx)))
+        (do
+          (tel/log! {:level :warn :id :agent/code-in-prose-channel
+                     :data {:turn turn-number
+                            :preview (subs (str content) 0 (min 80 (count (str content))))}}
+                    "Model emitted code as content instead of a tool call — nudging")
+          (chat-ctx/add-system-note! chat-ctx fragment-nudge :important? true)
+          :continue)
 
-          :else
-          :complete)))
-
-    (catch java.util.concurrent.CancellationException _
-      (tel/log! {:level :info :id :agent/turn-cancelled} "Agent turn cancelled")
-      :cancelled)
-    (catch Exception e
-      (tel/log! {:level :error :id :agent/turn-error :error e} "Agent turn error")
-      (record-failure! (failure-of-exception e))
-      :error)))
+        :else
+        :complete))))

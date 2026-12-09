@@ -36,7 +36,8 @@
             [clojure.string :as str]
             [dvergr.actors :as actors]
             [dvergr.discourse.definitions :as defs]
-            [taoensso.telemere :as tel]))
+            [taoensso.telemere :as tel]
+            [dvergr.substrate.load :as load]))
 
 ;; ============================================================================
 ;; Kind defaults
@@ -264,8 +265,7 @@
    default :agent and :human transports; :external and :service are
    embedder-supplied (e.g. simmis registers an MCP transport)."
   [conn skill {:keys [task] :as opts}]
-  (require 'dvergr.actors.transport)
-  (let [dispatch-fn @(ns-resolve 'dvergr.actors.transport 'dispatch)]
+  (let [dispatch-fn @(load/resolve! 'dvergr.actors.transport/dispatch)]
     (if-not task
       {:status :error :error ":task is required for dispatch!"}
       (let [actor (dispatch-target conn skill)]

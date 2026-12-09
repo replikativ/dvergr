@@ -9,12 +9,14 @@
             [dvergr.agent.roster :as roster]
             [dvergr.chat.schema :as chat-schema]
             [dvergr.discourse :as d]
+            [dvergr.model.registry :as registry]
             [dvergr.resource :as resource]
             [dvergr.room.store :as room-store]
             [dvergr.room.store.datahike :as datahike-store]
             [kontor.governance :as kontor-governance]
             [kontor.resource :as kontor]
-            [org.replikativ.spindel.engine.core :as ec]))
+            [org.replikativ.spindel.core :as spindel]
+            [dvergr.runtime.ctx :as rctx]))
 
 (defn- ledger-room [id]
   (let [cfg {:store {:backend :memory :id (random-uuid)} :keep-history? true :schema-flexibility :write}
@@ -25,7 +27,7 @@
       (dh/transact conn [(merge (chat-schema/create-chat-entity {:id chat-id :title (name id)})
                                 {:room/slug (room-store/room-id->slug id) :room/type :internal})])
       (resource/install-connection! conn id chat-id)
-      [(d/make-room {:id id :store (datahike-store/make conn)}) conn])))
+      [(d/make-room {:id id :ctx (rctx/world) :store (datahike-store/make conn)}) conn])))
 
 (def ^:private usage {:input-tokens 100 :output-tokens 50})
 
@@ -65,9 +67,9 @@
     (try
       (resource/mint! room {:id (random-uuid) :resources {resource/microdollars 100000M}})
       ;; $1 per 1M input tokens, $2 per 1M output: a call costs 200 microdollars
-      (with-redefs [dvergr.chat.accounting/get-model-pricing (fn [_] {:input 1 :output 2})]
-        (let [result (binding [ec/*execution-context* (:ctx room)]
-                       @(evaluation/evaluate room team :candidate env evaluator {:protocol protocol}))
+      (with-redefs [registry/pricing-of (fn [_] {:input 1 :output 2})]
+        (let [result (spindel/with-world (:ctx room)
+                       (spindel/value (evaluation/evaluate room team :candidate env evaluator {:protocol protocol})))
               run-id (:run/id result)
               receipt (fn [scope] (room-store/-resource-receipt
                                    (:store room) (resource/spend-debit-id scope 1)))]

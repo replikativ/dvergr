@@ -41,7 +41,6 @@
    effects land in the room's Geschichte workspace, a virtual
    filesystem the fork branches with the rest of the room."
   (:require [clojure.string :as str]
-            [dvergr.substrate.git :as dgit]
             [dvergr.substrate.geschichte :as geschichte]
             [dvergr.agent.process :as dproc]
             [muschel.budget :as mbudget]
@@ -55,9 +54,13 @@
             [muschel.host.builtin :as hb]
             [muschel.host.jvm :as host.jvm]
             [muschel.session :as msession]
-            [muschel.session.spindel :as ms]
-            [org.replikativ.spindel.engine.core :as ec]
-            [taoensso.telemere :as tel]))
+            [org.replikativ.spindel.core :as spindel]
+            [taoensso.telemere :as tel]
+            [dvergr.chat.context :as chat-ctx]
+            [dvergr.intake.jail :as jail]
+            [dvergr.substrate.config :as cfg]
+            [dvergr.substrate.paths :as paths]
+            [muschel.builtins.git :as muschel-git]))
 
 ;; ============================================================================
 ;; Configuration
@@ -228,19 +231,14 @@
    "GIT_TERMINAL_PROMPT" "0"})
 
 (defn default-workspace
-  "Resolve the agent's workspace.
-
-   Priority:
-   1. The bound Geschichte workspace descriptor. A fork resolves to its own
-      Datahike branch while retaining the same logical Git branch name.
-   2. The isolated legacy workspace path for room-less tests/REPL use.
-
-   Callers can still pass `:workspace` explicitly to `make-host` to
-   override this."
+  "The managed workspace of the current world, if one is selected."
   []
-  (or (geschichte/optional-workspace)
-      ;; Never use the daemon source checkout as a fallback.
-      (dgit/safe-workspace-root)))
+  (geschichte/optional-workspace (spindel/current-world)))
+
+(defn- require-workspace [workspace]
+  (or workspace
+      (throw (ex-info "Shell operations need a room workspace or an explicit host"
+                      {:type ::no-room-workspace}))))
 
 ;; ---------------------------------------------------------------------------
 ;; Sanitised environment for the agent's shell
@@ -358,7 +356,7 @@
    `geschichte/workspace-lock`: a shell `git add`/`commit` cannot interleave
    with dvergr's own add-then-commit sequences (a `room_write` batch)."
   [conn]
-  (let [git ((requiring-resolve 'muschel.builtins.git/make) {})]
+  (let [git (muschel-git/make {})]
     (fn [argv filesystem env]
       (locking (geschichte/workspace-lock conn)
         (git argv filesystem env)))))
@@ -385,10 +383,10 @@
                          at /drive so agents reach it with plain
                          ls/cat/redirects."
   [{:keys [workspace fallback-allowlist builtins mounts jail]
-    :or {workspace          (default-workspace)
-         fallback-allowlist default-fallback-allowlist
+    :or {fallback-allowlist default-fallback-allowlist
          builtins           (apply dissoc posix/standard network-builtins)}}]
-  (let [filesystem (if (map? workspace)
+  (let [workspace (require-workspace (or workspace (default-workspace)))
+        filesystem (if (map? workspace)
                      (geschichte/filesystem workspace)
                      (fs.disk/make workspace {:mount-at "/"}))
         filesystem (if (seq mounts)
@@ -399,17 +397,19 @@
                            filesystem)
                        (fs.mount/make filesystem mounts))
                      filesystem)]
-    (hb/make {:fs filesystem
-              ;; `:jail {:mirror dir :commands [...] …}`: real programs, under
-              ;; bubblewrap over a mirror of the worktree (dvergr.intake.jail)
-              :fallback-host (if jail
-                               ((requiring-resolve 'dvergr.intake.jail/host)
-                                (host.jvm/make) filesystem (:mirror jail) jail)
-                               (host.jvm/make))
-              ;; Git over the workspace's repository: muschel's builtin, locked
-              :builtins (cond-> builtins
-                          (map? workspace) (assoc "git" (locked-git (:conn workspace))))
-              :fallback-allowlist (into (set fallback-allowlist) (:commands jail))})))
+    (with-meta
+      (hb/make {:fs filesystem
+                ;; `:jail {:mirror dir :commands [...] …}`: real programs, under
+                ;; bubblewrap over a mirror of the worktree (dvergr.intake.jail)
+                :fallback-host (if jail
+                                 (jail/host
+                                  (host.jvm/make) filesystem (:mirror jail) jail)
+                                 (host.jvm/make))
+                ;; Git over the workspace's repository: muschel's builtin, locked
+                :builtins (cond-> builtins
+                            (map? workspace) (assoc "git" (locked-git (:conn workspace))))
+                :fallback-allowlist (into (set fallback-allowlist) (:commands jail))})
+      {::session-key (if (map? workspace) (:id workspace) (random-uuid))})))
 
 (defonce ^{:doc "Embedder hook: (fn [chat-ctx] {\"/drive\" <muschel FS>, …})
   or nil. Consulted once per host build (per workspace); errors are
@@ -430,6 +430,43 @@
                       :data {:error (.getMessage t)}})
            nil))))
 
+;; A muschel session on Spindel: its env and job table live in world state
+;; under `path` of the world `world-of` selects at each use, so a fork of
+;; that world has its own copy (cd/export in a fork stay there). muschel's
+;; own SpindelSession is built on the old engine.
+(deftype WorldSession [world-of path listeners]
+  msession/Session
+  (-env [_] (spindel/get-in-world (world-of) (conj path :env)))
+  (-swap-env! [_ f]
+    (let [w (world-of)
+          old (spindel/get-in-world w (conj path :env))
+          ;; Muschel attaches these runtime values on each command.
+          new (get-in (spindel/update-in-world! w (conj path :env)
+                                                #(dissoc (f %) :fs :interrupt-fn :trace))
+                      (conj path :env))]
+      (doseq [l (vals @listeners)] (try (l old new) (catch Throwable _ nil)))
+      new))
+  (-fork [this] this)
+  (-jobs [_] (or (spindel/get-in-world (world-of) (conj path :jobs)) []))
+  (-track-job! [_ job]
+    (spindel/update-in-world! (world-of) (conj path :jobs) (fnil conj []) job)
+    job)
+  (-purge-exited! [_]
+    (let [w (world-of)
+          before (count (spindel/get-in-world w (conj path :jobs)))
+          after (count (get-in (spindel/update-in-world! w (conj path :jobs)
+                                                         (fn [js] (vec (remove #(some? (msession/job-exit %)) js))))
+                               (conj path :jobs)))]
+      (- before after)))
+  (-on-env-change [_ f]
+    (let [k (gensym "listener-")]
+      (swap! listeners assoc k f)
+      (fn [] (swap! listeners dissoc k)))))
+
+(defn- world-session [world-of path initial-env]
+  (spindel/update-in-world! (world-of) (conj path :env) #(or % initial-env))
+  (WorldSession. world-of path (atom {})))
+
 (defn get-or-create-session!
   "Return the chat-ctx's muschel session for the **current** workspace
    (which depends on whether the surrounding execution context has
@@ -442,30 +479,28 @@
    within a single workspace; a fork gets a fresh session for its branch.
 
    Stored under `[:dvergr/bash-session WORKSPACE-ID]`."
-  [chat-ctx]
-  (let [world ((requiring-resolve
-                'dvergr.chat.context/selected-execution-context) chat-ctx)]
-    (binding [ec/*execution-context* world]
-      (let [ws (default-workspace)
-            key (if (map? ws) (:id ws) ws)
-            path (session-path key)]
-        (or (ec/get-state path)
-          ;; cwd is the SANDBOX root "/" (= the worktree via make-host's
-          ;; :mount-at "/"); `ws` (the real path) stays only as the cache key.
-            (let [s (ms/spindel-session-using world
-                                              (make-sandboxed-env {:cwd "/"}))]
-              (ec/swap-state! path (fn [existing] (or existing s)))
-              (ec/get-state path)))))))
+  ([chat-ctx] (get-or-create-session! chat-ctx nil))
+  ([chat-ctx session-key]
+   (let [world-of #(chat-ctx/selected-execution-context chat-ctx)
+         world (world-of)
+         key (or session-key
+                 (:id (require-workspace (geschichte/optional-workspace world))))
+         path (session-path key)]
+     (spindel/with-world world
+       (or (spindel/get-in-world world (conj path :session))
+           (let [s (world-session world-of (conj path :state) (make-sandboxed-env {:cwd "/"}))]
+             (get-in (spindel/update-in-world! world (conj path :session) #(or % s))
+                     (conj path :session))))))))
 
 (defn- jail-config
   "The daemon's `:shell {:jail {...}}`, when set and bubblewrap is present,
    with the workspace's mirror under the state root."
   [workspace-key]
-  (when-let [cfg (try (get-in ((requiring-resolve 'dvergr.substrate.config/config)) [:shell :jail])
+  (when-let [cfg (try (get-in (cfg/config) [:shell :jail])
                       (catch Throwable _ nil))]
     (when (and (seq (:commands cfg))
                (try (zero? (:exit (clojure.java.shell/sh "bwrap" "--version"))) (catch Throwable _ false)))
-      (assoc cfg :mirror (java.io.File. (str ((requiring-resolve 'dvergr.substrate.paths/path) "jail")
+      (assoc cfg :mirror (java.io.File. (str (paths/path "jail")
                                              "/" (hash workspace-key)))))))
 
 (defn get-or-create-host!
@@ -473,19 +508,17 @@
    creating it on first use. See `get-or-create-session!` for why
    this is keyed by workspace path."
   [chat-ctx]
-  (let [world ((requiring-resolve
-                'dvergr.chat.context/selected-execution-context) chat-ctx)]
-    (binding [ec/*execution-context* world]
-      (let [ws (default-workspace)
-            key (if (map? ws) (:id ws) ws)
+  (let [world (chat-ctx/selected-execution-context chat-ctx)]
+    (spindel/with-world world
+      (let [ws (require-workspace (default-workspace))
+            key (:id ws)
             path (host-path key)]
-        (or (ec/get-state path)
+        (or (spindel/get-in-world world path)
             (let [jail (jail-config key)
                   h (make-host (cond-> {:workspace ws
                                         :mounts (resolve-mounts chat-ctx)}
                                  jail (assoc :jail jail)))]
-              (ec/swap-state! path (fn [existing] (or existing h)))
-              (ec/get-state path)))))))
+              (get-in (spindel/update-in-world! world path #(or % h)) path)))))))
 
 ;; ============================================================================
 ;; Public API
@@ -633,16 +666,15 @@
                         timeout-ms   default-timeout-ms
                         process      dproc/*current-process*}}]
   (try
-    (let [sess (get-or-create-session! chat-ctx)
-          host (or host (get-or-create-host! chat-ctx))
+    (let [shell-host (or host (get-or-create-host! chat-ctx))
+          sess (if-let [session-key (::session-key (meta shell-host))]
+                 (get-or-create-session! chat-ctx session-key)
+                 (msession/atom-session (make-sandboxed-env {:cwd "/"})))
           ;; The session was seeded with a sanitised env at creation
           ;; time (make-sandboxed-env), so the snapshot is already
           ;; secret-free. Pass it as the explicit starting env so
           ;; one-shot library use stays well-defined.
-          env0 (binding [ec/*execution-context*
-                         ((requiring-resolve
-                           'dvergr.chat.context/selected-execution-context) chat-ctx)]
-                 (msession/-env sess))
+          env0 (msession/-env sess)
           interrupt-fn (mbudget/combine (process-abort-interrupt-fn process))
           [out-sink out-bytes out-total] (bounded-sink (* 4 max-out))
           [err-sink err-bytes err-total] (bounded-sink (* 4 max-out))
@@ -650,7 +682,7 @@
           (m/run
            env0 cmd
            (cond-> {:session     sess
-                    :host        host
+                    :host        shell-host
                     :out         out-sink
                     :err         err-sink
                     ;; Agents don't write stdin; never inherit System/in

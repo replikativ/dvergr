@@ -24,30 +24,20 @@
   (:require [dvergr.benchmarks.spreadsheetbench.core :as sb]
             [dvergr.benchmarks.spreadsheetbench.oracle :as oracle]
             [dvergr.benchmarks.spreadsheetbench.provider :as provider]
-            [is.simm.partial-cps.async :as pcps-async]
+            [dvergr.runtime.ctx :as ctx]
+            [dvergr.runtime.host :as host]
             [org.replikativ.foerster.core :as infer]
-            [org.replikativ.foerster.learn :as learn]
+            [org.replikativ.foerster.amortized.learn :as learn]
             [org.replikativ.foerster.measure :as m]
-            [org.replikativ.foerster.steer :as steer]
-            [org.replikativ.spindel.effects.await :refer [await]]
-            [org.replikativ.spindel.engine.context :as context]
-            [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.spin.core :as spin-core]
-            [org.replikativ.spindel.spin.cps :refer [spin]]
+            [org.replikativ.foerster.inference.steer :as steer]
+            [org.replikativ.foerster.weights :as weights]
+            [org.replikativ.spindel.core :as spindel]
             [clojure.string :as str]))
 
 (defn- off-thread
-  "A spin of `(f)` computed on a future — a model call blocks — and resumed
-  in the world that awaited it."
+  "A task that owns a blocking model call in its particle world."
   [f]
-  (spin
-   (await (fn [resolve reject]
-            (let [ctx (ec/current-execution-context)]
-              (future
-                (let [[ok? v] (try [true (f)] (catch Throwable t [false t]))]
-                  (binding [ec/*execution-context* ctx
-                            pcps-async/*in-trampoline* false]
-                    (spin-core/resume (if ok? resolve reject) v)))))))))
+  (spindel/task (host/blocking (f))))
 
 (defn- gold-of
   "The gold answer cells and the sheet names of `task`, read once."
@@ -144,26 +134,39 @@
                          equal, so :max-weight alone picks arbitrarily.
     :generate            (fn [request]) -> response, the model
     :max-turns           (default 30)
+    :max-model-steps     the candidate's model-step allowance, one for the
+                         whole search: every particle's model call takes a
+                         step of it before it is made, and a particle the
+                         allowance leaves without one ends there. A search
+                         the allowance cut short ends `:max-model-steps`,
+                         its selected episode the evidence
     :cancelled?          (fn []) -> true once the runner gives up: every
                          particle ends at its next turn
     :on-trajectories     (fn [trajectories]) receives every final particle's
-                         trajectory (`foerster.learn/trajectories`: states,
+                         trajectory (`foerster.amortized.learn/trajectories`: states,
                          reward, weight), e.g. for `training-records`
 
   Returns the provider's outcome of the selected episode, with its usage the
   usage of every particle, and `:search` {:particles :model-steps
   :log-evidence :resamplings :weights :judge-calls :judge-usage}."
-  [task {:keys [particles twist reward resample-threshold select generate max-turns cancelled?
-                on-trajectories]
+  [task {:keys [particles twist reward resample-threshold select generate max-turns max-model-steps
+                cancelled? on-trajectories]
          :or {particles 4 twist :oracle reward :oracle resample-threshold 1.0
               select :max-reward max-turns 30}
          :as opts}]
-  (let [ctx (context/create-execution-context)
+  (let [world (ctx/world)
         usage (atom {})
+        ;; the model calls taken from the allowance, by every particle
         steps (atom 0)
+        cut-short? (atom false)
+        reserve! (fn []
+                   (let [[before after] (swap-vals! steps (fn [n]
+                                                            (if (and max-model-steps (>= n max-model-steps))
+                                                              n
+                                                              (inc n))))]
+                     (or (> after before) (do (reset! cut-short? true) false))))
         counted (fn [request]
                   (let [response (generate request)]
-                    (swap! steps inc)
                     (swap! usage #(merge-with (fn [a b] (if (and (number? a) (number? b)) (+ a b) b))
                                               % (select-keys (:usage response) [:input-tokens :output-tokens :cache-read-tokens])))
                     response))
@@ -172,24 +175,33 @@
         value (kinds twist)
         final (kinds reward)
         ;; a potential may be a spin: the judge's, for a state it has not seen
-        score (fn [state] (let [v (final state)]
-                            (if (number? v) v (binding [ec/*execution-context* ctx] @v))))
+        score (fn [state]
+                (spindel/with-world world
+                  (let [v (final state)] (if (number? v) v (spindel/value v)))))
         model (fn []
                 (steer/model (cond-> {:init (provider/initial-state task)
                                       :step (fn [state]
-                                              (if (and cancelled? (cancelled?))
+                                              (cond
+                                                (and cancelled? (cancelled?))
                                                 (assoc state :termination :cancelled)
+                                                ;; a model call is taken from the
+                                                ;; shared allowance before it is
+                                                ;; made (a step at `max-turns`
+                                                ;; makes none)
+                                                (and (< (:turn state) max-turns) (not (reserve!)))
+                                                (assoc state :termination :max-model-steps)
+                                                :else
                                                 (off-thread #(provider/step state counted max-turns))))
                                       :done? provider/done?
                                       :max-steps (inc max-turns)}
                                value (assoc :value value)
                                final (assoc :reward final))))]
     (try
-      (let [measure (binding [ec/*execution-context* ctx]
-                      (deref (spin (await (infer/smc-infer (model) particles
-                                                           {:resample-threshold resample-threshold
-                                                            :resampling :stratified})))
-                             (* 30 60 1000) ::timeout))
+      (let [measure (spindel/with-world world
+                      (spindel/value (infer/smc-infer model particles
+                                                      {:resample-threshold resample-threshold
+                                                       :resampling :stratified})
+                                     (* 30 60 1000) ::timeout))
             _ (when (= ::timeout measure) (throw (ex-info "SMC search timed out" {:type ::timeout})))
             _ (when on-trajectories (on-trajectories (learn/trajectories measure)))
             ps (m/get-particles measure)
@@ -197,9 +209,12 @@
             chosen (case (if (and (= :max-reward select) (nil? final)) :sample select)
                      :max-reward (apply max-key (comp score m/get-value) (map first ps))
                      :max-weight (first (apply max-key second ps))
-                     :sample (first (nth ps (m/sample-categorical (m/normalize-log-weights weights)))))
+                     :sample (first (nth ps (weights/sample-categorical (weights/normalize-log-weights weights)))))
             state (m/get-value chosen)
-            state (cond-> state (not (provider/done? state)) (assoc :termination :max-turns))]
+            state (cond-> state (not (provider/done? state)) (assoc :termination :max-turns))
+            ;; the allowance stopped the search, whatever the selected
+            ;; particle's own end: it is the candidate's stop
+            state (cond-> state @cut-short? (assoc :termination :max-model-steps))]
         (assoc (provider/outcome state)
                :usage @usage
                :search {:particles particles :model-steps @steps
@@ -208,7 +223,7 @@
                         :weights weights
                         :judge-calls (:n @judge-calls 0)
                         :judge-usage (:usage @judge-calls {})}))
-      (finally (context/stop-context! ctx)))))
+      (finally (spindel/release-world! world) (spindel/await-complete world)))))
 
 (def success-question
   {:type :noul

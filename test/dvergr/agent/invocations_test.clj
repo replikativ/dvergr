@@ -1,4 +1,5 @@
 (ns dvergr.agent.invocations-test
+  (:refer-clojure :exclude [ref])
   (:require [clojure.test :refer [deftest is]]
             [dvergr.agent.invocations :as invocations]
             [dvergr.room.registry :as registry]
@@ -6,8 +7,8 @@
             [dvergr.agent.program :as program]
             [dvergr.agent.roster :as roster]
             [dvergr.sandbox.ns.agent :as agent-ns]
-            [org.replikativ.spindel.engine.context :as context]
-            [org.replikativ.spindel.engine.core :as ec]
+            [dvergr.runtime.ctx :as runtime]
+            [org.replikativ.spindel.core :as spindel]
             [sci.core :as sci]))
 
 (def ref {:invocation/id :test/fixed-experiment :invocation/version 1
@@ -45,14 +46,14 @@
     (is (= 1 (count @called)))))
 
 (deftest sci-invocation-uses-the-ambient-host-offer
-  (let [ctx (context/create-execution-context)
+  (let [ctx (runtime/world)
         room {:id :test/control :ctx ctx}
         interpreter (sci/init {}) parent (random-uuid) calls (atom [])
         scope {:invocations {ref (fn [host team opts]
                                    (is (= parent (get-in host [:authority :parent-run])))
                                    (swap! calls conj [team opts]) :observed)}}]
     (try
-      (binding [ec/*execution-context* ctx]
+      (spindel/with-world ctx
         (with-redefs [registry/lookup (constantly room)]
           (agent-ns/add-programming-ns! interpreter (:id room) ctx
                                         {:parent-run parent :experiment-capabilities scope}
@@ -64,7 +65,7 @@
                        (sci/eval-string* interpreter
                                          (str "(dvergr.agent/invoke-experiment! " (pr-str (assoc ref :invocation/version 2)) " {} {})"))))
           (is (= 1 (count @calls)))))
-      (finally (context/close-context! ctx)))))
+      (finally (spindel/release-world! ctx)))))
 
 (deftest native-child-authority-retains-exact-invocation-scope
   (let [scope {:evaluators {} :world-setups {} :invocations {ref (fn [& _] :fixed)}}

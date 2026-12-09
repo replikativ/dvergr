@@ -111,8 +111,31 @@ cancellable.
   - `git` (structured git for the workspace), `dvergr.shell` (the shell's
     `check`/`builtins`/`allowlist`), `env` (env vars, secrets as placeholders),
     `processes` (list and steer your own long-running work).
-  - `spindel.comb` / `spindel.sig` / `spindel.work` / `sync` — reactive primitives;
-    `spin`/`await`/`track` when the session is backed by a spindel execution context.
+  - `spindel.comb` / `spindel.sig` / `spindel.work` / `sync` — reactive primitives:
+
+    | Namespace | Exports |
+    |---|---|
+    | `spindel.comb` | `parallel`, `race`, `timeout`, `timer`, `attempt`, `absolve` |
+    | `spindel.sig` | `signal`, `value`, `write!`, `swap!` |
+    | `spindel.work` | `latest`, `serial`, `busy`, `parallel`, `controller`, `task`, `submit!`, `snapshot`, `completion`, `close!`, `cancel!` |
+    | `sync` | `deferred`, `deliver!`, `mailbox`, `post!`, `semaphore`, `release!`, `permits`, `stream`, `append!`, `close!` |
+
+    Bodies come from `org.replikativ.spindel.core`: `(require
+    '[org.replikativ.spindel.core :refer [task spin await track sleep]])`. `task`
+    is one-shot work, `spin` a cached computation that may re-run; `await`,
+    `track` and `sleep` act inside them. `spindel.comb/timer` is a computation
+    that settles after ms; `sleep` suspends the body itself.
+
+    **Retired spellings** fail before any form of the program runs, with an
+    error naming the current spelling (`dvergr.sandbox.retired`):
+    `org.replikativ.spindel.spin.cps/spin` (use `org.replikativ.spindel.core/task`,
+    or `spin` for a reactive computation),
+    `org.replikativ.spindel.effects.await/await`
+    (`org.replikativ.spindel.core/await`), and
+    `spindel.comb/sleep` (`spindel.comb/timer`). This covers submitted code,
+    stored SCI programs and workspace files the sandbox loads: stored source
+    with a retired spelling fails on its next run, and its author supplies a new
+    revision.
   - `sandbox` — runtime self-reflection: `(sandbox/overview)` lists every injected
     namespace with purpose + example + fns; `(sandbox/doc 'datahike.api)` zooms into one.
 

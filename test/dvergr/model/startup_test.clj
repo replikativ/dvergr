@@ -1,55 +1,54 @@
 (ns dvergr.model.startup-test
-  "Model clients do not initialize a database merely by loading provider code."
+  "Model clients do not initialize a database, nor load the agent runtime or
+   its engine, merely by loading provider code; they charge the bound payer."
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure.test :refer [deftest is]])
-  (:import [java.nio.file Files]
-           [java.nio.file.attribute FileAttribute]
-           [java.util.concurrent TimeUnit]))
+  (:import [java.lang.reflect InvocationTargetException]
+           [java.net URL URLClassLoader]))
+
+(defn- cold-load-models []
+  (let [urls (->> (str/split (System/getProperty "java.class.path")
+                             (re-pattern (java.util.regex.Pattern/quote java.io.File/pathSeparator)))
+                  (map #(.toURL (.toURI (.getAbsoluteFile (io/file %)))))
+                  (into-array URL))
+        thread (Thread/currentThread)
+        original (.getContextClassLoader thread)]
+    ;; The suite has already loaded product namespaces. Loading Clojure itself
+    ;; in this child loader gives the probe a fresh namespace registry.
+    (with-open [loader (URLClassLoader. urls (ClassLoader/getPlatformClassLoader))]
+      (try
+        (.setContextClassLoader thread loader)
+        (let [api (Class/forName "clojure.java.api.Clojure" true loader)
+              var-method (.getMethod api "var" (into-array Class [Object Object]))
+              load-string (.invoke var-method nil (object-array ["clojure.core" "load-string"]))
+              invoke (.getMethod (class load-string) "invoke" (into-array Class [Object]))]
+          (.invoke invoke load-string
+                   (object-array
+                    ["(try
+                       (require 'dvergr.model.gateway 'dvergr.model.chat 'dvergr.model.providers)
+                       (doseq [n '[datahike.api kontor.resource dvergr.resource.datahike
+                                   dvergr.agent.attempt.governance dvergr.chat.tool-schema.datahike
+                                   sci.core org.replikativ.spindel.core dvergr.runtime.ctx]]
+                         (assert (nil? (find-ns n)) (str \"Unexpected model dependency: \" n)))
+                       ;; no runtime: no charging world, a charge goes to the bound payer
+                       ;; (resolved: this form compiles before the requires above run)
+                       (let [payer {:room {:id :thin-client} :wallet :thin-wallet}
+                             v #(deref (resolve %))]
+                         (with-bindings {(resolve 'dvergr.resource/*spend-wallet*)
+                                         {:payer payer :scope [:thin] :debits (atom 0)}}
+                           (assert (nil? ((v 'dvergr.resource.world/charging-world))))
+                           (assert (= payer ((v 'dvergr.resource/current-payer))))
+                           (assert (= payer (:payer ((v 'dvergr.resource/world-charge)))))))
+                       \"model-clients-ready\"
+                       (finally (shutdown-agents)))"])))
+        (catch InvocationTargetException error
+          (throw (.getCause error)))
+        (finally (.setContextClassLoader thread original))))))
 
 (deftest model-clients-load-without-database-or-agent-runtime
-  ;; Other tests have already loaded these libraries. Only a fresh JVM can
-  ;; detect a new eager dependency; no provider or credentials are constructed.
-  (let [home (.toAbsolutePath (Files/createTempDirectory "dvergr-model-startup-" (make-array FileAttribute 0)))
-        output (.resolve home "output.log")
-        classpath (->> (str/split (System/getProperty "java.class.path")
-                                  (re-pattern (java.util.regex.Pattern/quote java.io.File/pathSeparator)))
-                       (map #(.getAbsolutePath (io/file %)))
-                       (str/join java.io.File/pathSeparator))
-        expression "(do
-          (require 'dvergr.model.gateway 'dvergr.model.chat 'dvergr.model.providers)
-          (doseq [n '[datahike.api kontor.resource dvergr.resource.datahike
-                      dvergr.agent.attempt.governance dvergr.chat.tool-schema.datahike
-                      sci.core org.replikativ.spindel.engine.impl.simple]]
-            (assert (nil? (find-ns n)) (str \"Unexpected model dependency: \" n)))
-          (println \"model-clients-ready\") (shutdown-agents))"
-        builder (doto (ProcessBuilder.
-                       ^java.util.List [(str (System/getProperty "java.home") "/bin/java")
-                                        "-Xmx256m" "-XX:ActiveProcessorCount=1"
-                                        (str "-Duser.home=" home)
-                                        "-cp" classpath
-                                        "clojure.main" "-e" expression])
-                  (.directory (.toFile home))
-                  (.redirectErrorStream true)
-                  (.redirectOutput (.toFile output)))
-        env (.environment builder)]
-    (.clear env)
-    (.put env "PATH" "/usr/bin:/bin")
-    (.put env "HOME" (str home))
+  (let [probe (future (cold-load-models))]
     (try
-      (let [process (.start builder)]
-        (try
-          (let [finished? (.waitFor process 60 TimeUnit/SECONDS)]
-            (is finished? "Credential-free model loading must finish within its bound")
-            (when finished?
-              (let [log (slurp (.toFile output))]
-                (is (zero? (.exitValue process)) (subs log 0 (min 2048 (count log))))
-                (is (= "model-clients-ready\n" log)))))
-          (finally
-            (when (.isAlive process)
-              (.destroyForcibly process)
-              (is (.waitFor process 10 TimeUnit/SECONDS)
-                  "The stopped startup-test JVM must be reaped before cleanup")))))
-      (finally
-        (Files/deleteIfExists output)
-        (Files/deleteIfExists home)))))
+      (is (= "model-clients-ready" (deref probe 60000 ::timeout))
+          "Model loading completes within its bound without constructing a provider")
+      (finally (future-cancel probe)))))

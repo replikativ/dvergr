@@ -1,11 +1,12 @@
 (ns notebooks.programming-model
   "Live Clay notebook: the compositional kernel — tagged messages, capability
-   subscriptions, escalation, and per-consumer buffer policy. No LLM, no network.
+   subscriptions, escalation, and per-reader policy. No LLM, no network.
    Reuses the scripted participants from
    examples/{scenario_auditor,scenario_manager_escalation,scenario_streaming_partial}.clj
    and drives rooms inline (never calls their `-main`)."
   (:require [notebooks.support :refer [settle]]
-            [dvergr.discourse :as d :refer [with-room]]
+            [dvergr.discourse :as d]
+            [dvergr.runtime.ctx :as rctx]
             [scicloj.kindly.v4.kind :as kind]
             [scenario-auditor :as aud]
             [scenario-manager-escalation :as esc]
@@ -20,7 +21,8 @@
 ;; [programming-model.md, Why discourse](../../doc/programming-model.md#why-discourse) for that framing.)
 ;;
 ;; This notebook shows three faces of that one idea — each runs live, with no
-;; model. Every block binds the room's execution context with `with-room`.
+;; model. Each room owns a fresh world (`dvergr.runtime.ctx/world`); room
+;; operations take the room explicitly, and closing a room releases its world.
 
 ;; ## 1. Capability subscription — listen beyond your inbox
 
@@ -29,29 +31,27 @@
 ;; then it sees messages it was never addressed in. That is the basis for
 ;; cross-cutting monitoring (auditors, budget policies) without coupling.
 
-(def audit-room (d/room :audit-demo))
+(def audit-room (d/make-room {:id :audit-demo :ctx (rctx/world)}))
 (def seen (atom []))
 
 (kind/hidden
- (with-room audit-room
-   (let [auditor (d/join audit-room (aud/make-auditor seen))]
-     ;; the extra subscription: ALL :escalation/budget messages, regardless of :to
-     (d/subscribe! audit-room auditor [:type :escalation/budget])
-     (d/join audit-room (aud/make-noisy-agent :worker-a audit-room))
-     (d/join audit-room (aud/make-noisy-agent :worker-b audit-room)))
+ (let [auditor (d/join audit-room (aud/make-auditor seen))]
+   ;; the extra subscription: ALL :escalation/budget messages, regardless of :to
+   (d/subscribe! audit-room auditor [:type :escalation/budget])
+   (d/join audit-room (aud/make-noisy-agent :worker-a audit-room))
+   (d/join audit-room (aud/make-noisy-agent :worker-b audit-room))
    nil))
 
-;; Each worker escalates once — on the task addressed to it — and the auditor
-;; also gets one direct message to its inbox. So the auditor observes three
-;; events: two budget escalations it was NOT addressed on (via the tag
-;; subscription) + one inbox message.
+;; Each worker escalates once — on the task addressed to it, with an escalation
+;; addressed to a `:manager` — and the auditor also gets one direct message to its
+;; inbox. So the auditor observes three events: two budget escalations it was NOT
+;; addressed on (via the tag subscription) + one inbox message.
 
 (kind/hidden
- (with-room audit-room
-   (d/post! audit-room (d/message :user :worker-a "do something"))
-   (d/post! audit-room (d/message :user :worker-b "do something else"))
-   (d/post! audit-room (d/message :user :auditor  "what have you seen?"))
-   nil))
+ (do (d/post! audit-room (d/message :user :worker-a "do something"))
+     (d/post! audit-room (d/message :user :worker-b "do something else"))
+     (d/post! audit-room (d/message :user :auditor  "what have you seen?"))
+     nil))
 
 (settle 300)
 
@@ -66,33 +66,32 @@
                 :inbox-messages        inboxed        ; addressed to :auditor
                 :total-seen            (count @seen)}))
 
-(kind/hidden (with-room audit-room (d/close-room! audit-room) nil))
+(kind/hidden (d/close-room! audit-room) nil)
 
 ;; ## 2. Escalation — post a tag, a policy answers
 
 ;; The same mechanism drives escalation. `alice` escalates by **posting an
 ;; `:escalation/budget` message** — not by calling a named manager. A separate
-;; `policy-bot`, subscribed on that tag, replies with `:directive/raise-budget`
-;; addressed back to her. Neither hardcodes the other; they compose because the
-;; room is a tagged-message namespace.
+;; `policy-bot`, a reader of that tag (a task the room owns, awaiting positions on
+;; the room's log), replies with `:directive/raise-budget` addressed back to her.
+;; Neither hardcodes the other; they compose because the room is a tagged-message
+;; namespace.
 
-(def budget-room (d/room :budget-demo))
+(def budget-room (d/make-room {:id :budget-demo :ctx (rctx/world)}))
 (def budget (atom 50))          ; cents; each reply costs 40
 (def wrapping-up? (atom false))
 
 (kind/hidden
- (with-room budget-room
-   (d/join budget-room (esc/make-alice budget-room budget wrapping-up?))
-   (esc/spawn-policy-bot! budget-room)
-   nil))
+ (do (d/join budget-room (esc/make-alice budget-room budget wrapping-up?))
+     (esc/spawn-policy-bot! budget-room)
+     nil))
 
 (kind/md (str "Initial budget: **" @budget " cents**"))
 
 ;; Round 1 — enough budget: alice answers, balance drops to 10.
 
 (kind/hidden
- (with-room budget-room
-   (d/post! budget-room (d/message :user :alice "what is 2 + 2?")) nil))
+ (do (d/post! budget-room (d/message :user :alice "what is 2 + 2?")) nil))
 (settle 200)
 (kind/md (str "After round 1: **" @budget " cents**"))
 
@@ -101,12 +100,10 @@
 ;; her; the user retries and the answer goes through.
 
 (kind/hidden
- (with-room budget-room
-   (d/post! budget-room (d/message :user :alice "what is 5 * 7?")) nil))
+ (do (d/post! budget-room (d/message :user :alice "what is 5 * 7?")) nil))
 (settle 300)
 (kind/hidden
- (with-room budget-room
-   (d/post! budget-room (d/message :user :alice "what is 5 * 7?")) nil))
+ (do (d/post! budget-room (d/message :user :alice "what is 5 * 7?")) nil))
 (settle 200)
 
 (kind/pprint {:alice-budget @budget
@@ -119,28 +116,30 @@
 (kind/table
  (map #(select-keys % [:from :to :type :content]) (d/log budget-room)))
 
-(kind/hidden (with-room budget-room (d/close-room! budget-room) nil))
+(kind/hidden (d/close-room! budget-room) nil)
 
-;; ## 3. Buffer policy — one stream, per-consumer SLAs
+;; ## 3. Reader policy — one stream, per-reader SLAs
 
 ;; Tags also carry *streams*. One producer fires 50 `:partial/token` messages;
-;; two consumers tap the **same** `[:type :partial/token]` topic with
-;; **different buffer policies**:
+;; two readers follow the **same** `[:type :partial/token]` topic with
+;; **different reader policies**:
 ;;
-;; - **audit** — the `:partial` default (`fixed-buffer 256`): tokens are discrete
-;;   data, so the default is lossless.
-;; - **UI** — overridden to `sliding-buffer 1`: a view that only wants the latest
-;;   accumulated state opts *into* lossy semantics, per subscription.
+;; - **audit** — the `:partial` default (`:all`): tokens are discrete data, so
+;;   the default is lossless.
+;; - **UI** — overridden to `:latest`: a view that only wants the latest
+;;   accumulated state opts *into* lossy semantics, per subscription; each read
+;;   yields the newest token appended so far.
 ;;
-;; The producer is unaware of either; each consumer picks its own SLA.
+;; No producer ever blocks on a reader; each reader picks its own SLA. Both
+;; readers are tasks the room owns, so closing the room stops them.
 
-(def stream-room (d/room :stream-demo))
+(def stream-room (d/make-room {:id :stream-demo :ctx (rctx/world)}))
 (def ui-got (atom []))
 (def audit-got (atom []))
 (def n 50)
 
-;; Pubs start their pump on first subscription, so consumers come first. The UI
-;; consumer sleeps 5ms/token to simulate a slow re-render.
+;; Readers subscribe at the log's tail, so they come before the producer. The UI
+;; reader sleeps 5ms per token to simulate a slow re-render.
 
 (kind/hidden
  (do (stream/spawn-ui-consumer!    stream-room ui-got)
@@ -149,13 +148,14 @@
      nil))
 (settle (+ 200 (* 5 n)))
 
-;; Audit consumer — lossless, sees every token (count = n):
+;; Audit reader — lossless, sees every token (count = n):
 
 (kind/pprint {:tokens-seen (count @audit-got)
               :expected    n
               :first-10    (vec (take 10 @audit-got))})
 
-;; UI consumer — lossy on purpose, sees only a sample (varies run-to-run):
+;; UI reader — lossy on purpose, sees only a sample (varies run-to-run), ending
+;; at the newest token:
 
 (kind/pprint {:tokens-seen (count @ui-got) :sample @ui-got})
 
@@ -163,7 +163,7 @@
 
 (kind/pprint {:log-size (count (d/log stream-room)) :expected n})
 
-(kind/hidden (with-room stream-room (d/close-room! stream-room) nil))
+(kind/hidden (d/close-room! stream-room) nil)
 
 ;; ## Where to go next
 ;;

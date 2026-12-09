@@ -7,7 +7,9 @@
    injects authentication at the last possible moment, and owns the one-shot
    unauthorized recovery path used by rotating credentials."
   (:require [hato.client :as hc]
-            [dvergr.resource :as resource])
+            [dvergr.model.provider :as provider]
+            [dvergr.resource :as resource]
+            [dvergr.resource.dispatch :as dispatch])
   (:import [java.io Closeable]
            [java.net.http HttpClient HttpClient$Redirect]
            [java.net URI]))
@@ -91,16 +93,17 @@
 (defn- dispatch-accounted! [request]
   ;; a funded dispatch reserves its bound first, then spends its admission;
   ;; both are refused before anything leaves (doc/design/runs-as-worlds.md)
-  (let [dispatch (resource/reserve-dispatch!)]
-    (binding [resource/*dispatch-id* (:id dispatch)]
-      (try (resource/admit-model-dispatch!)
+  (let [dispatch (dispatch/reserve-dispatch!)]
+    (binding [dispatch/*dispatch-id* (:id dispatch)]
+      (try (dispatch/admit-model-dispatch!)
            (catch Throwable e
-             (try (resource/dispatch-status! :refused)
+             (try (dispatch/dispatch-status! :refused)
                   (catch Throwable cleanup (.addSuppressed e cleanup)))
              (throw e)))
-      (resource/dispatch-entered!)
+      (provider/before-dispatch!)
+      (dispatch/dispatch-entered!)
       (let [response (*request-fn* request)
-            _ (try (resource/dispatch-status! (:status response))
+            _ (try (dispatch/dispatch-status! (:status response))
                    (catch Throwable error
                      (try (close-body! response)
                           (catch Throwable cleanup (.addSuppressed error cleanup)))
@@ -112,10 +115,10 @@
         response))))
 
 (defn- dispatch! [request]
-  (if (and (:dispatch-owner resource/*model-scope*) (not (resource/reusable-dispatch-call?)))
+  (if (and (:dispatch-owner resource/*model-scope*) (not (dispatch/reusable-dispatch-call?)))
     (let [response (volatile! nil)]
       (try
-        (resource/with-dispatch-accounting
+        (dispatch/with-dispatch-accounting
           (let [value (dispatch-accounted! request)]
             (vreset! response value)
             value))

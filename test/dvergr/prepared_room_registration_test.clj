@@ -13,17 +13,14 @@
             [dvergr.system.db :as db]
             [dvergr.system.room-preparation :as preparation]
             [dvergr.system.rooms :as systems]
-            [org.replikativ.spindel.engine.context :as context]
-            [org.replikativ.spindel.engine.core :as ec]))
+            [dvergr.runtime.ctx :as rctx]
+            [org.replikativ.spindel.core :as spindel]))
 
 ;; Immutable Datahike values, no native store leases. Real Room constructors,
-;; registry hooks, bus pumps and Run admission live in this test-owned root.
-;; Closing that root is explicit runtime reconciliation, not compensating store
-;; release through a quarantined Room. If it fails, retain its exact ownership.
-(defonce ^:private held-root (atom nil))
-
+;; registry hooks, the room's tasks and Run admission live in the prepared
+;; room's own world. The fixture closes the rooms registered on it (joining
+;; everything they ran) and releases the world.
 (defn- fixture [f]
-  (when @held-root (throw (ex-info "Previous test root needs joined shutdown" {})))
   (let [id (random-uuid) slug (str "prepared-" id) repo (random-uuid)
         chat-id (systems/msgs-chat-id slug)
         control (atom (dh/db-with (value-db/empty-db db/schema {:schema-flexibility :write})
@@ -34,7 +31,7 @@
         messages (atom (dh/db-with (value-db/empty-db schema/full-schema {:schema-flexibility :write})
                                    [{:chat/id chat-id :chat/title "Prepared fixture" :room/slug slug :room/type :internal}]))
         room-store (assoc (memory/make) :conn messages)
-        root (context/create-execution-context) ctx (context/fork-context root)
+        ctx (rctx/world)
         contexts (atom {id {:ctx ctx :slug slug :profile :fixture/knowledge}})
         errors (atom {}) makes (atom 0) make! discourse/make-room]
     (with-redefs-fn
@@ -43,16 +40,22 @@
        #'systems/room-msgs-conn (constantly messages)
        #'rooms/room-store (constantly room-store)
        #'discourse/make-room (fn [options] (swap! makes inc) (make! options))}
-      #(binding [ec/*execution-context* root]
-         (try
-           (f {:root root :ctx ctx :id id :slug slug :control control :messages messages
-               :errors errors :contexts contexts :makes makes :make! discourse/make-room})
-           (finally
-             (try (context/close-context! root)
-                  (catch Throwable error
-                    (swap! held-root assoc :root root :ctx ctx :contexts contexts :errors errors
-                           :primary-close-error error)
-                    (throw error)))))))))
+      #(try
+         (f {:ctx ctx :id id :slug slug :control control :messages messages
+             :errors errors :contexts contexts :makes makes :make! discourse/make-room})
+         (finally
+           (doseq [room (registry/list-rooms) :when (identical? ctx (:ctx room))]
+             (is (nil? (discourse/close-room! room))))
+           (spindel/release-world! ctx))))))
+
+(defn- in-body
+  "`(f)` called inside a task body (of a world of its own); its value."
+  [f]
+  (let [w (spindel/world) result (promise)]
+    (spindel/with-world w
+      (spindel/task (deliver result (f))))
+    (try (deref result 3000 ::timeout)
+         (finally (spindel/release-world! w)))))
 
 (defn- attempt [f] (try (f) nil (catch Throwable error error)))
 
@@ -100,10 +103,9 @@
          (doseq [options [{} (host-policy (constantly nil)) (host-policy (constantly false))
                           (host-policy (constantly :ready))]]
            (is (= ::rooms/not-ready (:type (ex-data (attempt #(rooms/register-prepared-room! id options)))))))
-         (with-redefs [systems/default-workspace (fn [& _] (throw (AssertionError. "No source read for foreign root")))]
-           (is (= ::rooms/requires-host-root
-                  (:type (ex-data (binding [ec/*execution-context* ctx]
-                                    (attempt #(rooms/register-prepared-room! id (host-policy (constantly true))))))))))
+         (with-redefs [systems/default-workspace (fn [& _] (throw (AssertionError. "No source read inside a body")))]
+           (is (= ::rooms/requires-host
+                  (:type (ex-data (in-body #(attempt (fn [] (rooms/register-prepared-room! id (host-policy (constantly true)))))))))))
          (with-redefs [systems/default-workspace (fn [& _] {:conn repository})]
            (let [options (host-policy (fn [& _] (swap! control dh/db-with [{:room/id id :room/name "Changed while reading"}]) true))]
              (is (= ::rooms/not-ready (:type (ex-data (attempt #(rooms/register-prepared-room! id options)))))))
@@ -129,7 +131,7 @@
 
 (deftest eager-hydration-obeys-the-same-legacy-profile-attestation
   (fixture
-   (fn [{:keys [id root ctx control messages makes]}]
+   (fn [{:keys [id ctx control messages makes]}]
      (legacy! control id)
      (let [repository (atom @messages) before @control]
        (with-redefs [db/all-rooms (fn [] [(dh/pull @control '[*] [:room/id id])])
@@ -138,22 +140,23 @@
                      systems/default-workspace (fn [& _] {:conn repository})
                      run/reconcile-orphaned-runs! (fn [_] [])
                      systems/msgs-conn-for-slug (fn [_] nil)]
-         (rooms/hydrate-registry! root)
+         (rooms/hydrate-registry!)
          (is (zero? @makes) "Missing host attestation leaves a profiled legacy Room unloaded")
-         (rooms/hydrate-registry! root (host-policy (constantly true)))
+         (rooms/hydrate-registry! (host-policy (constantly true)))
          (is (= 1 @makes))
          (is (= before @control)))))))
 
 (deftest eager-attestation-cannot-construct-on-a-foreign-preparation-context
   (fixture
-   (fn [{:keys [id root control makes]}]
+   (fn [{:keys [id control makes]}]
      (legacy! control id)
      (with-redefs [db/all-rooms (fn [] [(dh/pull @control '[*] [:room/id id])])
                    db/room-by-slug (fn [_] (dh/pull @control '[*] [:room/id id]))
-                   systems/provision-room! (fn [_] {:room-ctx root})
+                   ;; a world dvergr did not make for a room
+                   systems/provision-room! (fn [_] {:room-ctx (spindel/world)})
                    systems/default-workspace (fn [& _] (throw (AssertionError. "No foreign source IO")))
                    rooms/room-store (fn [& _] (throw (AssertionError. "No foreign messages IO")))]
-       (rooms/hydrate-registry! root (host-policy (fn [& _] (throw (AssertionError. "No foreign attestation")))))
+       (rooms/hydrate-registry! (host-policy (fn [& _] (throw (AssertionError. "No foreign attestation")))))
        (is (zero? @makes))))))
 
 (deftest one-targeted-registration-reuses-the-canonical-live-room-without-control-writes
@@ -178,9 +181,8 @@
          (reset! control (dh/db-with before tx))
          (is (= ::rooms/not-ready (:type (ex-data (attempt #(rooms/register-prepared-room! id)))))))
        (reset! control before))
-     (is (= ::rooms/requires-host-root
-            (:type (ex-data (binding [ec/*execution-context* ctx]
-                              (attempt #(rooms/register-prepared-room! id)))))))
+     (is (= ::rooms/requires-host
+            (:type (ex-data (in-body #(attempt (fn [] (rooms/register-prepared-room! id))))))))
      (swap! messages dh/db-with [{:chat/id (random-uuid) :room/slug "foreign-room" :room/type :internal}])
      (is (= ::rooms/invalid-messages (:type (ex-data (attempt #(rooms/register-prepared-room! id))))))
      (is (zero? @makes)))))
@@ -232,23 +234,20 @@
 
 (deftest foreign-prepared-context-and-registered-incarnation-are-never-replaced
   (fixture
-   (fn [{:keys [id root ctx contexts errors makes]}]
-     (let [foreign-root (context/create-execution-context)]
+   (fn [{:keys [id ctx contexts errors makes]}]
+     ;; a world dvergr did not make for a room
+     (let [foreign (spindel/world)]
        (try
-         (swap! contexts assoc-in [id :ctx] foreign-root)
+         (swap! contexts assoc-in [id :ctx] foreign)
          (is (= ::rooms/not-prepared
                 (:type (ex-data (attempt #(rooms/register-prepared-room! id))))))
          (is (zero? @makes))
          (is (empty? @errors))
          (finally
            (swap! contexts assoc-in [id :ctx] ctx)
-           (try (context/close-context! foreign-root)
-                (catch Throwable error
-                  (swap! held-root assoc :foreign-root foreign-root :foreign-close-error error
-                         :root root :ctx ctx :contexts contexts :errors errors)
-                  (throw error))))))
+           (spindel/release-world! foreign))))
      (let [room (rooms/register-prepared-room! id)
-           foreign (assoc room :ctx (ec/current-execution-context))]
+           foreign (assoc room :ctx (rctx/world))]
        ;; Other lifecycle hooks correctly refuse replacing a live incarnation.
        ;; Inject only the observed lookup value to exercise this HOST boundary;
        ;; do not disable those hooks or corrupt the actual runtime registry.
@@ -269,8 +268,8 @@
            (is (preparation/recovery-required? error))
            (is (identical? failure (.getCause error)))
            (is (identical? error (get @errors id)))
-           (is (= :closed (binding [ec/*execution-context* ctx]
-                            (ec/get-state [:dvergr/run-admissions (store/slug->room-id slug)]))))
+           (is (= :closed (run/admission {:id (store/slug->room-id slug) :ctx ctx})))
+           (is (nil? (spindel/get-in-world ctx [:dvergr/run-admissions])) "no admission flag in world state")
            (is (nil? (registry/lookup (store/slug->room-id slug))))
            (is (some? (attempt #(rooms/register-prepared-room! id))))
            (is (= 1 @makes))

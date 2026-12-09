@@ -4,7 +4,9 @@
             [dvergr.chat.compaction :as compaction]
             [dvergr.chat.context :as chat-ctx]
             [dvergr.chat.schema :as schema]
-            [datahike.api :as dh]))
+            [datahike.api :as dh]
+            [dvergr.runtime.ctx :as runtime]
+            [org.replikativ.spindel.core :as spindel]))
 
 ;; ============================================================================
 ;; Token Estimation Tests
@@ -38,12 +40,25 @@
 ;; Compaction Detection Tests
 ;; ============================================================================
 
+(defmacro ^:private with-chat [[ctx opts] & body]
+  `(let [world# (runtime/world)
+         id# (random-uuid)
+         config# {:store {:backend :memory :id id#}}]
+     (try
+       (let [~ctx (chat-ctx/create-chat-context
+                   (assoc ~opts :execution-context world# :chat-id id#))]
+         (try ~@body (finally (chat-ctx/close-chat! ~ctx))))
+       (finally
+         (try (spindel/release-world! world#)
+              (finally (when (dh/database-exists? config#)
+                         (dh/delete-database config#))))))))
+
 (deftest should-compact-test
   (testing "Compaction needed when over threshold"
     ;; should-compact? uses total-context-tokens which reads :message/tokens.
     ;; Threshold = 128000 * 0.7 = 89600. prune-minimum = 10000.
     ;; We need total tokens > 89600 AND tokens-to-remove > 10000.
-    (let [ctx (chat-ctx/create-chat-context {:title "test" :budget 100000})]
+    (with-chat [ctx {:title "test" :budget 100000}]
       ;; Add 7 messages with high token counts to exceed threshold
       (dotimes [i 7]
         (chat-ctx/add-message! ctx {:role :user
@@ -53,7 +68,7 @@
       (is (compaction/should-compact? ctx))))
 
   (testing "No compaction when under threshold"
-    (let [ctx (chat-ctx/create-chat-context {:title "test" :budget 100000})]
+    (with-chat [ctx {:title "test" :budget 100000}]
       (dotimes [i 7]
         (chat-ctx/add-message! ctx {:role :user :content (str "test " i)}))
 
@@ -112,7 +127,7 @@
 
 (deftest get-active-messages-test
   (testing "Get messages after compaction point"
-    (let [ctx (chat-ctx/create-chat-context {:title "test"})]
+    (with-chat [ctx {:title "test"}]
       ;; Add some messages
       (chat-ctx/add-message! ctx {:role :user :content "msg1"})
       (chat-ctx/add-message! ctx {:role :assistant :content "resp1"})
@@ -122,30 +137,18 @@
         (is (= 2 (count active)))
         (is (= "msg1" (:message/content (first active)))))))
 
-  (testing "Filter messages before compaction point"
-    (let [ctx (chat-ctx/create-chat-context {:title "test"})]
-      ;; Add old messages that will be compacted
-      (chat-ctx/add-message! ctx {:role :user :content "old"})
-      (chat-ctx/add-message! ctx {:role :assistant :content "old-resp"})
-
-      ;; Add compaction message (simulates what compact! does)
-      (chat-ctx/add-message! ctx {:role :system
-                                  :content "=== Context Summary ===\nOld messages compacted"
-                                  :compacted? true
-                                  :important? true})
-
-      ;; Add new message after compaction
-      (chat-ctx/add-message! ctx {:role :user :content "new"})
-
-      ;; Should get messages from compaction point onwards
-      (let [active (compaction/get-active-messages ctx)]
-        ;; Should have: compaction message + new message
-        (is (>= (count active) 2))
-        (is (some #(= "new" (:message/content %)) active))
-        ;; Should have compaction message
-        (is (some #(and (= :system (:message/role %))
-                        (:message/compacted? %))
-                  active))))))
+  (testing "Only the originals named by the summary leave the active messages"
+    (with-chat [ctx {:title "test"}]
+      (let [old (chat-ctx/add-message! ctx {:role :user :content "old"})
+            reply (chat-ctx/add-message! ctx {:role :assistant :content "old-resp"})
+            summary (chat-ctx/add-message! ctx {:role :system :content "Old messages compacted"
+                                                :compacted? true :important? true
+                                                :compacted-message-ids [(:message/id old)
+                                                                        (:message/id reply)]})
+            new-msg (chat-ctx/add-message! ctx {:role :user :content "new"})]
+        (is (= [(:message/id summary) (:message/id new-msg)]
+               (mapv :message/id (compaction/get-active-messages ctx))))
+        (is (= [old reply summary new-msg] (chat-ctx/get-messages ctx)))))))
 
 ;; These regressions use a plain message store and a deterministic summarizer.
 ;; They neither create an execution world nor invoke a provider.

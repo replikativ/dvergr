@@ -1,6 +1,6 @@
 (ns dvergr.benchmarks.coding-tool-comparison-test
   (:require [clojure.test :refer [deftest is]]
-            [dvergr.agent.evaluation :as evaluation]
+            [dvergr.runtime.ctx :as ctx]
             [dvergr.agent.experiment :as experiment]
             [dvergr.agent.roster :as roster]
             [dvergr.benchmarks.rss :as rss]
@@ -9,9 +9,7 @@
             [dvergr.tools :as tools]
             [muschel.fs :as fs]
             [muschel.fs.geschichte :as gfs]
-            [org.replikativ.spindel.core :as sp]
-            [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.spin.sync :as sync]))
+            [org.replikativ.spindel.core :as spindel]))
 
 (load-file "examples/coding_tool_comparison.clj")
 
@@ -30,35 +28,29 @@
       (is (= [(rss/definition)] (get-in block [:experiment/dataset :dataset/environments]))))))
 
 (deftest comparison-composes-existing-experiments-serially
-  (let [room (d/make-room {:id :coding-comparison :store (memory/make)})
+  (let [room (d/make-room {:id :coding-comparison :ctx (ctx/world) :store (memory/make)})
         calls (atom [])
         first-started (promise)
-        allow-first (sync/create-deferred (:ctx room))
-        group (evaluation/cleanup-group)
+        allow-first (spindel/deferred (:ctx room))
         plan (coding-tool-comparison/plan {:provider :test :model "stub"})]
     (try
       (with-redefs [experiment/run
                     (fn [_ _ block _ options]
-                      (sp/spin
+                      (spindel/task
                        (swap! calls conj [(:experiment/id block) options])
                        (when (= :coding/rss-tools-ab (:experiment/id block))
                          (deliver first-started true)
-                         (sp/await allow-first))
+                         (spindel/await allow-first))
                        {:block (:experiment/id block)}))]
-        (binding [ec/*execution-context* (:ctx room)]
-          (let [completion (promise)
-                workflow (coding-tool-comparison/run room plan group)]
-            (is (empty? @calls))
-            (workflow #(deliver completion {:result %}) #(deliver completion {:error %}))
-            (is (= true (deref first-started 5000 ::timeout)))
-            (is (= [:coding/rss-tools-ab] (mapv first @calls)))
-            (sync/deliver! allow-first true)
-            (let [outcome (deref completion 5000 ::timeout)]
-              (is (= [{:block :coding/rss-tools-ab} {:block :coding/rss-tools-ba}]
-                     (:result outcome)))))))
+        (let [workflow (coding-tool-comparison/run room plan)]
+          (is (= true (deref first-started 5000 ::timeout)))
+          (is (= [:coding/rss-tools-ab] (mapv first @calls)))
+          (spindel/deliver! allow-first true)
+          (is (= [{:block :coding/rss-tools-ab} {:block :coding/rss-tools-ba}]
+                 (spindel/value workflow)))))
       (is (= [:coding/rss-tools-ab :coding/rss-tools-ba] (mapv first @calls)))
       (doseq [[_ opts] @calls]
-        (is (= {:parallelism 1 :max-parallelism 1 :max-attempts 2 :cleanup-group group}
+        (is (= {:parallelism 1 :max-parallelism 1 :max-attempts 2}
                (dissoc opts :world-setups))))
       (finally (d/close-room! room)))))
 

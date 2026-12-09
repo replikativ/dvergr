@@ -23,7 +23,8 @@
      :web-only? true if the field is edited only on the web surface (e.g. the long prompt)
      :placeholder optional input placeholder"
   (:require [clojure.string :as str]
-            [dvergr.model.registry :as registry]))
+            [dvergr.model.registry :as registry]
+            [dvergr.tools :as tools]))
 
 ;; ---------------------------------------------------------------------------
 ;; Shared parsers (the single home for tag/number/provider coercion)
@@ -156,10 +157,10 @@
    tool names (keywords or strings) as a set of keywords."
   [v]
   (cond
-    (keyword? v) (if (contains? @(requiring-resolve 'dvergr.tools/tool-profiles) v)
+    (keyword? v) (if (contains? tools/tool-profiles v)
                    v
                    (invalid! :tools v (str "no such tool profile; known: "
-                                           (str/join ", " (sort (keys @(requiring-resolve 'dvergr.tools/tool-profiles)))))))
+                                           (str/join ", " (sort (keys tools/tool-profiles))))))
     (or (set? v) (sequential? v))
     (into #{} (map #(cond (keyword? %) %
                           (and (string? %) (not (str/blank? %))) (keyword (str/trim %))

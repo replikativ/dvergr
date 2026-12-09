@@ -17,15 +17,17 @@
    was never the hole."
   (:require [clojure.test :refer [deftest is testing]]
             [dvergr.sandbox :as sandbox]
-            [sci.core :as sci]
-            [org.replikativ.spindel.engine.context :as ctx]))
+            [dvergr.runtime.ctx :as runtime]
+            [org.replikativ.spindel.core :as spindel]))
 
 (defn- eval-in [sci-ctx code]
-  (try {:ok (sci/eval-string* sci-ctx code)}
-       (catch Throwable e {:err (ex-message e)})))
+  (let [result (sandbox/eval-code sci-ctx code :timeout-ms 10000)]
+    (if (:success result)
+      {:ok (:value result)}
+      {:err (get-in result [:error :message])})))
 
 (deftest reload-cannot-replace-a-sandbox-namespace-with-the-host
-  (let [ec      (ctx/create-execution-context)
+  (let [ec      (runtime/world)
         sci-ctx (sandbox/fork-for-session ec)]
     (try
       (sandbox/setup-agent-namespaces! sci-ctx ec)
@@ -49,16 +51,16 @@
         (let [r (eval-in sci-ctx "(babashka.process/sh \"id\")")]
           (is (:err r) "no host shell as the daemon user")))
 
-      (finally (ctx/stop-context! ec)))))
+      (finally (spindel/release-world! ec)))))
 
 (deftest mirroring-still-works-for-namespaces-the-sandbox-does-not-provide
   ;; The guard is "already provided", not "reload is bad" — an agent must still
   ;; be able to pull in a namespace the sandbox has no opinion about, including
   ;; with :reload. Without this, the fix would break add-libs'd dependencies.
-  (let [ec      (ctx/create-execution-context)
+  (let [ec      (runtime/world)
         sci-ctx (sandbox/fork-for-session ec)]
     (try
       (sandbox/setup-agent-namespaces! sci-ctx ec)
       (testing "a plain require of an unprovided host namespace still mirrors"
         (is (nil? (:err (eval-in sci-ctx "(require '[clojure.set :as s]) (s/union #{1} #{2})")))))
-      (finally (ctx/stop-context! ec)))))
+      (finally (spindel/release-world! ec)))))

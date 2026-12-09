@@ -3,17 +3,20 @@
 
    This is the main entry point for sending chat requests to any provider.
    Uses the provider abstraction to handle provider-specific details."
-  (:require [dvergr.model.provider :as p]
+  (:require [dvergr.runtime.host-scope :as host-scope]
+            [dvergr.model.provider :as p]
             [dvergr.model.gateway :as gateway]
             [dvergr.model.providers :as providers]
             [dvergr.model.registry :as registry]
             [dvergr.model.subscription :as subscription]
             [dvergr.resource :as resource]
+            [dvergr.resource.dispatch :as dispatch]
             [hato.client :as hc]
             [jsonista.core :as json]
             [clojure.java.io :as io]
             [clojure.string :as str]
-            [taoensso.telemere :as log])
+            [taoensso.telemere :as log]
+            [dvergr.model.pricing :as pricing])
   (:import [java.io BufferedReader]
            [java.net SocketTimeoutException]
            [java.io IOException]))
@@ -168,26 +171,22 @@
 ;; ============================================================================
 
 (def ^:dynamic *stream-idle-ms*
-  "How long a response stream may send nothing before it counts as stalled:
-   the stream is closed and the call retried. A provider that holds a stream
-   open without data otherwise blocks its caller until something above gives
-   up (an evaluation's timeout)."
+  "How long a response stream may send nothing before it counts as stalled
+   (its stall bound, spec-v2 K5). Inside `dvergr.runtime.host/stall-bounded` work (a provider
+   call's task) a stalled stream cancels the call, which closes the stream.
+   A provider that holds a stream open without data otherwise blocks its
+   caller until something above gives up."
   180000)
 
-(defonce ^:private watchdog
-  (delay (java.util.concurrent.Executors/newSingleThreadScheduledExecutor
-          (reify java.util.concurrent.ThreadFactory
-            (newThread [_ r] (doto (Thread. ^Runnable r "dvergr-stream-watchdog") (.setDaemon true)))))))
-
 (defn- watched-stream
-  "`in` whose reads record activity in `last-read` (epoch ms)."
-  ^java.io.InputStream [^java.io.InputStream in ^java.util.concurrent.atomic.AtomicLong last-read]
+  "`in` whose reads are progress of the stall bound (`host-scope/progress!`)."
+  ^java.io.InputStream [^java.io.InputStream in]
   (proxy [java.io.FilterInputStream] [in]
     (read
-      ([] (let [b (.read in)] (.set last-read (System/currentTimeMillis)) b))
-      ([bs] (let [n (.read in ^bytes bs)] (.set last-read (System/currentTimeMillis)) n))
+      ([] (let [b (.read in)] (host-scope/progress!) b))
+      ([bs] (let [n (.read in ^bytes bs)] (host-scope/progress!) n))
       ([bs off len] (let [n (.read in ^bytes bs (int off) (int len))]
-                      (.set last-read (System/currentTimeMillis)) n)))))
+                      (host-scope/progress!) n)))))
 
 (defn- stream-chat-impl
   "Internal implementation of streaming chat with a provider."
@@ -196,36 +195,26 @@
         {:keys [url headers body credentials]} (p/build-request provider messages opts)
 
         ;; Make HTTP request; a funded dispatch reserves a bound of its cost
-        ;; (`resource/reserve-dispatch!`)
-        response (binding [resource/*dispatch-bound*
+        ;; (`dispatch/reserve-dispatch!`)
+        response (binding [dispatch/*dispatch-bound*
                            (when resource/*model-scope*
-                             (resource/dispatch-bound
+                             (dispatch/dispatch-bound
                               model-def
                               body
                               (alength (.getBytes ^String (json/write-value-as-string body) "UTF-8"))
                               (some body [:max_tokens :max_completion_tokens :max_output_tokens])))]
                    (make-request (p/provider-id provider) url headers body credentials opts))
-        last-read (java.util.concurrent.atomic.AtomicLong. (System/currentTimeMillis))
-        stalled (atom false)
         ^java.io.InputStream raw (:body response)
-        reader (BufferedReader. (io/reader (watched-stream raw last-read)))
-        idle-ms (long *stream-idle-ms*)
-        check (.scheduleWithFixedDelay
-               ^java.util.concurrent.ScheduledExecutorService @watchdog
-               ^Runnable (fn []
-                           (when (> (- (System/currentTimeMillis) (.get last-read)) idle-ms)
-                             (reset! stalled true)
-                             ;; the stream, not the reader: a blocked readLine
-                             ;; holds the reader's lock, so closing the reader
-                             ;; would wait for it; closing the response body
-                             ;; aborts the blocked read
-                             (try (.close raw) (catch Exception _ nil))))
-               (min idle-ms 5000) (min idle-ms 5000) java.util.concurrent.TimeUnit/MILLISECONDS)]
+        ;; a cancelled call (its task cancelled, K1, or stalled, K5) closes the
+        ;; response body: a read blocked on it fails at once (K4). Not the
+        ;; reader: a blocked readLine holds its lock.
+        _ (host-scope/on-cancel! #(try (.close raw) (catch Exception _ nil)))
+        _ (host-scope/watch-stream! {:stall-ms *stream-idle-ms*})
+        reader (BufferedReader. (io/reader (watched-stream raw)))]
     {:events (sse-seq reader)
      :reader reader
-     :stalled? (fn [] @stalled)
      :close! (fn []
-               (.cancel ^java.util.concurrent.ScheduledFuture check false)
+               (host-scope/unwatch-stream!)
                (.close reader))}))
 
 (defn- determine-event-type
@@ -261,7 +250,7 @@
                    provider)]
     (loop [attempt 0
            last-error nil]
-      (when (and (:cancel? opts) ((:cancel? opts)))
+      (when (or (host-scope/cancelled?) (and (:cancel? opts) ((:cancel? opts))))
         (throw (java.util.concurrent.CancellationException. "Model call cancelled before dispatch")))
       (if (>= attempt (:max-retries retry-config))
         (throw (ex-info "Max retries exceeded"
@@ -272,7 +261,7 @@
         (let [result (try
                        {:success (stream-chat-impl provider model-def messages opts)}
                        (catch Exception e
-                         (if (retryable-error? e)
+                         (if (and (not (host-scope/cancelled?)) (retryable-error? e))
                            {:error e}
                            (throw e))))]
           (if (:success result)
@@ -327,6 +316,12 @@
 
         ;; Get provider
         provider-key (or (:provider opts) (:provider model-def))
+        ;; a fake model runs only on the built-in fake provider, and only
+        ;; that pair is exempt from dispatch governance (below)
+        fake? (:fake? model-def)
+        _ (when (and fake? (not= :fake provider-key))
+            (throw (ex-info (str "Model " model-id " is a fake model; it runs only on the :fake provider")
+                            {:type ::fake-model-provider :model model-id :provider provider-key})))
         provider (providers/get-provider! provider-key)
 
         ;; Validate capabilities
@@ -363,58 +358,74 @@
                (:effort model-def) (assoc :effort (:effort model-def)))]
     ;; Response identity is the execution id used for pricing and attribution.
 
-    ;; DirectChat providers bypass the HTTP+SSE path entirely
+    ;; DirectChat providers bypass the HTTP+SSE path entirely. A fake model
+    ;; (`dvergr.model.fake`) dispatches nothing and is free, so a governed
+    ;; Run may call it.
     (if (p/implements-direct-chat? provider)
-      (if resource/*model-scope*
+      (if (and resource/*model-scope* (not fake?))
         (throw (ex-info "Dispatch-governed Runs require a native HTTP provider"
                         {:type ::unsupported-dispatch-accounting
                          :provider provider-key}))
         (assoc (p/direct-chat provider messages opts) :model model-id))
 
       ;; Standard HTTP+SSE streaming path. A model call has no side effect,
-      ;; so a stream that stalls or breaks while it is read is asked again,
-      ;; as a request that fails to open is (`stream-chat`).
+      ;; so a stream that breaks while it is read is asked again, as a request
+      ;; that fails to open is (`stream-chat`). A stream that stalls cancels
+      ;; the call instead (its stall bound, `*stream-idle-ms*`, K5).
       ;; Every dispatch of a funded call reserved a bound of its cost; they
-      ;; are settled here, once each: the answer's against its usage, the
-      ;; rest kept unless the provider refused them (`resource/settle-dispatches!`).
-      (resource/with-dispatch-accounting
+      ;; are settled here, once each: the answer's consumes its usage's cost,
+      ;; the rest are kept unless the provider refused them
+      ;; (`dispatch/settle-dispatches!`). A settled answer is paid: it says so
+      ;; (`:usage-settled`), and its consumers record its usage without
+      ;; charging it again.
+      (dispatch/with-dispatch-accounting
         (let [response
               (try
                 (loop [attempt 0]
                   (let [r (try {:response (consume-stream provider model-def messages opts)}
                                (catch IOException e
-                                 (if (< attempt 2) {:retry e} (throw e))))]
+                                 ;; The cancel hook can break the read before
+                                 ;; its worker receives the interrupt.
+                                 (if (and (< attempt 2) (not (host-scope/cancelled?)))
+                                   {:retry e}
+                                   (throw e))))]
                     (if-let [e (:retry r)]
                       (do (log/log! {:level :warn :id :model/stream-retry
                                      :data {:attempt (inc attempt) :provider provider-key :model model-id
                                             :error (.getMessage ^Exception e)}}
-                                    "The response stream stalled or broke; asking again")
+                                    "The response stream broke; asking again")
                           (Thread/sleep (long (calculate-backoff attempt nil)))
                           (recur (inc attempt)))
                       (assoc (:response r) :model model-id))))
                 (catch Throwable e
-                  (resource/settle-dispatches! nil)
+                  (dispatch/settle-dispatches! nil)
                   (throw e)))
-              reserved? (some :reserve-command @resource/*dispatches*)
+              reserved? (some :reserve-command @dispatch/*dispatches*)
+              ;; a wallet pays the settled answer: its settlement debits it,
+              ;; also beyond (or without) a reservation
+              paid? (some #(get-in % [:payer :wallet]) @dispatch/*dispatches*)
               ;; only usage the provider reported as final settles: a stream
               ;; that ended without it, or an unpriced answer, forfeits its
               ;; reservation, which then stands for its cost, so no usage is
               ;; left for the caller to charge
-              cost (when-let [usage (and (:usage-final? response) (:usage response))]
-                     (let [{:keys [microdollars priced?]}
-                           ((requiring-resolve 'dvergr.agent.spend/of-usage) model-id usage)]
-                       (when priced? microdollars)))]
-          (resource/settle-dispatches! cost)
-          (if (and reserved? (nil? cost))
-            (assoc response
-                   :usage {:input-tokens 0 :output-tokens 0}
-                   :usage-forfeited (:usage response))
-            response))))))
+              ;; the answer's one price, carried on it (`:priced`) so no
+              ;; consumer prices the same usage again
+              priced (when-let [usage (and (:usage-final? response) (:usage response))]
+                       (pricing/priced-usage model-id usage))
+              response (cond-> response priced (assoc :priced priced))
+              cost (when (:priced? priced) (:microdollars priced))]
+          (dispatch/settle-dispatches! cost)
+          (cond
+            (and reserved? (nil? cost)) (assoc response
+                                               :usage {:input-tokens 0 :output-tokens 0}
+                                               :usage-forfeited (:usage response))
+            (and paid? (some? cost)) (assoc response :usage-settled true)
+            :else response))))))
 
 (defn- consume-stream
   "Stream one response and accumulate it (see `chat`)."
   [provider model-def messages opts]
-  (let [{:keys [events close! stalled?]} (stream-chat provider model-def messages opts)
+  (let [{:keys [events close!]} (stream-chat provider model-def messages opts)
         on-text (:on-text opts)
         on-event (:on-event opts)
             ;; :cancel? - optional 0-arity predicate. Polled before each
@@ -465,10 +476,6 @@
 
             ;; Extract final response
         (p/extract-response provider final-state))
-      (catch IOException e
-        (throw (if (stalled?)
-                 (IOException. (str "no data for " *stream-idle-ms* " ms") e)
-                 e)))
       (finally
         (close!)))))
 

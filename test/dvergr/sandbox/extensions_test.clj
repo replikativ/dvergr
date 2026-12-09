@@ -14,11 +14,10 @@
             [dvergr.rooms.scheduler :as scheduler]
             [dvergr.sandbox :as sandbox]
             [dvergr.sandbox.extensions :as extensions]
-            [org.replikativ.spindel.core :as sp]
+            [org.replikativ.spindel.core :as spindel]
+            [org.replikativ.foerster.sandbox :as foerster]
             [sci.core :as sci]
-            [org.replikativ.spindel.engine.context :as context]
-            [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.engine.impl.simple :as simple]))
+            [dvergr.runtime.ctx :as ctx]))
 
 (deftest the-registry-checks-what-it-is-given
   (is (thrown-with-msg? clojure.lang.ExceptionInfo #"qualified keyword"
@@ -46,24 +45,23 @@
                         (roster/make-agent (roster/make-roster) {:id :analyst :sandbox ["foerster"]}))))
 
 (defn- with-working-ctx [extensions f]
-  (let [execution-ctx (context/create-execution-context)
+  (let [execution-ctx (ctx/world)
         cctx (turn/new-working-ctx (cond-> {:execution-ctx execution-ctx :title "extensions" :durable? false}
                                      extensions (assoc :sandbox-extensions extensions)))]
     (try (f (fn [code] (sandbox/eval-code (chat-context/sci-context-in cctx execution-ctx) code
                                           :execution-context execution-ctx :timeout-ms 60000)))
          (finally
            (chat-context/close-chat! cctx)
-           (context/close-context! execution-ctx)))))
+           (spindel/release-world! execution-ctx)))))
 
 (def ^:private conjugate-run
   ;; μ ~ N(0, 1), y ~ N(μ, 1) at 1, 2, 1.5: μ | y ~ N(1.125, 0.5²)
-  (str "(require '[org.replikativ.spindel.spin.cps :refer [spin]] "
-       "         '[org.replikativ.spindel.effects.await :refer [await]] "
+  (str "(require '[org.replikativ.spindel.core :refer [task await]] "
        "         '[org.replikativ.foerster.effects :refer [sample observe]] '[dist] '[infer]) "
-       "(let [model (spin (let [mu (sample (dist/normal 0.0 1.0))] "
+       "(let [model (fn [] (task (let [mu (sample (dist/normal 0.0 1.0))] "
        "                    (loop [ys [1.0 2.0 1.5]] (when (seq ys) (observe (dist/normal mu 1.0) (first ys)) (recur (rest ys)))) "
-       "                    mu)) "
-       "      post @(spin (await (infer/run model {:method :mh :iterations 1500 :chains 2 :burn 300 :seed 1})))] "
+       "                    mu))) "
+       "      post @(task (await (infer/run model {:method :mh :iterations 1500 :chains 2 :burn 300 :seed 1})))] "
        "  (select-keys (infer/summary post) [:mean :sd :chains]))"))
 
 (deftest a-working-context-installs-its-extensions
@@ -105,13 +103,12 @@
 (deftest a-timed-out-evaluation-stops-what-it-waited-for
   (with-working-ctx #{:foerster/inference}
     (fn [_]
-      (let [execution-ctx (context/create-execution-context)
+      (let [execution-ctx (ctx/world)
             cctx (turn/new-working-ctx {:execution-ctx execution-ctx :title "timeout" :durable? false
                                         :sandbox-extensions #{:foerster/inference}})
-            long-run (str "(require '[org.replikativ.spindel.spin.cps :refer [spin]] "
-                          "         '[org.replikativ.spindel.effects.await :refer [await]] "
+            long-run (str "(require '[org.replikativ.spindel.core :refer [task await]] "
                           "         '[org.replikativ.foerster.effects :refer [sample observe]] '[dist] '[infer]) "
-                          "@(spin (await (infer/run (spin (let [mu (sample (dist/normal 0.0 1.0))] (observe (dist/normal mu 1.0) 1.0) mu)) "
+                          "@(task (await (infer/run (fn [] (task (let [mu (sample (dist/normal 0.0 1.0))] (observe (dist/normal mu 1.0) 1.0) mu))) "
                           "                         {:method :mh :iterations 100000 :chains 2})))")]
         (try
           (let [r (sandbox/eval-code (chat-context/sci-context-in cctx execution-ctx) long-run
@@ -122,18 +119,17 @@
             (is (zero? (busy-chain-threads)) "the chains stopped with the evaluation"))
           (finally
             (chat-context/close-chat! cctx)
-            (context/close-context! execution-ctx)))))))
+            (spindel/release-world! execution-ctx)))))))
 
 (def ^:private prelude
-  (str "(require '[org.replikativ.spindel.spin.cps :refer [spin]] "
-       "         '[org.replikativ.spindel.effects.await :refer [await]] "
+  (str "(require '[org.replikativ.spindel.core :refer [task await]] "
        "         '[org.replikativ.foerster.effects :refer [sample observe]] '[dist] '[infer]) "
-       "(def model (spin (let [mu (sample (dist/normal 0.0 1.0))] (observe (dist/normal mu 1.0) 1.0) mu))) "))
+       "(def model (fn [] (task (let [mu (sample (dist/normal 0.0 1.0))] (observe (dist/normal mu 1.0) 1.0) mu)))) "))
 
 (defn- with-agent-sandbox
   "`f` of an eval fn and the chat context of a working context with foerster."
   [f]
-  (let [execution-ctx (context/create-execution-context)
+  (let [execution-ctx (ctx/world)
         cctx (turn/new-working-ctx {:execution-ctx execution-ctx :title "lifecycle" :durable? false
                                     :sandbox-extensions #{:foerster/inference}})
         ev (fn [code timeout] (sandbox/eval-code (chat-context/sci-context-in cctx execution-ctx) code
@@ -141,32 +137,42 @@
     (try (f ev cctx)
          (finally
            (try (chat-context/close-chat! cctx) (catch Throwable _ nil))
-           (context/close-context! execution-ctx)))))
+           (spindel/release-world! execution-ctx)))))
 
 (deftest interruption-cleanup-holds-whatever-the-code-does
   (with-agent-sandbox
     (fn [ev _]
-      (is (:success (ev (str prelude "(def cached (spin 41)) @cached") 30000)))
+      (is (:success (ev (str prelude "(def cached (task 41)) @cached") 30000)))
       (testing "code that catches the interrupt still loses the work it waited for"
-        (ev "(try @(spin (await (infer/run model {:method :mh :iterations 100000 :chains 2}))) (catch Throwable _ :caught))" 2000)
+        (ev "(try @(task (await (infer/run model {:method :mh :iterations 100000 :chains 2}))) (catch Throwable _ :caught))" 2000)
         (Thread/sleep 3000)
         (is (zero? (busy-chain-threads))))
       (testing "a spin the timed-out eval had already dereferenced keeps its value"
-        (ev "(do @cached @(spin (await (infer/run model {:method :mh :iterations 100000 :chains 2}))))" 2000)
+        (ev "(do @cached @(task (await (infer/run model {:method :mh :iterations 100000 :chains 2}))))" 2000)
         (Thread/sleep 3000)
         (is (zero? (busy-chain-threads)))
         (is (= 41 (:value (ev "@cached" 10000))))))))
 
 (deftest background-jobs-end-with-their-interpreter
-  (with-agent-sandbox
-    (fn [ev cctx]
-      (let [r (ev (str prelude "(def job (infer/start model {:method :mh :iterations 100000 :chains 2})) (infer/status job)") 30000)]
-        (is (= {:status :running} (:value r)) (pr-str (:error r)))
-        (is (loop [i 0] (cond (pos? (busy-chain-threads)) true (> i 50) false :else (do (Thread/sleep 100) (recur (inc i)))))
-            "the job runs after the evaluation returned")
-        (chat-context/close-chat! cctx)
-        (Thread/sleep 3000)
-        (is (zero? (busy-chain-threads)) "releasing the interpreter cancelled it")))))
+  (let [started (promise)
+        namespaces foerster/namespaces]
+    (with-redefs [foerster/namespaces
+                  (fn [opts]
+                    (namespaces (update opts :on-start
+                                        (fn [register!] (fn [job] (register! job) (deliver started job))))))]
+      (with-agent-sandbox
+        (fn [ev cctx]
+          (let [r (ev (str prelude "(def job (infer/start model {:method :mh :iterations 100000 :chains 2})) (infer/status job)") 30000)
+                job (deref started 5000 nil)
+                joined (promise)]
+            (is (= {:status :running} (:value r)) (pr-str (:error r)))
+            (is (some? job))
+            (when job
+              (spindel/on-joined (:task job) #(deliver joined true))
+              (is (not (realized? joined)) "the job outlives the evaluation")
+              (chat-context/close-chat! cctx)
+              (is (= :cancelled (:status (deref (:done job) 5000 nil))))
+              (is (true? (deref joined 5000 nil)) "the cancelled job physically joined"))))))))
 
 (defn- has-infer? [cctx execution-ctx]
   (:value (sandbox/eval-code (chat-context/sci-context-in cctx execution-ctx)
@@ -184,8 +190,8 @@
                           (llm/llm-agent {:id :analyst :spec {} :sandbox #{:test/never-registered}})))))
 
 (deftest a-room-working-context-installs-the-agents-extensions
-  (let [parent-ctx (context/create-execution-context)
-        child-ctx (atom nil)
+  (let [parent-ctx (ctx/world)
+        child-room (atom nil)
         parent (d/make-room {:id :ext-parent :ctx parent-ctx :store (mem/make)})]
     (try
       (let [with (room-context/ensure-ctx! parent :analyst {:budget-dollars 1.0 :sandbox #{:foerster/inference}})
@@ -202,23 +208,20 @@
             (is (false? (has-infer? plain parent-ctx)))
             (is (identical? plain (room-context/ensure-ctx! parent :plain {:sandbox #{}})))))
         (testing "a fork of the room keeps them"
-          (let [c (reset! child-ctx (context/fork-context parent-ctx :mode :frozen))
-                child (d/make-room {:id :ext-child :ctx c :store (mem/make)})
+          (let [child (reset! child-room (d/fork-room parent {:isolation :ctx}))
+                c (:ctx child)
                 projected (room-context/fork-ctx! parent child :analyst)]
             (is (some? projected))
             (is (true? (has-infer? projected c))))))
       (finally
-        (room-context/drop-ctx! :ext-child :analyst)
-        (room-context/drop-ctx! :ext-parent :analyst)
-        (room-context/drop-ctx! :ext-parent :plain)
-        (some-> @child-ctx context/close-context!)
-        (context/close-context! parent-ctx)))))
+        (when-let [child @child-room] (d/discard child))
+        (d/close-room! parent)))))
 
 (deftest a-room-joined-agent-has-its-extensions
-  (let [room (d/room :ext-joined)
+  (let [room (d/room :ext-joined (ctx/world))
         seen (promise)]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
+      (spindel/with-world (:ctx room)
         (d/join room (llm/llm-agent
                       {:id :analyst
                        :spec {:provider :mock :model "mock"}
@@ -228,8 +231,8 @@
                                       (chat-context/add-message! cctx {:role :assistant :content "ok"})
                                       :complete)})))
       (let [p (promise)]
-        (binding [ec/*execution-context* (:ctx room)]
-          (sp/spawn! (sp/spin (deliver p (sp/await (d/ask room :analyst {:content "hi"}))))))
+        (spindel/with-world (:ctx room)
+          (spindel/task (deliver p (spindel/await (d/ask room :analyst {:content "hi"})))))
         (is (= "ok" (:content (deref p 60000 ::timeout))))
         (is (true? (deref seen 1000 ::timeout)))
         (is (= #{:foerster/inference} (:sandbox (get @(:participants room) :analyst)))
@@ -239,7 +242,7 @@
         (d/close-room! room)))))
 
 (deftest a-rejoined-agent-loses-the-extensions-it-no-longer-names
-  (let [room (d/room :ext-rejoined)
+  (let [room (d/room :ext-rejoined (ctx/world))
         agent (fn [sandbox seen]
                 (llm/llm-agent
                  (cond-> {:id :analyst
@@ -251,17 +254,17 @@
                    sandbox (assoc :sandbox sandbox))))
         ask! (fn []
                (let [p (promise)]
-                 (binding [ec/*execution-context* (:ctx room)]
-                   (sp/spawn! (sp/spin (deliver p (sp/await (d/ask room :analyst {:content "hi"}))))))
+                 (spindel/with-world (:ctx room)
+                   (spindel/task (deliver p (spindel/await (d/ask room :analyst {:content "hi"})))))
                  (deref p 60000 ::timeout)))]
     (try
       (let [first-seen (promise)
             second-seen (promise)]
-        (binding [ec/*execution-context* (:ctx room)]
+        (spindel/with-world (:ctx room)
           (d/join room (agent #{:foerster/inference} first-seen)))
         (is (= "ok" (:content (ask!))))
         (is (true? (deref first-seen 1000 ::timeout)))
-        (binding [ec/*execution-context* (:ctx room)]
+        (spindel/with-world (:ctx room)
           (d/leave room :analyst)
           (d/join room (agent nil second-seen)))
         (is (= "ok" (:content (ask!))))
@@ -274,7 +277,7 @@
 (deftest a-failed-installation-leaves-no-context-behind
   (let [registry @#'extensions/registry
         installs (atom 0)
-        ctx (context/create-execution-context)
+        ctx (ctx/world)
         room (d/make-room {:id :ext-failing :ctx ctx :store (mem/make)})]
     (extensions/register! :test/flaky
                           {:version 1
@@ -295,56 +298,48 @@
                                               :execution-context ctx :timeout-ms 30000)))))
       (finally
         (swap! registry dissoc :test/flaky)
-        (room-context/drop-ctx! :ext-failing :analyst)
-        (context/close-context! ctx)))))
+        (d/close-room! room)))))
 
 (defn- scheduled-has-infer?
   "Fire a code schedule for `aid` in `room` the way the scheduler does and
    whether its code saw foerster's namespaces. `before-ctx`, when given, runs
    after the task started and before it takes its context."
   [room aid & [before-ctx]]
-  (let [outcome (promise)
-        ensure-ctx! room-context/ensure-ctx!]
-    (with-redefs [d/post! (fn [_ msg] (deliver outcome (:content msg)))
-                  room-context/ensure-ctx! (fn [& args]
+  (let [ensure-ctx! room-context/ensure-ctx!]
+    (with-redefs [room-context/ensure-ctx! (fn [& args]
                                              (when before-ctx (before-ctx))
                                              (apply ensure-ctx! args))]
-      @(#'scheduler/run-code-task! room aid {:schedule/code "(some? (find-ns 'infer))"})
-      (let [text (deref outcome 60000 ::timeout)]
+      (spindel/with-world (:ctx room)
+        (spindel/value (#'scheduler/code-task! room aid {:schedule/code "(some? (find-ns 'infer))"})))
+      (let [text (:content (last (d/log room)))]
         (cond (re-find #"→ true" (str text)) true
               (re-find #"→ false" (str text)) false
               :else text)))))
 
-(deftest a-schedule-fired-from-the-drain-evaluates-off-it
-  ;; the scheduler spin fires on the drain; its task runs on a future, which
-  ;; must not inherit the drain's guard: the code may deref a Spin
-  (let [room (d/room :ext-scheduled-drain)
-        outcome (promise)]
+(deftest a-schedule-fired-by-a-task-evaluates-off-the-engine
+  (let [room (d/room :ext-scheduled-drain (ctx/world))]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
-        (d/join room (llm/llm-agent {:id :analyst :spec {:provider :mock :model "mock"}})))
-      (with-redefs [d/post! (fn [_ msg] (deliver outcome (:content msg)))]
-        @(binding [simple/*in-drain?* true]
-           (#'scheduler/run-code-task!
-            room :analyst
-            {:schedule/code "(require '[org.replikativ.spindel.spin.cps :refer [spin]]) @(spin (+ 1 2))"}))
-        (is (re-find #"→ 3" (str (deref outcome 60000 ::timeout)))))
-      (finally
-        (room-context/drop-ctx! :ext-scheduled-drain :analyst)
-        (d/close-room! room)))))
+      (spindel/with-world (:ctx room)
+        (d/join room (llm/llm-agent {:id :analyst :spec {:provider :mock :model "mock"}}))
+        (spindel/value (spindel/task
+                        (spindel/await (#'scheduler/code-task!
+                                        room :analyst
+                                        {:schedule/code "(require '[org.replikativ.spindel.core :refer [task]]) @(task (+ 1 2))"})))))
+      (is (re-find #"→ 3" (str (:content (last (d/log room))))))
+      (finally (d/close-room! room)))))
 
 (defn- plain-agent [] (llm/llm-agent {:id :analyst :spec {:provider :mock :model "mock"}}))
 (defn- inference-agent []
   (llm/llm-agent {:id :analyst :spec {:provider :mock :model "mock"} :sandbox #{:foerster/inference}}))
 
 (deftest a-schedule-runs-with-the-extensions-the-participant-declares
-  (let [room (d/room :ext-scheduled)]
+  (let [room (d/room :ext-scheduled (ctx/world))]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
+      (spindel/with-world (:ctx room)
         (d/join room (inference-agent)))
       (is (true? (scheduled-has-infer? room :analyst)))
       (testing "after a rejoin without them, before the agent's first turn"
-        (binding [ec/*execution-context* (:ctx room)]
+        (spindel/with-world (:ctx room)
           (d/leave room :analyst)
           (d/join room (plain-agent)))
         (is (false? (scheduled-has-infer? room :analyst))))
@@ -355,15 +350,15 @@
 (deftest a-schedule-reads-the-declaration-when-it-takes-the-context
   ;; the task starts while the agent declares inference; the agent rejoins
   ;; without it before the task takes its context
-  (let [room (d/room :ext-scheduled-race)]
+  (let [room (d/room :ext-scheduled-race (ctx/world))]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
+      (spindel/with-world (:ctx room)
         (d/join room (inference-agent)))
       (room-context/ensure-ctx! room :analyst {:sandbox #{:foerster/inference}})
       (is (false? (scheduled-has-infer?
                    room :analyst
                    (fn []
-                     (binding [ec/*execution-context* (:ctx room)]
+                     (spindel/with-world (:ctx room)
                        (d/leave room :analyst)
                        (d/join room (plain-agent)))))))
       (finally
@@ -371,12 +366,12 @@
         (d/close-room! room)))))
 
 (deftest a-context-rebuilt-by-a-schedule-gets-the-agents-prompt-on-its-next-turn
-  (let [room (d/room :ext-prompt)
+  (let [room (d/room :ext-prompt (ctx/world))
         system (fn [cctx] (mapv :message/content
                                 (filter #(= :system (:message/role %)) (chat-context/get-messages cctx))))]
     (try
       (room-context/ensure-ctx! room :analyst {:system-prompt "be an analyst" :sandbox #{:foerster/inference}})
-      (binding [ec/*execution-context* (:ctx room)]
+      (spindel/with-world (:ctx room)
         (d/join room (plain-agent)))
       (let [scheduled (room-context/ensure-ctx! room :analyst {:sandbox :participant})]
         (is (false? (has-infer? scheduled (:ctx room))))

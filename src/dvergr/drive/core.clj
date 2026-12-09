@@ -47,9 +47,10 @@
 (def ^:private drive-db-name "drive")
 
 (defn room-drive-conn
-  "The room's drive tree conn, or nil if not yet provisioned."
-  [room-id]
-  (srooms/room-db-conn room-id drive-db-name))
+  "The room's drive tree conn in world `w` (the room's), or nil if not yet
+   provisioned."
+  [w room-id]
+  (srooms/room-db-conn w room-id drive-db-name))
 
 (defonce ^{:doc "Host-pluggable room-id → drive tree conn resolver. Hosts with
   their own drive topology (e.g. simmis: named drives in a registry, attached
@@ -64,11 +65,11 @@
 (defn ensure-room-drive!
   "The room's drive tree conn: the host resolver when installed, else the
    room-owned datahike system (forks/merges with the room; grant persisted),
-   provisioned on first need. Requires the room's ctx bound."
-  [room-id & {:keys [owner-id]}]
+   provisioned on first need in world `w` (the room's)."
+  [w room-id & {:keys [owner-id]}]
   (or (when-let [f @conn-resolver] (f room-id))
-      (room-drive-conn room-id)
-      (srooms/create-room-db! room-id drive-db-name
+      (room-drive-conn w room-id)
+      (srooms/create-room-db! w room-id drive-db-name
                               :schema fs-node-schema :owner-id owner-id)))
 
 ;; =============================================================================
@@ -221,12 +222,12 @@
 
 (defn store-in-room!
   "Ensure the room's drive, put `bytes` at directory `dir-segs` under `name`,
-   returning the node. The one call channels use to land an upload. Requires the
-   room's ctx bound."
-  [room-id dir-segs name bytes & {:keys [mime source] :or {source :upload}}]
-  (let [conn (ensure-room-drive! room-id)
-        system-id (srooms/connection-system-id conn)
-        _ (when-let [reason (srooms/trunk-write-refusal room-id system-id)]
+   returning the node. The one call channels use to land an upload. `w` is
+   the room's world."
+  [w room-id dir-segs name bytes & {:keys [mime source] :or {source :upload}}]
+  (let [conn (ensure-room-drive! w room-id)
+        system-id (srooms/connection-system-id w conn)
+        _ (when-let [reason (srooms/trunk-write-refusal w room-id system-id)]
             (effects/deny! {:effect :db/transact
                             :resource {:system-id system-id}}
                            :trunk-write-policy reason))

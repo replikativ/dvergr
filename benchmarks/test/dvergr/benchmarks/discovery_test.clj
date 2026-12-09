@@ -17,17 +17,18 @@
             [dvergr.room.store.memory :as memory]
             [dvergr.sandbox :as sandbox]
             [dvergr.substrate.git :as git]
-            [org.replikativ.spindel.engine.core :as ec]))
+            [dvergr.runtime.ctx :as ctx]
+            [org.replikativ.spindel.core :as spindel]))
 
 (deftest fixture-capabilities-follow-context-forks
-  (let [parent (d/make-room {:id :fixture-parent :store (memory/make)})]
+  (let [parent (d/make-room {:ctx (ctx/world) :id :fixture-parent :store (memory/make)})]
     (try
-      (binding [ec/*execution-context* (:ctx parent)]
+      (spindel/with-world (:ctx parent)
         ((:prepare (discovery/world-setup)) {:room parent})
         (let [child (d/fork-room parent {:isolation :ctx})]
           (try
-            (binding [ec/*execution-context* (:ctx child)]
-              (is (= discovery/fixture-id (:id (ec/get-state [:dvergr.sandbox.ns.io/http-fixture]))))
+            (spindel/with-world (:ctx child)
+              (is (= discovery/fixture-id (:id (spindel/get-in-world (:ctx child) [:dvergr.sandbox.ns.io/http-fixture]))))
               (let [sci (sandbox/fork-for-session (:ctx child))]
                 (sandbox/setup-agent-namespaces! sci (:ctx child))
                 (is (= (:body (get discovery/pages "https://example.org/aster"))
@@ -35,7 +36,7 @@
                                                   :execution-context (:ctx child)))))
                 (is (= "offline-fixture" (:value (sandbox/eval-code sci "(env/get \"BRAVE_API_KEY\")"
                                                                     :execution-context (:ctx child)))))))
-            (finally (d/close-room! child)))))
+            (finally (d/discard child)))))
       (finally (d/close-room! parent)))))
 
 (def candidate-code
@@ -57,7 +58,7 @@
         _ (dh/create-database cfg)
         conn (dh/connect cfg)
         _ (schema/ensure-full-schema! conn)
-        room (d/make-room {:id :discovery-workflow :store (store/make conn)
+        room (d/make-room {:ctx (ctx/world) :id :discovery-workflow :store (store/make conn)
                            :meta {:http-capture discovery/capture-policy}})
         team (roster/make-agent (roster/make-roster)
                                 {:id :researcher :tools #{:clojure_eval}
@@ -79,24 +80,19 @@
                             (throw (ex-info "Candidate tool failed" {:content content})))
                           {:content (str/trim (subs content 3)) :tool-calls nil
                            :usage {:input-tokens 0 :output-tokens 0} :stop-reason :end-turn})))]
-        (binding [ec/*execution-context* (:ctx room)]
-          (let [completion (promise)
-                spin (evaluation/evaluate room team :researcher
-                                          (discovery/definition) (discovery/evaluator)
-                                          {:world-setup (discovery/world-setup)})
-                _ (spin #(deliver completion {:result %}) #(deliver completion {:error %}))
-                outcome (deref completion 200000 ::timeout)]
-            (when (= ::timeout outcome) (throw (ex-info "Discovery timed out" {})))
-            (when-let [error (:error outcome)] (throw error))
-            (let [result (:result outcome)
-                  receipt (:attempt-receipt result)
+        (spindel/with-world (:ctx room)
+          (let [computation (evaluation/evaluate room team :researcher
+                                                 (discovery/definition) (discovery/evaluator)
+                                                 {:world-setup (discovery/world-setup)})
+                result (spindel/value computation)]
+            (let [receipt (:attempt-receipt result)
                   rows (acquisition/list-for-run conn (:id room) (:run/id result) 10)]
               (is (= 1.0 (:attempt/reward receipt)) (pr-str (:evidence result)))
               (is (every? true? (vals (:attempt/checks receipt))))
               (is (= 3 (count rows)))
               (is (every? #(= discovery/fixture-id (:acquisition/fixture-id %)) rows))
               (is (= :discarded (get-in result [:run/result :run/settlement-status])))
-              (is (nil? (ec/get-state [:dvergr.sandbox.ns.io/http-fixture])))
+              (is (nil? (spindel/get-in-world (:ctx room) [:dvergr.sandbox.ns.io/http-fixture])))
               (is (= 2 @calls))
               (let [run-id (:run/id result)
                     answer (evidence/parse-answer (get-in result [:evidence :result]))
@@ -126,7 +122,6 @@
                                     :acquisition/fixture-id (random-uuid)}])
                 (is (zero? (:reward (score answer)))))))))
       (finally
-        (evaluation/await-cleanups! room)
         (d/close-room! room)
         (dh/release conn)
         (dh/delete-database cfg)))))

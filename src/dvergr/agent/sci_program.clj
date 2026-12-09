@@ -3,9 +3,11 @@
    This host namespace is never injected into SCI."
   (:require [clojure.string :as str]
             [dvergr.sandbox :as sandbox]
+            [dvergr.sandbox.retired :as retired]
             [dvergr.runtime.allocation :as allocation]
             [sci.core :as sci]
-            [sci.ctx-store :as ctx-store])
+            [sci.ctx-store :as ctx-store]
+            [org.replikativ.spindel.core :as spindel])
   (:import [java.io Writer]
            [java.nio.charset StandardCharsets]))
 
@@ -102,27 +104,35 @@
   "Run in the caller's supervised worker and fork-local SCI interpreter.
    check-run! is sticky host cancellation/deadline authority, not SCI input."
   [interpreter {:keys [source entrypoint args] :as program} task check-run!]
-  (allocation/call-with-scope
-   (fn []
-     (validate! program)
-     (let [failure (atom nil)
-           memory-check! (sandbox/make-resource-limits)
-           check! #(do (when-let [e @failure] (throw e)) (check-run!) (memory-check!))
-           out (diagnostic-writer failure)
-           err (diagnostic-writer failure)
-           interpreter (sci/merge-opts interpreter {:interrupt-fn check!})
-           task (portable-value! task)
-           args (portable-value! (or args []))
+  ;; no inline turns (spec H2, Z#79): no other task's slice runs on the
+  ;; program's thread
+  (spindel/without-inline-turns (fn []
+                                  (allocation/call-with-scope
+                                   (fn []
+                                     (validate! program)
+                                     (let [failure (atom nil)
+                                           memory-check! (sandbox/make-resource-limits)
+           ;; the program's own code only: inside a run's slice (one of its
+           ;; tasks) only the slice budget applies (`make-resource-limits`)
+                                           check! #(if (spindel/in-run?)
+                                                     (memory-check!)
+                                                     (do (when-let [e @failure] (throw e)) (check-run!) (memory-check!)))
+                                           out (diagnostic-writer failure)
+                                           err (diagnostic-writer failure)
+                                           interpreter (sci/merge-opts interpreter {:interrupt-fn check!})
+                                           task (portable-value! task)
+                                           args (portable-value! (or args []))
         ;; Inputs are data, never source text. Reader-delimiter symbols are
         ;; legal Clojure values; pr-str/reparse is NOT a safe quoting boundary.
-           invocation (list 'clojure.core/apply (with-meta entrypoint nil)
-                            (list 'quote task) (list 'quote args))]
-       (ctx-store/with-ctx interpreter
-         (sci/binding [sci/out (:writer out) sci/err (:writer err)]
-           (check!)
-           (sci/eval-string* interpreter source)
-           (check!)
-           (let [value (sci/eval-form interpreter invocation)
-                 value (portable-value! value true check!)]
-             (check!)
-             {:value value :stdout ((:text out)) :stderr ((:text err))})))))))
+                                           invocation (list 'clojure.core/apply (with-meta entrypoint nil)
+                                                            (list 'quote task) (list 'quote args))]
+                                       (ctx-store/with-ctx interpreter
+                                         (sci/binding [sci/out (:writer out) sci/err (:writer err)]
+                                           (check!)
+                                           (retired/check! source)
+                                           (sci/eval-string* interpreter source)
+                                           (check!)
+                                           (let [value (sci/eval-form interpreter invocation)
+                                                 value (portable-value! value true check!)]
+                                             (check!)
+                                             {:value value :stdout ((:text out)) :stderr ((:text err))})))))))))

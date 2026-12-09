@@ -197,17 +197,15 @@ or widens its tools, sandbox, provider or program-kind policy.
 ## The Room + Bus
 
 A `Room` is a substrate where participants exchange messages. Under the
-hood it's a `dvergr.runtime.bus.Bus` — a small pub/sub kernel on spindel's
-pub/sub primitives — keyed on two routing dimensions:
+hood it's a `dvergr.runtime.bus.Bus` — a stream of messages in the room's Spindel world — keyed on two routing dimensions:
 
 ```
 [:to   <participant-id>]   — direct routing to a participant
 [:type <tag>]              — capability routing by message tag
 ```
 
-Every message reaches every matching subscription. Same source mailbox,
-one `mult`, two `pub`s (one keyed by `:to`, one keyed by `:type`).
-Both routing dimensions are special cases of the same primitive.
+Subscribers read filtered views of the same stream. A subscription starts at
+the tail and advances independently of other readers.
 
 ```clojure
 (require '[dvergr.core :as d])
@@ -216,30 +214,14 @@ Both routing dimensions are special cases of the same primitive.
 (d/join room (d/coder {:id :coder}))   ; default inbox subscription on [:to :coder]
 ```
 
-## Opinionated buffer policy
+## Reader policies
 
-Per-namespace defaults in `dvergr.runtime.bus/*default-buffers*`:
-
-| Tag namespace | Default buffer | What the model says |
-|---|---|---|
-| `:message` | `fixed-buffer 64` | first-class content; generous backpressure |
-| `:directive` | `fixed-buffer 16` | imperatives; serial; never lose |
-| `:escalation` | `fixed-buffer ##Inf-ish` | must be answered or explicitly time out |
-| `:partial` | `fixed-buffer 256` | LLM tokens / stream chunks are discrete data — losing one loses information |
-| `:tick` | `sliding-buffer 1` | cadence; latest pulse is the meaningful snapshot |
-| `:source` | `sliding-buffer 8` | external readings; recent N tunable per source |
-| `:telemetry` | `sliding-buffer 32` | observation events; UIs want recent, not full backlog |
-
-Each line is a programming-model commitment. Two strong opinions:
-
-**Escalations cannot be silently dropped.** An agent posting
-`:escalation/budget` *can* assume some handler will answer. Nothing
-watches for a stuck queue, so this forces explicit escalation chains.
-
-**Streaming defaults to fixed-buffer.** Tokens are discrete data;
-losing them loses information. UI consumers that only want "current
-accumulated state" override per-subscription with `sliding-buffer 1`.
-This is a *consumer* policy choice, not a producer commitment.
+Direct subscriptions read every matching message in order. Type subscriptions
+also read every match by default, with three exceptions. A tick reader sees
+the newest tick. Source and telemetry readers see batches of up to the latest
+8 and 32 messages respectively. To choose explicitly, pass `:policy` to
+`dvergr.runtime.bus/subscribe!` with `:all`, `:latest`, or `[:take-latest n]`.
+The room log retains its history independently of each reader's position.
 
 ## Dynamic subscriptions
 
@@ -247,23 +229,25 @@ Participants can subscribe to extra tag-channels at any time during
 their lifetime. A monitor agent that watches every escalation:
 
 ```clojure
+(require '[org.replikativ.spindel.core :as spindel])
+
 (def auditor
   (d/participant
     {:id :auditor
      :on-message
      (fn [_p msg]
-       (sp/spin
+       (spindel/task
          (swap! audit-log conj (select-keys msg [:from :to :type]))
          nil))}))
 
-(binding [ec/*execution-context* (:ctx room)]
+(d/with-room room
   (d/join room auditor)
   (d/subscribe! room auditor [:type :escalation/budget]))
 ```
 
 Both subscriptions (the default `[:to :auditor]` inbox AND the
 extra `[:type :escalation/budget]`) pump into one merge mailbox the
-auditor's spin drains. Same on-message handler for both shapes.
+auditor's task drains. Same on-message handler for both shapes.
 
 ## The compositional kernel
 

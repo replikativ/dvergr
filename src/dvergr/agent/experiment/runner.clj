@@ -34,6 +34,7 @@
    injects the operator's account email and the wall-clock date, which cannot
    be disabled). The CLI version and the note are part of the ExperimentDef,
    so changing either never resumes into old cells."
+  (:refer-clojure :exclude [run!])
   (:require [clojure.java.basis :as basis]
             [clojure.java.io :as io]
             [clojure.string :as str]
@@ -51,7 +52,10 @@
             [dvergr.system.db :as sdb]
             [hasch.core :as hasch]
             [taoensso.telemere :as tel]
-            [org.replikativ.spindel.engine.core :as ec]))
+            [org.replikativ.spindel.core :as spindel]
+            [dvergr.principal :as principal]
+            [dvergr.rooms.scheduler :as room-scheduler]
+            [dvergr.substrate.load :as load]))
 
 (def host-context-note
   "Appended to every Claude Code system prompt in an experiment."
@@ -289,23 +293,23 @@
 
 (defn run-in
   "The experiment `experiment` (an ExperimentDef) of `team` in `room`, as a
-   Spin: every cell an evaluation in a fork of `room`, certified into its
+   task: every cell an evaluation in a fork of `room`, certified into its
    store, resumable; `:parent-run` makes every cell's Run its child. With
    `:world-parent`, the cells fork that room instead while `room` keeps the
    records (a benchmark set's fixture room, reported in the caller's room).
-   Constructs under the context of the room the cells fork (`:world-parent`,
-   else `room`). The returned Spin is stateless: callers must also execute or
-   await it with that context selected, e.g. bind *execution-context* around
-   the dereference, not just the call. Each cell's own fork context is chosen
-   inside `experiment/run`. Running in a different context loses its Run's
-   wakeups; the control Room still owns durable records and wallets. `capabilities` is
+   Called on the host it is a root task of the world of the room the cells
+   fork (`:world-parent`, else `room`), whose Runs' results it awaits; called
+   in a body it is the body's child. `capabilities` is
    `{:world-setup :protocol :evaluator}` (setup and protocol when named).
    For distinct environment setups, replace :world-setup with :world-setups,
    a map from exact setup references to HOST WorldSetup capabilities.
    Optional :experiment-capabilities and :delegation-policy govern the
    candidates' child work, independently of the outer scoring capabilities.
-   Explicit empty scopes remain empty; absence retains trusted-host defaults."
-  [room {:keys [capabilities team experiment parallelism cleanup-group benchmark parent-run
+   Explicit empty scopes remain empty; absence retains trusted-host defaults.
+   A cancelled run can leave committed Attempts behind: read what was
+   certified from the store (`report`, `progress`), not from the task's
+   outcome; running again resumes from it."
+  [room {:keys [capabilities team experiment parallelism benchmark parent-run
                 world-parent admit resume?]
          :or {parallelism 1 resume? true} :as options}]
   (let [{:keys [protocol evaluator]} capabilities
@@ -313,7 +317,7 @@
         cells (* (count (:experiment/candidates experiment))
                  (count (get-in experiment [:experiment/dataset :dataset/environments]))
                  (:experiment/repetitions experiment))]
-    (binding [ec/*execution-context* (:ctx (or world-parent room))]
+    (spindel/with-world (:ctx (or world-parent room))
       (experiment/run
        room team experiment
        {(evaluation/evaluator-ref evaluator) evaluator}
@@ -322,7 +326,6 @@
                :parallelism parallelism
                :max-parallelism (max 16 parallelism)
                :max-attempts (max 256 cells)
-               :cleanup-group cleanup-group
                :resume? resume?
                :complete-only? true
                :on-result #(log-cell benchmark %)
@@ -342,9 +345,74 @@
   (let [has? #(.exists (io/file dir %))]
     (boolean (or (has? "artifacts") (and (has? "store") (has? "home"))))))
 
-(defn- current-daemon [] @@(requiring-resolve 'dvergr.orchestration.daemon/current-daemon))
+(defn- current-daemon [] @@(load/resolve! 'dvergr.orchestration.daemon/current-daemon))
 
-(defn- mcp-running? [] (:running ((requiring-resolve 'dvergr.mcp.server/status))))
+(defn- current-control [] ((load/resolve! 'dvergr.runtime.control/current)))
+
+(defn- mcp-running? [] (:running ((load/resolve! 'dvergr.mcp.server/status))))
+
+(defonce ^:private active-home (atom nil))
+
+(defn- lifecycle-lock []
+  @(load/resolve! 'dvergr.orchestration.daemon/lifecycle-lock))
+
+(defn- finish-home!
+  [{:keys [daemon mcp-before? prev-home cc-before suspended-before?]} phase opts]
+  (let [[stop ack] (case phase
+                     :daemon ['dvergr.orchestration.daemon/stop! :stopped]
+                     :abort ['dvergr.orchestration.daemon/abort-start! :aborted]
+                     :restore [nil nil])
+        args (cond-> [] daemon (conj daemon) opts (conj opts))
+        result (when stop (apply (load/resolve! stop) args))]
+    (if (= result ack)
+      (do
+        ;; Keep the acknowledgement even if process-global restoration throws.
+        (swap! active-home assoc :phase :restore)
+        (when (and (not mcp-before?) (mcp-running?))
+          ((load/resolve! 'dvergr.mcp.server/stop!)))
+        (sdb/reset-conn!)
+        (cc/restore-settings! cc-before)
+        (paths/set-home! prev-home)
+        (room-scheduler/suspend! suspended-before?)
+        (reset! active-home nil)
+        nil)
+      {:result result})))
+
+(defn close-home!
+  "Close this runner home and restore process globals after the daemon
+   acknowledges shutdown. If cleanup is unfinished or throws, ex-data
+   contains :home, the exact handle to pass back here to retry. If shutdown
+   returned a nonterminal result, ex-data also contains :result. Accepts
+   daemon shutdown options, such as :deadline-ms, on retry. A previously
+   closed handle is safe to pass again."
+  ([home] (close-home! home nil))
+  ([home opts]
+   (locking (lifecycle-lock)
+     (when-let [{:keys [handle phase owned-control]} @active-home]
+       (when (identical? home handle)
+         (swap! active-home assoc :closing? true)
+         (let [data {:type ::home-close-incomplete :home home}
+               unfinished (try
+                            (let [running (current-daemon)
+                                  control (when-not (= phase :daemon) (current-control))]
+                              (when (or (and running (not (identical? running (:daemon home))))
+                                        (and control (or (= phase :restore)
+                                                         (not (identical? control owned-control)))))
+                                (throw (ex-info "A different runtime now owns the process" {}))))
+                            (finish-home! home phase opts)
+                            (catch Throwable t
+                              (throw (ex-info "Could not close the experiment home" data t))))]
+           (when unfinished
+             (throw (ex-info "Experiment home shutdown needs a retry" (merge data unfinished))))))))))
+
+(defn- close-home-after-error!
+  [home failure]
+  (try
+    (close-home! home)
+    (catch Throwable cleanup
+      (.addSuppressed cleanup failure)
+      (throw cleanup)))
+  (throw failure))
 
 (defn open-home!
   "Make `dir` the process's dvergr home and start a headless daemon on it:
@@ -354,7 +422,8 @@
    registered there; a moved home is adopted, a copied one refused
    (`dvergr.system.home/claim!`). Refuses a directory of the old experiment
    layout, and a process that already runs a daemon (run in its home with
-   `run!`'s `:daemon`, or `run-in`). Returns the handle `close-home!` takes."
+   `run!`'s `:daemon`, or `run-in`). Returns the handle `close-home!` takes.
+   On failed startup, incomplete cleanup throws with a :home retry handle."
   [dir]
   (when-not dir
     (throw (ex-info "An experiment needs a home directory (:dir)" {:type ::no-home})))
@@ -363,64 +432,55 @@
                          "home/), which this version neither reads nor resumes. Start a new home "
                          "elsewhere; the old directory stays as it is.")
                     {:type ::old-layout :dir (str dir)})))
-  (when (current-daemon)
-    (throw (ex-info (str "This process runs a daemon: an experiment runs in its home (run! with "
-                         ":daemon, or run-in), not in a home of its own")
-                    {:type ::daemon-running :dir (str dir)})))
-  (let [prev @@#'paths/home-atom
-        mcp-before? (mcp-running?)
-        ;; the home's daemon configures Claude Code process-wide
-        cc-before (cc/settings-snapshot)
-        suspend! (requiring-resolve 'dvergr.rooms.scheduler/suspend!)
-        back! (fn []
-                (suspend! false)
-                (sdb/reset-conn!)
-                (paths/set-home! prev)
-                (cc/restore-settings! cc-before))]
-    (paths/set-home! (.getCanonicalPath (io/file dir)))
-    (sdb/reset-conn!)
-    ;; the home's rooms run no schedules: a benchmark (or reading a report)
-    ;; must not fire what was deployed there
-    (suspend! true)
-    (try
-      {:dir (str dir) :prev-home prev :mcp-before? mcp-before? :cc-before cc-before
-       :daemon ((requiring-resolve 'dvergr.orchestration.daemon/start!) {:agents {} :headless? true :gc false})}
-      (catch Throwable t
-        ;; a start that failed halfway returned no daemon to stop: undo what
-        ;; it began (the GC loop, the room contexts and their stores)
-        (try ((requiring-resolve 'dvergr.orchestration.daemon/abort-start!)) (catch Throwable _ nil))
-        (back!)
-        (throw t)))))
-
-(defn close-home!
-  "Stop the daemon `open-home!` started (and the MCP server a candidate
-   started) and give the process back the home and Claude Code settings it
-   had."
-  [{:keys [daemon prev-home mcp-before? cc-before]}]
-  (try
-    (when daemon ((requiring-resolve 'dvergr.orchestration.daemon/stop!) daemon))
-    (finally
-      (try (when (and (not mcp-before?) (mcp-running?))
-             ((requiring-resolve 'dvergr.mcp.server/stop!)))
-           (catch Throwable _ nil))
-      ((requiring-resolve 'dvergr.rooms.scheduler/suspend!) false)
-      (sdb/reset-conn!)
-      (paths/set-home! prev-home)
-      (when cc-before (cc/restore-settings! cc-before)))))
+  (locking (lifecycle-lock)
+    (when-let [{:keys [handle closing?]} @active-home]
+      (when closing?
+        (throw (ex-info "An experiment home's cleanup is still pending"
+                        {:type ::home-close-incomplete :home handle}))))
+    (when (or @active-home (current-daemon) (current-control))
+      (throw (ex-info (str "This process runs a daemon: an experiment runs in its home (run! with "
+                           ":daemon, or run-in), not in a home of its own")
+                      {:type ::daemon-running :dir (str dir)})))
+    (let [path (.getCanonicalPath (io/file dir))
+          start! (load/resolve! 'dvergr.orchestration.daemon/start!)
+          home {:dir (str dir)
+                :prev-home (paths/home-override)
+                :mcp-before? (mcp-running?)
+                :cc-before (cc/settings-snapshot)
+                :suspended-before? (room-scheduler/suspended?)}]
+      (reset! active-home {:handle home :phase :restore})
+      (try
+        (paths/set-home! path)
+        (sdb/reset-conn!)
+        ;; Opening an experiment or reading a report never runs its schedules.
+        (room-scheduler/suspend! true)
+        (reset! active-home {:handle home :phase :abort})
+        (let [daemon (start! {:agents {} :headless? true :gc false})
+              started (assoc home :daemon daemon)]
+          (reset! active-home {:handle started :phase :daemon})
+          started)
+        (catch Throwable t
+          (when (= :abort (:phase @active-home))
+            (swap! active-home assoc :owned-control (current-control)))
+          (close-home-after-error! home t))))))
 
 (defn with-home
-  "`(f daemon)` with `dir` as the home (`open-home!`), closed whatever happens."
+  "Run `(f daemon)` with `dir` as the home and close it on exit. If cleanup
+   needs a retry, pass `:home` from the exception's ex-data to `close-home!`."
   [dir f]
-  (let [h (open-home! dir)]
-    (try (f (:daemon h))
-         (finally (close-home! h)))))
+  (let [home (open-home! dir)
+        result (try
+                 (f (:daemon home))
+                 (catch Throwable t (close-home-after-error! home t)))]
+    (close-home! home)
+    result))
 
 (defn- op
   "Op `k` on this home's daemon, as the local principal: the runner is the process."
   [daemon k args]
-  ((requiring-resolve 'dvergr.ops/invoke) daemon @(requiring-resolve 'dvergr.principal/local-principal) k args))
+  ((load/resolve! 'dvergr.ops/invoke) daemon principal/local-principal k args))
 
-(defn- live-room [daemon slug] ((requiring-resolve 'dvergr.ops/resolve-room) daemon slug))
+(defn- live-room [daemon slug] ((load/resolve! 'dvergr.ops/resolve-room) daemon slug))
 
 (defn- slug-part [s]
   (-> (str s) str/lower-case (str/replace #"[^a-z0-9]+" "-") (str/replace #"(^-+|-+$)" "")))
@@ -454,7 +514,7 @@
   "The live rooms of the daemon's home other than its global room."
   [daemon]
   (let [global (or (:global-room-slug (:config daemon)) "boardroom")]
-    (->> (binding [ec/*execution-context* (:execution-ctx daemon)] (sdb/all-rooms))
+    (->> (sdb/all-rooms)
          (map :room/slug)
          (remove #{global})
          sort
@@ -503,7 +563,7 @@
      (try
        (let [r (only-room (:daemon h) room)]
          {:home h :room r :store (:store r) :room-id (store/conversation-id r)})
-       (catch Throwable t (close-home! h) (throw t))))))
+       (catch Throwable t (close-home-after-error! h t))))))
 
 (defn close-experiment [{:keys [home]}] (close-home! home))
 
@@ -556,9 +616,6 @@
         ;; an embedder that serves the experiment's rooms learns the room
         ;; they fork from
         _ (when-let [f (:on-room opts)] (f room))
-        ;; Detached evaluation cleanup of this operation is joined before the
-        ;; call returns.
-        cleanup-group (evaluation/cleanup-group)
         ;; the cells made with other inputs when this call started (its
         ;; first run, the pilot's when there is one): they run again
         stale-cells (atom nil)
@@ -570,79 +627,76 @@
                     (when uses-cc? (cc/await-usage-window! {:threshold usage-pause-threshold}))
                     (let [spin (run-in room {:capabilities capabilities :team team :admit admit
                                              :experiment experiment-def :parallelism parallelism
-                                             :cleanup-group cleanup-group :benchmark benchmark})]
-                      (let [r (binding [ec/*execution-context* (:ctx room)] @spin)]
+                                             :benchmark benchmark})]
+                      (let [r (spindel/value spin)]
                         (compare-and-set! stale-cells nil (:stale-cells r 0))
                         r))))]
-    (try
-      (let [estimate (when-let [pf (:preflight opts)]
-                       (run-preflight! {:preflight pf :experiment experiment-def :team team :metered metered
-                                        :parallelism parallelism :admit admit :run-once run-once}))]
-        (if (:over estimate)
-        ;; the pilot's cells are kept: running again with a larger budget
-        ;; (or none) resumes from them
-          (do (record-calibration! metered started-ms (:attempts (meta estimate)))
-              {:dir dir :room slug :experiment-room room-id :experiment experiment-def
-               :stale-cells (or @stale-cells 0)
-               :preflight estimate :stopped :over-budget})
-          (let [result (loop [n 0]
-                         (let [r (run-once)]
-                       ;; Cells a rejected subscription call failed are re-run
-                       ;; (resume skips the completed ones) after the reset.
-                           ;; So are cells that faulted or failed (a lost
-                           ;; connection): a fresh run with one such cell had
-                           ;; no Scorecard, its report nothing to show.
-                           (if (let [inc (:incomplete (:scorecard r))]
-                                 (and inc (not (:refused r))
-                                      (or (and (< n fault-retries) (or (pos? (:faults inc 0)) (seq (:errors inc))))
-                                          (and uses-cc? (< n usage-retries) (cc/usage-limited?)))))
-                             (recur (inc n))
-                             r)))
-                failed-cells (get-in result [:scorecard :incomplete :cells] 0)
-                ;; every Attempt this invocation ran, the pilot's included
-                ran (filter #(>= (or (get-in % [:attempt/receipt :attempt/started-at]) 0) started-ms)
-                            (keep :attempt (:results result)))
-                _ (record-calibration! metered started-ms ran)]
+    (let [estimate (when-let [pf (:preflight opts)]
+                     (run-preflight! {:preflight pf :experiment experiment-def :team team :metered metered
+                                      :parallelism parallelism :admit admit :run-once run-once}))]
+      (if (:over estimate)
+      ;; the pilot's cells are kept: running again with a larger budget
+      ;; (or none) resumes from them
+        (do (record-calibration! metered started-ms (:attempts (meta estimate)))
             {:dir dir :room slug :experiment-room room-id :experiment experiment-def
-             :results (count (:results result)) :failed-cells failed-cells
-             ;; cells kept from an earlier run but made with other inputs
-             ;; (prompt text, tools, resolved model): run again
              :stale-cells (or @stale-cells 0)
-             ;; the receipts of the Attempts this invocation has (a report's
-             ;; checks and times), by Attempt id
-             :receipts (mapv (fn [a] (assoc (:attempt/receipt a) :attempt/id (:attempt/id a)))
-                             (keep :attempt (:results result)))
-             :refused (:refused result)
-             :preflight estimate
-             ;; a fresh process has no reading before its first call: then
-             ;; the first one taken during the run
-             :subscription (into {} (map (fn [p] [p {:before (or (get before p)
-                                                                 (first (filter #(>= (:at-ms %) started-ms)
-                                                                                (subscription/samples p))))
-                                                     :after (subscription/reading p)}]))
-                                 metered)
-             :scorecard (:scorecard result)
-             ;; the report is the room's, read through the op every binding
-             ;; uses (experiment_report): nothing beside the stores
-             :report (some->
-                      (:markdown
-                       (try (op daemon :experiment/report
-                                (cond-> {:room slug :title title
-                                         :experiment (str (:experiment/content-id experiment-def))}
-                                  (:scorecard/content-id (:scorecard result))
-                                  (assoc :scorecard (str (:scorecard/content-id (:scorecard result))))))
-                            (catch Throwable e
-                              (tel/log! {:level :warn :id :experiment/report-failed
-                                         :data {:room slug :error (ex-message e)}})
-                              nil)))
-                      (str (let [n (get-in result [:scorecard :incomplete :unpredicted] 0)]
-                             (when (pos? n)
-                               (str "\n**Unpredicted inputs:** " n " cell" (when (not= 1 n) "s")
-                                    " ran with other inputs than computed before they started (a world setup "
-                                    "that rewrites the workspace's skills or AGENTS.md?), so no Scorecard "
-                                    "takes them, and a resume runs them again.\n")))))})))
-      (finally
-        (try (evaluation/await-cleanups-for! room cleanup-group) (catch Throwable _ nil))))))
+             :preflight estimate :stopped :over-budget})
+        (let [result (loop [n 0]
+                       (let [r (run-once)]
+                     ;; Cells a rejected subscription call failed are re-run
+                     ;; (resume skips the completed ones) after the reset.
+                         ;; So are cells that faulted or failed (a lost
+                         ;; connection): a fresh run with one such cell had
+                         ;; no Scorecard, its report nothing to show.
+                         (if (let [inc (:incomplete (:scorecard r))]
+                               (and inc (not (:refused r))
+                                    (or (and (< n fault-retries) (or (pos? (:faults inc 0)) (seq (:errors inc))))
+                                        (and uses-cc? (< n usage-retries) (cc/usage-limited?)))))
+                           (recur (inc n))
+                           r)))
+              failed-cells (get-in result [:scorecard :incomplete :cells] 0)
+              ;; every Attempt this invocation ran, the pilot's included
+              ran (filter #(>= (or (get-in % [:attempt/receipt :attempt/started-at]) 0) started-ms)
+                          (keep :attempt (:results result)))
+              _ (record-calibration! metered started-ms ran)]
+          {:dir dir :room slug :experiment-room room-id :experiment experiment-def
+           :results (count (:results result)) :failed-cells failed-cells
+           ;; cells kept from an earlier run but made with other inputs
+           ;; (prompt text, tools, resolved model): run again
+           :stale-cells (or @stale-cells 0)
+           ;; the receipts of the Attempts this invocation has (a report's
+           ;; checks and times), by Attempt id
+           :receipts (mapv (fn [a] (assoc (:attempt/receipt a) :attempt/id (:attempt/id a)))
+                           (keep :attempt (:results result)))
+           :refused (:refused result)
+           :preflight estimate
+           ;; a fresh process has no reading before its first call: then
+           ;; the first one taken during the run
+           :subscription (into {} (map (fn [p] [p {:before (or (get before p)
+                                                               (first (filter #(>= (:at-ms %) started-ms)
+                                                                              (subscription/samples p))))
+                                                   :after (subscription/reading p)}]))
+                               metered)
+           :scorecard (:scorecard result)
+           ;; the report is the room's, read through the op every binding
+           ;; uses (experiment_report): nothing beside the stores
+           :report (some->
+                    (:markdown
+                     (try (op daemon :experiment/report
+                              (cond-> {:room slug :title title
+                                       :experiment (str (:experiment/content-id experiment-def))}
+                                (:scorecard/content-id (:scorecard result))
+                                (assoc :scorecard (str (:scorecard/content-id (:scorecard result))))))
+                          (catch Throwable e
+                            (tel/log! {:level :warn :id :experiment/report-failed
+                                       :data {:room slug :error (ex-message e)}})
+                            nil)))
+                    (str (let [n (get-in result [:scorecard :incomplete :unpredicted] 0)]
+                           (when (pos? n)
+                             (str "\n**Unpredicted inputs:** " n " cell" (when (not= 1 n) "s")
+                                  " ran with other inputs than computed before they started (a world setup "
+                                  "that rewrites the workspace's skills or AGENTS.md?), so no Scorecard "
+                                  "takes them, and a resume runs them again.\n")))))})))))
 
 (defn- run-on
   "`run!` in `daemon`'s home, giving Claude Code's process-wide settings back

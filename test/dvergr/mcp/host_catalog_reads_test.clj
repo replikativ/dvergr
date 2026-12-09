@@ -28,10 +28,10 @@
   (doseq [owned-first? [true false]]
     (@#'host/with-host
      owned-first?
-     (fn [{:keys [host owned other stamp calls]}]
+     (fn [{:keys [room host owned other stamp calls]}]
        (source/seed! owned "insight" source/valid-source)
        (source/seed! other "wrong" (assoc source/valid-source "workflow.edn" "{:title \"Other\" :task \"Wrong\"}"))
-       (let [selection (workspace/selected-system-id)
+       (let [selection (workspace/selected-system-id (:ctx room))
              snapshot (fn [] (let [db @other]
                                {:commit (d/commit-id db) :config (:config db)
                                 :worktree (query/worktree db)}))
@@ -59,7 +59,7 @@
                        (get-in (tool send "catalog_start" {:workflow (str original "/insight")}) [:result :isError])))))
            (is (= (count versions) (count @calls)))
            (is (every? #(= {:operation :list :room original :path "/workflows"} %) @calls))
-           (is (= selection (workspace/selected-system-id)))
+           (is (= selection (workspace/selected-system-id (:ctx room))))
            (is (= other-before (snapshot)))))))))
 
 (deftest one-pinned-db-covers-discovery-definition-and-fixtures

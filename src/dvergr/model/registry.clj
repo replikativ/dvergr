@@ -5,7 +5,8 @@
    Models can be loaded from EDN for runtime configuration."
   (:require [clojure.edn :as edn]
             [taoensso.telemere :as tel]
-            [clojure.java.io :as io]))
+            [clojure.java.io :as io]
+            [jsonista.core :as json]))
 
 ;; ============================================================================
 ;; Capabilities
@@ -426,6 +427,32 @@
     :list-price-of "gpt-6.1-sol"  ;; the API model its tokens are worth (notional cost)
     :quirks {}}
 
+   "codex-subscription-sol-6.2"
+   {:id "codex-subscription-sol-6.2"
+    :reasoning-efforts ["low" "medium" "high" "xhigh" "max"]
+    :name "Codex GPT-6.2 Sol (subscription)"
+    :provider :codex-subscription
+    :api-type :openai-responses
+    :capabilities #{:tools :vision :system-prompt :thinking :streaming}
+    :context 272000
+    :max-output 128000
+    :pricing {:input 0 :output 0}
+    :list-price-of "gpt-6.1-sol"  ;; no API price for 6.2 yet; notional cost of the 6.1 model
+    :quirks {}}
+
+   "codex-subscription-astra-6.2"
+   {:id "codex-subscription-astra-6.2"
+    :reasoning-efforts ["low" "medium" "high" "xhigh" "max"]
+    :name "Codex GPT-6.2 Astra (subscription)"
+    :provider :codex-subscription
+    :api-type :openai-responses
+    :capabilities #{:tools :vision :system-prompt :thinking :streaming}
+    :context 272000
+    :max-output 128000
+    :pricing {:input 0 :output 0}
+    :list-price-of "gpt-6-astra"  ;; no API price for 6.2 yet; notional cost of the 6 model
+    :quirks {}}
+
    "codex-subscription-luna-6"
    {:id "codex-subscription-luna-6"
     :reasoning-efforts ["low" "medium" "high" "xhigh" "max"]
@@ -463,6 +490,34 @@
     :max-output 128000
     :pricing {:input 0 :output 0}
     :list-price-of "gpt-5.6-sol"  ;; the API model its tokens are worth (notional cost)
+    :quirks {}}
+
+   ;; Deterministic fakes (`dvergr.model.fake`): free, and refused unless the
+   ;; config or the home enables them. `fake/replay` plays the script
+   ;; installed in the world it works in; `fake/judge` answers a bundle's
+   ;; judge requests from recorded judgements.
+   "fake/replay"
+   {:id "fake/replay"
+    :name "Fake replay (scripted candidate)"
+    :provider :fake
+    :api-type :fake
+    :capabilities #{:tools :system-prompt}
+    :context 1000000
+    :max-output 100000
+    :pricing {:input 0 :output 0}
+    :fake? true
+    :quirks {}}
+
+   "fake/judge"
+   {:id "fake/judge"
+    :name "Fake judge (recorded judgements)"
+    :provider :fake
+    :api-type :fake
+    :capabilities #{:system-prompt}
+    :context 1000000
+    :max-output 100000
+    :pricing {:input 0 :output 0}
+    :fake? true
     :quirks {}}})
 
 ;; ============================================================================
@@ -716,8 +771,8 @@
   "Fetch + parse models.dev/api.json. Returns nil on network failure."
   []
   (try
-    (let [json-read (requiring-resolve 'jsonista.core/read-value)
-          mapper-fn (requiring-resolve 'jsonista.core/object-mapper)
+    (let [json-read json/read-value
+          mapper-fn json/object-mapper
           mapper    (mapper-fn {:decode-key-fn true})
           s         (slurp models-dev-url)]
       (json-read s mapper))
@@ -822,6 +877,8 @@
                  "codex-terra" "codex-subscription-terra"
                  "codex-luna" "codex-subscription-luna"
                  "codex-sol-6.1" "codex-subscription-sol-6.1"
+                 "codex-sol-6.2" "codex-subscription-sol-6.2"
+                 "codex-astra-6.2" "codex-subscription-astra-6.2"
                  "codex-luna-6" "codex-subscription-luna-6"
                  "codex-astra-6" "codex-subscription-astra-6"}))
 

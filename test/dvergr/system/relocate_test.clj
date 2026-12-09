@@ -16,8 +16,7 @@
             [dvergr.system.home :as home]
             [dvergr.substrate.paths :as paths]
             [dvergr.system.db :as sdb]
-            [dvergr.system.rooms :as srooms]
-            [org.replikativ.spindel.engine.core :as ec])
+            [dvergr.system.rooms :as srooms])
   (:import [java.nio.file Files LinkOption Path StandardCopyOption]
            [java.io File]
            [java.security MessageDigest]))
@@ -47,15 +46,13 @@
                (apply str (map #(format "%02x" %) (.digest md (Files/readAllBytes (.toPath f))))))]))))
 
 (defn- note! [room text]
-  (binding [ec/*execution-context* (:ctx room)]
-    (dh/transact (srooms/msgs-conn-for-slug "moved")
-                 [{:tool-call/id (random-uuid) :tool-call/name text
-                   :tool-call/status :completed :tool-call/started-at (java.util.Date.)}])))
+  (dh/transact (srooms/msgs-conn-for-slug (:ctx room) "moved")
+               [{:tool-call/id (random-uuid) :tool-call/name text
+                 :tool-call/status :completed :tool-call/started-at (java.util.Date.)}]))
 
 (defn- notes [room]
-  (binding [ec/*execution-context* (:ctx room)]
-    (set (dh/q '[:find [?n ...] :where [?e :tool-call/name ?n]]
-               @(srooms/msgs-conn-for-slug "moved")))))
+  (set (dh/q '[:find [?n ...] :where [?e :tool-call/name ?n]]
+             @(srooms/msgs-conn-for-slug (:ctx room) "moved"))))
 
 (defn- start-room-home!
   "Create home `dir` with room \"moved\" holding one note; stopped afterwards."
@@ -67,8 +64,10 @@
       (ops/invoke d dvergr.principal/local-principal :room/create {:title "moved" :slug "moved"})
       (note! (ops/resolve-room d "moved") "written-in-a")
       (finally (daemon/stop! d))))
+  ;; reading the system DB claims the home again (`sdb/get-conn`): give it
+  ;; up, as a stop does, so the home can be moved
   (let [room-id (:room/id (sdb/room-by-slug "moved"))]
-    (sdb/reset-conn!)
+    (daemon/release-home!)
     {:room-id room-id}))
 
 (defn- move! [^String from ^String to]
@@ -100,7 +99,7 @@
     (try
       (let [{:keys [room-id]} (start-room-home! a)
             sync-scope (do (paths/set-home! a) (srooms/room-msgs-store-id room-id))]
-        (sdb/reset-conn!)
+        (daemon/release-home!)
         (move! a b)
         (testing "the sync scope a consumer bound to is unchanged"
           (is (= sync-scope (open-moved-room b room-id))))
@@ -109,7 +108,7 @@
                  (:home/path (clojure.edn/read-string (slurp (io/file b "home.edn")))))))
         (is (= :same (home/claim!)) "and opens as itself afterwards"))
       (finally
-        (sdb/reset-conn!)
+        (daemon/release-home!)
         (paths/set-home! prev-home)))))
 
 (deftest a-copied-home-is-refused-while-its-original-exists
@@ -248,7 +247,8 @@
              (try (daemon/start! {:agents {}}) nil
                   (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))))
       (testing "moved back, it opens, as the error says"
-        (sdb/reset-conn!)
+        ;; the refused start holds the home: undo it as a host that retries does
+        (daemon/abort-start!)
         (move! b a)
         (paths/set-home! a)
         (let [d (daemon/start! {:agents {}})]

@@ -26,6 +26,7 @@
             [clojure.repl.deps]
             [clojure.test :refer [deftest is testing]]
             [dvergr.discourse :as d]
+            [dvergr.test-support :as ts]
             [dvergr.room.registry :as rreg]
             [dvergr.room.store :as rstore]
             [dvergr.room.store.memory :as mem]
@@ -33,24 +34,26 @@
             [dvergr.system.db :as sdb]
             [datahike.api :as dh]
             [dvergr.orchestration.skills :as skills]
-            [org.replikativ.spindel.yggdrasil :as ygg]
             [dvergr.sandbox :as sandbox]
             [dvergr.sandbox.deps :as deps]
-            [org.replikativ.spindel.engine.core :as rtc]
-            [org.replikativ.spindel.engine.context :as ctx]
+            [dvergr.runtime.ctx :as rctx]
+            [dvergr.substrate.systems :as systems]
+            [org.replikativ.spindel.core :as spindel]
             [dvergr.sandbox.ns.io :as io]))
 
 (defn- with-sandbox
   "Build a production-faithful sandbox and run `(f sci-ctx ec)`, tearing the
    context down after. `setup-agent-namespaces!` wires the full agent surface."
   [f]
-  (let [ec      (ctx/create-execution-context)
-        sci-ctx (sandbox/fork-for-session ec)]
+  (let [ec (rctx/world)]
     (try
-      (sandbox/setup-agent-namespaces! sci-ctx ec)
-      (f sci-ctx ec)
+      (let [_ (ts/register-repository! ec "repo")
+            sci-ctx (sandbox/fork-for-session ec)]
+        (sandbox/setup-agent-namespaces! sci-ctx ec)
+        (f sci-ctx ec))
       (finally
-        (d/close-shutdown-contexts! (d/close-registered-rooms! ec))))))
+        (try (ts/close-registered-rooms!)
+             (finally (spindel/release-world! ec)))))))
 
 (defn- eval-in
   "Evaluate `code` the way production does: execution context bound (as
@@ -58,7 +61,7 @@
    `{:ok value}` or `{:err message}`. The binding is load-bearing — see the ns
    docstring."
   [sci-ctx ec code]
-  (binding [rtc/*execution-context* ec]
+  (spindel/with-world ec
     (let [r (sandbox/eval-code sci-ctx code)]
       (if (:success r)
         {:ok (:value r)}
@@ -81,7 +84,7 @@
       (sdb/reset-conn!)
       (with-sandbox
         (fn [sci-ctx ec]
-          (let [room (binding [rtc/*execution-context* ec]
+          (let [room (spindel/with-world ec
                        (d/make-room {:id :escape-room :ctx ec :store (mem/make)}))
                 created (str "escape-created-" (random-uuid))]
             (try
@@ -117,23 +120,24 @@
                   (is (= (:id room) (get-in r [:ok :merge! :id])))
                   (is (get-in r [:ok :create! :room :id]))
                   (testing "root: the :daemon room, else the discourse root"
-                    (binding [rtc/*execution-context* ec]
-                      (rtc/swap-state! [:dvergr/discourse-root] (constantly room)))
-                    (let [r (eval-in sci-ctx ec "(dvergr.room/root)")]
-                      (is (= :escape-room (get-in r [:ok :id])) (pr-str r))
-                      (is (plain? (:ok r))))
-                    (let [daemon (binding [rtc/*execution-context* ec]
-                                   (d/make-room {:id :daemon :ctx ec :store (mem/make)}))]
+                    (let [previous (rreg/discourse-root)]
                       (try
+                        (rreg/set-discourse-root! room)
                         (let [r (eval-in sci-ctx ec "(dvergr.room/root)")]
-                          (is (= :daemon (get-in r [:ok :id])) (pr-str r))
+                          (is (= :escape-room (get-in r [:ok :id])) (pr-str r))
                           (is (plain? (:ok r))))
-                        (finally (d/close-room! daemon {:close-context? false})))))))
+                        (let [daemon (d/make-room {:id :daemon :ctx (rctx/world) :store (mem/make)})]
+                          (try
+                            (let [r (eval-in sci-ctx ec "(dvergr.room/root)")]
+                              (is (= :daemon (get-in r [:ok :id])) (pr-str r))
+                              (is (plain? (:ok r))))
+                            (finally (d/close-room! daemon))))
+                        (finally
+                          (rreg/set-discourse-root! previous)))))))
               (finally
-                (binding [rtc/*execution-context* ec]
+                (spindel/with-world ec
                   (some-> (rreg/lookup (rstore/slug->room-id created)) d/close-room!))
-                ;; with-sandbox owns this exact shared root's final release.
-                (d/close-room! room {:close-context? false}))))))
+                (d/close-room! room))))))
       (finally
         (paths/set-home! prev)
         (sdb/reset-conn!)))))
@@ -278,13 +282,14 @@
    corpus's stated contract, untested. `add-bash-ns!` needs only `:spindel-ctx`
    off the chat-ctx for session/host creation, so a stub suffices."
   [f]
-  (let [ec      (ctx/create-execution-context)
+  (let [ec      (rctx/world)
         sci-ctx (sandbox/fork-for-session ec)]
     (try
+      (ts/register-repository! ec "repo")
       (sandbox/setup-agent-namespaces! sci-ctx ec)
       (io/add-bash-ns! sci-ctx {:spindel-ctx ec})
       (f sci-ctx ec)
-      (finally (ctx/stop-context! ec)))))
+      (finally (spindel/release-world! ec)))))
 
 (deftest muschel-shell-still-works-while-the-mirror-stays-denied
   ;; THE CAPABILITY HALF. `babashka.process` was added to the hard denylist to
@@ -372,7 +377,7 @@
    approved each request. Nothing auto-approves by default, and an unapproved
    request would park waiting for a human."
   [ec]
-  (binding [rtc/*execution-context* ec]
+  (spindel/with-world ec
     (deps/install-policy! (fn [_ _] :approve))))
 
 (deftest add-libs-cannot-open-host-eval-or-raw-http
@@ -440,13 +445,36 @@
         (is (:err (eval-in sci ec "(clojure.lang.Namespace/find 'clojure.core)"))))
       (testing "the host's thread bindings cannot be read"
         (is (:err (eval-in sci ec "(clojure.lang.Var/getThreadBindings)"))))
-      (testing "the current world is a name, not the host's context"
-        (let [r (eval-in sci ec "(str (type (org.replikativ.spindel.engine.core/current-execution-context)))")]
-          (is (= "class org.replikativ.spindel.sci.macro.CurrentWorld" (:ok r)) (pr-str r)))
-        (is (not (instance? org.replikativ.spindel.engine.context.ExecutionContext
-                            (:ok (eval-in sci ec "org.replikativ.spindel.engine.core/*execution-context*"))))))
-      (testing "spins still run in the bound world"
-        (let [r (eval-in sci ec "(require '[org.replikativ.spindel.spin.cps :refer [spin]]) @(spin (+ 1 2))")]
+      (testing "no world object is reachable from SCI code"
+        ;; the host binds `*world*` (eval-in) and has `current-world`; the
+        ;; interpreter's org.replikativ.spindel.core exports neither
+        (is (some? (resolve 'org.replikativ.spindel.core/current-world)))
+        (doseq [code ["(org.replikativ.spindel.core/current-world)"
+                      "org.replikativ.spindel.core/*world*"
+                      "(require '[org.replikativ.spindel.core :as c]) c/*world*"]]
+          (let [r (eval-in sci ec code)]
+            (is (:err r) code)
+            (is (not (contains? r :ok)) code))))
+      (testing "the old execution context and the interim names are not reachable either"
+        ;; a distinct case: SCI code written against the retired engines names
+        ;; their world/context vars, directly or through a required alias;
+        ;; none reaches the host's binding. The interim v2.core names were
+        ;; never released; Spindel stops listing them as retired, after
+        ;; which they are unknown namespaces. Either way they are refused,
+        ;; with or without a hint. The positive case below keeps this from passing on
+        ;; an evaluator that refuses everything.
+        (doseq [code ["org.replikativ.spindel.engine.core/*execution-context*"
+                      "(require '[org.replikativ.spindel.engine.core :as ec]) ec/*execution-context*"]]
+          (let [r (eval-in sci ec code)]
+            (is (:err r) code)
+            (is (not (contains? r :ok)) code)))
+        (doseq [code ["(org.replikativ.spindel.v2.core/current-world)"
+                      "(require '[org.replikativ.spindel.v2.core :as v]) v/*world*"]]
+          (let [r (eval-in sci ec code)]
+            (is (:err r) (pr-str r))
+            (is (not (contains? r :ok)) code))))
+      (testing "tasks still run in the bound world"
+        (let [r (eval-in sci ec "(require '[org.replikativ.spindel.core :refer [task]]) @(task (+ 1 2))")]
           (is (= 3 (:ok r)) (pr-str r)))))))
 
 (deftest database-handles-stay-with-the-host
@@ -463,10 +491,10 @@
         other (dh/connect other-cfg)
         _ (dh/transact other [{:title "other mailbox"}])
         mailbox (atom kb)
-        ec (ctx/create-execution-context)
+        ec (rctx/world)
         sci-ctx (sandbox/fork-for-session ec)]
     (try
-      (with-redefs [ygg/system (fn [nm] (when (= "mail" nm) {:conn @mailbox}))
+      (with-redefs [systems/system (fn [_ nm] (when (= "mail" nm) {:conn @mailbox}))
                     skills/load-all (fn [& _] {"probe" {:name "probe" :body "b" :provides [:probe] :storage {:fs :host-fs}}})]
         (sandbox/setup-agent-namespaces! sci-ctx ec :kb-conn kb)
         (let [ev #(eval-in sci-ctx ec (str "(require '[datahike.api :as d]) " %))]
@@ -686,7 +714,7 @@
             (is (= {:ok [nil]}
                    (ev "(mapv :storage (dvergr.skills/find :probe))"))))))
       (finally
-        (ctx/stop-context! ec)
+        (spindel/release-world! ec)
         (dh/release kb)
         (dh/release other)))))
 
@@ -702,7 +730,7 @@
         _ (dh/transact kb [{:db/id -1 :title "kid"}])
         kid (ffirst (dh/q '[:find ?e :where [?e :title "kid"]] @kb))
         _ (dh/transact kb [{:title "parent" :child kid :f (fn [] :host)}])
-        ec (ctx/create-execution-context)
+        ec (rctx/world)
         sci-ctx (sandbox/fork-for-session ec)]
     (try
       (sandbox/setup-agent-namespaces! sci-ctx ec :kb-conn kb)
@@ -744,7 +772,7 @@
         (testing "the mirrored API takes an entity back"
           (is (= {:ok "class dvergr.sandbox.ns.datahike.SandboxDb"}
                  (ev "(str (type (d/entity-db e)))")))))
-      (finally (ctx/stop-context! ec)))))
+      (finally (spindel/release-world! ec)))))
 
 (deftest numeric-arrays-are-data
   ;; Datahike stores float and double arrays (:db.type/float-array,
@@ -753,7 +781,7 @@
   (let [cfg {:store {:backend :memory :id (random-uuid)} :schema-flexibility :read}
         _ (dh/create-database cfg)
         kb (dh/connect cfg)
-        ec (ctx/create-execution-context)
+        ec (rctx/world)
         sci-ctx (sandbox/fork-for-session ec)]
     (try
       (sandbox/setup-agent-namespaces! sci-ctx ec :kb-conn kb)
@@ -763,7 +791,7 @@
                                                                  :da (double-array [3.0 4.5]) :ba (byte-array [7 8])}])
                                   (let [r (first (d/q '[:find ?f ?d ?b :where [?e :fa ?f] [?e :da ?d] [?e :ba ?b]] @dvergr.room/*kb*))]
                                     (mapv vec r))")))
-      (finally (ctx/stop-context! ec)))))
+      (finally (spindel/release-world! ec)))))
 
 (deftest query-inputs-callables-see-handles-at-any-depth
   ;; Defence in depth behind the source rule: whatever Datahike hands a

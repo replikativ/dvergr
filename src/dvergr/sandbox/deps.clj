@@ -32,7 +32,7 @@
    namespaces become callable host code, so nothing is approved by pattern.
    A `:local/root` source is refused outright — the agent could rewrite it
    after approval."
-  (:require [dvergr.runtime.threads :as threads]
+  (:require [dvergr.runtime.host :as host]
             [dvergr.substrate.load :as load]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
@@ -40,10 +40,11 @@
             [dvergr.sandbox.workspace :as workspace]
             [muschel.fs :as mfs]
             [dvergr.runtime.peer-bus :as peer-bus]
-            [org.replikativ.spindel.core :as sp]
-            [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.spin.sync :as sync]
-            [taoensso.telemere :as tel]))
+            [org.replikativ.spindel.core :as spindel]
+            [taoensso.telemere :as tel]
+            [clojure.java.basis :as basis]
+            [clojure.repl.deps :as repl-deps]
+            [sci.core :as sci]))
 
 ;; ============================================================================
 ;; State keys
@@ -68,16 +69,27 @@
 ;; Policy installation
 ;; ============================================================================
 
+;; Policy state lives in the current world's state (forked, merged and
+;; discarded with it): the world the evaluation binds, or a body's.
+(defn- get-state [k]
+  (when-let [w (spindel/current-world)] (spindel/get-in-world w k)))
+
+(defn- swap-state! [k f]
+  (let [w (or (spindel/current-world)
+              (throw (ex-info "No world bound: the sandbox's dependency policy lives in a world's state"
+                              {:type ::no-world})))]
+    (spindel/update-in-world! w k f)))
+
 (defn install-policy!
   "Install a custom policy fn `(fn [coord ctx])` for the current ctx.
    Defaults to `default-policy` (ask a human) if never installed."
   [policy-fn]
-  (ec/swap-state! POLICY-KEY (constantly policy-fn)))
+  (swap-state! POLICY-KEY (constantly policy-fn)))
 
 (defn current-policy
   "The currently installed policy fn, or `default-policy` if none."
   []
-  (or (ec/get-state POLICY-KEY) default-policy))
+  (or (get-state POLICY-KEY) default-policy))
 
 ;; ============================================================================
 ;; Pending requests (for human / manager escalation)
@@ -87,24 +99,22 @@
   "Return the map {request-id → {:coord :requested-at :deferred}} of
    approval requests waiting on a human decision."
   []
-  (or (ec/get-state PENDING-KEY) {}))
+  (or (get-state PENDING-KEY) {}))
 
 (defn- record-pending! [req]
-  (ec/swap-state! PENDING-KEY (fn [m] (assoc (or m {}) (:id req) req))))
+  (swap-state! PENDING-KEY (fn [m] (assoc (or m {}) (:id req) req))))
 
 (defn- remove-pending! [id]
-  (ec/swap-state! PENDING-KEY (fn [m] (dissoc (or m {}) id))))
+  (swap-state! PENDING-KEY (fn [m] (dissoc (or m {}) id))))
 
 (defn decide!
   "Resolve a pending approval request. `decision` is `:approve` or
    `{:deny <reason-string>}`. Returns the decision or nil if no such
    request is pending."
   [request-id decision]
-  (let [{:keys [deferred ctx]} (get (pending-requests) request-id)]
+  (let [{:keys [deferred]} (get (pending-requests) request-id)]
     (when deferred
-      ;; sync/deliver! is the safe cross-thread delivery primitive.
-      (binding [ec/*execution-context* (or ctx ec/*execution-context*)]
-        (sync/deliver! deferred decision))
+      (spindel/deliver! deferred decision)
       (remove-pending! request-id)
       decision)))
 
@@ -123,48 +133,29 @@
 ;; ============================================================================
 
 (defn- await-on-thread
-  "Block the calling thread until spindel Deferred `d` is delivered;
-   return its value. Bridges spindel's spin-async world (where
-   reading a Deferred uses `(await d)` inside a spin) into a regular
-   blocking thread (the agent's tool-execution thread).
-
-   Mechanism: spawn a future whose body is a spin that awaits the
-   deferred and delivers to a plain Clojure promise; the calling
-   thread derefs the promise. Identical pattern to
-   dvergr.discourse.generation/future-handle, inlined here so the
-   bookkeeping fn stays self-contained and we don't pull discourse
-   into the sandbox.deps dependency graph."
-  [ctx d]
-  (let [p (promise)]
-    (threads/future
-      (try
-        (binding [ec/*execution-context* ctx]
-          (sp/spawn!
-           (sp/spin
-            (deliver p (sp/await d)))))
-        (catch Throwable t
-          (deliver p {:deny (str "Bridge error: " (.getMessage t))}))))
-    @p))
+  "Block the calling thread (a top-level evaluation: host work) until the
+   deferred `d` is delivered; return its value. The evaluation's deadline
+   and cancellation interrupt the wait."
+  [d]
+  (spindel/value d))
 
 (defn- ask-human
   "Park the decision on a fresh spindel Deferred, log it, surface it
    on the peer-bus, and block until someone calls `decide!`. Returns
    the decision map (:approve | {:deny reason}).
 
-   Using a spindel Deferred (not a Clojure promise) keeps the state
-   fork-safe via ec-state and lets spin code observe / compose with
-   the request if needed. We bridge to a thread-blocking read via
-   `await-on-thread`."
+   A deferred of the current world (not a Clojure promise) keeps the
+   request with the world and lets task code observe / compose with it.
+   Host only: it waits."
   [coord policy-ctx]
-  (let [ctx        (ec/current-execution-context)
-        request-id (str (random-uuid))
-        d          (sync/create-deferred ctx)
+  (host/refuse-in-body! "add-libs approval" {})
+  (let [request-id (str (random-uuid))
+        d          (spindel/deferred (spindel/current-world))
         req        {:id           request-id
                     :coord        coord
                     :spec         (:spec policy-ctx)
                     :requested-at (java.util.Date.)
-                    :deferred     d
-                    :ctx          ctx}]
+                    :deferred     d}]
     (record-pending! req)
     (tel/log! {:id :sandbox.deps/approval-requested
                :data {:request-id request-id :coord coord}}
@@ -175,7 +166,7 @@
                        :coord     coord
                        :spec      (:spec policy-ctx)})
       (catch Throwable _))
-    (await-on-thread ctx d)))
+    (await-on-thread d)))
 
 (defn check-coord!
   "Run `coord` through the installed policy. Returns the final
@@ -339,7 +330,7 @@
   "Override the default mirror allowlist with regex patterns. The hard denylist
    still applies on top — a caller cannot widen the boundary past it."
   [patterns]
-  (ec/swap-state! NS-ALLOWLIST-KEY (constantly (vec patterns))))
+  (swap-state! NS-ALLOWLIST-KEY (constantly (vec patterns))))
 
 (defn- matches-any? [patterns s]
   (boolean
@@ -362,15 +353,14 @@
   (let [grants (if (map? grants)
                  (update-keys grants symbol)
                  (into {} (map (fn [n] [(symbol n) (current-prefixes (symbol n))])) grants))]
-    (ec/swap-state! NS-PROVENANCE-KEY #(merge-with into (or % {}) grants))
+    (swap-state! NS-PROVENANCE-KEY #(merge-with into (or % {}) grants))
     (set (keys grants))))
 
 (defn lib-paths
   "The classpath roots (jars or directories) the current basis records for
    `lib` — after `add-libs`, the ones it just added."
   [lib]
-  (some-> (requiring-resolve 'clojure.java.basis/current-basis)
-          (as-> current (current))
+  (some-> (basis/current-basis)
           (get-in [:libs lib :paths])))
 
 (def ^:private source-keys
@@ -381,8 +371,7 @@
    `{:local/root …}`, `{:git/url … :git/sha …}`, with any `:deps/root` — or
    nil."
   [lib]
-  (some-> (requiring-resolve 'clojure.java.basis/current-basis)
-          (as-> current (current))
+  (some-> (basis/current-basis)
           (get-in [:libs lib])
           (select-keys source-keys)
           not-empty))
@@ -567,12 +556,12 @@
 
 (defn- policy-state
   "Read a policy key, falling back to `default` when no execution context is
-   bound. `ec/get-state` resolves through the ambient context and THROWS without
-   one — a security predicate must not depend on that, so an unreadable policy
+   bound. Reading it without a world gives nil, and an unreadable policy must
+   not throw — a security predicate must not depend on that, so an unreadable policy
    degrades to the built-in default (which denies) rather than to an exception
    the caller might mistake for a load failure."
   [k default]
-  (or (try (ec/get-state k) (catch Throwable _ nil))
+  (or (try (get-state k) (catch Throwable _ nil))
       default))
 
 (defn namespace-mirrorable?
@@ -650,34 +639,32 @@
    Used by both `mirror-namespaces-into-sci!` (post-add-libs walk)
    and the `:load-fn` interceptor (lazy on require)."
   [sci-ctx ns-sym]
-  (load/require! 'sci.core)
-  (let [add-namespace! @(resolve 'sci.core/add-namespace!)]
-    (cond
-      (not (namespace-mirrorable? ns-sym))
-      (do (tel/log! {:id :sandbox.deps/ns-denied
-                     :data {:ns ns-sym}}
-                    (str "Namespace mirror denied — not on the sandbox allowlist. "
-                         "If an agent legitimately needs it, add it via an approved "
-                         "add-libs! (provenance) or widen set-namespace-allowlist!."))
-          false)
+  (cond
+    (not (namespace-mirrorable? ns-sym))
+    (do (tel/log! {:id :sandbox.deps/ns-denied
+                   :data {:ns ns-sym}}
+                  (str "Namespace mirror denied — not on the sandbox allowlist. "
+                       "If an agent legitimately needs it, add it via an approved "
+                       "add-libs! (provenance) or widen set-namespace-allowlist!."))
+        false)
 
-      :else
-      (try
-        ;; Require on the host (no-op if already loaded). This needs
-        ;; to happen on a thread with normal var bindings.
-        (require ns-sym)
-        (let [ns* (find-ns ns-sym)]
-          (when ns*
-            (add-namespace! sci-ctx ns-sym (ns->sci-entries ns*))
-            (tel/log! {:id :sandbox.deps/ns-mirrored
-                       :data {:ns ns-sym
-                              :public-count (count (ns-publics ns*))}}
-                      "Namespace mirrored into SCI")
-            true))
-        (catch Throwable t
-          (tel/log! {:level :warn :id :sandbox.deps/ns-mirror-failed
-                     :data {:ns ns-sym :error (.getMessage t)}})
-          false)))))
+    :else
+    (try
+      ;; Require on the host (no-op if already loaded). This needs
+      ;; to happen on a thread with normal var bindings.
+      (load/require! ns-sym)
+      (let [ns* (find-ns ns-sym)]
+        (when ns*
+          (sci/add-namespace! sci-ctx ns-sym (ns->sci-entries ns*))
+          (tel/log! {:id :sandbox.deps/ns-mirrored
+                     :data {:ns ns-sym
+                            :public-count (count (ns-publics ns*))}}
+                    "Namespace mirrored into SCI")
+          true))
+      (catch Throwable t
+        (tel/log! {:level :warn :id :sandbox.deps/ns-mirror-failed
+                   :data {:ns ns-sym :error (.getMessage t)}})
+        false))))
 
 (defn- mirror-namespaces-into-sci!
   "After the host classpath has new JARs on it, walk every namespace
@@ -778,11 +765,7 @@
    or a vector of coords:
      '[io.foo/bar io.baz/qux]"
   [sci-ctx libs]
-  (load/require! 'clojure.repl.deps)
-  (let [host-add-libs (or (resolve 'clojure.repl.deps/add-libs)
-                          (throw (ex-info "clojure.repl.deps/add-libs not available — needs Clojure 1.12+"
-                                          {:type :dvergr/deps-arg})))
-        coords        (libs->coords libs)
+  (let [coords        (libs->coords libs)
         ;; A local root stays writable after approval: what is approved is not
         ;; what would be loaded. Libs from local roots belong in the daemon's
         ;; own deps.
@@ -814,9 +797,9 @@
             ;; the flag while we invoke. It returns the libs it ADDED: a lib
             ;; the basis already has is skipped and adds nothing.
               added (with-bindings {#'clojure.core/*repl* true}
-                      (host-add-libs (if (map? libs)
-                                       libs
-                                       (into {} (for [c coords] [c {:mvn/version "RELEASE"}])))))
+                      (repl-deps/add-libs (if (map? libs)
+                                            libs
+                                            (into {} (for [c coords] [c {:mvn/version "RELEASE"}])))))
             ;; Only now, after the load succeeded, is the agent entitled to
             ;; require what it asked for: the namespaces the requested libs'
             ;; jars newly provided when add-libs (this call, or an earlier one
@@ -864,7 +847,7 @@
                                   "/deps.edn"))
               edn/read-string)
       (let [f (io/file worktree "deps.edn")]
-        (when (and (.exists f) (.canRead f))
+        (when (and (.isFile f) (workspace/under-root? (io/file worktree) f))
           (edn/read-string (slurp f)))))
     (catch Throwable t
       (tel/log! {:level :warn :id :sandbox.deps/deps-edn-read-failed
@@ -882,15 +865,7 @@
            (contains? coord-spec :git/url))))
 
 (defn sync-deps!
-  "Read the fork's deps.edn and call add-libs! for any maven/git
-   coords that aren't yet loaded into the running JVM.
-
-   Differs from stdlib clojure.repl.deps/sync-deps: we read THIS
-   fork's deps.edn (via dvergr.substrate.git/current-worktree-path), not the
-   JVM's launch basis. So when the agent edits deps.edn in their
-   worktree, calling sync-deps! brings those new deps into the
-   running runtime — even though the JVM was started by the daemon
-   from a different deps.edn.
+  "Read deps.edn from the current workspace and load its Maven and Git deps.
 
    Every coord still flows through the policy gate; off-list coords
    require manager approval. Returns the same shape as add-libs!
@@ -898,7 +873,7 @@
    {:status :no-changes :reason ...} when there's nothing to do."
   [sci-ctx]
   (let [worktree (workspace/workspace-root)
-        deps-map (read-deps-edn worktree)]
+        deps-map (some-> worktree read-deps-edn)]
     (cond
       (nil? deps-map)
       {:status :no-changes :reason "no readable deps.edn in worktree"}

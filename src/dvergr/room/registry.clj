@@ -3,37 +3,40 @@
    exist in a daemon: persistent (Datahike-backed) and ephemeral
    (forks) alike.
 
-   The registry is **Tier-1 shared state** (`dvergr.runtime.ctx`): it lives at
-   `[:dvergr/rooms]` on the ROOT ctx and every read/write goes through the
-   `shared-*` ops, so it's authoritative + visible to every frontend regardless
-   of which room/fork ctx is bound when a room is (un)registered. (A room runs on
-   its own ctx for ISOLATION state — its yggdrasil composite, proposals — but its
-   identity in the registry is shared.)
+   The registry is a host registry keyed by room id: Room records are host
+   objects (a bus, participants, native handles), so they never enter a
+   world's state, which forks by value (research F4). It lives in this
+   namespace, under the lifecycle lock, visible to every frontend whichever
+   world they act in. Next to it is the structural fork topology, plain data
+   of the same control plane.
 
    The TUI tree-of-rooms reads from here instead of running Datahike
    queries + a separate fork-map. Peer-bus subscriptions remain the
    source of truth for fork lifecycle events (so the registry can
-   react to forks created elsewhere in the daemon)."
-  (:require [dvergr.runtime.ctx :as rctx]))
+   react to forks created elsewhere in the daemon).")
 
-(def ^:private registry-path [:dvergr/rooms])
-(def ^:private fork-topology-path [:dvergr/fork-topology])
+;; {:rooms {room-id Room} :fork-topology {child-id edge}}
+(defonce ^:private registry (atom {:rooms {} :fork-topology {}}))
 (defonce ^:private lifecycle-lock (Object.))
 (defonce ^:private transitions (atom {}))
 
-(defn shutdown-context-receipt!
-  "Root-owned process-local cleanup receipt, like the registry's native Room
-   handles—not persisted agent/fork semantics. Survives a failed host shutdown
-   after some Rooms were already unregistered. Caller must bind its root tree."
-  []
-  (locking lifecycle-lock
-    (or (rctx/shared-get-state [:dvergr/shutdown-context-receipt])
-        (let [receipt (atom {})]
-          (rctx/shared-swap-state! [:dvergr/shutdown-context-receipt] (constantly receipt))
-          receipt))))
+(defn- rooms [] (:rooms @registry))
 
-(defn- transition-key [room-id]
-  [(:fork-id (rctx/current-root)) room-id])
+(defn- transition-key [room-id] room-id)
+
+;; The daemon's root discourse Room (a host object, like every Room).
+(defonce ^:private discourse-root* (atom nil))
+
+(defn set-discourse-root!
+  "Name the daemon's root discourse Room (nil on stop)."
+  [room]
+  (reset! discourse-root* room)
+  nil)
+
+(defn discourse-root
+  "The daemon's root discourse Room, or nil."
+  []
+  @discourse-root*)
 
 (defn- reserve-transition! [room-id operation]
   (let [key (transition-key room-id)
@@ -121,8 +124,7 @@
           (throw (ex-info "Room registration reservation was lost"
                           {:type ::lifecycle-reservation-lost
                            :room-id (:id room)})))
-        (rctx/shared-swap-state! registry-path
-                                 (fn [m] (assoc (or m {}) (:id room) room))))
+        (swap! registry update :rooms assoc (:id room) room))
       (doseq [f (vals @register-hooks)]
         (try (f room) (catch Throwable _ nil)))
       room
@@ -149,16 +151,15 @@
           (throw (ex-info "Fork registration reservation was lost"
                           {:type ::lifecycle-reservation-lost
                            :room-id child-id})))
-        (rctx/shared-swap-root!
-         (fn [state]
-           (-> (or state {})
-               (update-in registry-path #(assoc (or % {}) child-id room))
-               (update-in fork-topology-path
-                          #(assoc (or % {}) child-id
-                                  {:fork/id child-id
-                                   :fork/parent-id parent-id
-                                   :fork/ygg-id ygg-fork-id
-                                   :fork/state :local}))))))
+        (swap! registry
+               (fn [state]
+                 (-> state
+                     (update :rooms assoc child-id room)
+                     (update :fork-topology assoc child-id
+                             {:fork/id child-id
+                              :fork/parent-id parent-id
+                              :fork/ygg-id ygg-fork-id
+                              :fork/state :local})))))
       (doseq [f (vals @register-hooks)]
         (try (f room) (catch Throwable _ nil)))
       room
@@ -174,7 +175,7 @@
 (defn- unregister-reserved! [room key token on-removed!]
   (let [room-id (:id room)
         exact! #(do (reservation-current! room key token)
-                    (when-not (identical? room (get (rctx/shared-get-state registry-path) room-id))
+                    (when-not (identical? room (get (rooms) room-id))
                       (throw (ex-info "Room unregister no longer owns its incarnation"
                                       {:type ::stale-incarnation :room-id room-id}))))]
     (locking lifecycle-lock (exact!))
@@ -183,12 +184,12 @@
     (let [failure (try
                     (locking lifecycle-lock
                       (exact!)
-                      (rctx/shared-swap-state! registry-path #(dissoc (or % {}) room-id)))
+                      (swap! registry update :rooms dissoc room-id))
                     nil
                     (catch Throwable error error))
           removed? (locking lifecycle-lock
                      (reservation-current! room key token)
-                     (nil? (get (rctx/shared-get-state registry-path) room-id)))]
+                     (nil? (get (rooms) room-id)))]
       ;; A state watch can throw AFTER removal committed. Complete the same
       ;; post-removal hooks and publish its witness before propagating the ACK
       ;; failure; otherwise old lifecycle caches would retain the removed id.
@@ -206,7 +207,7 @@
   [room-id]
   (let [{:keys [room key token]}
         (locking lifecycle-lock
-          (when-let [room (get (rctx/shared-get-state registry-path) room-id)]
+          (when-let [room (get (rooms) room-id)]
             (let [[key token] (reserve-transition! room-id :unregister)]
               {:room room :key key :token token})))]
     (when room
@@ -229,7 +230,7 @@
     (throw (ex-info "Invalid Room close extent" {:type ::invalid-close-extent})))
   (let [[key token]
         (locking lifecycle-lock
-          (let [current (get (rctx/shared-get-state registry-path) (:id room))]
+          (let [current (get (rooms) (:id room))]
             (when-not (if (= :registered mode) (identical? room current) (nil? current))
               (throw (ex-info "Room close no longer owns its registered incarnation"
                               {:type ::stale-incarnation :room-id (:id room)})))
@@ -257,7 +258,7 @@
 (defn lookup
   "Find a Room by id (keyword) or slug (string). nil if not present."
   [id-or-slug]
-  (let [m (rctx/shared-get-state registry-path)]
+  (let [m (rooms)]
     (cond
       (keyword? id-or-slug) (get m id-or-slug)
       (string? id-or-slug)  (some (fn [[_ r]] (when (= (:slug r) id-or-slug) r)) m)
@@ -274,7 +275,7 @@
   [room]
   (locking lifecycle-lock
     (let [room-id (:id room)
-          current (get (rctx/shared-get-state registry-path) room-id)]
+          current (get (rooms) room-id)]
       (and (= (:incarnation room) (:incarnation current))
            (not (contains? @transitions (transition-key room-id)))))))
 
@@ -286,8 +287,7 @@
      (list-rooms :where #(nil? (:parent-id %)))     ;; roots only
      (list-rooms :where #(some? (:store %)))        ;; persistent only"
   [& {:keys [where]}]
-  (let [m (rctx/shared-get-state registry-path)
-        rs (vals (or m {}))]
+  (let [rs (vals (rooms))]
     (vec (if where (filter where rs) rs))))
 
 (defn children
@@ -295,50 +295,20 @@
   [parent-id]
   (list-rooms :where #(= parent-id (:parent-id %))))
 
-(defn track-fork!
-  "Record structural ownership of an isolated child world independently of
-   transient Room/UI registration. The link survives authority transfer and is
-   removed only after the child world has actually settled."
-  [child-id parent-id ygg-fork-id]
-  (rctx/shared-swap-state!
-   fork-topology-path
-   (fn [topology]
-     (assoc (or topology {}) child-id
-            {:fork/id child-id
-             :fork/parent-id parent-id
-             :fork/ygg-id ygg-fork-id
-             :fork/state :local})))
-  nil)
-
-(defn mark-fork-transferred!
-  "Mark a tracked child as externally owned without releasing its parent link."
-  [child-id owner]
-  (rctx/shared-swap-state!
-   fork-topology-path
-   (fn [topology]
-     (update (or topology {}) child-id
-             (fn [entry]
-               (assoc (or entry {:fork/id child-id})
-                      :fork/state :transferred
-                      :fork/owner owner)))))
-  nil)
-
 (defn untrack-fork!
   "Release a structural child link only when its Yggdrasil fork identity
    matches. Missing entries are idempotent; mismatches are rejected."
   [child-id expected-ygg-fork-id]
   (let [result (volatile! :missing)]
-    (rctx/shared-swap-state!
-     fork-topology-path
-     (fn [topology]
-       (let [topology (or topology {})
-             entry (get topology child-id)]
-         (cond
-           (nil? entry) topology
-           (= expected-ygg-fork-id (:fork/ygg-id entry))
-           (do (vreset! result :released) (dissoc topology child-id))
-           :else
-           (do (vreset! result entry) topology)))))
+    (swap! registry update :fork-topology
+           (fn [topology]
+             (let [entry (get topology child-id)]
+               (cond
+                 (nil? entry) topology
+                 (= expected-ygg-fork-id (:fork/ygg-id entry))
+                 (do (vreset! result :released) (dissoc topology child-id))
+                 :else
+                 (do (vreset! result entry) topology)))))
     (when (map? @result)
       (throw (ex-info "Structural fork identity mismatch"
                       {:type ::fork-identity-mismatch
@@ -350,7 +320,7 @@
 (defn structural-children
   "Return open structural child-world projections for `parent-id`."
   [parent-id]
-  (->> (vals (or (rctx/shared-get-state fork-topology-path) {}))
+  (->> (vals (:fork-topology @registry))
        (filter #(= parent-id (:fork/parent-id %)))
        vec))
 
@@ -362,4 +332,4 @@
 (defn snapshot
   "Return the entire registry map as-is (for UI rendering, debugging)."
   []
-  (or (rctx/shared-get-state registry-path) {}))
+  (rooms))

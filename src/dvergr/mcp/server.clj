@@ -33,8 +33,11 @@
             [dvergr.chat.context :as chat-context]
             [dvergr.substrate.paths :as paths]
             [malli.json-schema :as mjs]
-            [org.replikativ.spindel.engine.core :as ec]
-            [jsonista.core :as json])
+            [jsonista.core :as json]
+            [dvergr.agent.room-context :as room-context]
+            [dvergr.substrate.load :as load]
+            [dvergr.tools :as tools]
+            [sci.core :as sci])
   (:import (java.net ServerSocket Socket)
            (java.io BufferedReader InputStreamReader BufferedWriter OutputStreamWriter)))
 
@@ -68,20 +71,20 @@
 
 (defn set-host!
   "Use `host` for MCP operations in an embedding application without a daemon.
-   The same map `dvergr.ops/invoke` accepts: `:execution-ctx` and optional
+   The same map `dvergr.ops/invoke` accepts: optional
    `:config {:auth {:authorize …}}`. Does not start a daemon or open stores.
    The host owns this process-level transport configuration, not a room or
    fork. Set before starting listeners; stop them before clearing with nil.
    Authentication remains the transport's responsibility."
   [host]
-  (when (and host (not (and (map? host) (:execution-ctx host))))
-    (throw (ex-info "An MCP host needs :execution-ctx" {:type ::invalid-host})))
+  (when (and host (not (map? host)))
+    (throw (ex-info "An MCP host is a map" {:type ::invalid-host})))
   (reset! embedded-host host)
   nil)
 
 (defn- current-daemon []
   (or @embedded-host
-      (some-> (requiring-resolve 'dvergr.orchestration.daemon/current-daemon) deref deref)))
+      (some-> (load/resolve! 'dvergr.orchestration.daemon/current-daemon) deref deref)))
 
 (defn- keywordize [m]
   (reduce-kv (fn [a k v] (assoc a (keyword k) v)) {} (or m {})))
@@ -162,27 +165,26 @@
    and principal, which gets the ops that selection shows as the `dvergr.ops`
    namespace (`dvergr.mcp.repl`)."
   [dmn principal selection room tname input]
-  (let [execute      (requiring-resolve 'dvergr.tools/execute)
-        make-context (requiring-resolve 'dvergr.tools/make-context)
-        authz-request (requiring-resolve 'dvergr.tools/authz-request)
-        ensure-ctx!  (requiring-resolve 'dvergr.agent.room-context/ensure-ctx!)
+  (let [execute      tools/execute
+        make-context tools/make-context
+        authz-request tools/authz-request
+        ensure-ctx!  room-context/ensure-ctx!
         repl?        (and selection (= "clojure_eval" tname))]
     (ops/check! dmn principal (authz-request tname nil input room))
-    (binding [ec/*execution-context* (:ctx room)]
-      (let [cctx (ensure-ctx! room (cond repl? (repl/session-actor selection principal)
-                                         (principal/local? principal) :mcp
-                                         :else (principal/actor principal)) {})
-            sci-ctx (cond-> (chat-context/sci-context-in cctx (:ctx room))
-                      repl? (repl/install! dmn selection room))]
+    (let [cctx (ensure-ctx! room (cond repl? (repl/session-actor selection principal)
+                                       (principal/local? principal) :mcp
+                                       :else (principal/actor principal)) {})
+          sci-ctx (cond-> (chat-context/sci-context-in cctx (:ctx room))
+                    repl? (repl/install! dmn selection room))]
         ;; the REPL's dvergr.ops functions run for this caller, whoever defined them
-        (binding [repl/*caller* {:principal principal :selection selection}]
-          (execute tname input (make-context {:sci-ctx  sci-ctx
-                                              :db-conn  (:db-conn cctx)
-                                              :chat-ctx cctx
-                                              :execution-ctx (:ctx room)
+      (binding [repl/*caller* {:principal principal :selection selection}]
+        (execute tname input (make-context {:sci-ctx  sci-ctx
+                                            :db-conn  (:db-conn cctx)
+                                            :chat-ctx cctx
+                                            :execution-ctx (:ctx room)
                                               ;; `execute` authorizes for it again
-                                              :principal principal
-                                              :authz-room room})))))))
+                                            :principal principal
+                                            :authz-room room}))))))
 
 (defn- coding-tool [tname tdef]
   (let [annotations (surface/tool-annotations tname)]
@@ -246,15 +248,14 @@
             vec)))")
 
 (defn- repl-describe [dmn principal selection room query]
-  (let [ensure-ctx! (requiring-resolve 'dvergr.agent.room-context/ensure-ctx!)
-        eval-string* (requiring-resolve 'sci.core/eval-string*)
-        authz-request (requiring-resolve 'dvergr.tools/authz-request)]
+  (let [ensure-ctx! room-context/ensure-ctx!
+        eval-string* sci/eval-string*
+        authz-request tools/authz-request]
     (ops/check! dmn principal (authz-request "repl_describe" nil {} room))
-    (binding [ec/*execution-context* (:ctx room)]
-      (let [cctx (ensure-ctx! room (repl/session-actor selection principal) {})
-            sci-ctx (repl/install! (chat-context/sci-context-in cctx (:ctx room)) dmn selection room)]
+    (let [cctx (ensure-ctx! room (repl/session-actor selection principal) {})
+          sci-ctx (repl/install! (chat-context/sci-context-in cctx (:ctx room)) dmn selection room)]
         ;; the call is evaluated in SCI too: all-ns needs its context
-        (eval-string* sci-ctx (str "(" describe-form " " (pr-str query) ")"))))))
+      (eval-string* sci-ctx (str "(" describe-form " " (pr-str query) ")")))))
 
 (def ^:private describe-tool
   (let [tname "repl_describe"
@@ -308,13 +309,12 @@
 
 (declare broadcast-notification!)
 
-(defn- tools-registry [] (deref (requiring-resolve 'dvergr.tools/registry)))
+(defn- tools-registry [] tools/registry)
 
 (defn sync-registry-tools!
   "Serve every tool of the `dvergr.tools` registry as a room-scoped coding tool,
-   as the registry is now: tools register as their namespaces load (mail and
-   schedule tools when the daemon starts, after this namespace), so the list
-   follows the registry rather than a snapshot. A name an op, `repl_describe`
+   as the registry is now: tools register as their namespaces load, so the list
+   follows the live registry. A name an op, `repl_describe`
    or an explicit `register-tool!` holds is left to it. Clients hear of a
    change through tools/list_changed."
   []

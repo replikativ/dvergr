@@ -23,8 +23,6 @@
   (:require [org.httpkit.server :as http]
             [jsonista.core :as json]
             [clojure.string :as str]
-            [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.yggdrasil :as ygg]
             [dvergr.actors :as actors]
             [dvergr.agent.ops :as ops]
             [dvergr.web.dashboard :as web-dashboard]
@@ -38,7 +36,14 @@
             [clojure.java.io :as io]
             [hiccup2.core :as h]
             [hiccup.util :as hu]
-            [taoensso.telemere :as tel]))
+            [taoensso.telemere :as tel]
+            [dvergr.audio.stt :as stt]
+            [dvergr.discourse :as discourse]
+            [dvergr.discourse.commands :as commands]
+            [dvergr.room.registry :as rreg]
+            [dvergr.room.store :as rstore]
+            [dvergr.scheduler.core :as scheduler]
+            [dvergr.tools :as tools]))
 
 ;; ============================================================================
 ;; State
@@ -115,17 +120,9 @@
       (json-response 404 {:error (str "Agent not found: " agent-id-str)}))))
 
 (defn- api-schedules [req daemon]
-  ;; Lazy-load scheduler to avoid circular deps. RF5: schedules are per-room, so
-  ;; this is a fan-out aggregation across every room's store.
+  ;; Schedules are per-room. Aggregate them across the room stores.
   (try
-    (require 'dvergr.scheduler.core)
-    (require 'org.replikativ.spindel.engine.core)
-    (let [list-all (ns-resolve (find-ns 'dvergr.scheduler.core) 'list-all-schedules)
-          ec-var   (ns-resolve (find-ns 'org.replikativ.spindel.engine.core)
-                               '*execution-context*)
-          schedules (with-bindings (if-let [ctx (:execution-ctx daemon)]
-                                     {ec-var ctx} {})
-                      (list-all))]
+    (let [schedules (scheduler/list-all-schedules)]
       (if (wants-html? req)
         (html-response 200
                        (str (h/html
@@ -454,34 +451,28 @@
               (assoc-in [:headers "X-Frame-Options"] "DENY")))))))
 
 (defn- route [daemon principal req]
-  ;; CRITICAL: http-kit's worker threads have no `*execution-context*`
-  ;; bound, so anything that reads from the engine state (registry,
-  ;; signals, peer-bus) returns empty/nil. Bind the daemon's ctx for
-  ;; the duration of the request so every downstream handler sees a
-  ;; live context.
-  (binding [ec/*execution-context* (:execution-ctx daemon)]
-    (let [uri     (:uri req)
+  (let [uri     (:uri req)
         ;; Spec-derived JSON HTTP API: dvergr.web.api projects EVERY op in
         ;; dvergr.ops to a reitit route (+ Swagger UI at /api/v1/docs), malli-
         ;; coercing args. A ring handler that returns nil off /api/v1/* + docs.
         ;; Thread THIS server's system value in (not a global) so the API acts
         ;; on the same world as the HTML routes — one handle, no singleton.
-          api     (web-api/handler (assoc req :dvergr/daemon daemon :dvergr/principal principal))
+        api     (web-api/handler (assoc req :dvergr/daemon daemon :dvergr/principal principal))
         ;; HTML action routes: dvergr.web.ops projects dvergr.ops onto HTMX-shaped
         ;; HTTP (room/agent lifecycle). Returns a ring response or nil.
-          derived (when-not api (web-ops/dispatch req daemon principal))]
-      (cond
-        api     api
-        derived derived
+        derived (when-not api (web-ops/dispatch req daemon principal))]
+    (cond
+      api     api
+      derived derived
 
       ;; Room apps — static serving of <room worktree>/app (see dvergr.web.apps),
       ;; for whoever may read the room
         ;; an app with the header (a program); a browser opens it by capability
-        (str/starts-with? uri "/apps/") (serve-app daemon principal req)
+      (str/starts-with? uri "/apps/") (serve-app daemon principal req)
 
-        (= uri "/api/health")               (api-health req daemon)
+      (= uri "/api/health")               (api-health req daemon)
 
-        :else (local-only principal #(dashboard-route daemon req))))))
+      :else (local-only principal #(dashboard-route daemon req)))))
 
 (defn- dashboard-route [daemon req]
   (let [uri (:uri req)]
@@ -494,11 +485,11 @@
 
       ;; Whole-system stats panel (HTMX poll)
       (= uri "/api/system")
-      (html-response 200 (web-dashboard/system-stats-fragment (:execution-ctx daemon)))
+      (html-response 200 (web-dashboard/system-stats-fragment))
 
       ;; Rooms
       (and (= uri "/api/rooms") (= :get (:request-method req)))
-      (html-response 200 (web-dashboard/rooms-tree-fragment (:execution-ctx daemon)))
+      (html-response 200 (web-dashboard/rooms-tree-fragment))
 
       ;; room create / delete / fork / merge / discard are now DERIVED from
       ;; dvergr.ops via dvergr.web.ops (the `derived` branch above).
@@ -509,35 +500,32 @@
       (re-matches #"/api/rooms/.+/agents-context" uri)
       (let [slug (subs uri (count "/api/rooms/")
                        (- (count uri) (count "/agents-context")))]
-        (html-response 200 (web-dashboard/room-agents-context-fragment
-                            (:execution-ctx daemon) slug)))
+        (html-response 200 (web-dashboard/room-agents-context-fragment slug)))
 
       ;; Per-room stats strip (HTMX poll)
       (re-matches #"/api/rooms/.+/stats" uri)
       (let [slug (subs uri (count "/api/rooms/")
                        (- (count uri) (count "/stats")))]
-        (html-response 200 (web-dashboard/room-stats-fragment
-                            (:execution-ctx daemon) slug)))
+        (html-response 200 (web-dashboard/room-stats-fragment slug)))
 
       ;; Per-room messages fragment (HTMX poll)
       (re-matches #"/api/rooms/.+/messages" uri)
       (let [slug (subs uri (count "/api/rooms/")
                        (- (count uri) (count "/messages")))]
-        (html-response 200 (web-dashboard/room-messages-fragment
-                            (:execution-ctx daemon) slug)))
+        (html-response 200 (web-dashboard/room-messages-fragment slug)))
 
       ;; Room page
       (re-matches #"/rooms/(?!.+/(?:post|voice)$).+" uri)
       (let [slug (subs uri (count "/rooms/"))]
-        (html-response 200 (web-dashboard/room-page (:execution-ctx daemon) slug)))
+        (html-response 200 (web-dashboard/room-page slug)))
 
       ;; Voice message to a room: raw audio body (browser MediaRecorder
       ;; webm/opus or any container whisper sniffs) → dvergr.audio.stt →
       ;; posted as a 🎤-prefixed user message, same addressing as /post.
       (re-matches #"/rooms/.+/voice" uri)
       (let [slug (subs uri (count "/rooms/") (- (count uri) (count "/voice")))
-            room ((requiring-resolve 'dvergr.room.registry/lookup)
-                  ((requiring-resolve 'dvergr.room.store/slug->room-id) slug))]
+            room (rreg/lookup
+                  (rstore/slug->room-id slug))]
         (cond
             ;; Bodyless hit (browser GET, prefetch, crawler — the room-page
             ;; regex excludes /voice so those land here): not a voice upload.
@@ -552,13 +540,13 @@
           :else
           (let [bytes (.readAllBytes ^java.io.InputStream (:body req))
                 mime (get-in req [:headers "content-type"] "audio/webm")
-                text ((requiring-resolve 'dvergr.audio.stt/transcribe)
+                text (stt/transcribe
                       {:bytes bytes :mime mime})]
             (if (nil? text)
               (json-response 422 {:error "no speech recognized"})
-              (let [post!   (requiring-resolve 'dvergr.discourse/post!)
-                    message (requiring-resolve 'dvergr.discourse/message)
-                    target  ((requiring-resolve 'dvergr.discourse/room-target) room)]
+              (let [post!   discourse/post!
+                    message discourse/message
+                    target  (discourse/room-target room)]
                 (post! room (message :web target (str "🎤 " text) nil
                                      {:role :user :source-user "web"}))
                 (json-response 200 {:text text}))))))
@@ -571,15 +559,13 @@
       (let [slug (subs uri (count "/rooms/") (- (count uri) (count "/post")))
             params (if (:body req) (parse-form-params req) {})
             content (some-> (get params "content") str/trim)]
-        (require 'dvergr.discourse 'dvergr.room.registry 'dvergr.room.store
-                 'dvergr.discourse.commands)
-        (let [post!   (requiring-resolve 'dvergr.discourse/post!)
-              message (requiring-resolve 'dvergr.discourse/message)
-              execute! (requiring-resolve 'dvergr.discourse.commands/execute!)
-              cmd?    (requiring-resolve 'dvergr.discourse.commands/command-input?)
+        (let [post!   discourse/post!
+              message discourse/message
+              execute! commands/execute!
+              cmd?    commands/command-input?
               room    (when (seq content)
-                        ((requiring-resolve 'dvergr.room.registry/lookup)
-                         ((requiring-resolve 'dvergr.room.store/slug->room-id) slug)))
+                        (rreg/lookup
+                         (rstore/slug->room-id slug)))
               ;; /fork etc. switch rooms — capture the target for the redirect.
               dest    (atom slug)
               ;; Canonical addressing — the SAME rule the TUI + REPL use
@@ -587,7 +573,7 @@
               ;; one) addresses its agent so it REPLIES; a group/empty room
               ;; broadcasts (:to nil, display-only).
               target  (when room
-                        ((requiring-resolve 'dvergr.discourse/room-target) room))]
+                        (discourse/room-target room))]
           (when (and room (cmd? content))
             (execute! content
                       {:room room
@@ -597,7 +583,7 @@
                        :tool-exec? true
                        ;; the dashboard is the local principal's (`local-only`)
                        :principal principal/local-principal
-                       :available-tools (keys @@(requiring-resolve 'dvergr.tools/registry))
+                       :available-tools (keys @tools/registry)
                        :post-user!   (fn [t] (post! room (message :web target t nil {:role :user})))
                        :notify!      (fn [t] (post! room (message :system :_activity
                                                                   (str "⌘ " t) nil {:role :assistant})))

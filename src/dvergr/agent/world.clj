@@ -1,21 +1,23 @@
 (ns dvergr.agent.world
   "Fork-backed work plane for one durable Run.
 
-   A RunWorld keeps the parent Room as the control plane while exposing an
-   isolated Room/context to the interpreter. Settlement is deliberately a
-   second axis from execution: a completed program may be merged, retained for
-   review, or discarded without rewriting its execution outcome."
+   A RunWorld is a `:ctx` fork room of its parent (no participants): the Run's
+   work is a task in that fork room's runtime (`dvergr.agent.program`), the
+   parent Room stays the control plane. Settlement is deliberately a second
+   axis from execution, decided after the Run's task joined: a completed
+   program may be merged, retained for review, or discarded without
+   rewriting its execution outcome."
   (:require [dvergr.discourse :as d]
             [dvergr.resource :as resource]
             [dvergr.rooms.forks :as forks]
+            [dvergr.substrate.systems :as systems]
             [kontor.resource :as kontor]
-            [org.replikativ.spindel.effects.savepoint :as savepoint]
-            [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.yggdrasil :as ygg]))
+            [org.replikativ.spindel.core :as spindel]
+            [taoensso.telemere :as tel]))
 
 (def settlement-policies #{:automatic :review :discard :deferred})
 
-(defrecord RunWorld [id parent work policy settlement])
+(defrecord RunWorld [id parent work policy])
 
 (defn open!
   "Open an isolated work plane for `run-id`, a fork of `parent`. The returned
@@ -24,7 +26,7 @@
    (default `parent`) is the Room that keeps the Run."
   ([parent run-id policy] (open! parent run-id policy parent))
   ([parent run-id policy record-room] (open! parent run-id policy record-room nil))
-  ([parent run-id policy record-room {:keys [snapshots checkpoints retain-construction!]}]
+  ([parent run-id policy record-room {:keys [bases retain-construction! world-finish]}]
    (when-not (contains? settlement-policies policy)
      (throw (ex-info "Unknown Run settlement policy"
                      {:type ::invalid-settlement-policy
@@ -32,46 +34,29 @@
                       :allowed settlement-policies})))
    (let [fork! (if retain-construction!
                  #(d/fork-room-owned! %1 %2 retain-construction!) d/fork-room)
-         work (fork! parent {:isolation :ctx
-                             :fork-opts {:purpose :run
-                                         :owner run-id
-                                               ;; resuming: the systems as the
-                                               ;; savepoint recorded them
-                                         :snapshots snapshots
-                                               ;; A one-admission HOST origin, never
-                                               ;; inheritable delegation authority.
-                                         :checkpoints checkpoints
-                                               ;; Hiring starts an independent computation,
-                                               ;; not a continuation of the parent's session.
-                                         :state-updates
-                                         (savepoint/independent-fork-state
-                                          (savepoint/derive-seed
-                                           (savepoint/seed (:ctx parent))
-                                           :dvergr/run run-id))
-                                              ;; A hired agent receives the
-                                              ;; durable substrate of its
-                                              ;; parent world, but constructs
-                                              ;; a fresh process-local runtime.
-                                              ;; In particular, recursively
-                                              ;; hiring from SCI must not try
-                                              ;; to fork the interpreter that
-                                              ;; is currently evaluating the
-                                              ;; hire! call.
-                                         :forkable-components #{}}
-                                  ;; A Run world is an internal transaction, not
-                                  ;; a child conversation. Nested agents enter
-                                  ;; only through explicit hire/tool effects.
-                             :clone-participants? false})]
+         ;; A Run world is an internal transaction, not a child
+         ;; conversation: nested agents enter only through explicit
+         ;; hire/tool effects, so no participant is cloned. Its stores start
+         ;; at the host's selected `bases` when given, in the layer's form
+         ;; (`{sid {:snapshot id}}`, `{sid {:checkpoint origin}}`), lazily:
+         ;; a store branches at its base when the Run world first uses it.
+         ;; An SCI boundary with no ancestor entries from birth (port step
+         ;; 6d slice 1, Q-6c-1): the Run gets an interpreter of its own
+         work (fork! parent (cond-> {:isolation :ctx :clone-participants? false
+                                     :plan :empty :birth {:dvergr/run-id run-id}}
+                              world-finish (assoc :dvergr/run-world-finish world-finish)
+                              (seq bases) (assoc :fork-opts {:bases bases})))]
      ;; the world knows its Run: a resource authority spends from its wallet
      (resource/register-ledger-room! record-room)
-     (binding [ec/*execution-context* (:ctx work)]
-       (ec/swap-state! [:dvergr/run-id] (constantly run-id))
-       ;; A Run owns its payer; never inherit a funded ancestor world's wallet.
-       (ec/swap-state! [:dvergr/wallet]
-                       (constantly {:kind :run :fork-id (:fork-id (:ctx work))
-                                    :run-id run-id :wallet (resource/run-wallet-id run-id)
-                                    :account (kontor/account-ref (resource/run-wallet-id run-id))
-                                    :room-id (:id record-room)})))
+     ;; A Run owns its payer; never inherit a funded ancestor world's wallet
+     ;; (B1, port step 5c-2: keyed by the fork room and world-id)
+     (spindel/swap-world! (:ctx work) assoc
+                          :dvergr/run-id run-id
+                          :dvergr/wallet {:kind :run :fork-id (:id (d/fork-handle work))
+                                          :world-id (spindel/world-id (:ctx work))
+                                          :run-id run-id :wallet (resource/run-wallet-id run-id)
+                                          :account (kontor/account-ref (resource/run-wallet-id run-id))
+                                          :room-id (:id record-room)})
      (swap! (:meta work) assoc
             :run-world? true
             :run-id run-id
@@ -79,17 +64,18 @@
            ;; parent, or the control room of a Run whose world forks another.
             :record-room-id (:id record-room)
             :settlement-policy policy)
-     (->RunWorld (:id work) parent work policy (atom nil)))))
+     (->RunWorld (:id work) parent work policy))))
 
-(defn- settle-once! [world f]
-  (locking (:settlement world)
-    (or @(:settlement world)
-        (let [result (f)]
-          ;; another settlement in progress decides nothing yet: the next
-          ;; settle! tries again
-          (when-not (= :settlement-in-progress (:reason result))
-            (reset! (:settlement world) result))
-          result))))
+(defn- with-report
+  "`result` with the settlement's report (`d/settlement-report`) when its
+   teardown is not finished: its runtime still open, its stores' cleanup
+   pending or failed, its hook failed. The decision stands; the report says
+   what is outstanding, and who resumes it (`d/resume-settlement-closes!`, a
+   later close of the parent, `ygg/recover!`)."
+  [result fork]
+  (let [report (d/settlement-report fork)]
+    (cond-> result
+      (and report (not (:complete? report))) (assoc :report (dissoc report :complete?)))))
 
 (defn settlement-failure
   "Project a failed settlement from its canonical substrate authority, not the
@@ -99,17 +85,20 @@
   [world reason error]
   (let [fork (:work world)
         handle (d/fork-handle fork)
-        status (some-> handle ygg/fork-disposition :status)
+        status (d/fork-status fork)
         completed (:op (d/settlement fork))]
     (cond->
      (cond
        (= :incomplete status) {:status :recovery-required :reason :settlement-incomplete}
+       (= ::d/merge-recovery-required (:type (ex-data error)))
+       {:status :merged :reason :merge-recovery-required}
        (= :merged completed) {:status :merged :reason :settled-elsewhere}
        (= :discarded completed) {:status :discarded :reason :settled-elsewhere}
        (= :merged status) {:status :merged :reason :settlement-cleanup-failed}
        (= :discarded status) {:status :discarded :reason :settlement-cleanup-failed}
-       (and handle (ygg/open-fork? handle)) {:status :review :reason reason}
+       (and handle (= :open status)) {:status :review :reason reason}
        :else {:status :recovery-required :reason :settlement-authority-unavailable})
+      (#{:merged :discarded} status) (with-report fork)
       error (assoc :error error))))
 
 (defn- discarded
@@ -118,61 +107,95 @@
   [world status]
   (let [{:keys [outcome settlement in-progress?]} (d/discard-outcome (:work world))]
     (cond
-      (= :discarded outcome) status
+      (= :discarded outcome) (with-report status (:work world))
       (= :gone outcome) {:status :recovery-required :reason :discard-unacknowledged}
       (and in-progress?
-           (not= :incomplete (some-> (:work world) d/fork-handle ygg/fork-disposition :status)))
+           (not= :incomplete (d/fork-status (:work world))))
       {:status :review :reason :settlement-in-progress}
       (and (not in-progress?) (#{:merged :discarded} (:op settlement))
-           (not= :incomplete (some-> (:work world) d/fork-handle ygg/fork-disposition :status)))
-      {:status (:op settlement) :reason :settled-elsewhere}
+           (not= :incomplete (d/fork-status (:work world))))
+      (cond-> {:status (:op settlement) :reason :settled-elsewhere}
+        (= (:op settlement) (d/fork-status (:work world))) (with-report (:work world)))
       :else (settlement-failure world :settlement-failed nil))))
 
+(defn- close-unsettled!
+  "End the runtime of a Run world that stays unsettled (F11): its world
+   completes, its settlement record stays `:open`, reviewable and settled
+   later (merge, discard, the deferred gate, adoption). Returns nil when it
+   closed, else what its close left: `{:status :stuck :open …}` (the world
+   stays registered and fenced; a later close, or its parent's, resumes it)
+   or `{:status :failed :error message}`."
+  [world]
+  (when-let [work (:work world)]
+    (when-not (d/room-closed? work)
+      (let [r (try (d/close-room! work)
+                   (catch Throwable t {:status :failed :error (ex-message t)}))]
+        (when r
+          (tel/log! {:level :warn :id ::run-world-not-closed
+                     :data {:world (:id world) :close r}}
+                    "An unsettled Run world's runtime did not close"))
+        r))))
+
+(defn- unsettled
+  "`result` of a world that stays unsettled, with what its close left open
+   (`:report {:runtime …}`), if anything."
+  [world result]
+  (if-let [r (close-unsettled! world)]
+    (assoc result :report {:decision :open :runtime r})
+    result))
+
 (defn settle!
-  "Settle `world` after the executor has quiesced.
+  "Settle `world` by its policy and the Run's `execution-status`, on the host
+   after the Run's task has joined (R9), so it never races the Run's work.
+   The layer's settlement record is the one claim (F3): a world settled
+   elsewhere reports that settlement.
 
-   Successful automatic work merges. Explicit review, and partial work that
-   stopped at `:waiting`, remains registered for inspection. Discard policy,
-   cancellation, and failure remove the work plane. An automatic merge failure
-   is retained for review only if authority is still open. Partial mutation is
-   retained as `:recovery-required`, never advertised as ordinary review."
+   Successful `:automatic` work merges (a Run world's stop is empty: its
+   work has joined, F5). `:discard`, failure and cancellation discard it.
+   `:review` and `:deferred` worlds, and work that stopped at `:waiting`,
+   stay `:open`: their runtime ends (the world is closed), unsettled and
+   reviewable. An automatic merge failure is retained for review only if
+   authority is still open (a merge whose Datahike merge base is lost with
+   reason `:dvergr.substrate.systems/merge-base-lost`). Partial mutation is retained as
+   `:recovery-required`, never advertised as ordinary review."
   [world execution-status]
-  (settle-once!
-   world
-   ;; Deferred settlement is a generic two-phase gate. The work plane stays
-   ;; inspectable, but cannot be merged or adopted until its host policy
-   ;; explicitly releases it after verification/approval.
-   (fn []
-     (cond
-       (#{:failed :cancelled} execution-status)
-       (if (= :deferred (:policy world))
-         (do (d/discard-deferred (:work world))
-             (if (and (= :discarded (:op (d/settlement (:work world))))
-                      (= :discarded (some-> (:work world) d/fork-handle ygg/fork-disposition :status)))
-               {:status :discarded :reason execution-status}
-               {:status :recovery-required :reason :discard-unacknowledged}))
-         (discarded world {:status :discarded :reason execution-status}))
+  (cond
+    (#{:failed :cancelled} execution-status)
+    (if (= :deferred (:policy world))
+      (do (d/discard-deferred (:work world))
+          (if (and (= :discarded (:op (d/settlement (:work world))))
+                   (= :discarded (d/fork-status (:work world))))
+            (with-report {:status :discarded :reason execution-status} (:work world))
+            {:status :recovery-required :reason :discard-unacknowledged}))
+      (discarded world {:status :discarded :reason execution-status}))
 
-       (= :deferred (:policy world))
-       {:status :deferred :reason :policy}
+    ;; Deferred settlement is a generic two-phase gate. The work plane stays
+    ;; inspectable, but cannot be merged or adopted until its host policy
+    ;; explicitly releases it after verification/approval.
+    (= :deferred (:policy world))
+    (unsettled world {:status :deferred :reason :policy})
 
-       (= :waiting execution-status)
-       {:status :review :reason :execution-waiting}
+    (= :waiting execution-status)
+    (unsettled world {:status :review :reason :execution-waiting})
 
-       (= :discard (:policy world))
-       (discarded world {:status :discarded :reason :policy})
+    (= :discard (:policy world))
+    (discarded world {:status :discarded :reason :policy})
 
-       (= :review (:policy world))
-       {:status :review :reason :policy}
+    (= :review (:policy world))
+    (unsettled world {:status :review :reason :policy})
 
-       :else
-       (try
-         (d/merge-room (:parent world) (:work world)
-                       {:guard (forks/workspace-merge-guard (:parent world) (:work world))})
-         {:status :merged}
-         (catch Throwable t
-           (if (and (= :dvergr.discourse/already-settled (:type (ex-data t)))
-                    (:in-progress? (ex-data t))
-                    (not= :incomplete (some-> (:work world) d/fork-handle ygg/fork-disposition :status)))
-             {:status :review :reason :settlement-in-progress}
-             (settlement-failure world :automatic-merge-failed t))))))))
+    :else
+    (try
+      (d/merge-room (:parent world) (:work world)
+                    (forks/workspace-merge-guard (:parent world) (:work world)))
+      (with-report {:status :merged} (:work world))
+      (catch Throwable t
+        (if (and (= :dvergr.discourse/already-settled (:type (ex-data t)))
+                 (:in-progress? (ex-data t))
+                 (not= :incomplete (d/fork-status (:work world))))
+          {:status :review :reason :settlement-in-progress}
+          (let [failure (settlement-failure world (if (= ::systems/merge-base-lost (:type (ex-data t)))
+                                                    ::systems/merge-base-lost
+                                                    :automatic-merge-failed)
+                                            t)]
+            (if (= :review (:status failure)) (unsettled world failure) failure)))))))

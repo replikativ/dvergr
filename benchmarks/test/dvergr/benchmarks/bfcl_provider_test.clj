@@ -3,7 +3,7 @@
   (:require [dvergr.test-support :as support]
             [clojure.java.io :as io]
             [clojure.string :as str]
-            [clojure.test :refer [deftest is testing]]
+            [clojure.test :refer [deftest is testing use-fixtures]]
             [dvergr.agent.episode :as attempts]
             [dvergr.agent.evaluation :as evaluation]
             [dvergr.agent.experiment :as experiment]
@@ -13,9 +13,35 @@
             [dvergr.benchmarks.bfcl.harness :as harness]
             [dvergr.benchmarks.bfcl.provider :as provider]
             [dvergr.discourse :as d]
+            [dvergr.model.api.claude-code :as claude-code]
             [dvergr.model.chat :as model-chat]
+            [dvergr.model.providers :as model-providers]
+            [dvergr.model.registry :as model-registry]
             [dvergr.room.store.memory :as memory]
-            [org.replikativ.spindel.engine.core :as ec]))
+            [dvergr.runtime.ctx :as ctx]
+            [org.replikativ.spindel.core :as spindel]))
+
+(def ^:private scripted-model
+  "The candidates' model. Its answers come from `model-chat/chat`
+   redefinitions, so it needs only a registered provider with a message
+   formatter, never a CLI, an API key or a subscription."
+  "bfcl-scripted-model")
+
+(defn- with-scripted-model
+  "Register `scripted-model` on its own provider key, formatted by the Claude
+   Code formatter (an instance, not its CLI), in registries isolated from the
+   host's. A `claude-code-*` model would instead require the host's `claude`
+   CLI: the experiment runner checks it is runnable and the provider registry
+   only holds that provider when it is installed."
+  [f]
+  (with-redefs-fn {#'model-registry/registry (atom @model-registry/registry)
+                   #'model-providers/providers (atom @model-providers/providers)}
+    (fn []
+      (model-registry/register-model! {:id scripted-model :provider :bfcl-scripted})
+      (model-providers/register! :bfcl-scripted (claude-code/create {}))
+      (f))))
+
+(use-fixtures :each with-scripted-model)
 
 (def ^:private checkout?
   (.exists (io/file bfcl/default-root (:path bfcl/upstream) "bfcl_eval" "data")))
@@ -40,21 +66,21 @@
           {:content "" :tool-calls (as-tool-calls a)})))))
 
 (defn- team []
-  (provider/candidate-roster [{:id :scripted :model "claude-code-sonnet"}]))
+  (provider/candidate-roster [{:id :scripted :model scripted-model}]))
 
 (defn- evaluate! [room tasks task-id answer]
   (let [caps (provider/capabilities tasks {:agent-generate (scripted answer)})
         env (provider/environment-def (get tasks task-id) caps {:timeout-ms 60000})]
-    (binding [ec/*execution-context* (:ctx room)]
-      @(evaluation/evaluate room (team) :scripted env (:evaluator caps)
-                            {:world-setup (:world-setup caps)
-                             :protocol (:protocol caps)}))))
+    (spindel/with-world (:ctx room)
+      (spindel/value (evaluation/evaluate room (team) :scripted env (:evaluator caps)
+                                          {:world-setup (:world-setup caps)
+                                           :protocol (:protocol caps)})))))
 
 (deftest a-task-through-evaluate
   (if-not checkout?
     (support/skip! "a-task-through-evaluate: no ../gorilla checkout")
     (let [tasks (provider/tasks ["parallel" "irrelevance"])
-          room (d/make-room {:id :bfcl/provider-test :store (memory/make)})
+          room (d/make-room {:id :bfcl/provider-test :ctx (ctx/world) :store (memory/make)})
           seen (atom nil)]
       (try
         (testing "the gold answer, as a model would emit it"
@@ -103,7 +129,7 @@
           calls (atom 0)
           opts {:dir dir
                 :categories ["simple_python" "irrelevance"] :sample 3
-                :candidates [{:id :scripted :model "claude-code-sonnet"}]
+                :candidates [{:id :scripted :model scripted-model}]
                 :host-context-note nil
                 ;; right on AST tasks, wrong on irrelevance (it always calls)
                 :agent-generate (scripted (fn [task request]
@@ -153,9 +179,9 @@
                 env (provider/environment-def task caps {:timeout-ms 60000})
                 team (provider/candidate-roster [{:id :dv :harness :dvergr :action-space action-space
                                                   :parallel-tool-calls true
-                                                  :model "claude-code-sonnet"}])
+                                                  :model scripted-model}])
                 room (d/make-room {:id (keyword "bfcl" (str "dv-" (name action-space)))
-                                   :store (memory/make)})
+                                   :ctx (ctx/world) :store (memory/make)})
                 steps (atom 0)]
             (try
               (with-redefs [model-chat/chat (fn [messages opts]
@@ -163,10 +189,10 @@
                                               (swap! requests conj {:action-space action-space :opts opts
                                                                     :messages messages})
                                               (get responses action-space))]
-                (binding [ec/*execution-context* (:ctx room)]
-                  (let [result @(evaluation/evaluate room team :dv env (:evaluator caps)
-                                                     {:world-setup (:world-setup caps)
-                                                      :protocol (:protocol caps)})
+                (spindel/with-world (:ctx room)
+                  (let [result (spindel/value (evaluation/evaluate room team :dv env (:evaluator caps)
+                                                                   {:world-setup (:world-setup caps)
+                                                                    :protocol (:protocol caps)}))
                         receipt (:attempt-receipt result)
                         attempt (first (attempts/attempts room {:limit 10}))]
                     (is (= :completed (:attempt/status receipt)) (pr-str (:run/result result)))
@@ -191,7 +217,7 @@
       (testing "an unknown guidance is refused, not defaulted"
         (is (thrown? clojure.lang.ExceptionInfo
                      (provider/candidate-roster [{:id :x :harness :dvergr :action-space :repl
-                                                  :repl-guidance :nope :model "claude-code-sonnet"}])))))))
+                                                  :repl-guidance :nope :model scripted-model}])))))))
 
 ;; -----------------------------------------------------------------------------
 ;; A provider outage is a fault, not the model's verdict
@@ -211,15 +237,18 @@
   (let [tasks {"irrelevance_outage" irrelevance-task}
         caps (provider/capabilities tasks {})
         env (provider/environment-def irrelevance-task caps {:timeout-ms 60000})
-        team (provider/candidate-roster [{:id :dv :harness :dvergr :model "claude-code-sonnet"}])
-        room (d/make-room {:id :bfcl/dv-outage :store (memory/make)})]
+        team (provider/candidate-roster [{:id :dv :harness :dvergr :model scripted-model}])
+        calls (atom 0)
+        room (d/make-room {:id :bfcl/dv-outage :ctx (ctx/world) :store (memory/make)})]
     (try
-      (with-redefs [model-chat/chat (fn [_ _] (throw (ex-info "HTTP 503 unavailable" {})))]
-        (binding [ec/*execution-context* (:ctx room)]
-          (let [result @(evaluation/evaluate room team :dv env (:evaluator caps)
-                                             {:world-setup (:world-setup caps)
-                                              :protocol (:protocol caps)})
+      (with-redefs [model-chat/chat (fn [_ _] (swap! calls inc) (throw (ex-info "HTTP 503 unavailable" {})))]
+        (spindel/with-world (:ctx room)
+          (let [result (spindel/value (evaluation/evaluate room team :dv env (:evaluator caps)
+                                                           {:world-setup (:world-setup caps)
+                                                            :protocol (:protocol caps)}))
                 attempt (first (attempts/attempts room {:limit 10}))]
+            (is (pos? @calls) "the scripted provider outage was reached")
+            (is (= :failed (get-in attempt [:attempt/receipt :attempt/status])))
             (is (not (experiment/verdict? attempt))
                 (pr-str (get-in attempt [:attempt/receipt :attempt/status])))
             (is (not= 1.0 (get-in result [:attempt-receipt :attempt/reward]))

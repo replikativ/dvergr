@@ -2,7 +2,8 @@
   "Tests for critical tool schema generation features."
   (:require [clojure.test :refer [deftest is testing]]
             [datahike.api :as d]
-            [dvergr.chat.tool-schema :as ts]))
+            [dvergr.chat.tool-schema :as ts]
+            [dvergr.chat.tool-schema.datahike :as tool-schema-store]))
 
 ;; NOTE: Removed reset-installed-schemas! fixture - no longer needed
 ;; since schema installation is now per-database, not globally tracked.
@@ -90,7 +91,7 @@
             (.countDown ready)
             (.await start)
             (try
-              (ts/install-tool-schema! conn (tool type))
+              (tool-schema-store/install-tool-schema! conn (tool type))
               {:status :installed :type type}
               (catch Throwable error
                 {:status :rejected :type type :error error}))))
@@ -131,11 +132,13 @@
         extended (assoc-in base [:parameters :properties :revision]
                            {:type "integer"})]
     (try
-      (is (= 1 (ts/install-tool-schema! conn base)))
-      (is (= 2 (ts/install-tool-schema! conn extended)))
+      (is (= 1 (tool-schema-store/install-tool-schema! conn base)))
+      (is (= 2 (tool-schema-store/install-tool-schema! conn extended)))
       ;; An older compatible process may race after the extension. Its subset
       ;; must neither fail nor retract the already-installed field.
-      (is (= 1 (ts/install-tool-schema! conn base)))
+      (let [before (d/commit-id @conn)]
+        (is (= 1 (tool-schema-store/install-tool-schema! conn base)))
+        (is (= before (d/commit-id @conn))))
       (is (= :db.type/string
              (:db/valueType
               (d/entity @conn :tool-input.schema-extension/value))))

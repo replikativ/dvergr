@@ -9,7 +9,9 @@
 
    Only sources that genuinely can't be interpreted stay native and are mounted
    here — currently just `intake.mail` (briefkasten + javax.mail are too heavy)."
-  (:require [dvergr.effects :as effects]
+  (:require [dvergr.runtime.host :as host]
+            [dvergr.effects :as effects]
+            [dvergr.intake :as intake]
             [dvergr.substrate.load :as load]
             [sci.core :as sci]))
 
@@ -35,7 +37,7 @@
 
 (defn- load-mail-bindings []
   (try
-    (load/require! 'dvergr.intake.mail)
+    (apply load/require! intake/mail-libs)
     (let [mail-ns (find-ns 'dvergr.intake.mail)]
       (some-> (resolve-mail-bindings mail-ns)
               ;; host-side, not mounted: whether a read must open the store
@@ -64,6 +66,8 @@
         ;; was decided on
         opening (fn [n read]
                   (fn [& args]
+                    ;; IMAP: a host operation (Q-6c-6)
+                    (host/refuse-in-body! "intake.mail" {})
                     (let [[pos opts] (split-options n args)
                           account (get opts :account :datahike-contact)
                           call #(apply read (concat pos (mapcat identity opts)))]
@@ -78,6 +82,7 @@
         (update 'sync!
                 (fn [sync!]
                   (fn [& {:keys [account folders] :as opts}]
+                    (host/refuse-in-body! "intake.mail/sync!" {})
                     (effects/perform! effects {:effect :mail/sync
                                                :resource {:account (name (or account :datahike-contact))
                                                           :folders (vec (or folders ["INBOX"]))}}

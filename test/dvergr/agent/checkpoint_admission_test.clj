@@ -18,8 +18,9 @@
             [muschel.fs :as fs]
             [malli.core :as m]
             [dvergr.sandbox.ns.agent :as sci-agent]
-            [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.yggdrasil :as ygg]
+            [dvergr.runtime.ctx :as rctx]
+            [dvergr.substrate.systems :as systems]
+            [org.replikativ.spindel.core :as spindel]
             [yggdrasil.adapters.geschichte :as gy]))
 
 (defn- origin []
@@ -38,7 +39,7 @@
   (evaluation/make-evaluator
    {:id :checkpoint/check :observe (fn [{:keys [default]}] default)
     :verify (fn [_ evidence]
-              (let [ok? (= {:state "C1" :prepared "Ready at C1"} (:result evidence))]
+              (let [ok? (= {:state "worktree" :prepared "Ready at C1"} (:result evidence))]
                 {:checks {:exact? ok?} :reward (if ok? 1.0 0.0)}))}))
 
 (deftest checkpoint-definition-shape-is-portable-without-assuming-a-storage-backend
@@ -78,15 +79,15 @@
 (defn- with-room-workspace [f]
   (let [config {:store {:backend :memory :id (random-uuid)} :schema-flexibility :write
                 :keep-history? true :commit-graph? true}
-        room (d/make-room {:id (keyword (str "checkpoint-" (random-uuid))) :store (memory/make)})]
+        room (d/make-room {:id (keyword (str "checkpoint-" (random-uuid))) :ctx (rctx/world) :store (memory/make)})]
     (db/create-database config)
     (let [conn (db/connect config)]
       (try
         (repo/init! conn)
-        (binding [ec/*execution-context* (:ctx room)]
+        (spindel/with-world (:ctx room)
           (registry/register! room)
-          (ygg/register! (gy/create conn {:system-name "workspace"}))
-          (gs/select-workspace! "workspace")
+          (systems/register! (:ctx room) (gy/create conn {:system-name "workspace"}) :repo)
+          (gs/select-workspace! (:ctx room) "workspace")
           (f room conn))
         (finally (d/close-room! room) (db/release conn) (db/delete-database config))))))
 
@@ -95,96 +96,70 @@
   (repo/stage-all! conn)
   (repo/commit! conn {:message text :author "checkpoint-test"}))
 
-(deftest evaluation-selects-checkpoint-before-setup-and-ordinary-agent-file-access
+(deftest room-fork-captures-the-current-workspace
+  (with-room-workspace
+    (fn [room conn]
+      (commit! conn "base")
+      (repo/write! conn "state.md" (bytes/utf8 "staged"))
+      (repo/stage-all! conn)
+      (repo/write! conn "state.md" (bytes/utf8 "working"))
+      (repo/write! conn "untracked" (bytes/utf8 "draft"))
+      (let [expected (mapv #(repo/tree conn %) [:head :index :worktree])
+            child (d/fork-room room {:isolation :ctx :clone-participants? false})]
+        (try
+          (commit! conn "later parent edit")
+          (let [fork-conn (gs/gy-connection (gs/current-system (:ctx child)))]
+            (is (= expected (mapv #(repo/tree fork-conn %) [:head :index :worktree]))))
+          (finally (d/discard child)))))))
+
+(deftest evaluation-selects-checkpoint-before-setup
+  ;; The Run world's stores start at the selected checkpoint (layer :bases):
+  ;; its setup reads the captured index and worktree after the room advances, and nothing it
+  ;; writes reaches the room. (The SCI candidate reading the same files is
+  ;; port step 6.)
   (with-room-workspace
     (fn [room conn]
       (commit! conn "C1")
-      (let [selected {"workspace" {:version 1 :kind :datahike :commit (db/commit-id @conn)
+      (repo/write! conn "state.md" (bytes/utf8 "staged"))
+      (repo/stage-all! conn)
+      (repo/write! conn "state.md" (bytes/utf8 "worktree"))
+      (repo/write! conn "untracked" (bytes/utf8 "pending"))
+      (let [observations (atom [])
+            selected {"workspace" {:version 1 :kind :datahike :commit (db/commit-id @conn)
                                    :source {:store (get-in @conn [:config :store :id])
                                             :repository (:geschichte.repo/id (query/repository @conn))}}}
             capability
             (evaluation/make-world-setup
              {:id :checkpoint/fixture :basis "v1" :checkpoints selected
-              :prepare (fn [_]
-                         (let [filesystem (gs/filesystem)]
-                           (is (= "C1" (fs/read-file filesystem "/state.md")))
+              :prepare (fn [{work-room :room}]
+                         (let [filesystem (gs/filesystem (gs/current-workspace (:ctx work-room)))
+                               branch (gs/gy-connection (gs/current-system (:ctx work-room)))]
+                           (swap! observations conj
+                                  [(mapv #(bytes/decode-utf8 (repo/read-entry branch (get (repo/tree branch %) "state.md")))
+                                         [:head :index :worktree])
+                                   (fs/read-file filesystem "/untracked")])
                            (fs/write-string! filesystem "/prepared.md" "Ready at C1" false)
-                           {:prepared-at "C1"}))})
+                           {:state (fs/read-file filesystem "/state.md")
+                            :prepared (fs/read-file filesystem "/prepared.md")}))})
             env (definition (evaluation/world-setup-ref capability))
-            team (roster/make-agent
-                  (roster/make-roster)
-                  {:id :candidate :tools #{} :sandbox #{}
-                   :program {:kind :sci
-                             :source "(ns checkpoint.candidate) (defn main [_] {:state (slurp \"/state.md\") :prepared (slurp \"/prepared.md\")})"
-                             :entrypoint 'checkpoint.candidate/main :args [] :timeout-ms 10000}})]
+            setup-evaluator (evaluation/make-evaluator
+                             {:id :checkpoint/check
+                              :observe (fn [{:keys [default] setup :setup/evidence}] (assoc default :result setup))
+                              :verify (:verify evaluator)})
+            team (roster/make-agent (roster/make-roster)
+                                    {:id :candidate :tools #{} :sandbox #{}
+                                     :program {:kind :scripted :result :done}})]
         (commit! conn "C2")
         (let [branches (db/branches conn)
-              result @(evaluation/evaluate room team :candidate env evaluator {:world-setup capability})]
-          (is (= {:exact? true} (get-in result [:attempt-receipt :attempt/checks])))
-          (is (= :discarded (get-in result [:run/result :run/settlement-status])))
+              evaluate! #(spindel/value (evaluation/evaluate room team :candidate env setup-evaluator
+                                                             {:world-setup capability}))
+              results [(evaluate!) (evaluate!)]]
+          (doseq [result results]
+            (is (= {:exact? true} (get-in result [:attempt-receipt :attempt/checks])))
+            (is (= :discarded (get-in result [:run/result :run/settlement-status]))))
+          (is (= (repeat 2 [["C1" "staged" "worktree"] "pending"]) @observations))
           (is (= "C2" (bytes/decode-utf8 (repo/read conn "state.md"))))
           (is (nil? (repo/read conn "prepared.md")))
           (is (= branches (db/branches conn)))
           (is (empty? (run/active-runs (:id room)))))))))
 
-(deftest recursive-sci-hiring-inherits-current-edits-without-replaying-parent-checkpoint
-  (with-room-workspace
-    (fn [room conn]
-      (commit! conn "C1")
-      (let [selected {"workspace" {:version 1 :kind :datahike :commit (db/commit-id @conn)
-                                   :source {:store (get-in @conn [:config :store :id])
-                                            :repository (:geschichte.repo/id (query/repository @conn))}}}
-            child {:kind :sci :source "(ns checkpoint.child) (defn main [_] (slurp \"/state.md\"))"
-                   :entrypoint 'checkpoint.child/main :args [] :timeout-ms 10000}
-            parent-source
-            (str "(ns checkpoint.parent) (require '[dvergr.agent :as agent]) "
-                 "(defn main [_] (let [initial (slurp \"/state.md\") "
-                 "_ (spit \"/state.md\" \"Edited after admission\") "
-                 "team (agent/make-agent (agent/roster) '"
-                 (pr-str {:id :child :tools #{} :sandbox #{} :program child})
-                 ") handle (agent/hire! team :child {:task nil :settlement :discard}) "
-                 "result @(agent/result-spin handle)] {:initial initial :child (:run/value result)}))")
-            team (roster/make-agent
-                  (roster/make-roster)
-                  {:id :parent :tools #{} :sandbox #{}
-                   :program {:kind :sci :source parent-source :entrypoint 'checkpoint.parent/main
-                             :args [] :timeout-ms 15000}})
-            policy {:tools #{} :sandboxes #{#{}} :providers #{} :program-kinds #{:sci}
-                    :max-attempts 2 :max-parallelism 1}]
-        (commit! conn "C2")
-        (let [branches (db/branches conn)
-              result @(program/hire-in! room room team :parent {:task nil :settlement :discard}
-                                        {:checkpoints selected :delegation-policy policy})]
-          (is (= :completed (:run/status result)) (pr-str (:run/error result)))
-          (is (= {:initial "C1" :child "Edited after admission"} (:run/value result)))
-          (is (= 1 (count (filter :run/parent (run/runs room)))))
-          (is (= "C2" (bytes/decode-utf8 (repo/read conn "state.md"))))
-          (is (= branches (db/branches conn)))
-          (is (empty? (run/active-runs (:id room)))))))))
-
-(deftest sci-can-use-exact-host-offered-checkpoint-setup-references
-  (with-room-workspace
-    (fn [room conn]
-      (commit! conn "C1")
-      (let [selected {"workspace" {:version 1 :kind :datahike :commit (db/commit-id @conn)
-                                   :source {:store (get-in @conn [:config :store :id])
-                                            :repository (:geschichte.repo/id (query/repository @conn))}}}
-            capability (setup "v1" selected) ref (evaluation/world-setup-ref capability)
-            team (roster/make-agent
-                  (roster/make-roster)
-                  {:id :reader :tools #{} :sandbox #{}
-                   :program {:kind :sci :entrypoint 'checkpoint.offered/main :args [] :timeout-ms 10000
-                             :source (str "(ns checkpoint.offered) (require '[dvergr.agent :as agent]) "
-                                          "(defn main [_] (let [ref (first (:world-setups (agent/offered)))] "
-                                          "(agent/environment {:id :offered/checkpoint :task :read "
-                                          ":verifier {:id :checkpoint/check :version 1} "
-                                          ":world {:isolation :ctx :settlement :discard :setup ref}})))")}})]
-        (is (m/validate @#'sci-agent/SetupRef ref))
-        (is (not (m/validate @#'sci-agent/SetupRef (assoc-in ref [:setup/checkpoints "workspace"] nil))))
-        (let [result @(program/hire-in!
-                       room room team :reader {:task nil :settlement :discard}
-                       {:experiment-capabilities {:evaluators {(evaluation/evaluator-ref evaluator) evaluator}
-                                                  :world-setups {ref capability}}})]
-          (is (= :completed (:run/status result)) (pr-str (:run/error result)))
-          (is (= ref (get-in result [:run/value :environment/world :setup])))
-          (is (uuid? (get-in result [:run/value :environment/content-id]))))))))

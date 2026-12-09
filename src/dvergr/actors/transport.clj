@@ -41,7 +41,11 @@
    The result map mirrors `skills/dispatch!` so the two can be
    refactored into one entry point without breaking callers."
   (:require [dvergr.orchestration.tasks :as tasks]
-            [taoensso.telemere :as tel]))
+            [taoensso.telemere :as tel]
+            [dvergr.channels.telegram :as telegram]
+            [dvergr.discourse :as discourse]
+            [dvergr.room.registry :as rreg]
+            [dvergr.substrate.config :as cfg]))
 
 ;; ============================================================================
 ;; Protocol
@@ -119,10 +123,9 @@
    logged but never crashes the dispatch — the task ledger row is the
    load-bearing piece."
   [room-id actor body metadata]
-  (require 'dvergr.discourse 'dvergr.room.registry)
-  (let [room-lookup @(ns-resolve 'dvergr.room.registry 'lookup)
-        room-post   @(ns-resolve 'dvergr.discourse 'post!)
-        room-msg    @(ns-resolve 'dvergr.discourse 'message)]
+  (let [room-lookup rreg/lookup
+        room-post   discourse/post!
+        room-msg    discourse/message]
     (try
       (when-let [room (room-lookup room-id)]
         (room-post room (room-msg {:from    :_system
@@ -148,9 +151,8 @@
    the task row is enough on its own."
   [actor task]
   (try
-    (require 'dvergr.substrate.config 'dvergr.channels.telegram)
-    (let [cfg-fn  @(ns-resolve 'dvergr.substrate.config 'config)
-          tg-send @(ns-resolve 'dvergr.channels.telegram 'send-long-message!)
+    (let [cfg-fn  cfg/config
+          tg-send telegram/send-long-message!
           chat-id (get-in actor [:external-refs :telegram])
           token   (some-> (cfg-fn) :telegram :bot-token)]
       (when (and chat-id token)

@@ -5,7 +5,7 @@
    ChatGPT Codex Responses endpoint. The trusted gateway injects file-backed
    subscription credentials. `create-cli` retains the earlier isolated
    `codex exec` adapter for keyring logins and wire-compatibility fallback."
-  (:require [dvergr.runtime.threads :as threads]
+  (:require [dvergr.runtime.host-scope :as host-scope]
             [clojure.string :as str]
             [dvergr.chat.tool-schema :as tool-schema]
             [dvergr.model.api.codex-auth :as codex-auth]
@@ -46,6 +46,8 @@
    "codex-subscription-terra" "gpt-5.6-terra"
    "codex-subscription-luna" "gpt-5.6-luna"
    "codex-subscription-sol-6.1" "gpt-6.1-sol"
+   "codex-subscription-sol-6.2" "gpt-6.2-sol"
+   "codex-subscription-astra-6.2" "gpt-6.2-astra"
    "codex-subscription-luna-6" "gpt-6-luna"
    "codex-subscription-astra-6" "gpt-6-astra"})
 
@@ -84,7 +86,7 @@
            not-empty)))
 
 (defn- tools-instructions [tools]
-  (when (seq tools)
+  (if (seq tools)
     (str "\n\nAvailable dvergr tools:\n"
          (json/write-value-as-string
           (mapv (fn [{:keys [name description parameters]}]
@@ -92,15 +94,21 @@
                    :description description
                    :input_schema (or parameters {:type "object" :properties {}})})
                 tools))
-         "\n\nWhen a tool is needed, return it in tool_calls and stop. "
-         "Encode each tool call's input object as JSON in its input string. "
-         "Do not execute, simulate, or predict tool results. The host dvergr "
-         "runtime executes the calls and supplies their results on the next turn.")))
+         "\n\nRequest a listed Dvergr tool in the tool_calls array of your JSON answer. "
+         "Encode its arguments as a JSON string in input. Dvergr executes each request in your "
+         "workspace. A transcript entry labeled Tool result followed by the call ID is "
+         "Dvergr's reply. Return another request when more work is needed."
+         (when (some #(= "clojure_eval" (:name %)) tools)
+           (str "\nExample response: "
+                (json/write-value-as-string
+                 {:content "" :tool_calls [{:id "call1" :name "clojure_eval"
+                                            :input (json/write-value-as-string {:code "(+ 1 2)"})}]}))))
+    "\n\nDvergr has no tools for this turn. Return your answer in content with an empty tool_calls array."))
 
 (defn- build-prompt [messages opts]
   (str "You are acting as the model inside the dvergr agent harness. "
        "Dvergr owns the conversation, tools, sandbox, and workflow. "
-       "Do not use any Codex-native tools or inspect the local environment.\n\n"
+       "Use the Dvergr tool list below for workspace actions. Do not use any Codex-native tools or inspect the local environment.\n\n"
        (when-let [system (extract-system messages opts)]
          (str "System instructions:\n" system "\n\n"))
        "Conversation:\n"
@@ -154,7 +162,7 @@
 (defn- default-runner [command prompt]
   (let [process (.start (doto (ProcessBuilder. ^java.util.List command)
                           (.redirectErrorStream false)))
-        stderr-future (threads/future (slurp (.getErrorStream process)))]
+        stderr-future (host-scope/submit! #(slurp (.getErrorStream process)))]
     (try
       (with-open [stdin (.getOutputStream process)]
         (.write stdin (.getBytes ^String prompt StandardCharsets/UTF_8)))
@@ -243,7 +251,9 @@
                          (make-array java.nio.file.OpenOption 0))
       (let [runner (or (:runner config) default-runner)
             command (build-command (str schema-path) (str workspace) opts)
-            {:keys [exit-code lines stderr]} (runner command (build-prompt messages opts))
+            prompt (build-prompt messages opts)
+            _ (p/before-dispatch!)
+            {:keys [exit-code lines stderr]} (runner command prompt)
             state (reduce accumulate-event
                           {:messages [] :native-effects []}
                           (keep parse-json-line lines))]
@@ -452,7 +462,7 @@
         sid (session-id cache-key)
         effort (or (resolve-effort opts)
                    (:default-effort config)
-                   (if (#{"gpt-5.6-sol" "gpt-6.1-sol"} model) "low" "medium"))
+                   (if (#{"gpt-5.6-sol" "gpt-6.1-sol" "gpt-6.2-sol"} model) "low" "medium"))
         input (formatted-input messages)
         body-base {:model model
                    :input (if responses-lite?

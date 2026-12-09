@@ -6,7 +6,8 @@
             [clojure.test :refer [deftest is testing]]
             [dvergr.sandbox :as sandbox]
             [malli.core :as m]
-            [org.replikativ.spindel.engine.context :as ctx]))
+            [dvergr.runtime.ctx :as runtime]
+            [org.replikativ.spindel.core :as spindel]))
 
 (defn- eval-in [sci-ctx world code]
   (let [r (sandbox/eval-code sci-ctx code :execution-context world)]
@@ -21,7 +22,7 @@
        "(defn available-count [p] (count (filter #(get % \"available\") (vals (get p \"variants\")))))"))
 
 (deftest malli-validates-and-registers-per-world
-  (let [ec (ctx/create-execution-context)
+  (let [ec (runtime/world)
         sci-ctx (sandbox/fork-for-session ec)]
     (try
       (sandbox/setup-agent-namespaces! sci-ctx ec)
@@ -48,19 +49,19 @@
         (let [doc (eval-in sci-ctx ec "(sandbox/doc 'user)")]
           (is (str/includes? doc "schema: [:=> [:cat [:map"))
           (is (str/includes? doc "schema: [:=> [:cat :string] :string]"))))
-      (finally (ctx/stop-context! ec)))))
+      (finally (spindel/release-world! ec)))))
 
 (deftest registrations-fork-with-the-world
-  (let [parent (ctx/create-execution-context)
+  (let [parent (runtime/world)
         sci-ctx (sandbox/fork-for-session parent)]
     (try
       (sandbox/setup-agent-namespaces! sci-ctx parent)
       (eval-in sci-ctx parent annotated)
-      (let [child (ctx/fork-context parent :mode :frozen)
+      (let [child (runtime/fork-world! parent)
             registered (fn [world] (eval-in sci-ctx world "(set (keys (get (malli.core/function-schemas) 'user)))"))]
         (try
           (eval-in sci-ctx child "(m/=> only-in-child [:=> [:cat :int] :int])")
           (is (= '#{available-count only-in-child} (registered child)) "the child inherits and extends")
           (is (= '#{available-count} (registered parent)) "the parent never sees the child's registration")
-          (finally (ctx/stop-context! child))))
-      (finally (ctx/stop-context! parent)))))
+          (finally (spindel/release-world! child))))
+      (finally (spindel/release-world! parent)))))

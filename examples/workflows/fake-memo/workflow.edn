@@ -1,0 +1,8 @@
+{:title "Matter memo (fake-model fixture)"
+ :doc "A tiny legal-style bundle whose cases ship fake scripts and judgements, so it runs end to end with fake/replay and fake/judge: no model, no cost, the same result every time."
+ :task "Read the matter in /docs/matter.md. Write a short memo to /out/memo.md, one section per issue headed with the issue's id. Write /out/tracker.edn: a map from each issue id (a string) to its status, :open or :closed."
+ :profile "developer"
+ :capture ["/out"]
+ :outputs ["/out/memo.md" "/out/tracker.edn"]
+ :judge {:model "fake/judge" :max-requests 10}
+ :timeout-ms 120000}

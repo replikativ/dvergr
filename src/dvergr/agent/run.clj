@@ -7,9 +7,10 @@
   (:require [clojure.edn]
             [dvergr.chat.context :as chat-ctx]
             [dvergr.agent.run.family :as family]
-            [org.replikativ.spindel.engine.impl.simple :as simple]
+            [org.replikativ.spindel.core :as spindel]
             [dvergr.room.store :as store]
-            [org.replikativ.spindel.engine.core :as ec]
+            [dvergr.runtime.host :as host]
+            [dvergr.runtime.host-scope :as host-scope]
             [taoensso.telemere :as tel]))
 
 (def ^:private finish-statuses #{:waiting :completed :failed :cancelled})
@@ -159,15 +160,29 @@
     (swap! subscribers dissoc key))
   nil)
 
-(defn- admission-path [room-id]
-  [:dvergr/run-admissions room-id])
+;; Run admission of each room, by the room's world: world -> {room-id
+;; :open|:closed}. A host record, not world state (spec Q6): a fork does not
+;; copy it, and closing admission never writes into a (possibly released)
+;; world. Worlds compare by identity; weakly held, an entry goes with its
+;; world.
+(defonce ^:private ^java.util.Map admissions
+  (java.util.Collections/synchronizedMap (java.util.WeakHashMap.)))
+
+(defn- set-admission! [w room-id state]
+  (locking admissions
+    (.put admissions w (assoc (.get admissions w) room-id state)))
+  nil)
+
+(defn admission
+  "Run admission of `room` (`:open`, `:closed`, or nil before it was set)."
+  [room]
+  (get (.get admissions (:ctx room)) (:id room)))
 
 (defn open-room-admission!
-  "Open Run admission for a newly constructed Room in its Spindel context."
+  "Open Run admission for a newly constructed Room in its world."
   [room-id execution-ctx]
   (with-room-exclusive room-id
-    (binding [ec/*execution-context* execution-ctx]
-      (ec/swap-state! (admission-path room-id) (constantly :open))))
+    (set-admission! execution-ctx room-id :open))
   nil)
 
 (defn initialize-unpublished-room-admission!
@@ -181,8 +196,7 @@
     (throw (ex-info "Cannot initialize admission for a Room with active Runs"
                     {:type ::room-already-active
                      :room-id room-id})))
-  (binding [ec/*execution-context* execution-ctx]
-    (ec/swap-state! (admission-path room-id) (constantly :open)))
+  (set-admission! execution-ctx room-id :open)
   nil)
 
 (defn close-room-admission!
@@ -191,8 +205,7 @@
   [room]
   (let [room-id (:id room)]
     (with-room-exclusive room-id
-      (binding [ec/*execution-context* (:ctx room)]
-        (ec/swap-state! (admission-path room-id) (constantly :closed)))
+      (set-admission! (:ctx room) room-id :closed)
       (->> (vals @active)
            (keep (fn [entry]
                    (when (= room-id (get-in entry [:run :run/room]))
@@ -209,8 +222,7 @@
   [room install-fence!]
   (let [room-id (:id room)]
     (with-room-exclusive room-id
-      (binding [ec/*execution-context* (:ctx room)]
-        (ec/swap-state! (admission-path room-id) (constantly :closed)))
+      (set-admission! (:ctx room) room-id :closed)
       (let [entries (->> (vals @active)
                          (filter #(= room-id (get-in % [:run :run/room]))))
             admitted (into #{} (map #(get-in % [:run :run/id])) entries)
@@ -228,8 +240,7 @@
   [room recover-fence!]
   (with-room-exclusive (:id room)
     (when (recover-fence!)
-      (binding [ec/*execution-context* (:ctx room)]
-        (ec/swap-state! (admission-path (:id room)) (constantly :open)))
+      (set-admission! (:ctx room) (:id room) :open)
       true)))
 
 ;; Child admissions belong to this existing Run registry. Their semantic
@@ -237,6 +248,12 @@
 (def ^:dynamic *child-admission* nil)
 
 (declare cancel-room-run! with-owned-child! start!)
+
+(defn- cancel-requested-entry?
+  "Whether cancellation of the live Run `entry` was requested: the request is
+   recorded on the Run (R7), when it was first made."
+  [entry]
+  (some? (:cancel-requested-nanos entry)))
 
 (defn- family-entry! [room parent]
   (let [entry (get @active parent)]
@@ -246,22 +263,28 @@
                       {:type ::family-owner-unavailable :run/id parent})))
     entry))
 
+(defn- apply-family-change!
+  "Under the lifecycle lock: apply `f` to live Run `parent`'s family, owned by
+   `owner`, and wake its waiters. Returns the new family."
+  [parent owner f]
+  (let [entry (get @active parent)]
+    (when-not (and entry (identical? owner (:native-owner entry)))
+      (throw (ex-info "Child admission owner changed" {:type ::family-owner-unavailable :run/id parent})))
+    (let [changed (f (:family entry))
+          ;; Native leases without an adapter hook release with bookkeeping
+          ;; alone. No arbitrary callback executes under this frontier.
+          next (reduce (fn [state [token value]]
+                         (if (and (family/releasable? value) (nil? (:on-release value)))
+                           (-> state (family/releasing token) (family/released token)) state))
+                       changed (:leases changed))
+          signal (:family-signal entry)]
+      (swap! active update parent assoc :family next :family-signal (promise))
+      (deliver signal true)
+      next)))
+
 (defn- change-family! [parent owner f]
   (locking lifecycle-lock
-    (let [entry (get @active parent)]
-      (when-not (and entry (identical? owner (:native-owner entry)))
-        (throw (ex-info "Child admission owner changed" {:type ::family-owner-unavailable :run/id parent})))
-      (let [changed (f (:family entry))
-            ;; Native leases without an adapter hook release with bookkeeping
-            ;; alone. No arbitrary callback executes under this frontier.
-            next (reduce (fn [state [token value]]
-                           (if (and (family/releasable? value) (nil? (:on-release value)))
-                             (-> state (family/releasing token) (family/released token)) state))
-                         changed (:leases changed))
-            signal (:family-signal entry)]
-        (swap! active update parent assoc :family next :family-signal (promise))
-        (deliver signal true)
-        next))))
+    (apply-family-change! parent owner f)))
 
 (defn- current-admission? [room parent]
   (locking lifecycle-lock
@@ -279,6 +302,17 @@
   (let [owner (locking lifecycle-lock (:native-owner (family-entry! room parent)))]
     (change-family! parent owner family/seal))
   nil)
+
+(defn family-quiescent?
+  "Whether live Run `run-id`'s family holds no child admission (no lease:
+   none reserved, preparing, admitted and not returned, or releasing), read
+   under the lifecycle lock. A turn gap is checkpointed only then (step 7,
+   §2.3): a checkpoint never names a conversation that mentions a hired child
+   whose merge its bases lack. False for a Run not live here."
+  [run-id]
+  (locking lifecycle-lock
+    (let [f (get-in @active [run-id :family])]
+      (boolean (and (family/valid? f) (empty? (:leases f)))))))
 
 (defn- family-guard! [entry]
   (when-not (family/quiescent? (:family entry))
@@ -368,15 +402,19 @@
     (when (get-in @active [parent :family :leases (:token *child-admission*) :cancelled?])
       (cancel-room-run! (:id room) child-id))))
 
+(defn- forward-family-cancellation! [room-id family-state]
+  (doseq [[_ lease] (:leases family-state)
+          :when (= :admitted (:phase lease))]
+    (cancel-room-run! room-id (:child-id lease))))
+
 (defn cancel-family!
   "Seal the original family and forward sticky cancellation outside its lock."
   [room parent]
-  (when-let [owner (locking lifecycle-lock
-                     (when (get @active parent) (:native-owner (family-entry! room parent))))]
-    (let [state (change-family! parent owner family/cancel)]
-      (doseq [[_ value] (:leases state)
-              :when (= :admitted (:phase value))]
-        (cancel-room-run! (:id room) (:child-id value)))))
+  (let [state (locking lifecycle-lock
+                (when (get @active parent)
+                  (let [owner (:native-owner (family-entry! room parent))]
+                    (apply-family-change! parent owner family/cancel))))]
+    (forward-family-cancellation! (:id room) state))
   nil)
 
 (defn require-child-publication!
@@ -398,7 +436,7 @@
   (let [token (random-uuid)
         owner (locking lifecycle-lock
                 (let [entry (family-entry! room parent)]
-                  (when (or @(:cancelled? entry) (finish-statuses (get-in entry [:run :run/status])))
+                  (when (or (cancel-requested-entry? entry) (finish-statuses (get-in entry [:run :run/status])))
                     (throw (ex-info "Parent Run is no longer admitting children" {:type ::family-sealed :run/id parent})))
                   (:native-owner entry)))
         marker {:parent parent :owner owner :token token :context (:ctx room)}]
@@ -423,7 +461,7 @@
   "Refuse a blocking native observation while holding execution or lifecycle
    locks needed by the operation being observed. ERROR-TYPE belongs to the caller."
   [room error-type]
-  (when (or (simple/on-drain-thread?) (.get held-run) (Thread/holdsLock lifecycle-lock)
+  (when (or (spindel/in-run?) (.get held-run) (Thread/holdsLock lifecycle-lock)
             (pos? (.getReadHoldCount (room-lock (:id room))))
             (.isWriteLockedByCurrentThread (room-lock (:id room))))
     (throw (ex-info "Native wait requires an external unlocked HOST thread" {:type error-type}))))
@@ -467,17 +505,47 @@
             (recur))
           :else (do @signal (recur)))))))
 
+(defn- admit-durable!
+  "The durable admission of `run` (`start-unowned!`), inside its critical
+   section: the store write of the new Run or, for a resumed Run's successor
+   (`resume` `{:from predecessor :checkpoint id}`), the claim that admits it
+   and moves the predecessor's checkpoint onto it in one transaction
+   (`-admit-resumed-run!`). Returns `:committed`. A throw is the store's
+   refusal (its typed writer refusals) or an unknown outcome
+   (`::start-not-durable`, an unacknowledged claim)."
+  [entry run resume]
+  (when-let [room-store (:store entry)]
+    (if resume
+      (store/-admit-resumed-run! room-store (:store-room-id entry) run (:from resume) (:checkpoint resume))
+      (when-not (store/-store-run! room-store (:store-room-id entry) run)
+        (throw (ex-info "Run admission failed: start was not durable"
+                        {:type ::start-not-durable
+                         :run/id (:run/id run)
+                         :run/room (:run/room run)})))))
+  :committed)
+
+(defn- publish-admitted!
+  "Under the lifecycle lock: publish the admitted Run `run` (`entry`) into
+   `active` and to subscribers, and record it in its parent's family."
+  [room parent run entry]
+  (swap! active assoc (:run/id run) entry)
+  (notify! {:type :run/started :run run})
+  (child-started! room parent (:run/id run)))
+
 (defn- start-unowned!
   "Persist and publish one live Run before execution begins.
 
    `trigger` is the precise triggering message (or its UUID). `:parent` is
    optional explicit structural containment (the Run that spawned this Run),
    never inferred from causal message succession. `:caused-by` names terminal
-   Runs this one continues (a resumed Run's predecessor), recorded with its
-   admission. Returns the public Run map."
+   Runs this one continues, recorded with its admission. With `:resume`
+   (`{:from predecessor :checkpoint id}`) the Run is a resumed Run's
+   successor: it records `:run/resumes`, and its admission is the claim that
+   moves the predecessor's checkpoint onto it (`admit-durable!`). Returns the
+   public Run map."
   ([room actor trigger live-chat-ctx]
    (start! room actor trigger live-chat-ctx {}))
-  ([room actor trigger live-chat-ctx {:keys [id kind parent caused-by now provenance native-controls]
+  ([room actor trigger live-chat-ctx {:keys [id kind parent caused-by now provenance native-controls resume]
                                       :or {kind :agent-turn}}]
    (when-let [unknown (seq (remove provenance-keys (keys provenance)))]
      (throw (ex-info "Run provenance may not override causal identity"
@@ -498,7 +566,8 @@
                                :run/started-at now
                                :run/updated-at now}
                         parent (assoc :run/parent parent)
-                        (seq caused-by) (assoc :run/caused-by (set caused-by)))
+                        (seq caused-by) (assoc :run/caused-by (set caused-by))
+                        resume (assoc :run/resumes (:from resume)))
                       provenance))
          entry      {:run run
                      :execution-context (:ctx room)
@@ -506,43 +575,37 @@
                      :family (family/empty-family)
                      :family-signal (promise)
                      :chat-ctx live-chat-ctx
-                     ;; Explicitly process-local control state. Durable meaning
-                     ;; is the Room-store Run projection; this live owner map
-                     ;; and its token are never copied or restored as workflow
-                     ;; state.
-                     :cancelled? (atom false)
-                     ;; Process-local callbacks let an interpreter abort native
-                     ;; workers as soon as cancellation is requested. They are
-                     ;; control capabilities, never durable Run state.
+                     ;; Process-local: what stops the Run's work. A Run whose
+                     ;; work is a task (`own!`) is stopped by cancelling the
+                     ;; task (K1); the hooks remain only for interpreters whose
+                     ;; workers are not tasks yet (the program supervisor).
+                     ;; Never durable Run state.
                      :cancel-hooks (or (:cancel-hooks native-controls) {})
                      :own-child! (:own-child! native-controls)
                      :settlement-observer (:settlement-observer native-controls)
-                     :settlement-reconciler (:settlement-reconciler native-controls)
+                     :world-finish (:world-finish native-controls)
                      :store (:store room)
                      :store-room-id (store/conversation-id room)}]
-     (call-with-run-lock (:run/room run) (:run/id run) (fn []
-                                                         (when (and (:ctx room)
-                                                                    (= :closed
-                                                                       (binding [ec/*execution-context* (:ctx room)]
-                                                                         (ec/get-state (admission-path (:id room))))))
-                                                           (throw (ex-info "Run admission is closed for Room teardown"
-                                                                           {:type ::room-admission-closed
-                                                                            :run/id (:run/id run)
-                                                                            :run/room (:id room)})))
-                                                         (begin-child-start! room parent (:run/id run) run)
-       ;; Persistence is inside the same admission critical section as the
-       ;; fence check: teardown can see either no Run or the fully admitted Run,
-       ;; never a durable-but-unowned half-admission.
-                                                         (when-let [room-store (:store entry)]
-                                                           (when-not (store/-store-run! room-store (:store-room-id entry) run)
-                                                             (throw (ex-info "Run admission failed: start was not durable"
-                                                                             {:type ::start-not-durable
-                                                                              :run/id (:run/id run)
-                                                                              :run/room (:id room)}))))
-                                                         (locking lifecycle-lock
-                                                           (swap! active assoc (:run/id run) entry)
-                                                           (notify! {:type :run/started :run run})
-                                                           (child-started! room parent (:run/id run)))))
+     (call-with-run-lock
+      (:run/room run) (:run/id run)
+      (fn []
+        (when (and (:ctx room) (= :closed (admission room)))
+          (throw (ex-info "Run admission is closed for Room teardown"
+                          {:type ::room-admission-closed
+                           :run/id (:run/id run)
+                           :run/room (:id room)})))
+        (begin-child-start! room parent (:run/id run) run)
+        ;; Persistence is inside the same admission critical section as the
+        ;; fence check: teardown can see either no Run or the fully admitted
+        ;; Run, never a durable-but-unowned half-admission.
+        (admit-durable! entry run resume)
+        ;; Only a durably admitted Run owes its control room a later
+        ;; parent-ended projection. Keep its identity without holding its store.
+        (when-let [world-meta (and (:store room) (:work-room-meta native-controls))]
+          (swap! world-meta assoc :dvergr/recorded-run
+                 {:id (:run/id run) :room-id (:id room) :incarnation (:incarnation room)}))
+        (locking lifecycle-lock
+          (publish-admitted! room parent run entry))))
      (replay-child-cancellation! room parent (:run/id run))
      run)))
 
@@ -600,6 +663,22 @@
         (locking lifecycle-lock (swap! active assoc-in [run-id :run] updated))
         updated))))
 
+(defn- release-lease!
+  "Under the lifecycle lock: release live Run `run-id`'s execution lease
+   (`entry`) once its terminal or waiting row `run` is durable, and emit
+   `:run/finished`. With `publish!`, `(publish! result)` runs between the two:
+   when it throws, the lease is kept, so the durable terminal lease stays
+   recoverable, and the error is rethrown."
+  [run-id entry run publish! result]
+  (swap! active dissoc run-id)
+  (when publish!
+    (try
+      (publish! result)
+      (catch Throwable t
+        (swap! active assoc run-id entry)
+        (throw t))))
+  (notify! {:type :run/finished :run run}))
+
 (defn finish!
   "End the live execution and persist its final/waiting projection. Idempotent
    after the live entry has gone. `:waiting` has no ended-at; terminal states do."
@@ -634,32 +713,29 @@
                               :run/id run-id
                               :run/status status}))))
          (locking lifecycle-lock
-           (swap! active dissoc run-id)
-           (notify! {:type :run/finished :run run}))
+           (release-lease! run-id entry run nil nil))
          run)))))
 
 (defn- retry-in-background!
-  "Retry `attempt!` on a daemon thread with backoff (up to 5 s apart) while
-   `pending?` holds, until it returns without throwing. Never gives up: what
-   it retries would otherwise stay undone once the store recovers."
+  "Retry `attempt!` on the host executor (a Run's durable bookkeeping, O1a)
+   with backoff (up to 5 s apart) while `pending?` holds, until it returns
+   without throwing. Never gives up: what it retries would otherwise stay
+   undone once the store recovers."
   [thread-name pending? attempt! log-data]
-  (doto (Thread.
-         ^Runnable
-         (fn []
-           (loop [delay-ms 25 attempt 1]
-             (Thread/sleep (long delay-ms))
-             (when (pending?)
-               (let [outcome (try (attempt!) :done (catch Throwable t t))]
-                 (when (instance? Throwable outcome)
-                   (when (zero? (mod attempt 20))
-                     (tel/log! {:level :error :id ::durable-write-still-refused
-                                :data (assoc log-data :attempts attempt
-                                             :error (ex-message outcome))}
-                               "A durable Run write is still refused; retrying"))
-                   (recur (min 5000 (* 2 delay-ms)) (inc attempt)))))))
-         thread-name)
-    (.setDaemon true)
-    (.start))
+  (host-scope/settle!
+   (fn []
+     (.setName (Thread/currentThread) thread-name)
+     (loop [delay-ms 25 attempt 1]
+       (Thread/sleep (long delay-ms))
+       (when (pending?)
+         (let [outcome (try (attempt!) :done (catch Throwable t t))]
+           (when (instance? Throwable outcome)
+             (when (zero? (mod attempt 20))
+               (tel/log! {:level :error :id ::durable-write-still-refused
+                          :data (assoc log-data :attempts attempt
+                                       :error (ex-message outcome))}
+                         "A durable Run write is still refused; retrying"))
+             (recur (min 5000 (* 2 delay-ms)) (inc attempt))))))))
   nil)
 
 (defn- finish-durably-at! [run-id status opts]
@@ -757,8 +833,7 @@
                            :run/id run-id
                            :run/status (:run/status run)})))
         (locking lifecycle-lock
-          (swap! active dissoc run-id)
-          (notify! {:type :run/finished :run run}))
+          (release-lease! run-id entry run nil nil))
         run))))
 
 (defn publish-finished!
@@ -776,27 +851,21 @@
                            :run/id run-id
                            :run/status (:run/status run)})))
         (locking lifecycle-lock
-          (swap! active dissoc run-id)
-          (try
-            (publish! result)
-            (catch Throwable t
-              ;; Keep the durable terminal lease recoverable if publication
-              ;; into the execution context itself fails.
-              (swap! active assoc run-id entry)
-              (throw t)))
-          (notify! {:type :run/finished :run run}))
+          (release-lease! run-id entry run publish! result))
         run))))
 
 (defn update-durable-settlement!
   "Update the settlement axis of an already-quiesced Run. This is the durable
    half of a later human/agent decision on a retained review world. Execution
-   identity and status are preserved."
-  [room run-id status & [reason]]
+   identity and status are preserved. An optional predicate receives the
+   current Run under the same write lock. When it returns false, the Run
+   is returned without writing."
+  [room run-id status & [reason update?]]
   (when-not (keyword? status)
     (throw (ex-info "Run settlement status must be a keyword"
                     {:type ::invalid-settlement-status :status status})))
-  ;; read and write under the Room's exclusive lock, as the resume claim and
-  ;; a search's record do, so none loses another's write
+  ;; read and write under the Room's exclusive lock, as a search's record
+  ;; does, so neither loses the other's write
   (with-room-exclusive (:id room)
     (when-let [room-store (:store room)]
       (let [room-id (store/conversation-id room)
@@ -806,15 +875,17 @@
                           {:type ::run-not-found
                            :run/id run-id
                            :run/room (:id room)})))
-        (let [updated (cond-> (assoc existing
-                                     :run/settlement-status status
-                                     :run/updated-at (java.util.Date.))
-                        reason (assoc :run/settlement-reason reason))]
-          (or (store/-store-run! room-store room-id updated)
-              (throw (ex-info "Run settlement update was not durable"
-                              {:type ::settlement-not-durable
-                               :run/id run-id
-                               :run/settlement-status status}))))))))
+        (if (and update? (not (update? existing)))
+          existing
+          (let [updated (cond-> (assoc existing
+                                       :run/settlement-status status
+                                       :run/updated-at (java.util.Date.))
+                          reason (assoc :run/settlement-reason reason))]
+            (or (store/-store-run! room-store room-id updated)
+                (throw (ex-info "Run settlement update was not durable"
+                                {:type ::settlement-not-durable
+                                 :run/id run-id
+                                 :run/settlement-status status})))))))))
 
 (defn acknowledge-job-cleanup!
   "Record one configured native Job cleanup boundary while its original
@@ -834,55 +905,25 @@
                           {:type ::cleanup-owner-unavailable :run/id run-id})))
         (change-family! run-id (:native-owner entry) family/seal)
         (family-guard! (get @active run-id))
-        (binding [ec/*execution-context* (:ctx room)]
-          (let [st (:store entry) conversation (:store-room-id entry)
-                durable (store/-load-run st conversation run-id)]
-            (when-not durable
-              (throw (ex-info "Job cleanup owner is not durable" {:type ::run-not-found :run/id run-id})))
-            (when-not (confirmed? durable)
-              (when-not (store/-store-run! st conversation (merge durable attributes {:run/updated-at (java.util.Date.)}))
-                (throw (ex-info "Job cleanup acknowledgement was not durable"
-                                {:type ::cleanup-ack-unconfirmed :run/id run-id :stage stage}))))
-            (let [confirmed (store/-load-run st conversation run-id)]
-              (when-not (confirmed? confirmed)
-                (throw (ex-info "Job cleanup acknowledgement was not confirmed"
-                                {:type ::cleanup-ack-unconfirmed :run/id run-id :stage stage})))
-              (locking lifecycle-lock
-                ;; Cancellation can update the live lifecycle without taking
-                ;; this Run's persistence lock. Repair only the confirmed ACK
-                ;; fields; never replace a concurrent :cancelling projection.
-                (swap! active update-in [run-id :run]
-                       merge (select-keys confirmed store/native-run-ack-attributes)))
-              ack)))))))
-
-(defn record-savepoint!
-  "Keep `data` (a portable savepoint, `savepoint.portable/persist`) as the live
-   Run's latest point to resume from (doc/runs.md, Resuming a Run). Durable and in the
-   live entry, so the Run's later updates carry it. nil when the Run is not
-   live in this process."
-  [run-id origin data prepared]
-  (with-run-lock run-id
-    (when-let [entry (get @active run-id)]
-      (let [room-store (:store entry)
-            current (:run entry)]
-        (when-not (and (= (:run/world current) (:id origin))
-                       (= (:fork-id (:ctx origin)) (:fork-id ec/*execution-context*))
-                       (satisfies? store/PRunSavepointStore room-store))
-          (throw (ex-info "Run has no owned conversation checkpoint publisher"
-                          {:type ::savepoint-not-durable :run/id run-id})))
-        (let [durable (store/-load-run room-store (:store-room-id entry) run-id)
-              facts (store/-record-run-savepoint!
-                     room-store (:store-room-id entry) run-id
-                     {:world (:id origin) :chat (:run/chat-id current)}
-                     (:run/savepoint durable) data prepared)]
-          (when-not (and (= (pr-str data) (:run/savepoint facts))
-                         (= (get-in data [:savepoint/payload :conversation :ref])
-                            (:run/conversation-ref facts)))
-            (throw (ex-info "Run checkpoint did not acknowledge exact publication"
-                            {:type ::savepoint-not-durable :run/id run-id})))
-          (locking lifecycle-lock
-            (swap! active update-in [run-id :run] merge facts))
-          (get-in @active [run-id :run]))))))
+        (let [st (:store entry) conversation (:store-room-id entry)
+              durable (store/-load-run st conversation run-id)]
+          (when-not durable
+            (throw (ex-info "Job cleanup owner is not durable" {:type ::run-not-found :run/id run-id})))
+          (when-not (confirmed? durable)
+            (when-not (store/-store-run! st conversation (merge durable attributes {:run/updated-at (java.util.Date.)}))
+              (throw (ex-info "Job cleanup acknowledgement was not durable"
+                              {:type ::cleanup-ack-unconfirmed :run/id run-id :stage stage}))))
+          (let [confirmed (store/-load-run st conversation run-id)]
+            (when-not (confirmed? confirmed)
+              (throw (ex-info "Job cleanup acknowledgement was not confirmed"
+                              {:type ::cleanup-ack-unconfirmed :run/id run-id :stage stage})))
+            (locking lifecycle-lock
+              ;; Cancellation can update the live lifecycle without taking
+              ;; this Run's persistence lock. Repair only the confirmed ACK
+              ;; fields; never replace a concurrent :cancelling projection.
+              (swap! active update-in [run-id :run]
+                     merge (select-keys confirmed store/native-run-ack-attributes)))
+            ack))))))
 
 (def ^:private search-intent
   "What a search decided for a member, written once and never changed by a
@@ -895,7 +936,7 @@
    a member of one search: a record of another search is refused. A record of
    the same search keeps the intent already recorded (`search-intent`) and
    updates the outcome. Read and written under the Room's exclusive lock, as
-   the resume claim and settlement updates, so none loses another's write.
+   settlement updates are, so neither loses the other's write.
    Allowed on a terminal Run: it changes neither its lifecycle nor identity."
   [room run-id search]
   (when-let [room-store (:store room)]
@@ -921,7 +962,8 @@
   ;; run id -> the search that reserved it in this process: made before a
   ;; claim's durable writes, so a claim a failed write left partial is still
   ;; this search's to resume (settling a member needs its live world, which
-  ;; is this process's too)
+  ;; is this process's too). A claim whose writes all landed drops its
+  ;; reservations: each member's record refuses another search from then on
   (atom {}))
 
 (defn- store-claim!
@@ -965,155 +1007,26 @@
         (doseq [[run-id search] records
                 :let [existing (get loaded run-id)]
                 :when (nil? (:run/search existing))]
-          (store-claim! room-store room-id existing search))))))
+          (store-claim! room-store room-id existing search))
+        (swap! search-reservations #(apply dissoc % (keys records)))))))
 
 (defn search-record
   "The search record of durable `run` (`record-search!`), as data, or nil."
   [run]
   (some-> (:run/search run) clojure.edn/read-string))
 
-(defn savepoint
-  "The latest portable savepoint of durable `run`, as data, or nil."
-  [run]
-  (some-> (:run/savepoint run) clojure.edn/read-string))
-
-(defn load-conversation!
-  "Load one validated frozen checkpoint before successor admission. No live fallback."
-  [room run]
-  (let [room-store (:store room)]
-    (when-not (satisfies? store/PRunSavepointStore room-store)
-      (throw (ex-info "Room cannot restore frozen Run conversations"
-                      {:type ::unsupported-savepoint-store})))
-    (:messages (store/-load-run-conversation room-store (store/conversation-id room) (:run/id run)
-                                             (:run/savepoint run)))))
-
-(defonce ^:private resume-reservations
-  ;; Run ids a `resume!` in this process is resuming right now: excludes a
-  ;; second resume of the same Run before the first one's successor is admitted
-  (atom #{}))
-
-(defonce ^:private void-successors
-  ;; successor Run ids whose resume claim is withdrawn but whose withdrawal is
-  ;; not durable yet: their claims do not count while it is retried
-  (atom #{}))
-
-(def ^:private unexecuted-reasons
-  "Reasons a successor Run failed before it executed anything. Such a Run did
-   not resume its predecessor, so the predecessor can be resumed again."
-  #{:trigger-emission-failed :resource-allocation-failed :resume-claim-failed
-    :spawn-failed})
-
-(defn- resume-blocker
-  "Why stored Run `existing` of `room` cannot be resumed now, as ex-info, or nil."
-  [room run-id existing]
-  (let [successor-id (:run/resumed-by existing)
-        successor (when successor-id
-                    (store/-load-run (:store room) (store/conversation-id room) successor-id))]
-    (cond
-      (nil? existing)
-      (ex-info "No such Run" {:type ::run-not-found :run/id run-id})
-      (contains? @active run-id)
-      (ex-info "The Run is live in this process: nothing to resume"
-               {:type ::run-live :run/id run-id})
-      (nil? (:run/savepoint existing))
-      (ex-info "The Run has no savepoint to resume from"
-               {:type ::no-savepoint :run/id run-id})
-      (and successor-id
-           (not (contains? @void-successors successor-id))
-           (not (and (= :failed (:run/status successor))
-                     (contains? unexecuted-reasons (:run/reason successor)))))
-      (ex-info "The Run was resumed before"
-               {:type ::already-resumed :run/id run-id
-                :run/resumed-by successor-id}))))
-
-(defn reserve-resume!
-  "Reserve stored Run `run-id` of `room` for one resume in this process and
-   return it; throws when it has no savepoint, is live, was resumed before, or
-   is being resumed. Nothing durable changes: `claim-resume!` records the
-   successor once it is admitted, and `release-resume!` ends the reservation
-   either way."
-  [room run-id]
-  (with-room-exclusive (:id room)
-    (let [existing (some-> (:store room) (store/-load-run (store/conversation-id room) run-id))]
-      (when-let [blocker (resume-blocker room run-id existing)]
-        (throw blocker))
-      (when (contains? @resume-reservations run-id)
-        (throw (ex-info "The Run is being resumed"
-                        {:type ::resume-in-progress :run/id run-id})))
-      (swap! resume-reservations conj run-id)
-      existing)))
-
-(defn release-resume!
-  "End this process's resume reservation of `run-id`."
+(defn live?
+  "Whether Run `run-id` is live in this process: admitted here and its
+   execution lease not released."
   [run-id]
-  (swap! resume-reservations disj run-id)
-  nil)
-
-(defn claim-resume!
-  "Mark the stored Run `run-id` of `room` as continued by `resumed-by`, once:
-   a Run is resumed at most one time. The successor claims it once admitted,
-   holding the wallet it took over, so a failed resume leaves the Run as it
-   was. Returns the updated Run; throws when it has no savepoint, is live, or
-   was resumed before."
-  [room run-id resumed-by]
-  (with-room-exclusive (:id room)
-    (let [room-store (:store room)
-          room-id (store/conversation-id room)
-          existing (some-> room-store (store/-load-run room-id run-id))]
-      (when-let [blocker (resume-blocker room run-id existing)]
-        (throw blocker))
-      (let [updated (assoc existing :run/resumed-by resumed-by
-                           :run/updated-at (java.util.Date.))]
-        (or (store/-store-run! room-store room-id updated)
-            (throw (ex-info "Resume claim was not durable"
-                            {:type ::claim-not-durable :run/id run-id})))))))
-
-(defn release-resume-claim!
-  "Withdraw `resumed-by`'s claim on stored Run `run-id` of `room`: its
-   successor failed before it executed. A claim by another Run is left alone.
-   Returns the updated Run, or nil when there was nothing to withdraw."
-  [room run-id resumed-by]
-  (with-room-exclusive (:id room)
-    (let [room-store (:store room)
-          room-id (store/conversation-id room)
-          existing (some-> room-store (store/-load-run room-id run-id))]
-      (when (and existing (= resumed-by (:run/resumed-by existing)))
-        (let [updated (-> existing
-                          (dissoc :run/resumed-by)
-                          (assoc :run/updated-at (java.util.Date.)))]
-          (or (store/-store-run! room-store room-id updated)
-              (throw (ex-info "Resume claim release was not durable"
-                              {:type ::claim-not-durable :run/id run-id}))))))))
-
-(defn withdraw-resume-claim!
-  "Withdraw `resumed-by`'s claim on Run `run-id` of `room`, whether or not the
-   claim was written: its successor did not execute. The claim stops counting
-   at once in this process; when its durable withdrawal is refused, that is
-   retried in the background until it is durable (or another Run claimed the
-   Run since)."
-  [room run-id resumed-by]
-  (swap! void-successors conj resumed-by)
-  (let [withdraw! (fn []
-                    (release-resume-claim! room run-id resumed-by)
-                    (swap! void-successors disj resumed-by))]
-    (try
-      (withdraw!)
-      (catch Throwable t
-        (tel/log! {:level :warn :id ::claim-withdrawal-retrying
-                   :data {:run/id run-id :resumed-by resumed-by :error (ex-message t)}}
-                  "A resume claim withdrawal was refused; retrying off the caller's thread")
-        (retry-in-background! (str "dvergr-resume-claim-" run-id)
-                              #(contains? @void-successors resumed-by)
-                              withdraw!
-                              {:run/id run-id :resumed-by resumed-by}))))
-  nil)
+  (contains? @active run-id))
 
 (defn cancel-requested?
   "True when targeted cancellation has been requested for this live Run. The
   private token disappears with the live entry; durable cancellation is the
   executor's later `:cancelled` acknowledgement."
   [run-id]
-  (boolean (some-> (get @active run-id) :cancelled? deref)))
+  (boolean (some-> (get @active run-id) cancel-requested-entry?)))
 
 (defn cancel-requested-nanos
   "When cancellation of this live Run was first requested (`System/nanoTime`),
@@ -1121,98 +1034,178 @@
   [run-id]
   (:cancel-requested-nanos (get @active run-id)))
 
-(defonce ^:private watched-cancel-times
-  ;; run-id -> nanoTime of the first cancellation request (nil: none yet), for
-  ;; Runs a host watches: kept after the Run retires, until unwatched
-  (atom {}))
-
-(defn watch-cancel-time!
-  "Keep when `run-id` is first asked to cancel, past its retirement, until
-   taken. Watch before the Run starts (its id chosen by the caller) so no
-   request can be missed; a request already made is kept too."
-  [run-id]
-  (locking lifecycle-lock
-    (swap! watched-cancel-times assoc run-id (cancel-requested-nanos run-id)))
-  nil)
-
-(defn watched-cancel-time
-  "The watched Run's first cancellation request (`System/nanoTime`), or nil."
-  [run-id]
-  (get @watched-cancel-times run-id))
-
-(defn take-cancel-time!
-  "Stop watching `run-id` and return its first cancellation request, or nil:
-   read and removed under the lifecycle lock, so a request in progress is
-   either seen or not recorded at all."
-  [run-id]
-  (locking lifecycle-lock
-    (let [t (get @watched-cancel-times run-id)]
-      (swap! watched-cancel-times dissoc run-id)
-      t)))
+(defn- mark-cancel-requested!
+  "Under the lifecycle lock: record a cancellation request on live Run
+   `run-id` (of `expected-room`, when given): `:cancelling`, and when it was
+   first asked. `{:accepted? true :entry e}` when this request is the first;
+   `{:accepted? false :entry e}` when one was made before or the Run's outcome
+   is already durable (a two-phase finisher retains its lease only to publish
+   fork-local state: teardown waits for that lease, it does not turn the
+   outcome back into `:cancelling` or interrupt its publication); nil when no
+   such Run is live."
+  [run-id expected-room]
+  (when-let [entry (get @active run-id)]
+    (when (or (nil? expected-room)
+              (= expected-room (get-in entry [:run :run/room])))
+      (if (or (cancel-requested-entry? entry)
+              (contains? finish-statuses (get-in entry [:run :run/status])))
+        {:accepted? false :entry entry}
+        (let [entry' (-> entry
+                         (assoc-in [:run :run/status] :cancelling)
+                         (assoc :cancel-requested-nanos (System/nanoTime)))]
+          (swap! active assoc run-id (assoc entry' :cancel-hooks {}))
+          (notify! {:type :run/cancel-requested :run (public-entry entry')})
+          {:accepted? true :entry entry'})))))
 
 (defn- request-cancel!
+  "R7: record the request on the live Run (`:cancelling`, first time) and stop
+   its work: cancel its task (`own!`), or call the hooks of an interpreter
+   whose work is not a task. The Run ends once the work has joined (R9)."
   [run-id expected-room]
-  (let [entry
+  (let [[entry state]
         (locking lifecycle-lock
-          (when-let [entry (get @active run-id)]
-            (when (or (nil? expected-room)
-                      (= expected-room (get-in entry [:run :run/room])))
-              (if (or @(:cancelled? entry)
-                      ;; A two-phase finisher retains its execution lease only
-                      ;; to publish fork-local state. Teardown must wait for that
-                      ;; lease, not turn the already-durable outcome back into
-                      ;; `:cancelling` or interrupt its publication.
-                      (contains? finish-statuses
-                                 (get-in entry [:run :run/status])))
-                entry
-                (let [_ (reset! (:cancelled? entry) true)
-                      ;; when it was first asked, with the token, under the
-                      ;; lock: what tells a cancellation from a deadline
-                      now (System/nanoTime)
-                      _ (when (contains? @watched-cancel-times run-id)
-                          (swap! watched-cancel-times assoc run-id now))
-                      entry' (-> entry
-                                 (assoc-in [:run :run/status] :cancelling)
-                                 (assoc :cancel-requested-nanos now))]
-                  (swap! active assoc run-id entry')
-                  (notify! {:type :run/cancel-requested :run (public-entry entry')})
-                  entry')))))]
-    (when entry
-      (cancel-family! {:id (get-in entry [:run :run/room]) :ctx (:execution-context entry)} run-id))
-    ;; Never invoke interpreter code under lifecycle-lock: a hook may settle the
-    ;; Run, which takes the same lock. Repeated requests re-invoke idempotent
-    ;; hooks so a worker registered concurrently with the first request is not
-    ;; missed.
-    (doseq [hook (if (contains? finish-statuses
-                                (get-in entry [:run :run/status]))
-                   []
-                   (vals (:cancel-hooks entry)))]
-      (try
-        (hook)
-        (catch Throwable t
-          (tel/log! {:level :warn :id ::cancel-hook-failed
-                     :data {:run-id run-id :error (.getMessage t)}}
-                    "Run cancellation hook failed"))))
+          (when-let [entry (:entry (mark-cancel-requested! run-id expected-room))]
+            ;; A synchronous cancellation subscriber can finish the Run.
+            ;; Its request belongs only to the execution that received it.
+            [entry (when (identical? (:native-owner entry) (get-in @active [run-id :native-owner]))
+                     (apply-family-change! run-id (:native-owner entry) family/cancel))]))]
+    (forward-family-cancellation! (get-in entry [:run :run/room]) state)
+    ;; Never call into the engine or interpreter code under lifecycle-lock: a
+    ;; hook may settle the Run, which takes the same lock. A repeated request
+    ;; cancels the task again (idempotent). The first request claims the
+    ;; registered hooks. Later registrations observe the sticky request.
+    (when-not (contains? finish-statuses (get-in entry [:run :run/status]))
+      (when-let [h (:task entry)]
+        (try (spindel/cancel-task! h)
+             (catch Throwable t
+               (tel/log! {:level :debug :id ::cancel-task-refused
+                          :data {:run-id run-id :error (ex-message t)}}))))
+      (doseq [hook (vals (:cancel-hooks entry))]
+        (try
+          (hook)
+          (catch Throwable t
+            (tel/log! {:level :warn :id ::cancel-hook-failed
+                       :data {:run-id run-id :error (.getMessage t)}}
+                      "Run cancellation hook failed")))))
     (boolean entry)))
 
-(defn register-child-owner!
-  "Attach the executor's process-local child admission lease to a live Run."
-  [run-id own-child!]
+;; ---------------------------------------------------------------------------
+;; Runs owned by a task (R6, R7, R9)
+;;
+;; A Run's work is a task (`own!`). Cancelling the Run cancels the task
+;; (K1); the Run ends when two things are known: the task has joined (K3: it
+;; and everything it ran have stopped) and the Run's outcome (`settle!`: the
+;; work's own end, or the reply obligation's). Whichever comes second writes
+;; the end, from the host (R9), never from a finalizer in the body. A task
+;; that joined without an outcome was stopped: the Run is `:cancelled`.
+
+(defn- joined-end
+  "The end of a Run whose task joined without an outcome."
+  [entry]
+  (if (cancel-requested-entry? entry)
+    [:cancelled {:reason :cancel-requested}]
+    [:cancelled {:reason :abandoned}]))
+
+(defn- claim-end!
+  "Under the lifecycle lock: when Run `run-id`'s task has joined and its end is
+   known, claim writing it (once) and return `[status opts]`."
+  [run-id]
+  (locking lifecycle-lock
+    (let [entry (get @active run-id)]
+      (when (and entry (:joined? entry) (not (:ending? entry))
+                 ;; a reply carrying the Run's obligation is on its way: the
+                 ;; obligation's settlement is the outcome (R3)
+                 (or (:outcome entry) (not (:awaiting-reply? entry))))
+        (swap! active assoc-in [run-id :ending?] true)
+        (or (:outcome entry) (joined-end entry))))))
+
+(defn- end-if-ready! [run-id]
+  (when-let [[status opts] (claim-end! run-id)]
+    (finish-durably! run-id status opts)))
+
+(defn- joined!
+  "Under the lifecycle lock: live Run `run-id`'s task `h` has joined. Records
+   the join (`:joined-task`) on both paths; on the default path (not
+   `custom?`, no `:on-joined` owner) also `:joined?`, which lets the Run's end
+   be claimed (`claim-end!`); on the custom path the owner's own finisher is
+   the only one. Returns whether the Run is live."
+  [run-id h custom?]
+  (when (get @active run-id)
+    (swap! active update run-id #(cond-> (assoc % :joined-task h) (not custom?) (assoc :joined? true)))
+    true))
+
+(defn own!
+  "The work of live Run `run-id` is task `h` (a task handle), started for
+   it. Cancelling the Run cancels `h` (R7); a request made before is applied
+   at once (sticky). The Run ends once `h` has joined and its outcome is
+   known (`settle!`, R9). With `:on-joined`, the caller's owner ends the Run
+   itself instead: `(on-joined)` runs on the host once `h` has joined (a Job's
+   cleanup stages). Call it before the work can end. Returns true when the Run
+   is live."
+  ([run-id h] (own! run-id h nil))
+  ([run-id h {:keys [on-joined]}]
+   (let [entry (locking lifecycle-lock
+                 (when-let [entry (get @active run-id)]
+                   (when (:task entry)
+                     (throw (ex-info "A Run is owned by one task" {:type ::already-owned :run/id run-id})))
+                   (swap! active assoc-in [run-id :task] h)
+                   entry))]
+     (when entry
+       (when (cancel-requested-entry? entry)
+         (try (spindel/cancel-task! h) (catch Throwable _ nil)))
+       (spindel/on-joined h (fn []
+                              (let [live? (locking lifecycle-lock (joined! run-id h (some? on-joined)))]
+                                (cond
+                                  on-joined (host-scope/settle! on-joined)
+                                  live? (host-scope/settle! #(end-if-ready! run-id)))))))
+     (some? entry))))
+
+(defn- settle-decision!
+  "Under the lifecycle lock: record `[status opts]` as live Run `run-id`'s
+   outcome unless it has one; the first holds. `{:accepted? :task?}` (whether
+   this outcome was recorded, whether a task owns the Run), or nil when the Run
+   is not live."
+  [run-id status opts]
+  (when-let [entry (get @active run-id)]
+    (let [accepted? (nil? (:outcome entry))]
+      (when accepted?
+        (swap! active assoc-in [run-id :outcome] [status opts]))
+      {:accepted? accepted? :task? (boolean (:task entry))})))
+
+(defn settle!
+  "Record how live Run `run-id` ended: `status` (`:completed`, `:failed`,
+   `:cancelled`, `:waiting`) with `opts` as for `finish!`. The first outcome
+   holds. A Run owned by a task (`own!`) ends once the task has joined; one
+   without a task ends now (`finish-durably!`). Safe from a body: it never
+   blocks on a joined Run's end."
+  ([run-id status] (settle! run-id status {}))
+  ([run-id status opts]
+   (when-not (contains? finish-statuses status)
+     (throw (ex-info "Invalid run finish status"
+                     {:type ::invalid-finish-status :status status :run-id run-id})))
+   (let [opts (update opts :now #(or % (java.util.Date.)))
+         task? (:task? (locking lifecycle-lock (settle-decision! run-id status opts)))]
+     (cond
+       (nil? task?) nil
+       task? (when (:joined? (get @active run-id))
+               (host-scope/settle! #(end-if-ready! run-id)))
+       :else (finish-durably! run-id status opts)))
+   nil))
+
+(defn awaiting-reply!
+  "The work of live Run `run-id` handed a reply carrying its obligation to the
+   participant: its outcome is that obligation's settlement (`settle!` from
+   its callbacks), also when the work's task has already joined."
+  [run-id]
   (locking lifecycle-lock
     (when (get @active run-id)
-      (swap! active assoc-in [run-id :own-child!] own-child!)
-      true)))
+      (swap! active assoc-in [run-id :awaiting-reply?] true)))
+  nil)
 
-(defn register-settlement-observer!
-  "Attach read-only facts from the original native owner. Private callbacks
-   are never persisted, forked, or returned by Run snapshots."
-  [room run-id observe & [reconcile]]
-  (locking lifecycle-lock
-    (when-let [entry (get @active run-id)]
-      (when (and (= (:id room) (get-in entry [:run :run/room]))
-                 (identical? (:ctx room) (:execution-context entry)))
-        (swap! active update run-id assoc :settlement-observer observe :settlement-reconciler reconcile)
-        true))))
+(defn task
+  "The task owning live Run `run-id` (`own!`), or nil."
+  [run-id]
+  (:task (get @active run-id)))
 
 (defn observe-settlement
   "HOST read-only facts for this exact live Room incarnation. Missing native
@@ -1291,15 +1284,12 @@
    Expected launch/phase tokens are coordination facts, never permission. No
    new inference, grant, worker code or replacement Room may be supplied."
   [room run-id expected]
-  (when (or (simple/on-drain-thread?) (.get held-run) (Thread/holdsLock lifecycle-lock))
+  (when (or (spindel/in-run?) (.get held-run) (Thread/holdsLock lifecycle-lock))
     (throw (ex-info "Native settlement recovery requires an unlocked HOST worker" {:type ::engine-thread})))
-  (binding [ec/*execution-context* (:ctx room) ec/*spin-id* nil simple/*in-drain?* false]
-    (if (= :child-admission (:kind expected))
-      (reconcile-child-admission! room run-id expected)
-      (let [reconcile (locking lifecycle-lock (:settlement-reconciler (family-entry! room run-id)))]
-        (when-not reconcile
-          (throw (ex-info "Original native owner has no supported recovery adapter" {:type ::recovery-unavailable})))
-        (reconcile expected)))))
+  (if (= :child-admission (:kind expected))
+    (reconcile-child-admission! room run-id expected)
+    ;; a Run's own work is a task: nothing of it is held for recovery
+    (throw (ex-info "Original native owner has no supported recovery adapter" {:type ::recovery-unavailable}))))
 
 (defn with-owned-child!
   "Admit under the original live native Run family. Program supervisors attach
@@ -1310,23 +1300,28 @@
         (with-family-admission! room run-id admit-child!))))
 
 (defn register-cancel-hook!
-  "Register process-local `f` for targeted cancellation of a live Run. If a
-   cancellation request already won the race, invoke `f` immediately. Returns
-   true when the Run is still live, false after settlement."
+  "Register process-local `f` for targeted cancellation of a live Run whose
+   host adapter needs a wakeup. Use `own!` for the Run's task. Returns an
+   exact zero-argument withdrawal, or nil if the Run has ended. Reusing a
+   key replaces its previous registration. The withdrawal returns true if it
+   removed the hook before cancellation claimed it, false otherwise. A
+   request already made invokes `f` before registration returns."
   [run-id key f]
-  (let [cancelled?
+  (let [hook (fn [] (f))
+        entry
         (locking lifecycle-lock
           (when-let [entry (get @active run-id)]
-            (swap! active assoc-in [run-id :cancel-hooks key] f)
-            @(:cancelled? entry)))]
-    (when cancelled? (f))
-    (some? cancelled?)))
-
-(defn unregister-cancel-hook! [run-id key]
-  (locking lifecycle-lock
-    (when (get @active run-id)
-      (swap! active update-in [run-id :cancel-hooks] dissoc key)))
-  nil)
+            (when-not (contains? finish-statuses (get-in entry [:run :run/status]))
+              (when-not (cancel-requested-entry? entry)
+                (swap! active assoc-in [run-id :cancel-hooks key] hook))
+              entry)))]
+    (when entry
+      (when (cancel-requested-entry? entry) (hook))
+      (fn []
+        (locking lifecycle-lock
+          (if (identical? hook (get-in @active [run-id :cancel-hooks key]))
+            (do (swap! active update-in [run-id :cancel-hooks] dissoc key) true)
+            false))))))
 
 (defn cancel-run!
   "Request cooperative cancellation of exactly one live Run. Returns true when
@@ -1334,6 +1329,17 @@
   becomes `:cancelled` only when the executor acknowledges via `finish!`."
   [run-id]
   (request-cancel! run-id nil))
+
+(defn join-world-finish!
+  "Request cancellation of the Run that owns work world `world-id` and
+   join its physical use of that world. The witness is delivered before
+   settlement, so the Run can settle its own world."
+  [run-id world-id timeout-ms]
+  (let [{:keys [run world-finish]} (get @active run-id)]
+    (if (and (= world-id (:run/world run)) world-finish (not (realized? world-finish)))
+      (do (cancel-run! run-id)
+          (deref world-finish timeout-ms false))
+      true)))
 
 (defn cancel-room-run!
   "Request cancellation only when `run-id` is live in `room-id`. This is the

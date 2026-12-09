@@ -1,8 +1,14 @@
 (ns dvergr.model.chat-stream-test
-  "A response stream that goes quiet is closed and asked again, not waited on
-   until something above gives up."
+  "A response stream that goes quiet stalls its call (spec-v2 K5): the call is
+   cancelled and the stream closed, not waited on until something above gives
+   up."
   (:require [clojure.test :refer [deftest is testing]]
+            [dvergr.discourse.generation :as gen]
             [dvergr.model.chat :as chat]
+            [dvergr.runtime.ctx :as rctx]
+            [dvergr.runtime.host :as host]
+            [dvergr.runtime.host-scope :as host-scope]
+            [org.replikativ.spindel.core :as spindel]
             [dvergr.model.provider :as p]
             [dvergr.model.gateway :as gateway])
   (:import [java.io ByteArrayInputStream]
@@ -25,36 +31,92 @@
       (if (= "response.output_text.delta" type) (update state :content str (:delta event)) state))
     (extract-response [_ state] {:content (:content state) :stop-reason :end-turn})))
 
-(deftest a-stalled-stream-is-asked-again
+(defn- silent-stream
+  "Headers arrived, then nothing; closing it aborts the blocked read, as
+   closing an HTTP response body does."
+  [closed]
+  (proxy [java.io.InputStream] []
+    (read ([] (deref closed) (throw (java.io.IOException. "closed")))
+      ([_ _ _] (deref closed) (throw (java.io.IOException. "closed"))))
+    (close [] (deliver closed true))))
+
+(defn- with-stub-provider [make-request f]
+  (with-redefs-fn {#'dvergr.model.providers/ensure-initialized! (constantly nil)
+                   #'dvergr.model.registry/resolve-alias identity
+                   #'dvergr.model.registry/get-model! (constantly {:id "m" :provider :test-stream})
+                   #'dvergr.model.registry/supports? (constantly true)
+                   #'dvergr.model.registry/get-quirk (constantly nil)
+                   #'dvergr.model.providers/get-provider! (fn [_] (provider))
+                   #'dvergr.model.chat/make-request make-request}
+    f))
+
+(deftest a-stalled-stream-cancels-the-call-and-is-closed
   (let [calls (atom 0)
-        silent (fn []
-                 ;; headers arrived, then nothing; closing it aborts the
-                 ;; blocked read, as closing an HTTP response body does
-                 (let [closed (promise)]
-                   (proxy [java.io.InputStream] []
-                     (read ([] (deref closed) (throw (java.io.IOException. "closed")))
-                       ([_ _ _] (deref closed) (throw (java.io.IOException. "closed"))))
-                     (close [] (deliver closed true)))))]
-    (binding [chat/*stream-idle-ms* 300]
-      (with-redefs-fn {#'dvergr.model.providers/ensure-initialized! (constantly nil)
-                       #'dvergr.model.registry/resolve-alias identity
-                       #'dvergr.model.registry/get-model! (constantly {:id "m" :provider :test-stream})
-                       #'dvergr.model.registry/supports? (constantly true)
-                       #'dvergr.model.registry/get-quirk (constantly nil)
-                       #'dvergr.model.providers/get-provider! (fn [_] (provider))
-                       #'dvergr.model.chat/make-request
-                       (fn [& _]
-                         {:status 200
-                          :body (if (= 1 (swap! calls inc))
-                                  (silent)
-                                  (ByteArrayInputStream. (.getBytes events "UTF-8")))})}
+        closed (promise)
+        worker-exited (promise)
+        exited-before-interrupt (promise)
+        cancel! host-scope/cancel!
+        w (rctx/world)]
+    (try
+      (with-redefs-fn
+        {#'chat/calculate-backoff (constantly 0)
+         #'host-scope/cancel! (fn [scope]
+                                (let [result (cancel! scope)]
+                                  ;; Let the worker see the failed read before
+                                  ;; the host cancellation path interrupts it.
+                                  (deliver exited-before-interrupt (deref worker-exited 5000 false))
+                                  result))}
+        #(with-stub-provider
+           (fn [& _] (swap! calls inc) {:status 200 :body (silent-stream closed)})
+           (fn []
+             (let [t (spindel/with-world w
+                       (binding [chat/*stream-idle-ms* 300]
+                         (spindel/task (host/stall-bounded
+                                        (try
+                                          (chat/chat [{:role "user" :content "hi"}] {:model "m" :provider :test-stream})
+                                          (finally (deliver worker-exited true)))))))
+                   e (try (spindel/value t 10000 ::timeout) (catch clojure.lang.ExceptionInfo e e))]
+               (is (= ::host/stalled (:type (ex-data e))) (pr-str e))
+               (is (true? (spindel/await-joined t 5000 false)) "the call joined")
+               (is (realized? closed) "the stalled stream was closed")
+               (is (true? (deref exited-before-interrupt 5000 false)))
+               (is (= 1 @calls) "closing a stalled stream does not dispatch again")))))
+      (finally
+        (spindel/release-world! w)
+        (is (true? (spindel/await-complete w 5000 false)))))))
+
+(deftest a-stalled-generation-delivers-its-error
+  (let [closed (promise)
+        w (rctx/world)]
+    (try
+      (with-stub-provider
+        (fn [& _] {:status 200 :body (silent-stream closed)})
         (fn []
-          (let [started (System/currentTimeMillis)
-                r (chat/chat [{:role "user" :content "hi"}] {:model "m" :provider :test-stream})]
-            (testing "the second attempt's answer"
-              (is (= "ok" (:content r))))
-            (is (= 2 @calls) "the stalled stream was closed and the call made again")
-            (is (< (- (System/currentTimeMillis) started) 10000) "within the idle limit, not forever")))))))
+          (let [h (binding [chat/*stream-idle-ms* 300]
+                    (gen/future-handle w #(chat/chat [{:role "user" :content "hi"}]
+                                                     {:model "m" :provider :test-stream})))
+                v (spindel/value (:done h) 10000 ::timeout)]
+            (is (gen/error-result? v) (pr-str v))
+            (is (re-find #"timed out" (str (::gen/error v))))
+            ;; :done is delivered at once (Q8 (a)); the stalled call is
+            ;; closed by its cancellation right after
+            (is (true? (deref closed 5000 false))))))
+      (finally
+        (spindel/release-world! w)
+        (is (true? (spindel/await-complete w 5000 false)))))))
+
+(deftest a-stream-that-sends-is-read-to-its-end
+  (with-stub-provider
+    (fn [& _] {:status 200 :body (ByteArrayInputStream. (.getBytes events "UTF-8"))})
+    (fn []
+      (let [w (rctx/world)]
+        (try
+          (is (= "ok" (:content (spindel/value (spindel/with-world w
+                                                 (spindel/task (host/stall-bounded
+                                                                (chat/chat [{:role "user" :content "hi"}]
+                                                                           {:model "m" :provider :test-stream}))))
+                                               10000 ::timeout))))
+          (finally (spindel/release-world! w)))))))
 
 (defn- http-server [handler]
   (let [server (HttpServer/create (InetSocketAddress. "127.0.0.1" 0) 0)]

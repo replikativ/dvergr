@@ -3,7 +3,8 @@
    boundary, the conversation hosted by the Run in a forked world that is
    discarded after certification, experiments through `experiment/run` with
    resume. Scripted models replay the gold actions."
-  (:require [dvergr.test-support :as support]
+  (:require [dvergr.runtime.ctx :as rctx]
+            [dvergr.test-support :as support]
             [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
@@ -12,14 +13,17 @@
             [dvergr.agent.experiment :as experiment]
             [dvergr.agent.roster :as roster]
             [dvergr.agent.run :as run]
+            [dvergr.agent.room-context :as room-context]
             [dvergr.benchmarks.tau2.core :as t2]
+            [dvergr.benchmarks.tau2.episode :as episode]
             [dvergr.benchmarks.tau2.experiment :as tx]
             [dvergr.benchmarks.tau2.provider :as provider]
             [dvergr.discourse :as d]
             [dvergr.model.chat :as model-chat]
             [dvergr.room.registry :as registry]
             [dvergr.room.store.memory :as memory]
-            [org.replikativ.spindel.engine.core :as ec]))
+            [dvergr.runtime.preparation :as preparation]
+            [org.replikativ.spindel.core :as spindel]))
 
 (def ^:private checkout?
   (.exists (io/file t2/default-root "data/tau2/domains/telecom/db.toml")))
@@ -72,9 +76,9 @@
           caps (provider/capabilities dom {:user-fn (user-fn-for task)
                                            :agent-generate agent-generate})
           env (provider/environment-def dom "0" caps {:timeout-ms 60000})
-          room (d/make-room {:id :tau2/provider-retail :store (memory/make)})]
+          room (d/make-room {:ctx (rctx/world) :id :tau2/provider-retail :store (memory/make)})]
       (try
-        (binding [ec/*execution-context* (:ctx room)]
+        (spindel/with-world (:ctx room)
           (let [result @(evaluation/evaluate room (team) :gold env (:evaluator caps)
                                              {:world-setup (:world-setup caps)
                                               :protocol (:protocol caps)})
@@ -90,7 +94,9 @@
               (is (= :agent-stop (get-in attempt [:attempt/evidence :result :termination]))))
             (testing "the episode ran in a forked world that was discarded"
               (is (= :discarded (:run/settlement-status (run/run room (:run/id result)))))
-              (is (nil? (registry/lookup (:run/world result)))))
+              (let [world-id (get-in result [:run/result :run/world])]
+                (is (some? world-id))
+                (is (nil? (registry/lookup world-id)))))
             (testing "no Run is left alive"
               (is (empty? (run/active-runs (:id room)))))))
         (finally (d/close-room! room))))))
@@ -115,10 +121,10 @@
                                            :agent-generate agent-generate
                                            :judge-fn judge})
           env (provider/environment-def dom "108" caps {:timeout-ms 60000})
-          room (d/make-room {:id :tau2/provider-judge :store (memory/make)})]
+          room (d/make-room {:ctx (rctx/world) :id :tau2/provider-judge :store (memory/make)})]
       (is (some #{"NL_ASSERTION"} (get-in task ["evaluation_criteria" "reward_basis"])))
       (try
-        (binding [ec/*execution-context* (:ctx room)]
+        (spindel/with-world (:ctx room)
           (let [result @(evaluation/evaluate room (team) :gold env (:evaluator caps)
                                              {:world-setup (:world-setup caps)
                                               :protocol (:protocol caps)})
@@ -158,13 +164,13 @@
                 :candidates (roster/agents team)
                 :repetitions 1})
           run-exp (fn [room]
-                    (binding [ec/*execution-context* (:ctx room)]
+                    (spindel/with-world (:ctx room)
                       @(experiment/run room team exp
                                        {(evaluation/evaluator-ref (:evaluator caps)) (:evaluator caps)}
                                        {:world-setups {(evaluation/world-setup-ref (:world-setup caps)) (:world-setup caps)}
                                         :protocols {(evaluation/protocol-ref (:protocol caps)) (:protocol caps)}
                                         :resume? true})))
-          room (d/make-room {:id :tau2/provider-telecom :store (memory/make)})]
+          room (d/make-room {:ctx (rctx/world) :id :tau2/provider-telecom :store (memory/make)})]
       (try
         (let [first-run (run-exp room)]
           (is (= 2 (count (:attempts first-run))))
@@ -207,11 +213,11 @@
                 env (provider/environment-def dom "0" caps {:timeout-ms 120000})
                 team (tx/candidate-roster [{:id :dv :harness :dvergr :action-space action-space
                                             :model "claude-code-sonnet"}] dom)
-                room (d/make-room {:id (keyword "tau2" (str "provider-dv-" (name action-space)))
+                room (d/make-room {:ctx (rctx/world) :id (keyword "tau2" (str "provider-dv-" (name action-space)))
                                    :store (memory/make)})]
             (try
               (with-redefs [model-chat/chat (scripted-chat responses)]
-                (binding [ec/*execution-context* (:ctx room)]
+                (spindel/with-world (:ctx room)
                   (let [result @(evaluation/evaluate room team :dv env (:evaluator caps)
                                                      {:world-setup (:world-setup caps)
                                                       :protocol (:protocol caps)})
@@ -226,6 +232,97 @@
                     (is (empty? (run/active-runs (:id room)))))))
               (finally (d/close-room! room)))))))))
 
+(deftest the-greeting-phase-does-not-race-the-agent-s-first-preparation
+  ;; The customer answers the greeting at once, and the agent prepares its
+  ;; working context for that turn under a room lease. The interleaving held
+  ;; open deterministically: the episode's greeting phase runs while that
+  ;; first preparation holds its lease, and the preparation finishes only
+  ;; once the greeting phase is over. Reaching for the agent's context in the
+  ;; greeting phase faulted the episode here ("live participant
+  ;; preparation"); the REPL's namespace is installed by the first turn, so
+  ;; every tool call still reaches the graded log, and the first model call
+  ;; sees the greeting and the customer's plain reply, once each.
+  (if-not checkout?
+    (support/skip! "the-greeting-phase-does-not-race-the-agent-s-first-preparation: no ../tau2-bench checkout")
+    (let [dom (without-nl (t2/load-domain "retail"))
+          gold (get-in dom [:tasks "0" "evaluation_criteria" "actions"])
+          code (str "(doseq [[n a] " (pr-str (mapv (fn [{:strs [name arguments]}] [name arguments]) gold))
+                    "] ((ns-resolve 'tau2 (symbol n)) a))")
+          responses [{:content "" :usage usage
+                      :tool-calls [{:id "e1" :name "clojure_eval" :input {:code code}}]}
+                     {:content "Done. ###STOP###" :usage usage}]]
+      (doseq [action-space [:tools :repl]]
+        (testing (str action-space)
+          (let [responses (if (= :repl action-space)
+                            responses
+                            (conj (mapv (fn [{:strs [name arguments action_id]}]
+                                          {:content "" :usage usage
+                                           :tool-calls [{:id action_id :name name :input arguments}]})
+                                        gold)
+                                  {:content "Done. ###STOP###" :usage usage}))
+                caps (provider/capabilities dom {:user-fn (constantly {:content "I need help with an exchange."})})
+                env (provider/environment-def dom "0" caps {:timeout-ms 120000})
+                team (tx/candidate-roster [{:id :dv :harness :dvergr :action-space action-space
+                                            :model "claude-code-sonnet"}] dom)
+                room (d/make-room {:ctx (rctx/world) :id (keyword "tau2" (str "greeting-race-" (name action-space)))
+                                   :store (memory/make)})
+                preparing (promise)
+                greeted (promise)
+                ;; what each side saw when it stopped waiting for the other
+                lease-open-at-greeting (promise)
+                staged-after-greeting (promise)
+                first? (atom true)
+                seen (atom [])
+                chat (scripted-chat responses)
+                stage room-context/stage-ctx!
+                attach @#'episode/attach!]
+            (try
+              (with-redefs-fn
+                {#'model-chat/chat (fn [messages opts] (swap! seen conj messages) (chat messages opts))
+                 ;; the agent's first preparation, inside its lease: wait for
+                 ;; the greeting phase to be over
+                 #'room-context/stage-ctx!
+                 (fn [room agent-id & args]
+                   (when (and (= :agent agent-id) (compare-and-set! first? true false))
+                     (deliver preparing true)
+                     (deliver staged-after-greeting (deref greeted 30000 false)))
+                   (apply stage room agent-id args))
+                 ;; the greeting phase, once that preparation holds its lease
+                 #'episode/attach!
+                 (fn [episode & args]
+                   (let [candidate (apply attach episode args)]
+                     (update candidate :after-greeting
+                             (fn [after-greeting]
+                               (fn []
+                                 (deliver lease-open-at-greeting
+                                          (and (deref preparing 30000 false)
+                                               (boolean (seq (preparation/open-leases (:room episode))))))
+                                 (try (after-greeting) (finally (deliver greeted true))))))))}
+                (fn []
+                  (spindel/with-world (:ctx room)
+                    (let [result @(evaluation/evaluate room team :dv env (:evaluator caps)
+                                                       {:world-setup (:world-setup caps)
+                                                        :protocol (:protocol caps)})
+                          receipt (:attempt-receipt result)
+                          attempt (first (attempts/attempts room {:limit 10}))]
+                      (is (true? (deref lease-open-at-greeting 0 nil))
+                          "the greeting phase ran while the first preparation held its lease")
+                      (is (true? (deref staged-after-greeting 0 nil))
+                          "the first preparation finished only after the greeting phase")
+                      (is (= :completed (:attempt/status receipt)) (pr-str (:run/result result)))
+                      (is (= 1.0 (:attempt/reward receipt)))
+                      (is (= (count gold)
+                             (count (filter #(= :tool (:kind %))
+                                            (get-in attempt [:attempt/evidence :trajectory]))))
+                          "every tool call reached the graded log")
+                      (testing "the first model call sees the greeting and the plain reply, once each"
+                        (let [texts (mapv #(str (:content %)) (first @seen))]
+                          (is (= 1 (count (filter #{t2/first-agent-message} texts))) (pr-str texts))
+                          (is (= 1 (count (filter #{"I need help with an exchange."} texts))) (pr-str texts))))))))
+              (finally
+                (deliver greeted true)
+                (d/close-room! room)))))))))
+
 (deftest dvergr-candidate-provider-failure-is-a-fault
   ;; The candidate's provider fails; the customer is scripted and fine. The
   ;; episode must fault (re-run), not be graded as the model's failure.
@@ -235,10 +332,10 @@
           caps (provider/capabilities dom {:user-fn (constantly {:content "I need help with an exchange."})})
           env (provider/environment-def dom "0" caps {:timeout-ms 120000})
           team (tx/candidate-roster [{:id :dv :harness :dvergr :model "claude-code-sonnet"}] dom)
-          room (d/make-room {:id :tau2/provider-dv-outage :store (memory/make)})]
+          room (d/make-room {:ctx (rctx/world) :id :tau2/provider-dv-outage :store (memory/make)})]
       (try
         (with-redefs [model-chat/chat (fn [_ _] (throw (ex-info "HTTP 503 unavailable" {})))]
-          (binding [ec/*execution-context* (:ctx room)]
+          (spindel/with-world (:ctx room)
             (let [result @(evaluation/evaluate room team :dv env (:evaluator caps)
                                                {:world-setup (:world-setup caps)
                                                 :protocol (:protocol caps)})
@@ -246,6 +343,34 @@
               (is (not (experiment/verdict? attempt))
                   (pr-str (select-keys (:attempt/receipt attempt)
                                        [:attempt/status :attempt/reward])))
+              (is (empty? (run/active-runs (:id room))))
+              (is (some? result)))))
+        (finally (d/close-room! room))))))
+
+(deftest dvergr-repl-setup-failure-is-a-fault
+  ;; The first turn installs the REPL's `tau2` namespace; that failing is the
+  ;; harness's, not the model's: the episode faults (re-run), and the model is
+  ;; never called.
+  (if-not checkout?
+    (support/skip! "dvergr-repl-setup-failure-is-a-fault: no ../tau2-bench checkout")
+    (let [dom (without-nl (t2/load-domain "retail"))
+          caps (provider/capabilities dom {:user-fn (constantly {:content "I need help with an exchange."})})
+          env (provider/environment-def dom "0" caps {:timeout-ms 120000})
+          team (tx/candidate-roster [{:id :dv :harness :dvergr :action-space :repl :model "claude-code-sonnet"}] dom)
+          room (d/make-room {:ctx (rctx/world) :id :tau2/provider-dv-repl-setup :store (memory/make)})
+          calls (atom 0)]
+      (try
+        (with-redefs [episode/install-tau2-fns! (fn [& _] (throw (ex-info "SCI namespace install failed" {})))
+                      model-chat/chat (fn [_ _] (swap! calls inc) {:content "Done. ###STOP###" :usage usage})]
+          (spindel/with-world (:ctx room)
+            (let [result @(evaluation/evaluate room team :dv env (:evaluator caps)
+                                               {:world-setup (:world-setup caps)
+                                                :protocol (:protocol caps)})
+                  attempt (first (attempts/attempts room {:limit 10}))]
+              (is (not (experiment/verdict? attempt))
+                  (pr-str (select-keys (:attempt/receipt attempt)
+                                       [:attempt/status :attempt/reward])))
+              (is (zero? @calls) "the model is never called")
               (is (empty? (run/active-runs (:id room))))
               (is (some? result)))))
         (finally (d/close-room! room))))))
@@ -270,3 +395,76 @@
                                       dom)]
         (is (not= (:conversation/system-prompt-sha256 (meta-of team :a))
                   (:conversation/system-prompt-sha256 (meta-of team :b))))))))
+
+;; ---------------------------------------------------------------------------
+;; The candidate's own step bound
+
+(defn- limited-attempt
+  "The certified Attempt of a retail task 0 episode of candidate `spec`
+   (`tx/candidate-roster`) in an environment of `env-opts`
+   (`provider/environment-def`), the customer asking once, the reference
+   candidate's turns from `agent-generate`, the Dvergr candidate's from
+   `chat` (`model.chat/chat`)."
+  [spec env-opts {:keys [agent-generate chat]}]
+  (let [dom (without-nl (t2/load-domain "retail"))
+        caps (provider/capabilities dom (cond-> {:user-fn (constantly {:content "I need help with an exchange."})}
+                                          agent-generate (assoc :agent-generate (constantly agent-generate))))
+        env (provider/environment-def dom "0" caps (merge {:timeout-ms 120000} env-opts))
+        team (tx/candidate-roster [(assoc spec :id :limited :model "claude-code-sonnet")] dom)
+        room (d/make-room {:ctx (rctx/world) :id (keyword "tau2" (str "limited-" (random-uuid)))
+                           :store (memory/make)})]
+    (try
+      (with-redefs [model-chat/chat (or chat model-chat/chat)]
+        (spindel/with-world (:ctx room)
+          @(evaluation/evaluate room team :limited env (:evaluator caps)
+                                {:world-setup (:world-setup caps) :protocol (:protocol caps)})
+          (is (empty? (run/active-runs (:id room))))
+          (first (attempts/attempts room {:limit 10}))))
+      (finally (d/close-room! room)))))
+
+(deftest a-candidate-stops-at-its-step-bound-in-either-harness
+  (if-not checkout?
+    (support/skip! "a-candidate-stops-at-its-step-bound-in-either-harness: no ../tau2-bench checkout")
+    (let [{tool "name" args "arguments"}
+          (first (get-in (t2/load-domain "retail") [:tasks "0" "evaluation_criteria" "actions"]))
+          calls (atom 0)
+          ;; a tool call every model step, never a reply
+          busy (fn [_] (swap! calls inc)
+                 {:content "" :usage usage
+                  :tool-calls [{:id (str (random-uuid)) :name tool :arguments args}]})
+          busy-chat (fn [_ _] (swap! calls inc)
+                      {:content "" :usage usage
+                       :tool-calls [{:id (str (random-uuid)) :name tool :input args}]})]
+      (doseq [[harness opts] [[:reference {:agent-generate busy}] [:dvergr {:chat busy-chat}]]]
+        (testing (str harness ": its bound, the environment's override applied")
+          (reset! calls 0)
+          (let [a (limited-attempt {:harness harness :max-model-steps 50} {:max-model-steps 2} opts)
+                r (:attempt/receipt a)
+                m (:attempt/metrics r)]
+            (is (= :failed (:attempt/status r)) (pr-str (:failure m)))
+            (is (= :model-steps (:stopped-by m)))
+            (is (= {:kind :model :cause "model-step bound reached" :limit :max-model-steps} (:failure m)))
+            (is (= :max-model-steps (get-in a [:attempt/evidence :result :termination])))
+            (is (= 2 @calls) "two model steps: the third is not made")
+            (is (experiment/verdict? a) "a verdict, by default")))
+        (testing (str harness ": under :on-limit :fault, a fault")
+          (let [a (limited-attempt {:harness harness :max-model-steps 2} {:on-limit :fault} opts)]
+            (is (= :model-steps (get-in a [:attempt/receipt :attempt/metrics :stopped-by])))
+            (is (not (experiment/verdict? a))))))
+      (testing "tau2's own :max-steps ends the episode, not the candidate"
+        (let [a (limited-attempt {:harness :reference :max-model-steps 50} {:max-steps 4} {:agent-generate busy})
+              r (:attempt/receipt a)]
+          (is (= :completed (:attempt/status r)))
+          (is (= :max-steps (get-in a [:attempt/evidence :result :termination])))
+          (is (not (contains? (:attempt/metrics r) :stopped-by))))))))
+
+(deftest the-experiment-refuses-a-retired-limit
+  ;; the environment's limits are projected from the experiment's: the retired
+  ;; :on-timeout was dropped there, and a timeout certified by the default
+  ;; (no checkout needed: the refusal comes before any task is read)
+  (let [e (try (tx/run! {:domain {:domain "retail"} :task-ids ["0"] :candidates []
+                         :user-fn (constantly {:content "hi"})
+                         :limits {:max-steps 200 :max-errors 10 :on-timeout :verdict}})
+               nil
+               (catch clojure.lang.ExceptionInfo e e))]
+    (is (= :dvergr.agent.environment/retired-limit (:type (ex-data e))) (ex-message e))))

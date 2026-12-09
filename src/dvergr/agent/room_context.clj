@@ -17,7 +17,9 @@
      sent to the model.
    - Dedup is by message `:id` through a synchronized set, so a trigger already
      present in the seed and its live admission cannot appear twice."
-  (:require [dvergr.actors :as actors]
+  (:require [dvergr.sandbox.interpreters :as interpreters]
+            [org.replikativ.spindel.core :as spindel]
+            [dvergr.actors :as actors]
             [sci.core :as sci]
             [dvergr.sandbox :as sandbox]
             [dvergr.discourse :as d]
@@ -25,6 +27,7 @@
             [dvergr.agent.turn :as turn]
             [dvergr.chat.context :as chat-ctx]
             [dvergr.chat.schema :as schema]
+            [dvergr.room.run-traces :as run-traces]
             [dvergr.room.registry :as rreg]
             [dvergr.runtime.preparation :as preparation]
             [dvergr.room.store :as rstore]
@@ -32,12 +35,42 @@
             [dvergr.chat.accounting :as acct]
             [dvergr.system.db :as sdb]
             [dvergr.system.rooms :as srooms]
-            [org.replikativ.spindel.engine.core :as ec]
-            [taoensso.telemere :as tel]))
+            [taoensso.telemere :as tel]
+            [dvergr.sandbox.ns.data :as ns-data]))
 
 ;; [room-id agent-id] → {:chat-ctx ChatContext :seen java.util.Set
 ;;                       :execution-ctx ExecutionContext :sandbox-opts map}
 (defonce ^:private room-agent-ctxs (atom {}))
+
+(defn working-context?
+  "Whether `agent-id` has an SCI working context in `room`: an SCI
+   participant, which a `:ctx` fork projects (`fork-ctx!`) into the
+   interpreter forked for it at the fork's birth (`fork-plan`, copied by
+   `discourse/ctx-fork-room!`)."
+  [room agent-id]
+  (contains? @room-agent-ctxs [(:id room) agent-id]))
+
+(defn fork-plan
+  "The interpreter plan of a managed fork of `parent-room` (port step 6d
+   slice 1), taken under the parent's room lock: `mode` `:copy` pins each
+   working context's heap (its lineage key and exact revision) for an
+   `sci/fork` in the copy item and passes opted-in shares; `:share-only`
+   passes shares only (a conversational fork without participant cloning);
+   `:empty` passes nothing (Run and attempt worlds: an SCI boundary with no
+   ancestor entries)."
+  [parent-room mode]
+  (let [w (:ctx parent-room)]
+    (case mode
+      :empty {:pins [] :shares []}
+      {:pins (if (= :copy mode)
+               (vec (for [[[room-id _] {:keys [chat-ctx]}] @room-agent-ctxs
+                          :when (= room-id (:id parent-room))
+                          :let [key (:sci-component chat-ctx)
+                                rev (when key (interpreters/entry-rev key w))]
+                          :when rev]
+                      [key rev]))
+               [])
+       :shares (interpreters/share-plan w)})))
 
 (defn room-system-id
   "The system-db room UUID for `room`, or — for a FORK — its nearest provisioned
@@ -79,7 +112,7 @@
    durable record of the conversation (consistency contract point 1)."
   [chat-ctx msg]
   (let [entity (schema/create-message-entity (assoc msg :chat-id (:chat-id chat-ctx)))]
-    (binding [ec/*execution-context* (:spindel-ctx chat-ctx)]
+    (spindel/with-world (:spindel-ctx chat-ctx)
       (swap! (:messages-signal chat-ctx) conj entity))))
 
 (defn- with-system-prompt!
@@ -146,9 +179,9 @@
        ;; the append wait for the fully seeded cache publication instead of
        ;; observing an absent/partial entry and dropping a durable attention fact.
        (locking room-meta
-         (binding [ec/*execution-context* (if room?
-                                            (:ctx room-or-id)
-                                            ec/*execution-context*)]
+         (spindel/with-world (if room?
+                               (:ctx room-or-id)
+                               (spindel/current-world))
            (when (or (not room?) (rreg/admitted-incarnation? room-or-id))
              (when-let [{:keys [chat-ctx seen]} (get @room-agent-ctxs k)]
                ;; `reasoning` (the agent's OWN prior <think> trace) rides along so
@@ -168,7 +201,7 @@
                        acct/MICRODOLLARS-PER-DOLLAR))]
     (reduce (fn [n [[rid _] {:keys [chat-ctx]}]]
               (if (and (= rid room-id) chat-ctx)
-                (do (binding [ec/*execution-context* (:spindel-ctx chat-ctx)]
+                (do (spindel/with-world (:spindel-ctx chat-ctx)
                       (swap! (:budget-signal chat-ctx) assoc :total micro))
                     (inc n))
                 n))
@@ -339,7 +372,7 @@
    returned stage is usable only after `publish-staged!` accepts its exact
    captured cache entry. An unchanged sandbox reuses the existing interpreter."
   [room agent-id {:keys [system-prompt budget-dollars limit sandbox]} lease own-cleanup!]
-  (binding [ec/*execution-context* (:ctx room)]
+  (spindel/with-world (:ctx room)
     (let [k [(:id room) agent-id]
           previous (preparation/with-current! lease #(current-entry! room agent-id))
           have (set (get-in previous [:chat-ctx :sandbox-extensions]))
@@ -378,7 +411,7 @@
                     :title (str (name agent-id) "-" (name room-id))
                     :agent-id agent-id :budget-dollars budget-dollars
                     :db-conn (some-> room :store :conn)
-                    :kb-conn (some-> room-uuid srooms/room-kb-conn)
+                    :kb-conn (some->> room-uuid (srooms/room-kb-conn (:ctx room)))
                     :room-id room-uuid :room-runtime-id room-id
                     :room-incarnation (:incarnation room)
                     :allowed-domains (some-> (actors/lookup (sdb/get-conn) agent-id)
@@ -397,7 +430,8 @@
                  (chat-ctx/release-sci-in! old-cctx (:ctx room)))
                (when-let [cctx @owned]
                  (chat-ctx/release-sci-in! cctx (:ctx room))))))
-          (let [cctx (turn/new-working-ctx (assoc opts :own-cleanup! (fn [cctx] (reset! owned cctx) true)))
+          (let [cctx (turn/new-working-ctx (assoc opts :trace-conn (run-traces/ensure-connection! room (:chat-id opts))
+                                                  :own-cleanup! (fn [cctx] (reset! owned cctx) true)))
                 seen (java.util.Collections/synchronizedSet (java.util.HashSet.))]
             (when system-prompt
               (append-signal-only! cctx {:role :system :content system-prompt}))
@@ -405,7 +439,7 @@
               (append-inbound-to! cctx seen (:id m)
                                   (or (:role m) (if (= agent-id (:from m)) :assistant :user))
                                   (:content m)
-                                  (when (not= agent-id (:from m))
+                                  (when-not (or (= agent-id (:from m)) (get-in m [:metadata :plain?]))
                                     (display-name room (:from m)))
                                   (:ts m)
                                   (when (= agent-id (:from m)) (:reasoning m))))
@@ -421,9 +455,11 @@
     (throw (ex-info "Working context changed during preparation"
                     {:type ::stale-context-preparation})))
   (when expected-interpreter
-    (sandbox/replace-spindel-sci-context! (:execution-ctx entry)
-                                          (:sci-component (:chat-ctx entry))
-                                          expected-interpreter interpreter))
+    ;; a staged fork of the interpreter (`stage-ctx!` added extensions)
+    ;; replaces the registered one; the old one retires
+    (interpreters/replace! expected-interpreter interpreter (:execution-ctx entry))
+    ;; its background inference jobs move with it (cancelled on its release)
+    (ns-data/adopt-foerster-session! expected-interpreter interpreter))
   (when published? (reset! published? true))
   (swap! room-agent-ctxs assoc key entry)
   (when system-prompt
@@ -447,7 +483,7 @@
     ;; Room forking and unregister hold the same monitor. Cache reads belong
     ;; inside it too: a returned handle must remain live through this boundary.
     (d/with-room-lock room
-      (binding [ec/*execution-context* (:ctx room)]
+      (spindel/with-world (:ctx room)
         (let [sandbox (if (= :participant sandbox)
                         ;; read here, not by the caller: a declaration read
                         ;; before waiting for the monitor may be stale
@@ -475,17 +511,15 @@
                      :title          (str (name agent-id) "-" (name room-id))
                      :agent-id       agent-id
                      :budget-dollars budget-dollars
-                        ;; RF5 S4: the cost ledger (account-usage!) writes to THIS
-                        ;; room's own msgs store — per-room, fork-aware — not the
-                        ;; legacy chat-db. nil ⇒ create-chat-context auto-resolves
-                        ;; (room-less fallback only).
+                     ;; A storeless room owns its chat ledger. Only an actual
+                     ;; room database is exposed as the agent's room capability.
                      :db-conn        (some-> room :store :conn)
                         ;; The agent's sandbox reaches its room's OWN knowledge base
                         ;; (fork-aware) through `dvergr.room/*kb*` — resolved here
                         ;; under the room's bound ctx (so a fork hands the branched
                         ;; KB). nil for room-less ctxs. The sandbox must NEVER touch
                         ;; system-db for knowledge; this is how the room KB gets in.
-                     :kb-conn        (some-> room-uuid srooms/room-kb-conn)
+                     :kb-conn        (some->> room-uuid (srooms/room-kb-conn (:ctx room)))
                      :room-id        room-uuid
                        ;; Room registry identity is distinct from the system-db
                        ;; UUID above. SCI's agent-programming surface needs the
@@ -517,7 +551,8 @@
                      room k acquisition cleanups
                      (fn [entry] (when-not @published? (release-entry! entry))))
                     cctx (turn/new-working-ctx
-                          (assoc sandbox-opts :own-cleanup!
+                          (assoc sandbox-opts :trace-conn (run-traces/ensure-connection! room (:chat-id sandbox-opts))
+                                 :own-cleanup!
                                  (fn [cctx] (vreset! acquired cctx) true)))
                     bound-sandbox-opts (assoc sandbox-opts
                                               :capability-id (:capability-id cctx))
@@ -539,7 +574,9 @@
                                         (or (:role m) (if (= agent-id (:from m)) :assistant :user))
                                         (:content m)
                                         ;; author nil for the agent's own history
-                                        (when (not= agent-id (:from m))
+                                        ;; and for a plain message (read as sent,
+                                        ;; as live admission does)
+                                        (when-not (or (= agent-id (:from m)) (get-in m [:metadata :plain?]))
                                           (display-name room (:from m)))
                                         (:ts m)
                                         ;; feed back only the agent's own reasoning
@@ -598,16 +635,15 @@
                                 {:type ::incomplete-projection :room-id (:id child-room)
                                  :agent-id agent-id})))
               (:chat-ctx entry))
-            (when (try
-                    (chat-ctx/sci-context-in chat-ctx (:ctx child-room))
-                    true
-                    (catch clojure.lang.ExceptionInfo _ false))
-              (let [room-uuid (binding [ec/*execution-context* (:ctx child-room)]
+            ;; the child world's own interpreter (copied at the `:ctx`
+            ;; fork's birth, `discourse/ctx-fork-room!`)
+            (when (chat-ctx/sci-context-in chat-ctx (:ctx child-room))
+              (let [room-uuid (spindel/with-world (:ctx child-room)
                                 (room-system-id child-room))
                     child-opts (assoc sandbox-opts
                                       :execution-ctx (:ctx child-room)
                                       :db-conn (some-> child-room :store :conn)
-                                      :kb-conn (some-> room-uuid srooms/room-kb-conn)
+                                      :kb-conn (some->> room-uuid (srooms/room-kb-conn (:ctx child-room)))
                                       :room-id room-uuid
                                       :room-runtime-id (:id child-room)
                                       :room-incarnation (:incarnation child-room)
@@ -640,8 +676,7 @@
    throughout this operation; this helper never disposes that substrate."
   [parent-room child-room]
   (let [unpublished! (fn []
-                       (when (binding [ec/*execution-context* (:ctx parent-room)]
-                               (rreg/lookup (:id child-room)))
+                       (when (rreg/lookup (:id child-room))
                          (throw (ex-info "Constructor cleanup refuses a published Room"
                                          {:type ::published-construction :room-id (:id child-room)}))))
         entries (d/with-room-lock child-room
@@ -677,10 +712,10 @@
          room-id (if explicit-room (:id explicit-room) room-or-id)
          k [room-id agent-id]
          cached (get @room-agent-ctxs k)
-         execution-ctx (or (:ctx explicit-room) (:execution-ctx cached) ec/*execution-context*)
+         execution-ctx (or (:ctx explicit-room) (:execution-ctx cached) (spindel/current-world))
          room (or explicit-room
                   (when execution-ctx
-                    (binding [ec/*execution-context* execution-ctx] (rreg/lookup room-id))))
+                    (rreg/lookup room-id)))
          detach! (fn []
                    (when-not (and if-absent? room (contains? @(:participants room) agent-id))
                      (when room (preparation/assert-agent-quiescent! room agent-id))
@@ -691,8 +726,7 @@
                          (throw (ex-info "Cached context has no Room cleanup owner"
                                          {:type ::missing-cleanup-owner :room-id room-id
                                           :agent-id agent-id})))
-                       (when-not (and (binding [ec/*execution-context* (:ctx room)]
-                                        (rreg/admitted-incarnation? room))
+                       (when-not (and (rreg/admitted-incarnation? room)
                                       (nil? (:dvergr/fork-transfer-state @(:meta room))))
                          (throw (ex-info "Context retirement admission is closed"
                                          {:type ::preparation/admission-closed :room-id room-id})))
@@ -756,3 +790,18 @@
 ;; transaction prevents stale scheduler/MCP callers from recreating a component
 ;; after a post-unregister key snapshot.
 (rreg/add-pre-unregister-hook! ::close-room-contexts close-room-contexts!)
+(interpreters/set-room-cleanup! close-room-contexts!)
+
+;; A world's completion signals this owner (port step 6d slice 1): the
+;; working contexts realized in that world clean their extensions and
+;; scratch first, then its interpreter entries are released (retired
+;; off-gate once no capture lease holds them).
+(interpreters/set-cleanup-owner!
+ (fn [w]
+   (doseq [[_ {:keys [chat-ctx execution-ctx]}] @room-agent-ctxs
+           :when (identical? w execution-ctx)]
+     (try (chat-ctx/release-sci-in! chat-ctx w)
+          (catch Throwable t
+            (tel/log! {:level :warn :id ::completion-cleanup-failed :data {:error (ex-message t)}}
+                      "A completed world's working-context cleanup failed"))))
+   (interpreters/release-world-entries! w)))

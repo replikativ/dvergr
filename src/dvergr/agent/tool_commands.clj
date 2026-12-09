@@ -22,8 +22,7 @@
             [dvergr.discourse.commands :as commands]
             [dvergr.agent.room-context :as room-context]
             [dvergr.chat.context :as chat-context]
-            [dvergr.tools :as tools]
-            [org.replikativ.spindel.engine.core :as ec]))
+            [dvergr.tools :as tools]))
 
 ;; tool name → the primary string parameter the raw arg maps to. Only
 ;; single-dominant-string tools are exposed (a clean `<agent> <one-string>`
@@ -67,9 +66,9 @@
             (str/blank? arg) (say (str "Usage: /" tool-name " <agent> <" (name param-kw) ">"))
             :else
             (if-let [cc (room-context/lookup (:id room) aid)]
-              ;; Bind the ROOM's ctx so the tool's dh/git/bash hit the room's
-              ;; world — in a fork, the fork's branch (isolation for free).
-              (binding [ec/*execution-context* (:ctx room)]
+              ;; `:execution-ctx` names the ROOM's world, so the tool's
+              ;; dh/git/bash hit it — in a fork, the fork's branch.
+              (do
                 (let [tool     (get @tools/registry tool-name)
                       tool-ctx (tools/make-context
                                 {:chat-ctx      cc

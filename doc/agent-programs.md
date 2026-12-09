@@ -52,20 +52,20 @@ compose the same Run-producing or provider-free programs with `spindel.work`:
 
 ```clojure
 (require '[spindel.work :as work]
-         '[org.replikativ.spindel.spin.cps :refer [spin]]
-         '[org.replikativ.spindel.effects.await :refer [await]])
+         '[org.replikativ.spindel.core :refer [task await]])
 
 (def revisions
   (work/latest
    (fn [request]
-     (work/task
-       ;; This body may await Spins, hire agents, query the room, or update
-       ;; fork-local state. Every accepted request gets fresh Spin identity.
+     (task
+       ;; This body may await tasks, query the room, or update fork-local
+       ;; state; starting a Run (`hire!`) is a top-level operation. Every
+       ;; accepted request runs as its own task, a child of the controller.
        (solve request)))))
 
 (work/submit! revisions message-id request)
 (work/close! revisions)
-@(spin (await (work/completion revisions)))
+@(work/completion revisions)
 ```
 
 Choose policy from semantics rather than from an LLM loop shape:
@@ -103,8 +103,7 @@ Inside a room-bound agent sandbox:
 
 ```clojure
 (require '[dvergr.agent :as agent]
-         '[org.replikativ.spindel.spin.cps :refer [spin]]
-         '[org.replikativ.spindel.effects.await :refer [await]])
+         '[org.replikativ.spindel.core :refer [task await]])
 
 (let [team (-> (agent/roster {:id :investigation})
                (agent/make-agent
@@ -117,15 +116,16 @@ Inside a room-bound agent sandbox:
                  :program {:kind :echo}}))
       analyst (agent/hire! team :analyst {:task "inspect the claim"})
       reviewer (agent/hire! team :reviewer {:task {:claim 42}})]
-  @(spin
-     {:evidence (-> (await (agent/result-spin analyst)) :run/value)
-      :review   (-> (await (agent/result-spin reviewer)) :run/value)}))
+  @(task
+     {:evidence (-> (await (agent/result analyst)) :run/value)
+      :review   (-> (await (agent/result reviewer)) :run/value)}))
 ```
 
 `roster`, `make-agent`, and `revise-agent` have no bang because they are pure:
 each returns a new value and leaves its input unchanged. `hire!` has a bang
 because it admits a durable `:agent-task` Run, posts the precise trigger, and
-starts its Spin in the current Room. Admission is synchronous and
+starts its task in the current Room. It is a top-level operation: inside a
+task or spin body it refuses (so do model calls, HTTP and shell commands). Admission is synchronous and
 durability-first: once `hire!` returns, `observe` and `cancel!` can address the
 Run without a startup race. If trigger persistence or spawning fails, the
 already-admitted Run is durably failed.
@@ -138,10 +138,13 @@ child from returning resources into an already-settled parent wallet. Long-lived
 ambient work will require an explicit detached/service operation with its own
 durable owner and resource grant; dropping a handle is not detachment.
 
-Use `await` on `(agent/result-spin handle)` inside `spin`. This is a passive
-observer: several branches may await one Run, and cancelling one observation
-does not cancel the shared work. Use `(agent/owned-result-spin handle)` for a
-race arm whose loss should cancel the hired Run. The opaque handle does not
+Use `await` on `(agent/result handle)` inside a task (or `@` at the top level).
+This is a passive observer: several branches may await one Run, and cancelling
+one observation does not cancel the shared work. `(agent/owned-result handle)`
+owns the Run: when it ends without the result, the Run is cancelled.
+`(agent/race-runs a b …)` returns the first result and cancels the other Runs
+(`spindel.comb/race` never cancels a task passed in). `task` is one-shot work;
+`spin` is a cached computation that may re-run, so keep side effects in tasks. The opaque handle does not
 pretend to implement Spindel's graph protocol; the explicit distinction keeps
 ownership and dependency tracking visible in the owning fork. Dereference is
 available at a REPL or test boundary, but workflow code should stay
@@ -151,8 +154,9 @@ The handle supports:
 
 ```clojure
 (agent/run-id handle)        ; durable UUID
-(agent/result-spin handle)   ; passive observer Spin; safe to share
-(agent/owned-result-spin handle) ; owning race arm; losing cancels the Run
+(agent/result handle)        ; passive result deferred; safe to share
+(agent/owned-result handle)  ; owning task; ending without the result cancels the Run
+(agent/race-runs a b)        ; first result; the other Runs are cancelled
 (agent/observe handle)       ; durable Run projection
 (agent/cancel! handle)       ; targeted cooperative cancellation
 ```
@@ -175,16 +179,16 @@ ordinary immutable program data:
               :timeout-ms 10000}}))
 
 (def work (agent/hire! team :driver {:task {:claim 42} :settlement :discard}))
-@(agent/result-spin work)
+@(agent/result work)
 ```
 
 The entrypoint receives the task followed by the optional argument vector's
 elements. Inputs are passed as data, not interpolated into executable source.
-It returns portable data synchronously; a pending Spin, RunHandle, function,
-atom or record is not a result. Finite lazy sequences are realized inside the
-SCI context. Orchestration may await owned child result Spins from this native
-worker boundary, or compose `spin`/`await` and dereference the outer Spin here;
-it must never block inside a Spin body.
+It returns portable data synchronously; a pending task or computation,
+RunHandle, function, atom or record is not a result. Finite lazy sequences are
+realized inside the SCI context. Orchestration may await owned child results
+from this native worker boundary, or compose `task`/`await` and dereference the
+outer task here; it must never block inside a body.
 
 The interpreter uses the same fork-local working context, namespace extensions,
 effects, child ownership and resource ledger as the LLM interpreter. Direct
@@ -229,7 +233,7 @@ the same Run boundary:
                        :max-model-steps 32
                        :budget-dollars 0.50}})
       work (agent/hire! team :analyst {:task "Test the strongest contrary case"})]
-  @(spin (await (agent/result-spin work))))
+  @(agent/result work))
 ```
 
 Every hire opens a cheap isolated Run world. The orchestration graph, trigger,
@@ -253,14 +257,21 @@ context assembly, compaction, tool dispatch, SCI isolation, cancellation,
 activity messages, and Run settlement; providers—including Codex and Claude
 subscription transports—only supply model responses.
 
-`:max-model-steps` bounds automatic model/effect integration (default 32,
+`:max-model-steps` bounds automatic model/effect integration (default 128,
 maximum 256). A step is one provider exchange, not a conversational turn and
 not Dvergr's scheduling clock. Reactive attention may queue, merge, observe,
 fork, or switch work around these discrete transport boundaries.
 `:budget-dollars` is still a provider-loop ceiling (default $1), not itself a
-Kontor debit. When it is exceeded after a tool-bearing model step, the Run
-settles as `:waiting` with reason `:budget-exhausted`; no process remains active,
-and its partial world is retained for review. Connecting measured provider usage
+Kontor debit. When it is exceeded after a tool-bearing model step, an interactive
+Run settles as `:waiting` with reason `:budget-exhausted`; no process remains active,
+and its partial world is retained for review. A Run under deferred settlement (an
+evaluation) has no one to raise it: it fails with `{:kind :model :cause "budget
+exhausted" :limit :budget-dollars}`, which its evaluation scores like a step-bound
+stop (`:stopped-by :budget`,
+[evaluation-model.md](evaluation-model.md#what-is-certified)). The summary an
+automatic compaction asks for is one of the Run's model calls: its bill counts
+against the budget once, and a summary that spends what was left ends the step
+before the candidate's model is called again. Connecting measured provider usage
 to the Run's conserved wallet is a separate next contract.
 
 ## Conserved resource delegation
@@ -291,7 +302,7 @@ authority:
                          {:task "Inspect the evidence"
                           :resources {"microUSD" 250000}})]
   {:remaining (agent/balance)
-   :result (await (agent/result-spin child))})
+   :result (await (agent/result child))})
 ```
 
 Coordinates are extensible strings; `"microUSD"` is merely the first installed
@@ -384,7 +395,7 @@ children, and `:llm` children only when their `:resources` fund their provider
 calls: microdollars and model dispatch admissions
 (`dvergr.resource/funded-grant?`), split from the hiring Run's wallet. Such a
 child's calls are admitted from its own grant and each dispatch reserves a bound
-of its cost before it leaves (`dvergr.resource/reserve-dispatch!`), so the
+of its cost before it leaves (`dvergr.resource.dispatch/reserve-dispatch!`), so the
 parent's grant bounds what the child can spend; what it leaves returns to the
 parent. A child may be hired with a `:role` (`:candidate`, `:judge`, ...): `split`
 divides a grant among roles, and `spend-by-role` sums what the current Run's
@@ -413,7 +424,7 @@ Room, or supplies a Run UUID to inspect exactly that subtree.
 
 ```clojure
 (let [child (agent/hire! team :analyst {:task :renewal-risk})
-      _     (await (agent/result-spin child))
+      _     (await (agent/result child))
       view  (agent/inspect)]
   {:actors   (mapv :run/actor (:observation/runs view))
    :frontier (:observation/frontier view)
@@ -552,24 +563,16 @@ repetition count:
                    :dataset dataset
                    :candidates [(agent/lookup team :codex)
                                 (agent/lookup team :claude)]
-                   :repetitions 5})
-      ;; Allocate operation-scoped cleanup authority before realization so it
-      ;; remains available when the Experiment fails or is cancelled.
-      cleanup-group (evaluation/cleanup-group)]
-  (try
-    ;; Host code supplies exact trusted Evaluator capabilities.
-    @(experiment/run room team experiment evaluator-map
-                     {:parallelism 2 :max-attempts 100
-                      :cleanup-group cleanup-group})
-    (finally
-      (evaluation/await-cleanups-for! room cleanup-group))))
+                   :repetitions 5})]
+  (org.replikativ.spindel.core/value
+   (experiment/run room team experiment evaluator-map
+                   {:parallelism 2 :max-attempts 100})))
 ```
 
-Omitting `:cleanup-group` deliberately makes detached evaluation cleanup
-Room-owned. This is convenient for a single-operation ephemeral Room, whose
-owner joins all work with `evaluation/await-cleanups!` before teardown. Shared
-Rooms should allocate a group before starting each operation and join that exact
-group in `finally`, so another operation's work or failure is never consumed.
+The host supplies the evaluator map. For asynchronous use, keep the task
+returned by `experiment/run`. Cancelling that task cancels its child cells.
+Use `org.replikativ.spindel.core/on-joined` to observe physical completion
+before releasing resources that those cells use.
 
 Dataset and experiment construction is pure and available inside SCI. Execution
 and reward certification are host-only: an agent can propose the benchmark it
@@ -771,9 +774,9 @@ The evaluation path follows the same placement rule end to end:
 
 | State | Representation |
 |---|---|
-| workflow dependency, awaiting, cancellation | Spin nodes and continuations in the execution context |
-| changing beliefs, populations, queues, or search policy | Spindel signals/runtime atoms in the execution context |
-| Room, Run, message, ledger, and certified Attempt facts | the Datahike Yggdrasil system registered in that context |
+| workflow dependency, awaiting, cancellation | tasks, computations and their continuations in the Room's world |
+| changing beliefs, populations, queues, or search policy | Spindel signals and world state in that world |
+| Room, Run, message, ledger, and certified Attempt facts | the Datahike Yggdrasil system registered in that world |
 | files and other world substrates | their registered Yggdrasil systems |
 | Roster, AgentDef, EnvironmentDef, evidence, receipt | immutable values flowing through Spins |
 | provider stream, native worker, verifier function, live Run/Fork handle | process-local capability, never semantic or portable state |
@@ -788,16 +791,22 @@ facts; it introduces no lifecycle, clock, mutable cell, or settlement authority.
 Probabilistic programs (foerster's inference, run on Spindel worlds) run in
 fresh worlds by default (`:world-policy :fresh`). A fresh world has no room
 state: a model there that calls a sandbox capability fails instead of acting on
-the room. A model that needs room state passes `{:world-policy :fork}`; then
-each particle and resampling descendant owns a canonical Yggdrasil fork, at
-the cost of a fork per particle. Before a result crosses into SCI, Dvergr removes the
+the room. A model can pass `{:world-policy :fork}` to inherit
+Spindel world state. In the pinned engine a savepoint branch has no writable
+Geschichte workspace. To try candidate edits, return choices from inference
+and run each edit in a discardable Dvergr Run with a managed workspace.
+See [nested repair experiments](trajectory-semantics.md#trying-edits-inside-another-agents-experiment).
+Before a result crosses into SCI, Dvergr removes the
 execution contexts and exposes only portable results, weights, statistics, and
 world descriptors. `infer/predict` likewise receives values rather than native
 contexts. For example:
 
+A model is a function of no arguments returning a task (each particle calls it
+in its own world; `sample`/`observe` need a task body):
+
 ```clojure
-(spin
-  (let [posterior (await (infer/smc-infer (scenario-model) 64 {:world-policy :fork}))]
+(task
+  (let [posterior (await (infer/smc-infer scenario-model 64 {:world-policy :fork}))]
     {:values  (infer/values posterior)
      :weights (infer/log-weights posterior)
      :ess     (infer/ess posterior)
@@ -843,10 +852,10 @@ durable or reviewable meaning still belongs in Room substrates and Run/effect
 records.
 
 A RunHandle is intentionally not durable state and should not be stored inside
-an AgentDef. Its awaitable result/cache belongs to the Spindel execution graph;
+an AgentDef. Its awaitable result belongs to the Room's Spindel world;
 provider streams and cancellation capabilities remain process-local. The
 completion value and admission fence are allocated in the Room's Spindel
-context, so those runtime values follow copy-on-write fork semantics. The live
+world, so those runtime values follow copy-on-write fork semantics. The live
 Run registry is likewise an explicitly process-local control plane, not
 workflow state: moving only one token into a forkable cell would not make native
 handles serializable or restorable. Durable meaning belongs to the Room's
@@ -854,7 +863,7 @@ messages, Run projection, artifacts, and later
 effect receipts. Rehydrate those facts and construct fresh live handles rather
 than serializing a native handle.
 
-A live handle is confined to the Spindel execution-context fork that created it.
+A live handle is confined to the Spindel world (fork) that created it.
 Using it from a child or sibling fork fails explicitly: observe the durable Run
 facts there, or start a branch-local Run. A future cross-context result bridge
 must copy values deliberately rather than sharing continuations across forks.

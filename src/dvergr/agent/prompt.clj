@@ -12,7 +12,9 @@
    room can flip between /plan and /build between turns. `planning-mode-guideline`
    lives here as the canonical text for that appender."
   (:require [clojure.string :as str]
-            [dvergr.orchestration.skills :as skills]))
+            [dvergr.orchestration.skills :as skills]
+            [dvergr.sandbox :as sandbox]
+            [dvergr.sandbox.workspace :as workspace]))
 
 (def tool-use-guideline
   "Operational guideline appended to every tool-bearing agent's system prompt.
@@ -150,22 +152,19 @@
    `:env-lookup` (optional, fn [env-key] -> value-or-nil) is threaded through to
    `skills/inject-skills`, defaulting to a `System/getenv` lookup when omitted,
    so an embedder can gate skill eligibility on its own env source. The dynamic
-   planning-mode guideline is appended elsewhere (per turn). sandbox pointer
-   via requiring-resolve to avoid a cycle."
+   planning-mode guideline is appended elsewhere (per turn)."
   [base-prompt {:keys [tools isolation room-dir env-lookup profile]}]
   (let [names   (mapv tool-name-str (if (map? tools) (keys tools) (or tools [])))
         nameset (set names)
         eval?   (contains? nameset "clojure_eval")
         workflow? (= :workflow profile)
-        ;; When not pinned, resolve the current room's sandbox-repo best-effort
-        ;; (nil at the daemon root / no room ctx → global skills only), so an
-        ;; agent assembled within a room sees that room's own skills.
-        room-dir (or room-dir
-                     (try ((requiring-resolve 'dvergr.sandbox.workspace/workspace-root))
-                          (catch Throwable _ nil)))]
+        room-dir (or room-dir (workspace/workspace-root))]
     (cond-> (skills/inject-skills
              (if workflow?
-               base-prompt
+               (str base-prompt "\n\n"
+                    (if (seq nameset)
+                      (str "Use only these Dvergr tools for this Run: " (str/join ", " (sort nameset)) ".")
+                      "This Run has no tools. Answer directly."))
                (str discourse-preamble "\n\n---\n\n" base-prompt))
              names room-dir (or env-lookup #(System/getenv (name %))))
       isolation     (str "\n\n## Runtime\n\nIsolation: " (name isolation)
@@ -175,7 +174,7 @@
       (seq nameset) (str "\n\n" (if workflow?
                                   workflow-tool-use-guideline
                                   tool-use-guideline))
-      eval?         (str "\n\n" @(requiring-resolve 'dvergr.sandbox/sandbox-prompt-pointer))
+      eval?         (str "\n\n" sandbox/sandbox-prompt-pointer)
       ;; The workspace's own AGENTS.md (stdlib map + intake catalog +
       ;; copy-a-source pattern) — the AGENTS.md/CLAUDE.md convention. Without
       ;; it agents don't know the dvergr/intake/* library exists and reinvent
@@ -183,7 +182,7 @@
       ;; eval? (only eval-capable agents have a workspace).
       (and eval? room-dir)
       (as-> prompt
-            (if-let [guide ((requiring-resolve 'dvergr.sandbox.workspace/workspace-guide)
+            (if-let [guide (workspace/workspace-guide
                             room-dir)]
               (str prompt "\n\n## Your workspace guide (AGENTS.md)\n\n" guide
                    "\n\nFor a data/intake task START HERE: read the closest "

@@ -6,6 +6,7 @@
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
+            [clojure.tools.cli :as cli]
             [dvergr.agent.experiment.runner :as runner]
             [dvergr.catalog.room :as room-wf]
             [dvergr.catalog.room-run :as room-run]
@@ -15,6 +16,7 @@
             [dvergr.model.chat :as model-chat]
             [dvergr.model.providers :as providers]
             [dvergr.ops :as ops]
+            [dvergr.substrate.log :as log]
             [dvergr.substrate.paths :as paths]
             [dvergr.test-support]))
 
@@ -178,6 +180,18 @@
     (is (= 1 (:failed-cells failed)) "one selected case, one cell")
     (is (str/includes? (:report failed) "**Incomplete:**"))))
 
+(deftest retry-receipts-cannot-hide-a-cell-with-unpredicted-inputs
+  (let [home (tmp "dvergr-room-run-home-")
+        b (room-wf/bundle "competitors" room-test/files)
+        calls (atom 0)]
+    ;; Each attempt earns a verdict for inputs other than those admitted.
+    ;; Two attempts across a retry still leave exactly one unfinished cell.
+    (with-redefs [dvergr.agent.experiment/inputs-id (constantly (random-uuid))]
+      (let [r (bench! (writer calls "Wato") b home :repetitions 1)]
+        (is (= 4 @calls))
+        (is (nil? (:scorecard r)))
+        (is (= 1 (:failed-cells r) (get-in r [:job :result :failed-cells])))))))
+
 (deftest refused-cells-are-not-retried-with-a-fresh-allowance
   (let [home (tmp "dvergr-room-run-home-")
         b (room-wf/bundle "competitors" room-test/files)
@@ -229,8 +243,7 @@
                                                 (throw (ex-info "listing failed" {}))
                                                 (list-dir fs path)))]
             (is (thrown-with-msg? Exception #"listing failed"
-                                  (binding [org.replikativ.spindel.engine.core/*execution-context* (:ctx r)]
-                                    (room-wf/bundle-files r "sums"))))))))))
+                                  (room-wf/bundle-files r "sums")))))))))
 
 (def ^:private fake-claude
   ;; `claude -p` as far as a room workflow sees it: it launches the MCP relay
@@ -276,8 +289,10 @@
           b (room-wf/bundle "competitors" room-test/files)]
       (try
         (claude-code/configure! {:cli (.getAbsolutePath ^java.io.File script)})
-        (let [r (with-redefs [providers/ensure-initialized! (fn [] (providers/register-claude-code! {}))]
-                  (room-run/benchmark! b {:home home :models ["claude-code-haiku"] :repetitions 1 :timeout-ms 120000}))]
+        (let [r (with-redefs-fn
+                  {#'providers/ensure-initialized! (fn [] (providers/register-claude-code! {}))
+                   #'claude-code/cli-work-dir (constantly (.getParentFile ^java.io.File script))}
+                  #(room-run/benchmark! b {:home home :models ["claude-code-haiku"] :repetitions 1 :timeout-ms 120000}))]
           (is (zero? (:failed-cells r)) (pr-str (dissoc (:job r) :result)))
           (is (= 1.0 (get-in r [:scorecard :scorecard/summary 0 :reward-mean])) "it answered through the relay")
           (is (= before (listing)) "nothing new under the checkout's .dvergr")
@@ -299,3 +314,35 @@
 
 (deftest the-default-home-is-under-dvergr-home
   (is (str/ends-with? (room-run/default-home "vat-codes") "workflow-runs/vat-codes")))
+
+(deftest the-step-limit-flag-overrides-the-bundle-s
+  (testing "--max-model-steps is bounded like an AgentDef's"
+    (let [parse #(cli/parse-opts ["--max-model-steps" %] @#'room-run/options)]
+      (is (= 200 (:max-model-steps (:options (parse "200")))))
+      (is (seq (:errors (parse "0"))))
+      (is (seq (:errors (parse "257"))))))
+  (testing "the shell hands it to benchmark!"
+    (let [seen (atom nil)]
+      (with-redefs [log/to-file! (constantly nil)
+                    room-run/benchmark! (fn [_ opts] (reset! seen opts) (throw (ex-info "stop here" {})))]
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"stop here"
+                              (room-run/-main (bundle-dir) "--models" "claude-haiku-4-5" "--max-model-steps" "200"
+                                              "--home" (tmp "dvergr-room-run-home-")))))
+      (is (= 200 (:max-model-steps @seen)))))
+  (testing "through catalog_benchmark it is the candidates' bound, over workflow.edn's"
+    (let [fs (assoc room-test/files "workflow.edn"
+                    (pr-str (assoc (read-string (get room-test/files "workflow.edn")) :max-model-steps 200)))
+          b (room-wf/bundle "competitors" fs)
+          {:keys [scorecard failed-cells]} (bench! (writer (atom 0) "Wato\nPromptQL\nDust\nBuzz\n") b
+                                                   (tmp "dvergr-room-run-home-")
+                                                   :repetitions 1 :max-model-steps 7)
+          exp (:scorecard/experiment scorecard)
+          agent-ids (fn [steps]
+                      (map :candidate/agent-content-id
+                           (:experiment/candidates
+                            (runner/experiment-def (assoc (room-wf/experiment-plan b {:models ["claude-haiku-4-5"]
+                                                                                      :max-model-steps steps})
+                                                          :id :any)))))]
+      (is (zero? failed-cells))
+      (is (= (agent-ids 7) (map :candidate/agent-content-id (:experiment/candidates exp))))
+      (is (not= (agent-ids 200) (agent-ids 7))))))

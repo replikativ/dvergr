@@ -12,7 +12,8 @@
             [dvergr.ops :as ops]
             [dvergr.room.registry :as rreg]
             [dvergr.room.store.memory :as memory]
-            [org.replikativ.spindel.engine.core :as ec]))
+            [org.replikativ.spindel.core :as spindel]
+            [dvergr.runtime.ctx :as rctx]))
 
 (def ^:private exact-evaluator
   (evaluation/make-evaluator
@@ -28,6 +29,19 @@
     :verifier {:id :ops-test/exact :version 1 :basis "ops-evaluation-test:v1"}
     :limits {:timeout-ms 2000 :cancel-timeout-ms 1000}
     :world {:isolation :ctx :settlement :discard}}))
+
+(deftest workflow-model-rewards-exclude-host-faults
+  (let [row (fn [model kind reward]
+              {:attempt {:attempt/receipt {:attempt/model model :attempt/status :failed
+                                           :attempt/reward reward
+                                           :attempt/metrics {:failure {:kind kind}}}}})
+        rows [(row "mixed" :model 0.0) (row "mixed" :infrastructure 1.0)
+              (row "offline" :infrastructure 0.0)]
+        models (with-redefs-fn {#'ops/wallet-data (constantly nil)}
+                 #(:by-model (@#'ops/workflow-result nil {} "fixture" rows)))
+        counts (juxt :attempts :verdicts :faults :completed :mean-reward)]
+    (is (= {"mixed" [2 1 1 0 0.0] "offline" [1 0 1 0 nil]}
+           (into {} (map (juxt :model counts)) models)))))
 
 (deftest model-breakdowns-never-present-folded-partial-usage-as-complete
   (let [leaf {:microdollars 10 :priced? true :tokens {:input 5 :output 1}}
@@ -70,11 +84,11 @@
                      :dataset (experiment/make-dataset {:id :ops-test/unknown-tasks
                                                         :environments [(environment :ops-test/unknown-task "task")]})
                      :candidates [(roster/agent team :alpha)]})
-        room (d/make-room {:id :ops-evaluation-unknown :store (memory/make)})]
+        room (d/make-room {:id :ops-evaluation-unknown :ctx (rctx/world) :store (memory/make)})]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
+      (spindel/with-world (:ctx room)
         (rreg/register! room)
-        (let [{:keys [scorecard]} @(experiment/run room team definition {(:ref evaluator) evaluator})
+        (let [{:keys [scorecard]} (spindel/value (experiment/run room team definition {(:ref evaluator) evaluator}))
               original-id (:scorecard/content-id scorecard)
               original-summary (:scorecard/summary scorecard)
               detail (@#'ops/scorecard-data scorecard)
@@ -106,14 +120,14 @@
                                                (environment :ops-test/t2 {:value 2})]})
                      :candidates [(roster/agent team :alpha)]
                      :repetitions 1})
-        room (d/make-room {:id :ops-evaluation-test :store (memory/make)})
+        room (d/make-room {:id :ops-evaluation-test :ctx (rctx/world) :store (memory/make)})
         daemon {:execution-ctx (:ctx room)}]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
+      (spindel/with-world (:ctx room)
         (rreg/register! room)
-        (let [{:keys [scorecard]} @(experiment/run room team definition
-                                                   {(:ref exact-evaluator) exact-evaluator}
-                                                   {:parallelism 1})]
+        (let [{:keys [scorecard]} (spindel/value (experiment/run room team definition
+                                                                 {(:ref exact-evaluator) exact-evaluator}
+                                                                 {:parallelism 1}))]
           (is (some? scorecard))
           (testing "the spec classifies the read model as reads, named for every binding"
             (doseq [op [:run/list :run/detail :attempt/list :attempt/detail

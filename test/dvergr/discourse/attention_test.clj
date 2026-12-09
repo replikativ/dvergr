@@ -1,10 +1,9 @@
 (ns dvergr.discourse.attention-test
   (:require [clojure.test :refer [deftest is testing]]
             [dvergr.discourse.attention :as attention]
-            [org.replikativ.spindel.core :as sp]
-            [org.replikativ.spindel.engine.context :as context]
-            [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.engine.impl.simple :as engine]))
+            [dvergr.runtime.ctx :as runtime]
+            [org.replikativ.spindel.incremental.interval :as interval]
+            [org.replikativ.spindel.core :as spindel]))
 
 (deftest decisions-keep-observation-activation-and-control-independent
   (is (= {:memory :remember
@@ -92,14 +91,14 @@
 
 (deftest attention-composes-reactively-with-execution-boundaries
   (testing "continuous observation can defer integration until a safe boundary"
-    (let [ctx (context/create-execution-context)]
+    (let [ctx (runtime/world)]
       (try
-        (binding [ec/*execution-context* ctx]
-          (let [incoming (sp/signal nil)
-                boundary (sp/signal :before-model)
-                plan (sp/spin
-                      (let [message (:new (sp/track incoming))
-                            at (:new (sp/track boundary))]
+        (spindel/with-world ctx
+          (let [incoming (spindel/signal ctx nil)
+                boundary (spindel/signal ctx :before-model)
+                plan (spindel/spin
+                      (let [message (interval/get-new (spindel/track incoming))
+                            at (interval/get-new (spindel/track boundary))]
                         (cond
                           (nil? message) (attention/observe :test/idle)
                           (= :urgent (:force message))
@@ -113,15 +112,12 @@
                                                :at :after-tool
                                                :reason :test/boundary})
                           :else (attention/observe :test/deferred))))]
-            (is (= :continue (:control @plan)))
+            (is (= :continue (:control (spindel/value plan 1000 ::timeout))))
             (reset! incoming {:force :ordinary})
-            (engine/await-drain-complete! ctx :timeout-ms 1000)
-            (is (= :continue (:control @plan)) "message is retained but does not preempt")
+            (is (= :continue (:control (spindel/value plan 1000 ::timeout))) "message is retained but does not preempt")
             (reset! boundary :after-tool)
-            (engine/await-drain-complete! ctx :timeout-ms 1000)
-            (is (= :integrate (:control @plan)) "same fact integrates at the boundary")
+            (is (= :integrate (:control (spindel/value plan 1000 ::timeout))) "same fact integrates at the boundary")
             (reset! incoming {:force :urgent})
-            (engine/await-drain-complete! ctx :timeout-ms 1000)
-            (is (= :cancel (:control @plan)) "authorized urgency can preempt immediately")))
+            (is (= :cancel (:control (spindel/value plan 1000 ::timeout))) "authorized urgency can preempt immediately")))
         (finally
-          (context/close-context! ctx))))))
+          (spindel/release-world! ctx))))))

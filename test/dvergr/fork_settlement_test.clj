@@ -1,8 +1,10 @@
 (ns dvergr.fork-settlement-test
   "A fork is settled once: the merge or discard that claims it first settles
    it, in both isolation modes; the other does nothing and its caller reports
-   the winner. A claim is held until its settlement completes, or given back
-   after a failed one recovered."
+   the winner. A `:ctx` fork's claim is its layer settlement record (spec F3,
+   `org.replikativ.spindel.yggdrasil`): held while the settlement runs,
+   back to `:open` after a refusal before any store changed, terminal once
+   the stores landed (its hooks run after, retried by a later merge)."
   (:require [clojure.test :refer [deftest is testing]]
             [dvergr.agent.world :as world]
             [dvergr.agent.run :as agent-run]
@@ -11,10 +13,11 @@
             [dvergr.ops :as ops]
             [dvergr.room.registry :as rreg]
             [dvergr.rooms.forks :as forks]
-            [dvergr.runtime.preparation :as preparation]
+            [dvergr.runtime.ctx :as rctx]
             [dvergr.sandbox.work :as sandbox-work]
-            [org.replikativ.spindel.core :as sp]
-            [org.replikativ.spindel.engine.core :as ec]))
+            [org.replikativ.spindel.yggdrasil :as ygg]))
+
+(defn- room [id] (d/room id (rctx/world)))
 
 (defn- paused-close
   "close-room-work! that waits for `go` once `entered` is delivered."
@@ -30,7 +33,7 @@
 (deftest a-settlement-in-progress-holds-the-fork
   (doseq [isolation [:ctx :none]]
     (testing (str "isolation " isolation)
-      (let [parent (d/room (keyword (str "settle-held-" (name isolation))))
+      (let [parent (room (keyword (str "settle-held-" (name isolation))))
             fork (d/fork-room parent {:isolation isolation})
             entered (promise)
             go (promise)]
@@ -39,24 +42,27 @@
             (let [merging (future (d/merge-room parent fork))]
               (is (true? (deref entered 30000 ::timeout)))
               (testing "a discard while the merge holds the fork does nothing"
-                (is (= fork (d/discard fork)))
+                (is (= {:outcome :lost :settlement {:op :merged :parent (:id parent)} :in-progress? true}
+                       (d/discard-outcome fork)))
                 (is (nil? (d/settlement fork)))
                 (is (= {:op :merged :parent (:id parent)} (d/settlement-claim fork)))
                 (is (= {:ok? false :error (str "fork " (:id fork) " is being merged")}
-                       (binding [ec/*execution-context* (:ctx parent)] (forks/discard! fork)))))
+                       (forks/discard! fork))))
               (deliver go true)
               (is (= parent (deref merging 30000 ::timeout)))))
           (is (= {:op :merged :parent (:id parent)} (d/settlement fork)))
+          (when (= :ctx isolation)
+            (is (= :merged (d/fork-status fork)) "the layer record is the claim"))
           (testing "and after it completed"
             (is (= {:ok? false :error (str "fork " (:id fork) " was merged")}
-                   (binding [ec/*execution-context* (:ctx parent)] (forks/discard! fork)))))
+                   (forks/discard! fork))))
           (finally
             (deliver go true)
             (d/close-room! parent)))))))
 
-(deftest a-failed-settlement-gives-its-claim-back
-  (testing "a merge that failed after claiming the fork, once it recovered"
-    (let [parent (d/room :settle-failed)
+(deftest a-stop-that-failed-gives-the-claim-back
+  (testing "a merge whose stop failed (the fork's work did not close)"
+    (let [parent (room :settle-failed)
           fork (d/fork-room parent {:isolation :ctx})
           close sandbox-work/close-room-work!
           failed? (atom false)]
@@ -69,11 +75,13 @@
           (is (thrown-with-msg? clojure.lang.ExceptionInfo #"work did not close"
                                 (d/merge-room parent fork))))
         (is (nil? (d/settlement-claim fork)))
+        (is (= :open (d/fork-status fork)) "the record is open again, the fork stays stopped")
         (is (= fork (d/discard fork)) "the discard can settle it")
         (is (= {:op :discarded} (d/settlement fork)))
+        (is (nil? (rreg/lookup (:id fork))) "the settled fork left the registry")
         (finally (d/close-room! parent)))))
   (testing "a merge whose listeners did not drain"
-    (let [parent (d/room :settle-drain-failed)
+    (let [parent (room :settle-drain-failed)
           fork (d/fork-room parent {:isolation :ctx})
           drain @#'d/drain-room-listeners!
           failed? (atom false)]
@@ -91,17 +99,19 @@
         (finally (d/close-room! parent))))))
 
 (deftest a-merge-of-a-discarded-fork-is-refused
-  (let [parent (d/room :settle-refused)
-        fork (d/fork-room parent {:isolation :none})]
-    (try
-      (d/discard fork)
-      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"was already discarded"
-                            (d/merge-room parent fork)))
-      (is (= {:op :discarded} (d/settlement fork)))
-      (finally (d/close-room! parent)))))
+  (doseq [isolation [:none :ctx]]
+    (testing (str "isolation " isolation)
+      (let [parent (room (keyword (str "settle-refused-" (name isolation))))
+            fork (d/fork-room parent {:isolation isolation})]
+        (try
+          (d/discard fork)
+          (is (thrown-with-msg? clojure.lang.ExceptionInfo #"was already discarded"
+                                (d/merge-room parent fork)))
+          (is (= {:op :discarded} (d/settlement fork)))
+          (finally (d/close-room! parent)))))))
 
 (deftest a-run-world-reports-the-settlement-that-won
-  (let [parent (d/room :settle-world)
+  (let [parent (room :settle-world)
         w (world/open! parent (random-uuid) :discard)]
     (try
       (d/merge-room parent (:work w))
@@ -113,7 +123,7 @@
 (deftest a-concurrent-retry-leaves-the-holding-attempts-claim
   (doseq [isolation [:ctx :none]]
     (testing (str "isolation " isolation)
-      (let [parent (d/room (keyword (str "settle-retry-" (name isolation))))
+      (let [parent (room (keyword (str "settle-retry-" (name isolation))))
             fork (d/fork-room parent {:isolation isolation})
             entered (promise)
             go (promise)]
@@ -121,8 +131,10 @@
           (with-redefs [sandbox-work/close-room-work! (paused-close entered go)]
             (let [merging (future (d/merge-room parent fork))]
               (is (true? (deref entered 30000 ::timeout)))
-              (is (thrown-with-msg? clojure.lang.ExceptionInfo #"is being merged"
-                                    (d/merge-room parent fork)))
+              (let [retry (try (d/merge-room parent fork) nil (catch clojure.lang.ExceptionInfo e e))]
+                (is (re-find #"is being merged" (str (ex-message retry))))
+                (is (= ::d/already-settled (:type (ex-data retry))))
+                (is (true? (:in-progress? (ex-data retry)))))
               (is (= {:op :merged :parent (:id parent)} (d/settlement-claim fork))
                   "the first attempt still holds the fork")
               (deliver go true)
@@ -134,17 +146,14 @@
 
 (deftest a-discard-that-lost-stays-lost-when-the-winner-fails
   ;; the discard's outcome is decided when it finds the merge holding the
-  ;; fork. The merge then fails and gives the claim back before the discard
-  ;; reports, which is when a winner read from the fork's state would find
-  ;; none: the Run's status must not become :discarded
-  (let [parent (d/room :settle-lost)
+  ;; fork. The merge then fails and gives the claim back: the Run's status
+  ;; must not become :discarded, and a later discard settles the fork
+  (let [parent (room :settle-lost)
         fork (d/fork-room parent {:isolation :ctx})
         run-id (random-uuid)
         merge-entered (promise) merge-go (promise)
-        decided (promise) report (promise)
         writes (atom [])
         close sandbox-work/close-room-work!
-        discard-outcome d/discard-outcome
         first? (atom true)]
     (swap! (:meta fork) assoc :run-id run-id)
     (try
@@ -153,165 +162,119 @@
                       (if (compare-and-set! first? true false)
                         (do (deliver merge-entered true) @merge-go (throw (ex-info "work did not close" {})))
                         (apply close args)))
-                    d/discard-outcome (fn [f]
-                                        (let [outcome (discard-outcome f)]
-                                          (deliver decided outcome)
-                                          @report
-                                          outcome))
                     agent-run/update-durable-settlement! (fn [& args] (swap! writes conj args))]
-        (let [merging (future (try (d/merge-room parent fork) (catch Throwable t t)))
-              _ (is (true? (deref merge-entered 30000 ::timeout)))
-              discarding (future (binding [ec/*execution-context* (:ctx parent)] (forks/discard! fork)))]
-          (is (= {:outcome :lost :settlement {:op :merged :parent (:id parent)} :in-progress? true}
-                 (deref decided 30000 ::timeout)))
+        (let [merging (future (try (d/merge-room parent fork) (catch Throwable t t)))]
+          (is (true? (deref merge-entered 30000 ::timeout)))
+          (is (= {:ok? false :error (str "fork " (:id fork) " is being merged")}
+                 (forks/discard! fork)))
           (deliver merge-go true)
           (is (instance? Throwable (deref merging 30000 ::timeout)))
           (is (nil? (d/settlement-claim fork)) "the failed merge gave its claim back")
-          (deliver report true)
-          (is (= {:ok? false :error (str "fork " (:id fork) " is being merged")}
-                 (deref discarding 30000 ::timeout)))
           (is (empty? @writes) "no :discarded status for a discard that did nothing")))
-      (is (= {:outcome :discarded} (d/discard-outcome fork)) "a later discard settles it")
+      (is (= :discarded (:outcome (d/discard-outcome fork))) "a later discard settles it")
       (finally
         (deliver merge-go true)
-        (deliver report true)
         (d/close-room! parent)))))
 
-(deftest a-discard-between-a-merges-unregister-and-its-completion-lost
-  ;; a settlement unregisters the fork before it records its completion; a
-  ;; discard in between reads the claim, not "gone"
-  (doseq [isolation [:ctx :none]]
-    (testing (str "isolation " isolation)
-      (let [parent (d/room (keyword (str "settle-window-" (name isolation))))
-            fork (d/fork-room parent {:isolation isolation})
-            entered (promise)
-            go (promise)
-            hooks @#'rreg/unregister-hooks]
-        (rreg/add-unregister-hook! ::pause (fn [id] (when (= id (:id fork)) (deliver entered true) @go)))
-        (try
-          (let [merging (future (d/merge-room parent fork))]
-            (is (true? (deref entered 30000 ::timeout)))
-            (is (nil? (binding [ec/*execution-context* (:ctx parent)] (rreg/lookup (:id fork)))))
-            (is (= {:outcome :lost :settlement {:op :merged :parent (:id parent)} :in-progress? true}
-                   (d/discard-outcome fork)))
-            (is (= {:ok? false :error (str "fork " (:id fork) " is being merged")}
-                   (binding [ec/*execution-context* (:ctx parent)] (forks/discard! fork))))
-            (deliver go true)
-            (is (= parent (deref merging 30000 ::timeout))))
-          (finally
-            (swap! hooks dissoc ::pause)
-            (deliver go true)
-            (d/close-room! parent)))))))
+(deftest a-discard-between-a-none-merges-unregister-and-its-completion-lost
+  ;; a `:none` settlement unregisters the fork before it records its
+  ;; completion; a discard in between reads the claim, not "gone"
+  (let [parent (room :settle-window-none)
+        fork (d/fork-room parent {:isolation :none})
+        entered (promise)
+        go (promise)
+        hooks @#'rreg/unregister-hooks]
+    (rreg/add-unregister-hook! ::pause (fn [id] (when (= id (:id fork)) (deliver entered true) @go)))
+    (try
+      (let [merging (future (d/merge-room parent fork))]
+        (is (true? (deref entered 30000 ::timeout)))
+        (is (nil? (rreg/lookup (:id fork))))
+        (is (= {:outcome :lost :settlement {:op :merged :parent (:id parent)} :in-progress? true}
+               (d/discard-outcome fork)))
+        (is (= {:ok? false :error (str "fork " (:id fork) " is being merged")}
+               (forks/discard! fork)))
+        (deliver go true)
+        (is (= parent (deref merging 30000 ::timeout))))
+      (finally
+        (swap! hooks dissoc ::pause)
+        (deliver go true)
+        (d/close-room! parent)))))
 
-(deftest a-merge-whose-substrate-settled-keeps-its-claim
-  ;; the merge settled the substrate, then failed: its claim stays and no
-  ;; discard may settle the fork; a retry of the same merge passes the claim
-  ;; (the room's own recovery fence then governs it)
-  (let [parent (d/room :settle-takeover)
+(deftest a-ctx-fork-is-merged-once-its-stores-landed
+  ;; the layer's record is terminal before the settlement's hooks run: a
+  ;; discard meanwhile finds the merge done, not in progress
+  (let [parent (room :settle-window-ctx)
         fork (d/fork-room parent {:isolation :ctx})
-        leave-all @#'d/leave-all!
+        entered (promise)
+        go (promise)
+        hooks @#'rreg/unregister-hooks]
+    (rreg/add-unregister-hook! ::pause (fn [id] (when (= id (:id fork)) (deliver entered true) @go)))
+    (try
+      (let [merging (future (d/merge-room parent fork))]
+        (is (true? (deref entered 30000 ::timeout)))
+        (is (= :merged (d/fork-status fork)))
+        (is (= {:outcome :lost :settlement {:op :merged :parent (:id parent)} :in-progress? false}
+               (d/discard-outcome fork)))
+        (is (= {:ok? false :error (str "fork " (:id fork) " was merged")}
+               (forks/discard! fork)))
+        (deliver go true)
+        (is (= parent (deref merging 30000 ::timeout))))
+      (finally
+        (swap! hooks dissoc ::pause)
+        (deliver go true)
+        (d/close-room! parent)))))
+
+(deftest a-merge-whose-hook-failed-stays-merged-and-a-retry-reruns-it
+  ;; the stores landed: the fork is merged whatever fails after; a discard
+  ;; cannot take it, and a retry of the merge runs the failed hook again
+  (let [parent (room :settle-hook-failed)
+        fork (d/fork-room parent {:isolation :ctx})
+        settled @#'d/fork-settled!
         failed? (atom false)]
     (try
-      (with-redefs-fn {#'d/leave-all! (fn [& args]
-                                        (if (compare-and-set! failed? false true)
-                                          (throw (ex-info "participants did not leave" {}))
-                                          (apply leave-all args)))}
+      (with-redefs-fn {#'d/fork-settled! (fn [& args]
+                                           (if (compare-and-set! failed? false true)
+                                             (throw (ex-info "the fork room did not unregister" {}))
+                                             (apply settled args)))}
         (fn []
-          (is (thrown-with-msg? clojure.lang.ExceptionInfo #"did not leave" (d/merge-room parent fork)))
-          (is (= {:op :merged :parent (:id parent)} (d/settlement-claim fork)) "the claim stays")
-          (is (nil? (d/settlement fork)))
+          (let [e (try (d/merge-room parent fork)
+                       (catch clojure.lang.ExceptionInfo e e))]
+            (is (= ::d/merge-recovery-required (:type (ex-data e))))
+            (is (= :merged (get-in (ex-data e) [:settlement :decision]))))
+          (is (= {:op :merged :parent (:id parent)} (d/settlement fork)))
+          (is (= :failed (:hook-status (ygg/status (d/fork-handle fork)))))
+          (is (identical? fork (rreg/lookup (:id fork))) "its hook did not unregister it")
           (is (= :lost (:outcome (d/discard-outcome fork))) "a discard cannot take it")
-          (let [retry (try (d/merge-room parent fork) (catch Throwable t t))]
-            (is (= :dvergr.discourse/room-lifecycle-in-progress (:type (ex-data retry)))
-                "the retry passes the ended attempt's claim and meets the recovery fence")
-            (is (= {:op :merged :parent (:id parent)} (d/settlement-claim fork)) "the claim still stays")
-            (is (= :lost (:outcome (d/discard-outcome fork)))))))
-      (let [claim (d/settlement-claim fork)]
-        (d/close-room! fork)
-        (is (= claim (d/settlement-claim fork)) "explicit cleanup preserves the failed merge's claim")
-        (is (nil? (d/settlement fork)) "cleanup does not pretend the semantic merge completed"))
-      (finally
-        (d/close-room! fork)
-        (d/close-room! parent)))))
+          (is (= parent (d/merge-room parent fork)) "a retry reruns the hook")
+          (is (= :completed (:hook-status (ygg/status (d/fork-handle fork)))))
+          (is (nil? (rreg/lookup (:id fork))))
+          (is (thrown-with-msg? clojure.lang.ExceptionInfo #"was already merged"
+                                (d/merge-room parent fork)))))
+      (finally (d/close-room! parent)))))
 
-(deftest post-settlement-close-joins-cleanup-without-stealing-an-active-retry
-  (let [parent (d/room :settle-close-recovery)
+(deftest a-close-during-a-merge-is-refused-and-the-merge-completes
+  (let [parent (room :settle-close-during)
         fork (d/fork-room parent {:isolation :ctx})
-        leave-all @#'d/leave-all!
-        begin @#'d/begin-room-quiescence!
-        retry-entered (promise)
-        retry-go (promise)
-        release? (atom false)
-        releases (atom 0)
-        failure-type #(try (%) nil
-                           (catch clojure.lang.ExceptionInfo error (:type (ex-data error))))
-        registered? #(binding [ec/*execution-context* (:ctx parent)]
-                       (identical? % (rreg/lookup (:id %))))]
+        entered (promise)
+        go (promise)]
     (try
-      (with-redefs-fn {#'d/leave-all! (fn [room]
-                                        (if (identical? room fork)
-                                          (throw (ex-info "post-settlement cleanup failed" {}))
-                                          (leave-all room)))}
-        #(is (thrown-with-msg? clojure.lang.ExceptionInfo #"post-settlement cleanup failed"
-                               (d/merge-room parent fork))))
-      (let [claim (d/settlement-claim fork)
-            handle! d/fork-handle
-            handle (d/fork-handle fork)]
-        (doseq [authority [(assoc @(:authority handle) :token (random-uuid))
-                           (assoc @(:authority handle) :status :partitioned)
-                           (assoc @(:authority handle) :status :transferred)]]
-          (with-redefs [d/fork-handle
-                        (fn [room]
-                          (if (identical? room fork)
-                            (assoc handle :authority (atom authority))
-                            (handle! room)))]
-            (is (= ::d/room-lifecycle-in-progress (failure-type #(d/close-room! fork)))
-                "stale or partitioned affine authority cannot be reclaimed")))
-        (with-redefs-fn {#'d/begin-room-quiescence!
-                         (fn [room operation]
-                           (when (and (identical? room fork) (= :merge operation))
-                             (deliver retry-entered true)
-                             @retry-go)
-                           (begin room operation))}
-          (fn []
-            (let [retry (future (failure-type #(d/merge-room parent fork)))]
-              (is (= true (deref retry-entered 3000 ::timeout)))
-              (is (= ::d/room-lifecycle-in-progress (failure-type #(d/close-room! fork)))
-                  "an active retry retains its original settlement authority")
-              (deliver retry-go true)
-              (is (= ::d/room-lifecycle-in-progress (deref retry 3000 ::timeout))))))
-        (preparation/retain-room-cleanup!
-         fork {:agent {:resource :exact-post-settlement-owner}}
-         (fn [_]
-           (swap! releases inc)
-           (when-not @release? (throw (ex-info "native cleanup has not acknowledged" {})))))
-        (is (= ::preparation/drain-failed (failure-type #(d/close-room! fork))))
-        (is (registered? fork) "failed physical cleanup retains the exact canonical child")
-        (is (= claim (d/settlement-claim fork)))
-        (is (nil? (d/settlement fork)))
-        (is (= ::d/already-settled (failure-type #(d/merge-room parent fork)))
-            "close takeover fences later settlement admission")
-        (is (= ::d/context-still-owned (failure-type #(d/close-room! parent))))
-        (is (registered? parent))
-        (let [alive (promise)]
-          (binding [ec/*execution-context* (:ctx parent)]
-            (sp/spawn! (sp/spin (deliver alive :alive))))
-          (is (= :alive (deref alive 3000 ::timeout))))
-        (reset! release? true)
-        (d/close-room! fork)
-        (is (= 2 @releases) "only the retained failed cleanup is retried")
-        (is (not (registered? fork)))
-        (is (= claim (d/settlement-claim fork)))
-        (is (nil? (d/settlement fork)))
-        (d/close-room! parent))
+      (with-redefs [sandbox-work/close-room-work! (paused-close entered go)]
+        (let [merging (future (d/merge-room parent fork))]
+          (is (true? (deref entered 30000 ::timeout)))
+          (is (= ::d/room-lifecycle-in-progress
+                 (try (d/close-room! fork) nil
+                      (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))
+              "the merge's fence holds the room's lifecycle")
+          (deliver go true)
+          (is (= parent (deref merging 30000 ::timeout)))))
+      (is (= {:op :merged :parent (:id parent)} (d/settlement fork)))
+      (is (d/room-closed? fork))
       (finally
-        (deliver retry-go true)
-        (reset! release? true)
-        (d/close-room! fork)
+        (deliver go true)
         (d/close-room! parent)))))
 
 (deftest the-client-refuses-a-discard-that-lost
-  (let [parent (d/room :settle-client)
+  (let [parent (room :settle-client)
         fork (d/fork-room parent {:isolation :ctx})
         entered (promise)
         go (promise)]
@@ -329,7 +292,7 @@
         (d/close-room! parent)))))
 
 (deftest a-run-world-that-lost-to-a-discard-reports-a-discard
-  (let [parent (d/room :settle-world-discarded)
+  (let [parent (room :settle-world-discarded)
         w (world/open! parent (random-uuid) :discard)]
     (try
       (with-redefs [d/discard-outcome (constantly {:outcome :lost :settlement {:op :discarded} :in-progress? false})]
@@ -339,7 +302,7 @@
         (d/close-room! parent)))))
 
 (deftest the-fork-ops-refuse-a-discard-that-lost
-  (let [parent (d/room :settle-ops)
+  (let [parent (room :settle-ops)
         fork (d/fork-room parent {:isolation :ctx})
         entered (promise)
         go (promise)]
@@ -358,7 +321,7 @@
 
 (deftest a-run-world-settles-once-the-competing-settlement-ended
   (testing "the competitor completes: the world reports its merge"
-    (let [parent (d/room :settle-world-won)
+    (let [parent (room :settle-world-won)
           w (world/open! parent (random-uuid) :discard)
           entered (promise)
           go (promise)]
@@ -375,7 +338,7 @@
           (deliver go true)
           (d/close-room! parent)))))
   (testing "the competitor fails: the world's own settlement runs"
-    (let [parent (d/room :settle-world-retry)
+    (let [parent (room :settle-world-retry)
           w (world/open! parent (random-uuid) :discard)
           entered (promise)
           go (promise)
@@ -399,8 +362,11 @@
           (d/close-room! parent))))))
 
 (deftest a-fork-of-a-fork-being-settled-is-open
-  (let [parent (d/room :settle-nested)
+  ;; the fork's world is sealed while it settles (F5): its forks exist
+  ;; before, and each settles on its own
+  (let [parent (room :settle-nested)
         fork (d/fork-room parent {:isolation :ctx})
+        child (d/fork-room fork {:isolation :none})
         entered (promise)
         go (promise)
         drain @#'d/drain-room-listeners!
@@ -416,58 +382,45 @@
           (let [merging (future (d/merge-room parent fork))]
             (is (true? (deref entered 30000 ::timeout)))
             (is (= {:op :merged :parent (:id parent)} (d/settlement-claim fork)) "the merge holds its fork")
-            (let [child (binding [ec/*execution-context* (:ctx fork)]
-                          (d/fork-room fork {:isolation :none}))]
-              (is (nil? (d/settlement-claim child)) "the child is not settled with it")
-              (is (= {:outcome :discarded} (d/discard-outcome child))))
+            (is (nil? (d/settlement-claim child)) "the child is not settled with it")
+            (is (= :discarded (:outcome (d/discard-outcome child))))
             (deliver go true)
             (is (= parent (deref merging 30000 ::timeout))))))
       (finally
         (deliver go true)
         (d/close-room! parent)))))
 
-(deftest a-discard-that-lost-to-a-plain-discard-writes-the-runs-status
-  ;; the contender finds a plain d/discard holding the fork, which completes
-  ;; while the contender reads the winner: nobody else writes the Run's status
-  (let [parent (d/room :settle-plain-winner)
+(deftest concurrent-discards-settle-once-and-both-report-the-discard
+  ;; the second discard finds the first in progress and reports it; once the
+  ;; first completed, a discard reports it done and writes the Run's status
+  (let [parent (room :settle-plain-winner)
         fork (d/fork-room parent {:isolation :ctx})
         run-id (random-uuid)
         writes (atom [])
-        drain-entered (promise) drain-go (promise)
-        reading (promise) read-go (promise)
-        contender (atom nil)
-        drain @#'d/drain-room-listeners!
-        settlement d/settlement
+        entered (promise) go (promise)
+        begin @#'d/begin-room-quiescence!
         first? (atom true)]
     (swap! (:meta fork) assoc :run-id run-id)
     (try
-      (with-redefs-fn {#'d/drain-room-listeners!
-                       (fn [& args]
-                         (when (compare-and-set! first? true false)
-                           (deliver drain-entered true)
-                           @drain-go)
-                         (apply drain args))
-                       #'d/settlement
-                       (fn [f]
-                         (when (identical? (Thread/currentThread) @contender)
-                           (deliver reading true)
-                           @read-go)
-                         (settlement f))
+      (with-redefs-fn {#'d/begin-room-quiescence!
+                       (fn [room operation]
+                         (when (and (identical? room fork) (compare-and-set! first? true false))
+                           (deliver entered true)
+                           @go)
+                         (begin room operation))
                        #'agent-run/update-durable-settlement! (fn [& args] (swap! writes conj (vec (drop 1 args))))}
         (fn []
-          (let [winner (future (d/discard fork))
-                _ (is (true? (deref drain-entered 30000 ::timeout)))
-                result (future (reset! contender (Thread/currentThread))
-                               (binding [ec/*execution-context* (:ctx parent)] (forks/discard! fork)))]
-            (is (true? (deref reading 30000 ::timeout)))
-            (deliver drain-go true)
+          (let [winner (future (d/discard fork))]
+            (is (true? (deref entered 30000 ::timeout)))
+            (is (= {:ok? false :error (str "fork " (:id fork) " is being discarded")}
+                   (forks/discard! fork)))
+            (is (empty? @writes))
+            (deliver go true)
             (is (= fork (deref winner 30000 ::timeout)))
-            (deliver read-go true)
-            (is (= {:ok? true} (deref result 30000 ::timeout)))
+            (is (= {:ok? true} (forks/discard! fork)))
             (is (= [[run-id :discarded :review-rejected]] @writes)))))
       (finally
-        (deliver drain-go true)
-        (deliver read-go true)
+        (deliver go true)
         (d/close-room! parent)))))
 
 (deftest missing-fork-without-discard-ack-cannot-create-a-discarded-projection

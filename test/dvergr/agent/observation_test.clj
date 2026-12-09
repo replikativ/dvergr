@@ -1,5 +1,6 @@
 (ns dvergr.agent.observation-test
   (:require [clojure.test :refer [deftest is testing]]
+            [dvergr.runtime.ctx :as runtime]
             [datahike.api :as dh]
             [dvergr.activity :as activity]
             [dvergr.agent.observation :as observation]
@@ -11,7 +12,7 @@
             [dvergr.room.store.memory :as memory]))
 
 (deftest snapshots-are-bounded-to-one-structural-run-tree
-  (let [room (d/make-room {:id :scoped-observation :store (memory/make)})
+  (let [room (d/make-room {:ctx (runtime/world) :id :scoped-observation :store (memory/make)})
         root-trigger (d/post! room (d/message :operator :orchestrator
                                               "prepare the revenue brief"))
         sibling-trigger (d/post! room (d/message :operator :unrelated
@@ -84,7 +85,7 @@
         (d/close-room! room)))))
 
 (deftest observation-limits-are-context-safety-boundaries
-  (let [room (d/make-room {:id :observation-limits :store (memory/make)})]
+  (let [room (d/make-room {:ctx (runtime/world) :id :observation-limits :store (memory/make)})]
     (try
       (is (thrown? clojure.lang.ExceptionInfo
                    (observation/snapshot room nil {:run-limit 0})))
@@ -100,7 +101,7 @@
         (d/close-room! room)))))
 
 (deftest observation-bounds-total-content-and-nested-detail
-  (let [room (d/make-room {:id :observation-detail-limits
+  (let [room (d/make-room {:ctx (runtime/world) :id :observation-detail-limits
                            :store (memory/make)})
         trigger (d/post! room (d/message :human :agent "start"))
         current (run/start! room :agent trigger nil)
@@ -155,7 +156,7 @@
     (let [conn (dh/connect cfg)]
       (try
         (schema/ensure-full-schema! conn)
-        (let [room (d/make-room {:id :observation-unfunded
+        (let [room (d/make-room {:ctx (runtime/world) :id :observation-unfunded
                                  :store (datahike/make conn)})]
           (try
             (let [root-trigger (d/post! room (d/message :human :root "root"))
@@ -187,7 +188,7 @@
           (dh/delete-database cfg))))))
 
 (deftest scope-filtering-happens-before-room-global-limits
-  (let [room (d/make-room {:id :observation-noisy-room :store (memory/make)})
+  (let [room (d/make-room {:ctx (runtime/world) :id :observation-noisy-room :store (memory/make)})
         root-trigger (d/post! room (d/message :human :root "root"))
         root (run/start! room :root root-trigger nil)
         child-trigger (d/post! room (d/message :root :child "child"))

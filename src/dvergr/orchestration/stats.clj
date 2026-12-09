@@ -16,16 +16,19 @@
                                     ;      :last-active-str \"5m ago\"
                                     ;      :summary \"Sweep stored 1 signal...\"}
      (stats/refresh-all!)           ; force-refresh all agents"
-  (:require [dvergr.runtime.threads :as threads]
-            [datahike.api :as dh]
+  (:require [datahike.api :as dh]
+            [dvergr.runtime.control :as control]
+            [dvergr.runtime.host :as host]
+            [org.replikativ.spindel.core :as spindel]
             [dvergr.tools.llm-call :as llm]
             [dvergr.model.registry :as model-registry]
             [dvergr.actors :as actors]
             [dvergr.room.registry :as rreg]
             [dvergr.agent.room-context :as room-context]
             [clojure.string :as str]
-            [org.replikativ.spindel.engine.core :as ec]
-            [taoensso.telemere :as tel]))
+            [taoensso.telemere :as tel])
+  (:import [java.util.concurrent TimeUnit]
+           [java.util.concurrent.locks ReentrantReadWriteLock]))
 
 ;; ============================================================================
 ;; State
@@ -34,26 +37,28 @@
 ;; RF5 S4: stats no longer hold a single chat-db conn — cost lives per-room and
 ;; queries fan out over the registry.
 
-;; The per-agent stats cache lives on the current spindel execution-context
-;; under [:dvergr/stats agent-id]. That way a test/sidecar ctx gets its own
-;; cache and the daemon's stats don't leak across boundaries.
-(def ^:private cache-path [:dvergr/stats])
+;; The per-agent stats cache is a host registry (one daemon per process,
+;; Q12): stats are host reads over the room stores, so nothing of them lives
+;; in a world's state (O2/H1).
+(defonce ^:private cache (atom {}))
 
-(defn- current-ctx-or-nil []
-  (try (ec/current-execution-context)
-       (catch Throwable _ nil)))
+;; A standalone forced refresh can still be reading when a daemon starts.
+;; Keep its read lock through those queries and take the write lock before
+;; releasing stores, regardless of which control plane is current.
+(defonce ^:private ^ReentrantReadWriteLock standalone-refresh-lock
+  (ReentrantReadWriteLock. true))
 
 (defn- cache-get [agent-id]
-  (when (current-ctx-or-nil)
-    (get (ec/get-state cache-path) agent-id)))
+  (get @cache agent-id))
 
 (defn- cache-update! [agent-id f & args]
-  (when (current-ctx-or-nil)
-    (ec/swap-state! cache-path
-                    (fn [m]
-                      (let [m (or m {})
-                            existing (get m agent-id)]
-                        (assoc m agent-id (apply f existing args)))))))
+  (swap! cache (fn [m] (assoc m agent-id (apply f (get m agent-id) args)))))
+
+(defn clear-cache!
+  "Drop every cached stat (tests, daemon restart)."
+  []
+  (reset! cache {})
+  nil)
 
 (def ^:private cost-ttl-ms    (* 30 1000))   ; 30 s
 (def ^:private summary-ttl-ms (* 300 1000))  ; 5 min
@@ -82,12 +87,11 @@
 ;; store. An agent's working chat in a room has a stable id derived from the
 ;; (room, agent) pair (`room-context/stable-chat-id`), so the fan-out matches
 ;; that exact chat: matching the "<agent>-<room>" title by prefix would count
-;; `:variant`'s spend as `:var`'s. Needs a bound ctx (to list rooms via the
-;; root-anchored registry).
+;; `:variant`'s spend as `:var`'s. The rooms come from the host registry.
 
 (defn- agent-chats
   "`[db chat-id]` of `agent-id`'s working chat in every registered room's own
-   store (deref'd). Bound-ctx required."
+   store (deref'd)."
   [agent-id]
   (->> (rreg/list-rooms)
        (keep (fn [room]
@@ -158,32 +162,74 @@
 ;; ============================================================================
 
 (defn- refresh-cost!
-  "Synchronously update cost and last-active for agent-id in the cache. `ctx`
-   is captured by the caller (background futures don't inherit the daemon's
-   dynamic ctx); we bind it so the room fan-out + cache write both see it."
-  [ctx agent-id]
+  "Synchronously update cost and last-active for agent-id in the cache."
+  [agent-id]
   (try
-    (binding [ec/*execution-context* ctx]
-      (let [cost    (query-cost agent-id)
-            last-at (query-last-active agent-id)]
-        (cache-update! agent-id (fnil merge {})
-                       {:cost-dollars        cost
-                        :last-active         last-at
-                        :last-active-str     (age-str last-at)
-                        :cost-refreshed-at   (System/currentTimeMillis)})))
+    (let [cost    (query-cost agent-id)
+          last-at (query-last-active agent-id)]
+      (cache-update! agent-id (fnil merge {})
+                     {:cost-dollars        cost
+                      :last-active         last-at
+                      :last-active-str     (age-str last-at)
+                      :cost-refreshed-at   (System/currentTimeMillis)}))
     (catch Exception e
       (tel/log! {:level :warn :id :stats/cost-error
                  :data {:agent-id agent-id :error (.getMessage e)}}
                 "Stats cost refresh failed"))))
 
-(defn- refresh-summary-async!
-  "Fire a background thread to update the LLM status summary for agent-id.
-   Captures the caller's ctx and re-binds it inside the future, since the
-   future's pool thread doesn't inherit dynamic vars."
-  [ctx agent-id]
-  (threads/future
+(defn- start-refresh! [{:keys [world stats-refreshes]} start!]
+  ;; Shutdown fences admission under this lock before it snapshots the tasks.
+  (locking stats-refreshes
+    (when-not (:stopping? @stats-refreshes)
+      (let [task (spindel/with-world world (start!))]
+        (swap! stats-refreshes update :tasks conj task)
+        (spindel/on-joined task #(swap! stats-refreshes update :tasks disj task))
+        task))))
+
+(defn- stop-control-refreshes!
+  [timeout-ms]
+  (if-let [refreshes (:stats-refreshes (control/current))]
+    (let [deadline (+ (System/nanoTime) (* 1000000 (long timeout-ms)))
+          tasks (locking refreshes (:tasks (swap! refreshes assoc :stopping? true)))]
+      (doseq [task tasks]
+        (try (spindel/cancel-task! task) (catch Throwable _ nil)))
+      (every? (fn [task]
+                (let [remaining (max 0 (quot (- deadline (System/nanoTime)) 1000000))]
+                  (true? (spindel/await-joined task remaining false))))
+              tasks))
+    true))
+
+(defn with-refreshes-drained!
+  "Run `f` after joining standalone and control-world stats refreshes.
+   `remaining-ms` supplies the remaining shutdown budget. Returns
+   `::running` when a refresh outlives that budget. The write lock blocks
+   standalone admission until teardown returns, including when no control
+   plane was created."
+  [remaining-ms f]
+  (let [lock (.writeLock standalone-refresh-lock)]
+    (if (and (stop-control-refreshes! (remaining-ms))
+             (.tryLock lock (long (remaining-ms)) TimeUnit/MILLISECONDS))
+      (try (f) (finally (.unlock lock)))
+      ::running)))
+
+(defn- refresh-async!
+  "Run `(f)` as host work of a task in the daemon's control world (O1, Q5):
+   store teardown joins it; a model stream it reads has its stall bound (K5).
+   Without a running daemon nothing is refreshed in the background (the
+   cached stats are served)."
+  [control f]
+  (when control
+    (try (start-refresh! control #(spindel/task (host/stall-bounded (f))))
+         ;; a stopping daemon's world refuses new work
+         (catch Throwable _ nil)))
+  nil)
+
+(defn- refresh-summary!
+  "Update the LLM status summary for agent-id."
+  [agent-id]
+  (do
     (try
-      (binding [ec/*execution-context* ctx]
+      (do
         (when-let [content (query-recent-content agent-id)]
           (let [summary-model (or (model-registry/get-default :summary-model)
                                   "accounts/fireworks/models/llama-v3p2-3b-instruct")
@@ -209,37 +255,39 @@
 
 (defn get-stats
   "Return cached stats for agent-id, triggering async refreshes when stale.
+   Views that only show spend and last active can pass {:summary? false}
+   to skip scheduling an LLM summary.
 
-   Returns map:
-     :cost-dollars     — total spend (nil if unknown)
-     :last-active      — java.util.Date of last ledger entry (nil if unknown)
-     :last-active-str  — human-readable age string (nil if unknown)
-     :summary          — 1-sentence LLM status (nil while pending/unavailable)
-
-   Reads/writes the cache on the *current* execution context — callers
-   (web handlers, dashboards) must bind the daemon's ctx for stats to
-   persist meaningfully across requests."
-  [agent-id]
-  (let [ctx       (current-ctx-or-nil)
-        cached    (cache-get agent-id)
-        now       (System/currentTimeMillis)
-        cost-stale?    (or (nil? cached)
-                           (> (- now (or (:cost-refreshed-at cached) 0))
-                              cost-ttl-ms))
-        summary-stale? (or (nil? (:summary cached))
-                           (> (- now (or (:summary-refreshed-at cached) 0))
-                              summary-ttl-ms))]
-    (when (and ctx cost-stale?)
-      (threads/future (refresh-cost! ctx agent-id)))
-    (when (and ctx summary-stale?)
-      (refresh-summary-async! ctx agent-id))
-    (or cached {:cost-dollars nil :last-active nil :last-active-str nil :summary nil})))
+   The cache is a host registry: no world needs to be bound."
+  ([agent-id] (get-stats agent-id {:summary? true}))
+  ([agent-id {:keys [summary?]}]
+   (let [control (control/current)
+         cached (cache-get agent-id)
+         now (System/currentTimeMillis)
+         cost-stale? (> (- now (or (:cost-refreshed-at cached) 0)) cost-ttl-ms)]
+     (when cost-stale?
+       (refresh-async! control #(refresh-cost! agent-id)))
+     (when (and summary?
+                (or (nil? (:summary cached))
+                    (> (- now (or (:summary-refreshed-at cached) 0)) summary-ttl-ms)))
+       (refresh-async! control #(refresh-summary! agent-id)))
+     (or cached {:cost-dollars nil :last-active nil :last-active-str nil :summary nil}))))
 
 (defn refresh-all!
-  "Force-refresh stats for all registered agents. Blocks for cost queries,
-   fires async for LLM summaries."
+  "Force-refresh stats for all registered agents. Blocks for cost queries
+   and starts LLM summaries in the background. Skips work during teardown."
   []
-  (when-let [ctx (current-ctx-or-nil)]
-    (doseq [agent-id (actors/online-ids)]
-      (refresh-cost! ctx agent-id)
-      (refresh-summary-async! ctx agent-id))))
+  (let [lock (.readLock standalone-refresh-lock)]
+    (when (and (not (.isWriteLockedByCurrentThread standalone-refresh-lock))
+               (.tryLock lock 0 TimeUnit/MILLISECONDS))
+      ;; Decide whether this is standalone with admission held. Once a
+      ;; control plane exists, its task admission covers subsequent reads.
+      (when-let [control (try
+                           (or (control/current)
+                               (doseq [agent-id (actors/online-ids)]
+                                 (refresh-cost! agent-id)))
+                           (finally (.unlock lock)))]
+        (doseq [agent-id (actors/online-ids)]
+          (when-let [task (start-refresh! control #(spindel/task (host/uninterrupted (refresh-cost! agent-id))))]
+            (spindel/await-joined task))
+          (refresh-async! control #(refresh-summary! agent-id)))))))

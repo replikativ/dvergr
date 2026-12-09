@@ -1,47 +1,51 @@
 (ns dvergr.sandbox.ns.data
   "SCI injectors — spindel sync/combinators/signals,
    and probabilistic inference. Split out of dvergr.sandbox (Phase 4)."
-  (:require [dvergr.runtime.allocation :as allocation] [dvergr.substrate.load :as load]
+  (:require [dvergr.runtime.allocation :as allocation]
             [sci.core :as sci]
-            [is.simm.partial-cps.sequence :as aseq]
             [dvergr.agent.roster :as roster]
             [dvergr.resource :as resource]
             [dvergr.runtime.ctx :as runtime-ctx]
             [dvergr.sandbox.ns.doc :as doc]
             [dvergr.sandbox.work :as sandbox-work]
-            [org.replikativ.spindel.engine.core :as rtc]
-            [org.replikativ.spindel.engine.protocols :as rtp]
-            [org.replikativ.spindel.effects.await :as sp-await]
-            [org.replikativ.spindel.spin.cps :as sp]
-            [org.replikativ.spindel.core :as sync]))
+            [dvergr.runtime.host :as host]
+            [org.replikativ.spindel.core :as spindel]
+            [org.replikativ.spindel.incremental.interval :as iv]
+            [org.replikativ.spindel.sci :as spindel-sci]
+            [org.replikativ.foerster.core :as foerster]
+            [org.replikativ.foerster.dist]
+            [org.replikativ.foerster.effects]
+            [org.replikativ.foerster.inference.steer :as steer]
+            [org.replikativ.foerster.measure :as measure]
+            [org.replikativ.foerster.sandbox :as foerster-sandbox]
+            [org.replikativ.foerster.weights :as weights]))
 
 (defn- portable-posterior
   "Project a native Spindel measure before it crosses into SCI. Execution
    contexts and their process-local executors deliberately do not survive."
   [measure]
-  (let [measure-ns  (find-ns 'org.replikativ.foerster.measure)
-        contexts    (@(ns-resolve measure-ns 'get-contexts) measure)
-        value-of    @(ns-resolve measure-ns 'get-value)
-        log-weights (vec (@(ns-resolve measure-ns 'get-log-weights) measure))
-        values      (mapv value-of contexts)
-        worlds      (@(ns-resolve measure-ns 'world-descriptors) measure)
+  (let [contexts    (measure/get-contexts measure)
+        log-weights (vec (measure/get-log-weights measure))
+        values      (mapv measure/get-value contexts)
+        worlds      (measure/world-descriptors measure)
         posterior   {:posterior/values values
                      :posterior/log-weights log-weights
                      :posterior/weights
-                     (@(ns-resolve measure-ns 'normalize-log-weights) log-weights)
+                     (weights/normalize-log-weights log-weights)
                      :posterior/ess
-                     (@(ns-resolve measure-ns 'effective-sample-size) measure)
+                     (measure/effective-sample-size measure)
                      :posterior/log-marginal
-                     (@(ns-resolve measure-ns 'log-marginal) measure)
+                     (measure/log-marginal measure)
                      :posterior/worlds worlds}]
     (when-not (roster/data-value? posterior)
       (throw (ex-info "Inference result is not portable data"
                       {:type ::non-portable-posterior})))
     posterior))
 
-(defn- posterior-spin [native-spin]
-  (sp/spin
-   (portable-posterior (sp-await/await native-spin))))
+(defn- posterior-spin
+  "A task of the portable posterior of foerster's inference task `native`."
+  [native]
+  (spindel/task (portable-posterior (spindel/await native))))
 
 (defn- posterior-query [posterior query-fn]
   (let [values  (mapv query-fn (:posterior/values posterior))
@@ -69,140 +73,167 @@
        :type :empirical})))
 
 (defn- posterior-predict [posterior pred-fn samples]
-  (let [measure-ns (find-ns 'org.replikativ.foerster.measure)
-        indices    (@(ns-resolve measure-ns 'systematic-resample)
+  (let [indices    (weights/systematic-resample
                     (:posterior/weights posterior) samples)
         values     (:posterior/values posterior)]
     (mapv #(pred-fn (nth values %)) indices)))
 
+(defn- in-current
+  "`(f world & args)` in the world the calling code acts in: the slice's in a
+   body, else `spindel/current-world` (selected by the evaluation)."
+  [f]
+  (fn [& args] (apply f (spindel/current-world) args)))
+
+(def ^:private sci-helpers
+  "Agent fns a host combinator would call outside the spindel.sci adapter (no
+   slice budget, no interpreter selection or SCI boundary, Z#80), compiled
+   in the interpreter instead: a `spindel.work` item (calls the work fn in an
+   SCI task) and `absolve` (calls an agent fn in an SCI spin)."
+  "[(fn [work-task? f v]
+      (org.replikativ.spindel.core/task
+        (let [x (f v)] (if (work-task? x) (org.replikativ.spindel.core/await x) x))))
+    (fn [h]
+      (org.replikativ.spindel.core/spin ((org.replikativ.spindel.core/await h))))]")
+
 (defn add-spindel-extras-ns!
-  "Expose spindel combinators, sync primitives, and signals to SCI.
+  "Expose Spindel coordination primitives to SCI:
 
-   Replaces the limited add-spindel-sync-ns! with a fuller API:
-   - spindel.comb — parallel, race, timeout, sleep
-   - sync         — deferred, deliver!, mailbox, post!
-   - spindel.sig  — signal (for external world boundary)
-   - spindel.work — structured latest/serial/busy/parallel admission
+   - `sync`         — deferred, deliver!, mailbox, post!, semaphore, release!,
+                      permits, stream, append!, close! (`await`, `take!` and
+                      `acquire!` act on them in a body)
+   - `spindel.comb` — Spindel's combinators: parallel, race, timeout,
+                      timer, attempt, absolve
+                      (`spindel.comb/sleep` is retired:
+                      `dvergr.sandbox.retired`)
+   - `spindel.sig`  — signal, value, write!, swap! (in a body
+                      `(value (track s))` reads it)
+   - `spindel.work` — room-owned latest/serial/busy/parallel admission
+                      (`dvergr.sandbox.work`)
 
-   These are safe: they only coordinate within the SCI context."
+   Creations act in the current world: the slice's in a body, else the
+   world the evaluation binds."
   ([sci-ctx spindel-ctx]
    (add-spindel-extras-ns! sci-ctx spindel-ctx {}))
   ([sci-ctx spindel-ctx {:keys [room-id room-incarnation ceiling world-binding]}]
-   (load/require! 'org.replikativ.spindel.spin.combinators)
-   (load/require! 'org.replikativ.spindel.signal)
-   (let [comb-ns (find-ns 'org.replikativ.spindel.spin.combinators)
-         sig-ns  (find-ns 'org.replikativ.spindel.signal)
+   (let [;; `task`, when the interpreter has Spindel's body surface (spindel.sci)
+         task-var (try (allocation/call-with-scope
+                        #(sci/eval-string* sci-ctx "(var org.replikativ.spindel.core/task)"))
+                       (catch clojure.lang.ExceptionInfo _ nil))
+         [run-item absolve*] (when task-var
+                               (allocation/call-with-scope #(sci/eval-string* sci-ctx sci-helpers)))
+         ;; the work fn runs in an SCI task (budget, boundary), not in the
+         ;; controller's host item task
+         in-sci (fn [work-fn] (if run-item (fn [v] (run-item sandbox-work/work-task? work-fn v)) work-fn))
          create-work (fn [strategy opts work-fn]
+                       ;; starts work in the room: a host operation (Q-6c-6)
+                       (host/refuse-in-body! (str "spindel.work/" (name strategy)) {})
                        (let [binding (when world-binding (world-binding))]
                          (sandbox-work/create!
                           (or (:room-runtime-id binding) room-id)
                           (or (:room-incarnation binding) room-incarnation)
-                          (runtime-ctx/selected-context spindel-ctx)
-                          ceiling strategy opts work-fn)))]
-     (binding [rtc/*execution-context* spindel-ctx]
-       ;; Sync primitives (same as before but unified here)
-       (sci/add-namespace! sci-ctx 'sync
-                           {'deferred  (fn [] (sync/deferred))
-                            'deliver!  (fn [d v] (sync/deliver! d v))
-                            'mailbox   (fn [] (sync/mailbox))
-                            'post!     (fn [mb v] (mb v))})
-      ;; Combinators
-       (sci/add-namespace! sci-ctx 'spindel.comb
-                           (doc/with-docs
-                             {'parallel @(ns-resolve comb-ns 'parallel)
-                              'race     @(ns-resolve comb-ns 'race)
-                              'timeout  @(ns-resolve comb-ns 'timeout)
-                              'sleep    @(ns-resolve comb-ns 'sleep)}
-                             '{parallel [([& spins]) "Run Spins concurrently and produce their values in input order. Cancelling the composition cancels its branches."]
-                               race     [([& spins]) "Produce the first Spin value and cancel losing branches. For hired Runs, pass dvergr.agent/owned-result-spin when branch cancellation must cancel the Run; passive result-spin deliberately leaves shared work alive."]
-                               timeout  [([spin timeout-ms] [spin timeout-ms timeout-value]) "Race a Spin against a timer and cancel the timed-out branch."]
-                               sleep    [([milliseconds]) "Return a Spin that completes after the given duration without blocking the engine thread."]}))
-      ;; Structured work admission. `task` is defined below inside SCI because
-      ;; it must run partial-cps expansion in the sandbox's own symbol table;
-      ;; copying the host macro would resolve sandbox vars against the host.
-       (sci/add-namespace! sci-ctx 'spindel.work
-                           (doc/with-docs
-                             {'latest       (fn
-                                              ([work-fn]
-                                               (create-work :latest {} work-fn))
-                                              ([opts work-fn]
-                                               (create-work :latest opts work-fn)))
-                              'serial       (fn
-                                              ([work-fn]
-                                               (create-work :serial {} work-fn))
-                                              ([opts work-fn]
-                                               (create-work :serial opts work-fn)))
-                              'busy         (fn
-                                              ([work-fn]
-                                               (create-work :busy {} work-fn))
-                                              ([opts work-fn]
-                                               (create-work :busy opts work-fn)))
-                              'parallel     (fn
-                                              ([work-fn]
-                                               (create-work :parallel {} work-fn))
-                                              ([opts work-fn]
-                                               (create-work :parallel opts work-fn)))
-                              'controller   (fn
-                                              ([work-fn]
-                                               (create-work :serial {} work-fn))
-                                              ([opts work-fn]
-                                               (create-work (:strategy opts :serial)
-                                                            (dissoc opts :strategy)
-                                                            work-fn)))
-                              'submit!      sandbox-work/submit!
-                              'events       sandbox-work/events!
-                              'next-event   aseq/anext
-                              'untap!       sandbox-work/untap!
-                              'snapshot     sandbox-work/snapshot
-                              'completion   sandbox-work/completion
-                              'close!       sandbox-work/close!
-                              'cancel!      sandbox-work/cancel!}
-                             '{latest      [([work-fn] [opts work-fn]) "Create switch-to-latest admission. A replacement starts only after superseded work has quiesced."
-                                            [:function [:=> [:cat fn?] :any] [:=> [:cat [:map {:closed true} [:concurrency {:optional true} pos-int?] [:capacity {:optional true} nat-int?] [:ingress-capacity {:optional true} pos-int?]] fn?] :any]]]
-                               serial      [([work-fn] [opts work-fn]) "Create FIFO admission with bounded waiting capacity."
-                                            [:function [:=> [:cat fn?] :any] [:=> [:cat [:map {:closed true} [:concurrency {:optional true} pos-int?] [:capacity {:optional true} nat-int?] [:ingress-capacity {:optional true} pos-int?]] fn?] :any]]]
-                               busy        [([work-fn] [opts work-fn]) "Create exhaust/busy admission: suppress input while work is active."
-                                            [:function [:=> [:cat fn?] :any] [:=> [:cat [:map {:closed true} [:concurrency {:optional true} pos-int?] [:capacity {:optional true} nat-int?] [:ingress-capacity {:optional true} pos-int?]] fn?] :any]]]
-                               parallel    [([work-fn] [opts work-fn]) "Create bounded parallel admission; set :concurrency in opts."
-                                            [:function [:=> [:cat fn?] :any] [:=> [:cat [:map {:closed true} [:concurrency {:optional true} pos-int?] [:capacity {:optional true} nat-int?] [:ingress-capacity {:optional true} pos-int?]] fn?] :any]]]
-                               controller  [([work-fn] [opts work-fn]) "Create admission with explicit :strategy (:latest, :serial, :busy, or :parallel)."
-                                            [:function [:=> [:cat fn?] :any] [:=> [:cat [:map {:closed true} [:strategy {:optional true} [:enum :latest :serial :busy :parallel]] [:concurrency {:optional true} pos-int?] [:capacity {:optional true} nat-int?] [:ingress-capacity {:optional true} pos-int?]] fn?] :any]]]
-                               submit!     [([controller value] [controller id value]) "Submit a value without blocking; returns its correlation id or nil when ingress is closed/full."
-                                            [:function [:=> [:cat :any :any] [:maybe :any]] [:=> [:cat :any :any :any] [:maybe :any]]]]
-                               events      [([controller]) "Open an independent hot event stream for later admission and completion events."
-                                            [:=> [:cat :any] :any]]
-                               next-event  [([event-source]) "Return an awaitable for the next [event remaining-source] pair."
-                                            [:=> [:cat :any] :any]]
-                               untap!      [([controller event-source]) "Detach an abandoned event stream."
-                                            [:=> [:cat :any :any] :any]]
-                               snapshot    [([controller]) "Return fork-local active, queued, and lifecycle state without live handles."
-                                            [:=> [:cat :any] [:map [:work/active nat-int?] [:work/queued nat-int?]]]]
-                               completion  [([controller]) "Return a passive awaitable that joins controller quiescence after close!/cancel!."
-                                            [:=> [:cat :any] :any]]
-                               close!      [([controller]) "Stop admission, drain accepted work, and close."
-                                            [:=> [:cat :any] :any]]
-                               cancel!     [([controller]) "Stop admission and cooperatively cancel queued and active owned work."
-                                            [:=> [:cat :any] :any]]}))
-       (allocation/call-with-scope (fn [] (sci/eval-string*
-                                           sci-ctx
-                                           "(ns spindel.work (:require [is.simm.partial-cps.async :as pcps-async]))
-        (defmacro task
-          \"Create reusable one-shot CPS work. The controller gives every submission fresh Spin identity and ownership.\"
-          [& body]
-          `(pcps-async/async ~@body))")))
-      ;; Signals — signal is a macro; wrap as a function using the underlying record
-       (let [signal-ref-ctor (ns-resolve sig-ns '->SignalRef)
-             addr-ns (do (load/require! 'org.replikativ.spindel.engine.addressing)
-                         (find-ns 'org.replikativ.spindel.engine.addressing))
-             next-addr! @(ns-resolve addr-ns 'next-address!)
-             deltaable-ns (do (load/require! 'org.replikativ.spindel.incremental.deltaable)
-                              (find-ns 'org.replikativ.spindel.incremental.deltaable))
-             clear-deltas @(ns-resolve deltaable-ns 'clear-deltas)]
-         (sci/add-namespace! sci-ctx 'spindel.sig
-                             {'signal (fn [initial-value]
-                                        (let [ctx (rtc/current-execution-context)
-                                              id  (next-addr! ctx "signal" {:file "sci" :line 0 :column 0})]
-                                          (signal-ref-ctor id (clear-deltas initial-value))))}))))))
+                          (runtime-ctx/selected-world spindel-ctx)
+                          ceiling strategy opts (in-sci work-fn))))
+         work-fns (fn [strategy]
+                    (fn ([work-fn] (create-work strategy {} work-fn))
+                      ([opts work-fn] (create-work strategy opts work-fn))))]
+     (sci/add-namespace! sci-ctx 'sync
+                         (doc/with-docs
+                           {'deferred  (in-current spindel/deferred)
+                            'deliver!  spindel/deliver!
+                            'mailbox   (in-current spindel/mailbox)
+                            'post!     spindel/post!
+                            'semaphore (fn [n] (spindel/semaphore (spindel/current-world) n))
+                            'release!  spindel/release-permit!
+                            'permits   spindel/permits
+                            'stream    (in-current spindel/stream)
+                            'append!   spindel/append!
+                            'close!    spindel/close!}
+                           '{deferred  [([]) "A deferred, delivered once with deliver!; await it in a body, or deref it at the top level."]
+                             deliver!  [([d v]) "Deliver a deferred once. Returns true when delivered, false when refused (a second delivery changes nothing), nil when submitted without an observed decision (it may still apply: do not retry). Admission errors throw."]
+                             mailbox   [([]) "A FIFO mailbox: post! adds, take! (in a body) removes the oldest."]
+                             post!     [([mb v]) "Add v to a mailbox (or hand it to the first waiting take!). Returns true when posted, false when refused, nil when submitted without an observed decision (it may still apply: do not retry). Admission errors throw."]
+                             semaphore [([n]) "A counting semaphore with n permits: acquire! (in a body) takes one, release! returns it."]
+                             release!  [([sem]) "Return a permit. Returns true when returned, false when refused (above the maximum: nothing changes), nil when submitted without an observed decision (it may still apply: do not retry). Admission errors throw."]
+                             permits   [([sem]) "The semaphore's available permits."]
+                             stream    [([]) "A push stream: append! adds elements, close! ends it; read it with an aseq or await on positions."]
+                             append!   [([s v]) "Append v to a stream. Returns true when appended, false when refused (a closed stream), nil when submitted without an observed decision (it may still apply: do not retry). Admission errors throw."]
+                             close!    [([s]) "End a stream. Returns true when closed, false when refused, nil when submitted without an observed decision (it may still apply: do not retry). Admission errors throw."]}))
+     (sci/add-namespace! sci-ctx 'spindel.comb
+                         (doc/with-docs
+                           {'parallel spindel/parallel
+                            'race     spindel/race
+                            'timeout  spindel/timeout
+                            'timer    spindel/timer
+                            'attempt  spindel/attempt
+                            'absolve  (if absolve* (fn [h] (absolve* h)) spindel/absolve)}
+                           '{parallel [([& hs]) "A computation of the vector of the values of hs, failing on the first error."]
+                             race     [([& hs]) "A task of the first completion of hs (errors included). It never cancels a task passed in; a losing computation only loses demand. To race hired Runs with cancellation use dvergr.agent/race-runs."]
+                             timeout  [([h ms fallback]) "A task of h's value, or fallback after ms. Like race, it does not cancel a task passed in."]
+                             timer    [([ms] [ms value]) "A computation that settles with value (nil) after ms; await it in a body; org.replikativ.spindel.core/sleep suspends the body itself."]
+                             attempt  [([h]) "A computation that always succeeds, with a 0-argument fn that returns h's value or throws its error."]
+                             absolve  [([h]) "The inverse of attempt: a computation of calling the fn h delivers."]}))
+     (sci/add-namespace! sci-ctx 'spindel.sig
+                         (doc/with-docs
+                           {'signal (in-current spindel/signal)
+                            'value  iv/get-new
+                            'write! spindel/write!
+                            'swap!  spindel/swap-changed!}
+                           '{signal [([v]) "A signal with initial value v: in a body (track s) returns an Interval, (spindel.sig/value (track s)) its current value; write it with write!/swap!."]
+                             value  [([interval]) "The current value of the Interval track returns."]
+                             write! [([s v]) "Set the signal's value. Returns true when written, false when refused, nil when submitted without an observed decision (it may still apply: do not retry). Admission errors throw."]
+                             swap!  [([s f & args]) "Apply f to the signal's value; returns whether it changed."]}))
+     (sci/add-namespace! sci-ctx 'spindel.work
+                         (doc/with-docs
+                           (cond->
+                            {'latest     (work-fns :latest)
+                             'serial     (work-fns :serial)
+                             'busy       (work-fns :busy)
+                             'parallel   (work-fns :parallel)
+                             'controller (fn ([work-fn] (create-work :serial {} work-fn))
+                                           ([opts work-fn] (create-work (:strategy opts :serial) (dissoc opts :strategy) work-fn)))
+                             'submit!    (fn ([c v] (sandbox-work/submit! (sandbox-work/acting! c "submit!") v))
+                                           ([c id v] (sandbox-work/submit! (sandbox-work/acting! c "submit!") id v)))
+                             'snapshot   sandbox-work/snapshot
+                             'completion sandbox-work/completion
+                             'close!     (fn [c] (sandbox-work/close! (sandbox-work/acting! c "close!")))
+                             'cancel!    (fn [c] (sandbox-work/cancel! (sandbox-work/acting! c "cancel!")))
+                             'events     sandbox-work/not-ported
+                             'next-event sandbox-work/not-ported
+                             'untap!     sandbox-work/not-ported}
+                             task-var (assoc 'task task-var))
+                           (cond-> '{latest      [([work-fn] [opts work-fn]) "Switch-to-latest admission: a new value cancels the running item; the replacement starts once it has ended."
+                                                  [:function [:=> [:cat ifn?] :any] [:=> [:cat :map ifn?] :any]]]
+                                     serial      [([work-fn] [opts work-fn]) "FIFO admission, one item at a time, bounded waiting :capacity."
+                                                  [:function [:=> [:cat ifn?] :any] [:=> [:cat :map ifn?] :any]]]
+                                     busy        [([work-fn] [opts work-fn]) "Exhaust admission: a value arriving while an item runs or waits is dropped."
+                                                  [:function [:=> [:cat ifn?] :any] [:=> [:cat :map ifn?] :any]]]
+                                     parallel    [([work-fn] [opts work-fn]) "FIFO admission with up to :concurrency items at a time."
+                                                  [:function [:=> [:cat ifn?] :any] [:=> [:cat :map ifn?] :any]]]
+                                     controller  [([work-fn] [opts work-fn]) "Admission with explicit :strategy (:latest :serial :busy :parallel)."
+                                                  [:function [:=> [:cat ifn?] :any] [:=> [:cat :map ifn?] :any]]]
+                                     task        [([& body]) "The work fn returns a plain value or creates and returns an owned task per item. Keep effectful work in that task and its owned children until the item ends. Returning a borrowed task or a computation fails the item."]
+                                     submit!     [([controller value] [controller id value]) "Hand a value to the controller without waiting; its id, or nil when closed or full."
+                                                  [:function [:=> [:cat :any :any] [:maybe :uuid]]
+                                                   [:=> [:cat :any :any :any] :any]]]
+                                     snapshot    [([controller]) "Counters and lifecycle (:work/active :work/queued … :terminal?), no live handles."
+                                                  [:=> [:cat :any]
+                                                   [:map [:work/active :int] [:work/queued :int]
+                                                    [:work/strategy [:enum :latest :serial :busy :parallel]]
+                                                    [:work/completed :int] [:work/failed :int] [:work/cancelled :int]
+                                                    [:work/dropped :int] [:phase :keyword] [:terminal? :boolean]]]]
+                                     completion  [([controller]) "The controller's task. Await after close! or cancel! to drain it. Direct task cancellation or world release can notify awaiters sooner; :terminal? in snapshot indicates physical completion."
+                                                  [:=> [:cat :any] :any]]
+                                     close!      [([controller]) "Stop admission; accepted values still run, then it ends."
+                                                  [:=> [:cat :any] :nil]]
+                                     cancel!     [([controller]) "Stop admission, drop waiting values, cancel running items."
+                                                  [:=> [:cat :any] :nil]]
+                                     events      [([controller]) "Not available on this engine (event taps); use completion and snapshot."
+                                                  [:=> [:cat :any] :nil]]
+                                     next-event  [([source]) "Not available on this engine."
+                                                  [:=> [:cat :any] :nil]]
+                                     untap!      [([controller source]) "Not available on this engine."
+                                                  [:=> [:cat :any :any] :nil]]}
+                             (not task-var) (dissoc 'task)))))))
 
 (defn- funded-world-opts
   "The inference options of a sandbox call. `:grant-microdollars` funds the
@@ -210,16 +241,22 @@
    the particles, forked from this world, split the grant and pay their
    model spend from their share, and what they leave returns when they are
    discarded. It needs `:world-policy :fork` and a world whose savepoint
-   session carries the ledger authority (a Run's world). An `:authority`
-   never comes from the sandbox."
+   session carries the ledger authority (a Run's world); no world has one
+   yet, so it is refused. An `:authority` never comes from the sandbox, and
+   neither do fork options: `:world-opts` (the systems, rights and snapshots
+   foerster forwards to the particles' forks) is the host's, and is refused."
   [opts]
+  (when (contains? opts :world-opts)
+    (throw (ex-info ":world-opts is not available in the sandbox: the particles' fork options are the host's"
+                    {:type ::world-opts-refused})))
   (let [opts (dissoc opts :authority :grant)
         amount (:grant-microdollars opts)]
     (if (nil? amount)
       opts
-      (let [authority (some-> rtc/*execution-context*
-                              (rtp/get-state [:savepoint/session])
-                              :scope deref :authority)]
+      (let [;; a Run world's savepoint-session ledger authority: savepoint
+            ;; sessions come to Spindel with port step 7, until then no
+            ;; world has one
+            authority nil]
         (when-not (and (number? amount) (pos? amount))
           (throw (ex-info ":grant-microdollars is a positive number"
                           {:type ::invalid-grant :grant-microdollars amount})))
@@ -227,62 +264,50 @@
           (throw (ex-info "A grant funds particle worlds forked from this one: pass :world-policy :fork"
                           {:type ::grant-needs-fork :world-policy (:world-policy opts)})))
         (when-not authority
-          (throw (ex-info "This world has no budget to grant from (it is not a Run's world)"
+          (throw (ex-info "This world has no budget to grant from (it is not a Run's world; funding particles from a Run's budget comes with port step 7)"
                           {:type ::no-authority})))
         (-> opts
             (dissoc :grant-microdollars)
             (assoc :authority authority
                    :grant {resource/microdollars (bigdec amount)}))))))
 
-(defn- install-infer-effects!
-  "sample, observe, factor and deterministic in the sandbox's infer/, as
-   foerster.core re-exports them outside: a model needs one require besides
-   the distributions, `(require '[infer :refer [sample observe factor]])`.
-   They are named SCI vars (the CPS transform resolves a call to its var's
-   qualified name) with breakpoints dispatching to foerster's effects, like
-   their org.replikativ.foerster.effects names (`add-inference-ns!`)."
-  [sci-ctx]
-  (allocation/call-with-scope (fn [] (sci/eval-string* sci-ctx
-                                                       "(in-ns 'infer)
-     (defn sample [& _] (throw (ex-info \"sample called outside spin context\" {})))
-     (defn observe [& _] (throw (ex-info \"observe called outside spin context\" {})))
-     (defn factor [& _] (throw (ex-info \"factor called outside spin context\" {})))
-     (defn deterministic [& _] (throw (ex-info \"deterministic called outside spin context\" {})))
-     (in-ns 'is.simm.partial-cps.async)
-     (def breakpoints
-       (assoc breakpoints
-         'infer/sample        'is.simm.partial-cps.async/sample-bp
-         'infer/observe       'is.simm.partial-cps.async/observe-bp
-         'infer/factor        'is.simm.partial-cps.async/factor-bp
-         'infer/deterministic 'is.simm.partial-cps.async/deterministic-bp))
-     (in-ns 'user)"))))
+(def ^:private foerster-effects
+  "The foerster effects agent models call: SCI name -> the name foerster
+   registered it under (`spindel/register-effect!`; foerster.core re-registers
+   the modelling primitives under its own names)."
+  (merge (into {} (for [n '[choose sample observe factor deterministic]]
+                    [(symbol "org.replikativ.foerster.effects" (name n))
+                     (symbol "org.replikativ.foerster.effects" (name n))]))
+         (into {} (for [n '[sample observe factor deterministic]]
+                    [(symbol "infer" (name n)) (symbol "org.replikativ.foerster.core" (name n))]))))
 
 (defn add-inference-ns!
   "Add probabilistic programming primitives to SCI context.
 
-   Extends the SCI spin macro's breakpoints to recognise choose/sample/observe
-   as CPS effects (same mechanism as await).  After calling this, agents can
-   write probabilistic models directly inside (spin ...) forms:
+   Makes choose/sample/observe/factor/deterministic effects of SCI bodies.
+   A model is a fn of no arguments returning a task (sample/observe need a
+   task body); each particle calls it in its own world:
 
-     (spin
-       (let [p (sample (dist/beta 1 1))]
-         (observe (dist/flip p) true)
-         p))
+     (defn my-model []
+       (task
+         (let [p (sample (dist/beta 1 1))]
+           (observe (dist/flip p) true)
+           p)))
 
    And run inference with:
 
-     (spin
-       (let [measure (await (infer/smc-infer (my-model) 100))]
+     (task
+       (let [measure (await (infer/smc-infer my-model 100))]
          (infer/values measure)))
 
    Inference runs in fresh worlds (`:world-policy :fresh`) unless asked
    otherwise. A fresh world has no room state: a model there that calls a
-   sandbox capability fails (`dvergr.runtime.ctx/selected-context`), and a
+   sandbox capability fails (`dvergr.runtime.ctx/selected-world`), and a
    registered Yggdrasil system is absent. A model that needs room state asks
-   for `:world-policy :fork`: each particle then executes in a frozen
-   canonical Yggdrasil world and only its immutable result projection
-   survives; particle worlds are discarded before the inference Spin
-   completes. A fork per particle costs about three times as much.
+   for `:world-policy :fork` to inherit Spindel world state. The pinned engine
+   does not grant each savepoint branch a writable Geschichte workspace.
+   Try proposed file edits in managed Dvergr Runs. Only portable results are
+   returned to the sandbox.
 
    Namespaces added:
    - dist/   — foerster distributions: every constructor of foerster.dist
@@ -293,126 +318,16 @@
                and sample, observe, factor, deterministic as in foerster.core:
                (require '[infer :refer [sample observe factor]])
    - org.replikativ.foerster.effects/ — sample, observe, choose, factor
-     (`(factor w :barrier true)` resamples there), deterministic (as CPS
-     breakpoints)
+     (`(factor w :barrier true)` resamples there), deterministic
 
-   NOTE: must be called AFTER fork-for-session (needs the SCI spin/await context)."
+   The effects are foerster's registered effects, exposed with
+   `spindel.sci/expose-effect!` (port step 6c): bodies compiled after this see
+   them; `infer` and `org.replikativ.foerster.effects` become read-only to
+   SCI code (no `def`, `ns-unmap` or reload there), the host still adds to
+   them.
+
+   NOTE: needs an interpreter with spindel.sci installed (`sandbox/create-interpreter`)."
   [sci-ctx]
-  ;; Load JVM-side namespaces (auto-registers effects on load)
-  (require '[org.replikativ.foerster.effects])
-  (require '[org.replikativ.foerster.core :as infer*])
-  (require '[org.replikativ.foerster.measure   :as measure*])
-  (require '[org.replikativ.spindel.engine.effects      :as eff*])
-  (require '[org.replikativ.foerster.dist :as dist*])
-  (require '[org.replikativ.foerster.steer :as steer*])
-
-  ;; Inject dispatch-symbol-call as a native function accessible from SCI code.
-  ;; Also add it to the org.replikativ.spindel.engine.effects namespace for
-  ;; use in the generated CPS code (handler bodies reference it by qualified symbol).
-  (sci/add-namespace! sci-ctx 'org.replikativ.spindel.engine.effects
-                      {'dispatch-symbol-call @(resolve 'org.replikativ.spindel.engine.effects/dispatch-symbol-call)})
-
-  ;; Define sample/observe/choose as proper SCI vars using defn so that SCI's
-  ;; (resolve sym) returns a Var whose (meta v) has :name/:ns.
-  ;; ioc/var-name relies on (meta (resolve sym)) to get the fully-qualified symbol
-  ;; for breakpoint lookup — plain functions added via sci/add-namespace! lack
-  ;; this metadata and are invisible to the CPS transformer.
-  (allocation/call-with-scope (fn [] (sci/eval-string* sci-ctx
-                                                       "(ns org.replikativ.foerster.effects)
-     (defn choose [& _] (throw (ex-info \"choose called outside spin context\" {})))
-     (defn sample [& _] (throw (ex-info \"sample called outside spin context\" {})))
-     (defn observe [& _] (throw (ex-info \"observe called outside spin context\" {})))
-     (defn factor [& _] (throw (ex-info \"factor called outside spin context\" {})))
-     (defn deterministic [& _] (throw (ex-info \"deterministic called outside spin context\" {})))")))
-
-  ;; Extend pcps-async/breakpoints inside SCI so the spin macro CPS-transforms
-  ;; calls to sample/observe/choose (mirrors how spindel's await was wired in macro.clj).
-  ;;
-  ;; IMPORTANT: breakpoints values must be SYMBOLS pointing to named SCI vars, not
-  ;; function values. invert-impl calls (resolve <value-from-breakpoints>) expecting
-  ;; a symbol.  We define named handler fns (choose-bp, sample-bp, observe-bp) in
-  ;; the is.simm.partial-cps.async namespace and store their symbols.
-  (allocation/call-with-scope (fn [] (sci/eval-string* sci-ctx
-                                                       "(in-ns 'is.simm.partial-cps.async)
-
-     (defn choose-bp [_ r e]
-       (fn [args]
-         `(let [resolve# (fn [v#] (is.simm.partial-cps.async/invoke-continuation ~r v#))
-                reject#  (fn [err#] (is.simm.partial-cps.async/invoke-continuation ~e err#))
-                spin-id# org.replikativ.spindel.engine.core/*spin-id*]
-            (org.replikativ.spindel.engine.effects/dispatch-symbol-call
-              org.replikativ.spindel.engine.core/*execution-context*
-              'org.replikativ.foerster.effects/choose
-              [~@args]
-              spin-id#
-              \"infer\"
-              resolve#
-              reject#))))
-
-     (defn sample-bp [_ r e]
-       (fn [args]
-         `(let [resolve# (fn [v#] (is.simm.partial-cps.async/invoke-continuation ~r v#))
-                reject#  (fn [err#] (is.simm.partial-cps.async/invoke-continuation ~e err#))
-                spin-id# org.replikativ.spindel.engine.core/*spin-id*]
-            (org.replikativ.spindel.engine.effects/dispatch-symbol-call
-              org.replikativ.spindel.engine.core/*execution-context*
-              'org.replikativ.foerster.effects/sample
-              [~@args]
-              spin-id#
-              \"infer\"
-              resolve#
-              reject#))))
-
-     (defn observe-bp [_ r e]
-       (fn [args]
-         `(let [resolve# (fn [v#] (is.simm.partial-cps.async/invoke-continuation ~r v#))
-                reject#  (fn [err#] (is.simm.partial-cps.async/invoke-continuation ~e err#))
-                spin-id# org.replikativ.spindel.engine.core/*spin-id*]
-            (org.replikativ.spindel.engine.effects/dispatch-symbol-call
-              org.replikativ.spindel.engine.core/*execution-context*
-              'org.replikativ.foerster.effects/observe
-              [~@args]
-              spin-id#
-              \"infer\"
-              resolve#
-              reject#))))
-
-     (defn factor-bp [_ r e]
-       (fn [args]
-         `(let [resolve# (fn [v#] (is.simm.partial-cps.async/invoke-continuation ~r v#))
-                reject#  (fn [err#] (is.simm.partial-cps.async/invoke-continuation ~e err#))
-                spin-id# org.replikativ.spindel.engine.core/*spin-id*]
-            (org.replikativ.spindel.engine.effects/dispatch-symbol-call
-              org.replikativ.spindel.engine.core/*execution-context*
-              'org.replikativ.foerster.effects/factor
-              [~@args]
-              spin-id#
-              \"infer\"
-              resolve#
-              reject#))))
-
-     (defn deterministic-bp [_ r e]
-       (fn [args]
-         `(let [resolve# (fn [v#] (is.simm.partial-cps.async/invoke-continuation ~r v#))
-                reject#  (fn [err#] (is.simm.partial-cps.async/invoke-continuation ~e err#))
-                spin-id# org.replikativ.spindel.engine.core/*spin-id*]
-            (org.replikativ.spindel.engine.effects/dispatch-symbol-call
-              org.replikativ.spindel.engine.core/*execution-context*
-              'org.replikativ.foerster.effects/deterministic
-              [~@args]
-              spin-id#
-              \"infer\"
-              resolve#
-              reject#))))
-
-     (def breakpoints
-       (assoc breakpoints
-         'org.replikativ.foerster.effects/choose  'is.simm.partial-cps.async/choose-bp
-         'org.replikativ.foerster.effects/sample  'is.simm.partial-cps.async/sample-bp
-         'org.replikativ.foerster.effects/observe 'is.simm.partial-cps.async/observe-bp
-         'org.replikativ.foerster.effects/factor  'is.simm.partial-cps.async/factor-bp
-         'org.replikativ.foerster.effects/deterministic 'is.simm.partial-cps.async/deterministic-bp))")))
-
   ;; Distribution constructors (foerster.dist: raster's names and
   ;; parameterizations; gamma's second parameter is the scale)
   (sci/add-namespace! sci-ctx 'dist
@@ -429,51 +344,55 @@
 
   ;; Inference runners — these take/return Spins and compose with await in Spin
   ;; bodies. Fresh worlds by default: they cannot reach the ambient room (a
-  ;; capability call fails there, see dvergr.runtime.ctx/selected-context),
+  ;; capability call fails there, see dvergr.runtime.ctx/selected-world),
   ;; and a fork per particle costs about three times as much. A model that
   ;; needs room state asks for :world-policy :fork.
-  (let [smc*        @(resolve 'org.replikativ.foerster.core/smc-infer)
-        importance* @(resolve 'org.replikativ.foerster.core/importance-sampling)
-        kernel*     @(resolve 'org.replikativ.foerster.core/kernel-infer)
-        steer*      @(resolve 'org.replikativ.foerster.steer/model)
-        world-opts  (fn [opts]
-                      (funded-world-opts (merge {:world-policy :fresh} (or opts {}))))]
+  (let [world-opts  (fn [opts]
+                      (funded-world-opts (merge {:world-policy :fresh} (or opts {}))))
+        ;; each particle calls the model in its own world :
+        ;; a model is a fn of no arguments returning a task (its effects
+        ;; need a task body; a computation body refuses them)
+        model (fn [m]
+                (if (and (ifn? m) (not (spindel/handle? m)))
+                  m
+                  (throw (ex-info "A model is a function of no arguments that returns a task, e.g. (infer/smc-infer (fn [] (task ...)) 100): each particle runs it in its own world"
+                                  {:type ::model-not-a-function}))))]
     (sci/add-namespace!
      sci-ctx 'infer
      (doc/with-docs
        {'smc-infer (fn
-                     ([model particles]
+                     ([m particles]
                       (posterior-spin
-                       (smc* model particles (world-opts nil))))
-                     ([model particles opts]
+                       (foerster/smc-infer (model m) particles (world-opts nil))))
+                     ([m particles opts]
                       (posterior-spin
-                       (smc* model particles (world-opts opts)))))
+                       (foerster/smc-infer (model m) particles (world-opts opts)))))
         'importance-sampling
         (fn
-          ([model particles]
+          ([m particles]
            (posterior-spin
-            (importance* model particles (world-opts nil))))
-          ([model particles opts]
+            (foerster/importance-sampling (model m) particles (world-opts nil))))
+          ([m particles opts]
            (posterior-spin
-            (importance* model particles (world-opts opts)))))
+            (foerster/importance-sampling (model m) particles (world-opts opts)))))
         'kernel-infer
         (fn
-          ([model kernel particles]
+          ([m kernel particles]
            (posterior-spin
-            (kernel* model kernel particles (world-opts nil))))
-          ([model kernel particles opts]
+            (foerster/kernel-infer (model m) kernel particles (world-opts nil))))
+          ([m kernel particles opts]
            (posterior-spin
-            (kernel* model kernel particles (world-opts opts)))))
-        'steer       (fn [opts] (steer* opts))
+            (foerster/kernel-infer (model m) kernel particles (world-opts opts)))))
+        'steer       (fn [opts] (fn [] (steer/model opts)))
         'query       posterior-query
         'predict     posterior-predict
         'values      :posterior/values
         'log-weights :posterior/log-weights
         'ess         :posterior/ess
         'worlds      :posterior/worlds}
-       '{smc-infer [([model particles] [model particles opts]) "Run SMC, in fresh worlds by default; pass {:world-policy :fork} for a model that needs room state. With :grant-microdollars n (and :world-policy :fork) the particles split n microdollars of this Run's budget and pay their model calls from their share."]
-         importance-sampling [([model particles] [model particles opts]) "Run importance sampling with canonical particle worlds by default."]
-         kernel-infer [([model kernel particles] [model kernel particles opts]) "Run a Spindel inference kernel with canonical particle worlds by default."]
+       '{smc-infer [([model particles] [model particles opts]) "Run SMC over `model`, a fn of no arguments returning a task (each particle calls it in its own world), in fresh worlds by default; pass {:world-policy :fork} for a model that needs room state. :grant-microdollars (funding the particles from this Run's budget) is not available yet and is refused, as is :world-opts (fork options are the host's)."]
+         importance-sampling [([model particles] [model particles opts]) "Run importance sampling in fresh worlds by default."]
+         kernel-infer [([model kernel particles] [model kernel particles opts]) "Run a Spindel inference kernel in fresh worlds by default."]
          steer [([{:keys [init step value reward done? max-steps]}]) "A model that steers a process by SMC: `step` (state → next state, a spin or value; its randomness — a model call, a tool — is the proposal), `value` (state → log ψ, the reward to come: a verifier, judge or process reward), `reward` (final state → log potential), `done?`. Targets p(trajectory)·exp(reward); resamples at every step on the twist log ψ_t − log ψ_{t−1}. Run it with smc-infer, e.g. (infer/smc-infer (infer/steer {...}) 8 {:resampling :stratified})."]
          query [([posterior query-fn]) "Compute numeric posterior statistics from portable program results."]
          predict [([posterior pred-fn samples]) "Resample portable posterior values and apply pred-fn; execution contexts never enter SCI."]
@@ -481,7 +400,11 @@
          log-weights [([measure]) "Return posterior particle log weights."]
          ess [([measure]) "Return effective sample size."]
          worlds [([measure]) "Return portable canonical world descriptors retained in posterior projections; never live settlement handles."]})))
-  (install-infer-effects! sci-ctx))
+  ;; after the host entries: an exposed effect's namespace is read-only to
+  ;; SCI code, the host still adds to it
+  (doseq [[sci-sym registered] foerster-effects]
+    (spindel-sci/expose-effect! sci-ctx sci-sym registered))
+  sci-ctx)
 
 (defonce ^:private foerster-sessions
   ;; sci env → {:namespaces foerster.sandbox maps :jobs atom}: the job
@@ -508,10 +431,9 @@
    `:world-policy :fresh`, as the `infer/` runners do; Markov chains always
    run in fresh worlds."
   [sci-ctx execution-ctx]
-  (binding [rtc/*execution-context* execution-ctx]
-    (add-inference-ns! sci-ctx))
-  (let [namespaces @(requiring-resolve 'org.replikativ.foerster.sandbox/namespaces)
-        docs @(requiring-resolve 'org.replikativ.foerster.sandbox/docs)
+  (add-inference-ns! sci-ctx)
+  (let [namespaces foerster-sandbox/namespaces
+        docs foerster-sandbox/docs
         nss (locking foerster-sessions
               (:namespaces
                (or (.get foerster-sessions (:env sci-ctx))
@@ -533,12 +455,32 @@
                           (doc/with-docs ns-map (apply dissoc (get docs ns-sym) dvergr-infer))))
     sci-ctx))
 
+(defn adopt-foerster-session!
+  "`new`, an `sci/fork` of `old`, took `old`'s place (`interpreters/replace!`,
+   a staged extension install): the background jobs `old` started — and
+   those `new` starts through the namespaces it inherited, whose job set is
+   `old`'s — are `new`'s to cancel on its release."
+  [old new]
+  (locking foerster-sessions
+    (when-let [session (.get foerster-sessions (:env old))]
+      (.remove foerster-sessions (:env old))
+      (if-let [mine (.get foerster-sessions (:env new))]
+        (let [^java.util.Set jobs (:jobs mine)]
+          (.addAll jobs (locking (:jobs session) (vec (:jobs session))))
+          ;; the inherited namespaces keep adding to `old`'s set
+          (.put foerster-sessions (:env new)
+                (assoc mine :also (conj (vec (:also mine)) (:jobs session)))))
+        (.put foerster-sessions (:env new) session))))
+  nil)
+
 (defn release-foerster!
   "Cancel the background inference jobs `sci-ctx` started (its release)."
   [sci-ctx]
-  (when-let [{:keys [jobs]} (locking foerster-sessions
-                              (let [s (.get foerster-sessions (:env sci-ctx))]
-                                (.remove foerster-sessions (:env sci-ctx))
-                                s))]
-    (let [cancel-job! @(requiring-resolve 'org.replikativ.foerster.sandbox/cancel-job!)]
-      (doseq [job (locking jobs (vec jobs))] (try (cancel-job! job) (catch Throwable _ nil))))))
+  (when-let [{:keys [jobs also]} (locking foerster-sessions
+                                   (let [s (.get foerster-sessions (:env sci-ctx))]
+                                     (.remove foerster-sessions (:env sci-ctx))
+                                     s))]
+    (let [cancel-job! foerster-sandbox/cancel-job!]
+      (doseq [js (cons jobs also)
+              job (locking js (vec js))]
+        (try (cancel-job! job) (catch Throwable _ nil))))))

@@ -11,7 +11,9 @@
             [taoensso.telemere :as tel]
             [dvergr.kb.schema :as kb]
             [dvergr.io.acquisition :as acquisition]
-            [dvergr.chat.tool-schema :as tool-schema]))
+            [dvergr.chat.tool-schema :as tool-schema]
+            [dvergr.chat.tool-schema.datahike :as tool-schema-store]
+            [dvergr.substrate.load :as load]))
 
 ;; ============================================================================
 ;; Chat Schema
@@ -723,20 +725,30 @@
     :db/valueType :db.type/keyword
     :db/cardinality :db.cardinality/one}
 
-   {:db/ident :run/savepoint
+   {:db/ident :run/checkpoint
     :db/valueType :db.type/string
     :db/cardinality :db.cardinality/one
-    :db/doc "The Run's latest portable savepoint (spindel savepoint.portable/persist), EDN: what resuming it continues from (doc/runs.md, Resuming a Run)"}
+    :db/doc "The Run checkpoint this row holds, EDN (dvergr.agent.checkpoint): what resuming it continues from. On at most one row per checkpoint id"}
 
    {:db/ident :run/conversation-ref
     :db/valueType :db.type/store-ref
     :db/cardinality :db.cardinality/one
-    :db/doc "GC-tracked exact working conversation for the latest turn savepoint"}
+    :db/doc "GC-tracked exact working conversation of :run/checkpoint; moves with it"}
+
+   {:db/ident :run/conversation-text-refs
+    :db/valueType :db.type/store-ref
+    :db/cardinality :db.cardinality/many
+    :db/doc "GC-tracked exact UTF-8 texts the :run/conversation-ref envelope (v2) references: exactly its :texts. Replaced by each checkpoint write, moved by a resume's claim, retracted on release; never written by a plain Run write"}
 
    {:db/ident :run/resumed-by
     :db/valueType :db.type/uuid
     :db/cardinality :db.cardinality/one
-    :db/doc "The Run that continues this one from its savepoint; a Run is resumed once"}
+    :db/doc "On a resumed Run: the Run that continues it from its checkpoint. Set once by the claim, never retracted"}
+
+   {:db/ident :run/resumes
+    :db/valueType :db.type/uuid
+    :db/cardinality :db.cardinality/one
+    :db/doc "On a resumed Run's successor: the Run it continues (its :run/resumed-by). Immutable"}
 
    {:db/ident :run/search
     :db/valueType :db.type/string
@@ -825,6 +837,11 @@
     :db/valueType :db.type/store-ref
     :db/cardinality :db.cardinality/one
     :db/doc "GC-tracked immutable exact Attempt payload"}
+
+   {:db/ident :attempt/artifact-refs
+    :db/valueType :db.type/store-ref
+    :db/cardinality :db.cardinality/many
+    :db/doc "GC-tracked immutable artifacts the Attempt's payload names (its effect log), written with it"}
 
    {:db/ident :attempt/payload-codec
     :db/valueType :db.type/keyword
@@ -1610,32 +1627,46 @@
    (the datahike-backed proposal lifecycle was deleted — the live merge
    review rides bus messages via `discourse/propose-merge!`). `:room/*`/
    `:task/*` follow in their own S3/S4 slices."
-  (vec (concat chat-schema
-               message-schema
-               run-schema
-               acquisition/schema
-               attempt-schema
-               scorecard-schema
-               attention-schema
-               review-schema
-               tool-call-schema
-               ledger-schema
-               budget-schema
-               knowledge-schema
-               task-schema
-               room-schema
-               actor-schema
-               assignment-schema
-               task-dispatch-schema)))
+  (let [attrs (concat chat-schema
+                      message-schema
+                      run-schema
+                      acquisition/schema
+                      attempt-schema
+                      scorecard-schema
+                      attention-schema
+                      review-schema
+                      tool-call-schema
+                      ledger-schema
+                      budget-schema
+                      knowledge-schema
+                      task-schema
+                      room-schema
+                      actor-schema
+                      assignment-schema
+                      task-dispatch-schema)
+        by-ident (group-by :db/ident attrs)]
+    ;; A few task declarations overlap. Keep the last assertion of each field
+    ;; so comparing against the installed schema uses the effective value.
+    (mapv #(apply merge (by-ident %)) (distinct (map :db/ident attrs)))))
 
 ;; ============================================================================
 ;; Schema Installation
 ;; ============================================================================
 
+(defn- schema-changes [db]
+  (let [installed (d/schema db)]
+    (filterv (fn [attr]
+               (let [current (get installed (:db/ident attr))]
+                 (not= attr (select-keys current (keys attr)))))
+             full-schema)))
+
 (defn install-schema!
-  "Install the chat schema into a datahike connection."
+  "Install missing or changed chat schema declarations into a connection."
   [conn]
-  (d/transact conn full-schema))
+  (when (seq (schema-changes @conn))
+    ;; A fork or re-open already has the schema. For an upgrade, compute the
+    ;; changes again on the writer's basis in case another writer installed it.
+    (d/transact conn [[:db.fn/call schema-changes]])))
 
 (defn create-chat-db!
   "Create a new datahike database for a chat with schema installed.
@@ -1655,7 +1686,7 @@
     (install-schema! conn)
     ;; Install all tool schemas from registry
     (when-let [registry (get-tool-registry)]
-      (tool-schema/install-all-tool-schemas! conn registry))
+      (tool-schema-store/install-all-tool-schemas! conn registry))
     conn))
 
 (deftype ^:private ConnectionKey [^java.lang.ref.WeakReference reference ^int identity-hash]
@@ -1744,13 +1775,14 @@
         ensured-dynamic-tool-schemas conn [tool-name fingerprint]
         #(= fingerprint (get % tool-name))
         (fn [installed]
-          (tool-schema/install-tool-schema! conn tool)
+          (tool-schema-store/install-tool-schema! conn tool)
           (assoc installed tool-name fingerprint)))))
    conn))
 
 (defn ensure-full-schema!
   "Ensure the full schema is installed on `conn` — exactly once per process
-   per connection. Subsequent calls are a cheap no-op.
+   per connection. Inherited declarations are reused, and subsequent calls
+   on the same connection are a cheap no-op.
 
    Installs (first call only):
    - Core chat schema
@@ -1759,14 +1791,14 @@
 
    Schema is a DB-provisioning concern: call this when a connection is
    created/registered (daemon startup, per-room DB). It is safe to call
-   anywhere — the guard ensures the expensive transact runs at most once."
+   anywhere. The guard runs provisioning at most once on each connection."
   [conn]
   (ensure-cached-schema!
    ensured-conns conn ::full-schema boolean
    (fn [_]
      (install-schema! conn)
      (when-let [registry (get-tool-registry)]
-       (tool-schema/install-all-tool-schemas! conn registry))
+       (tool-schema-store/install-all-tool-schemas! conn registry))
      true))
   conn)
 
@@ -1794,8 +1826,7 @@
    namespace cycle."
   []
   (try
-    (require 'dvergr.tools)
-    @(ns-resolve 'dvergr.tools 'registry)
+    @(load/resolve! 'dvergr.tools/registry)
     (catch Exception _ nil)))
 
 (defn- get-tool-registry

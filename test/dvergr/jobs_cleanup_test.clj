@@ -6,20 +6,23 @@
             [dvergr.room.registry :as registry]
             [dvergr.room.store :as store]
             [dvergr.room.store.memory :as memory]
-            [org.replikativ.spindel.core :as sp]
-            [org.replikativ.spindel.engine.context :as context]
-            [org.replikativ.spindel.engine.core :as ec]))
+            [dvergr.runtime.ctx :as rctx]
+            [dvergr.runtime.host :as host]
+            [org.replikativ.spindel.core :as spindel]))
 
 (defn- with-room
   ([f] (with-room identity f))
   ([decorate f]
-   (let [room (d/make-room {:id (keyword (str "job-cleanup-" (random-uuid))) :store (decorate (memory/make))})]
+   (let [room (d/make-room {:id (keyword (str "job-cleanup-" (random-uuid)))
+                            :ctx (rctx/world) :store (decorate (memory/make))})]
      (try
-       (binding [ec/*execution-context* (:ctx room)] (registry/register! room) (f room))
-       (finally (d/close-room! room))))))
+       (registry/register! room) (f room)
+       (finally (is (nil? (d/close-room! room {:deadline-ms 10000}))))))))
 
-(defn- ready [room]
-  (binding [ec/*execution-context* (:ctx room)] (sp/spin :done)))
+(defn- ready
+  "Job work (called in the job task's body): a task of the job with value :done."
+  [_room]
+  (spindel/task :done))
 
 (defn- active? [room id]
   (boolean (some #(= id (:run/id %)) (run/active-runs (:id room)))))
@@ -223,23 +226,30 @@
             (is (= 1 @core)))
           (finally (recover-held! (:id job))))))))
 
-(deftest adapter-can-close-work-context-before-control-context-releases-the-run
+(deftest cleanup-callbacks-run-on-the-host-after-the-work-joined
+  ;; K3/R9: the owner finishes the job once its task joined, everything the
+  ;; work started included; its callbacks are host code, not a body
   (with-room
     (fn [room]
-      (let [work-context (context/create-execution-context) observed (atom [])
-            job (jobs/start! room {:kind :workflow :ctx work-context}
-                             (fn [_] (binding [ec/*execution-context* work-context] (sp/spin :done)))
-                             :before-finish (fn [& _] (swap! observed conj (identical? (:ctx room) ec/*execution-context*)))
-                             :settled (fn [& _]
-                                        (swap! observed conj (identical? (:ctx room) ec/*execution-context*))
-                                        (context/close-context! work-context)))]
+      (let [exited (atom false) observed (atom []) started (promise)
+            job (jobs/start! room {:kind :workflow}
+                             (fn [_]
+                               (spindel/task
+                                ;; a child the work leaves running: cancelled at its end
+                                (spindel/task (host/blocking (deliver started true)
+                                                             (try (Thread/sleep 60000)
+                                                                  (finally (Thread/sleep 50) (reset! exited true)))))
+                                (host/blocking (deref started 5000 nil))
+                                :done))
+                             :before-finish (fn [& _] (swap! observed conj [(spindel/in-run?) @exited]))
+                             :settled (fn [& _] (swap! observed conj [(spindel/in-run?) @exited])))]
         (try
           (let [status (jobs/status (:id job) 5000)]
             (is (= :completed (:status status)))
             (is (:settled? status))
-            (is (= [true true] @observed))
+            (is (= [[false true] [false true]] @observed))
             (is (not (active? room (:id job)))))
-          (finally (recover-held! (:id job)) (context/close-context! work-context)))))))
+          (finally (recover-held! (:id job))))))))
 
 (defn- room-close-failure [stage]
   (with-room
@@ -250,9 +260,10 @@
                              :before-finish (when (= :before-finish stage) cleanup)
                              :settled (when (= :settled stage) cleanup))]
         (try
-          (let [expected (held! (:id job))]
-            (is (= :dvergr.discourse/run-drain-timeout
-                   (try (d/close-room! room) nil (catch clojure.lang.ExceptionInfo error (:type (ex-data error))))))
+          (let [expected (held! (:id job))
+                stuck (d/close-room! room {:deadline-ms 300})]
+            (is (= :stuck (:status stuck)) "a held job keeps its room open (L3)")
+            (is (contains? (get-in stuck [:open :runs]) (:id job)))
             (is (active? room (:id job)))
             (is (identical? room (registry/lookup (:id room))))
             (is (:settled? (jobs/recover! (:id job) expected :retry)))
@@ -378,8 +389,8 @@
               experiment (random-uuid) card (random-uuid)
               job (jobs/start! room {:kind :experiment :parent parent
                                      :observation {:offer (random-uuid) :experiment experiment}}
-                               (fn [_] (sp/spin {:scorecard {:scorecard/content-id card
-                                                             :scorecard/experiment {:experiment/content-id experiment}}})))
+                               (fn [_] (spindel/task {:scorecard {:scorecard/content-id card
+                                                                  :scorecard/experiment {:experiment/content-id experiment}}})))
               id (:id job)]
           (try
             (let [expected (held! id)]

@@ -3,7 +3,8 @@
    audited), proc (capability-gated), git (worktree-scoped), env, http
    (domain-policy gated), bash (muschel), process (monitoring). Includes the
    path/domain safety policies. Split out of dvergr.sandbox (Phase 4)."
-  (:require [dvergr.substrate.load :as load]
+  (:require [dvergr.runtime.host :as host]
+            [dvergr.substrate.load :as load]
             [sci.core :as sci]
             [clojure.string :as str]
             [jsonista.core :as j]
@@ -13,23 +14,31 @@
             [dvergr.io.acquisition :as acquisition]
             [dvergr.io.binary :as binary]
             [dvergr.io.archive :as archive]
-            [org.replikativ.spindel.engine.core :as ec]
-            [dvergr.sandbox.ns.doc :as doc])
+            [org.replikativ.spindel.core :as spindel]
+            [dvergr.sandbox.ns.doc :as doc]
+            [dvergr.media.doc :as media-doc]
+            [dvergr.media.vision :as vision]
+            [dvergr.substrate.geschichte :as geschichte]
+            [dvergr.system.rooms :as sys-rooms]
+            [geschichte.ignore :as ignore]
+            [geschichte.repo :as repo]
+            [hato.client :as hato]
+            [hato.middleware :as hato-middleware])
   (:import [java.io File InputStream]))
 
 (declare fs-safe-resolve parse-porcelain-status parse-git-log git-log-format)
 
 (defn install-http-fixture!
-  "Host-only world setup: install an immutable offline capability in the current
-   Spindel context before constructing candidate interpreters. Forks inherit it;
-   it is not a durable function serialization scheme. Reconstruct via WorldSetup.
+  "Host-only world setup: install an immutable offline capability in world `w`
+   before constructing candidate interpreters. Forks inherit it; it is not a
+   durable function serialization scheme. Reconstruct via WorldSetup.
    Existing interpreters retain their installed transport. env contains dummy,
    non-secret configuration for the simulated service."
-  [{:keys [id transport env] :as fixture}]
+  [w {:keys [id transport env] :as fixture}]
   (when-not (and (uuid? id) (fn? transport) (map? env)
                  (every? string? (concat (keys env) (vals env))))
     (throw (ex-info "Invalid host HTTP fixture" {})))
-  (ec/swap-state! [::http-fixture] (constantly fixture))
+  (spindel/swap-world! w assoc ::http-fixture fixture)
   id)
 
 (defn- fx
@@ -333,8 +342,9 @@
    symlinks.  Any path that resolves outside base-path throws immediately.
    Sensitive OS path patterns (/etc/passwd, .ssh/, .env, etc.) are also blocked.
 
-   :base-path  - absolute root for all relative path resolution (default: user.dir)
+   :base-path  - explicit absolute root for all relative path resolution
    :effects    - boundary fn (`dvergr.effects/boundary-resolver`); every op is an effect
+   :check-physical-access! - optional guard called before resolving a host path
 
    Usage in SCI:
      (require '[fs])
@@ -349,25 +359,27 @@
      (fs/copy \"src.clj\" \"dst.clj\")
      (fs/read \"src/core.clj\")
      (fs/write \"src/out.clj\" content)"
-  [sci-ctx & {:keys [base-path effects]
-              :or   {base-path ((requiring-resolve 'dvergr.substrate.git/safe-workspace-root))}}]
-  (load/require! 'babashka.fs)
-  (let [fs-ns          (find-ns 'babashka.fs)
-        r              (fn [s] @(ns-resolve fs-ns s))
-        base-canonical (-> (java.io.File. (str base-path)) .getCanonicalFile)
+  [sci-ctx & {:keys [base-path effects check-physical-access!]}]
+  (let [base-canonical (some-> base-path str java.io.File. .getCanonicalFile)
         ;; Path-clamp every user path: canonical check + sensitive-path guard.
         ;; The policy is checked on the path as written AND on where it
         ;; resolves: a symlink `alias -> .git` must not make `alias/config`
         ;; writable.
-        sr             (fn [p] (let [ps (str p)]
-                                 (sensitive-path-policy ps)
-                                 (doto (fs-safe-resolve base-canonical ps)
-                                   (-> str sensitive-path-policy))))
+        sr             (fn [p]
+                         (when-not base-canonical
+                           (throw (ex-info "Filesystem operations need a room workspace or a host-provided directory"
+                                           {:type ::no-room-workspace
+                                            :muschel/denied true})))
+                         (when check-physical-access! (check-physical-access!))
+                         (let [ps (str p)]
+                           (sensitive-path-policy ps)
+                           (doto (fs-safe-resolve base-canonical ps)
+                             (-> str sensitive-path-policy))))
         ;; Relativize a resolved (absolute) path back to a workspace-relative
         ;; string, so agents never see the real `.dvergr/systems/<uuid>/…`
         ;; location — and get paths they can pass straight back to fs/slurp
         ;; (which re-resolve via sr). The workspace root itself → ".".
-        base-str       (.getCanonicalPath base-canonical)
+        base-str       (some-> base-canonical .getCanonicalPath)
         ;; Anything resolving OUTSIDE the workspace (fs/parent of the root,
         ;; a symlink whose target escapes base) → nil, NEVER the raw host
         ;; path — leaking `.dvergr/systems/<uuid>/…` is the bug this guards,
@@ -379,8 +391,8 @@
                                    (.startsWith pc (str base-str java.io.File/separator))
                                    (subs pc (inc (count base-str)))
                                    :else nil)))
-        bb-parent      (r 'parent)
-        bb-create-dirs (r 'create-dirs)
+        bb-parent      fs/parent
+        bb-create-dirs fs/create-dirs
         ;; Receipts name the path as the code gave it, never the host path;
         ;; resolution and containment run inside the effect, so a refused
         ;; path is receipted too.
@@ -434,7 +446,7 @@
     (sci/add-namespace! sci-ctx 'babashka.fs
                         {'list-dir           (fn [d & more]
                                                (fx effects :fs/list {:path (str d)}
-                                                   #(into [] (keep rel) (apply (r 'list-dir) (sr d) more))))
+                                                   #(into [] (keep rel) (apply fs/list-dir (sr d) more))))
                          ;; 1-arg is pattern-only (root = workspace root) — the
                          ;; form an LLM reaches for, `(fs/glob "**/*.clj")`.
                          ;; babashka.fs/glob is root-first, so the raw 1-arg call
@@ -444,27 +456,27 @@
                          ;; adapter below already carries the same 1-arg form.)
                          'glob               (fn
                                                ([pat] (fx effects :fs/list {:path "." :glob (str pat)}
-                                                          #(into [] (keep rel) ((r 'glob) (sr ".") pat))))
+                                                          #(into [] (keep rel) (fs/glob (sr ".") pat))))
                                                ([d pat & more] (fx effects :fs/list {:path (str d) :glob (str pat)}
-                                                                   #(into [] (keep rel) (apply (r 'glob) (sr d) pat more)))))
-                         'exists?            (pred (r 'exists?))
-                         'directory?         (pred (r 'directory?))
-                         'regular-file?      (pred (r 'regular-file?))
-                         'sym-link?          (pred (r 'sym-link?))
-                         'size               (pred (r 'size))
+                                                                   #(into [] (keep rel) (apply fs/glob (sr d) pat more)))))
+                         'exists?            (pred fs/exists?)
+                         'directory?         (pred fs/directory?)
+                         'regular-file?      (pred fs/regular-file?)
+                         'sym-link?          (pred fs/sym-link?)
+                         'size               (pred fs/size)
                          'last-modified-time (fn [p] (fx effects :fs/stat {:path (str p)}
-                                                         #(str ((r 'last-modified-time) (sr p)))))
+                                                         #(str (fs/last-modified-time (sr p)))))
                          'create-dir         mkdir
                          'create-dirs        mkdir
-                         'delete             (del (r 'delete))
-                         'delete-if-exists   (del (r 'delete-if-exists))
-                         'delete-tree        (let [d (del (r 'delete-tree))]
+                         'delete             (del fs/delete)
+                         'delete-if-exists   (del fs/delete-if-exists)
+                         'delete-tree        (let [d (del fs/delete-tree)]
                                                (fn [p] (check-descendants! p) (d p)))
-                         'move               (cpmv :fs/move (r 'move) :move)
-                         'copy               (cpmv :fs/copy (r 'copy))
-                         'copy-tree          (cpmv :fs/copy (r 'copy-tree) :copy)
+                         'move               (cpmv :fs/move fs/move :move)
+                         'copy               (cpmv :fs/copy fs/copy)
+                         'copy-tree          (cpmv :fs/copy fs/copy-tree :copy)
                          'parent             (fn [p] (some-> (bb-parent (sr p)) rel))
-                         'file-name          (fn [p] (str ((r 'file-name) p)))
+                         'file-name          (fn [p] (str (fs/file-name p)))
                          'absolutize         (fn [p] (rel (sr p)))
                          'canonicalize       (fn [p] (rel (sr p)))})
     (sci/add-namespace!
@@ -709,14 +721,14 @@
       (update (when boundary (boundary)) :handlers
               #(into [(fn [effect next]
                         (let [workspace (workspace-resolver)
-                              id ((requiring-resolve 'dvergr.system.rooms/connection-system-id)
-                                  (:conn workspace))]
+                              id (sys-rooms/connection-system-id
+                                  (:world workspace) (:conn workspace))]
                           (next (cond-> effect id (assoc-in [:resource :system-id] id)))))]
                      %)))))
 
 (defn add-fs-ns!
   "Expose a filesystem namespace backed by Muschel when `:filesystem` is
-  supplied; otherwise retain the transitional physical adapter."
+  supplied. Physical paths require an explicit host-provided `:base-path`."
   [sci-ctx & {:keys [filesystem filesystem-resolver workspace-resolver] :as options}]
   (if (or filesystem filesystem-resolver)
     (add-virtual-fs-ns! sci-ctx
@@ -810,11 +822,12 @@
   (let [effects (workspace-boundary effects (or workspace-resolver (when workspace (constantly workspace))))
         run!      (if (or workspace workspace-resolver)
                     (fn [& args]
+                      ;; a git subprocess (and its hooks): a host operation (Q-6c-6)
+                      (host/refuse-in-body! "git" {})
                       (let [workspace (if workspace-resolver
                                         (workspace-resolver)
                                         workspace)
-                            result ((requiring-resolve
-                                     'dvergr.substrate.geschichte/execute-git)
+                            result (geschichte/execute-git
                                     workspace (vec args))]
                         (if (zero? (:exit result))
                           (:stdout result)
@@ -887,9 +900,9 @@
                           #(let [_ (doseq [p paths :when (str/starts-with? p "-")]
                                      (git-arg-refused! (str "git/add path may not start with -: " p) {:path p}))
                                  {:keys [conn]} (if workspace-resolver (workspace-resolver) workspace)
-                                 rules ((requiring-resolve 'geschichte.ignore/rules) conn)
-                                 ignored? (requiring-resolve 'geschichte.ignore/ignored?)
-                                 names (->> ((requiring-resolve 'geschichte.repo/status-entries) conn)
+                                 rules (ignore/rules conn)
+                                 ignored? ignore/ignored?
+                                 names (->> (repo/status-entries conn)
                                             (remove (fn [{:keys [path worktree index]}]
                                                       (and (= :untracked worktree) (nil? index)
                                                            (ignored? rules path))))
@@ -1021,8 +1034,8 @@
    (`{:a {:b 1}}` is `a[b]=1`) and encoding (a vector is one parameter per
    element)."
   [query-params]
-  (let [nest (requiring-resolve 'hato.middleware/nest-params-request)
-        generate (requiring-resolve 'hato.middleware/generate-query-string)]
+  (let [nest hato-middleware/nest-params-request
+        generate hato-middleware/generate-query-string]
     (generate (:query-params (nest {:query-params query-params})))))
 
 (defn- http-response-mode [request]
@@ -1076,10 +1089,9 @@
           ;; domain is receipted with its error.
           (when domain-check (domain-check url))
           (ssrf-guard! url)
-          (load/require! 'hato.client)
           (let [limit (http-response-mode request)
                 binary? (some? limit)
-                hato-request (requiring-resolve 'hato.client/request)
+                hato-request hato/request
                 opts (cond-> {:url url
                               :method method
                               :as (if binary? :stream :string)
@@ -1111,7 +1123,9 @@
         ;; Host-only, namespace-local substitution. Never consult a global
         ;; transport Var: concurrent live and simulated interpreters coexist.
         ;; A fixture does no DNS, secret substitution or network fallback.
+        ;; a request blocks on the network: a host operation (Q-6c-6)
         do-request (fn [opts]
+                     (host/refuse-in-body! "babashka.http-client" {})
                      (let [limit (http-response-mode opts)
                            method (or (:method opts) :get)]
                        (effects/perform!
@@ -1171,10 +1185,10 @@
    extracted text / parsed data comes back."
   [sci-ctx chat-ctx & [effects]]
   (let [read-bytes (fn [path]
-                     (let [host ((requiring-resolve 'dvergr.intake.bash/get-or-create-host!)
+                     (let [host ((load/resolve! 'dvergr.intake.bash/get-or-create-host!)
                                  chat-ctx)
                            fs (:fs host)]
-                       (or ((requiring-resolve 'muschel.fs/read-bytes) fs path)
+                       (or (mfs/read-bytes fs path)
                            (throw (ex-info (str "no such file: " path) {:path path})))))
         guess-mime (fn [path]
                      (let [p (str path)]
@@ -1191,24 +1205,24 @@
                   (effects/perform!
                    effects {:effect :model/call :resource {:model "vision"}}
                    (fn []
-                     (when (and chat-ctx ((requiring-resolve 'dvergr.chat.context/budget-exceeded?) chat-ctx))
+                     (when (and chat-ctx ((load/resolve! 'dvergr.chat.context/budget-exceeded?) chat-ctx))
                        (throw (ex-info "Budget exceeded — vision/doc call refused" {:type :budget-exceeded})))
-                     (with-bindings {(requiring-resolve 'dvergr.media.vision/*on-response*)
+                     (with-bindings {vision/*on-response*
                                      (fn [r] (when chat-ctx
-                                               ((requiring-resolve 'dvergr.tools.llm-call/account-response!) chat-ctx r)))}
+                                               ((load/resolve! 'dvergr.tools.llm-call/account-response!) chat-ctx r)))}
                        (f)))))
         extract (fn [path]
-                  (charged #((requiring-resolve 'dvergr.media.doc/extract-text)
+                  (charged #(media-doc/extract-text
                              (read-bytes path) (guess-mime path))))
         describe (fn [path & [opts]]
-                   (charged #((requiring-resolve 'dvergr.media.vision/describe)
+                   (charged #(vision/describe
                               (read-bytes path) (guess-mime path) opts)))
         extract-data (fn [path opts]
-                       (charged #((requiring-resolve 'dvergr.media.vision/extract)
+                       (charged #(vision/extract
                                   (read-bytes path) (guess-mime path) opts)))]
-    (sci/add-namespace! sci-ctx 'doc {'extract-text extract})
-    (sci/add-namespace! sci-ctx 'vision {'describe describe
-                                         'extract extract-data})))
+    (sci/add-namespace! sci-ctx 'doc {'extract-text (host/host-only "doc/extract-text" extract)})
+    (sci/add-namespace! sci-ctx 'vision {'describe (host/host-only "vision/describe" describe)
+                                         'extract (host/host-only "vision/extract" extract-data)})))
 
 (defn add-bash-ns!
   "Expose intake.bash (muschel-backed shell) to SCI, bound to a chat-ctx.
@@ -1226,11 +1240,10 @@
    picks whichever door fits the call site — direct tool for typical
    ops, SCI fn for pipelines that mix bash and Clojure transforms."
   [sci-ctx chat-ctx & [effects]]
-  (load/require! 'dvergr.intake.bash)
-  (let [run-fn       (var-get (ns-resolve 'dvergr.intake.bash 'run))
-        check-fn     (var-get (ns-resolve 'dvergr.intake.bash 'check))
-        builtins-fn  (var-get (ns-resolve 'dvergr.intake.bash 'builtins))
-        allowlist-fn (var-get (ns-resolve 'dvergr.intake.bash 'allowlist))
+  (let [run-fn       @(load/resolve! 'dvergr.intake.bash/run)
+        check-fn     @(load/resolve! 'dvergr.intake.bash/check)
+        builtins-fn  @(load/resolve! 'dvergr.intake.bash/builtins)
+        allowlist-fn @(load/resolve! 'dvergr.intake.bash/allowlist)
         run          (fn [cmd & opts] ; → {:stdout :stderr :exit …}
                        (effects/perform! effects {:effect :process/run :resource {:cmd (str cmd)}
                                                   :result-of :stdout}
@@ -1247,13 +1260,15 @@
                        (let [args (if (map? (first args)) (rest args) args)] ; ignore an opts map
                          (->result (run (str/join " " (map str args))))))]
     (sci/add-namespace! sci-ctx 'babashka.process
-                        {'shell shell 'sh shell})
+                        {'shell (host/host-only "babashka.process/shell" shell)
+                         'sh (host/host-only "babashka.process/sh" shell)})
     ;; muschel-specific introspection (not part of babashka.process). The
     ;; canonical shell surface for RUNNING commands is `babashka.process/shell`
     ;; (its real name — what the stdlib + prompt primitives table teach);
     ;; `dvergr.shell` adds the dvergr-only introspection (check/builtins/allowlist).
     (sci/add-namespace! sci-ctx 'dvergr.shell
-                        {'run run 'check check-fn 'builtins builtins-fn 'allowlist allowlist-fn})))
+                        {'run (host/host-only "dvergr.shell/run" run)
+                         'check check-fn 'builtins builtins-fn 'allowlist allowlist-fn})))
 
 (defn add-process-ns!
   "Expose the deliberable-process surface to SCI.
@@ -1268,11 +1283,10 @@
      (processes/directive! pid {:type :abort :reason \"…\"})
      (processes/directive! pid {:type :refocus :hint \"…\"})"
   [sci-ctx chat-ctx & [effects]]
-  (let [proc-ns   (find-ns 'dvergr.agent.process)
-        list-fn   (var-get (ns-resolve proc-ns 'list-processes))
-        snap-fn   (var-get (ns-resolve proc-ns 'snapshot))
-        get-fn    (var-get (ns-resolve proc-ns 'get-process))
-        dir-fn    (var-get (ns-resolve proc-ns 'directive!))]
+  (let [list-fn @(load/resolve! 'dvergr.agent.process/list-processes)
+        snap-fn @(load/resolve! 'dvergr.agent.process/snapshot)
+        get-fn  @(load/resolve! 'dvergr.agent.process/get-process)
+        dir-fn  @(load/resolve! 'dvergr.agent.process/directive!)]
     (sci/add-namespace! sci-ctx 'processes
                         {'list       (fn [] (list-fn chat-ctx))
                          'snapshot   (fn [pid] (when-let [p (get-fn chat-ctx pid)]

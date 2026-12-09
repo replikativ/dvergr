@@ -31,9 +31,8 @@
             [dvergr.scheduler.core]
             [dvergr.tools.llm-call :as llm-call]
             [sci.core :as sci]
-            [org.replikativ.spindel.engine.context :as ctx]
-            [org.replikativ.spindel.engine.core :as rtc]
-            [org.replikativ.spindel.yggdrasil]))
+            [org.replikativ.spindel.core :as spindel]
+            [yggdrasil.gc]))
 
 (defn- boundary
   "A stack as a world would have it: receipts into `sink`, then `specs`."
@@ -178,8 +177,8 @@
   "A sandbox whose world binding the runtime set: `binding` is what code
    cannot change (mode, acting agent)."
   [binding f]
-  (let [ec (ctx/create-execution-context)
-        sci-ctx (sandbox/fork-for-session ec)
+  (let [ec (runtime-ctx/world)
+        sci-ctx (sandbox/fork-for-session)
         root (.getAbsoluteFile (doto (io/file (System/getProperty "java.io.tmpdir")
                                               (str "effects-" (random-uuid)))
                                  .mkdirs))
@@ -187,15 +186,15 @@
         sink (effects/make-sink)]
     (try
       (runtime-ctx/install-sandbox-binding! ec cap (assoc binding :capability-id cap))
-      (binding [rtc/*execution-context* ec]
+      (spindel/with-world ec
         (sandbox/setup-agent-namespaces! sci-ctx ec :base-path (str root)
                                          :capability-id cap :receipts sink))
       (f {:root root :sink sink
-          :eval #(binding [rtc/*execution-context* ec]
+          :eval #(spindel/with-world ec
                    (let [r (sandbox/eval-code sci-ctx %)]
                      (if (:success r) {:ok (:value r)} {:err (get-in r [:error :message])})))})
       (finally
-        (ctx/stop-context! ec)
+        (spindel/release-world! ec)
         (doseq [f (reverse (file-seq root))] (.delete f))))))
 
 (deftest sandbox-files-pass-the-boundary
@@ -231,7 +230,7 @@
       (is (= [:allowed :denied :denied :denied] (mapv :decision @sink))))))
 
 (deftest a-world-narrows-and-never-widens
-  (let [ec (ctx/create-execution-context)]
+  (let [ec (runtime-ctx/world)]
     (try
       (let [cctx (turn/new-working-ctx {:execution-ctx ec :title "effects" :agent-id :var
                                         :durable? false
@@ -244,22 +243,24 @@
         (turn/rebind-working-ctx! cctx {:execution-ctx ec :effects [[:admit effects/all-classes]]})
         (is (= [[:admit #{:read}]] (handlers)) "admitting everything later does not widen")
         (is (some? (:receipts cctx)) "the working context owns its receipts"))
-      (finally (ctx/stop-context! ec)))))
+      (finally (spindel/release-world! ec)))))
 
 (deftest every-routed-capability-is-decided-before-it-runs
   (let [sink (effects/make-sink)
         ro (boundary sink [[:read-only]])
         touched (atom [])]
     (testing "rooms: posting, forking, creating are refused; reading is not"
-      (let [room (d/make-room {:id :effects-rooms :store (memory/make)})
-            ops (ns-kb/room-ops-map (:ctx room) nil (select-keys room [:id :incarnation])
-                                    {:effects ro})]
-        (is (thrown-with-msg? Exception #"read-only" (('post! ops) (:id room) {:content "x"})))
-        (is (empty? (d/messages room {})) "nothing was posted")
-        (is (thrown-with-msg? Exception #"read-only" (('fork! ops) (:id room))))
-        (is (thrown-with-msg? Exception #"read-only" (('create! ops) {:slug "new-room"})))
-        (is (= (:id room) (:id (('get ops) (:id room)))) "a read runs")
-        (is (= [:room/post :denied] ((juxt :effect :decision) (first (filter #(= :room/post (:effect %)) @sink)))))))
+      (let [room (d/make-room {:id :effects-rooms :ctx (runtime-ctx/world) :store (memory/make)})]
+        (try
+          (let [ops (ns-kb/room-ops-map (:ctx room) nil (select-keys room [:id :incarnation])
+                                        {:effects ro})]
+            (is (thrown-with-msg? Exception #"read-only" (('post! ops) (:id room) {:content "x"})))
+            (is (empty? (d/messages room {})) "nothing was posted")
+            (is (thrown-with-msg? Exception #"read-only" (('fork! ops) (:id room))))
+            (is (thrown-with-msg? Exception #"read-only" (('create! ops) {:slug "new-room"})))
+            (is (= (:id room) (:id (('get ops) (:id room)))) "a read runs")
+            (is (= [:room/post :denied] ((juxt :effect :decision) (first (filter #(= :room/post (:effect %)) @sink))))))
+          (finally (is (nil? (d/close-room! room)))))))
     (testing "schedules"
       (let [sci-ctx (sci/init {})]
         (agent-ns/add-scheduler-ns! sci-ctx ro)
@@ -287,20 +288,20 @@
 
 (deftest evals-are-metered
   (testing "an eval reports its CPU and wall time"
-    (let [ec (ctx/create-execution-context)
-          sci-ctx (sandbox/fork-for-session ec)]
+    (let [ec (runtime-ctx/world)
+          sci-ctx (sandbox/fork-for-session)]
       (try
         (doseq [opts [{} {:timeout-ms 5000}]]
           (let [r (apply sandbox/eval-code sci-ctx "(reduce + (range 2000000))" (mapcat identity opts))]
             (is (:success r) (pr-str {:opts opts :error (:error r)}))
             (is (nat-int? (get-in r [:meter :cpu-ms])) (str opts))
             (is (<= (get-in r [:meter :cpu-ms]) (+ 50 (get-in r [:meter :wall-ms]))))))
-        (finally (ctx/stop-context! ec)))))
+        (finally (spindel/release-world! ec)))))
   (testing "clojure_eval records it on the working context's receipts"
-    (let [ec (ctx/create-execution-context)]
+    (let [ec (runtime-ctx/world)]
       (try
         (let [cctx (turn/new-working-ctx {:execution-ctx ec :title "meter" :durable? false})
-              r (binding [rtc/*execution-context* ec]
+              r (spindel/with-world ec
                   (tools/execute "clojure_eval" {:code "(+ 1 2)"}
                                  (tools/make-context {:principal dvergr.principal/local-principal :sci-ctx (chat-context/sci-context-in cctx ec)
                                                       :chat-ctx cctx :execution-ctx ec
@@ -309,7 +310,7 @@
           (is (= :success (:type r)))
           (is (= :eval/run (:effect (last @(:receipts cctx)))))
           (is (nat-int? (get-in (last @(:receipts cctx)) [:resource :wall-ms]))))
-        (finally (ctx/stop-context! ec))))))
+        (finally (spindel/release-world! ec))))))
 
 (deftest database-writes-pass-the-boundary
   (with-world-sandbox {:agent-id :var}
@@ -325,40 +326,45 @@
       (is (re-find #"read-only" (str (:err (eval "(datahike.api/create-database {:store {:backend :mem :id \"x\"}})"))))))))
 
 (deftest an-agent-acts-on-its-own-rooms-and-those-it-takes-part-in
-  (let [ec (ctx/create-execution-context)
+  (let [ec (runtime-ctx/world)
+        home (d/make-room {:id :authority-home :ctx ec :store (memory/make)})
         sink (effects/make-sink)]
     (try
-      (binding [rtc/*execution-context* ec]
-        (let [home (d/make-room {:id :authority-home :ctx ec :store (memory/make)})
-              other (d/make-room {:id :authority-other :ctx ec :store (memory/make)})
-              fx (effects/boundary-resolver (constantly {:agent-id :var :room-runtime-id (:id home)})
-                                            sink
-                                            {:relations #(authority/relations (rreg/list-rooms))})
-              ops (ns-kb/room-ops-map ec nil (select-keys home [:id :incarnation])
-                                      {:acting-agent (constantly :var) :effects fx})
-              post! ('post! ops)]
-          (testing "its own room"
-            (is (:posted-to (post! (:id home) {:content "here"}))))
-          (testing "another room it takes no part in: refused, and receipted as authority's"
-            (is (thrown-with-msg? Exception #"may not write" (post! (:id other) {:content "there"})))
-            (is (empty? (d/messages other {})))
-            (is (= [:denied :authority] ((juxt :decision :by) (last @sink)))))
-          (testing "a fork of its room"
-            (let [fork (('fork! ops) (:id home))]
-              (is (:posted-to (post! (:id fork) {:content "in the fork"})))
-              (is (some? (('discard! ops) (:id fork))) "and it may discard it")))
-          (testing "a room it joins"
-            (d/join other (d/participant {:id :var :on-message (constantly nil)}))
-            (is (:posted-to (post! (:id other) {:content "now a participant"})))
-            (is (thrown-with-msg? Exception #"may not admin" (('delete! ops) (:id other)))
-                "but it does not own it"))
-          (testing "an MCP connection keeps its reach"
-            (let [mcp (ns-kb/room-ops-map ec nil (select-keys home [:id :incarnation])
-                                          {:effects (effects/boundary-resolver
-                                                     (constantly {:agent-id :mcp/code}) sink
-                                                     {:relations #(authority/relations (rreg/list-rooms))})})]
-              (is (some? (('get mcp) (:id other))))))))
-      (finally (ctx/stop-context! ec)))))
+      (let [other (d/make-room {:id :authority-other :ctx (runtime-ctx/world)
+                                :store (memory/make)})]
+        (try
+          (spindel/with-world ec
+            (let [fx (effects/boundary-resolver (constantly {:agent-id :var :room-runtime-id (:id home)})
+                                                sink
+                                                {:relations #(authority/relations (rreg/list-rooms))})
+                  ops (ns-kb/room-ops-map ec nil (select-keys home [:id :incarnation])
+                                          {:acting-agent (constantly :var) :effects fx})
+                  post! ('post! ops)]
+              (testing "its own room"
+                (is (:posted-to (post! (:id home) {:content "here"}))))
+              (testing "another room it takes no part in: refused, and receipted as authority's"
+                (is (thrown-with-msg? Exception #"may not write" (post! (:id other) {:content "there"})))
+                (is (empty? (d/messages other {})))
+                (is (= [:denied :authority] ((juxt :decision :by) (last @sink)))))
+              (testing "a fork of its room"
+                (let [fork (('fork! ops) (:id home))]
+                  (is (:posted-to (post! (:id fork) {:content "in the fork"})))
+                  (is (some? (('discard! ops) (:id fork))) "and it may discard it")))
+              (testing "a room it joins"
+                (d/join other (d/participant {:id :var :on-message (constantly nil)}))
+                (is (:posted-to (post! (:id other) {:content "now a participant"})))
+                (is (thrown-with-msg? Exception #"may not admin" (('delete! ops) (:id other)))
+                    "but it does not own it"))
+              (testing "an MCP connection keeps its reach"
+                (let [mcp (ns-kb/room-ops-map ec nil (select-keys home [:id :incarnation])
+                                              {:effects (effects/boundary-resolver
+                                                         (constantly {:agent-id :mcp/code}) sink
+                                                         {:relations #(authority/relations (rreg/list-rooms))})})]
+                  (is (some? (('get mcp) (:id other))))))))
+          (finally
+            (is (nil? (d/close-room! other))))))
+      (finally
+        (is (nil? (d/close-room! home)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Answering handlers: record, replay, faults
@@ -451,29 +457,32 @@
 
 (deftest a-world-configures-every-sandbox-in-it
   (testing "handlers installed on the world apply to a sandbox whose binding has none"
-    (let [ec (ctx/create-execution-context)
-          sci-ctx (sandbox/fork-for-session ec)
+    (let [ec (runtime-ctx/world)
+          sci-ctx (sandbox/fork-for-session)
           root (.getAbsoluteFile (doto (io/file (System/getProperty "java.io.tmpdir") (str "world-" (random-uuid))) .mkdirs))]
       (try
         (effects/install-world! ec [[:read-only]])
-        (binding [rtc/*execution-context* ec]
+        (spindel/with-world ec
           (sandbox/setup-agent-namespaces! sci-ctx ec :base-path (str root))
           (is (re-find #"read-only" (str (get-in (sandbox/eval-code sci-ctx "(spit \"x\" \"y\")") [:error :message])))))
-        (finally (ctx/stop-context! ec) (doseq [f (reverse (file-seq root))] (.delete f))))))
+        (finally (spindel/release-world! ec) (doseq [f (reverse (file-seq root))] (.delete f))))))
   (testing "a fork inherits its world's handlers and adds its own without touching the parent"
-    (let [ec (ctx/create-execution-context)]
+    (let [home (d/make-room {:id :world-effects-home :ctx (runtime-ctx/world) :store (memory/make)})
+          ec (:ctx home)]
       (try
-        (binding [rtc/*execution-context* ec]
-          (let [home (d/make-room {:id :world-effects-home :ctx ec :store (memory/make)})
-                _ (effects/install-world! (:ctx home) [[:admit #{:read :write}]])
-                ops (ns-kb/room-ops-map ec nil (select-keys home [:id :incarnation]))
+        (spindel/with-world ec
+          (effects/install-world! ec [[:admit #{:read :write}]])
+          (let [ops (ns-kb/room-ops-map ec nil (select-keys home [:id :incarnation]))
                 fork (rreg/lookup (:id (('fork! ops) (:id home))))]
-            (is (= [[:admit #{:read :write}]] (effects/world-handlers (:ctx fork))))
-            (effects/install-world! (:ctx fork) [[:read-only]])
-            (is (= [[:admit #{:read}]] (effects/world-handlers (:ctx fork))))
-            (is (= [[:admit #{:read :write}]] (effects/world-handlers (:ctx home))) "the parent is unchanged")
-            (('discard! ops) (:id fork))))
-        (finally (ctx/stop-context! ec)))))
+            (try
+              (is (= [[:admit #{:read :write}]] (effects/world-handlers (:ctx fork))))
+              (effects/install-world! (:ctx fork) [[:read-only]])
+              (is (= [[:admit #{:read}]] (effects/world-handlers (:ctx fork))))
+              (is (= [[:admit #{:read :write}]] (effects/world-handlers ec)) "the parent is unchanged")
+              (finally
+                (('discard! ops) (:id fork))
+                (is (nil? (rreg/lookup (:id fork))))))))
+        (finally (is (nil? (d/close-room! home)))))))
   (testing "an environment's :effects become specs and host state"
     (let [{:keys [specs recording release]} (effects/environment-handlers!
                                              {:faults {:seed 3 :rate 0.2} :record true :read-only true})]
@@ -506,7 +515,7 @@
         (effects/release! p)))))
 
 (deftest a-world-sees-what-was-refused-in-it
-  (let [ec (ctx/create-execution-context)
+  (let [ec (runtime-ctx/world)
         own (effects/make-sink)
         world (effects/make-sink)]
     (try
@@ -519,7 +528,7 @@
         (effects/perform! b {:effect :fs/read :resource {:path "a"}} (constantly "x"))
         (is (= 2 (count @own) (count @world)) "both sinks have every receipt")
         (is (= {:blocked 1} (effects/denials @world))))
-      (finally (ctx/stop-context! ec)))))
+      (finally (spindel/release-world! ec)))))
 
 (deftest writes-are-bounded-by-a-quota
   (let [q (effects/quota! {:bytes 10})
@@ -542,14 +551,14 @@
           (is (= 60 (effects/quota-used q)))))
       (effects/release! q))))
 (deftest registry-tools-pass-the-same-boundary
-  (let [ec (ctx/create-execution-context)
+  (let [ec (runtime-ctx/world)
         root (.getAbsoluteFile (doto (io/file (System/getProperty "java.io.tmpdir") (str "tools-fx-" (random-uuid))) .mkdirs))]
     (try
       (spit (io/file root "notes.md") "inside")
       (let [cctx (turn/new-working-ctx {:execution-ctx ec :title "tools" :durable? false :agent-id :mcp/code
                                         :effects [[:read-only]]})
             tctx (tools/make-context {:principal dvergr.principal/local-principal :cwd (str root) :chat-ctx cctx :execution-ctx ec})
-            run #(binding [rtc/*execution-context* ec] (tools/execute %1 %2 tctx))]
+            run #(spindel/with-world ec (tools/execute %1 %2 tctx))]
         (testing "a read runs; a write is refused by the world's read-only mode and never happens"
           (is (re-find #"inside" (str (:content (run "read_file" {:path "notes.md"})))))
           (let [w (run "write_file" {:path "out.md" :content "x"})]
@@ -559,7 +568,7 @@
         (testing "both are receipted on the chat"
           (is (= [:fs/read :fs/write] (mapv :effect (filter #(#{:fs/read :fs/write} (:effect %)) @(:receipts cctx)))))))
       (finally
-        (ctx/stop-context! ec)
+        (spindel/release-world! ec)
         (doseq [f (reverse (file-seq root))] (.delete f))))))
 
 (defn- with-sys-conn
@@ -577,7 +586,7 @@
 
 (deftest read-only-denies-every-registry-tool-that-writes
   (require 'dvergr.intake.mail 'dvergr.scheduler.tools)
-  (let [ec (ctx/create-execution-context)
+  (let [ec (runtime-ctx/world)
         root (.getAbsoluteFile (doto (io/file (System/getProperty "java.io.tmpdir") (str "tools-ro-" (random-uuid))) .mkdirs))
         touched (atom [])
         touch (fn [k] (fn [& _] (swap! touched conj k) true))]
@@ -595,7 +604,7 @@
                                             :effects [[:read-only]]})
                 tctx (tools/make-context {:principal dvergr.principal/local-principal :cwd (str root) :chat-ctx cctx :execution-ctx ec :db-conn conn
                                           :isolation :native})
-                run #(binding [rtc/*execution-context* ec] (tools/execute %1 %2 tctx))]
+                run #(spindel/with-world ec (tools/execute %1 %2 tctx))]
             (with-redefs [dvergr.agent.persona/write-prompt! (touch :profile)
                           llm-call/cheap-llm-call (fn [& _] (swap! touched conj :model) {:text "x"})
                           dvergr.scheduler.core/create-schedule! (touch :schedule)
@@ -639,7 +648,7 @@
                 (is (re-find #"Seed" (str (:content (run "knowledge_search" {:operation "top"})))))
                 (is (= :success (:type (run "budget" {})))))))))
       (finally
-        (ctx/stop-context! ec)
+        (spindel/release-world! ec)
         (doseq [f (reverse (file-seq root))] (.delete f))))))
 
 (deftest the-workspace-write-gate-is-one-function
@@ -668,7 +677,7 @@
   (testing "the renewal arena's tool, registered on demand"
     (is (some? (tools/effect-classification @(requiring-resolve 'dvergr.agent.arenas.renewal/renewal-plan-tool)))))
   (testing "a tool handed to an agent that declares nothing is assumed to write and reach out"
-    (let [ec (ctx/create-execution-context)
+    (let [ec (runtime-ctx/world)
           ran (atom [])
           root (.getAbsoluteFile (doto (io/file (System/getProperty "java.io.tmpdir") (str "unclassified-" (random-uuid))) .mkdirs))]
       (try
@@ -684,25 +693,25 @@
                                                 "nil-effect" (tool "nil-effect" :effect (fn [_] nil))
                                                 "bogus" (tool "bogus" :effect :bogus)
                                                 "reads" (tool "reads" :effect (fn [_] :reads))}})
-              run #(binding [rtc/*execution-context* ec] (tools/execute % {} tctx))]
+              run #(spindel/with-world ec (tools/execute % {} tctx))]
           (doseq [n ["mystery" "write_file" "nil-effect" "bogus"]]
             (is (denied? (run n)) n))
           (is (= :success (:type (run "reads"))) "a tool that says it reads runs")
           (is (= ["reads"] @ran)))
-        (finally (ctx/stop-context! ec) (doseq [f (reverse (file-seq root))] (.delete f)))))))
+        (finally (spindel/release-world! ec) (doseq [f (reverse (file-seq root))] (.delete f)))))))
 
 (deftest native-evaluation-needs-every-class
-  (let [ec (ctx/create-execution-context)
+  (let [ec (runtime-ctx/world)
         root (.getAbsoluteFile (doto (io/file (System/getProperty "java.io.tmpdir") (str "native-" (random-uuid))) .mkdirs))]
     (try
       (let [cctx (turn/new-working-ctx {:execution-ctx ec :title "native" :durable? false :agent-id :mcp/code
                                         :effects [[:admit #{:process :global}]]})
             tctx (tools/make-context {:principal dvergr.principal/local-principal :cwd (str root) :chat-ctx cctx :execution-ctx ec :isolation :native})
-            r (binding [rtc/*execution-context* ec]
+            r (spindel/with-world ec
                 (tools/execute "clojure_eval" {:code "(+ 1 2)"} tctx))]
         (is (= :error (:type r)))
         (is (re-find #"not granted" (str (:error r)))))
-      (finally (ctx/stop-context! ec) (doseq [f (reverse (file-seq root))] (.delete f))))))
+      (finally (spindel/release-world! ec) (doseq [f (reverse (file-seq root))] (.delete f))))))
 
 (deftest read-only-denies-every-sandbox-writer
   (testing "actors, tasks and skills: the global registry surface"
@@ -740,7 +749,7 @@
             (is (= 1 (count (ev "(dvergr.tasks/list)"))))
             (is (map? (ev "(dvergr.skills/all)"))))))))
   (testing "Runs: hiring and cancelling"
-    (let [ec (ctx/create-execution-context)
+    (let [ec (runtime-ctx/world)
           sci-ctx (sci/init {})
           ro (boundary (effects/make-sink) [[:read-only]])]
       (try
@@ -749,7 +758,7 @@
                       "(dvergr.agent/run-experiment! (dvergr.agent/roster) {})"
                       "(dvergr.agent/cancel! #uuid \"00000000-0000-0000-0000-000000000001\")"]]
           (is (thrown-with-msg? Exception #"read-only" (sci/eval-string* sci-ctx code)) code))
-        (finally (ctx/stop-context! ec)))))
+        (finally (spindel/release-world! ec)))))
   (testing "a sandbox's room GC, dependency loading, mail sync and model calls"
     (let [touched (atom [])
           touch (fn [k] (fn [& _] (swap! touched conj k) :done))]
@@ -758,7 +767,7 @@
                     dvergr.intake.mail/sync-inbox! (touch :mail)
                     dvergr.intake.mail/list-inbox (touch :inbox)
                     dvergr.intake.mail/account-open? (constantly false)
-                    org.replikativ.spindel.yggdrasil/gc! (touch :gc)
+                    yggdrasil.gc/gc-system! (touch :gc)
                     llm-call/cheap-llm-call (fn [& _] (swap! touched conj :model) {:text "x"})]
         (with-world-sandbox {:effects {:handlers [[:read-only]]}}
           (fn [{:keys [eval]}]
@@ -860,3 +869,15 @@
                       {:effect :schedule/create :resource {}}
                       {:effect :room/delete :resource {:room "r"}}]]
         (is (thrown-with-msg? Exception #"not granted" (run! effect)) (str (:effect effect)))))))
+
+(deftest a-world-sink-is-host-state-its-forks-do-not-inherit
+  ;; O2, H1 (review item 10): the sink is a host object; a fork's receipts
+  ;; never reach its parent's sink
+  (let [w (runtime-ctx/world) sink (effects/make-sink)]
+    (effects/set-world-sink! w sink)
+    (is (identical? sink (effects/world-sink w)))
+    (is (nil? (spindel/get-in-world w [:dvergr/effects :sink])) "nothing of it is world state")
+    (let [f (runtime-ctx/fork-world! w)]
+      (is (nil? (effects/world-sink f)) "a fork has no sink unless given one")
+      (spindel/release-world! f))
+    (spindel/release-world! w)))

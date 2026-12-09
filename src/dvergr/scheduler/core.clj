@@ -20,7 +20,7 @@
             [dvergr.room.registry :as rreg]
             [dvergr.scheduler.cron :as cron]
             [dvergr.scheduler.schema :as schema]
-            [org.replikativ.spindel.engine.core :as rtc])
+            [org.replikativ.spindel.core :as spindel])
   (:import [java.util Date]))
 
 (defn- room-conn
@@ -29,13 +29,11 @@
   (some-> room :store :conn))
 
 (defn current-room
-  "The registered room whose execution context is the one currently bound — i.e.
-   the room an agent's sandbox is running in (the turn binds `(:ctx room)`).
-   nil when there is no bound ctx or no matching room."
+  "The registered room whose world is the current one — i.e. the room a body
+   runs in. nil outside a body or when no room owns the world."
   []
-  (let [ctx (try (rtc/current-execution-context) (catch Throwable _ nil))]
-    (when ctx
-      (first (filter #(identical? (:ctx %) ctx) (rreg/list-rooms))))))
+  (when-let [w (spindel/current-world)]
+    (first (filter #(identical? (:ctx %) w) (rreg/list-rooms)))))
 
 ;; ============================================================================
 ;; CRUD over the room's :schedule/* rows

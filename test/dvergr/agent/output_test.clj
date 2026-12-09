@@ -10,11 +10,12 @@
             [dvergr.room.store.memory :as memory]
             [dvergr.sandbox :as sandbox]
             [dvergr.sandbox.ns.agent :as agent-ns]
-            [org.replikativ.spindel.engine.core :as ec]))
+            [org.replikativ.spindel.core :as spindel]
+            [dvergr.runtime.ctx :as rctx]))
 
 (defn- with-certified-output [publish? value f]
   (let [room (d/make-room {:id (keyword (str "published-output-" (random-uuid)))
-                           :store (memory/make)})
+                           :ctx (rctx/world) :store (memory/make)})
         parent (:run/id (run/start! room :parent (random-uuid) nil))
         sibling (:run/id (run/start! room :sibling (random-uuid) nil))
         team (roster/make-agent (roster/make-roster) {:id :worker :program {:kind :echo}})
@@ -28,13 +29,12 @@
                                  publish? (assoc :agent/output value)))
                     :verify (fn [_ _] {:checks {:done true} :reward 1.0})})]
     (try
-      (binding [ec/*execution-context* (:ctx room)]
-        (let [result @(evaluation/evaluate room team :worker env evaluator {:parent-run parent})]
+      (spindel/with-world (:ctx room)
+        (let [result (spindel/value (evaluation/evaluate room team :worker env evaluator {:parent-run parent}))]
           (f room parent sibling (:run/id result))))
       (finally
         (run/finish! parent :completed)
         (run/finish! sibling :completed)
-        (evaluation/await-cleanups! room 5000)
         (d/close-room! room)))))
 
 (defn- error-type [f]
@@ -127,15 +127,3 @@
                     {:path [:nil] :offset 0} {:length 16385} {:room :another-room}]]
         (is (some? (error-type #(output/read-output room parent id opts))))))))
 
-(deftest sci-can-read-a-certified-descendant-without-host-store-access
-  (with-certified-output
-    true {:answer 42}
-    (fn [room parent _ id]
-      (let [sci-ctx (sandbox/fork-for-session (:ctx room))]
-        (agent-ns/add-programming-ns! sci-ctx (:id room) (:ctx room) {:parent-run parent})
-        (let [result (sandbox/eval-code
-                      sci-ctx (str "(require '[dvergr.agent :as agent])"
-                                   "(agent/attempt-output #uuid \"" id "\" {:path [:answer]})"))]
-          (is (:success result) (pr-str (:error result)))
-          (is (= 42 (get-in result [:value :output]))))
-        (is (contains? (:run/caused-by (run/run room parent)) id))))))

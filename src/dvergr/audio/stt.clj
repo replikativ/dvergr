@@ -23,7 +23,8 @@
             [jsonista.core :as json]
             [clojure.java.shell :as shell]
             [clojure.string :as str]
-            [taoensso.telemere :as tel])
+            [taoensso.telemere :as tel]
+            [dvergr.substrate.load :as load])
   (:import [java.nio.file Files Path]
            [java.nio.file.attribute FileAttribute PosixFilePermissions]))
 
@@ -31,13 +32,13 @@
 
 (defn- transcribe-native [^bytes bytes ext]
   (when-let [model-dir (System/getenv "DVERGR_ASR_MODEL_DIR")]
-    (when-let [transcribe-fn (try (requiring-resolve 'pretrained.asr.moonshine/transcribe)
+    (when-let [transcribe-fn (try (load/resolve! 'pretrained.asr.moonshine/transcribe)
                                   (catch Throwable _ nil))]
       (let [tmp (java.io.File/createTempFile "voice" (str "." ext))]
         (try
           (java.nio.file.Files/write (.toPath tmp) bytes
                                      (make-array java.nio.file.OpenOption 0))
-          (let [load-fn (requiring-resolve 'pretrained.asr.moonshine/load-model)
+          (let [load-fn (load/resolve! 'pretrained.asr.moonshine/load-model)
                 model (or @native-model
                           (reset! native-model (load-fn model-dir)))]
             (transcribe-fn model (.getAbsolutePath tmp)))
