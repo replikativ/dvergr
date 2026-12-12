@@ -27,11 +27,11 @@
          (recur nx))))))
 
 (defn end-readers!
-  "End the bus's stream and join `readers` (tasks from `drain-into!`): once
+  "End the session log and join `readers` (tasks from `drain-into!`): once
    this returns, every reader has read everything it ever will, so what it
    collected is final (no sleeping to check for absence)."
   [bus readers]
-  (spindel/close! (:stream bus))
+  (bus/close! bus)
   (doseq [t readers]
     (assert (true? (spindel/await-joined t 3000 false)) "reader did not reach the end"))
   nil)
@@ -294,3 +294,128 @@
         (withdraw!)
         (spindel/release-world! (:world source))
         (spindel/release-world! (:world target))))))
+
+(deftest accepted-room-messages-remain-visible
+  (doseq [durable? [false true]]
+    (testing (if durable? "with a persistence hook" "in memory")
+      (let [w (rctx/world)
+            saved (atom [])
+            b (bus/create-bus (cond-> {:ctx w}
+                                durable? (assoc :durable-append! #(swap! saved conj %))))
+            messages (mapv (fn [i] {:id (random-uuid) :n i}) (range 65))]
+        (try
+          (bus/post-many! b messages)
+          (when durable? (is (= messages @saved)))
+          (is (= 65 (count (bus/log b))))
+          (is (= (mapv :n messages) (mapv :n (bus/log b))))
+          (bus/post! b (last messages))
+          (is (= 65 (count (bus/log b))))
+          (finally (spindel/release-world! w)))))))
+
+(deftest slow-readers-catch-up-after-a-cross-world-burst
+  (let [b (new-bus)
+        other (rctx/world)
+        all (bus/subscribe! b [:type :event])
+        latest (bus/subscribe! b [:type :event] {:policy :latest})
+        last-three (bus/subscribe! b [:type :event] {:policy [:take-latest 3]})
+        got (atom [])]
+    (try
+      (spindel/host-call! other
+                          #(dotimes [i 96]
+                             (bus/post! b {:type :event :n i})))
+      (bus/append-log! b (repeat 65 {:type :event :n :history}))
+      (is (= 95 (:n (first (spindel/value (:position latest) 3000 nil)))))
+      (is (= [93 94 95] (mapv :n (first (spindel/value (:position last-three) 3000 nil)))))
+      (let [late (bus/subscribe! b [:type :event])
+            reader (drain-into! b all got :n)]
+        (bus/post! b {:type :event :n 96})
+        (end-readers! b [reader])
+        (is (= 96 (:n (first (spindel/value (:position late) 3000 nil)))))
+        (is (= (vec (range 97)) @got))
+        (is (= 162 (count (bus/log b)))))
+      (finally
+        (spindel/release-world! other)
+        (spindel/release-world! (:world b))))))
+
+(deftest a-failed-wakeup-does-not-repeat-the-write
+  (let [saved (atom [])
+        b (new-bus {:durable-append! #(swap! saved conj %)})
+        start (bus/tail-position b)
+        m {:id (random-uuid) :n 1}
+        n {:id (random-uuid) :n 2}]
+    (try
+      (with-redefs [spindel/send-world! (fn [_ _] (throw (ex-info "lost wakeup" {})))]
+        (bus/post! b m))
+      (is (= [m] (bus/log b)))
+      (bus/post! b m)
+      (let [[seen more] (spindel/value start 3000 nil)]
+        (is (= m seen))
+        (bus/post! b n)
+        (is (= n (first (spindel/value more 3000 nil)))))
+      (is (= [m n] @saved))
+      (finally (spindel/release-world! (:world b))))))
+
+(deftest an-inherited-reader-stays-at-the-fork-cut
+  (let [b (new-bus)
+        parent (:world b)
+        start (bus/tail-position b)]
+    (try
+      (bus/post! b {:n 1})
+      (spindel/host-call! parent (constantly nil))
+      (let [child (rctx/fork-world! parent)]
+        (try
+          (bus/post! b {:n 2})
+          (bus/close! b)
+          (let [[m more] (spindel/value (spindel/in-world child start) 3000 nil)]
+            (is (= 1 (:n m)))
+            (is (= ::waiting (spindel/value (spindel/in-world child more) 100 ::waiting))))
+          (is (= 2 (:n (first (spindel/value (second (spindel/value start)) 3000 nil)))))
+          (finally (spindel/release-world! child))))
+      (finally (spindel/release-world! parent)))))
+
+(deftest a-parked-reader-recovers-from-a-rejected-handoff
+  (let [w (rctx/world)
+        saved (atom [])
+        b (bus/create-bus {:ctx w :durable-append! #(swap! saved conj %)})
+        seen (promise)
+        withdraw (spindel/value-async (bus/tail-position b) #(deliver seen [%1 %2]))
+        handoff spindel/send-world!
+        first? (atom true)
+        msg {:id (random-uuid)}]
+    (try
+      (spindel/host-call! w (constantly nil))
+      (with-redefs [spindel/send-world!
+                    (fn [world f]
+                      (if (compare-and-set! first? true false)
+                        (throw (ex-info "handoff failed" {}))
+                        (handoff world f)))]
+        (bus/post! b msg))
+      (is (false? @first?))
+      (is (= msg (ffirst (deref seen 3000 nil))))
+      (is (= [msg] @saved))
+      (finally (withdraw) (spindel/release-world! w)))))
+
+(deftest transcript-seed-and-live-position-share-a-commit-boundary
+  (let [entered (promise)
+        release (promise)
+        stored (atom [])
+        b (new-bus {:durable-append! (fn [m]
+                                       (swap! stored conj m)
+                                       (deliver entered true)
+                                       (deref release 5000 nil)
+                                       :inserted)})
+        write (future (bus/post! b {:n 1}))]
+    (try
+      (is (true? (deref entered 3000 false)))
+      (let [read-started (promise)
+            seed (future
+                   (deliver read-started true)
+                   (bus/position-with! b #(mapv :n @stored)))]
+        (is (true? (deref read-started 3000 false)))
+        (deliver release true)
+        (is (nil? (deref write 3000 ::timeout)))
+        (let [[p prior] (deref seed 3000 nil)]
+          (is (= [1] prior))
+          (bus/post! b {:n 2})
+          (is (= 2 (:n (first (spindel/value p 3000 nil)))))))
+      (finally (deliver release true) (spindel/release-world! (:world b))))))

@@ -169,10 +169,12 @@
 
 (defn- start-native!
   "Spawn the controller task in `room`'s runtime."
-  [room strategy {:keys [concurrency capacity]} work-fn]
-  (let [state (atom {:strategy strategy :capacity capacity :queued 0 :active 0 :waiting 0
+  [room strategy {:keys [concurrency capacity ingress-capacity]} work-fn]
+  (let [state (atom {:strategy strategy :capacity capacity :ingress-capacity ingress-capacity :queued 0 :active 0 :waiting 0
                      :completed 0 :failed 0 :cancelled 0 :dropped 0 :phase :open})
-        ingress (spindel/mailbox (:ctx room))
+        ;; At most one report per active item, one close and one cancel.
+        ;; Submissions cannot consume those slots, even inside a single turn.
+        ingress (spindel/mailbox (:ctx room) {:capacity (+ ingress-capacity concurrency 2)})
         task ((load/resolve! 'dvergr.discourse/spawn-in!)
               room #(control-task ingress state strategy concurrency work-fn))]
     (spindel/on-joined task #(swap! state assoc :phase :terminal :active 0 :waiting 0))
@@ -303,11 +305,20 @@
   ([controller id value]
    (let [^Native n (native-controller controller)
          ok? (fn [s] (and (= :open (:phase s)) (not (::closing s))
+                          (< (:queued s) (:ingress-capacity s))
                           (< (+ (:queued s) (:waiting s)) (:capacity s))))
-         [old _] (swap-vals! (.-state n) #(if (ok? %) (update % :queued inc) %))]
-     (when (ok? old)
-       (spindel/post! (.-ingress n) [:submit id value])
-       id))))
+         state (.-state n)]
+     ;; Serialize admission with close. submit! only enqueues a world item,
+     ;; so this lock is never held while running the controller.
+     (locking state
+       (let [[old _] (swap-vals! state #(if (ok? %) (update % :queued inc) %))]
+         (when (ok? old)
+           (spindel/on-receipt
+            (spindel/submit! (.-ingress n) [:submit id value])
+            (fn [status failed?]
+              (when (or failed? (not= :accepted status))
+                (swap! state #(-> % (update :queued dec) (update :dropped inc))))))
+           id))))))
 
 (defn snapshot
   "Counters and lifecycle of the controller, no live handles."
@@ -329,26 +340,28 @@
   [controller]
   (.-task ^Native (native-controller controller)))
 
+(defn- stop! [controller cancel?]
+  (let [^Native n (native-controller controller)
+        state (.-state n)]
+    (locking state
+      (let [closing (::closing @state)]
+        (when (or (nil? closing) (and cancel? (= :close closing)))
+          (let [op (if cancel? :cancel :close)]
+            (swap! state assoc ::closing op)
+            ;; World release itself cancels the controller and its items.
+            (spindel/submit! (.-ingress n) [op]))))))
+  nil)
+
 (defn close!
   "Stop admission; accepted values still run, then the controller ends."
   [controller]
-  (let [^Native n (native-controller controller)
-        [old _] (swap-vals! (.-state n) assoc ::closing true)]
-    (when-not (::closing old) (spindel/post! (.-ingress n) [:close]))
-    nil))
+  (stop! controller false))
 
 (defn cancel!
   "Stop admission, drop waiting values, cancel running items; the controller
    ends once they have joined."
   [controller]
-  (let [^Native n (native-controller controller)]
-    (swap! (.-state n) assoc ::closing true)
-    ;; a released ingress (the room's world is being released, which cancels
-    ;; the controller's work itself) refuses the post: the join decides
-    (try (spindel/post! (.-ingress n) [:cancel])
-         (catch clojure.lang.ExceptionInfo e
-           (when-not (= ::spindel/released (:type (ex-data e))) (throw e))))
-    nil))
+  (stop! controller true))
 
 (defn acting!
   "Refuse operation `op` on `controller` unless the calling code acts in the

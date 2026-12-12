@@ -1,9 +1,9 @@
 (ns dvergr.runtime.bus
-  "A room's message log as one Spindel stream, with routing views.
+  "A room's message log as an indexed history, with routing views.
 
    `post!` makes a message durable when the bus carries a durability hook
    (rooms with a store: durability BEFORE visibility, group commit), then
-   appends it to the bus's stream. Log order = append order = post order.
+   appends it to the session history. Log order = append order = post order.
 
    Readers hold positions. A position is a value: `(spindel/await p)` in a body,
    or `(spindel/value p)` on the host, returns `[msg next-position]` (nil at the
@@ -19,14 +19,14 @@
      [:to   nil]               — broadcast: `:to nil` and no recipients
      [:type <tag>]             — messages whose `:type` is `tag`
 
-   Reader policies replace the old buffers (no producer ever blocks): by the
-   tag namespace of a `[:type …]` topic, `tick` reads only the newest
+   Readers never block producers. By topic namespace, `tick` reads only the newest
    message (`latest`), `source` and `telemetry` read vectors of the newest 8
    and 32 (`take-latest`); everything else reads every message. Override
    with `(subscribe! bus topic {:policy …})`.
 
-   The bus keeps a position at the stream's start, so `log` returns the full
-   history.
+   The bus retains the full session history and admitted ids. Readers pull
+   from an immutable snapshot shared with the owning world. Only the wakeup
+   is coalesced, never the history.
 
    A body must never call `post!` (it blocks on the store and the commit
    lock): use `dvergr.discourse/post`, which runs it through `spindel/blocking`."
@@ -88,11 +88,11 @@
 (defrecord Bus
            [;; the owning world
             world
-            ;; the log: a stream in `world`
-            stream
-            ;; a position at the stream's start: `log` reads the history from it
-            root
-            ;; entries the log starts with, before the stream (a `:none` fork's
+            ;; Host history and its last snapshot in the world. The two
+            ;; share the same persistent vector, including across a fork.
+            journal
+            snapshot
+            ;; entries the log starts with, before live events (a `:none` fork's
             ;; copy of its parent's log at the fork point: on record, never
             ;; delivered)
             history
@@ -113,13 +113,9 @@
             ;; whether a commit task for this bus is scheduled on the committer
             ;; (`schedule-commit!`)
             ^java.util.concurrent.atomic.AtomicBoolean commit-scheduled
-            ;; the ids admitted to this bus: on the log (history included),
-            ;; pending or being committed. A post whose id is here is a
-            ;; duplicate (M6), with or without a store
+            ;; id -> the outstanding commit promise or :committed (M6).
+            ;; Never retain completed promises with the session history.
             ids
-            ;; memo of the walk from `root`: {:pos p :entries [...]}, starting
-            ;; with `history`
-            log-cache
             ;; the relay to the peer bus, nil without one: atom of {:pos p
             ;; :target bus :tag m}, `:pos` the position after the last message
             ;; it handed over, so a relay restarted after its room's runtime was
@@ -132,11 +128,52 @@
   [bus f]
   (spindel/with-world (:world bus) (f)))
 
+(defn- window
+  "The last n matches since offset, in order. Stop scanning at the nth
+   match so a latest reader need not copy a skipped prefix."
+  [entries offset pred n]
+  (loop [i (dec (count entries)) found ()]
+    (if (or (< i offset) (= n (count found)))
+      (vec found)
+      (let [m (nth entries i)]
+        (recur (dec i) (if (pred m) (conj found m) found))))))
+
+(defn- cursor [bus offset pred n one?]
+  (let [{:keys [world journal snapshot]} bus]
+    (in-bus-world
+     bus
+     #(spindel/aseq [i offset]
+                    (loop [i i]
+                      ;; Read the gate before checking the log. A concurrent
+                      ;; commit either shows up here or settles this gate.
+                      ;; An inherited cursor may only read its fork's cut.
+                      (let [{:keys [changed] :as cut} @snapshot
+                            {:keys [entries closed?]} (if (identical? world (spindel/processing-world))
+                                                        @journal cut)
+                            end (count entries)]
+                        (cond
+                          (< i end)
+                          (if pred
+                            (let [xs (window entries i pred n)]
+                              (if (seq xs)
+                                [(if one? (peek xs) xs) end]
+                                (recur end)))
+                            [(nth entries i) (inc i)])
+                          closed? nil
+                          :else (do (spindel/await changed) (recur i)))))))))
+
+(defn start-position
+  "Read from the first session event, skipping inherited history."
+  [bus]
+  (cursor bus (count (:history bus)) nil nil nil))
+
+(defn- end-offset [bus] (count (:entries @(:journal bus))))
+
 (defn tail-position
   "A position at the bus's tail: a reader there sees every message appended
    after it."
   [bus]
-  (spindel/position (:stream bus)))
+  (cursor bus (end-offset bus) nil nil nil))
 
 (declare post!)
 
@@ -153,7 +190,7 @@
 (defn- forward! [relay target tag msg next]
   (try
     (post! target (merge tag msg))
-    ;; Include the target's queued stream append in the handoff.
+    ;; Include the target's queued wakeup in the handoff.
     (spindel/host-call! (:world target) (constantly nil))
     (swap! relay #(-> % (assoc :pos next :state :idle) (update :forwarded inc)))
     true
@@ -218,12 +255,12 @@
   "Snapshot of the bus and its relay, without demanding any subscriber.
    `:pending-posts` counts posts awaiting or undergoing durable commit.
    Relay `:forwarded` counts acknowledged live messages. `:idle` means
-   waiting at the stream, `:forwarding` means a handoff is in progress,
+   waiting at the tail, `:forwarding` means a handoff is in progress,
    `:stopped` means the relay's task joined, and `:failed` carries its last
    `:fault` until restarted. Subscriber positions
    are independent of this health. A completed world reports `:closed`."
   [bus]
-  (let [closed? (spindel/complete? (:world bus))
+  (let [closed? (or (:closed? @(:journal bus)) (spindel/complete? (:world bus)))
         {:keys [state forwarded fault]} (some-> (:relay bus) deref)
         pending @(:pending bus)
         committing @(:committing bus)]
@@ -239,7 +276,7 @@
   (some-> (:relay bus) deref :target))
 
 (defn create-bus
-  "Construct a Bus: a stream in the world `:ctx`.
+  "Construct a Bus: a session log in the world `:ctx`.
 
    Options:
      :ctx             — the owning world (required)
@@ -260,18 +297,19 @@
                         default: the root scope of `:ctx`"
   [{:keys [ctx durable-append! durable-append-batch! history relay-to relay-tag spawn]}]
   (assert ctx ":ctx (the owning world) is required")
-  (let [s (spindel/stream ctx)
-        root (spindel/position s)
-        history (vec history)
-        b (->Bus ctx s root history durable-append! durable-append-batch!
+  (let [history (vec history)
+        journal (atom {:entries history})
+        snapshot (spindel/with-world ctx
+                   (spindel/atom {:entries history :changed (spindel/deferred ctx)}))
+        b (->Bus ctx journal snapshot history durable-append! durable-append-batch!
                  (atom []) (java.util.concurrent.locks.ReentrantLock.) (atom [])
                  (java.util.concurrent.atomic.AtomicBoolean. false)
-                 (atom (into #{} (keep :id) history))
-                 (atom {:pos root :entries history})
+                 (atom (zipmap (keep :id history) (repeat :committed)))
                  (when relay-to
-                   (atom {:pos root :target relay-to :tag (or relay-tag {})
+                   (atom {:target relay-to :tag (or relay-tag {})
                           :state :stopped :forwarded 0})))]
     (when relay-to
+      (swap! (:relay b) assoc :pos (start-position b))
       (start-relay! b (or spawn (fn [f] (in-bus-world b f)))))
     b))
 
@@ -284,23 +322,28 @@
   (cond-> msg
     (and (map? msg) (nil? (:id msg))) (assoc :id (random-uuid))))
 
-(defn- admit-id!
-  "Admit `msg`'s id (M6): true when it is new to the bus, false when the id
-   is already on the log, pending or being committed (a duplicate: it is
-   acknowledged and not appended again). A message without an id (not a
-   map) is always admitted."
-  [bus msg]
-  (if-let [id (when (map? msg) (:id msg))]
-    (let [[before _] (swap-vals! (:ids bus) conj id)]
-      (not (contains? before id)))
-    true))
+(defn- ensure-open! [{:keys [world journal]}]
+  (when (or (:closed? @journal) (spindel/released? world) (spindel/sealed? world))
+    (throw (ex-info "Room log closed" {:type ::closed}))))
+
+(defn- reserve!
+  "Claim a new id or return the earlier claim. A retry during a durable
+   write shares its outcome, including failure."
+  [bus msg claim]
+  (when-let [id (when (map? msg) (:id msg))]
+    (let [[before _] (swap-vals! (:ids bus) #(if (contains? % id) % (assoc % id claim)))]
+      (get before id))))
+
+(defn- committed! [bus msg]
+  (when-let [id (when (map? msg) (:id msg))]
+    (swap! (:ids bus) assoc id :committed)))
 
 (defn- forget-id!
   "A post that failed leaves no id behind: a retry under the same id is
    admitted."
   [bus msg]
   (when-let [id (when (map? msg) (:id msg))]
-    (swap! (:ids bus) disj id))
+    (swap! (:ids bus) dissoc id))
   nil)
 
 (defn- durable-statuses
@@ -337,20 +380,46 @@
           (mapv #(let [s (one %)] (if (= :duplicate s) ::written s)) msgs)))
       (mapv one msgs))))
 
+(defn- refresh! [{:keys [world journal snapshot]}]
+  ;; Run in the owning world. Clear the scheduled bit as we take the
+  ;; snapshot: later commits schedule another turn. No reader holds a lock.
+  (let [[{:keys [scheduled? entries closed?]} _] (swap-vals! journal dissoc :scheduled?)]
+    (when scheduled?
+      (let [changed (:changed @snapshot)]
+        (reset! snapshot {:entries entries :closed? closed?
+                          :changed (when-not closed? (spindel/deferred world))})
+        (spindel/deliver! changed true)))))
+
+(defn- wake! [{:keys [world journal] :as bus}]
+  ;; A host handoff can throw after enqueue. Only the first refresh
+  ;; observing the scheduled bit does work, so retrying the wakeup once
+  ;; is safe even for an already parked reader. Never retry the write.
+  (loop [retry? true]
+    (when-let [error (try (spindel/send-world! world #(refresh! bus))
+                          (catch Exception e e))]
+      (if (and retry? (not (spindel/released? world)) (not (spindel/sealed? world)))
+        (recur false)
+        (do (swap! journal dissoc :scheduled?)
+            (tel/log! {:level :warn :id ::wakeup-failed :error error}))))))
+
+(defn- update-log! [{:keys [journal] :as bus} f]
+  (let [[before _] (swap-vals! journal
+                               (fn [s]
+                                 (when (:closed? s)
+                                   (throw (ex-info "Room log closed" {:type ::closed})))
+                                 (assoc (f s) :scheduled? true)))]
+    (when-not (:scheduled? before) (wake! bus))))
+
 (defn- publish!
-  "Make one message visible: append it to the stream, a host item of the
-   bus's world (run at once when the world is free or this thread is
-   processing it, else queued in order; a later host read of the world sees
-   it). Never waits for the world, so a committer holding the commit lock
-   cannot deadlock with a slice. From a body or callback of another world it
-   is sent (`send-world!`)."
+  "Append to the log before scheduling a wakeup, without waiting for a
+   reader or the world's gate under the commit lock."
   [bus msg]
-  (let [w (:world bus) s (:stream bus)
-        current (spindel/processing-world)]
-    (if (and current (not (identical? current w)))
-      (spindel/send-world! w #(spindel/append! s msg))
-      (spindel/append! s msg))
-    nil))
+  (update-log! bus #(update % :entries conj msg)))
+
+(defn close!
+  "End readers after the last entry. Call after quiescing producers."
+  [bus]
+  (update-log! bus #(assoc % :closed? true)))
 
 (defn- commit-pending!
   "Commit and publish every admitted post, in order, as one durable write;
@@ -370,7 +439,8 @@
       (let [batch @(:pending bus)]
         (when (seq batch)
           (reset! (:committing bus) batch)
-          (swap! (:pending bus) #(subvec % (count batch)))
+          ;; A subvec alone would retain every old batch and its promises.
+          (swap! (:pending bus) #(into [] (subvec % (count batch))))
           (try
             (let [msgs (mapv first batch)
                   statuses (durable-statuses bus msgs)
@@ -385,9 +455,13 @@
                   ;; Durable before this process admitted it (the id is in
                   ;; the store from an earlier run): acknowledged, not
                   ;; appended again (M6).
-                  (= :duplicate status) (deliver done :duplicate)
-                  :else (deliver done (try (publish! bus msg) :published
-                                           (catch Throwable t t))))))
+                  :else
+                  (let [outcome (if (= :duplicate status)
+                                  :duplicate
+                                  (try (publish! bus msg) :published
+                                       (catch Throwable t t)))]
+                    (committed! bus msg)
+                    (deliver done outcome)))))
             (finally
               (reset! (:committing bus) [])
               ;; every poster of the batch is answered, whatever failed above
@@ -425,31 +499,32 @@
                       (recur)))))))
   nil)
 
-(defn enqueue!
-  "Admit `msg` (stamped with an :id) for the next group commit and return the
-   promise its outcome is delivered to. Admission order is post order. A
-   duplicate id (M6) is acknowledged at once (`:duplicate`). The caller
-   completes it with `await-post!`."
-  [bus msg]
-  (let [done (promise)
-        msg (stamp msg)]
-    (if (admit-id! bus msg)
-      (swap! (:pending bus) conj [msg done])
-      (deliver done :duplicate))
-    done))
-
 (defn enqueue-all!
-  "Admit `msgs` for the next group commit as one step (no committer can take
-   part of them before the rest are admitted); their promises, in order. A
-   duplicate id is acknowledged at once, as for `enqueue!`."
+  "Admit the posts together, in order. A committed id is acknowledged
+   immediately. A pending duplicate shares the original commit promise."
   [bus msgs]
-  (let [entries (mapv (fn [m] [(stamp m) (promise)]) msgs)
-        admitted (filterv (fn [[m done]]
-                            (or (admit-id! bus m)
-                                (do (deliver done :duplicate) false)))
-                          entries)]
-    (swap! (:pending bus) into admitted)
-    (mapv second entries)))
+  (ensure-open! bus)
+  (let [msgs (mapv stamp msgs)
+        pending (:pending bus)]
+    ;; Make the promise available to the committer before a concurrent
+    ;; retry can call await-post! on it. Never hold this lock over I/O.
+    (locking pending
+      (let [[fresh dones]
+            (reduce (fn [[fresh dones] msg]
+                      (let [done (promise)
+                            prior (reserve! bus msg done)]
+                        (cond
+                          (= :committed prior) [fresh (conj dones (deliver done :duplicate))]
+                          prior [fresh (conj dones prior)]
+                          :else [(conj fresh [msg done]) (conj dones done)])))
+                    [[] []] msgs)]
+        (swap! pending into fresh)
+        dones))))
+
+(defn enqueue!
+  "Admit one post and return its commit promise for await-post!."
+  [bus msg]
+  (first (enqueue-all! bus [msg])))
 
 (defn admitted
   "The message with `id` among the posts admitted but not yet on the log
@@ -497,8 +572,8 @@
 
    Every message is stamped with an `:id` (random-uuid) if it lacks one: every
    reader sees the same envelope with the same id. A post whose id the bus
-   has already admitted is a duplicate (M6): it returns at once and is not
-   appended again, with or without a store.
+   has committed is acknowledged at once (M6). Concurrent retries share
+   the pending write and see its failure if it fails.
 
    Durability FIRST: for a room with a store the message is persisted before
    it is visible anywhere — a store failure fails the post loudly and nothing
@@ -510,10 +585,15 @@
   (if (or (:durable-append! bus) (:durable-append-batch! bus))
     (await-post! bus (enqueue! bus msg))
     ;; Nothing to make durable: on the log at once, without the commit lock.
-    (let [msg (stamp msg)]
-      (when (admit-id! bus msg)
-        (try (publish! bus msg)
-             (catch Throwable t (forget-id! bus msg) (throw t))))
+    (let [msg (stamp msg)
+          prior (locking (:pending bus)
+                  (ensure-open! bus)
+                  (if-let [claim (reserve! bus msg :committed)]
+                    claim
+                    (try (publish! bus msg)
+                         (catch Throwable t (forget-id! bus msg) (throw t)))))]
+      (when (and prior (not= :committed prior))
+        (await-post! bus prior))
       nil)))
 
 (defn post-many!
@@ -530,8 +610,9 @@
    carry for a branchless (`:isolation :none`) fork on merge; fork
    settlement proper is port step 5."
   [bus entries]
+  (ensure-open! bus)
   (doseq [e entries]
-    (when-let [id (when (map? e) (:id e))] (swap! (:ids bus) conj id))
+    (committed! bus e)
     (publish! bus (if (instance? clojure.lang.IObj e)
                     (vary-meta e assoc ::history true)
                     e)))
@@ -545,7 +626,7 @@
 
 ;; A Bus holds its world (a large array); print compact summaries.
 (defmethod print-method Bus [^Bus b ^java.io.Writer w]
-  (.write w (str "#Bus{:log " (count (:entries @(:log-cache b))) "}")))
+  (.write w (str "#Bus{:log " (end-offset b) "}")))
 
 (defmethod print-method Subscription [^Subscription s ^java.io.Writer w]
   (.write w (str "#Subscription{:topic " (pr-str (:topic s)) "}")))
@@ -556,30 +637,6 @@
    world."
   [bus position pred]
   (in-bus-world bus #(spindel/filter (fn [m] (and (map? m) (not (history? m)) (pred m))) position)))
-
-(defn- newest-view
-  "A view of the raw stream `position`: each read waits for a message
-   matching `pred`, then takes every matching message already appended,
-   keeping the newest `n` (a sliding window: a reader that falls behind skips
-   the older ones). Yields the vector, or with `one?` its newest message."
-  [bus position pred n one?]
-  (let [pred (fn [m] (and (map? m) (not (history? m)) (pred m)))
-        keep-n (fn [acc] (if (> (count acc) n) (subvec acc (- (count acc) n)) acc))
-        out (fn [acc] (if one? (peek acc) acc))]
-    (in-bus-world
-     bus
-     #(spindel/aseq [p position]
-                    (when p
-                      (loop [p p]
-                        (when-let [[v nx] (spindel/await p)]
-                          (if (pred v)
-                            (loop [acc [v] nx nx]
-                              (if (spindel/ready? nx)
-                                (if-let [[v' nx'] (spindel/await nx)]
-                                  (recur (if (pred v') (keep-n (conj acc v')) acc) nx')
-                                  [(out acc) nil])
-                                [(out acc) nx]))
-                            (recur nx)))))))))
 
 (defn subscribe!
   "Subscribe to `topic` from the tail. Returns a `Subscription` whose
@@ -593,13 +650,13 @@
   ([bus topic {:keys [policy]}]
    (topic-matches? topic {})            ; validates the topic
    (let [policy (or policy (default-policy topic))
-         pred #(topic-matches? topic %)
-         start (tail-position bus)
+         pred #(and (map? %) (not (history? %)) (topic-matches? topic %))
+         start (end-offset bus)
          view (cond
-                (= :all policy) (filtered bus start pred)
-                (= :latest policy) (newest-view bus start pred 1 true)
+                (= :all policy) (filtered bus (cursor bus start nil nil nil) pred)
+                (= :latest policy) (cursor bus start pred 1 true)
                 (and (vector? policy) (= :take-latest (first policy)) (pos-int? (second policy)))
-                (newest-view bus start pred (second policy) false)
+                (cursor bus start pred (second policy) false)
                 :else (throw (ex-info "Unknown reader policy" {:policy policy})))]
      (tel/log! {:level :debug :id ::subscribe :data {:topic topic}})
      (->Subscription bus topic view policy))))
@@ -618,20 +675,7 @@
          (finally (.unlock lock)))))
 
 (defn log
-  "The bus's full message log (vector), history included. Host only. Once
-   the bus's world is released, the log read last (a room's close reads it
-   before the release) stays readable: a closed fork room is reviewed by it
-   (F11)."
+  "Full session history, including inherited entries. Remains readable
+   after the owning world is released."
   [bus]
-  (let [cache (:log-cache bus)]
-    (locking cache
-      (let [{:keys [pos entries]} @cache]
-        (loop [p pos acc (transient entries)]
-          (let [r (try (when (spindel/ready? p) (spindel/value p))
-                       (catch clojure.lang.ExceptionInfo e
-                         (if (= ::spindel/released (:type (ex-data e))) nil (throw e))))]
-            (if r
-              (recur (nth r 1) (conj! acc (nth r 0)))
-              (let [entries (persistent! acc)]
-                (reset! cache {:pos p :entries entries})
-                entries))))))))
+  (:entries @(:journal bus)))

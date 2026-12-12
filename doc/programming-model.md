@@ -197,15 +197,24 @@ or widens its tools, sandbox, provider or program-kind policy.
 ## The Room + Bus
 
 A `Room` is a substrate where participants exchange messages. Under the
-hood it's a `dvergr.runtime.bus.Bus` — a stream of messages in the room's Spindel world — keyed on two routing dimensions:
+hood, `dvergr.runtime.bus.Bus` records an ordered session history. It routes
+messages along two dimensions.
 
 ```
 [:to   <participant-id>]   — direct routing to a participant
 [:type <tag>]              — capability routing by message tag
 ```
 
-Subscribers read filtered views of the same stream. A subscription starts at
-the tail and advances independently of other readers.
+Subscribers read filtered views of that history. A subscription starts at
+the tail and advances independently of other readers. A successful post
+means the message is recorded. It does not wait for a participant to read
+or process it. A retry during a write shares the outcome of that write.
+
+A room with a store persists conversation messages before making them
+visible. A reopened transcript seeds from the store, then follows new
+messages from a position taken with that read. Reopening a room does not
+send old messages to agents again. Transient events such as ticks stay
+local to the session.
 
 ```clojure
 (require '[dvergr.core :as d])
@@ -221,7 +230,10 @@ also read every match by default, with three exceptions. A tick reader sees
 the newest tick. Source and telemetry readers see batches of up to the latest
 8 and 32 messages respectively. To choose explicitly, pass `:policy` to
 `dvergr.runtime.bus/subscribe!` with `:all`, `:latest`, or `[:take-latest n]`.
-The room log retains its history independently of each reader's position.
+The bus coalesces wakeups when the world is busy. Each reader resumes from
+its own offset. The session history and message IDs grow with the number
+of posts, even in a room with no readers. The wakeup limit does not bound
+the memory used by history or by concurrent posters.
 
 ## Dynamic subscriptions
 

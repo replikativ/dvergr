@@ -1,9 +1,8 @@
 (ns dvergr.runtime.durable-cursor-bus-test
-  "Regression tests for the durable log (a stream): durability before
+  "Regression tests for the durable log: durability before
    visibility, no loss and no redelivery (each reader sees each message
    once), history absorption never delivered, and post-order preservation.
-   There is no pump and no cursor: an appended message is on the log, and
-   a crash between durability and the append cannot redeliver anything."
+   Each reader has its own offset and can catch up from the session log."
   (:require [clojure.test :refer [deftest is testing]]
             [dvergr.runtime.bus :as bus]
             [dvergr.runtime.bus-test :refer [new-bus drain-into! end-readers! wait-until]]))

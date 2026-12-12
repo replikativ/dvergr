@@ -39,13 +39,13 @@
                (mapv (constantly :inserted) msgs))]
     (reset! b (new-bus {:durable-append! (fn [m] (first (hook [m])))
                         :durable-append-batch! hook}))
-    (let [msgs (mapv #(hash-map :id (random-uuid) :to :x :content %) (range 32))
+    (let [msgs (mapv #(hash-map :id (random-uuid) :to :x :content %) (range 96))
           errors (post-at-once! @b msgs)]
       (is (every? nil? errors))
-      (is (= 32 (count (bus/log @b))) "every post is on the log once post! returns")
+      (is (= 96 (count (bus/log @b))) "every post is on the log once post! returns")
       (is (= @durable (mapv :id (bus/log @b))) "log order is durable order")
       (is (zero? @visible-early) "no message was visible before its durable write")
-      (is (< (count @batches) 32) "concurrent posts shared durable writes")
+      (is (< (count @batches) 96) "concurrent posts shared durable writes")
       (is (some #(> % 1) @batches)))))
 
 (deftest a-failing-message-fails-only-its-post
@@ -314,3 +314,18 @@
         (is (= @written log-ids) "every durable message is on the log, in durable order")
         (is (some #{body-id} log-ids) "the cancelled poster's message too")
         (is (= (count log-ids) (count (set log-ids))) "once")))))
+
+(deftest a-pending-duplicate-shares-the-store-failure
+  (let [write? (atom false)
+        b (new-bus {:durable-append! (fn [_] @write?)})
+        msg {:id (random-uuid)}]
+    (try
+      (let [[a retry] (bus/enqueue-all! b [msg msg])]
+        (is (identical? a retry))
+        (doseq [receipt [a retry]]
+          (is (thrown? Exception (bus/await-post! b receipt)))))
+      (is (empty? (bus/log b)))
+      (reset! write? true)
+      (bus/post! b msg)
+      (is (= [msg] (bus/log b)))
+      (finally (spindel/release-world! (:world b))))))

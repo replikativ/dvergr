@@ -36,7 +36,7 @@
       (is (= 42 (ev "(let [d (sync/deferred)] (sync/deliver! d 42) @(task (await d)))")))
       (is (= 7 (ev "(let [d (sync/deferred) t (task (await d))] (sync/deliver! d 7) @t)"))))
     (testing "mailbox"
-      (is (= [1 2] (ev "(let [mb (sync/mailbox)] (sync/post! mb 1) (sync/post! mb 2) @(task [(take! mb) (take! mb)]))"))))
+      (is (= [1 2] (ev "(let [mb (sync/mailbox {:capacity 2})] (sync/post! mb 1) (sync/post! mb 2) @(task [(take! mb) (take! mb)]))"))))
     (testing "semaphore"
       (is (= [0 1] (ev "(let [s (sync/semaphore 1)] @(task (acquire! s) (let [p (sync/permits s)] (sync/release! s) [p (sync/permits s)])))"))))
     (testing "created in a body"

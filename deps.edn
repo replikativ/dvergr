@@ -71,7 +71,7 @@
         ;; feat/sp-facade: the `sp` facade (with-world, current-world, Clojure sequence names).
         ;; 5cf3670b: the 0.2 API (combinators through the facade, commands
         ;; return a status, conditions classified by :type).
-        org.replikativ/spindel     {:mvn/version "0.2.204"
+        org.replikativ/spindel     {:mvn/version "0.2.212"
                                     :exclusions [org.replikativ/yggdrasil]}
         ;; probabilistic inference in forkable worlds, split out of spindel:
         ;; the sandbox's infer/ and dist/ namespaces (foerster.core, .dist).
@@ -263,6 +263,10 @@
                      metosin/reitit-middleware  {:mvn/version "0.7.2"}
                      metosin/reitit-swagger     {:mvn/version "0.7.2"}
                      io.github.nextjournal/markdown {:mvn/version "0.7.222"}}}
+
+  ;; Test bounded terminal input independently of the rest of :local.
+  ;; Use -M:local-tui:test or -M:local-tui:cli with a sibling checkout.
+  :local-tui {:override-deps {org.replikativ/spindel-tui {:local/root "../spindel-tui"}}}
 
   ;; Drop back to sibling repos when opening upstream PRs.
   ;; Use -Sdeps to override Spindel explicitly with a checkout compatible

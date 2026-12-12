@@ -384,7 +384,7 @@
     []))
 
 (def ^:private message-pull-pattern
-  '[:message/id :message/role :message/content
+  '[:db/id :message/id :message/role :message/content
     :message/created-at :message/source-user
     :message/source-username :message/source-user-id
     :message/from :message/to :message/in-reply-to
@@ -1381,8 +1381,13 @@
                 :else thread-message-eids)
               base    (dh/pull-many @conn message-pull-pattern
                                     selected-message-eids)
-              sorted  (sort-by #(.getTime (or (:message/created-at %)
-                                              (java.util.Date. 0))) base)
+              ;; The room writer creates entities in append order. Break
+              ;; millisecond ties by local entity id, never query iteration
+              ;; order. Execution queries already apply their own UUID ties.
+              by-time #(some-> ^java.util.Date (:message/created-at %) .getTime)
+              sorted (sort-by (if (some? execution-message-eids)
+                                by-time
+                                (juxt by-time :db/id)) base)
               filtered (if since
                          (filter #(when-let [t (:message/created-at %)]
                                     (> (.getTime ^java.util.Date t)

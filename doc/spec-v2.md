@@ -18,12 +18,12 @@ holds, not how it is implemented; the mechanism column of §12 records the one m
 |---|---|---|---|
 | Daemon | host (one per process, [Q12]) | the process | `stop!` |
 | Control world | its own v2 world | the daemon | daemon stop (release + join) |
-| Peer bus | a stream in the control world | control world | with it |
+| Peer bus | an indexed log in the control world | control world | with it |
 | Rooms tree | a signal in the control world | control world | with it |
 | Room (top level, `:ctx` fork) | its own v2 world | the room registry (host) holds the Room; the world's root scope owns everything the room runs | close (L2), then store retirement (L6) |
 | Room (`:none` fork) | its parent's world | an **owner task** in the parent world | close of the fork or of its parent |
 | Participant, listener, relay, message fold, scheduler, clock, facts | tasks/computations in the room's world (or, for a `:none` fork, under its owner task) | the room's owning scope | room close |
-| Message | the room's log stream + the room's store | the log | never (history) |
+| Message | the room's session log and store | the log | never (history) |
 | Run | durable row in the control room's store + live entry (host) | its structural parent (Run family, R6) | finish (R1) |
 | Turn | an `:agent-turn` Run + the handler task | the participant's task | Run end |
 | Job | a durable Run + a process-local owner (host) | the job owner | J1 |
@@ -62,7 +62,7 @@ where both worlds are engine-related.
 **M1 Durability before visibility.** For a room with a store, a message is durable before any
 reader can reach it; a store failure fails the post at the caller and nothing is delivered.
 
-**M2 Order.** The room log is one stream. Log order = admission order = post order (group commit:
+**M2 Order.** The room log is one ordered history. Log order = admission order = post order (group commit:
 one committer at a time, batches append in admission order).
 
 **M3 Reading.** A reader holds a position; reading consumes nothing; every reader reaching a message
@@ -88,7 +88,8 @@ handler's.
 
 **M6 Identity and dedup.** Every message has an `:id` stamped before admission. A post whose `:id` is
 already in the log or the store is a duplicate: it is acknowledged and not appended again. This
-holds for rooms without a store too [Q3].
+holds for rooms without a store too [Q3]. A retry while a write is pending shares that write's
+outcome. A failed write frees the id. A failed wakeup after commit leaves the id committed.
 
 **M7 Reader policies.** A reader may read "latest n" (ticks: 1, sources: 8, telemetry: 32); the
 producer never blocks and never drops for a slow reader.
@@ -423,7 +424,7 @@ buffers, subscriptions, forks), `doc/worlds-and-forks.md`, `doc/architecture.md`
 1. **Wallet key** — `(room id, world-id)`: world-ids are unique only within a family.
 2. **What a `:ctx` fork merges** — stores only; engine world state never (law 7 stays); no signal
    is merged by `merge!` in v1.
-3. **Dedup without a store** — storeless buses keep the id set of their log (M6 holds everywhere).
+3. **Dedup without a store** — storeless buses keep the id index of their log (M6 holds everywhere).
 4. **Daemon stop with stuck rooms** — legal; the control world lives on while rooms are registered;
    a later `stop!` resumes the joins.
 5. **Unowned work** — scheduler code tasks, facts watchers and stats refreshes become owned tasks

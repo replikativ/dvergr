@@ -1,5 +1,5 @@
 (ns dvergr.runtime.peer-bus
-  "Daemon-wide pub/sub bus: the bus (a stream) of the running daemon's
+  "Daemon-wide pub/sub bus: the session log of the running daemon's
    control plane (`dvergr.runtime.control`), in the daemon's control world.
    Every per-room bus (and every fork bus) is created with
    `:relay-to <peer-bus>` so messages mirror up automatically, tagged
@@ -51,7 +51,7 @@
    (when peer
      (try (bus/post! peer msg)
           (catch clojure.lang.ExceptionInfo error
-            (when-not (= :org.replikativ.spindel.core/released (:type (ex-data error)))
+            (when-not (#{::bus/closed :org.replikativ.spindel.core/released} (:type (ex-data error)))
               (throw error)))))
    nil))
 

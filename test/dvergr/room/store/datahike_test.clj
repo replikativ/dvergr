@@ -12,6 +12,10 @@
             [dvergr.agent.roster :as roster]
             [dvergr.artifact :as artifact]
             [dvergr.chat.schema :as schema]
+            [dvergr.discourse :as discourse]
+            [dvergr.rooms.messages :as messages]
+            [dvergr.runtime.ctx :as ctx]
+            [org.replikativ.spindel.core :as spindel]
             [dvergr.room.store :as store]
             [dvergr.room.store.contract :as contract]
             [dvergr.room.store.datahike :as dhs]
@@ -981,4 +985,26 @@
                                          (assoc base :run/room :identity-other) now]])))
         (is (= base (store/-load-run st :identity-origin (:run/id base))))
         (is (nil? (store/-load-run st :identity-other (:run/id base)))))
+      (finally (dh/release conn)))))
+
+(deftest transcript-recovers-a-burst-without-a-live-reader
+  (let [[conn st] (mem-store)
+        id :burst-recovery
+        open #(discourse/make-room {:id id :ctx (ctx/world) :store st})
+        posts (mapv #(assoc (discourse/message :alice :bob (str %))
+                            :ts 1700000000000) (range 65))
+        ids (mapv :id posts)]
+    (try
+      (let [room (open)]
+        (try
+          (discourse/post-batch! room posts)
+          (is (= ids (mapv :id (discourse/log room))))
+          (is (= ids (mapv :id (discourse/messages room {:limit 100}))))
+          (finally (discourse/close-room! room))))
+      (let [room (open)]
+        (try
+          (discourse/post! room (last posts))
+          (is (empty? (discourse/log room)) "a durable duplicate does not fire again")
+          (is (= ids (mapv :id (spindel/value (messages/messages-signal room) 5000 []))))
+          (finally (discourse/close-room! room))))
       (finally (dh/release conn)))))
