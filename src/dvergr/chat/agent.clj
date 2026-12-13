@@ -237,6 +237,23 @@
       (model-registry/get-default :compaction-model)
       "accounts/fireworks/models/minimax-m3"))
 
+(defn summary-route
+  "An explicit summary model selects its registered provider. Never switch
+   providers implicitly for a registry default. Unknown ids are validated
+   by model/chat on dispatch, after provider initialization."
+  [{:keys [model provider]} compaction-model]
+  (model-registry/ensure-models-loaded!)
+  (let [candidate (model-registry/resolve-alias model)
+        current (or provider (:provider (model-registry/get-model candidate)))
+        summary (model-registry/resolve-alias (summarizer-model compaction-model))
+        target (:provider (model-registry/get-model summary))]
+    (if (and (nil? compaction-model) candidate target (not= current target))
+      {:model candidate :provider current}
+      {:model summary :provider target})))
+
+(defn turn-window [model]
+  (or (model-registry/context-window (model-registry/resolve-alias model)) 128000))
+
 (defn summary-accounting
   "The `:on-response` of a compaction's summary (`compaction/compact!`): the
    summary is a model call of the chat, accounted in `chat-ctx` under its
@@ -289,7 +306,7 @@
    - :budget-exhausted if its compaction's summary spent the chat's budget:
      the model was not called
    - :error if something failed"
-  [chat-ctx {:keys [provider model auto-compact? compaction-model]
+  [chat-ctx {:keys [model auto-compact? compaction-model]
              :or {auto-compact? true}
              :as opts}]
   (try
@@ -298,14 +315,12 @@
     (let [summarized? (volatile! false)]
       ;; its summary is a paid call: none is launched once the budget is spent
       (when (and auto-compact? (not (chat-ctx/budget-exceeded? chat-ctx)))
-        (let [summarizer (summarizer-model compaction-model)
+        (let [{summarizer :model summary-provider :provider} (summary-route opts compaction-model)
               account! (summary-accounting chat-ctx summarizer)]
           (compaction/maybe-compact! chat-ctx
                                      :model summarizer
-                                     :provider (or provider :fireworks)
-                                     :context-window (or (model-registry/context-window
-                                                          (model-registry/resolve-alias model))
-                                                         128000)
+                                     :provider summary-provider
+                                     :context-window (turn-window model)
                                      :on-response
                                      (fn [response]
                                        (vreset! summarized? true)

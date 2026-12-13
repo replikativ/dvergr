@@ -274,6 +274,25 @@ against the budget once, and a summary that spends what was left ends the step
 before the candidate's model is called again. Connecting measured provider usage
 to the Run's conserved wallet is a separate next contract.
 
+### Automatic compaction
+
+Set `:auto-compact? false` on an LLM program to disable automatic compaction.
+For a room speaker the equivalent setting is `:compaction {:auto? false}`,
+including when the strategy is `:race-with-turn`.
+
+An explicit `:compaction-model` (room setting `{:compaction {:model id}}`) selects
+that model's registered provider and may incur charges there. Otherwise
+the registry default is used when it belongs to the turn's provider.
+When the default belongs to another provider, the turn model also summarizes.
+This can change summary cost and the recorded inputs of a resumed experiment.
+Both strategies measure pressure against the turn model's window.
+
+Old tool outputs marked important survive pruning. If another message arrives
+during pruning, the edit is retried once against the new history. A blank
+summary leaves the originals active. The synchronous turn reports an error,
+while a background failure is logged and the running turn continues.
+Reported summary usage counts in either case.
+
 ## Conserved resource delegation
 
 When the Room has a Datahike resource store, `hire!` may atomically split a

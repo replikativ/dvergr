@@ -48,10 +48,13 @@
 
 (defn message-tokens
   "Get token count for a message.
-   Uses stored value if available, otherwise estimates from content."
+   Uses stored value if available, otherwise estimates from content and tool calls."
   [msg]
   (or (:message/tokens msg)
-      (estimate-tokens (:message/content msg))))
+      (+ (estimate-tokens (:message/content msg))
+         (if-let [calls (seq (:message/tool-uses msg))]
+           (estimate-tokens (pr-str calls))
+           0))))
 
 (defn total-context-tokens
   "Sum token count for all messages."
@@ -173,6 +176,7 @@
        (fn [i msg]
          (if (and (< i turn-boundary)
                   (= :tool-result (:message/role msg))
+                  (not (:message/important? msg))
                   (not (:message/pruned? msg))
                   (> (message-tokens msg) prune-threshold-tokens))
            (let [orig-tokens (message-tokens msg)
@@ -550,6 +554,10 @@ Summary:")
                                           {:model model :provider provider
                                            :on-response on-response}))
 
+            ;; Usage has already been accounted, even for unusable answers.
+            _ (when (or (not (string? summary)) (str/blank? summary))
+                (throw (ex-info "Invalid compaction summary" {:type ::invalid-summary})))
+
             ;; Extract wiki-links from compacted messages
             wiki-links (extract-all-wiki-links compact-messages)
 
@@ -629,14 +637,20 @@ Summary:")
   [chat-ctx & opts]
   (when (apply should-compact? chat-ctx opts)
     ;; Phase 1: Try pruning tool outputs first (free, no LLM call)
-    (let [messages (chat-ctx/get-messages chat-ctx)
-          [pruned-msgs tokens-recovered] (prune-tool-outputs messages)]
+    (let [tokens-recovered
+          (loop [retry? true]
+            (let [messages (chat-ctx/get-messages chat-ctx)
+                  [edited recovered] (prune-tool-outputs messages)]
+              (cond
+                (zero? recovered) 0
+                (chat-ctx/compare-and-set-messages! chat-ctx messages edited) recovered
+                ;; Replan once on contention, then let the normal pressure check decide.
+                retry? (recur false)
+                :else 0)))]
       (when (pos? tokens-recovered)
         (tel/log! {:level :info :id :compaction/pruned
                    :data {:tokens-recovered tokens-recovered}}
-                  "Pruned old tool outputs")
-        ;; Replace messages in chat context with pruned versions
-        (chat-ctx/replace-messages! chat-ctx pruned-msgs))
+                  "Pruned old tool outputs"))
 
       ;; Phase 2: Check if pruning was enough
       (if (apply should-compact? chat-ctx opts)

@@ -135,11 +135,12 @@
    `before` and `after` (optional) run before the summary is made and once it
    is accounted; `policy` is the agent's attention policy, `on-room` is given
    the Room before the ask, `redefs` more `with-redefs-fn` bindings. Returns
-   `{:budget :exhausted :run}`: the chat's budget, the agents the turn loop
+   `{:budget :exhausted :run :route}`: the chat's budget, the agents the turn loop
    said were out of money and the stored Run of the ask."
-  [id turn-fn {:keys [before after policy on-room redefs]}]
+  [id turn-fn {:keys [before after policy on-room redefs auto?] :or {auto? true}}]
   (let [room (d/make-room {:id id :ctx (ctx/world) :store (memory/make)})
         seen-ctx (atom nil)
+        route (atom nil)
         exhausted (atom [])]
     (try
       (registry/ensure-models-loaded!)
@@ -147,7 +148,8 @@
       (with-redefs-fn
         (merge {#'compaction/should-compact? (constantly true)
                 #'compaction/maybe-compact!
-                (fn [chat-ctx & {:keys [model on-response]}]
+                (fn [chat-ctx & {:keys [model provider context-window on-response]}]
+                  (reset! route [model provider context-window])
                   (reset! seen-ctx chat-ctx)
                   (when before (before))
                   (compaction/summarize-messages [] {:model model :provider :anthropic
@@ -163,7 +165,7 @@
                           (cond-> {:id :racer
                                    :spec {:provider :mock :model "mock" :system-prompt "work"}
                                    :budget {:dollars 0.01}
-                                   :compaction {:auto? true :strategy :race-with-turn :model (:id summarizer)}
+                                   :compaction {:auto? auto? :strategy :race-with-turn :model (:id summarizer)}
                                    :run-turn-fn turn-fn}
                             policy (assoc :attention-policy policy)))))
           (when on-room (on-room room))
@@ -172,7 +174,7 @@
           (let [deadline (+ (System/currentTimeMillis) 10000)]
             (while (and (seq (run/active-runs (:id room))) (< (System/currentTimeMillis) deadline))
               (Thread/sleep 5)))))
-      {:budget (some-> @seen-ctx cc/get-budget) :exhausted @exhausted
+      {:route @route :budget (some-> @seen-ctx cc/get-budget) :exhausted @exhausted
        :run (first (run/runs room))}
       (finally
         (d/close-room! room)
@@ -182,7 +184,7 @@
   (testing "a summary landing while the turn runs ends the turn loop at its next check"
     (let [calls (atom 0)
           summarized (promise)
-          {:keys [budget exhausted]}
+          {:keys [budget exhausted route]}
           (racing-run :race-budget-1
                       (fn [chat-ctx _]
                         ;; the first turn wants another, once the summary is in
@@ -190,7 +192,9 @@
                           (when (= 1 n) (deref summarized 5000 nil))
                           (cc/add-message! chat-ctx {:role :assistant :content "working"})
                           (if (= 1 n) :continue :complete)))
-                      {:after #(deliver summarized true)})]
+                      {:after #(deliver summarized true)
+                       :redefs {#'registry/context-window (constantly 32100)}})]
+      (is (= [(:id summarizer) :anthropic 32100] route))
       (is (= 20000 (:used budget)) "the summary's spend is the chat's")
       (is (= 20000 (get-in budget [:by-model (:id summarizer) :used])) "under its own model")
       (is (= 1 @calls) "no further turn once the summary spent what was left")
@@ -321,3 +325,14 @@
                                            :tools {} :auto-compact? true}))
           (is (zero? @summaries))))
       (finally (spindel/release-world! w)))))
+
+(deftest racing-compaction-honors-disabled-policy
+  (let [calls (atom 0)
+        result (racing-run :race-disabled
+                           (fn [chat _]
+                             (swap! calls inc)
+                             (cc/add-message! chat {:role :assistant :content "done"})
+                             :complete)
+                           {:auto? false})]
+    (is (= 1 @calls))
+    (is (nil? (:route result)))))

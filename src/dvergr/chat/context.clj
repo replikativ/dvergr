@@ -313,13 +313,18 @@
 
 (defn replace-messages!
   "Replace all messages in the chat context.
-   Used by pruning to swap in pruned message versions without adding new messages.
+   For restoring a complete history. Use compare-and-set-messages! for edits.
 
    Args:
      chat-ctx - ChatContext
      new-messages - Complete replacement message vector"
   [chat-ctx new-messages]
   (reset! (selected chat-ctx :messages-signal) (vec new-messages)))
+
+(defn compare-and-set-messages!
+  "Commit an edit only if the selected history is still the snapshot read."
+  [chat-ctx snapshot edited]
+  (compare-and-set! (selected chat-ctx :messages-signal) snapshot edited))
 
 (defn set-status!
   "Set chat status.

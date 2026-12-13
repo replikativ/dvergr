@@ -488,18 +488,11 @@
         (finally (model-entry-changed! ~rc ~run-id ~before ~specs))))
 
 (defn- compaction-spec
-  "The model an LLM Run of `agent` compacts its conversation with, resolved,
-   as `chat.agent/run-agent-turn!` picks it (`:compaction-model`, else the
-   registry default), or nil when it does not compact."
+  "Record the same resolved summary route used at turn admission."
   [agent model-spec]
   (let [{:keys [auto-compact? compaction-model] :or {auto-compact? true}} (:agent/program agent)]
-    ;; the registry default comes from models.edn: loaded first, whoever asks
-    (registry/ensure-models-loaded!)
     (when auto-compact?
-      {:model (registry/resolve-alias (or compaction-model
-                                          (registry/get-default :compaction-model)
-                                          "accounts/fireworks/models/minimax-m3"))
-       :provider (or (:provider model-spec) :fireworks)})))
+      (chat-agent/summary-route model-spec compaction-model))))
 
 (defn- llm-inputs
   "The `run-inputs` of an LLM Run that starts with `instructions`, offers

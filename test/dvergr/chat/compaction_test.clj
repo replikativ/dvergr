@@ -351,3 +351,42 @@
                          (meta (compaction/get-active-messages {})))))))
           (finally (dh/release conn))))
       (finally (dh/delete-database config)))))
+
+(deftest tool-arguments-contribute-to-estimated-size
+  (let [msg {:message/content ""
+             :message/tool-uses [{:tool-use/input (apply str (repeat 4000 "x"))}]}]
+    (is (<= 1000 (compaction/message-tokens msg)))
+    (is (= 42 (compaction/message-tokens (assoc msg :message/tokens 42))))))
+
+(deftest pruning-keeps-pins-and-concurrent-steering
+  (with-chat [ctx {:title "prune" :with-sci? false}]
+    (let [chat (assoc ctx :db-conn nil :durable? false)
+          pinned (assoc (fixture-message :tool-result "pinned" 800) :message/important? true)
+          old (fixture-message :tool-result "eligible" 26000)
+          prune compaction/prune-tool-outputs
+          once (atom true)]
+      (chat-ctx/replace-messages! chat
+        (into [pinned old] (repeatedly 5 #(fixture-message :user "recent" 10))))
+      (with-redefs [compaction/prune-tool-outputs
+                    (fn [messages]
+                      (let [result (prune messages)]
+                        (when (compare-and-set! once true false)
+                          (chat-ctx/add-message! chat {:role :user :content "steer"}))
+                        result))]
+        (is (:pruning-only (compaction/maybe-compact! chat :context-window 30000
+                                                      :summarizer (fn [& _] "offline")))))
+      (let [messages (chat-ctx/get-messages chat)]
+        (is (= pinned (first messages)))
+        (is (:message/pruned? (second messages)))
+        (is (= "steer" (:message/content (peek messages))))))))
+
+(deftest unusable-summary-does-not-cover-originals
+  (let [history (mapv #(fixture-message :user (str %) 5000) (range 7))]
+    (doseq [bad [nil " " ""]]
+      (let [messages (atom history)]
+        (with-redefs [chat-ctx/get-messages (fn [_] @messages)
+                      chat-ctx/add-message! (fn [_ opts] (append-fixture-message! messages opts))]
+          (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Invalid compaction summary"
+                                (compaction/compact! {} :context-window 40000
+                                                     :summarizer (fn [& _] bad))))
+          (is (= history (compaction/get-active-messages {}))))))))

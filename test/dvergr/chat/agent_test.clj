@@ -383,3 +383,15 @@
         ;; Reading an old identity still uses its stored rate, never a successor's.
         (is (= 600 (accounting/calculate-cost :input-tokens 1000 {:model old}))))
       (finally (close-chat! ctx)))))
+
+(deftest summary-routing-respects-the-turn-provider
+  (with-redefs [model-registry/resolve-alias #(if (= % "short") "other" %)
+                model-registry/get-default (constantly "other")
+                model-registry/get-model (fn [id] (get {"other" {:provider :paid}
+                                                        "local" {:provider :subscription}} id))]
+    (let [turn {:model "local" :provider :subscription}
+          other {:model "other" :provider :paid}]
+      (is (= turn (agent/summary-route turn nil)))
+      (is (= turn (agent/summary-route (dissoc turn :provider) nil)))
+      (is (= other (agent/summary-route turn "short")))
+      (is (= other (agent/summary-route {:model "large" :provider :paid} nil))))))

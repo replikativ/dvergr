@@ -665,24 +665,28 @@
                  ;; compaction is already in flight. The next turn picks up
                  ;; the compacted chat-ctx state once it lands.
          (loop [turn 0]
-           (do
-                             ;; the turn's own compaction: a child task, joined
-                             ;; with the turn. Its summary is a paid call: none
-                             ;; is launched once the budget is spent (the
-                             ;; candidate's admission below ends the turn)
-             (when (and race-compaction? (nil? @compaction)
+           ;; Both paths use the same snapshot, including a room-local /model.
+           (let [admitted-spec
+                 (host/blocking
+                  (let [override (when room (commands/model-override (:id room) id))]
+                    (admit-model-spec (cond-> @spec-atom override (assoc :model override)))))
+                 window (when (and race-compaction? (:auto? compaction-opts true)
+                                   (nil? @compaction))
+                          (host/blocking (ca/turn-window (:model admitted-spec))))]
+             (when (and window
                         (not (host/blocking (cc/budget-exceeded? chat-ctx)))
-                        (host/blocking (compaction/should-compact? chat-ctx)))
+                        (host/blocking (compaction/should-compact? chat-ctx :context-window window)))
                (reset! compaction
                        (spindel/task
                         (host/blocking
-                         ;; its summary is a model call of this chat: accounted
-                         ;; in its budget, under its own model, as a sync one is
-                         (let [summarizer (ca/summarizer-model (:model compaction-opts))]
-                           (try (compaction/maybe-compact!
-                                 chat-ctx :model summarizer
-                                 :on-response (ca/summary-accounting chat-ctx summarizer))
-                                (catch Throwable _ nil)))))))
+                         (try
+                           (let [{:keys [model provider]} (ca/summary-route admitted-spec (:model compaction-opts))]
+                             (compaction/maybe-compact!
+                              chat-ctx :model model :provider provider :context-window window
+                              :on-response (ca/summary-accounting chat-ctx model)))
+                           (catch Exception e
+                             (tel/log! {:level :warn :id :compaction/race-failed :error e}
+                                       "Background compaction failed")))))))
              (if (host/blocking (cc/budget-exceeded? chat-ctx))
                ;; Admission of a candidate call (the first, after a
                ;; `:continue`, a restart or a switch): none once the budget
@@ -698,21 +702,7 @@
                  (host/blocking (end-on-budget! room id chat-ctx run-id msg))
                  (reset! wait-reason :budget-exhausted)
                  nil)
-               (let [;; Admit one immutable spec snapshot for the
-                                   ;; whole provider/tool step. A switch directive
-                                   ;; changes `spec-atom`, settles this call, and
-                                   ;; the restart admits the new snapshot. `/model`
-                                   ;; remains the room-local model override.
-                     admitted-spec
-                     (host/blocking
-                      (let [room-model-override
-                            (when room
-                              (commands/model-override (:id room) id))]
-                        (admit-model-spec
-                         (cond-> @spec-atom
-                           room-model-override
-                           (assoc :model room-model-override)))))
-                     admitted-tool-ctx
+               (let [admitted-tool-ctx
                      (assoc tool-ctx :model-policy
                             (select-keys admitted-spec
                                          [:provider :model]))
