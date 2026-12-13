@@ -48,3 +48,7 @@ Use `(p/replace! checker new-policy)` to obtain a new ticket. A ticket identifie
 * Data and results are local. A directed ask and reply transport a single-use correlation token. The command and value stay in memory. Ordinary room messages cannot inject observation payloads. This is an explicit request interface without a general room subscription.
 * Observation IDs are scoped to the controller and address. Matching redelivery returns `:duplicate`. A conflicting value fails. The five-second transport wait can end with `:dvergr.participant/unconfirmed`. Retry an observation with the same ID. Keep inputs small and history bounded by session lifetime. No recovery or exactly-once external effects are provided.
 * Use a trusted, reviewed interpreter. The SCI bindings check the originating session and refuse forked use. Authority is static until close. This API does not provide a durable authorization check, autonomous policy approval or an untrusted-code boundary.
+
+## Durable addresses
+
+A host can opt a particular address into the [Geschichte and Datahike journal](resident-programs.md). For such an address install and replace take `{:program approved-reference}`. Explicit host recovery creates a fresh incarnation and reconstructs state from the accepted observations. Unconfigured addresses retain the session lifetime described above.

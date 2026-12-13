@@ -1,9 +1,10 @@
 (ns dvergr.participant
-  "Opt-in, local residents for a trusted controller. A controller owns its
-   observation history for its lifetime. Discourse owns membership, delivery
-   and cancellation. No durable admission or external effects in callbacks."
+  "Opt-in, local residents for a trusted controller. A controller may use
+   a host-supplied journal for selected addresses. Discourse owns membership,
+   delivery and cancellation. Keep callbacks pure and free of effects."
   (:require [dvergr.agent.roster :as roster]
             [dvergr.discourse :as d]
+            [dvergr.participant.journal :as journal]
             [dvergr.runtime.host :as host]
             [org.replikativ.spindel.core :as sp]
             [sci.core :as sci]
@@ -28,21 +29,29 @@
 (defn controller
   "Bind trusted room aliases, manageable [room actor] addresses and allowed
    parent-to-child edges. Each edge grants a set of :questions and a :schema
-   mapping export keys to predicates. Keep one controller per author session."
-  [{:keys [rooms addresses exports speaker]}]
+   mapping export keys to predicates. Optional :journals maps managed addresses
+   to durable journals. Keep one controller per author session."
+  [{:keys [rooms addresses exports speaker journals]}]
   (check (and (keyword? speaker) (set? addresses)
+              (or (nil? journals)
+                  (and (map? journals)
+                       (every? (fn [[a j]] (and (contains? addresses a)
+                                                (satisfies? journal/Journal j))) journals)))
               (every? (fn [a] (and (vector? a) (= 2 (count a)) (every? keyword? a)
                                    (= (first a) (:id (rooms (first a)))))) addresses))
          ::invalid-grant)
   {:rooms rooms :addresses addresses :exports exports :speaker speaker
+   :journals journals
    :gate (Object.) :closed? (atom false) :members (atom {}) :history (atom {})})
 
-(defn- member [{:keys [rooms members]} [room actor :as a]]
+(defn- member [{:keys [rooms members journals]} [room actor :as a]]
   (let [m (get @members a)]
     (check m ::unavailable)
     (check (= (get-in m [:ticket :generation])
               (:participant/incarnation (get @(:participants (rooms room)) actor)))
            ::stale)
+    (when-let [j (get journals a)]
+      (check (journal/current? j (rooms room) a (get-in m [:ticket :generation])) ::stale))
     m))
 
 (defn- validate-policy [{:keys [rooms exports] :as c} [room :as a]
@@ -63,11 +72,14 @@
 (defn- fold [observe state event]
   (binding [*callback* true] (portable (observe state event))))
 
-(defn- accept! [history a state observe event]
+(defn- accept! [{:keys [history journals rooms members]} a state observe event]
   (let [id (:id event) prior (get-in @history [a :by-id id])]
     (if prior
       (do (check (= prior event) ::conflict) :duplicate)
       (let [next-state (fold observe @state event)]
+        (when-let [j (get journals a)]
+          (journal/append! j (rooms (first a)) a (get-in @members [a :ticket :generation])
+                           (count (get-in @history [a :events])) event))
         (swap! history update a
                #(-> % (assoc-in [:by-id id] event) (update :events (fnil conj []) event)))
         (reset! state next-state)
@@ -78,7 +90,7 @@
 (defn- handle [c a state {:keys [delegate fields questions answer observe]} [op x]]
   (case op
     :tell (do (check (not delegate) ::representative)
-              (accept! (:history c) a state observe x))
+              (accept! c a state observe x))
     :ask (if delegate
            (let [schema (get-in c [:exports [a delegate] :schema])]
              (check (contains? questions x) ::denied)
@@ -116,58 +128,95 @@
           (let [[status v] @result] (if (= status :ok) v (throw v)))))
       (finally (compare-and-set! pending entry nil)))))
 
-(defn- retire! [{:keys [rooms members] :as c} {:keys [address generation] :as ticket}]
-  (check (= ticket (:ticket (member c address))) ::stale)
+(defn- retire! [{:keys [rooms members]} {:keys [address generation]}]
   (d/leave (rooms (first address)) (second address) generation)
   (swap! members dissoc address)
   true)
 
-(defn- activate! [{:keys [rooms members history addresses] :as c} [room actor :as a] policy old]
+(defn- activate! [{:keys [rooms members history addresses journals] :as c}
+                  [room actor :as a] spec old restoring?]
   (check (contains? addresses a) ::denied)
   (if old
     (let [{:keys [ticket pending]} (member c a)]
       (check (= old ticket) ::stale)
       (check (nil? @pending) ::busy))
     (check (not (contains? @(:members c) a)) ::occupied))
-  (validate-policy c a policy)
   (let [r (rooms room)
+        j (get journals a)
+        before (when j (journal/snapshot j r a))
+        program (when j
+                  (cond
+                    restoring? (do (check (:active? before) ::inactive) (:program before))
+                    :else (do (check (and (map? spec) (= #{:program} (set (keys spec)))
+                                          (map? (:program spec))) ::program-required)
+                              (if old
+                                (check (= (:generation old) (:generation before)) ::stale)
+                                (check (not (:active? before)) ::occupied))
+                              (:program spec))))
+        policy (if j (journal/resolve-policy! j r a program) spec)
+        _ (validate-policy c a policy)
+        events (if j (:events before) (get-in @history [a :events]))
         snapshot (when-not (:delegate policy)
-                   (reduce (partial fold (:observe policy)) (:initial policy) (get-in @history [a :events])))
+                   (reduce (partial fold (:observe policy)) (:initial policy) events))
         pending (atom nil)]
     (when old (retire! c old))
-    (sp/with-world (:ctx r)
-      (d/with-room-lock r
-        (check (not (contains? @(:participants r) actor)) ::occupied)
-        (let [state (sp/signal snapshot)
-              run #(handle c a state policy %)
-              joined (d/join r
-                       (d/participant
-                        {:id actor
-                         :on-message
-                         (fn [_ m]
-                           (sp/task
-                             (when (and (= actor (:to m)) (= :user/message (:type m)))
-                               (when-let [token (host/blocking (receive! pending run m))]
-                                 (d/reply actor (:from m) token m)))))}))
-              ticket {:address a :revision (:revision policy)
-                      :generation (:participant/incarnation joined)}]
-          (swap! members assoc a {:ticket ticket :pending pending})
-          ticket)))))
+    (let [joined
+          (sp/with-world (:ctx r)
+            (d/with-room-lock r
+              (check (not (contains? @(:participants r) actor)) ::occupied)
+              (let [state (sp/signal snapshot)
+                    run #(handle c a state policy %)]
+                (d/join r
+                        (d/participant
+                         {:id actor
+                          :on-message
+                          (fn [_ m]
+                            (sp/task
+                              (when (and (= actor (:to m)) (= :user/message (:type m)))
+                                (when-let [token (host/blocking (receive! pending run m))]
+                                  (d/reply actor (:from m) token m)))))})))))
+          generation (:participant/incarnation joined)
+          ticket (cond-> {:address a :revision (:revision policy) :generation generation}
+                   j (assoc :program program))]
+      (try
+        (when j
+          (journal/transition! j r a before generation program)
+          (swap! history assoc a {:events (vec events) :by-id (into {} (map (juxt :id identity)) events)}))
+        (swap! members assoc a {:ticket ticket :pending pending})
+        ticket
+        (catch Throwable e
+          (d/leave r actor generation)
+          (throw e))))))
+
+(defn restore!
+  "Host only. Recover an active durable address after its previous runtime
+   has stopped. Revalidate the program and replay before acquiring a fresh generation."
+  [c address]
+  (controlled c #(do (check (get (:journals c) address) ::no-journal)
+                     (activate! c address nil nil true))))
 
 (defn install!
   "Join a local policy or child representative. Return its incarnation ticket."
   [c address policy]
-  (controlled c #(activate! c address policy nil)))
+  (controlled c #(activate! c address policy nil false)))
 
 (defn replace!
   "Replay locally accepted observations before retiring this exact incarnation."
   [c ticket policy]
-  (controlled c #(activate! c (:address ticket) policy ticket)))
+  (controlled c #(activate! c (:address ticket) policy ticket false)))
 
 (defn stop!
-  "Retire this incarnation, keeping its address history until controller close."
+  "Retire this incarnation. A durable stop preserves observations and prevents restore."
   [c ticket]
-  (controlled c #(retire! c ticket)))
+  (controlled c
+    (fn []
+      (let [a (:address ticket) r (get-in c [:rooms (first a)])]
+        (check (= ticket (:ticket (member c a))) ::stale)
+        (when-let [j (get (:journals c) a)]
+          (let [before (journal/snapshot j r a)]
+            (check (= (:generation ticket) (:generation before)) ::stale)
+            (journal/transition! j r a before (random-uuid) nil)))
+        (retire! c ticket)))))
 
 (defn tell!
   "Fold once per address and observation ID. Reuse the ID on uncertain delivery."
@@ -182,7 +231,7 @@
 
 (defn close!
   "Join this controller's remaining residents before retiring its SCI session.
-   Room lifetime and other controllers' installations are unaffected."
+   Durable bindings remain eligible for explicit host recovery."
   [c]
   (host/refuse-in-body! "participant close" {})
   (check (not *callback*) ::recursive-control)
