@@ -672,8 +672,11 @@
                     (admit-model-spec (cond-> @spec-atom override (assoc :model override)))))
                  window (when (and race-compaction? (:auto? compaction-opts true)
                                    (nil? @compaction))
-                          (host/blocking (ca/turn-window (:model admitted-spec))))]
-             (when (and window
+                          (host/blocking (ca/turn-window (:model admitted-spec))))
+                 ;; When the current request needs space, run compaction
+                 ;; synchronously so the candidate observes its result.
+                 sync-required? (and window (not (host/blocking (ca/fits-turn? chat-ctx window turn-opts))))]
+             (when (and window (not sync-required?)
                         (not (host/blocking (cc/budget-exceeded? chat-ctx)))
                         (host/blocking (compaction/should-compact? chat-ctx :context-window window)))
                (reset! compaction
@@ -711,6 +714,7 @@
                         turn-ctx
                         #(run-turn-fn chat-ctx
                                       (assoc turn-opts
+                                             :auto-compact? (or (:auto-compact? turn-opts) (boolean sync-required?))
                                              :provider (:provider admitted-spec)
                                              :model (:model admitted-spec)
                                              :tool-ctx admitted-tool-ctx
@@ -1089,7 +1093,7 @@
                                           :chat-ctx chat-ctx
                                           :runtime runtime :turn-ctx turn-ctx :spec-atom spec-atom
                                           :compaction-opts compaction :race-compaction? race-compaction?
-                                          :run-turn-fn run-turn-fn :tools tools :on-reply on-reply
+                                          :run-turn-fn run-turn-fn :tools (:tool-map runtime) :on-reply on-reply
                                           :attention-policy attention-policy})]
                      ;; before `work` runs: it starts after this slice
                      (when run-id (run/own! run-id work))

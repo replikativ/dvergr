@@ -2724,3 +2724,24 @@
               (is (= (if entered? 1 0) (count @calls)) (pr-str result))
               (is (false? (claim! room (program/run-id handle))) "its one entry is claimed")))
           (finally (close-resource-test-room! room conn)))))))
+
+(deftest oversized-hire-reports-context-limit-without-a-provider-call
+  (let [room (test-room :context-limit-hire)
+        team (roster/make-agent
+              (roster/make-roster)
+              {:id :worker :tools #{} :model-policy {:provider :test :model "codex-subscription-luna-6"}
+               :program {:kind :llm :auto-compact? true}})
+        calls (atom 0)]
+    (try
+      (with-redefs [providers/ensure-initialized! (constantly nil)
+                    chat-agent/turn-window (constantly 1)
+                    model-chat/chat (fn [& _] (swap! calls inc) (throw (ex-info "unexpected call" {})))]
+        (let [handle (spindel/with-world (:ctx room)
+                       (program/hire! room team :worker {:task "a task larger than one token"}))
+              result (spindel/with-world (:ctx room) @handle)
+              durable (run/run room (program/run-id handle))]
+          (is (= :failed (:run/status result) (:run/status durable)))
+          (is (= :context-limit (:run/reason result) (:run/reason durable)))
+          (is (= (turn-outcome/diagnostic turn-outcome/context-limit) (:run/error durable)))
+          (is (zero? @calls))))
+      (finally (d/close-room! room)))))

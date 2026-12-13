@@ -336,3 +336,14 @@
                            {:auto? false})]
     (is (= 1 @calls))
     (is (nil? (:route result)))))
+
+(deftest overflowing-candidate-cannot-race-its-own-summary
+  (let [modes (atom [])
+        result (racing-run :race-window
+                           (fn [chat opts]
+                             (swap! modes conj (:auto-compact? opts))
+                             (cc/add-message! chat {:role :assistant :content "done"})
+                             :complete)
+                           {:redefs {#'registry/context-window (constantly 1)}})]
+    (is (= [true] @modes))
+    (is (nil? (:route result)))))

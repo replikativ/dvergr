@@ -1583,3 +1583,25 @@
           (is (= expected (:content (await-spin r #(d/ask % :cl {:content "go"}) 10000)))
               (str "room-safe? " safe?))
           (finally (d/close-room! r)))))))
+
+(deftest context-limit-reaches-room-in-both-strategies
+  (doseq [strategy [:race-with-turn :sync-before-turn]]
+    (let [room (test-room-opts {:id strategy :store (memory/make)})
+          stopped (promise)
+          key (random-uuid)
+          calls (atom 0)]
+      (try
+        (run/watch-runs! key (fn [{:keys [type run]}]
+                               (when (and (= :run/finished type) (= (:id room) (:run/room run)))
+                                 (deliver stopped run))))
+        (with-redefs [chat-agent/turn-window (constantly 1)
+                      model-chat/chat (fn [& _] (swap! calls inc) (throw (ex-info "unexpected call" {})))]
+          (spindel/with-world (:ctx room)
+            (d/join room (llm/llm-agent {:id :worker :spec {:provider :mock :model "mock"}
+                                         :compaction {:auto? true :strategy strategy}})))
+          (d/post! room (d/message :human :worker "a task larger than one token"))
+          (let [record (deref stopped wait-ms ::timeout)]
+            (is (= :failed (:run/status record)))
+            (is (= :context-limit (:run/reason record)))
+            (is (zero? @calls))))
+        (finally (run/unwatch-runs! key) (d/close-room! room))))))

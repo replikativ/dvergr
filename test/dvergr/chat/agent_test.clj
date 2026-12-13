@@ -395,3 +395,47 @@
       (is (= turn (agent/summary-route (dissoc turn :provider) nil)))
       (is (= other (agent/summary-route turn "short")))
       (is (= other (agent/summary-route {:model "large" :provider :paid} nil))))))
+
+(deftest context-limit-stops-before-dispatch
+  (let [ctx (make-chat "context admission")
+        calls (atom [])
+        opts {:provider :test :model "mock" :tools {}}
+        msg (fn [role n] {:message/id (random-uuid) :message/content "fixture"
+                          :message/role role :message/tokens n})
+        history [(msg :system 10) (msg :user 200) (msg :user 10) (msg :user 10)]
+        chat (assoc ctx :db-conn nil :durable? false)]
+    (try
+      (with-redefs [agent/turn-window (constantly 100)
+                    agent/messages->api-format (fn [messages _ _] messages)
+                    model-chat/chat (fn [_ opts]
+                                      (swap! calls conj (if (:on-text opts) :candidate :summary))
+                                      (response "ok"))]
+        (doseq [[messages options]
+                [[(assoc-in history [1 :message/important?] true) opts]
+                 [history (assoc opts :auto-compact? false)]
+                 [[(msg :system 100)] (assoc opts :system-suffix "note")]
+                 [[(msg :user 91)] (assoc opts :model-opts {:max-tokens 10})]
+                 [[(msg :user 99)] (assoc opts :tools {"read" {:name "read" :parameters {}}})]]]
+          (chat-ctx/replace-messages! chat messages)
+          (is (= outcome/context-limit (agent/run-agent-turn! chat options)))
+          (is (= messages (chat-ctx/get-messages chat))))
+        (chat-ctx/replace-messages! chat [(msg :user 1)])
+        (with-redefs [agent/messages->api-format (fn [& _] [{:arguments (apply str (repeat 401 "x"))}])]
+          (is (= outcome/context-limit (agent/run-agent-turn! chat opts))))
+        (is (empty? @calls))
+        (is (= :context-limit (outcome/error-stop-reason (outcome/as-error outcome/context-limit))))
+        (is (not (outcome/stopped? (assoc outcome/context-limit :extra true))))
+        (chat-ctx/replace-messages! chat [(msg :user 100)])
+        (is (= :complete (agent/run-agent-turn! chat opts)))
+        (is (= [:candidate] @calls))
+        (reset! calls [])
+        (chat-ctx/replace-messages! chat history)
+        (is (= :complete (agent/run-agent-turn! chat opts)))
+        (is (= [:summary :candidate] @calls))
+        (chat-ctx/replace-messages! chat history)
+        (with-redefs [model-chat/chat (fn [_ _]
+                                       (chat-ctx/add-message! chat {:role :user :content "steer" :tokens 120})
+                                       (response "ok"))]
+          (is (= outcome/context-limit (agent/run-agent-turn! chat opts)))
+          (is (some #(= "steer" (:message/content %)) (chat-ctx/get-messages chat)))))
+      (finally (close-chat! ctx)))))

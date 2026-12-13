@@ -892,11 +892,12 @@
                                 :failure f})))
 
              (turn-outcome/stopped? outcome)
-             (let [reason (:reason outcome)]
+             (let [reason (:reason outcome)
+                   diagnostic (turn-outcome/diagnostic outcome)]
                (update-llm-metrics! rc assoc :failure
-                                    {:kind :model :cause turn-outcome/stop-diagnostic
+                                    {:kind :model :cause diagnostic
                                      :reason reason :model-step model-step})
-               (program-result :failed nil reason turn-outcome/stop-diagnostic))
+               (program-result :failed nil reason diagnostic))
 
              (= :complete outcome)
              (if-let [value (if (:silent? @activity) "" (host/blocking (last-assistant-content chat-ctx)))]

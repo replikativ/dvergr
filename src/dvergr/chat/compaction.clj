@@ -230,7 +230,7 @@
 (defn should-compact?
   "Check if chat context needs compaction.
 
-   Returns true when:
+   Always try to recover an overflowing history. Below the limit require:
    - Context tokens > threshold * context-window
    - Tokens to remove > prune-minimum (avoid tiny compactions)
    - There are enough messages to compact
@@ -242,9 +242,10 @@
         current-tokens (total-context-tokens active-messages)
         threshold-tokens (* context-window compaction-threshold)
         tokens-to-remove (- current-tokens (* context-window target-after-compaction))]
-    (and (> current-tokens threshold-tokens)
-         (> tokens-to-remove prune-minimum)  ; Only compact if enough to remove
-         (> (count messages) 6))))  ; Need at least 6 to have something to compact
+    (or (> current-tokens context-window)
+        (and (> current-tokens threshold-tokens)
+             (> tokens-to-remove prune-minimum)
+             (> (count messages) 6)))))
 
 (defn compaction-needed-tokens
   "Calculate how many tokens need to be removed.
