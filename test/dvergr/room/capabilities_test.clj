@@ -12,6 +12,8 @@
             [dvergr.resource.wallet-closure-test :as fixture]
             [dvergr.room.capabilities :as caps]
             [dvergr.room.resident :as resident]
+            [dvergr.room.meter :as meter]
+            [dvergr.room.ownership :as own]
             [org.replikativ.spindel.core :as sp]))
 
 (def usd resource/microdollars)
@@ -130,3 +132,30 @@
         (agent/cancel! room parent)
         (agent/await-ended handle)
         (#'fixture/close! room conn)))))
+
+(deftest a-durable-resident-fences-metered-work-with-its-own-generation
+  (let [[room conn] (#'fixture/ledger-room {usd 8M})
+        run (#'fixture/start-run! room {usd 8M})
+        attrs [:fixture/op :fixture/evidence]
+        workflow (random-uuid)
+        op {:id (random-uuid) :digest (random-uuid) :resources {usd 2M}}
+        opts {:storage {:conn conn :workflow workflow} :revision :v1
+              :source "(require '[org.replikativ.spindel.core :as sp] '[room :as room])
+                       (sp/task (loop [cursor inbox]
+                                  (when-let [[event tail] (sp/await cursor)]
+                                    (room/commit (:id event) nil (room/perform :evaluate nil))
+                                    (recur tail))))"
+              :grant {:room (:id room) :actor :test
+                      :operations {:evaluate {:control room :run run
+                                              :invoke (fn [_] (meter/once! attrs op (constantly :ok)))}}}}]
+    (try
+      (meter/install! conn attrs)
+      (let [r (resident/open! opts)]
+        (try
+          (resident/replace! r :v1 (assoc opts :revision :v2))
+          (is (= :ok (resident/step! r {:id (random-uuid)})))
+          (is (own/attempted? @conn (:id op)))
+          (is (= :ok (:answer (meter/confirmed room attrs op))))
+          (is (= {usd 6M} (resource/run-balance room run)))
+          (finally (resident/close! r))))
+      (finally (#'fixture/close! room conn)))))

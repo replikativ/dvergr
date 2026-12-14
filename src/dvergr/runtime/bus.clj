@@ -367,7 +367,8 @@
                            ;; a bus with only the batch hook writes one
                            ;; message as a batch of one, never skipping it
                            (when-let [batch! (:durable-append-batch! bus)]
-                             (first (batch! [m]))))
+                             (let [statuses (batch! [m])]
+                               (if (= 1 (count statuses)) (first statuses) :failed))))
                          (catch Throwable t t)))
         failed? (fn [s] (or (= :failed s) (false? s) (instance? Throwable s)))]
     (if-let [batch! (and (next msgs) (:durable-append-batch! bus))]
@@ -376,13 +377,30 @@
             statuses (if (= (count reported) (count msgs))
                        reported
                        (vec (repeat (count msgs) :failed)))
-            ;; Keep reported writes. Retry only the failed suffix, in order.
-            last-written (reduce-kv (fn [acc i s] (if (failed? s) acc i)) -1 statuses)]
+            ;; On an ambiguous batch, recover *all* attributable inserts
+            ;; before computing the retry boundary. A transient or historical
+            ;; duplicate cannot make an earlier retry out of order.
+            after (when (and prior (some failed? statuses))
+                    (try ((:durable-id-snapshot bus) msgs) (catch Exception _ nil)))
+            statuses (if after
+                       (mapv (fn [m s]
+                               (if (failed? s)
+                                 (try (if (after (:id m))
+                                        (if (prior (:id m)) :duplicate ::written)
+                                        s)
+                                      (catch Exception _ s))
+                                 s))
+                             msgs statuses)
+                       statuses)
+            last-written (reduce-kv (fn [acc i s]
+                                      (if (or (failed? s) (nil? s) (= :duplicate s)) acc i))
+                                    -1 statuses)]
         (mapv (fn [i msg s]
                 (if (and (failed? s) (> i last-written))
                   (let [result (one msg)]
-                    (if (and (= :duplicate result) prior (not (prior (:id msg))))
-                      ::written
+                    (if (and (= :duplicate result) prior)
+                      (try (if (prior (:id msg)) :duplicate ::written)
+                           (catch Exception e e))
                       result))
                   ;; A reported duplicate may belong to a concurrent writer.
                   s))

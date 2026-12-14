@@ -429,3 +429,45 @@
       (bus/post! b msg)
       (is (= [msg] (bus/log b)))
       (finally (spindel/release-world! (:world b))))))
+
+(deftest ambiguous-batches-reconcile-writes-around-transients-and-duplicates
+  (doseq [mode [:short :interior :retry]]
+    (let [room (d/make-room {:id mode :ctx (rctx/world) :store (memory/make)})
+          b (:bus room)
+          old (d/message :human nil "already there")
+          fresh (d/message :human nil "first")
+          notice {:type :system/notice :id (random-uuid) :content "transient"}
+          later (d/message :human nil "last")
+          write! rstore/store-messages!]
+      (try
+        (rstore/-store-message! (:store room) mode old)
+        (with-redefs [rstore/store-messages!
+                      (fn [store id msgs]
+                        (case mode
+                          :short (do (write! store id msgs) [])
+                          :interior (assoc (write! store id msgs) 0 :failed)
+                          :retry [:failed :duplicate]))]
+          (doseq [done (bus/enqueue-all! b (case mode
+                                             :short [fresh notice]
+                                             :interior [fresh notice later]
+                                             :retry [fresh notice old]))]
+            (bus/await-post! b done)))
+        (is (= (cond-> [fresh notice] (= mode :interior) (conj later)) (vec (d/log room))))
+        (is (= (mapv :id (cond-> [old fresh] (= mode :interior) (conj later)))
+               (mapv :id (d/messages room))))
+        (finally (d/close-room! room))))))
+
+(deftest a-batch-only-hook-must-report-one-status-for-a-singleton
+  (doseq [statuses [[] [:inserted :inserted]]]
+    (let [b (new-bus {:durable-append-batch! (constantly statuses)})]
+      (is (thrown? Exception (bus/post! b {:id (random-uuid) :to :x :content "alone"})))
+      (is (empty? (bus/log b))))))
+
+(deftest a-failed-snapshot-lookup-does-not-hide-a-reported-insert
+  (let [b (new-bus {:durable-id-snapshot (fn [_] (fn [_] (throw (ex-info "lookup failed" {}))))
+                    :durable-append-batch! (fn [_] [:failed :inserted])})
+        posts (mapv (fn [text] {:id (random-uuid) :to :x :content text}) ["missing" "saved"])
+        [failed saved] (bus/enqueue-all! b posts)]
+    (is (thrown? Exception (bus/await-post! b failed)))
+    (bus/await-post! b saved)
+    (is (= [(second posts)] (vec (bus/log b))))))

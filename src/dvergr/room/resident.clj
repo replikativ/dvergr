@@ -87,6 +87,13 @@
 
 (defn- start! [{:keys [gate config store view]} emit]
   (let [{:keys [grant source preference]} @config
+        ;; Bind at activation so a replacement or fork uses its own generation.
+        ;; A domain with an independent journal can supply its own ticket.
+        ticket (:ticket @store)
+        bind-ticket (fn [op]
+                      (if (and ticket (:run op) (nil? (:workflow-ticket op)))
+                        (assoc op :workflow-ticket ticket)
+                        op))
         output (fn [[id :as value]]
                  (locking gate
                    (require! (and @gate (= id (get-in @gate [:input :id]))
@@ -96,6 +103,7 @@
     (program/open!
      {:source source :initial (:state @view) :preference preference
       :grant (-> grant
+                 (update :operations update-vals bind-ticket)
                  (assoc :output output :admission (partial admission gate @store (select-keys @view [:workflow :revision :source-id])))
                  (assoc-in [:operations ::program/commit]
                            {:invoke (fn [_] (throw (ex-info "Use room/commit" {})))}))})))
