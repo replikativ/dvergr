@@ -2,7 +2,7 @@
 
 **Proposed extension to [the accepted v2 contract](spec-v2.md).** V2 governs deployed
 behavior. RP1–RP6 define requirements for adopting this extension. The example
-bindings live in Simmis. Dvergr supplies opt-in effect and delivery adapters.
+bindings live in Simmis. Dvergr supplies the opt-in program runner, effect and delivery adapters.
 Existing rooms keep the v2 executor, message path and ledger.
 
 A room program decides what to do over time. It can be a Clojure task serving
@@ -68,6 +68,43 @@ all programs to a fixed set of callbacks. An individual room's local time,
 the ordered durable inbox and an inference round are distinct. Preserve
 source tick and causal identity when coupling rooms on different clocks.
 
+### Running reviewed source
+
+The [program runner](../src/dvergr/room/program.clj) exposes three entry
+points. Choose by lifetime. All take the same captured `:source` string and
+optional initial `:preference`. No source lookup or payer is implicit.
+
+| Host call | Ownership |
+|---|---|
+| `(program/execute! opts inputs)` | Feed a finite sequence and close the inbox. Return the task result. The runner revokes and joins on every exit. The optional `:timeout-ms` limits result waiting only. |
+| `(program/open! opts)` | Start a dedicated world and return `:world`, `:events`, `:preference` and `:task`. Transfer it to serial delivery or call `effect/close!` on its world in `finally`. |
+| `(program/prepare world opts)` | The caller keeps its world, installs its own grants and invokes the returned `:start` under the desired dynamic bindings. The returned stream and signal support preloading and inference. |
+
+For instance, run the RP1 source above with a local interpretation. The host
+collects each publication while the program samples a signal and awaits work.
+
+~~~clojure
+(require '[dvergr.room.program :as program])
+
+(defn simulate [source inputs]
+  (let [out (atom [])]
+    (program/execute!
+      {:source source :preference :stub
+       :grant {:room :desk :actor :worker
+               :operations {:assess {:invoke (fn [plan] (select-keys plan [:model]))}
+                            :emit {:invoke (fn [entry] (swap! out conj entry) nil)}}}}
+      inputs)
+    @out))
+~~~
+
+Both dedicated paths install the explicit `:grant` before evaluation. The
+optional trusted `:effects` map replaces the SCI effect symbols, for example
+to interpret a suggestion using a Foerster proposal. It does not populate
+the operation table. Only run reviewed source and trusted interpreters here.
+This API does not provide isolation for arbitrary agent submissions.
+The [runner tests](../test/dvergr/room/program_test.clj) cover addressed
+intervention, isolation and startup cleanup.
+
 ### Identities that must remain separate
 
 | Identity | What survives |
@@ -117,11 +154,7 @@ For example, given a live funded Run and an assessment function owned by the
 host, the host can expose the following binding.
 
 ~~~clojure
-(require '[dvergr.room.effect :as effect]
-         '[org.replikativ.spindel.core :as sp])
-
-(sp/defeffect perform [[op input] _]
-  (effect/operation op input))
+(require '[dvergr.room.effect :as effect])
 
 (defn bind-desk! [world control run-id workflow assess!]
   (effect/install! world
@@ -130,7 +163,7 @@ host, the host can expose the following binding.
                            :revision :v1 :invoke assess!}}}))
 ~~~
 
-Expose only the Spindel effect to SCI. Install each additional operation
+The standard runner binds `room/perform` for SCI. Install each additional operation
 explicitly. The returned sink holds bounded receipts. Host callbacks enforce
 domain validation and charge actual work. A lease protects an allocation
 during execution. It does not debit it. A callback that waits for a domain
