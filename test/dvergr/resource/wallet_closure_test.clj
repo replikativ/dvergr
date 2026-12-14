@@ -19,6 +19,9 @@
             [dvergr.resource.recovery :as recovery]
             [dvergr.resource.ledger :as ledger]
             [dvergr.resource.seal :as seal]
+            [dvergr.room.meter :as meter]
+            [dvergr.room.ownership :as ownership]
+            [dvergr.room.program :as program]
             [dvergr.room.store :as room-store]
             [dvergr.room.store.governance :as governance]
             [dvergr.room.store.datahike :as datahike-store]
@@ -89,6 +92,64 @@
   (let [id (durable-run! room parent)]
     (resource/allocate-run! room id parent resources)
     id))
+
+(deftest operation-payer-is-local-to-the-funded-invocation
+  (let [[room conn] (ledger-room {usd 8M})
+        attrs [:fixture/op :fixture/evidence]
+        operation {:id (random-uuid) :digest (random-uuid) :resources {usd 2M}}
+        calls (atom 0)
+        escaped (atom nil)
+        spend #(meter/once! attrs operation (fn [] (swap! calls inc)))
+        execute (fn [grant f]
+                  (program/execute!
+                   {:source "(require '[room :as room] '[org.replikativ.spindel.core :as sp])
+                             (sp/task (room/perform :evaluate nil))"
+                    :grant {:room :fixture :actor :worker
+                            :operations {:evaluate (assoc grant :invoke (fn [_] (f)))}}}
+                   []))]
+    (try
+      (meter/install! conn attrs)
+      (let [payer (start-run! room {usd 4M})
+            successor (start-run! room {usd 4M})
+            ticket (ownership/acquire! conn (random-uuid) (random-uuid) nil)
+            grant {:control room :run payer :workflow-ticket ticket}
+            next-grant (assoc grant :run successor)]
+        (is (thrown? Exception (spend)))
+        (is (thrown? Exception (execute {} spend)))
+        (is (= :denied
+               (execute grant
+                        (fn []
+                          (reset! escaped (bound-fn [] (spend)))
+                          (deref (future (try (spend) (catch Exception _ :denied))) 5000 :timeout)))))
+        (is (thrown? Exception (@escaped)))
+        (doseq [[fields cost] [[attrs {:usd 2M}] [attrs {usd 2}] [attrs {usd 0M}]
+                               [[:fixture/op :fixture/typo] {usd 2M}]]]
+          (is (thrown-with-msg? Exception #"Invalid meter"
+                                (execute grant #(meter/once! fields (assoc operation :resources cost)
+                                                             (fn [] (swap! calls inc)))))))
+        (is (= :pending (meter/outcome room attrs (:id operation))))
+        (is (= {usd 4M} (resource/run-balance room payer)))
+        (is (zero? @calls))
+        (is (= 1 (execute grant spend)))
+        (is (= payer (get-in (meter/confirmed room attrs operation) [:receipt :payer])))
+        (is (= 1 (execute next-grant spend)))
+        (is (= 1 @calls))
+        (is (thrown-with-msg? Exception #"unconfirmed"
+                              (meter/confirmed room attrs (assoc operation :resources {usd 1M}))))
+        (is (thrown-with-msg? Exception #"conflict"
+                              (meter/confirmed room attrs (assoc operation :digest (random-uuid)))))
+        (is (= {usd 2M} (resource/run-balance room payer)))
+        (is (= {usd 4M} (resource/run-balance room successor)))
+        (let [lost (assoc operation :id (random-uuid))
+              attempt #(meter/once! attrs lost
+                                    (fn [] (swap! calls inc) (throw (ex-info "interrupted" {}))))]
+          (is (thrown-with-msg? Exception #"interrupted" (execute grant attempt)))
+          (is (= :uncertain (meter/outcome room attrs (:id lost))))
+          (is (thrown-with-msg? Exception #"uncertain" (execute next-grant attempt)))
+          (is (= 2 @calls))
+          (is (= {usd 4M} (resource/run-balance room successor))))
+        (ownership/release! conn ticket))
+      (finally (close! room conn)))))
 
 (defn- entry [room wallet]
   (get-in @@#'lifecycle/ledgers [(lifecycle/ledger-of room) :entries wallet]))

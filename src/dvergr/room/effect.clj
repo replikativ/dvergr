@@ -70,6 +70,7 @@
       ((:output entry) value))))
 
 (def ^:private ^:dynamic *guard* nil)
+(def ^:private ^:dynamic *payer* nil)
 
 (defn check!
   "Recheck the current grant after a host wait, before a debit or dispatch."
@@ -78,12 +79,26 @@
     (throw (ex-info "Missing room effect owner" {:type ::denied})))
   (*guard*))
 
-(defn- execute! [{:keys [control run invoke]} op value guard!]
-  (let [lease (when run (lifecycle/acquire-lease! control (resource/run-wallet-id run) :scope op))]
+(defn payer!
+  "For synchronous trusted operation handlers. A local handler, a worker
+   inheriting bindings, or a retained callback cannot borrow this lease."
+  []
+  (let [{:keys [thread] :as payer} (some-> *payer* deref)]
+    (when-not (identical? thread (Thread/currentThread))
+      (throw (ex-info "No active funded room operation" {:type ::denied})))
+    (check!)
+    (dissoc payer :thread)))
+
+(defn- execute! [{:keys [control run invoke workflow-ticket]} op value guard!]
+  (let [lease (when run (lifecycle/acquire-lease! control (resource/run-wallet-id run) :scope op))
+        payer (when run (volatile! {:thread (Thread/currentThread) :control control
+                                    :run run :workflow-ticket workflow-ticket}))]
     (try
       (guard!)
-      (binding [*guard* guard!] (invoke value))
-      (finally (lifecycle/release-lease! lease)))))
+      (binding [*guard* guard! *payer* payer] (invoke value))
+      (finally
+        (when payer (vreset! payer nil))
+        (lifecycle/release-lease! lease)))))
 
 (defn- invoke! [world ticket op value task]
   (let [installation (get @installations world)

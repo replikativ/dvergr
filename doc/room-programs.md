@@ -248,6 +248,27 @@ attempt ran. A real retry after verified non-execution requires a new
 admission with a linked attempt ID. Scoring or pruning a branch cannot refund
 its past work. A high score can inform a proposed transfer only.
 
+### Metered operations on Datahike
+
+A trusted host can install [the meter](../src/dvergr/room/meter.clj) with
+`(meter/install! conn attrs)`, where `attrs` names the operation UUID and
+EDN result attributes. Inside a funded handler use
+`(meter/once! attrs {:id id :digest digest :resources costs} perform!)`.
+The host chooses a stable operation ID, a UUID digest of the immutable
+inputs and the price. Use ledger symbols as strings and strictly positive
+BigDecimal amounts so costs compare directly with receipts. The active effect supplies the control room, payer
+and optional workflow ticket. Only the synchronous invocation on its
+own thread can use this binding. It is a trusted adapter API.
+
+A durable worker supplies `:workflow-ticket` on the endpoint for reservation
+and admission before charge and dispatch. Without it, serialization is
+local to one JVM. A successor can call `confirmed` to verify the digest,
+original payer and exact consumption receipt before reusing an answer.
+`evidence` reads a snapshot and makes no payment claim. An attempt or
+debit without an answer requires reconciliation. An admitted late result
+may be saved even after replacement. Publishing it still requires the
+current owner's journal fence.
+
 ## RP4. Recover obligations and hand off work
 
 Derive a stable operation key from the owning domain, workflow, immutable
