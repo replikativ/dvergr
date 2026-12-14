@@ -117,10 +117,12 @@ payer and the request's caller can differ. A checkpoint makes a decision
 observable. Recovering that decision requires retained evidence.
 
 The [executable speaker example](../test/dvergr/room/examples/speaker.sci)
-takes one admitted message ID, samples a signal before each exchange and
-publishes a checkpoint at `[message-id step]`. The host admits the next
-step only once. The program can pause or ask to continue. It never receives
-the chat context, provider, tools, wallet or reply obligation.
+waits for the listener to open each decision by sending the current
+trigger ID. Each event represents a new opportunity to act on the same
+message. The program samples a signal and publishes a checkpoint at
+`[message-id step]`. The host admits the step at most once. The program
+can pause or ask to continue. It never receives the chat context,
+provider, tools, wallet or reply obligation.
 
 | Layer | Responsibility |
 |---|---|
@@ -184,6 +186,47 @@ Sessions currently require synchronous or disabled compaction because
 a racing summary could start outside the grant. The native listener
 still owns steering and reply settlement.
 
+### Which native code can the speaker replace?
+
+Today the [listener](../src/dvergr/discourse/llm.clj) drives its own
+turn loop. The example is an opt-in experiment nested inside that loop.
+After a tool round, `:again` means another decision is possible. The
+program suspends on its inbox. The listener applies pending corrections,
+the host updates the preference signal and only then opens the next
+decision. The test for `:correct-and-pause` sees one correction, one
+provider call and a waiting Run without a conversational reply.
+
+The intended replacement has a single owner for each decision.
+
+1. **The listener owns time and delivery.** It admits triggers, handles
+   new messages while work runs, joins cancelled work and exposes a safe
+   point. It must also work when the program never asks for another call.
+2. **The program owns the conversation strategy.** Move the decision
+   to repeat, wait, ask for help or finish here. The current example
+   supports repeat and pause. Richer decisions require explicit granted
+   effects and evidence for their outcomes. A signal expresses a
+   preference. A mandatory stop must revoke or withhold authority.
+3. **The host owns consequences.** Verify the requested step and its
+   actual outcome, enforce the wallet and deadline, execute the exchange
+   and settle the reply exactly once. A claim of completion from SCI
+   cannot turn an intermediate tool call into a final answer.
+
+Delete automatic native repetition for programmable listeners only
+when the program can request a fresh admission itself and the host
+can wait for either that request or new input without a second policy
+loop. Compare delivery, activity, debits and final replies against
+the native path using identical scripted inputs. Do not run both drivers
+against one live obligation. A bounded hire also needs absolute step
+numbers after resume, its required-output retry and evaluation evidence.
+Keep its driver until those behaviors are covered.
+
+A separate storage issue surfaced in the paid fixture. Strict Datahike
+rejects the optional `:compaction-snapshot/id` write in
+[compaction](../src/dvergr/chat/compaction.clj). The schema supports
+original messages and exact coverage IDs on the summary. Their round
+trip is tested separately. Do not rely on the extra snapshot for
+recovery or assume these writes are atomic.
+
 ### What did an exchange cost?
 
 One step can run a summary and a candidate. Either may retry. The host
@@ -225,7 +268,9 @@ The paid exercise uses synthetic SSE responses through the OpenAI adapter,
 the real gateway and the Datahike ledger. It covers synchronous compaction,
 cache reads, admission exhaustion, interruption, refusal and retries.
 It does not restore in-flight continuations, reconcile a provider invoice
-after a crash or measure cache behavior on a live endpoint.
+after a crash or measure cache behavior on a live endpoint. See the
+[offline reservation experiment](reservation-replay.md) for the effect
+of different output limits on recorded requests.
 
 ### Identities that must remain separate
 

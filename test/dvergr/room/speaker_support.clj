@@ -46,15 +46,16 @@
 (defn- start! [{:keys [room run-id actor message] ctx :chat-ctx}
                {:keys [source preference owner attempts limit]} activation policy]
   ;; The listener issues one permit, then waits for a gap or termination.
-  ;; Queues are private to this activation, never stored in the SCI world.
+  ;; Only the trigger crosses into SCI. Options stay with the host.
   (let [trigger (:id message)
-        permits (java.util.concurrent.LinkedBlockingQueue.)
+        permit (atom nil)
         results (java.util.concurrent.LinkedBlockingQueue.)
         scope (or (resource/model-scope room run-id)
                   (throw (ex-info "Missing dispatch grant" {})))
         payer (resource/spend-wallet room run-id)
         exchange (fn [step]
-                   (let [{:keys [cancel?] :as opts} (.take permits)
+                   (let [{:keys [cancel?] :as opts} (or (first (swap-vals! permit (constantly nil)))
+                                                        (throw (ex-info "No open speaker boundary" {})))
                          stopped? #(or (run/cancel-requested? run-id) (cancel?))]
                      (effect/check!)
                      (sp/with-world (:ctx room)
@@ -73,14 +74,18 @@
                                        :invoke invoke
                                        :accept! (fn [result]
                                                   (when (= :again result) (.add results :continue)))}}}
-        {:keys [world events task]} (program/open! {:source source :preference preference :grant grant})]
+        {:keys [world events task] signal :preference}
+        (program/open! {:source source :preference (when-not (fn? preference) preference) :grant grant})]
     (try
       (sp/on-joined task #(.add results :joined))
-      (sp/append! events trigger)
-      (sp/close! events)
       {:world world :policy policy
        :advance! (fn [opts]
-                   (.add permits opts)
+                   ;; The listener has now applied safe-boundary attention.
+                   ;; Publish the current preference before waking the program.
+                   (when (fn? preference) (reset! signal (preference ctx)))
+                   (when-not (compare-and-set! permit nil opts)
+                     (throw (ex-info "Speaker boundary already open" {})))
+                   (sp/append! events trigger)
                    (case (.poll results 60 java.util.concurrent.TimeUnit/SECONDS)
                      :continue :continue
                      :joined (let [result (verify (sp/value task))]

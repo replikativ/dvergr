@@ -202,7 +202,7 @@
     (loop []
       (cond
         (cancelled?) (throw (java.util.concurrent.CancellationException. "Steered"))
-        (and (= :include scenario) (ready?)) nil
+        (and (#{:include :correct-and-pause} scenario) (ready?)) nil
         (> (System/currentTimeMillis) deadline) (throw (ex-info "Steering was not observed" {}))
         :else (do (Thread/sleep 5) (recur))))))
 
@@ -229,7 +229,17 @@
         requests (atom [])
         sessions (atom 0)
         reply d/reply
-        drive (speaker/funded-turn room source (if (= :pause scenario) :pause :advance)
+        samples (atom [])
+        mode (case scenario
+               :pause :pause
+               :correct-and-pause
+               (fn [ctx]
+                 (let [corrections (count (filter #(re-find #"use the correction" (str (:message/content %)))
+                                                  (chat/get-messages ctx)))]
+                   (swap! samples conj corrections)
+                   (if (pos? corrections) :pause :advance)))
+               :advance)
+        drive (speaker/funded-turn room source mode
                                    {dispatch units} (if (#{:limit :switch-limit} scenario) 1 4))
         request! (fn [_]
                    (let [id (:run-id resource/*model-scope*)]
@@ -259,7 +269,7 @@
                     (fn [messages {:keys [model cancel?]}]
                       (swap! requests conj {:model model :messages messages})
                       (binding [gateway/*request-fn* request!] (gateway/request! request))
-                      (when (and (= 1 (count @calls)) (#{:include :restart :switch :switch-limit} scenario))
+                      (when (and (= 1 (count @calls)) (#{:include :correct-and-pause :restart :switch :switch-limit} scenario))
                         (speaker-steer! room trigger scenario cancel?))
                       (if (and (= 1 (count @calls)) (not (#{:silent :cancel} scenario)))
                         {:content "intermediate" :usage {} :stop-reason :tool-use
@@ -269,7 +279,7 @@
         (spindel/with-world (:ctx room)
           (d/join room (llm/llm-agent {:id :speaker :spec {:provider :test :model "stub"}
                                        :tools #{} :compaction {:auto? false}
-                                       :attention-policy (if (= :include scenario)
+                                       :attention-policy (if (#{:include :correct-and-pause} scenario)
                                                            (fn [_] (attention/decision
                                                                     {:memory :include :control :continue
                                                                      :at :next-safe-boundary :reason :test/correct}))
@@ -302,9 +312,11 @@
                 "A late answer still records usage in the listener world"))
           (is (= 1 @sessions))
           (is (= (vec (repeat expected-count id)) @calls))
-          (when (#{:include :restart} scenario)
-            (is (= 1 (count (filter #(re-find #"use the correction" (str (:message/content %)))
-                                    (:messages (second @requests))))))
+          (when (#{:include :restart :correct-and-pause} scenario)
+            (if (= :correct-and-pause scenario)
+              (is (= [0 1] @samples))
+              (is (= 1 (count (filter #(re-find #"use the correction" (str (:message/content %)))
+                                      (:messages (second @requests)))))))
             (is (= 1 (count (filter #(and (= :applied (:attention/status %))
                                           (not= (:id trigger) (:attention/message-id %)))
                                     (room-store/-list-attention (:store room) (:id room)
@@ -447,6 +459,8 @@
     (testing (name scenario) (exercise-speaker! scenario status n))))
 
 (deftest funded-speaker-steers-between-exchanges
+  (testing "apply the correction before the SCI checkpoint can choose another exchange"
+    (exercise-speaker! :correct-and-pause :waiting 1))
   (doseq [scenario [:include :restart :switch :switch-limit]]
     (testing (name scenario)
       (if (= :switch-limit scenario)

@@ -279,7 +279,7 @@
                   (deliver signal preference)
                   (is (thrown? Exception (invoke [run-id 0])))
                   (is (thrown? Exception (invoke [id 1])))
-                  (spindel/append! events id)
+                  (dotimes [_ (inc limit)] (spindel/append! events id))
                   (spindel/close! events)
                   (is (= expected (spindel/value task 10000 ::timeout)))
                   (when (seq steps)
