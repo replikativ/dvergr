@@ -5,6 +5,9 @@ composes through tagged messages. This page is the working reference: first
 the core model (Rooms, Participants, the Bus), then the primitives and how
 they compose, and at the end why it is called a *discourse*.
 
+See [programmable rooms](room-programs.md) for the proposed Spindel composition,
+external effect interpretation, handoff and review contract.
+
 ## Rooms and agents
 
 Dvergr's core model is **Rooms + Participants on a Bus**. Every conversation —

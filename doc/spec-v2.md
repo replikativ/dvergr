@@ -10,6 +10,10 @@ marked **[Q n]** refer to the decisions of §14.
 Contracts are numbered (O, M, L, R, J, K, F, B, H, E, S); tests cite them. Each contract states what
 holds, not how it is implemented; the mechanism column of §12 records the one mechanism allowed.
 
+The [programmable rooms extension](room-programs.md) proposes RP1–RP6
+for composing these contracts across durable workflows, inference and review.
+It leaves the accepted v2 mechanisms and decisions in force.
+
 ---
 
 ## 1. Entities and where they live
