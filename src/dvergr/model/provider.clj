@@ -9,6 +9,14 @@
   [n]
   (and (integer? n) (not (neg? n))))
 
+(defn incomplete-usage?
+  "A forfeiture can leave zero billable counters without a complete report.
+   Legacy adapters may omit the final flag."
+  [response]
+  (or (true? (:usage-incomplete? response))
+      (contains? response :usage-forfeited)
+      (false? (:usage-final? response))))
+
 (def ^:dynamic *before-dispatch*
   "Trusted caller hook immediately before the model transport is invoked."
   nil)

@@ -214,6 +214,13 @@ smaller enforced output limits where the task permits them. Record a
 provider charge separately from a catalog estimate if one becomes
 available. Current chat settlement uses registry rates.
 
+The synchronous summary and candidate share the host's cancellation
+and provider-entry checks, including the deadline check on each retry.
+The chat budget uses the same answer accounting for both and for
+one-shot tool responses. A judge records its own calls in the observation's
+spending scope. An incomplete judge report retains known charges while
+excluding the total from comparisons that require complete measurements.
+
 The paid exercise uses synthetic SSE responses through the OpenAI adapter,
 the real gateway and the Datahike ledger. It covers synchronous compaction,
 cache reads, admission exhaustion, interruption, refusal and retries.

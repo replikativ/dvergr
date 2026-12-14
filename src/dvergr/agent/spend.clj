@@ -189,7 +189,16 @@
    (`dvergr.resource/spending`'s `:calls`), each at the price it was
    charged at."
   [calls]
-  (total (map (fn [{:keys [model usage priced]}] (of-usage model usage priced)) calls)))
+  (let [spend (total (map (fn [{:keys [model usage priced]}]
+                            (if usage (of-usage model usage priced) zero)) calls))
+        missing (into #{} (keep #(when (:usage-incomplete? %) (:model %))) calls)
+        incomplete #(-> % (assoc :priced? false :tokens {}) (dissoc :notional-microdollars))]
+    ;; Keep known charges. A later measured answer cannot fill a gap
+    ;; in the aggregate, or in the affected model's report.
+    (if (seq missing)
+      (reduce #(update-in %1 [:by-model %2] (fn [v] (incomplete (or v {:microdollars 0}))))
+              (incomplete spend) missing)
+      spend)))
 
 (defn dollars [spend]
   (/ (double (:microdollars spend 0)) 1e6))

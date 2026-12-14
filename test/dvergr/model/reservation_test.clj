@@ -750,6 +750,21 @@
               "what is persisted, and restored after a restart, is the band's cost"))
         (finally (dh/release conn))))))
 
+(deftest a-judge-retry-preserves-the-price-of-known-usage-and-the-gap
+  (let [model "gpt-5.6-luna"
+        judging (resource/spending nil [:test])
+        usage {:input-tokens 100 :output-tokens 10}]
+    (binding [resource/*spend-wallet* judging]
+      (doseq [response [{:content "yes" :usage usage :usage-incomplete? true}
+                        {:content "yes" :usage usage}]]
+        (with-redefs [chat/chat (fn [& _] response)]
+          (is (= "yes" ((#'catalog-room/model-judge model) "Question"))))))
+    (let [report (spend/of-calls @(:calls judging))]
+      (is (= 64 (:microdollars report)))
+      (is (false? (:priced? report)))
+      (is (false? (get-in report [:by-model model :priced?])))
+      (is (false? (:usage-reported? (spend/measurements [report])))))))
+
 (deftest a-judged-answer-is-priced-once-from-its-response-to-its-report
   ;; an ungoverned judge whose answer reports its final usage: the response
   ;; carries its one price; the judge charges it and the report folds it,

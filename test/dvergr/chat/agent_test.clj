@@ -8,6 +8,8 @@
             [dvergr.chat.accounting :as accounting]
             [datahike.api :as dh]
             [dvergr.tools :as tools]
+            [dvergr.tools.llm-call :as llm-call]
+            [dvergr.model.provider :as provider]
             [dvergr.model.registry :as model-registry]
             [dvergr.model.chat :as model-chat]
             [dvergr.room.effect :as effect]
@@ -105,6 +107,20 @@
         (is (= #{:input-tokens :output-tokens} (:unreported-types (chat-ctx/get-budget ctx))))
         (is (= {:input-tokens 10 :output-tokens 2} (:by-type (chat-ctx/get-budget ctx)))))
       (finally (close-chat! ctx)))))
+
+(deftest tool-usage-preserves-uncertainty
+  (doseq [result [{:usage {:input-tokens 0 :output-tokens 0} :usage-forfeited nil}
+                  {:usage {:input-tokens 10 :output-tokens 2} :usage-incomplete? true}
+                  :lost]]
+    (let [ctx (make-chat "uncertain tool")]
+      (try
+        (with-redefs [model-chat/chat (fn [& _]
+                                        (if (= :lost result) (throw (ex-info "lost" {})) result))]
+          (let [reply (llm-call/cheap-llm-call "question" "" {:model "gpt-5.6-luna"})]
+            (is (true? (:usage-incomplete? reply)))
+            (llm-call/account-response! ctx reply)
+            (is (= #{:input-tokens :output-tokens} (:unreported-types (chat-ctx/get-budget ctx))))))
+        (finally (close-chat! ctx))))))
 
 (deftest response-execution-id-determines-the-charge
   (let [ctx (make-chat "execution identity")
@@ -493,12 +509,22 @@
         (is (= [:candidate] @calls))
         (reset! calls [])
         (chat-ctx/replace-messages! chat history)
+        (let [entries (atom 0)]
+          (with-redefs [model-chat/chat (fn [_ _]
+                                          (provider/before-dispatch!)
+                                          (throw (ex-info "Unexpected summary transport" {})))]
+            (is (= :cancelled (agent/run-agent-turn!
+                               chat (assoc opts :before-dispatch
+                                           #(do (swap! entries inc)
+                                                (throw (java.util.concurrent.CancellationException.)))))))
+            (is (= 1 @entries))
+            (is (= history (chat-ctx/get-messages chat)))))
         (is (= :complete (agent/run-agent-turn! chat opts)))
         (is (= [:summary :candidate] @calls))
         (chat-ctx/replace-messages! chat history)
         (with-redefs [model-chat/chat (fn [_ _]
-                                       (chat-ctx/add-message! chat {:role :user :content "steer" :tokens 120})
-                                       (response "ok"))]
+                                        (chat-ctx/add-message! chat {:role :user :content "steer" :tokens 120})
+                                        (response "ok"))]
           (is (= outcome/context-limit (agent/run-agent-turn! chat opts)))
           (is (some #(= "steer" (:message/content %)) (chat-ctx/get-messages chat)))))
       (finally (close-chat! ctx)))))

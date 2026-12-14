@@ -470,11 +470,14 @@
           (llm-call/cheap-llm-call
            "Answer the question exactly as it asks, briefly." prompt
            {:model model :max-tokens 200})]
-      (if error
-        (throw (ex-info (str "The judge failed: " error) {:type ::judge-failed}))
-        (do (resource/charge-usage! (:model answer) usage {:settled? (:usage-settled answer)
-                                                           :priced (:priced answer)})
-            (let [t (str/trim (str text))] (subs t 0 (min (count t) 500))))))))
+      (when (or (not error) (:usage-incomplete? answer))
+        (resource/charge-usage! (or (:model answer) model) usage
+                                {:settled? (:usage-settled answer)
+                                 :priced (:priced answer)
+                                 :usage-incomplete? (:usage-incomplete? answer)}))
+      (when error
+        (throw (ex-info (str "The judge failed: " error) {:type ::judge-failed})))
+      (let [t (str/trim (str text))] (subs t 0 (min (count t) 500))))))
 
 (defn- fake-judge
   "`fake/judge`: each request's recorded judgement (`judgements-of`), by its

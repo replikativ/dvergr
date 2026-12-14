@@ -15,7 +15,7 @@
             [dvergr.model.registry :as registry]
             [dvergr.chat.context :as chat-ctx]
             [dvergr.tools :as tools]
-            [dvergr.model.pricing :as pricing]))
+            [dvergr.model.provider :as provider]))
 
 (def ^:private default-model
   "Default cheap model for llm_call. Override with LLM_CALL_MODEL env var."
@@ -32,46 +32,43 @@
    - :max-tokens — max output tokens (default: 500)
    - :system     — optional system prompt string"
   [prompt content opts]
-  (try
-    (let [model      (registry/resolve-alias (or (:model opts) default-model))
-          max-tokens (or (:max-tokens opts) 500)
-          system     (:system opts)
-          full-prompt (if (seq content)
-                        (str prompt "\n\n" content)
-                        prompt)
-          result     (model-chat/chat [{:role "user" :content full-prompt}]
-                                      (cond-> {:model model :max-tokens max-tokens
-                                               :model-config-key (if (:model opts) :model "LLM_CALL_MODEL")}
-                                        system (assoc :system system)))]
-      (cond-> {:text  (or (:content result) "")
-               :usage (:usage result)
-               :model (or (:model result) model)}
-        (:priced result) (assoc :priced (:priced result))
-        (:usage-settled result) (assoc :usage-settled true)))
-    (catch Exception e
-      {:error (.getMessage e)})))
-
-(defn- account-llm-call! [chat-ctx result]
-  (when (and chat-ctx (:usage result) (not (:error result)))
-    (let [{:keys [input-tokens output-tokens input output] :as usage} (:usage result)
-          usage (cond-> usage
-                  (and (nil? input-tokens) input) (assoc :input-tokens input)
-                  (and (nil? output-tokens) output) (assoc :output-tokens output))
-          model (:model result)
-          ;; its one price: carried from its settlement, else priced once
-          ;; here (cached input apart, the band of the whole request)
-          priced (or (:priced result)
-                     (pricing/priced-usage model usage))]
-      (chat-ctx/account-priced-usage! chat-ctx model priced
-                                      {:settled? (boolean (:usage-settled result))
-                                       :prompt-tokens (:input-tokens usage)}))))
+  (let [uncertain? (volatile! false)]
+    (try
+      (let [model      (registry/resolve-alias (or (:model opts) default-model))
+            max-tokens (or (:max-tokens opts) 500)
+            system     (:system opts)
+            full-prompt (if (seq content)
+                          (str prompt "\n\n" content)
+                          prompt)
+            result     (model-chat/tracked-chat [{:role "user" :content full-prompt}]
+                                                (cond-> {:model model :max-tokens max-tokens
+                                                         :model-config-key (if (:model opts) :model "LLM_CALL_MODEL")}
+                                                  system (assoc :system system))
+                                                #(vreset! uncertain? true))]
+        (cond-> {:text  (or (:content result) "")
+                 :usage (:usage result)
+                 :model (or (:model result) model)}
+          (provider/incomplete-usage? result) (assoc :usage-incomplete? true)
+          (:priced result) (assoc :priced (:priced result))
+          (:usage-settled result) (assoc :usage-settled true)))
+      (catch Exception e
+        (cond-> {:error (.getMessage e)} @uncertain? (assoc :usage-incomplete? true))))))
 
 (defn account-response!
-  "Charge a model response (its :usage, as model.chat returns it) to
-   `chat-ctx`: the accounting every sandbox model call shares. A response its
-   settlement paid (`:usage-settled`) is recorded, not charged again."
-  [chat-ctx response]
-  (account-llm-call! chat-ctx (select-keys response [:usage :model :usage-settled :priced])))
+  "Record tool usage through the same accounting path as a chat exchange.
+   Older tool adapters use :input and :output for the two counts."
+  [chat-ctx {:keys [usage model error] :as response}]
+  (when chat-ctx
+    (cond
+      (and usage (not error))
+      (let [{:keys [input-tokens output-tokens input output]} usage
+            usage (cond-> usage
+                    (and (nil? input-tokens) input) (assoc :input-tokens input)
+                    (and (nil? output-tokens) output) (assoc :output-tokens output))]
+        (chat-ctx/account-answer! chat-ctx model (assoc response :usage usage)))
+
+      (provider/incomplete-usage? response)
+      (chat-ctx/mark-usage-incomplete! chat-ctx nil))))
 
 (tools/register!
  {:name        "llm_call"
@@ -95,7 +92,7 @@
                                prompt content
                                {:model      model
                                 :max-tokens (min (or max_tokens 500) 2000)})]
-                   (account-llm-call! chat-ctx result)
+                   (account-response! chat-ctx result)
                    (if (:error result)
                      {:type :error :error (:error result)}
                      {:type :success :content (:text result)})))})

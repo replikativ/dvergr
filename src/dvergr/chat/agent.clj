@@ -21,8 +21,7 @@
             [dvergr.tools :as tools]
             [dvergr.sandbox.workspace :as workspace]
             [datahike.api :as dh]
-            [taoensso.telemere :as tel]
-            [dvergr.model.pricing :as pricing]))
+            [taoensso.telemere :as tel]))
 
 ;; ============================================================================
 ;; Convert ChatContext messages to API format
@@ -213,27 +212,6 @@
       (tel/log! {:level :warn :id :agent/tool-call-persist-error :error e}
                 "Failed to persist tool-call result"))))
 
-(defn- account-answer!
-  "Account one model answer's usage in `chat-ctx` under `model`. A governed
-   call's settlement already paid it (`:usage-settled`): recorded and
-   counted, not charged again. Returns `{part result}`
-   (`chat-ctx/account-priced-usage!`)."
-  [chat-ctx model {:keys [usage] :as response}]
-  ;; Forfeiture replaces billable usage with zeros to prevent a second
-  ;; debit. Those zeros are not evidence of a complete provider report.
-  (chat-ctx/mark-usage-incomplete!
-   chat-ctx (when-not (or (:usage-incomplete? response)
-                          (contains? response :usage-forfeited)
-                          (false? (:usage-final? response))) usage))
-  ;; the answer's one price (`dvergr.model.pricing`): carried from its
-  ;; settlement, else priced once here; cached input (inside :input-tokens)
-  ;; and the writes kept an hour at their own rates; an unpriced model's
-  ;; usage is recorded without a price
-  (chat-ctx/account-priced-usage!
-   chat-ctx model (or (:priced response) (pricing/priced-usage model usage))
-   {:settled? (boolean (:usage-settled response)) :prompt-tokens (:input-tokens usage)
-    :parts (cond-> [] (:input-tokens usage) (conj :input) (:output-tokens usage) (conj :output))}))
-
 (defn summarizer-model
   "The model a compaction of a chat summarizes with: its `compaction-model`,
    else the registry default."
@@ -266,9 +244,9 @@
    against the chat's budget whoever started the compaction."
   [chat-ctx summarizer]
   (fn [response]
-    (account-answer! chat-ctx
-                     (or (:model response) (model-registry/resolve-alias summarizer))
-                     response)))
+    (chat-ctx/account-answer! chat-ctx
+                              (or (:model response) (model-registry/resolve-alias summarizer))
+                              response)))
 
 (defn- definitions [tools]
   (if tools (tools/tool-definitions tools) (tools/tool-definitions)))
@@ -369,7 +347,7 @@
    - :auto-compact? - Enable automatic compaction (default true)
    - :compaction-model - Model for summarization
    - :turn-number - Current turn number (for message grouping)
-   - :before-dispatch - trusted Run hook at the candidate's transport handoff
+   - :before-dispatch - trusted Run hook at each summary or candidate transport handoff
    - :model-opts - further options of the model call, as `model.chat/chat`
                    takes them (`:parallel-tool-calls`, `:effort`, ...)
 
@@ -395,15 +373,16 @@
           (when (and auto-compact? (not (chat-ctx/budget-exceeded? chat-ctx)))
             (let [{summarizer :model summary-provider :provider} (summary-route opts compaction-model)
                   account! (summary-accounting chat-ctx summarizer)]
-              (compaction/maybe-compact! chat-ctx
-                                         :model summarizer
-                                         :provider summary-provider
-                                         :context-window capacity
-                                         :cancel? (:cancel? opts)
-                                         :on-response
-                                         (fn [response]
-                                           (vreset! summarized? true)
-                                           (account! response)))))
+              (binding [model-provider/*before-dispatch* (:before-dispatch opts)]
+                (compaction/maybe-compact! chat-ctx
+                                           :model summarizer
+                                           :provider summary-provider
+                                           :context-window capacity
+                                           :cancel? (:cancel? opts)
+                                           :on-response
+                                           (fn [response]
+                                             (vreset! summarized? true)
+                                             (account! response))))))
           (if (and @summarized? (chat-ctx/budget-exceeded? chat-ctx))
             :budget-exhausted
             (admit-candidate! chat-ctx opts window schemas)))))
@@ -471,7 +450,7 @@
           ;; Account for token usage and capture threshold warnings. A
           ;; governed call's settlement already paid it (`:usage-settled`):
           ;; recorded and counted, not charged again.
-        results (account-answer! chat-ctx model response)
+        results (chat-ctx/account-answer! chat-ctx model response)
         input-result (:input results)
         output-result (:output results)
 
