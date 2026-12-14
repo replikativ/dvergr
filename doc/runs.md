@@ -66,7 +66,7 @@ Durable statuses currently are:
 | Status | Meaning |
 |---|---|
 | `:running` | The execution was admitted and may have a live handle. |
-| `:waiting` | It stopped at a resumable product boundary, currently budget exhaustion. |
+| `:waiting` | It stopped at a resumable product boundary, such as budget exhaustion or attention suspension. |
 | `:completed` | It ended successfully, with or without a visible reply. |
 | `:failed` | The turn failed or stopped without progress, its reply could not be posted, or its process stopped while it ran. |
 | `:cancelled` | The executor acknowledged cancellation. |
@@ -113,6 +113,11 @@ A later message starts a new Run. A `:waiting` Run holds no checkpoint; a
 is the old one ([Resuming a Run](#resuming-a-run)).
 
 ## How a turn ends
+
+Cancellation suppresses intermediate assistant text from earlier rounds.
+When a turn stops at a resumable boundary, posting or withholding its
+reply preserves the waiting reason. Silence and withholding complete an
+otherwise successful turn. A failed post still fails the Run.
 
 The handler of an LLM agent owns its turn's Run, but its reply passes through
 wrappers it does not know (silence filters, reply gating). So the Run is

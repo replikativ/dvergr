@@ -395,18 +395,24 @@ changing the decision algebra.
 
 | Tag | Effect |
 |---|---|
-| message with no `:type` (the default branch) | run a generation turn |
-| `:directive/raise-budget` | raise the dollar budget by `:payload.dollars` (default 0.25) |
-| `:directive/cancel` | flip a cancelled flag; current generation aborts at next race point |
-| `:directive/switch-model` | merge `:payload` into the spec atom (live) |
-| `:directive/system-message` | inject a `:system` message into chat-ctx |
-| `:probe/memory` | reply with the chat-ctx message list |
+| Conversational input | Start a turn when idle. During a call apply the participant's attention policy. |
+| `:directive/raise-budget` | Raise the chat threshold by `:payload.dollars` (default 0.25). Wallet balances and grants stay unchanged. |
+| `:directive/cancel` | Cancel and join a running call. Ignore when idle. |
+| `:directive/switch-model` | Merge the new spec. In flight, settle the old call before retrying the same step. |
+| `:directive/system-message` | Add a system note without restarting the provider. |
+| `:probe/memory` | Post a typed `:probe/memory-response` to the sender. Ignore requests without a return address. |
+| `:probe/memory-response` | An observation for the requester. A listening LLM consumes it without starting or steering a turn. |
 
-Every directive is a tag the agent **chooses** to handle. Add a new
-directive = add a new branch to the case-dispatch. No subclassing, no
-overriding the "policy". And nothing about it is specific to LLMs — a
-human participant could handle `:directive/cancel` just as well
-(e.g., show a "stop" control in their UI).
+The [listener](../src/dvergr/discourse/llm.clj) handles the same controls
+at rest and during generation. When reading ahead it marks a control
+consumed before applying it. A deferred conversational message keeps its
+position and decision for the next execution. A probe is a room event.
+Addressing selects a recipient but does not make the room log private.
+Use probes only in trusted rooms whose readers may inspect working memory.
+
+See [turn settlement](runs.md#how-a-turn-ends) for reply handling and
+[programmable rooms](room-programs.md#what-owns-a-speaking-turn) for
+the boundary between the listening participant and the exchange.
 
 ## Compaction as race-arm (optional)
 
