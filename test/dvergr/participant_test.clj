@@ -108,3 +108,23 @@
           (is (= :v2 (:revision (deref swap-policy 5000 nil))))
           (is (= 2 (p/ask! c address :total))))
         (finally (deliver release true))))))
+
+(deftest policies-see-the-same-data-live-and-on-replay
+  (with-controller [room c]
+    (let [tagged (fn [v] (with-meta v {:private room}))
+          policy {:revision :v1 :initial (tagged [])
+                  :observe (fn [s e] (tagged (conj s (:value e))))
+                  :answer (fn [s question]
+                            (tagged [(nil? (meta s)) (nil? (meta question))
+                                     (nil? (meta (first s))) s]))}
+          t (p/install! c address policy)]
+      (is (= [true true true []] (p/ask! c address (tagged {}))))
+      (is (= :accepted (p/tell! c address :one (tagged [:value]))))
+      (is (= :duplicate (p/tell! c address :one [:value])))
+      (let [reply (p/ask! c address (tagged {}))]
+        (is (nil? (meta reply)))
+        (is (= [true true true [[:value]]] reply))
+        (p/replace! c t (assoc policy :revision :v2))
+        (is (= reply (p/ask! c address {}))))
+      (is (thrown? Exception (p/tell! c address :two (symbol "cannot round trip"))))
+      (is (= :accepted (p/tell! c address :two :ok))))))

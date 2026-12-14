@@ -5,25 +5,14 @@
    value and never starts a Participant, opens a provider, or mutates a Room.
    Effectful installation and execution consume these values at a later boundary."
   (:refer-clojure :exclude [agent])
-  (:require [clojure.set :as set]))
+  (:require [clojure.set :as set]
+            [dvergr.portable :as portable]))
 
 (defn data-value?
   "Whether `x` is portable AgentDef data. Runtime handles, functions, atoms,
    connections, and provider clients deliberately fail this predicate."
   [x]
-  (cond
-    (or (nil? x)
-        (boolean? x)
-        (string? x)
-        (number? x)
-        (keyword? x)
-        (symbol? x)
-        (uuid? x)) true
-    (map? x) (every? (fn [[k v]] (and (data-value? k) (data-value? v))) x)
-    (vector? x) (every? data-value? x)
-    (set? x) (every? data-value? x)
-    (list? x) (every? data-value? x)
-    :else false))
+  (portable/data-value? x))
 
 (defn- portable! [label value]
   (when-not (data-value? value)

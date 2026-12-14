@@ -4,7 +4,8 @@
   (:require [clojure.edn :as edn]
             [datahike.api :as dh]
             [dvergr.participant.journal :as j]
-            [dvergr.participant.workspace :as workspace]))
+            [dvergr.participant.workspace :as workspace]
+            [dvergr.portable :as portable]))
 
 (def ^:private schema
   (mapv (fn [[attr type unique?]]
@@ -29,11 +30,7 @@
          [:resident.event/position :db.type/long]
          [:resident.event/body :db.type/string]]))
 
-(defn- encode [x]
-  (let [s (binding [*print-length* nil *print-level* nil] (pr-str x))]
-    (when-not (= x (edn/read-string s))
-      (throw (ex-info "Expected round-trippable EDN" {:type ::unsupported})))
-    s))
+(defn- encode [x] (portable/encode x ::unsupported))
 
 (defn- head-at [db k]
   (when-let [row (dh/entity db [:resident/key k])]
@@ -85,10 +82,10 @@
         (let [k (key! r a) db @conn head (head-at db k)]
           (when head
             (let [rows (sort-by first
-                         (dh/q '[:find ?i ?s :in $ ?k
-                                 :where [?b :resident/key ?k] [?e :resident.event/owner ?b]
+                                (dh/q '[:find ?i ?s :in $ ?k
+                                        :where [?b :resident/key ?k] [?e :resident.event/owner ?b]
                                         [?e :resident.event/position ?i] [?e :resident.event/body ?s]]
-                               db k))
+                                      db k))
                   events (mapv #(edn/read-string (second %)) rows)]
               (check! (= (range 1 (inc (:position head))) (map first rows)) ::incomplete)
               (check! (every? #(and (map? %) (keyword? (:from %))

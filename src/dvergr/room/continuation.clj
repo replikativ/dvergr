@@ -5,8 +5,7 @@
   (:require [clojure.edn :as edn]
             [clojure.string :as str]
             [datahike.api :as dh]
-            [dvergr.agent.roster :as roster]
-            [dvergr.artifact :as artifact]
+            [dvergr.portable :as portable]
             [dvergr.room.ownership :as own]
             [hasch.core :as hasch]))
 
@@ -17,19 +16,12 @@
   (require! (and (string? source) (not (str/blank? source))) ::invalid-source)
   (hasch/uuid [::source source]))
 
-(defn- portable-pair [value]
-  (require! (roster/data-value? value) ::nonportable)
-  (let [s (artifact/canonical-edn value)]
-    (let [data (edn/read-string s)]
-      (require! (= value data) ::nonportable)
-      [s data])))
-
-(defn- encode [value] (first (portable-pair value)))
+(defn- encode [value] (portable/encode value ::nonportable))
 
 (defn portable!
   "Cross the same EDN boundary for live and recovered data, dropping metadata."
   [value]
-  (second (portable-pair value)))
+  (portable/value! value ::nonportable))
 
 (defn- install! [conn]
   (own/install! conn)

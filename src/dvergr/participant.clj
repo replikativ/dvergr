@@ -2,9 +2,9 @@
   "Opt-in, local residents for a trusted controller. A controller may use
    a host-supplied journal for selected addresses. Discourse owns membership,
    delivery and cancellation. Keep callbacks pure and free of effects."
-  (:require [dvergr.agent.roster :as roster]
-            [dvergr.discourse :as d]
+  (:require [dvergr.discourse :as d]
             [dvergr.participant.journal :as journal]
+            [dvergr.portable :as data]
             [dvergr.runtime.host :as host]
             [org.replikativ.spindel.core :as sp]
             [sci.core :as sci]
@@ -14,8 +14,7 @@
   (when-not ok (throw (ex-info (name reason) {:type reason}))))
 
 (defn- portable [v]
-  (check (roster/data-value? v) ::nonportable)
-  v)
+  (data/value! v ::nonportable))
 
 (def ^:private ^:dynamic *callback* false)
 
@@ -54,8 +53,8 @@
       (check (journal/current? j (rooms room) a (get-in m [:ticket :generation])) ::stale))
     m))
 
-(defn- validate-policy [{:keys [rooms exports] :as c} [room :as a]
-                        {:keys [revision delegate questions fields initial observe answer] :as policy}]
+(defn- checked-policy [{:keys [rooms exports] :as c} [room :as a]
+                       {:keys [revision delegate questions fields initial observe answer] :as policy}]
   (check (keyword? revision) ::invalid-policy)
   (if delegate
     (let [grant (get exports [a delegate])]
@@ -64,10 +63,11 @@
                   (set? questions) (seq questions) (every? (:questions grant) questions)
                   (set? fields) (seq fields) (every? #(contains? (:schema grant) %) fields))
              ::denied)
-      (member c delegate))
+      (member c delegate)
+      policy)
     (do (check (and (= (set (keys policy)) #{:revision :initial :observe :answer})
                     (fn? observe) (fn? answer)) ::invalid-policy)
-        (portable initial))))
+        (assoc policy :initial (portable initial)))))
 
 (defn- fold [observe state event]
   (binding [*callback* true] (portable (observe state event))))
@@ -153,8 +153,7 @@
                                 (check (= (:generation old) (:generation before)) ::stale)
                                 (check (not (:active? before)) ::occupied))
                               (:program spec))))
-        policy (if j (journal/resolve-policy! j r a program) spec)
-        _ (validate-policy c a policy)
+        policy (checked-policy c a (if j (journal/resolve-policy! j r a program) spec))
         events (if j (:events before) (get-in @history [a :events]))
         snapshot (when-not (:delegate policy)
                    (reduce (partial fold (:observe policy)) (:initial policy) events))
@@ -172,9 +171,9 @@
                           :on-message
                           (fn [_ m]
                             (sp/task
-                              (when (and (= actor (:to m)) (= :user/message (:type m)))
-                                (when-let [token (host/blocking (receive! pending run m))]
-                                  (d/reply actor (:from m) token m)))))})))))
+                             (when (and (= actor (:to m)) (= :user/message (:type m)))
+                               (when-let [token (host/blocking (receive! pending run m))]
+                                 (d/reply actor (:from m) token m)))))})))))
           generation (:participant/incarnation joined)
           ticket (cond-> {:address a :revision (:revision policy) :generation generation}
                    j (assoc :program program))]
@@ -209,14 +208,14 @@
   "Retire this incarnation. A durable stop preserves observations and prevents restore."
   [c ticket]
   (controlled c
-    (fn []
-      (let [a (:address ticket) r (get-in c [:rooms (first a)])]
-        (check (= ticket (:ticket (member c a))) ::stale)
-        (when-let [j (get (:journals c) a)]
-          (let [before (journal/snapshot j r a)]
-            (check (= (:generation ticket) (:generation before)) ::stale)
-            (journal/transition! j r a before (random-uuid) nil)))
-        (retire! c ticket)))))
+              (fn []
+                (let [a (:address ticket) r (get-in c [:rooms (first a)])]
+                  (check (= ticket (:ticket (member c a))) ::stale)
+                  (when-let [j (get (:journals c) a)]
+                    (let [before (journal/snapshot j r a)]
+                      (check (= (:generation ticket) (:generation before)) ::stale)
+                      (journal/transition! j r a before (random-uuid) nil)))
+                  (retire! c ticket)))))
 
 (defn tell!
   "Fold once per address and observation ID. Reuse the ID on uncertain delivery."
