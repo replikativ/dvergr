@@ -1398,15 +1398,17 @@
         (let [now (java.util.Date.)]
           (->> (store/-list-runs room-store key {:status :running :limit 100000})
                (remove #(contains? @active (:run/id %)))
-               (keep (fn [r]
-                       (let [failed (assoc r
-                                           :run/status :failed
-                                           :run/updated-at now
-                                           :run/ended-at now
-                                           :run/reason orphaned-reason
-                                           :run/error "The process stopped while this Run was running")]
-                         (when (store/-store-run! room-store key failed)
-                           failed))))
+               (map (fn [r]
+                      (let [failed (assoc r
+                                          :run/status :failed
+                                          :run/updated-at now
+                                          :run/ended-at now
+                                          :run/reason orphaned-reason
+                                          :run/error "The process stopped while this Run was running")]
+                        (when-not (store/-store-run! room-store key failed)
+                          (throw (ex-info "Orphaned Run update was not acknowledged"
+                                          {:type ::orphan-write-failed :run/id (:run/id r)})))
+                        failed)))
                vec))))
     []))
 

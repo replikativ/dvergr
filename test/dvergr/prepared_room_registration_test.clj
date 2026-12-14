@@ -38,6 +38,7 @@
       {#'db/get-conn (constantly control)
        #'systems/room-ctxs contexts #'systems/room-hydration-errors errors
        #'systems/room-msgs-conn (constantly messages)
+       #'schema/close-orphaned-tool-calls! (constantly 0)
        #'rooms/room-store (constantly room-store)
        #'discourse/make-room (fn [options] (swap! makes inc) (make! options))}
       #(try
@@ -138,8 +139,7 @@
                      db/room-by-slug (fn [_] (dh/pull @control '[*] [:room/id id]))
                      systems/provision-room! (fn [_] {:room-ctx ctx})
                      systems/default-workspace (fn [& _] {:conn repository})
-                     run/reconcile-orphaned-runs! (fn [_] [])
-                     systems/msgs-conn-for-slug (fn [_] nil)]
+                     run/reconcile-orphaned-runs! (fn [_] [])]
          (rooms/hydrate-registry!)
          (is (zero? @makes) "Missing host attestation leaves a profiled legacy Room unloaded")
          (rooms/hydrate-registry! (host-policy (constantly true)))
@@ -157,8 +157,7 @@
        (with-redefs [db/all-rooms (constantly [row])
                      db/room-by-slug (constantly row)
                      systems/provision-room! (constantly {:room-ctx ctx})
-                     systems/msgs-conn-for-slug (constantly messages)
-                     schema/close-orphaned-tool-calls! (fn [_] (swap! events conj :tools))
+                     schema/close-orphaned-tool-calls! (fn [conn] (is (identical? messages conn)) (swap! events conj :tools))
                      run/reconcile-orphaned-runs! (fn [_] (swap! events conj :runs) [])
                      discourse/make-room (fn [opts] (swap! events conj :open) (construct opts))]
          (rooms/hydrate-registry!)
@@ -173,6 +172,30 @@
                   (select-keys @(:meta room) [:type :agent-ids :telegram-chat-id :chat-id])))
            (is (empty? @(:participants room)))))))))
 
+(deftest failed-reconciliation-leaves-the-room-closed-until-retry
+  (fixture
+   (fn [{:keys [id slug ctx control makes]}]
+     (let [row (dh/pull @control '[*] [:room/id id])
+           stage (atom :tools)
+           fail! #(when (= % @stage) (throw (ex-info "reconciliation failed" {:stage %})))]
+       (with-redefs [db/all-rooms (constantly [row])
+                     db/room-by-slug (constantly row)
+                     systems/provision-room! (constantly {:room-ctx ctx :existing? true})
+                     schema/close-orphaned-tool-calls! (fn [_] (fail! :tools))
+                     run/reconcile-orphaned-runs! (fn [_] (fail! :runs))]
+         (doseq [step [:tools :runs]]
+           (reset! stage step)
+           (rooms/hydrate-registry!)
+           (is (= step (:stage (ex-data (attempt #(rooms/register-prepared-room! id))))))
+           (is (= step (:stage (ex-data (attempt #(rooms/create-room! {:slug slug :parent-id false}))))))
+           (is (zero? @makes))
+           (is (nil? (registry/lookup (store/slug->room-id slug)))))
+         (reset! stage nil)
+         (let [room (rooms/register-prepared-room! id)]
+           (reset! stage :tools)
+           (is (identical? room (rooms/register-prepared-room! id))))
+         (is (= 1 @makes)))))))
+
 (deftest a-broken-store-does-not-block-a-later-legacy-room
   (fixture
    (fn [{:keys [id slug ctx control makes]}]
@@ -183,7 +206,6 @@
        (with-redefs [db/all-rooms (constantly [(assoc good :room/slug broken) good])
                      db/room-by-slug (constantly good)
                      systems/provision-room! (constantly {:room-ctx ctx})
-                     systems/msgs-conn-for-slug (constantly nil)
                      rooms/room-store (fn [world name]
                                         (swap! attempts conj name)
                                         (when (= broken name) (throw (ex-info "Unavailable" {})))

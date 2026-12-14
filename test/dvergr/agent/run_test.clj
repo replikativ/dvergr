@@ -329,6 +329,11 @@
         waiting (durable :waiting)
         live (run/start! room :live (d/message :alice :live "go") (live-ctx))]
     (try
+      (let [refusing (reify store/PRoomStore
+                       (-list-runs [_ _ _] [orphan])
+                       (-store-run! [_ _ _] false))]
+        (is (thrown-with-msg? Exception #"not acknowledged"
+                              (run/reconcile-orphaned-runs! (assoc room :store refusing)))))
       (let [failed (run/reconcile-orphaned-runs! room)]
         (is (= [(:run/id orphan)] (mapv :run/id failed)) "only the Run nothing owns")
         (let [stored (store/-load-run st :run-orphans (:run/id orphan))]

@@ -62,21 +62,30 @@
            agent-ids (assoc :agent-ids (set agent-ids))
            telegram-chat-id (assoc :telegram-chat-id telegram-chat-id))})
 
+(defn- reconcile-orphans! [{:keys [slug id store]}]
+  ;; Use the same connection that was prepared for admission. A failure
+  ;; leaves this room unloaded. A later hydration can retry both steps.
+  (schema/close-orphaned-tool-calls! (:conn store))
+  (let [orphans (agent-run/reconcile-orphaned-runs! {:id id :store store})]
+    (when (seq orphans)
+      (tel/log! {:level :info :id :rooms/orphaned-runs
+                 :data {:slug slug :runs (count orphans)}}
+                "Failed Runs the previous process left running"))))
+
 (defn- register-live-room!
-  [{:keys [slug type agent-ids] :as spec} room-ctx]
-  (let [store (when room-ctx (room-store room-ctx slug))]
-    (when-not store
-      (throw (ex-info (str "Room " slug " has no "
-                           (if room-ctx "messages store" "execution context") " after provisioning")
-                      {:slug slug :room-ctx? (some? room-ctx)})))
-    (tel/log! {:id :rooms/created :data {:slug slug}} "Room created")
-    ;; Creation and targeted registration supply explicit defaults and join
-    ;; participants. Boot hydration only reconstructs what was stored.
-    (let [spec (assoc spec :type (or type :internal) :agent-ids (or agent-ids #{}))
-          room (d/make-room (room-options spec room-ctx store))]
-      (doseq [aid (seq agent-ids)]
-        (discourse-join! room aid))
-      room)))
+  [{:keys [slug type agent-ids] :as spec} room-ctx store]
+  (when-not store
+    (throw (ex-info (str "Room " slug " has no "
+                         (if room-ctx "messages store" "execution context") " after provisioning")
+                    {:slug slug :room-ctx? (some? room-ctx)})))
+  (tel/log! {:id :rooms/created :data {:slug slug}} "Room created")
+  ;; Creation and targeted registration supply explicit defaults and join
+  ;; participants. Boot hydration only reconstructs what was stored.
+  (let [spec (assoc spec :type (or type :internal) :agent-ids (or agent-ids #{}))
+        room (d/make-room (room-options spec room-ctx store))]
+    (doseq [aid (seq agent-ids)]
+      (discourse-join! room aid))
+    room))
 
 ;; Process-native constructor coordination, never forkable application state.
 (defonce ^:private prepared-registration-lock (Object.))
@@ -175,17 +184,23 @@
        (if-let [existing (rreg/lookup id)]
          (if (same? existing) (srooms/bind-runtime-room! room-id existing)
              (throw (ex-info "Another Room incarnation is already registered" {:type ::foreign-registration :room/id room-id})))
-         (try
-           (let [room (register-live-room! (registration-spec row) ctx)]
-             (when-not (and (same? room) (identical? room (rreg/lookup id))
-                            (identical? ctx (srooms/room-ctx-for room-id)))
-               (throw (ex-info "Room registration did not preserve its canonical owner" {:type ::registration-mismatch})))
-             (srooms/bind-runtime-room! room-id room))
-           (catch Throwable error
-             (let [held (srooms/retain-room-registration-failure! room-id ctx error)]
-               (try (agent-run/close-room-admission! {:id id :ctx ctx})
-                    (catch Throwable fence-error (.addSuppressed held fence-error)))
-               (throw held)))))))))
+         ;; Before starting construction, recovery can safely be retried.
+         ;; Never reconcile an already live incarnation.
+         (let [store (room-store ctx slug)]
+           (when-not (identical? conn (:conn store))
+             (throw (ex-info "Prepared store changed" {:type ::invalid-messages :room/id room-id})))
+           (reconcile-orphans! {:id id :slug slug :store store})
+           (try
+             (let [room (register-live-room! (registration-spec row) ctx store)]
+               (when-not (and (same? room) (identical? room (rreg/lookup id))
+                              (identical? ctx (srooms/room-ctx-for room-id)))
+                 (throw (ex-info "Room registration did not preserve its canonical owner" {:type ::registration-mismatch})))
+               (srooms/bind-runtime-room! room-id room))
+             (catch Throwable error
+               (let [held (srooms/retain-room-registration-failure! room-id ctx error)]
+                 (try (agent-run/close-room-admission! {:id id :ctx ctx})
+                      (catch Throwable fence-error (.addSuppressed held fence-error)))
+                 (throw held))))))))))
 
 (defn create-room!
   "Create a new room: Datahike entity AND discourse.Room registration.
@@ -257,9 +272,13 @@
                                     "Room provisioning failed")
                           (throw (ex-info (str "Room " slug " could not be provisioned: " (ex-message t))
                                           {:slug slug :repo-source repo-source} t))))
-          room-ctx (:room-ctx prov)]
+          room-ctx (:room-ctx prov)
+          store (when room-ctx (room-store room-ctx slug))
+          id (rstore/slug->room-id slug)]
+      (when (and (:existing? prov) store (not (rreg/lookup id)))
+        (reconcile-orphans! {:id id :slug slug :store store}))
       (register-live-room! {:slug slug :title title :type type :parent-id parent-kw
-                            :telegram-chat-id telegram-chat-id :agent-ids agent-ids} room-ctx))
+                            :telegram-chat-id telegram-chat-id :agent-ids agent-ids} room-ctx store))
     (rstore/slug->room-id slug)))
 
 (defn- discard-forks!
@@ -358,25 +377,6 @@
       (throw (ex-info "Persistent Room is not ready for registration"
                       {:type ::not-ready :room/id room-id})))
     ctx))
-
-(defn- reconcile-orphans! [{:keys [ctx slug id store]}]
-  ;; Boot only, before constructing the Room and opening admission.
-  (try
-    (some-> (srooms/msgs-conn-for-slug ctx slug) (schema/close-orphaned-tool-calls!))
-    (catch Throwable t
-      (tel/log! {:level :warn :id :rooms/reconcile-tool-calls-failed
-                 :data {:slug slug :error (ex-message t)}}
-                "Could not close orphaned tool calls")))
-  (try
-    (let [orphans (agent-run/reconcile-orphaned-runs! {:id id :store store})]
-      (when (seq orphans)
-        (tel/log! {:level :info :id :rooms/orphaned-runs
-                   :data {:slug slug :runs (count orphans)}}
-                  "Failed Runs the previous process left running")))
-    (catch Throwable t
-      (tel/log! {:level :warn :id :rooms/reconcile-failed
-                 :data {:slug slug :error (ex-message t)}}
-                "Could not reconcile orphaned Runs"))))
 
 (defn- hydrate-one! [{:room/keys [slug] :as row} options]
   (when-not (rreg/lookup (rstore/slug->room-id slug))
