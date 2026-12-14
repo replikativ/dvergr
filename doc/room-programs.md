@@ -278,6 +278,41 @@ It exercises the same workflow writer from separate live connections.
 The protected boundary is admission. A remote call already authorized
 cannot be revoked by changing a database row.
 
+### Recoverable commands across two Datahike stores
+
+Use [room.commit](../src/dvergr/room/commit.clj) when the destination can
+write the entire decision and a receipt in one transaction. Ordinary
+same-store decisions can put the receipt directly in the journal.
+Keep external sends, model calls and other irreversible I/O outside
+transaction functions.
+
+1. The supervisor supplies an authenticated actor and a command UUID stable
+   across retries. The control writer binds this UUID within its workflow
+   to the intent and destination store and branch. Each delivery gets a
+   fresh section token. Replacement and release wait for resolution.
+2. The trusted preparation callback calls `write!` synchronously with a pure
+   function of the destination database returning `[tx-data result]`.
+   Authorization runs on that writer, including before receipt replay.
+   Eligibility and target revision checks belong in the transaction function.
+   Optional `:prepared` pins the first artifact fingerprint for a new write.
+3. The destination commits the domain update, command receipt and attempt
+   outcome together. On retry a matching receipt supplies the original
+   result. Reuse with changed intent conflicts.
+4. In recovery, read `(commit/pending @control workflow)`. Check the intent
+   and call `(commit/reconcile! control destination entry)` with that exact
+   entry. The destination returns the attempt outcome or writes a cancellation
+   that prevents a late commit. Control records the outcome and retires the
+   matching section in one transaction. A cancelled attempt says nothing
+   about earlier attempts of that command. Retry the same command ID to
+   recover a prior receipt.
+
+Only trusted supervisors may reconcile. A missing store, legacy opaque
+section or unknown outcome requires investigation. Never clear the fence
+on timeout. This protocol assumes durable, serialized writers and stable
+store identities. Independent rollback or a clone masquerading as the same
+store breaks those assumptions. [Tests](../test/dvergr/room/commit_test.clj)
+exercise both race orders and delayed recovery against a newer section.
+
 ## RP5. Search, review and activate
 
 A host can fork at an addressed checkpoint, supply observations or grades,
@@ -410,7 +445,7 @@ The [adapter checks](../test/dvergr/room/effect_test.clj) exercise exact-world
 admission, cancellation, physical join, stale output and replacement. A
 caller waiting for a result and the Run funding it can have different owners.
 
-Open work includes multi-machine failover, recovery of interrupted exclusive sections,
-cross-store reconciliation, general checkpoint migration and authenticated
+Open work includes multi-machine failover, recovery of legacy opaque sections,
+nontransactional destinations, general checkpoint migration and authenticated
 whole-room review. The examples exercise continuation resampling and
 organizational design selection separately.
