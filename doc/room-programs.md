@@ -299,7 +299,10 @@ not provide general room adoption or cross-process fencing.
 The cross-checkout acceptance suite is described in Simmis `doc/room-contracts.md`.
 The [replay tests](../test/dvergr/replay_contract_test.clj) cover concurrent
 claims within one process. Durable occurrence identity and recovery remain open
-under RP4. The remaining separate gap check covers bounded-work cancellation.
+under RP4. Spindel `1f773352` on the bounded-work branch checks that a
+cancelled capacity waiter can join while the processor remains full. The
+three initial regressions now run in the regular acceptance groups.
+Dvergr still uses its own room-scoped SCI work controller.
 
 The [batch checks](../test/dvergr/runtime/group_commit_bus_test.clj) cover
 pre-existing IDs, lost acknowledgements, failed writes and short responses.
