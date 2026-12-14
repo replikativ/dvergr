@@ -252,13 +252,31 @@ claims within one process. Durable occurrence identity and recovery remain open
 under RP4. Separate gap checks cover observation and bounded-work cancellation.
 
 The [batch checks](../test/dvergr/runtime/group_commit_bus_test.clj) cover
-positional results, including a missing tail. If a batch throws without
-reporting any results, the bus still assumes that every duplicate on retry
-was written by that batch. A duplicate already in the store before admission
-makes this assumption unsafe under M6. The [hydration checks](../test/dvergr/prepared_room_registration_test.clj)
-verify that orphan reconciliation runs before admission. Exceptions during
-reconciliation still produce warnings and allow startup to continue, so these
-checks do not establish R4 under a reconciliation failure.
+pre-existing IDs, lost acknowledgements, failed writes and short responses.
+Datahike records one host-generated `:message/write-id` per store call on the
+envelopes it inserts. Transaction retries reuse that ID. Fresh calls cannot
+claim an earlier insert. Older envelopes require no backfill. Install the
+updated chat schema before writing. The bus can recover an ambiguous batch
+retry from an immutable pre-write snapshot under a single room writer.
+A custom hook without a snapshot must report its own committed writes.
+This is M6 message delivery evidence, independent of RP4 effect identity.
+
+The [registration checks](../test/dvergr/prepared_room_registration_test.clj)
+exercise startup, targeted registration and re-opening a provisioned slug.
+A failed reconciliation leaves the room unloaded. Retrying recovery can
+open it once both steps succeed. An already live incarnation skips recovery.
+The [Run checks](../test/dvergr/agent/run_test.clj) include refused orphan
+writes, live ownership and waiting Runs.
+
+The [harness checks](../test/dvergr/discourse/llm_budget_test.clj) exercise
+compaction alongside a turn. Both scheduling strategies use history capacity
+after tool schemas, system text and an explicit output cap. The final
+formatted request check remains an estimate. The
+[funded cancellation check](../test/dvergr/agent/sci_program_test.clj)
+holds native work open after interruption. It checks grant custody before
+join and separately checks execution, world settlement, wallet closure and
+the balance after release. [Resume funding](../test/dvergr/agent/resume_funding_test.clj)
+covers pending closure and the previous grant's return after recovery.
 
 Open work includes a native owned effect adapter, durable multi-owner fencing,
 cross-store reconciliation, general checkpoint migration and authenticated
