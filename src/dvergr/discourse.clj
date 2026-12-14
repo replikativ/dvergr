@@ -380,7 +380,8 @@
      (cond-> {:ctx ctx :spawn #(room-scope/spawn! ctx owner %)}
        store (assoc :durable-append! (partial append-message! store conversation-id))
        (and store (= :room scope))
-       (assoc :durable-append-batch! (partial append-messages! store conversation-id))
+       (assoc :durable-append-batch! (partial append-messages! store conversation-id)
+              :durable-id-snapshot (partial rstore/message-id-snapshot store conversation-id))
        (seq history) (assoc :history history)
        peer (assoc :relay-to  peer
                    :relay-tag {:dvergr/origin room-id

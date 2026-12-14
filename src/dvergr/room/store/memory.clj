@@ -17,6 +17,11 @@
    value attempts))
 
 (defrecord MemoryStore [state]
+  store/PMessageSnapshot
+  (-message-id-snapshot [_ room-id]
+    (let [messages (get-in @state [:messages room-id])]
+      (fn [id] (some #(= id (:id %)) messages))))
+
   ;; state atom shape:
   ;;   {:rooms     {room-id metadata}
   ;;    :messages  {room-id [msg ...] (chronological)}

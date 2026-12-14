@@ -107,7 +107,7 @@
 (defn- message->entity
   "Convert a discourse.Message (or message-shaped map) to a Datahike
    message entity tied to the given chat-id."
-  [chat-id msg]
+  [chat-id msg write-id]
   (let [msg          (store/normalize-message-thread msg)
         content      (str (:content msg))
         msg-id       (:id msg)
@@ -122,6 +122,7 @@
                          (some-> (:from msg) name)
                          "unknown")]
     (cond-> {:message/id         msg-id
+             :message/write-id   write-id
              :message/chat       [:chat/id chat-id]
              :message/role       role
              :message/content    content
@@ -174,6 +175,14 @@
       ;; Interleaved-thinking trace from a reasoning-model reply, so it survives
       ;; rehydration and is fed back to the model (see room-context seeding).
       (seq (:reasoning metadata))  (assoc :message/reasoning (:reasoning metadata)))))
+
+(defn- write-status
+  "Each logical store call chooses a new write ID. The transaction retry
+   reuses it. An older envelope without a write ID is always a duplicate."
+  [db write-id id]
+  (if-let [entity (dh/entity db [:message/id id])]
+    (if (= write-id (:message/write-id entity)) :inserted :duplicate)
+    :failed))
 
 (defn- store-message-if-absent
   "Transaction function implementing PRoomStore first-write-wins atomically.
@@ -1147,6 +1156,12 @@
             :else (recur pred (conj seen pred-id))))))))
 
 (defrecord DatahikeStore [conn artifacts]
+  store/PMessageSnapshot
+  (-message-id-snapshot [_ _]
+    ;; The same global unique key used by -store-messages!.
+    (let [db @conn]
+      (fn [id] (dh/entity db [:message/id id]))))
+
   store/PRoomStore
 
   (-store-room! [_ room-id metadata]
@@ -1250,7 +1265,8 @@
           (let [_ (schema/ensure-tool-use-schemas!
                    conn (get-in msg [:metadata :tool-uses]))
                 chat-id (:chat/id ent)
-                entity  (message->entity chat-id msg)]
+                write-id (random-uuid)
+                entity  (message->entity chat-id msg write-id)]
           ;; One durability policy (surface + retry-once + dead-letter) instead
           ;; of the old catch-and-silently-drop — a lost message is now visible
           ;; and recoverable, not swallowed at :warn. The transaction function
@@ -1263,10 +1279,7 @@
                      {:db/id [:chat/id chat-id]
                       :chat/updated-at (java.util.Date.)}]]
                    {:op :store-message :room-id room-id :msg-id (:id msg)})]
-              (cond
-                (false? report) :failed
-                (seq (:tx-data report)) :inserted
-                :else :duplicate))))
+              (write-status (or (:db-after report) @conn) write-id (:id msg)))))
         (do
           (tel/log! {:level :error :id :room-store/datahike-missing-room
                      :data {:room-id room-id :msg-id (:id msg)}}
@@ -1762,24 +1775,20 @@
               (doseq [m fresh]
                 (schema/ensure-tool-use-schemas! conn (get-in m [:metadata :tool-uses])))
               (let [touch {:db/id [:chat/id chat-id] :chat/updated-at (java.util.Date.)}
+                    write-id (random-uuid)
                     report (persist/persist-tx-result!
                             conn
                             (vec (for [m fresh]
-                                   [:db.fn/call store-message-if-absent (message->entity chat-id m) touch]))
+                                   [:db.fn/call store-message-if-absent (message->entity chat-id m write-id) touch]))
                             {:op :store-messages :room-id room-id :msg-id (mapv :id fresh)})]
-                (if (false? report)
-                  (mapv (constantly :failed) msgs)
-                  (let [before (:db-before report)
-                        inserted (into #{} (comp (map :id)
-                                                 (filter #(and (nil? (dh/entity before [:message/id %]))
-                                                               (dh/entity (:db-after report) [:message/id %]))))
-                                       fresh)]
-                    ;; the first occurrence of an inserted id is :inserted
-                    (first (reduce (fn [[out claimed] m]
-                                     (if (and (inserted (:id m)) (not (claimed (:id m))))
-                                       [(conj out :inserted) (conj claimed (:id m))]
-                                       [(conj out :duplicate) claimed]))
-                                   [[] #{}] msgs))))))))
+                (let [after (or (:db-after report) @conn)
+                      statuses (into {} (map (fn [{:keys [id]}]
+                                               [id (write-status after write-id id)])) fresh)]
+                  ;; A repeated ID claims its insert at its first position.
+                  (first (reduce (fn [[out remaining] {:keys [id]}]
+                                   (let [s (get remaining id :duplicate)]
+                                     [(conj out s) (if (= :inserted s) (dissoc remaining id) remaining)]))
+                                 [[] statuses] msgs)))))))
         (do
           (tel/log! {:level :error :id :room-store/datahike-missing-room
                      :data {:room-id room-id :msg-ids (mapv :id msgs)}}

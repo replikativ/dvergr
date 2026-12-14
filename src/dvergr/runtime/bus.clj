@@ -103,6 +103,7 @@
             ;; optional (fn [msgs]) → one status per message: several posts in one
             ;; durable write (group commit, see `post!`)
             durable-append-batch!
+            durable-id-snapshot
             ;; group commit: posts admitted but not yet durable and on the log, in
             ;; post order, and the lock one committer at a time holds
             pending
@@ -285,6 +286,9 @@
                         store append here (idempotent by :id at the
                         store layer). A throw fails the post loudly.
      :durable-append-batch! — optional (fn [msgs]) → statuses (group commit)
+     :durable-id-snapshot — (fn [msgs]) → ID predicate over the pre-write store.
+                        Required to recover lost batch acknowledgements as
+                        inserts. Without evidence, duplicates stay duplicates.
      :history         — entries the log starts with, never delivered (a
                         `:none` fork's copy of its parent's log)
      :relay-to        — another Bus to mirror every message into
@@ -295,13 +299,13 @@
      :spawn           — (fn [f]) runs `f`, which creates the relay task, in
                         the owning room's scope (`dvergr.runtime.room-scope`);
                         default: the root scope of `:ctx`"
-  [{:keys [ctx durable-append! durable-append-batch! history relay-to relay-tag spawn]}]
+  [{:keys [ctx durable-append! durable-append-batch! durable-id-snapshot history relay-to relay-tag spawn]}]
   (assert ctx ":ctx (the owning world) is required")
   (let [history (vec history)
         journal (atom {:entries history})
         snapshot (spindel/with-world ctx
                    (spindel/atom {:entries history :changed (spindel/deferred ctx)}))
-        b (->Bus ctx journal snapshot history durable-append! durable-append-batch!
+        b (->Bus ctx journal snapshot history durable-append! durable-append-batch! durable-id-snapshot
                  (atom []) (java.util.concurrent.locks.ReentrantLock.) (atom [])
                  (java.util.concurrent.atomic.AtomicBoolean. false)
                  (atom (zipmap (keep :id history) (repeat :committed)))
@@ -354,10 +358,9 @@
    of the batch was written: retried after a later message, it would be
    durable after it, out of post order; it fails instead.
 
-   A batch that threw may have written some of its messages before it threw:
-   their retry reads them back as `:duplicate`. Admission keeps an id from
-   being admitted twice in this process, so such a duplicate was written by
-   this batch: its status is `::written` (published like an insert)."
+   A lost acknowledgement can hide a committed prefix. Under the room's
+   single writer, only IDs absent from the pre-write snapshot can be
+   attributed to this batch. An empty live log says nothing about history."
   [bus msgs]
   (let [one (fn [m] (try (if-let [append! (:durable-append! bus)]
                            (append! m)
@@ -368,16 +371,22 @@
                          (catch Throwable t t)))
         failed? (fn [s] (or (= :failed s) (false? s) (instance? Throwable s)))]
     (if-let [batch! (and (next msgs) (:durable-append-batch! bus))]
-      (let [statuses (try (vec (batch! msgs)) (catch Throwable _ nil))]
-        (if (and statuses (= (count statuses) (count msgs)))
-          ;; keep what the batch wrote: retrying a written message would read
-          ;; it back as a duplicate and never publish it
-          (let [last-written (reduce-kv (fn [acc i s] (if (failed? s) acc i)) -1 statuses)]
-            (into [] (map-indexed (fn [i [m s]] (if (and (failed? s) (> i last-written)) (one m) s)))
-                  (map vector msgs statuses)))
-          ;; the batch threw: nothing of it is known written, and what it did
-          ;; write comes back as a duplicate
-          (mapv #(let [s (one %)] (if (= :duplicate s) ::written s)) msgs)))
+      (let [prior (when-let [snapshot (:durable-id-snapshot bus)] (snapshot msgs))
+            reported (try (vec (batch! msgs)) (catch Throwable _ nil))
+            statuses (if (= (count reported) (count msgs))
+                       reported
+                       (vec (repeat (count msgs) :failed)))
+            ;; Keep reported writes. Retry only the failed suffix, in order.
+            last-written (reduce-kv (fn [acc i s] (if (failed? s) acc i)) -1 statuses)]
+        (mapv (fn [i msg s]
+                (if (and (failed? s) (> i last-written))
+                  (let [result (one msg)]
+                    (if (and (= :duplicate result) prior (not (prior (:id msg))))
+                      ::written
+                      result))
+                  ;; A reported duplicate may belong to a concurrent writer.
+                  s))
+              (range) msgs statuses))
       (mapv one msgs))))
 
 (defn- refresh! [{:keys [world journal snapshot]}]

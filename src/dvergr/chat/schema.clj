@@ -96,6 +96,11 @@
     :db/cardinality :db.cardinality/one
     :db/doc "Unique identifier for message"}
 
+   {:db/ident :message/write-id
+    :db/valueType :db.type/uuid
+    :db/cardinality :db.cardinality/one
+    :db/doc "Room store write that inserted this envelope, stable across transaction retries"}
+
    {:db/ident :message/chat
     :db/valueType :db.type/ref
     :db/cardinality :db.cardinality/one

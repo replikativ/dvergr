@@ -132,6 +132,17 @@
     "Every checkpoint this Room's rows hold, read from one database value:
      `{:basis-t t :held {checkpoint-id {:run holder :status s :ended-at d}}}`."))
 
+(defprotocol PMessageSnapshot
+  "Capture a stable ID predicate before a group commit, without scanning history."
+  (-message-id-snapshot [store room-id]))
+
+(defn message-id-snapshot [store room-id msgs]
+  (if (satisfies? PMessageSnapshot store)
+    (-message-id-snapshot store room-id)
+    ;; Other stores can use the bounded exact-ID projection.
+    (into #{} (map :id) (-list-messages store room-id {:message-ids (mapv :id msgs)
+                                                       :limit (count msgs)}))))
+
 (defprotocol PMessageBatchStore
   "Several messages of one Room in one durable write, in order."
   (-store-messages! [store room-id msgs]

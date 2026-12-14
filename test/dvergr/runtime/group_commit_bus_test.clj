@@ -85,14 +85,41 @@
     (try
       (rstore/-store-room! st room-id {:slug "batch-room" :title "T"})
       (rstore/-store-message! st room-id (msg a))
-      (let [tx (:max-tx @conn)]
+      (let [tx (:max-tx @conn)
+            prior (rstore/message-id-snapshot st room-id [(msg a) (msg b)])]
         (is (= [:duplicate :inserted :inserted :duplicate]
                (rstore/store-messages! st room-id [(msg a) (msg b) (msg c) (msg b)]))
             "an existing id and a repeated one are duplicates")
+        (is (prior a))
+        (is (not (prior b)))
         (is (= (inc tx) (:max-tx @conn)) "one transaction for the batch"))
       (is (= #{(str a) (str b) (str c)}
              (set (map :content (rstore/-list-messages st room-id {})))))
+      (let [transact dh/transact
+            attempts (atom 0)
+            fresh (msg (random-uuid))]
+        (with-redefs [dh/transact (fn [conn tx]
+                                    (let [report (transact conn tx)]
+                                      (when (= 1 (swap! attempts inc))
+                                        (throw (ex-info "acknowledgement lost" {})))
+                                      report))]
+          (is (= [:duplicate :inserted]
+                 (rstore/store-messages! st room-id [(msg a) fresh])))
+          (is (= 2 @attempts))
+          (reset! attempts 0)
+          (let [single (msg (random-uuid))]
+            (is (= :inserted (rstore/-store-message! st room-id single)))
+            (is (= 2 @attempts))
+            (is (= :duplicate (rstore/-store-message! st room-id single))))))
       (finally (dh/release conn)))))
+
+(deftest an-authoritative-duplicate-wins-over-the-preflight-snapshot
+  (let [b (new-bus {:durable-id-snapshot (constantly #{})
+                    :durable-append-batch! (constantly [:duplicate :inserted])})
+        msgs (mapv #(d/message :human nil %) ["other writer" "ours"])]
+    (doseq [done (bus/enqueue-all! b msgs)]
+      (bus/await-post! b done))
+    (is (= [(:id (second msgs))] (mapv :id (bus/log b))))))
 
 (deftest room-batch-statuses-follow-event-positions
   (let [store (memory/make)
@@ -108,6 +135,42 @@
       (is (= :duplicate (durable-append! b)))
       (is (= [(:id a) (:id b)] (mapv :id (d/messages room))))
       (finally (d/close-room! room)))))
+
+(deftest lost-acknowledgement-distinguishes-history-from-a-committed-prefix
+  (let [room (d/make-room {:id :lost-ack :ctx (rctx/world) :store (memory/make)})
+        b (:bus room)
+        [prior fresh tail :as msgs] (mapv #(d/message :human nil %) ["old" "new" "tail"])
+        write! rstore/store-messages!]
+    (try
+      (rstore/-store-message! (:store room) (:id room) prior)
+      (with-redefs [rstore/store-messages!
+                    (fn [store id batch]
+                      (write! store id (take 2 batch))
+                      (throw (ex-info "lost acknowledgement" {})))]
+        (doseq [done (bus/enqueue-all! b msgs)]
+          (bus/await-post! b done)))
+      (is (= (mapv :id msgs) (mapv :id (d/messages room))))
+      (is (= [(:id fresh) (:id tail)] (mapv :id (d/log room))))
+      (finally (d/close-room! room)))))
+
+(deftest lost-status-after-a-failed-or-short-reply
+  (doseq [mode [:short :failed]]
+    (let [room (d/make-room {:id mode :ctx (rctx/world) :store (memory/make)})
+          b (:bus room)
+          [old fresh :as msgs] (mapv #(d/message :human nil %) ["old" "fresh"])
+          write! rstore/store-messages!]
+      (try
+        (rstore/-store-message! (:store room) mode old)
+        (with-redefs [rstore/store-messages!
+                      (fn [store id batch]
+                        (let [results (write! store id batch)]
+                          (case mode
+                            :short (pop results)
+                            :failed [:failed :failed])))]
+          (doseq [done (bus/enqueue-all! b msgs)]
+            (bus/await-post! b done)))
+        (is (= [(:id fresh)] (mapv :id (d/log room))) (name mode))
+        (finally (d/close-room! room))))))
 
 (deftest a-short-status-vector-cannot-publish-an-unwritten-message
   (let [room (d/make-room {:id :short-batch :ctx (rctx/world) :store (memory/make)})
@@ -311,7 +374,8 @@
   ;; process never put on the log, so they are published (review item 3)
   (let [written (atom #{}) entered (promise) release (promise) first? (atom true)
         one (fn [m] (if (contains? @written (:id m)) :duplicate (do (swap! written conj (:id m)) :inserted)))
-        b (new-bus {:durable-append! (fn [m] (when (compare-and-set! first? true false) (deliver entered true) @release) (one m))
+        b (new-bus {:durable-id-snapshot (fn [_] @written)
+                    :durable-append! (fn [m] (when (compare-and-set! first? true false) (deliver entered true) @release) (one m))
                     :durable-append-batch! (fn [msgs] (run! one msgs) (throw (ex-info "acknowledgement lost" {})))})
         msgs (mapv #(hash-map :id (random-uuid) :to :x :content %) (range 4))
         errors (post-behind-a-held-commit! b entered release msgs)
