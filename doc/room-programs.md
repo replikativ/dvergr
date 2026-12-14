@@ -215,8 +215,9 @@ and the generation check under one serialization boundary.
 A stream continuation can resume in a live world. Restart reconstructs a
 new owner from portable records. A stopped LLM Run uses R11's successor
 claim. Live handles, interpreter heaps, model credentials and grants are
-excluded from durable data. The single-owner journal experiment needs a
-durable fencing mechanism before concurrent supervisors can take over.
+excluded from durable data. The serial stream and its durable
+workflow have different lifetimes. The first must be joined in its own
+process. The second can survive a process failure.
 
 ### Local serial delivery
 
@@ -242,8 +243,40 @@ the preceding result. It holds no business data or durable cursor of its own.
 
 The [lifecycle tests](../test/dvergr/room/delivery_test.clj) cover terminal
 streams, deadlines, rejected replies, self-join refusal and retryable cleanup.
-The local fence cannot exclude a second process. RP4 still requires a durable
-owner generation for that deployment.
+The local fence cannot exclude a second process.
+
+### Durable replacement on Datahike
+
+[Workflow ownership](../src/dvergr/room/ownership.clj) gives the journal
+writer a generation to check inside each transaction. Use one authoritative
+database with writer fencing appropriate to the deployment. The
+[ownership tests](../test/dvergr/room/ownership_test.clj) race two replacements
+from the same generation and check conditional release.
+
+* Ordinary open requires an inactive workflow. A trusted supervisor may
+  replace exactly the generation it observed, with the same program basis.
+  A mismatch requires a new decision. Never loop by fetching a fresher token.
+* The new worker reconstructs from committed events. An old worker cannot
+  append, release the successor, or acquire another attempt. Stop and join
+  the old worker separately when it is reachable.
+* A stable operation UUID reserves one attempt across generations. The
+  writer separately admits the charge and dispatch in order. Each step
+  checks the generation and the preceding phase. The ledger receipt is
+  evidence of payment. A dispatch admission can still be followed by a
+  crash before the provider sees the request.
+* Work admitted before replacement may finish later. Preserve an answer
+  as evidence under the original ID, digest and payer. Only the current
+  generation may publish a result. An unresolved attempt blocks retry,
+  including when there is no proof of spending.
+* A synchronous write to another store can exclude replacement with
+  `exclusive!`. If the process dies in that section, reconcile the other
+  store before clearing the block. There is no timed unlock or atomic
+  transaction across stores.
+
+The two-JVM check in Simmis uses a shared file store with machine fencing.
+It exercises the same workflow writer from separate live connections.
+The protected boundary is admission. A remote call already authorized
+cannot be revoked by changing a database row.
 
 ## RP5. Search, review and activate
 
@@ -377,7 +410,7 @@ The [adapter checks](../test/dvergr/room/effect_test.clj) exercise exact-world
 admission, cancellation, physical join, stale output and replacement. A
 caller waiting for a result and the Run funding it can have different owners.
 
-Open work includes durable multi-owner fencing,
+Open work includes multi-machine failover, recovery of interrupted exclusive sections,
 cross-store reconciliation, general checkpoint migration and authenticated
 whole-room review. The examples exercise continuation resampling and
 organizational design selection separately.
