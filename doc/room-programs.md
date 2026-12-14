@@ -148,6 +148,51 @@ the waiting reason to budget exhaustion. The listening participant owns
 publication. A bounded hire returns its value to the caller and records
 continuation checkpoints between steps.
 
+### Communicating on the room bus
+
+Use [communication/join!](../src/dvergr/room/communication.clj) to join a
+reviewed SCI program as a participant. The [coordinator example](../resources/dvergr/room/examples/coordinator.sci)
+accepts an assignment, sends it to a reviewer and reports the result to
+the host. The host may be another agent. With a running room and host
+participant, the following installs the two other participants.
+
+```clojure
+(require '[clojure.java.io :as io]
+         '[dvergr.discourse :as d]
+         '[dvergr.room.communication :as comm])
+
+(d/join room (d/echo :reviewer))
+(comm/join! room {:id :coordinator
+                  :receive-from #{:host :reviewer}
+                  :routes {:reviewer :reviewer :host :host}
+                  :source (slurp (io/resource "dvergr/room/examples/coordinator.sci"))})
+(d/post! room (d/message :host :coordinator "Check the draft"))
+```
+
+The ordinary bus owns order, direct and broadcast delivery, subscriptions
+and history. The joined participant stays alive until `d/leave` or room
+close. Each accepted message runs a fresh task with a one-event `inbox`.
+Transient SCI bindings end with that task. Return `{:reply text}` for the
+native threaded reply or nil for silence. A send returns the posted UUID,
+so explicitly return nil when a send is the last action. A local send
+keeps the incoming thread. The program receives scalar envelope fields
+only. It cannot set the sender, reply parent, provenance or Run identity.
+
+A host route such as `{:review {:room child :to :reviewer}}` lets SCI
+call `(room/send :review text)`. The host fixes the target room instance
+and recipient. The existing `:room/post` authority check, both rooms'
+effect handlers and the program world's handlers still apply. A crossing
+starts a new thread in the destination. A return message requires its own
+route and authority, for example membership in the parent. No grant is
+cloned into a fork. See the [round-trip tests](../test/dvergr/room/communication_test.clj).
+
+`:receive-from` filters the sender field of an already admitted message.
+The host remains responsible for authenticating external inputs. A send
+can cause work in another participant under that participant's own
+admission policy. Sending grants no model steps. A committed send survives
+a later failure of the source task. Crash-safe retry of the whole handler
+still requires a durable obligation and reconciliation of prior sends.
+
 ### Exercising the SCI speaker
 
 The listener keeps its inbox open across messages. Each admitted trigger
@@ -156,9 +201,21 @@ gets its own Run. A trusted host may install `:open-turn!` on
 keep state between exchanges. Existing stateless adapters can continue
 using `:run-turn-fn`.
 
+Pass `:communication {:routes {:supervisor :manager}}` to
+`sci-speaker/open!` to enable the same `room/send` operation and a
+separate `messages` stream. Use `:communication {}` for read access alone.
+The first permit follows the trigger envelope. Before later permits the
+host appends newly included messages in fold order. Queued or ignored
+messages stay out. Wait for the next permit before consuming a correction
+scheduled for that boundary. A replacement activation sees the turn's
+included history again. The program should avoid repeating prior sends.
+The original sender is reserved for verified reply publication even if a
+route names it. A speaker can notify a supervisor and pause without calling
+the model.
+
 | Boundary | Contract |
 |---|---|
-| Open | On first demand the host receives `:room`, `:actor`, `:message`, `:run-id` and `:chat-ctx`. It returns `:close!` and exactly one of `:program!` or `:exchange!`. It must unwind a partially failed open. |
+| Open | On first demand the host receives `:room`, `:actor`, `:message`, `:run-id`, `:chat-ctx` and an `:included` reader. It returns `:close!` and exactly one of `:program!` or `:exchange!`. It must unwind a partially failed open. |
 | Exchange | The listener passes the current options for **one** exchange. The program must request another admission. Legacy exchanges use the native continuation policy. The listener records activity, applies pending attention and checks limits again. |
 | Close | Join outstanding work and settle grants before returning. Successful cleanup precedes reply publication. The Run finisher handles interrupted turns after physical join. Both paths share one close result. |
 

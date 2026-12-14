@@ -3,6 +3,7 @@
    authorized exchange and retains all funding and provider capabilities."
   (:require [dvergr.chat.context :as chat]
             [dvergr.chat.outcome :as outcome]
+            [dvergr.room.communication :as communication]
             [dvergr.room.effect :as effect]
             [dvergr.room.program :as program]
             [dvergr.room.speaker :as speaker]
@@ -44,10 +45,10 @@
            (and (contains? observed :terminal) (= value (:terminal observed))) value
            :else (throw (ex-info "Unconfirmed speaker result" {})))))}))
 
-(defn- start! [{:keys [room run-id actor message] ctx :chat-ctx}
-               {:keys [source preference exchange! limit]} activation policy]
+(defn- start! [{:keys [room run-id actor message] ctx :chat-ctx :as session}
+               {:keys [source preference exchange! limit communication]} activation policy]
   ;; The listener issues one permit, then waits for a gap or termination.
-  ;; Only the trigger crosses into SCI. Options stay with the host.
+  ;; The permit stream stays separate from the opt-in message projection.
   (let [trigger (:id message)
         permit (atom nil)
         results (java.util.concurrent.LinkedBlockingQueue.)
@@ -69,8 +70,13 @@
                                       :accept! (fn [request]
                                                  (request! request)
                                                  (.add results ::speaker/request))}}}
-        {:keys [world events task] signal :preference}
-        (program/open! {:source source :preference (when-not (fn? preference) preference) :grant grant})]
+        grant (if communication
+                (update grant :operations merge (communication/sends session (:routes communication)))
+                grant)
+        delivered (volatile! 0)
+        {:keys [world events task messages] signal :preference}
+        (program/open! {:source source :messages? (boolean communication)
+                        :preference (when-not (fn? preference) preference) :grant grant})]
     (try
       (sp/on-joined task #(.add results :joined))
       {:world world :policy policy
@@ -80,6 +86,11 @@
                    (when (fn? preference) (reset! signal (preference ctx)))
                    (when-not (compare-and-set! permit nil opts)
                      (throw (ex-info "Speaker boundary already open" {})))
+                   (when messages
+                     (let [inputs (if-let [included (:included session)] (included) [message])]
+                       (doseq [m (subvec inputs @delivered)]
+                         (sp/append! messages (communication/envelope m)))
+                       (vreset! delivered (count inputs))))
                    (sp/append! events trigger)
                    (case (.take results)
                      ::speaker/request ::speaker/request

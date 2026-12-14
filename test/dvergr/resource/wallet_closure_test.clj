@@ -204,7 +204,7 @@
     (loop []
       (cond
         (cancelled?) (throw (java.util.concurrent.CancellationException. "Steered"))
-        (and (#{:include :correct-and-pause} scenario) (ready?)) nil
+        (and (#{:include :feedback :correct-and-pause} scenario) (ready?)) nil
         (> (System/currentTimeMillis) deadline) (throw (ex-info "Steering was not observed" {}))
         :else (do (Thread/sleep 5) (recur))))))
 
@@ -219,6 +219,27 @@
         calls (atom [])
         perform! effects/perform!
         source (case scenario
+                 :feedback
+                 "(require '[org.replikativ.spindel.core :as sp] '[room :as room])
+                  (sp/task (let [[id tail] (sp/await inbox)
+                                 [trigger rest-messages] (sp/await messages)]
+                             (room/perform :exchange [id 0])
+                             (room/perform :request [id 1])
+                             (sp/await tail)
+                             (let [[correction _] (sp/await rest-messages)]
+                               (when (= (:id trigger) (:in-reply-to correction))
+                                 (room/send :supervisor (:content correction)))
+                               :paused)))"
+                 :bypass
+                 "(require '[org.replikativ.spindel.core :as sp] '[room :as room])
+                  (sp/task (sp/await inbox) (room/send :supervisor \"unconfirmed\") :paused)"
+                 :notify
+                 "(require '[org.replikativ.spindel.core :as sp] '[room :as room])
+                  (sp/task (let [[id _] (sp/await inbox) [trigger _] (sp/await messages)]
+                             (when (and (= id (:id trigger)) (= :human (:from trigger))
+                                        (nil? (:metadata trigger)))
+                               (room/send :supervisor (:content trigger)))
+                             :paused))"
                  (:forged :repeat :pause-after-tool :skip-request :wrong-request)
                  (str "(require '[org.replikativ.spindel.core :as sp] '[room :as room])
                        (sp/task (let [[id _] (sp/await inbox)]
@@ -247,7 +268,11 @@
                    (if (pos? corrections) :pause :advance)))
                :advance)
         drive (speaker/funded-turn room (when (= driver :sci) source) mode
-                                   {dispatch units} (if (#{:limit :switch-limit} scenario) 1 4))
+                                   {dispatch units} (if (#{:limit :switch-limit} scenario) 1 4)
+                                   (case scenario
+                                     (:feedback :notify) {:routes {:supervisor :manager}}
+                                     :bypass {:routes {:supervisor :human}}
+                                     nil))
         request! (fn [_]
                    (let [id (:run-id resource/*model-scope*)]
                      (swap! calls conj id)
@@ -282,7 +307,7 @@
                         (throw (ex-info "Missing provider stall watch" {})))
                       (swap! requests conj {:model model :messages messages})
                       (binding [gateway/*request-fn* request!] (gateway/request! request))
-                      (when (and (= 1 (count @calls)) (#{:include :correct-and-pause :restart :switch :switch-limit} scenario))
+                      (when (and (= 1 (count @calls)) (#{:include :feedback :correct-and-pause :restart :switch :switch-limit} scenario))
                         (speaker-steer! room trigger scenario cancel?))
                       (if (and (= 1 (count @calls)) (not (#{:silent :cancel} scenario)))
                         {:content "intermediate" :usage {} :stop-reason :tool-use
@@ -292,7 +317,7 @@
         (spindel/with-world (:ctx room)
           (d/join room (llm/llm-agent {:id :speaker :spec {:provider :test :model "stub"}
                                        :tools #{} :compaction {:auto? false}
-                                       :attention-policy (if (#{:include :correct-and-pause} scenario)
+                                       :attention-policy (if (#{:include :feedback :correct-and-pause} scenario)
                                                            (fn [_] (attention/decision
                                                                     {:memory :include :control :continue
                                                                      :at :next-safe-boundary :reason :test/correct}))
@@ -348,6 +373,9 @@
             (is (= {} (resource/run-balance room id))))
           (is (empty? (stranded room)))
           (case scenario
+            (:feedback :notify)
+            (is (= [[:manager (if (= :feedback scenario) "use the correction" "verify") id (:id trigger)]]
+                   (mapv (juxt :to :content #(get-in % [:metadata :run-id]) :in-reply-to) replies)))
             (:success :include :restart :switch)
             (is (= [["answer" id (:id trigger)]]
                    (mapv (juxt :content #(get-in % [:metadata :run-id]) :in-reply-to) replies)))
@@ -377,6 +405,11 @@
 
 (defn- exercise-speaker! [scenario status calls]
   (run-speaker! :sci scenario status calls))
+
+(deftest speaker-can-send-without-buying-an-exchange
+  (exercise-speaker! :notify :waiting 0)
+  (exercise-speaker! :feedback :waiting 1)
+  (exercise-speaker! :bypass :failed 0))
 
 (deftest speaker-program-matches-native-delivery-and-charges
   ;; Separate rooms, grants and Runs. Compare observations, never replay a

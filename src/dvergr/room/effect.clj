@@ -3,6 +3,8 @@
    names a granted operation and supplies data. No handler, Run or payer is
    stored in the forkable continuation."
   (:require [dvergr.agent.run :as run]
+            [dvergr.authority :as authority]
+            [dvergr.room.registry :as registry]
             [dvergr.effects :as effects]
             [dvergr.resource :as resource]
             [dvergr.resource.lifecycle :as lifecycle]
@@ -14,17 +16,28 @@
 ;; Exact worlds only. A fork can inherit policy but never a host grant.
 (defonce ^:private installations (atom {}))
 
-(defn- endpoint [room actor [op {:keys [control run invoke model accept!] :as spec}]]
-  (when-not (and (keyword? op) (fn? invoke) (or (nil? accept!) (fn? accept!))
+(defn- endpoint [room actor [op {:keys [control run invoke model accept! post-room] :as spec}]]
+  (when-not (and (if post-room
+                   ;; The sandbox reserves full-reach identities for host connections.
+                   (and (not (effects/full-reach? actor))
+                        (vector? op) (= 2 (count op)) (= :room/send (first op))
+                        (keyword? (second op)) (:ctx control) (:ctx post-room) (= room (:id control)) (nil? model))
+                   (keyword? op))
+                 (fn? invoke) (or (nil? accept!) (fn? accept!))
                  (or (nil? model) (string? model))
-                 (or (and control (uuid? run)) (and (nil? control) (nil? run) (nil? model))))
+                 (or (and control (or (uuid? run) (and post-room (nil? run))))
+                     (and (nil? control) (nil? run) (nil? model))))
     (throw (ex-info "Invalid room effect grant" {:op op})))
   (let [owner (when run (run/effect-owner control run))
         subject {:agent-id (or (:actor owner) actor) :room-runtime-id (or (:id control) room)}
-        effect (if model
-                 {:effect :model/call :resource {:model model}}
-                 {:effect :tool/call :resource {:tool (str op)}})]
-    [op (assoc spec :subject subject :check! (:check! owner) :effect (cond-> effect run (assoc :class #{:spend})))]))
+        effect (cond
+                 post-room {:effect :room/post :resource {:room (str (:id post-room))}}
+                 model {:effect :model/call :resource {:model model}}
+                 :else {:effect :tool/call :resource {:tool (str op)}})]
+    (when (and post-room (not= actor (:agent-id subject)))
+      (throw (ex-info "Sender differs from Run owner" {:op op})))
+    [op (assoc spec :subject subject :check! (:check! owner)
+               :effect (cond-> effect (and run (nil? post-room)) (assoc :class #{:spend})))]))
 
 (defn install!
   "Install one trusted operation table. Execution is local to this world.
@@ -102,13 +115,17 @@
 
 (defn- invoke! [world ticket op value task]
   (let [installation (get @installations world)
-        {:keys [subject effect check! invoke scope revision control run accept!] :as endpoint}
+        {:keys [subject effect check! invoke scope revision control run accept! post-room] :as endpoint}
         (get-in installation [:table op])
         guard! (fn []
                  (when-not (and invoke (= ticket (:ticket installation))
                                 (not (host-scope/cancelled?))
                                 (identical? installation (get @installations world)))
                    (throw (ex-info "Operation denied" {:type ::denied :op op})))
+                 (when (and post-room
+                            (not (and (registry/admitted-incarnation? control)
+                                      (registry/admitted-incarnation? post-room))))
+                   (throw (ex-info "Stale room route" {:type ::denied :op op})))
                  (when check! (check!)))]
     (guard!)
     (let [withdraw (when run (run/register-cancel-hook! run (Object.) #(sp/cancel-task! task)))]
@@ -116,9 +133,10 @@
         (guard!)
         (let [boundary (effects/boundary-resolver
                         (constantly subject) (:sink installation)
-                        {:world #(effects/compose (when control (effects/world-handlers (:ctx control)))
-                                                  (when-not (identical? world (:ctx control))
-                                                    (effects/world-handlers world)))
+                        {:relations (when post-room #(authority/relations (registry/list-rooms)))
+                         :world #(reduce effects/compose []
+                                         (map effects/world-handlers
+                                              (distinct (keep identity [(:ctx control) (:ctx post-room) world]))))
                          :world-sink #(effects/world-sink world)})
               request (assoc effect :key (hasch/uuid [subject op (or scope run) revision value]))
               answer (effects/perform! boundary request #(execute! endpoint op value guard!))]

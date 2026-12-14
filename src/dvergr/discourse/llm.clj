@@ -577,10 +577,12 @@
   [open! room id msg run-id chat-ctx]
   (when open!
     (let [cleanup (volatile! nil)
+          included (atom [])
           exchange (delay
                      (when-not run-id (throw (ex-info "A turn session requires a room Run" {})))
                      (let [{:keys [exchange! program! close!]}
-                           (open! {:room room :actor id :message msg :run-id run-id :chat-ctx chat-ctx})]
+                           (open! {:room room :actor id :message msg :run-id run-id :chat-ctx chat-ctx
+                                   :included (fn [] @included)})]
                        (when (fn? close!) (vreset! cleanup close!))
                        (when-not (and (fn? close!) (or (and (fn? exchange!) (nil? program!))
                                                        (and (fn? program!) (nil? exchange!))))
@@ -593,7 +595,8 @@
                              result))
                          (fn [opts] (native-result (exchange! opts))))))
           closed (delay (when-let [close! @cleanup] (close!)))]
-      {:exchange! (fn [_ opts] (@exchange opts))
+      {:include! (fn [message] (swap! included conj message))
+       :exchange! (fn [_ opts] (@exchange opts))
        :close! (fn [] @closed)})))
 
 (defn- listener-end [result]
@@ -636,7 +639,8 @@
                                              (when-not (get-in m [:metadata :plain?])
                                                (room-context/display-name room (:from m)))
                                              (:ts m))
-               (cc/add-message! chat-ctx {:role :user :content (:content m)})))
+               (cc/add-message! chat-ctx {:role :user :content (:content m)}))
+             (when session ((:include! session) m)))
            drain-inclusions!
            (fn [pending]
              (let [[included _]
@@ -862,7 +866,8 @@
                   (e.g. usage logging). Default calls
                   `dvergr.chat.agent/run-agent-turn!`.
    :open-turn!  — Optional trusted host factory for a room Run. Receives
-                  {:room :actor :message :run-id :chat-ctx} on first call.
+                  {:room :actor :message :run-id :chat-ctx :included} on first call.
+                  :included reads inputs folded into this turn in order.
                   Return {:exchange! (fn [opts] ...) :close! (fn [] ...)}.
                   Alternatively return :program! in place of :exchange!
                   for a demand-driven speaker (dvergr.room.sci-speaker/open!).

@@ -12,27 +12,34 @@
 (sp/defeffect perform [[op value] _]
   (effect/operation op value))
 
+(sp/defeffect send-message [[alias text] _]
+  (effect/operation [:room/send alias] text))
+
 (sp/defeffect checkpoint [[site id value] _]
   (sv/publish-op site value [site id]))
 
 (def ^:private standard-effects
   {'room/perform 'dvergr.room.program/perform
+   'room/send 'dvergr.room.program/send-message
    'room/checkpoint 'dvergr.room.program/checkpoint})
 
 (defn prepare
   "Prepare in a caller-owned world without installing grants or running source.
    :effects replaces the standard SCI names. Call :start under the intended
    dynamic bindings. The caller owns the world even on failure."
-  [world {:keys [source preference effects] :or {effects standard-effects}}]
+  [world {:keys [source preference effects messages?] :or {effects standard-effects}}]
   (sp/with-world world
     (let [events (sp/stream)
+          messages (when messages? (sp/stream))
           signal (sp/signal preference)
           ctx (ssci/install!
                (sci/init {:runtime-mode :forkable
-                          :bindings {'inbox (sp/position events)
-                                     'preference signal 'latest iv/get-new}})
+                          :bindings (cond-> {'inbox (sp/position events)
+                                             'preference signal 'latest iv/get-new}
+                                      messages (assoc 'messages (sp/position messages)))})
                {:effects effects})]
-      {:events events :preference signal :start #(ssci/eval-string world ctx source)})))
+      (cond-> {:events events :preference signal :start #(ssci/eval-string world ctx source)}
+        messages (assoc :messages messages)))))
 
 (defn open!
   "Install :grant using effect/install! before starting the program in a
