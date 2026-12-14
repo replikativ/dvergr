@@ -94,6 +94,42 @@
              (set (map :content (rstore/-list-messages st room-id {})))))
       (finally (dh/release conn)))))
 
+(deftest room-batch-statuses-follow-event-positions
+  (let [store (memory/make)
+        room (d/make-room {:id :mixed-batch :ctx (rctx/world) :store store})
+        {:keys [durable-append! durable-append-batch!]} (:bus room)
+        notice {:type :system/notice :id (random-uuid) :content "transient"}
+        a (d/message :human nil "first")
+        b (d/message :human nil "second")]
+    (try
+      (is (nil? (durable-append! notice)))
+      (is (= [nil :inserted nil :duplicate :inserted nil]
+             (durable-append-batch! [notice a notice a b notice])))
+      (is (= :duplicate (durable-append! b)))
+      (is (= [(:id a) (:id b)] (mapv :id (d/messages room))))
+      (finally (d/close-room! room)))))
+
+(deftest a-short-status-vector-cannot-publish-an-unwritten-message
+  (let [room (d/make-room {:id :short-batch :ctx (rctx/world) :store (memory/make)})
+        prior (d/message :human nil "already durable")
+        a (d/message :human nil "first")
+        b (d/message :human nil "second")
+        attempts (atom 0)]
+    (try
+      (rstore/-store-message! (:store room) (:id room) prior)
+      ;; Keep the reported duplicate and insert. Retry only the unreported tail.
+      (with-redefs [rstore/store-messages!
+                    (fn [store id msgs]
+                      (swap! attempts inc)
+                      (mapv #(rstore/-store-message! store id %) (take 2 msgs)))]
+        (let [bus (:bus room)]
+          (doseq [done (bus/enqueue-all! bus [prior a b])]
+            (bus/await-post! bus done))))
+      (is (= 1 @attempts))
+      (is (= [(:id prior) (:id a) (:id b)] (mapv :id (d/messages room))))
+      (is (= [(:id a) (:id b)] (mapv :id (d/log room))))
+      (finally (d/close-room! room)))))
+
 (defn- held-store
   "A durable hook like a store's (a second write of an id is :duplicate)
    whose first write waits for `release`, so the posts after it queue into

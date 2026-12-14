@@ -15,6 +15,7 @@
             [dvergr.discourse :as d]
             [dvergr.substrate.geschichte :as geschichte]
             [dvergr.room.registry :as registry]
+            [dvergr.room.store.datahike :as store]
             [dvergr.rooms.forks :as forks]
             [dvergr.runtime.peer-bus :as peer-bus]
             [dvergr.sandbox.work :as sandbox-work]
@@ -230,6 +231,36 @@
     room))
 
 (defn- conn-of [room sid] (:conn (dvergr.substrate.systems/system (:ctx room) sid)))
+
+(deftest fork-history-and-new-posts-use-the-branched-root-conversation
+  (let [w (rctx/world)
+        sid "room-msgs-history"
+        conn (test-support/register-datahike! w sid :msgs)
+        parent (d/make-room {:id :history :ctx w :store (store/make conn)})
+        prior (d/message :human nil "before")
+        local (d/message :human nil "after")]
+    (d/post! parent prior)
+    ;; Replace only the system-db slug lookup. The fork really branches Datahike.
+    (with-redefs [srooms/msgs-conn-for-slug
+                  (fn [world slug]
+                    (when (= "history" slug)
+                      (:conn (dvergr.substrate.systems/system world sid))))]
+      (let [child (d/fork-room parent {:isolation :ctx})]
+        (is (= :history (d/conversation-id child)))
+        (is (some? (:store child)))
+        (is (nil? (:durable-append-batch! (:bus child))))
+        (is (= [(:id prior)] (mapv :id (d/log child))))
+        (d/post! child local)
+        ;; The peer may itself deduplicate IDs. Count handoffs at the source.
+        (let [forwarded #(get-in (bus/health (:bus child)) [:relay :forwarded])
+              deadline (+ (System/nanoTime) 3000000000)]
+          (while (and (zero? (forwarded)) (< (System/nanoTime) deadline))
+            (Thread/sleep 5))
+          (is (= 1 (forwarded)))
+          (is (some #(= (:id local) (:id %)) (peer-bus/log))))
+        (is (= [(:id prior) (:id local)] (mapv :id (d/messages child))))
+        (is (= [(:id prior)] (mapv :id (d/messages parent))))
+        (d/discard child)))))
 
 (defn- write! [room sid text]
   (datahike.api/transact (:conn (dvergr.substrate.systems/system (:ctx room) sid)) [{:datum/text text}]))
