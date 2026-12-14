@@ -430,8 +430,12 @@ next generation:
    ...})
 ```
 
-The current turn uses pre-compaction context; the next turn picks up
-the compacted state. Saves ~2-3s on the boundary turn.
+A listener starts at most one background summary per turn. Before each
+exchange it checks the current model window against the active history
+and request overhead. If the history no longer fits after a tool result
+or model switch, it waits for that summary and checks again. A remaining
+overflow enables synchronous compaction. The budget check includes the
+finished summary before another call can start.
 
 ## Substrate forks (yggdrasil)
 

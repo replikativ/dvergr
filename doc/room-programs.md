@@ -129,6 +129,21 @@ the chat context, provider, tools, wallet or reply obligation.
 | [Listening participant](../src/dvergr/discourse/llm.clj) | Arbitrate steering and running calls. Carry the reply obligation through durable posting or withholding. A waiting Run can still have a reply. |
 | [Bounded hire](../src/dvergr/agent/program.clj) | Check the step limit and spend scope, capture resumable gaps and settle the hired world before returning its result. |
 
+Both drivers use [disposition](../src/dvergr/chat/outcome.clj) after each
+exchange. It has no authority to dispatch or settle a Run.
+
+| Exchange result | Host action |
+|---|---|
+| `:continue` or `:budget-exhausted` | Recheck admission. A summary can consume budget without a candidate call. |
+| `:complete` | Evaluate the result. A bounded hire may request a missing output once, subject to admission. |
+| `:cancelled` | End the execution without publishing an answer. |
+| Exact controlled stop | Fail with the recorded reason and diagnostic. |
+| `:error`, transport failure or unknown result | Fail without publishing earlier text as an answer. A hire distinguishes an accounted model verdict from uncertain usage. |
+
+A pause or budget wait can carry a reply. It remains a waiting Run.
+The listening participant owns publication. A bounded hire returns its
+value to the caller and records continuation checkpoints between steps.
+
 The [conformance test](../test/dvergr/chat/agent_test.clj) runs the usual
 exchange with scripted model responses and a stub tool. It checks a tool
 round trip, a pause before dispatch, a preference change after tool use,

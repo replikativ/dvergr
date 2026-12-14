@@ -82,7 +82,8 @@ failure). The reasons an `:agent-turn` Run ends with (`dvergr.discourse.llm`,
 | `:completed` | `:withheld` | A wrapper dropped the reply without giving a reason. |
 | `:completed` | another keyword | A wrapper dropped the reply and named its own reason (`withhold-reply!`). |
 | `:waiting` | `:budget-exhausted`, `:attention-suspended` | The turn stopped at a resumable boundary, also when it posted a reply. |
-| `:failed` | `:error` | The turn or its handler threw. |
+| `:failed` | `:error` | An exchange returned `:error` or an invalid result, or the turn or its handler threw. |
+| `:failed` | `:context-limit` | The estimated request could not fit the model window. |
 | `:failed` | `:repeated-tool-call` | The turn repeated identical tool calls and results without progress. No placeholder is posted as an answer. |
 | `:failed` | `:reply-emission-failed` | Posting the reply failed. |
 | `:failed` | `:orphaned` | The process stopped while the Run was running (see below). |
@@ -114,7 +115,12 @@ is the old one ([Resuming a Run](#resuming-a-run)).
 
 ## How a turn ends
 
-Cancellation suppresses intermediate assistant text from earlier rounds.
+Cancellation and failed exchanges suppress intermediate assistant text
+from earlier rounds. Previously a listener could answer with that text
+after `:error` and settle as completed. A failed exchange now records a
+non-triggering activity row. Tool activity already recorded remains visible.
+A resumed hire starts its activity count after the restored conversation,
+so only new calls are attributed to the successor.
 When a turn stops at a resumable boundary, posting or withholding its
 reply preserves the waiting reason. Silence and withholding complete an
 otherwise successful turn. A failed post still fails the Run.

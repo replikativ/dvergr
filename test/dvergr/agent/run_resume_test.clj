@@ -97,7 +97,9 @@
                                 (swap! seen conj {:step (:turn-number opts)
                                                   :budget (:total (chat-context/get-budget chat-ctx))
                                                   :messages (mapv :message/role (chat-context/get-messages chat-ctx))})
-                                (answer! chat-ctx))]
+                                (if (= 1 (:turn-number opts))
+                                  (tool-step! chat-ctx 1)
+                                  (answer! chat-ctx)))]
                   (let [h (resume! room first-run)
                         result (await-handle room h)]
                     (is (= :completed (:run/status result)) (pr-str (select-keys result [:run/status :run/error])))
@@ -108,7 +110,15 @@
                     (program/run-id h)))
                 successor (run/run room second-run)]
             (is (= :candidate (:run/role successor)) "the successor plays the part its predecessor did")
-            (is (= [1] (mapv :step @seen)) "the steps count on from the checkpoint")
+            (is (= [[first-run "call-0"] [second-run "call-1"]]
+                   (->> (d/messages room)
+                        (filter #(= :_activity (:to %)))
+                        (mapcat (fn [{:keys [metadata]}]
+                                  (map #(vector (:run-id metadata) (:tool-use/id %))
+                                       (:tool-uses metadata))))
+                        vec))
+                "Each Run publishes only the tool work it performed")
+            (is (= [1 2] (mapv :step @seen)) "the steps count on from the checkpoint")
             (is (= 1000000 (:budget (first @seen)))
                 "unfunded, it gets its configured budget again: the wallet decides (D-7c)")
             (is (= [:system :user :assistant :tool-result] (:messages (first @seen)))

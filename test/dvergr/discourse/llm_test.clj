@@ -752,18 +752,30 @@
           (is (empty? (run/active-runs (:id r))))))
       (finally (run/unwatch-runs! key) (d/close-room! r)))))
 
-(deftest error-turn-terminates-cleanly
-  (testing "Agent returns last assistant message even if a turn errors"
-    (let [r (test-room :t)
-          script (atom [[:continue "partial work"]
-                        [:error nil]])]
-      (spindel/with-world (:ctx r)
-        (d/join r (llm/llm-agent
-                   {:id :flaky
-                    :spec {:provider :mock :model "mock"}
-                    :run-turn-fn (make-mock-turn-fn script)})))
-      (let [reply (await-spin r #(d/ask % :flaky {:content "go"}))]
-        (is (= "partial work" (:content reply)))))))
+(deftest failed-exchanges-never-publish-intermediate-work
+  (doseq [result [:error nil :unknown {:dvergr.discourse.generation/error nil}
+                  (assoc turn-outcome/context-limit :extra true)]]
+    (testing (pr-str result)
+      (let [r (test-room :failed-exchange {:store (memory/make)})
+            script (atom [[:continue "partial work"] [result nil] [:complete "recovered"]])
+            finished (promise)
+            key (random-uuid)]
+        (try
+          (run/watch-runs! key (fn [{:keys [type run]}]
+                                 (when (and (= :run/finished type) (= (:id r) (:run/room run)))
+                                   (deliver finished run))))
+          (spindel/with-world (:ctx r)
+            (d/join r (llm/llm-agent {:id :worker :spec {:provider :mock :model "mock"}
+                                      :run-turn-fn (make-mock-turn-fn script)})))
+          (d/post! r (d/message :human :worker "first"))
+          (let [record (deref finished wait-ms ::timeout)]
+            (is (= :failed (:run/status record)))
+            (is (= :error (:run/reason record)))
+            (is (not-any? #(= "partial work" (:content %)) (d/messages r)))
+            (is (some #(and (= :_activity (:to %))
+                            (re-find #"turn failed" (str (:content %)))) (d/messages r))))
+          (is (= "recovered" (:content (await-spin r #(d/ask % :worker {:content "again"})))))
+          (finally (run/unwatch-runs! key) (d/close-room! r)))))))
 
 (deftest silent-failure-does-not-repost-stale-reply
   (testing "a turn that ends with NO error tag and NO new assistant message

@@ -1,15 +1,9 @@
 (ns dvergr.chat.outcome
-  "Closed controlled-stop outcomes shared by turn drivers. No execution state.")
+  "Closed exchange outcomes shared by turn drivers. No execution state.")
 
 (def repeated-tool-call {:status :stopped :reason :repeated-tool-call})
 (def context-limit {:status :stopped :reason :context-limit})
 (def stop-diagnostic "Stopped after repeated identical tool calls produced no progress.")
-
-(defn needs-admission?
-  "The exchange reached a gap where the driver must check budget and
-   other limits again. Neither outcome authorizes another provider call."
-  [result]
-  (or (= :continue result) (= :budget-exhausted result)))
 
 (defn diagnostic [result]
   (cond
@@ -19,6 +13,21 @@
 
 (defn stopped? [result]
   (some? (diagnostic result)))
+
+(defn disposition
+  "Classify one exchange. Only :complete signals terminal success. A driver
+   may publish progress on a waiting Run.
+   :readmit asks the host to check limits again, including when compaction
+   spent the budget before dispatch. A transport exception belongs to its
+   driver and is never a successful exchange."
+  [result]
+  (case result
+    (:continue :budget-exhausted) :readmit
+    (:complete :cancelled :error) result
+    (if (stopped? result) :stopped :invalid)))
+
+(defn needs-admission? [result]
+  (= :readmit (disposition result)))
 
 (defn as-error [result]
   (when-let [message (diagnostic result)]

@@ -353,3 +353,35 @@
                            {:redefs {#'registry/context-window (constantly 1)}})]
     (is (= [true] @modes))
     (is (nil? (:route result)))))
+
+(deftest later-overflow-joins-and-rechecks-the-racing-summary
+  (doseq [fits-after? [false true]]
+    (let [overflow (promise)
+          finished (promise)
+          capacities (atom 0)
+          modes (atom [])
+          summaries (atom 0)
+          result
+          (racing-run
+           :race-later-overflow
+           (fn [chat opts]
+             (swap! modes conj [(:auto-compact? opts) (realized? finished)])
+             (if (zero? (:turn-number opts))
+               :continue
+               (do (cc/add-message! chat {:role :assistant :content "done"})
+                   :complete)))
+           {:redefs
+            {#'chat-agent/racing-capacity
+             (fn [& _]
+               (case (swap! capacities inc)
+                 1 500
+                 2 (do (deliver overflow true) nil)
+                 (when (and (realized? finished) fits-after?) 500)))
+             #'compaction/maybe-compact!
+             (fn [& _]
+               (swap! summaries inc)
+               (when (deref overflow 5000 nil) (deliver finished true)))}})]
+      (is (= :completed (get-in result [:run :run/status])))
+      (is (= 1 @summaries))
+      (is (= 3 @capacities))
+      (is (= [[false false] [(not fits-after?) true]] @modes)))))

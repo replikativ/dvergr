@@ -639,14 +639,21 @@
                        (host/blocking
                         (let [override (when room (commands/model-override (:id room) id))]
                           (admit-model-spec (cond-> @spec-atom override (assoc :model override)))))
-                       window (when (and race-compaction? (:auto? compaction-opts true)
-                                         (nil? @compaction))
+                       window (when (and race-compaction? (:auto? compaction-opts true))
                                 (host/blocking (ca/turn-window (:model admitted-spec))))
                        ;; When the current request needs space, run compaction
                        ;; synchronously so the candidate observes its result.
                        capacity (when window (host/blocking (ca/racing-capacity chat-ctx window turn-opts)))
-                       sync-required? (and window (nil? capacity))]
-                   (when (and capacity
+                       ;; A tool result or model switch can change the fit.
+                       ;; Join before a second summary and recheck the updated
+                       ;; history. The budget check below sees its charge.
+                       sync-required?
+                       (when (and window (nil? capacity))
+                         (if-let [pending @compaction]
+                           (do (spindel/await pending)
+                               (nil? (host/blocking (ca/racing-capacity chat-ctx window turn-opts))))
+                           true))]
+                   (when (and capacity (nil? @compaction)
                               (not (host/blocking (cc/budget-exceeded? chat-ctx)))
                               (host/blocking (compaction/should-compact? chat-ctx :context-window capacity)))
                      (reset! compaction
@@ -724,14 +731,17 @@
                                  :suspend {:wait-reason :attention-suspended}
                                  :cancel {:stopped? true}))))
                          (let [result (:result decision)]
-                           (cond
-                             (gen/error-result? result) {:error (::gen/error result)}
-                             (turn-outcome/stopped? result) {:error (turn-outcome/as-error result)}
-                             (= :cancelled result) {:stopped? true}
-                             (turn-outcome/needs-admission? result)
-                             (do (host/blocking (drain-inclusions! pending-safe-inclusions))
-                                 (recur (inc turn) next-pos))
-                             :else nil)))))))
+                           (if (gen/error-result? result)
+                             {:error (or (::gen/error result) "Generation failed")}
+                             (case (turn-outcome/disposition result)
+                               :complete nil
+                               :cancelled {:stopped? true}
+                               :stopped {:error (turn-outcome/as-error result)}
+                               :error {:error "Model exchange failed"}
+                               :invalid {:error "Unknown model exchange outcome"}
+                               :readmit
+                               (do (host/blocking (drain-inclusions! pending-safe-inclusions))
+                                   (recur (inc turn) next-pos))))))))))
                ;; A racing summary can exhaust the budget after the final call.
                wait-reason
                (do
@@ -799,8 +809,9 @@
                   `(tools/make-context {:db-conn :chat-ctx})`. Override
                   when SCI sandbox, KB write namespaces, or pre-wrapped
                   tools are needed.
-   :run-turn-fn — (fn [chat-ctx opts] → :complete | :continue | :error,
-                  or the closed `dvergr.chat.outcome` stopped outcome)
+   :run-turn-fn — (fn [chat-ctx opts] → exchange result). See
+                  `dvergr.chat.outcome/disposition`. Errors and unknown
+                  results fail the Run without publishing partial text.
                   Override for testing or to inject per-turn behaviour
                   (e.g. usage logging). Default calls
                   `dvergr.chat.agent/run-agent-turn!`.

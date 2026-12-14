@@ -276,8 +276,9 @@ stop (`:stopped-by :budget`,
 [evaluation-model.md](evaluation-model.md#what-is-certified)). The summary an
 automatic compaction asks for is one of the Run's model calls: its bill counts
 against the budget once, and a summary that spends what was left ends the step
-before the candidate's model is called again. Connecting measured provider usage
-to the Run's conserved wallet is a separate next contract.
+before the candidate's model is called again. A Run funded in `microUSD` also charges
+measured spend to its wallet. The chat threshold, dispatch admissions
+and monetary debits are separate checks.
 
 ### Automatic compaction
 
