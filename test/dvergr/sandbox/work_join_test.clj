@@ -90,3 +90,16 @@
           (is (zero? (:work/queued (work/snapshot c))))
           (when-not cancel? (is (= [1 2] @ran)))))
       (finally (d/close-room! room)))))
+
+(deftest cancellation-after-ingress-retirement-still-joins-the-controller
+  (let [world (rctx/world)
+        room (d/make-room {:id (keyword (str "retired-ingress-" (random-uuid)))
+                           :ctx world :store (memory/make)})]
+    (try
+      (let [c (work/create! (:id room) (:incarnation room) world {} :serial {} identity)]
+        (work/close! c)
+        (spindel/release-world! world)
+        (is (true? (spindel/await-complete world 10000 false)))
+        (is (nil? (work/cancel! c)))
+        (is (true? (spindel/await-joined (work/completion c) 5000 false))))
+      (finally (d/close-room! room)))))

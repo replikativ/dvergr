@@ -348,8 +348,14 @@
         (when (or (nil? closing) (and cancel? (= :close closing)))
           (let [op (if cancel? :cancel :close)]
             (swap! state assoc ::closing op)
-            ;; World release itself cancels the controller and its items.
-            (spindel/submit! (.-ingress n) [op]))))))
+            ;; World release cancels the task tree itself. It can retire
+            ;; ingress between close and a teardown cancellation. The
+            ;; caller must still join the task before retiring its owner.
+            (try (spindel/submit! (.-ingress n) [op])
+                 (catch clojure.lang.ExceptionInfo e
+                   (when-not (= ::spindel/released (:type (ex-data e)))
+                     (swap! state assoc ::closing closing)
+                     (throw e)))))))))
   nil)
 
 (defn close!
